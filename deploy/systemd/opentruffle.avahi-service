@@ -1,0 +1,21 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!--
+  opentruffle LAN discovery (spec §1.7 O1, §2.2). Installed to
+  /etc/avahi/services/opentruffle.service. `ot scan` browses _opentruffle._tcp;
+  browsers and the PWA use https://opentruffle.local:7443 (local CA).
+-->
+<service-group>
+  <name replace-wildcards="yes">opentruffle on %h</name>
+  <service>
+    <type>_opentruffle._tcp</type>
+    <port>7443</port>
+    <txt-record>path=/</txt-record>
+    <txt-record>tls=local-ca</txt-record>
+  </service>
+  <service>
+    <type>_https._tcp</type>
+    <port>7443</port>
+    <txt-record>path=/</txt-record>
+  </service>
+</service-group>

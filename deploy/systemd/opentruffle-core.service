@@ -1,0 +1,30 @@
+# opentruffle core (spec §6.1): Hono API, SSE, PWA, /v1, /mcp, agent runtime,
+# memory, scheduler, speech. systemd *user* unit for the `opentruffle` user,
+# installed to ~opentruffle/.config/systemd/user/ and enabled by install.sh.
+#
+# The vault and VAPID keys are sealed with `systemd-creds encrypt --uid=opentruffle`
+# (TPM2-bound when a TPM is present) so this user manager can decrypt them;
+# core reads them from $CREDENTIALS_DIRECTORY/{vault,vapid}.
+
+[Unit]
+Description=opentruffle core
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+After=network-online.target podman.socket
+Wants=podman.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/opentruffle/node/bin/node --enable-source-maps /opt/opentruffle/current/server/main.js
+Environment=OT_CONFIG=/etc/opentruffle/opentruffle.toml NODE_ENV=production
+Environment=CONTAINER_HOST=unix://%t/podman/podman.sock
+LoadCredentialEncrypted=vault:/etc/opentruffle/vault.cred
+LoadCredentialEncrypted=vapid:/etc/opentruffle/vapid.cred
+WorkingDirectory=/var/lib/opentruffle
+UMask=0077
+Restart=always
+RestartSec=3
+MemoryMax=12G
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

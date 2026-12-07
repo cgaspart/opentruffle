@@ -1,0 +1,17 @@
+# Test image for the deploy bats suite: a stock Ubuntu 26.04 or Fedora 44 plus
+# the tools the installer itself installs (jq, openssl, minisign, zstd, ...) and
+# bats/shellcheck. Built and used by deploy/test/run.sh.
+ARG BASE=docker.io/library/ubuntu:26.04
+FROM ${BASE}
+RUN if command -v apt-get >/dev/null; then \
+      apt-get update -q \
+      && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+         bats shellcheck jq openssl minisign zstd xz-utils sqlite3 nftables curl ca-certificates \
+         iproute2 gzip passwd procps tar findutils diffutils \
+      && rm -rf /var/lib/apt/lists/*; \
+    else \
+      dnf install -y -q bats ShellCheck jq openssl minisign zstd xz sqlite nftables curl ca-certificates \
+         iproute gzip shadow-utils procps-ng tar findutils util-linux diffutils \
+      && dnf clean all; \
+    fi
+WORKDIR /src

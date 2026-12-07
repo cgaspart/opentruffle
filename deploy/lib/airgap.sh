@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# shellcheck disable=SC2034 # globals here are read by the files that source this library
+# opentruffle air-gap mode helpers (spec §6.3).
+#
+# Library (sourced by install.sh) and a small entry point used by
+# opentruffle-airgap-status.service:
+#   airgap.sh status-json OUT    write {"loaded","packets","bytes","checked_at"} to OUT
+
+OT_AIRGAP_FAMILY=inet
+OT_AIRGAP_TABLE=opentruffle_airgap
+OT_AIRGAP_COUNTER=drops
+: "${OT_AIRGAP_TEST_TARGET:=1.1.1.1}"
+
+ot_airgap_marker() { printf '%s/airgap.on' "$OT_DATA"; }
+
+# nft wrapper (overridden in tests).
+ot_nft() { nft "$@"; }
+
+# JSON snapshot of the drop counter. Never fails: an absent table reports loaded=false.
+ot_airgap_status_json() {
+  local json packets=0 bytes=0 loaded=false
+  if json=$(ot_nft -j list counter "$OT_AIRGAP_FAMILY" "$OT_AIRGAP_TABLE" "$OT_AIRGAP_COUNTER" 2>/dev/null); then
+    packets=$(jq '[.nftables[]? | .counter? // empty | .packets] | first // 0' <<<"$json" 2>/dev/null || echo 0)
+    bytes=$(jq '[.nftables[]? | .counter? // empty | .bytes] | first // 0' <<<"$json" 2>/dev/null || echo 0)
+    loaded=true
+  fi
+  [[ "$packets" =~ ^[0-9]+$ ]] || packets=0
+  [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+  printf '{"loaded":%s,"packets":%s,"bytes":%s,"checked_at":%s}\n' "$loaded" "$packets" "$bytes" "$(($(date +%s) * 1000))"
+}
+
+ot_airgap_write_status() {
+  local out=$1 tmp
+  tmp=$(mktemp "$(dirname "$out")/.status.XXXXXX")
+  ot_airgap_status_json >"$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$out"
+}
+
+ot_airgap_on() {
+  : | ot_write_file "$(ot_airgap_marker)" 0644 "$OT_USER" "$OT_USER"
+  ot_run systemctl start opentruffle-airgap.service
+  ot_run tailscale down || ot_warn "tailscale down failed (is tailscaled running?)"
+  ot_ok "air-gap mode on: egress from uid $OT_USER is dropped except loopback and private ranges"
+}
+
+ot_airgap_off() {
+  [[ -e "$(ot_airgap_marker)" ]] && ot_run rm -f "$(ot_airgap_marker)"
+  ot_run systemctl stop opentruffle-airgap.service
+  ot_ok "air-gap mode off (re-enable remote access from Settings if you use it)"
+}
+
+# Show the counters and prove that egress from the service user is blocked.
+ot_airgap_verify() {
+  ot_airgap_status_json
+  if ! id -u "$OT_USER" >/dev/null 2>&1; then
+    ot_warn "user $OT_USER does not exist"
+    return 1
+  fi
+  if runuser -u "$OT_USER" -- curl -sS -o /dev/null --max-time 5 "https://$OT_AIRGAP_TEST_TARGET" 2>/dev/null; then
+    ot_err "test connect to $OT_AIRGAP_TEST_TARGET:443 as $OT_USER SUCCEEDED; air-gap is not effective"
+    return 1
+  fi
+  ot_ok "test connect to $OT_AIRGAP_TEST_TARGET:443 as $OT_USER was blocked"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  # shellcheck source=deploy/lib/common.sh
+  source "$(dirname "$(readlink -f "$0")")/common.sh"
+  case "${1:-}" in
+    status-json)
+      [[ -n "${2:-}" ]] || ot_die "usage: airgap.sh status-json OUT"
+      ot_airgap_write_status "$2"
+      ;;
+    *) ot_die "usage: airgap.sh status-json OUT" ;;
+  esac
+fi

@@ -1,0 +1,171 @@
+#!/usr/bin/env bats
+# opentruffle.toml, sealed secrets, VAPID keys and the LAN local CA (§6.1 step 7).
+
+load helpers
+
+setup() {
+  ot_test_root
+  ot_load common config
+  export OT_TEST_IP_ADDR_OUTPUT
+  OT_TEST_IP_ADDR_OUTPUT=$(cat "$FIXTURES/ip-addr.txt")
+  export OT_TEST_HOSTNAME=strixbox
+}
+
+@test "toml: rendered with the profile, ports, TLS paths and podman socket" {
+  run ot_render_toml lean true "" 991
+  [[ "$output" == *'profile = "lean"'* ]]
+  [[ "$output" == *"data_dir = \"$OT_DATA\""* ]]
+  [[ "$output" == *'port = 7300'* ]]
+  [[ "$output" == *'port = 7443'* ]]
+  [[ "$output" == *"cert_file = \"$OT_TLS_DIR/server.crt\""* ]]
+  [[ "$output" == *'socket = "/run/user/991/podman/podman.sock"'* ]]
+  [[ "$output" != *'[dream]'* ]]
+}
+
+@test "toml: --no-dream seeds dream.enabled = false" {
+  run ot_render_toml standard true false 991
+  [[ "$output" == *$'[dream]\n# Seeds the Dream settings at first boot only; change them in Settings afterwards.\nenabled = false'* ]]
+}
+
+@test "toml: root key replacement leaves section keys alone" {
+  input=$'# c\nprofile = "standard"\ndata_dir = "/x"\n\n[engines]\nprofile = "not-root"\n'
+  run ot_toml_set_root_key profile '"max"' <<<"$input"
+  [ "${lines[1]}" = 'profile = "max"' ]
+  [[ "$output" == *'profile = "not-root"'* ]]
+  [ "$(grep -c '^profile = ' <<<"$output")" -eq 2 ]
+}
+
+@test "toml: a missing root key is inserted before the first section" {
+  run ot_toml_set_root_key profile '"turbo"' <<<$'data_dir = "/x"\n[lan]\nenabled = true'
+  [ "${lines[0]}" = 'data_dir = "/x"' ]
+  [ "${lines[1]}" = 'profile = "turbo"' ]
+  [ "${lines[2]}" = '[lan]' ]
+}
+
+@test "config write keeps an existing file and only switches the profile when asked" {
+  ot_config_write standard true "" 0
+  grep -q 'profile = "standard"' "$OT_CONFIG_FILE"
+  echo '# user edit' >>"$OT_CONFIG_FILE"
+  ot_config_write turbo true "" 0
+  grep -q 'profile = "standard"' "$OT_CONFIG_FILE"
+  ot_config_write turbo true "" 1
+  grep -q 'profile = "turbo"' "$OT_CONFIG_FILE"
+  grep -q '# user edit' "$OT_CONFIG_FILE"
+  [ "$(ot_config_profile)" = turbo ]
+  [ "$(stat -c %a "$OT_CONFIG_FILE")" = 640 ]
+}
+
+@test "config profile defaults to standard without a config file" {
+  [ "$(ot_config_profile)" = standard ]
+}
+
+@test "private IPv4 detection" {
+  ot_ip_is_private 10.1.2.3
+  ot_ip_is_private 172.16.0.1
+  ot_ip_is_private 172.31.255.255
+  ot_ip_is_private 192.168.1.1
+  run ! ot_ip_is_private 172.32.0.1
+  run ! ot_ip_is_private 100.101.102.103
+  run ! ot_ip_is_private 8.8.8.8
+  run ! ot_ip_is_private not.an.ip.addr
+}
+
+@test "LAN addresses skip tailscale, podman, docker and public addresses" {
+  run ot_lan_ips
+  [ "${lines[*]}" = "10.0.0.17 172.20.5.6 192.168.1.42" ]
+}
+
+@test "certificate SANs cover opentruffle.local, the host name and the LAN" {
+  [ "$(ot_lan_sans)" = "DNS:opentruffle.local,DNS:strixbox.local,DNS:localhost,IP:127.0.0.1,IP:10.0.0.17,IP:172.20.5.6,IP:192.168.1.42" ]
+  OT_TEST_HOSTNAME=opentruffle
+  [ "$(ot_lan_sans)" = "DNS:opentruffle.local,DNS:localhost,IP:127.0.0.1,IP:10.0.0.17,IP:172.20.5.6,IP:192.168.1.42" ]
+}
+
+@test "LAN CA and server certificate: chain verifies, SANs and constraints are right" {
+  ot_lan_cert_ensure
+  [ -f "$OT_TLS_DIR/ca.crt" ] && [ -f "$OT_TLS_DIR/ca.key" ]
+  [ "$(stat -c %a "$OT_TLS_DIR/ca.key")" = 600 ]
+  [ "$(stat -c %a "$OT_TLS_DIR/server.key")" = 640 ]
+  openssl verify -CAfile "$OT_TLS_DIR/ca.crt" "$OT_TLS_DIR/server.crt"
+  text=$(openssl x509 -in "$OT_TLS_DIR/server.crt" -noout -text)
+  [[ "$text" == *"DNS:opentruffle.local"* ]]
+  [[ "$text" == *"IP Address:192.168.1.42"* ]]
+  [[ "$text" == *"TLS Web Server Authentication"* ]]
+  [[ "$text" != *"100.101.102.103"* ]]
+  ca=$(openssl x509 -in "$OT_TLS_DIR/ca.crt" -noout -text)
+  [[ "$ca" == *"Name Constraints: critical"* ]]
+  [[ "$ca" == *"CA:TRUE, pathlen:0"* ]]
+  # Apple's 825-day limit for server certificates.
+  openssl x509 -in "$OT_TLS_DIR/server.crt" -noout -checkend $((824 * 86400))
+  run ! openssl x509 -in "$OT_TLS_DIR/server.crt" -noout -checkend $((826 * 86400))
+}
+
+@test "LAN certificate is reissued only when the addresses change" {
+  ot_lan_cert_ensure
+  serial1=$(openssl x509 -in "$OT_TLS_DIR/server.crt" -noout -serial)
+  ca1=$(openssl x509 -in "$OT_TLS_DIR/ca.crt" -noout -fingerprint)
+  ot_lan_cert_ensure
+  [ "$(openssl x509 -in "$OT_TLS_DIR/server.crt" -noout -serial)" = "$serial1" ]
+  OT_TEST_IP_ADDR_OUTPUT="2: enp191s0    inet 192.168.1.77/24 scope global enp191s0"
+  ot_lan_cert_ensure
+  [ "$(openssl x509 -in "$OT_TLS_DIR/server.crt" -noout -serial)" != "$serial1" ]
+  [ "$(openssl x509 -in "$OT_TLS_DIR/ca.crt" -noout -fingerprint)" = "$ca1" ]
+  openssl x509 -in "$OT_TLS_DIR/server.crt" -noout -text | grep -q 'IP Address:192.168.1.77'
+}
+
+@test "LAN certificate in dry-run only describes the change" {
+  OT_DRY_RUN=1
+  run ot_lan_cert_ensure
+  [[ "$output" == *"+ openssl: create name-constrained LAN CA"* ]]
+  [ ! -e "$OT_TLS_DIR/ca.crt" ]
+}
+
+@test "hex to binary conversion" {
+  [ "$(ot_hex_to_bin <<<'48:65 6c6c6f' )" = Hello ]
+}
+
+@test "VAPID keys: 65-byte uncompressed public point and 32-byte private key" {
+  json=$(ot_vapid_generate)
+  pub=$(jq -r .public_key <<<"$json")
+  priv=$(jq -r .private_key <<<"$json")
+  [[ "$pub" =~ ^[A-Za-z0-9_-]+$ ]]
+  [[ "$priv" =~ ^[A-Za-z0-9_-]+$ ]]
+  b64() {
+    local s=${1//-/+}
+    s=${s//_//}
+    while ((${#s} % 4)); do s+='='; done
+    openssl base64 -d -A <<<"$s"
+  }
+  [ "$(b64 "$pub" | wc -c)" -eq 65 ]
+  [ "$(b64 "$pub" | head -c 1 | od -An -tx1 | tr -d ' ')" = 04 ]
+  [ "$(b64 "$priv" | wc -c)" -eq 32 ]
+  [ "$(jq -r .subject <<<"$json")" = "mailto:admin@opentruffle.local" ]
+  [ "$(ot_vapid_generate | jq -r .public_key)" != "$pub" ]
+}
+
+@test "secrets are sealed with systemd-creds for the service user" {
+  ot_stub systemd-creds
+  STUB_BODY_systemd_creds='cat >/dev/null; printf sealed >"${@: -1}"'
+  export STUB_BODY_systemd_creds
+  ot_vault_key_ensure
+  [ "$(cat "$OT_VAULT_CRED")" = sealed ]
+  [ "$(stat -c %a "$OT_VAULT_CRED")" = 640 ]
+  run stub_calls
+  [[ "${lines[0]}" == "systemd-creds encrypt --with-key=auto --uid=$OT_USER --name=vault - $OT_ETC/.cred."* ]]
+  # An existing key is kept unless forced (factory reset).
+  ot_vault_key_ensure
+  [ "$(wc -l <"$STUB_LOG")" -eq 1 ]
+  ot_vault_key_ensure 1
+  [ "$(wc -l <"$STUB_LOG")" -eq 2 ]
+}
+
+@test "sealing falls back to the host key when auto is rejected" {
+  ot_stub systemd-creds
+  STUB_BODY_systemd_creds='cat >/dev/null; case "$*" in *with-key=auto*) exit 1 ;; esac; printf sealed >"${@: -1}"'
+  export STUB_BODY_systemd_creds
+  run ot_vapid_ensure
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"retrying with the host key"* ]]
+  grep -q -- '--with-key=host --uid' "$STUB_LOG"
+  [ "$(cat "$OT_VAPID_CRED")" = sealed ]
+}

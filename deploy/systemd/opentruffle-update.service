@@ -1,0 +1,19 @@
+# Applies a staged opentruffle release (spec §6.4). Core downloads the release
+# tarball and its .minisig into /var/lib/opentruffle/updates/<version>/ and
+# writes the version to /var/lib/opentruffle/updates/staged, then starts this
+# unit through polkit. Root re-verifies the minisign signature against
+# /etc/opentruffle/minisign.pub before touching anything, takes an online SQLite
+# backup, pulls the new image digests, swaps /opt/opentruffle/current, restarts
+# the units and health-checks core; on failure it restores the previous release,
+# database and images. Result: /var/lib/opentruffle/updates/last-result.json.
+
+[Unit]
+Description=opentruffle apply staged update
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/opentruffle/current/deploy/install.sh update --apply-staged --yes
+TimeoutStartSec=1h

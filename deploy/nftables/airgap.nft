@@ -1,0 +1,22 @@
+#!/usr/sbin/nft -f
+# opentruffle air-gap mode (spec §6.3). Loaded by opentruffle-airgap.service.
+# Drops every packet the `opentruffle` UID sends outside loopback, RFC 1918,
+# link-local and IPv6 ULA/link-local ranges. Rootless Podman (pasta/slirp4netns)
+# runs under that UID, so containers are covered. The named counter "drops"
+# feeds the Verify panel (opentruffle-airgap-status.service).
+
+# Declare-then-delete keeps reloads idempotent: the table is replaced atomically.
+table inet opentruffle_airgap
+delete table inet opentruffle_airgap
+
+table inet opentruffle_airgap {
+  counter drops {
+  }
+
+  chain out {
+    type filter hook output priority 0; policy accept;
+    meta skuid "opentruffle" ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept
+    meta skuid "opentruffle" ip6 daddr { ::1, fc00::/7, fe80::/10 } accept
+    meta skuid "opentruffle" counter name "drops" drop
+  }
+}

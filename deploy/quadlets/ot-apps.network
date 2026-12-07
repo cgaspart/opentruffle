@@ -1,0 +1,15 @@
+# Podman network for app containers (spec §2.2, §4.9). Each app serves MCP on
+# :8080 inside this network; nothing on it is ever published to the host.
+# Containers join it with Network=ot-apps.network (Quadlet) or
+# `--network ot-apps` (the apps runtime's PodmanRunner).
+
+[Unit]
+Description=opentruffle app container network
+
+[Network]
+NetworkName=ot-apps
+Driver=bridge
+Subnet=10.89.0.0/24
+Gateway=10.89.0.1
+IPv6=false
+Label=io.opentruffle.network=ot-apps

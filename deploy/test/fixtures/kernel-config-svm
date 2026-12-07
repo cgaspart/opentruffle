@@ -1,0 +1,10 @@
+#
+# Automatically generated file; DO NOT EDIT.
+# Linux/x86 7.0.0 Kernel Configuration
+#
+CONFIG_DRM_AMDGPU=m
+CONFIG_DRM_AMDGPU_USERPTR=y
+CONFIG_HSA_AMD=y
+CONFIG_HSA_AMD_SVM=y
+CONFIG_HSA_AMD_P2P=y
+CONFIG_DEVICE_PRIVATE=y

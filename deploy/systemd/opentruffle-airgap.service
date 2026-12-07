@@ -1,0 +1,25 @@
+# opentruffle air-gap mode (spec §6.3): loads the nftables table that drops all
+# non-local egress from the `opentruffle` UID. Rootless Podman traffic (pasta or
+# slirp4netns) runs under that UID, so app, browser and engine containers are
+# covered too.
+#
+# Core toggles it through polkit (deploy/polkit/50-opentruffle.rules): it writes
+# /var/lib/opentruffle/airgap.on and starts this unit, or stops it and removes the
+# marker. The unit is enabled at install time, so the marker alone decides whether
+# the rules are loaded at boot, before the opentruffle user manager starts.
+
+[Unit]
+Description=opentruffle air-gap mode (nftables per-UID egress drop)
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+After=nftables.service firewalld.service
+Before=systemd-user-sessions.service
+ConditionPathExists=/var/lib/opentruffle/airgap.on
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /opt/opentruffle/current/deploy/nftables/airgap.nft
+ExecStop=-/usr/sbin/nft delete table inet opentruffle_airgap
+
+[Install]
+WantedBy=multi-user.target

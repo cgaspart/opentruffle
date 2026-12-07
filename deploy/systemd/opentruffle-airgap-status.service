@@ -1,0 +1,16 @@
+# Snapshot of the air-gap nftables state for the Verify panel (spec §6.3).
+# Reading nft counters needs CAP_NET_ADMIN, which core does not have, so core
+# starts this oneshot through polkit and then reads
+# /run/opentruffle-airgap/status.json:
+#   {"loaded":true,"packets":12,"bytes":720,"checked_at":1765152000}
+
+[Unit]
+Description=opentruffle air-gap status snapshot
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+
+[Service]
+Type=oneshot
+RuntimeDirectory=opentruffle-airgap
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ExecStart=/opt/opentruffle/current/deploy/lib/airgap.sh status-json /run/opentruffle-airgap/status.json

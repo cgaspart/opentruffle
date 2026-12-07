@@ -1,0 +1,192 @@
+#!/usr/bin/env bats
+# Units: Quadlets, user/root units, polkit, Avahi, profiles and start order
+# (§6.1 steps 10-11), plus air-gap helpers (§6.3).
+
+load helpers
+
+setup() {
+  ot_test_root
+  ot_load_all
+  ot_stub systemctl tailscale
+}
+
+@test "units install puts every file where systemd and Quadlet look for it" {
+  ot_units_install "$DEPLOY_DIR"
+  for f in ot-llm-core.container ot-llm-embed.container ot-gufo.container ot-apps.network; do
+    cmp "$DEPLOY_DIR/quadlets/$f" "$OT_HOME/.config/containers/systemd/$f"
+  done
+  for f in llama-core.env llama-embed.env gufo.env; do
+    cmp "$DEPLOY_DIR/engines/$f" "$OT_HOME/.config/opentruffle/engines/$f"
+  done
+  [ ! -e "$OT_HOME/.config/opentruffle/engines/versions.env" ]
+  cmp "$DEPLOY_DIR/systemd/opentruffle-core.service" "$OT_HOME/.config/systemd/user/opentruffle-core.service"
+  for f in opentruffle-airgap.service opentruffle-airgap-status.service opentruffle-lan-mdns.service \
+    opentruffle-update.service opentruffle-reset@.service; do
+    cmp "$DEPLOY_DIR/systemd/$f" "$OT_SYSTEMD_SYSTEM_DIR/$f"
+  done
+  cmp "$DEPLOY_DIR/polkit/50-opentruffle.rules" "$OT_POLKIT_DIR/50-opentruffle.rules"
+  cmp "$DEPLOY_DIR/systemd/opentruffle.avahi-service" "$OT_AVAHI_SERVICES_DIR/opentruffle.service"
+  [ -x "$OT_BIN_DIR/ot" ]
+  grep -qx 'systemctl daemon-reload' "$STUB_LOG"
+}
+
+@test "units install removes files an older release installed but the new one dropped" {
+  ot_units_install "$DEPLOY_DIR"
+  echo "$OT_HOME/.config/containers/systemd/ot-legacy.container" >>"$OT_HOME/.config/opentruffle/installed-files"
+  touch "$OT_HOME/.config/containers/systemd/ot-legacy.container"
+  touch "$OT_HOME/.config/containers/systemd/user-owned.container"
+  ot_units_install "$DEPLOY_DIR"
+  [ ! -e "$OT_HOME/.config/containers/systemd/ot-legacy.container" ]
+  [ -e "$OT_HOME/.config/containers/systemd/user-owned.container" ]
+  run ! grep -q ot-legacy "$OT_HOME/.config/opentruffle/installed-files"
+}
+
+@test "quadlets shipped by other chunks are installed too" {
+  src="$BATS_TEST_TMPDIR/deploy"
+  cp -R "$DEPLOY_DIR" "$src"
+  printf '[Container]\nContainerName=ot-searxng\nImage=docker.io/searxng/searxng:1\n' >"$src/quadlets/ot-searxng.container"
+  ot_units_install "$src"
+  [ -f "$OT_HOME/.config/containers/systemd/ot-searxng.container" ]
+  ot_unit_has_quadlet ot-searxng
+  run ! ot_unit_has_quadlet ot-browser
+}
+
+@test "profiles: standard and lean run llama.cpp, turbo and max run Gufo" {
+  [ "$(ot_engine_units_for_profile standard | tr '\n' ' ')" = "ot-llm-core ot-llm-embed " ]
+  [ "$(ot_engine_units_for_profile lean | tr '\n' ' ')" = "ot-llm-core ot-llm-embed " ]
+  [ "$(ot_engine_units_for_profile turbo | tr '\n' ' ')" = "ot-gufo ot-llm-embed " ]
+  [ "$(ot_engine_units_for_profile max | tr '\n' ' ')" = "ot-gufo ot-llm-embed " ]
+  run ot_engine_units_for_profile huge
+  [ "$status" -eq 1 ]
+}
+
+@test "profile markers and the Gufo model follow the profile" {
+  ot_dirs_ensure
+  ot_units_install "$DEPLOY_DIR"
+  ot_profile_apply max
+  [ -e "$OT_DATA/engines/ot-llm-core.disabled" ]
+  [ -e "$OT_DATA/engines/ot-gufo.enabled" ]
+  [ "$(ot_env_get "$OT_DATA/engines/ot-gufo.env" OT_GUFO_MODEL)" = qwen3.8-flash-next ]
+  ot_profile_apply turbo
+  [ "$(ot_env_get "$OT_DATA/engines/ot-gufo.env" OT_GUFO_MODEL)" = qwen4-35b-a3b ]
+  ot_profile_apply standard
+  [ ! -e "$OT_DATA/engines/ot-llm-core.disabled" ]
+  [ ! -e "$OT_DATA/engines/ot-gufo.enabled" ]
+  run ot_profile_apply huge
+  [ "$status" -eq 1 ]
+}
+
+@test "start: root helpers, tailscale operator, then user units in order" {
+  ot_dirs_ensure
+  ot_units_install "$DEPLOY_DIR"
+  : >"$STUB_LOG"
+  ot_units_start standard true
+  run stub_calls
+  expected=(
+    "systemctl daemon-reload"
+    "systemctl enable opentruffle-airgap.service"
+    "systemctl enable --now avahi-daemon.service"
+    "systemctl enable opentruffle-lan-mdns.service"
+    "systemctl restart opentruffle-lan-mdns.service"
+    "systemctl enable --now tailscaled.service"
+    "tailscale set --operator=$OT_USER"
+    "systemctl --user -M $OT_USER@ daemon-reload"
+    "systemctl --user -M $OT_USER@ enable --now podman.socket"
+    "systemctl --user -M $OT_USER@ enable opentruffle-core.service"
+    "systemctl --user -M $OT_USER@ start --no-block ot-llm-core.service"
+    "systemctl --user -M $OT_USER@ start --no-block ot-llm-embed.service"
+    "systemctl --user -M $OT_USER@ stop ot-gufo.service"
+    "systemctl --user -M $OT_USER@ restart opentruffle-core.service"
+  )
+  [ "${#lines[@]}" -eq "${#expected[@]}" ]
+  for i in "${!expected[@]}"; do
+    [ "${lines[$i]}" = "${expected[$i]}" ]
+  done
+  [[ "$output" != *ot-searxng* ]] # not shipped in this tree: skipped with a warning
+}
+
+@test "start: air-gap rules are reloaded when the marker exists; --no-lan disables mDNS" {
+  ot_dirs_ensure
+  ot_units_install "$DEPLOY_DIR"
+  touch "$OT_DATA/airgap.on"
+  : >"$STUB_LOG"
+  ot_units_start turbo false
+  grep -qx 'systemctl restart opentruffle-airgap.service' "$STUB_LOG"
+  grep -qx 'systemctl disable --now opentruffle-lan-mdns.service' "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-gufo.service" "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ stop ot-llm-core.service" "$STUB_LOG"
+  run ! grep -q 'avahi-daemon' "$STUB_LOG"
+}
+
+@test "core health wait succeeds when /api/auth/status answers and times out otherwise" {
+  ot_stub curl
+  STUB_BODY_curl='[ "${HEALTH_OK:-0}" = 1 ]; exit $?'
+  export STUB_BODY_curl HEALTH_OK=1
+  ot_wait_core_healthy 5
+  grep -q 'http://127.0.0.1:7300/api/auth/status' "$STUB_LOG"
+  HEALTH_OK=0
+  run ot_wait_core_healthy 1
+  [ "$status" -eq 1 ]
+}
+
+@test "airgap: status JSON from the nft counter" {
+  ot_nft() { cat "$FIXTURES/nft-counter.json"; }
+  run ot_airgap_status_json
+  [ "$(jq -r .loaded <<<"$output")" = true ]
+  [ "$(jq -r .packets <<<"$output")" = 42 ]
+  [ "$(jq -r .bytes <<<"$output")" = 2520 ]
+  [[ "$(jq -r .checked_at <<<"$output")" =~ ^[0-9]{13}$ ]]
+}
+
+@test "airgap: an absent table reports loaded=false" {
+  ot_nft() { echo "Error: No such file or directory" >&2; return 1; }
+  run ot_airgap_status_json
+  [ "$output" = "$(printf '{"loaded":false,"packets":0,"bytes":0,"checked_at":%s}' "$(jq -r .checked_at <<<"$output")")" ]
+}
+
+@test "airgap: status-json entry point writes the file atomically" {
+  ot_stub nft
+  STUB_BODY_nft="cat '$FIXTURES/nft-counter.json'"
+  export STUB_BODY_nft
+  run "$DEPLOY_DIR/lib/airgap.sh" status-json "$BATS_TEST_TMPDIR/status.json"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .packets "$BATS_TEST_TMPDIR/status.json")" = 42 ]
+  [ "$(stat -c %a "$BATS_TEST_TMPDIR/status.json")" = 644 ]
+  run "$DEPLOY_DIR/lib/airgap.sh" bogus
+  [ "$status" -eq 1 ]
+}
+
+@test "airgap on/off: marker, unit and tailscale" {
+  ot_dirs_ensure
+  ot_airgap_on
+  [ -e "$OT_DATA/airgap.on" ]
+  grep -qx 'systemctl start opentruffle-airgap.service' "$STUB_LOG"
+  grep -qx 'tailscale down' "$STUB_LOG"
+  ot_airgap_off
+  [ ! -e "$OT_DATA/airgap.on" ]
+  grep -qx 'systemctl stop opentruffle-airgap.service' "$STUB_LOG"
+}
+
+@test "airgap.nft passes nft --check (needs root, nft and CAP_NET_ADMIN)" {
+  [ "${OT_TEST_SYSTEM:-0}" = 1 ] || skip "set OT_TEST_SYSTEM=1 (container tier) to run"
+  command -v nft >/dev/null || skip "nft not installed"
+  id -u opentruffle >/dev/null 2>&1 || useradd --system opentruffle
+  run nft --check -f "$DEPLOY_DIR/nftables/airgap.nft"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+}
+
+@test "airgap.nft loads, counts and drops egress for the service user only" {
+  [ "${OT_TEST_SYSTEM:-0}" = 1 ] || skip "set OT_TEST_SYSTEM=1 (container tier) to run"
+  command -v nft >/dev/null || skip "nft not installed"
+  id -u opentruffle >/dev/null 2>&1 || useradd --system opentruffle
+  nft -f "$DEPLOY_DIR/nftables/airgap.nft" || skip "cannot load nftables here"
+  # Loading twice is idempotent (declare + delete + define).
+  nft -f "$DEPLOY_DIR/nftables/airgap.nft"
+  [ "$(nft list tables | grep -c opentruffle_airgap)" -eq 1 ]
+  run timeout 3 runuser -u opentruffle -- bash -c 'exec 3<>/dev/tcp/192.0.2.1/443'
+  [ "$status" -ne 0 ]
+  json=$(ot_airgap_status_json)
+  [ "$(jq -r .loaded <<<"$json")" = true ]
+  [ "$(jq -r .packets <<<"$json")" -ge 1 ]
+  nft delete table inet opentruffle_airgap
+}
