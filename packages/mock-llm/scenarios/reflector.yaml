@@ -1,0 +1,21 @@
+# Reflector JSON output (§4.6 Write). Cites every [n:<id>] anchor seen in the window.
+scenarios:
+  - name: reflector-output
+    description: One memory sourced from the node anchors in the reflection window.
+    match:
+      system_contains: reflector
+      response_format: json_schema
+    steps:
+      - json:
+          profile: []
+          memories:
+            - op: create
+              text: The user discussed plans worth remembering during this conversation.
+              tags: [mock]
+              entities: []
+              source_node_ids:
+                $each: '\[n:(\d+)\]'
+                $in: all
+                $template: "{{1|int}}"
+          insights: []
+          corrections: []

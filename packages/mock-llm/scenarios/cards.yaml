@@ -1,0 +1,27 @@
+# Card creation from the Bulletin thread (slot 1, §4.8).
+scenarios:
+  - name: bulletin-card-create
+    description: The Bulletin run creates a Home card.
+    match:
+      slot: 1
+      tool_names_include: home_card_upsert
+      has_tool_result: false
+    steps:
+      - think: Something new is worth surfacing on Home. I will create a card.
+      - tool_call:
+          name: home_card_upsert
+          args:
+            kind: text
+            title: Your usual coffee order
+            body: Oat flat white from Devoción, ready to reorder.
+            data:
+              markdown: "**Oat flat white**, Devoción. Ready to reorder for pickup at 8:30."
+            priority: 60
+            dedupe_key: coffee-order
+  - name: bulletin-card-done
+    description: Finish the Bulletin run after the card was written.
+    match:
+      slot: 1
+      last_tool_name: home_card_upsert
+    steps:
+      - text: Card created.

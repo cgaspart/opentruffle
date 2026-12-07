@@ -1,0 +1,18 @@
+# Compaction summary (§4.5) following the summary template.
+scenarios:
+  - name: compaction-summary
+    description: A summary node body with the required sections.
+    match:
+      system_contains: compaction
+    steps:
+      - text: |-
+          ## Topics
+          - Earlier conversation covering plans, people and open tasks.
+          ## Decisions
+          - None recorded beyond what is listed below.
+          ## Open loops
+          - Follow up on anything still pending from this span.
+          ## People and entities
+          - People and projects mentioned in this span.
+          ## Worth recalling if…
+          - The user returns to these topics; expand this summary with history_expand.

@@ -1,0 +1,7 @@
+# Fallback echo: answers anything no other scenario claims.
+- name: fallback-echo
+  description: Echo the last user message.
+  priority: -1000
+  steps:
+    - think: "The user said: {{last_user}}"
+    - text: "Echo: {{last_user}}"

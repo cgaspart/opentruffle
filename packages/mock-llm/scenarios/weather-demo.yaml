@@ -1,0 +1,21 @@
+# Generic tool-calling exchange used by the inference contract suite (works on real models too).
+scenarios:
+  - name: weather-tool-call
+    description: Ask for the weather with a get_weather tool available.
+    match:
+      last_user_regex: weather
+      tool_names_include: get_weather
+      has_tool_result: false
+    steps:
+      - think: The user wants the weather. I will call get_weather.
+      - tool_call:
+          name: get_weather
+          args:
+            city: Paris
+  - name: weather-answer
+    description: Answer from the get_weather result.
+    match:
+      last_user_regex: weather
+      last_tool_name: get_weather
+    steps:
+      - text: "Here is the weather: {{tool_result}}"
