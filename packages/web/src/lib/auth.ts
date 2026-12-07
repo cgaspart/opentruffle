@@ -1,0 +1,108 @@
+import type { AuthStatus, SessionInfo, Settings } from '@opentruffle/shared';
+import { type QueryClient, queryOptions, useQuery } from '@tanstack/react-query';
+import { api } from './api';
+import { restartEvents } from './events';
+import { qk } from './query';
+import { useStreamStore } from './stores';
+import { credentialToJSON, passkeysSupported, requestOptionsFromJSON } from './webauthn';
+
+export const authStatusQuery = queryOptions({
+  queryKey: qk.authStatus,
+  queryFn: ({ signal }) => api.call('GET /auth/status', { signal }),
+  staleTime: 60_000,
+});
+
+export const useAuthStatus = () => useQuery(authStatusQuery);
+
+export const settingsQuery = queryOptions({
+  queryKey: qk.settings,
+  queryFn: ({ signal }) => api.call('GET /settings', { signal }),
+  staleTime: 5 * 60_000,
+});
+
+export function useSettings() {
+  return useQuery(settingsQuery);
+}
+
+/** "Ask <name>" placeholder and greetings use the onboarding-chosen assistant name. */
+export function useAssistantName(): string {
+  const { data } = useSettings();
+  return (data as Settings | undefined)?.assistant_name?.trim() || 'opentruffle';
+}
+
+async function afterSignIn(qc: QueryClient, session: SessionInfo): Promise<void> {
+  qc.setQueryData<AuthStatus>(qk.authStatus, {
+    setup_complete: true,
+    authenticated: true,
+    device_id: session.device_id,
+  });
+  // Everything cached under the previous (missing) session is suspect.
+  await qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
+  restartEvents();
+}
+
+export async function loginWithPassphrase(qc: QueryClient, passphrase: string, deviceName: string): Promise<void> {
+  const { session } = await api.call('POST /auth/login', {
+    body: { passphrase, ...(deviceName.trim() ? { device_name: deviceName.trim() } : {}) },
+  });
+  await afterSignIn(qc, session);
+}
+
+/** Recovery: a one-time code plus a new passphrase; returns the 10 fresh recovery codes. */
+export async function recoverWithCode(
+  qc: QueryClient,
+  code: string,
+  newPassphrase: string,
+  deviceName: string,
+): Promise<string[]> {
+  const res = await api.call('POST /auth/recovery', {
+    body: {
+      code: code.trim(),
+      new_passphrase: newPassphrase,
+      ...(deviceName.trim() ? { device_name: deviceName.trim() } : {}),
+    },
+  });
+  await afterSignIn(qc, res.session);
+  return res.recovery_codes;
+}
+
+export class PasskeyError extends Error {}
+
+export async function loginWithPasskey(qc: QueryClient, deviceName: string): Promise<void> {
+  if (!passkeysSupported()) throw new PasskeyError('This browser does not support passkeys.');
+  const options = await api.call('POST /auth/passkey/login/options', { body: {} });
+  let cred: Credential | null;
+  try {
+    cred = await navigator.credentials.get({ publicKey: requestOptionsFromJSON(options) });
+  } catch (e) {
+    const name = (e as DOMException)?.name;
+    if (name === 'NotAllowedError' || name === 'AbortError') throw new PasskeyError('Passkey sign-in was cancelled.');
+    throw new PasskeyError('No passkey for this box was found on this device.');
+  }
+  if (!cred) throw new PasskeyError('Passkey sign-in was cancelled.');
+  const res = await api.call('POST /auth/passkey/login/verify', {
+    body: {
+      response: credentialToJSON(cred as PublicKeyCredential),
+      ...(deviceName.trim() ? { device_name: deviceName.trim() } : {}),
+    },
+  });
+  if (!res.verified || !res.session) throw new PasskeyError('That passkey was not accepted.');
+  await afterSignIn(qc, res.session);
+}
+
+export async function logout(qc: QueryClient): Promise<void> {
+  try {
+    await api.call('POST /auth/logout');
+  } finally {
+    qc.clear();
+    useStreamStore.getState().clearAll();
+    qc.setQueryData<AuthStatus>(qk.authStatus, { setup_complete: true, authenticated: false, device_id: null });
+  }
+}
+
+/** Only same-origin in-app paths are accepted as post-login redirects. */
+export function safeRedirect(target: unknown): string {
+  if (typeof target !== 'string' || !target.startsWith('/') || target.startsWith('//')) return '/';
+  if (target.startsWith('/login')) return '/';
+  return target;
+}

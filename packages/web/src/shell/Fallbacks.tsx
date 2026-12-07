@@ -1,0 +1,53 @@
+import { type ErrorComponentProps, Link, useLocation, useRouter } from '@tanstack/react-router';
+import { Button, buttonClass } from '../components/ui/Button';
+import { OrbMark } from '../components/ui/OrbMark';
+import { GradientCanvas } from './GradientCanvas';
+
+function Frame({ title, body, children }: { title: string; body: string; children?: React.ReactNode }) {
+  return (
+    <div className="relative min-h-dvh">
+      <GradientCanvas mood="idle" />
+      <main className="relative z-10 mx-auto flex min-h-dvh max-w-md flex-col items-start justify-center gap-4 px-6">
+        <OrbMark size={44} />
+        <h1 className="font-serif text-[34px] leading-[1.1] tracking-[-0.015em] text-ink">{title}</h1>
+        <p className="text-[15.5px] text-ink-2">{body}</p>
+        <div className="mt-2 flex flex-wrap gap-2">{children}</div>
+      </main>
+    </div>
+  );
+}
+
+export function NotFound() {
+  const loc = useLocation();
+  return (
+    <Frame
+      title="Nothing lives here"
+      body={`There is no screen at ${loc.pathname}. It may not be part of this build yet.`}
+    >
+      <Link to="/convo" className={buttonClass('primary')}>
+        Open Convo
+      </Link>
+    </Frame>
+  );
+}
+
+export function RouteError({ error, reset }: ErrorComponentProps) {
+  const router = useRouter();
+  const message = error instanceof Error ? error.message : 'An unexpected error stopped this screen.';
+  return (
+    <Frame title="This screen hit a problem" body={message}>
+      <Button
+        variant="primary"
+        onClick={() => {
+          reset();
+          void router.invalidate();
+        }}
+      >
+        Try again
+      </Button>
+      <Link to="/convo" className={buttonClass('quiet')}>
+        Open Convo
+      </Link>
+    </Frame>
+  );
+}

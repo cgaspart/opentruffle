@@ -1,0 +1,150 @@
+import type { Approval, ApprovalNodeData, Node } from '@opentruffle/shared';
+import { Check, ShieldCheck, X } from '@phosphor-icons/react';
+import { skipToken, useQuery } from '@tanstack/react-query';
+import { useState } from 'react';
+import { Button } from '../../components/ui/Button';
+import { cx } from '../../components/ui/cx';
+import { useDecideApproval } from '../../lib/convo';
+import { qk } from '../../lib/query';
+import { errorMessage, toast } from '../../lib/toast';
+import { argPairs, humanizeTool, toolApp } from './format';
+
+type Shown = 'pending' | 'approved' | 'rejected' | 'expired' | 'decided';
+
+export function approvalState(node: Node, approval: Approval | undefined): Shown {
+  if (approval) return approval.state;
+  if (node.pending_user_response || node.status === 'pending') return 'pending';
+  return 'decided';
+}
+
+/**
+ * Inline approval (§1.2 C15, §4.3). The approval itself arrives with `approval.created`; after a
+ * reload only the node is known, so the card falls back to the node's text.
+ */
+export function ApprovalInline({ node }: { node: Node }) {
+  const id = (node.data as Partial<ApprovalNodeData> | null)?.approval_id ?? '';
+  const { data: approval } = useQuery<Approval>({ queryKey: qk.approval(id), queryFn: skipToken });
+  const decide = useDecideApproval();
+  const [rejecting, setRejecting] = useState(false);
+  const [note, setNote] = useState('');
+  const state = approvalState(node, approval);
+  const tool = approval?.tool;
+  const pairs = approval ? argPairs(approval.args) : [];
+  const app = tool ? toolApp(tool) : null;
+
+  const submit = (decision: 'approve' | 'reject') =>
+    decide.mutate(
+      { id, decision, ...(decision === 'reject' && note.trim() ? { note: note.trim() } : {}) },
+      { onError: (e) => toast.error('Decision not saved', { body: errorMessage(e) }) },
+    );
+
+  return (
+    <section
+      aria-label="Approval request"
+      data-testid="approval"
+      data-state={state}
+      className={cx(
+        'glass-strong w-full max-w-[560px] rounded-[24px] p-4 sm:p-5',
+        state === 'pending' && 'shadow-[0_0_0_1px_var(--amber),var(--shadow-float)]',
+      )}
+    >
+      <header className="flex items-start gap-3">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+          <ShieldCheck size={19} weight="duotone" />
+        </span>
+        <div className="min-w-0">
+          <h3 className="font-serif text-[19px] leading-snug text-ink">
+            {tool ? `${humanizeTool(tool)}?` : node.content || 'Approve this action?'}
+          </h3>
+          <p className="mt-0.5 text-[13.5px] text-ink-2">
+            {approval?.reason ?? (tool ? null : 'Your assistant is waiting for your decision.')}
+            {app ? <span className="text-ink-3"> Through {app}.</span> : null}
+          </p>
+        </div>
+      </header>
+
+      {pairs.length > 0 ? (
+        <dl className="mt-3 grid grid-cols-[minmax(84px,auto)_1fr] gap-x-4 gap-y-1.5 rounded-[16px] bg-accent-soft/60 px-3.5 py-3 text-[13.5px]">
+          {pairs.map(([k, v]) => (
+            <div key={k} className="contents">
+              <dt className="text-ink-3 capitalize">{k}</dt>
+              <dd className="min-w-0 break-words whitespace-pre-wrap text-ink">{v}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+
+      {approval?.reviewer_verdict ? (
+        <p className="mt-2 text-[12.5px] text-ink-3">Reviewer: {approval.reviewer_verdict.reason}</p>
+      ) : null}
+
+      {state === 'pending' ? (
+        rejecting ? (
+          <form
+            className="mt-4 flex flex-col gap-2 sm:flex-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              submit('reject');
+            }}
+          >
+            <label className="sr-only" htmlFor={`note-${id}`}>
+              Tell it why (optional)
+            </label>
+            <input
+              id={`note-${id}`}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Tell it why (optional)"
+              // biome-ignore lint/a11y/noAutofocus: the field appears in response to pressing Reject
+              autoFocus
+              className="h-10 min-w-0 flex-1 rounded-full border border-line bg-glass-strong px-4 text-ink outline-none focus:border-accent"
+            />
+            <div className="flex gap-2">
+              <Button variant="ghost" onClick={() => setRejecting(false)}>
+                Back
+              </Button>
+              <Button type="submit" variant="stop" loading={decide.isPending} icon={<X size={15} weight="bold" />}>
+                Reject
+              </Button>
+            </div>
+          </form>
+        ) : (
+          <div className="mt-4 flex gap-2">
+            <Button
+              variant="go"
+              loading={decide.isPending && decide.variables?.decision === 'approve'}
+              disabled={decide.isPending}
+              onClick={() => submit('approve')}
+              icon={<Check size={15} weight="bold" />}
+            >
+              Approve
+            </Button>
+            <Button variant="ghost" disabled={decide.isPending} onClick={() => setRejecting(true)}>
+              Reject
+            </Button>
+          </div>
+        )
+      ) : (
+        <p
+          className={cx(
+            'mt-3 inline-flex items-center gap-1.5 text-[13.5px] font-medium',
+            state === 'approved' ? 'text-go' : state === 'rejected' ? 'text-stop' : 'text-ink-3',
+          )}
+        >
+          {state === 'approved' ? (
+            <Check size={14} weight="bold" />
+          ) : state === 'rejected' ? (
+            <X size={14} weight="bold" />
+          ) : null}
+          {state === 'approved'
+            ? 'Approved'
+            : state === 'rejected'
+              ? `Rejected${approval?.note ? `: ${approval.note}` : ''}`
+              : state === 'expired'
+                ? 'Expired without a decision'
+                : 'Decided'}
+        </p>
+      )}
+    </section>
+  );
+}
