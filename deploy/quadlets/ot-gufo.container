@@ -1,0 +1,44 @@
+# opentruffle Gufo engine for the `turbo` (Qwen4-35B-A3B) and `max`
+# (Qwen3.8-Flash-Next) profiles (spec §2.4). Rootless Podman Quadlet for the
+# `opentruffle` user. Port 7303 is published on loopback only: Gufo ignores API
+# keys, so every request goes through core.
+#
+# Starts at boot only when /var/lib/opentruffle/engines/ot-gufo.enabled exists
+# (created by the profile switch); in those profiles ot-llm-core is stopped and
+# Dream weight updates are unavailable.
+
+[Unit]
+Description=opentruffle Gufo engine (profiles turbo/max)
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+ConditionPathExists=/var/lib/opentruffle/engines/ot-gufo.enabled
+
+[Container]
+ContainerName=ot-gufo
+Image=localhost/opentruffle/gufo:current
+Pull=never
+AddDevice=/dev/dri
+AddDevice=/dev/kfd
+GroupAdd=keep-groups
+SecurityLabelDisable=true
+PublishPort=127.0.0.1:7303:7303
+Volume=/var/lib/opentruffle/models:/models:ro
+Volume=/var/lib/opentruffle/cache/gufo:/cache
+Label=io.opentruffle.unit=ot-gufo
+HealthCmd=curl -fsS -o /dev/null http://127.0.0.1:7303/health
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=20m
+Notify=healthy
+Exec=serve --model ${OT_GUFO_MODEL} $OT_GUFO_ARGS
+
+[Service]
+EnvironmentFile=%h/.config/opentruffle/engines/gufo.env
+EnvironmentFile=-/var/lib/opentruffle/engines/ot-gufo.env
+Restart=always
+RestartSec=5
+TimeoutStartSec=30min
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,399 @@
+#!/usr/bin/env bash
+# opentruffle installer and operations tool (spec §6).
+#
+#   curl -fsSLO https://github.com/opentruffle/opentruffle/releases/latest/download/install.sh
+#   sudo bash install.sh            # install or resume
+#   sudo bash install.sh --dry-run  # show every change without making it
+#
+# Idempotent and resumable through /var/lib/opentruffle/.install-state. Run
+# `install.sh --help` for the operations commands (update, backup, reset,
+# airgap, profile, lan-cert, status). Exit code 10 means "reboot, then run
+# install.sh again".
+#
+# Downloaded alone, this file bootstraps: it fetches the signed release,
+# verifies it with the minisign key below (stamped in by the release workflow)
+# and re-executes the installer shipped inside that release.
+
+set -euo pipefail
+
+OT_EMBEDDED_MINISIGN_PUBKEY='@OT_MINISIGN_PUBKEY@'
+
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+  echo "error: bash >= 4.4 is required" >&2
+  exit 1
+fi
+
+OT_SELF=''
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  OT_SELF=$(readlink -f "${BASH_SOURCE[0]}")
+fi
+OT_SRC_DEPLOY=${OT_SELF:+$(dirname "$OT_SELF")}
+
+# ---------------------------------------------------------------------------
+# Bootstrap (install.sh downloaded on its own, or piped into bash)
+# ---------------------------------------------------------------------------
+
+ot_bootstrap() {
+  local version='' pubkey='' dry=0 tarball='' arg
+  local args=("$@")
+  while (($#)); do
+    arg=$1
+    shift
+    case "$arg" in
+      --version) version=${1:?--version needs a value} && shift ;;
+      --version=*) version=${arg#*=} ;;
+      --pubkey) pubkey=${1:?--pubkey needs a value} && shift ;;
+      --pubkey=*) pubkey=${arg#*=} ;;
+      --release-tarball) tarball=${1:?--release-tarball needs a value} && shift ;;
+      --release-tarball=*) tarball=${arg#*=} ;;
+      -n | --dry-run) dry=1 ;;
+    esac
+  done
+  local repo=${OT_GITHUB_REPO:-opentruffle/opentruffle}
+  local opt=${OT_OPT:-/opt/opentruffle}
+  local key=${pubkey:-${OT_MINISIGN_PUBKEY:-$OT_EMBEDDED_MINISIGN_PUBKEY}}
+  [[ -f "$key" ]] && key=$(grep -v '^untrusted comment:' "$key" | head -n 1)
+
+  if [[ $dry == 1 ]]; then
+    echo "opentruffle bootstrap (dry-run): would install curl, minisign, zstd and jq," >&2
+    echo "download opentruffle-${version:-<latest>}-linux-x64.tar.zst from github.com/$repo," >&2
+    echo "verify it with minisign, extract it to $opt/releases/ and run its installer." >&2
+    echo "For a full dry run, run deploy/install.sh from a release or a git checkout." >&2
+    return 0
+  fi
+  [[ "$(id -u)" == 0 ]] || {
+    echo "error: run as root (sudo bash install.sh)" >&2
+    exit 1
+  }
+  if [[ "$key" == @* || -z "$key" ]]; then
+    echo "error: this install.sh has no release signing key; download the published one or pass --pubkey" >&2
+    exit 1
+  fi
+
+  local id=''
+  # shellcheck source=/dev/null
+  id=$(. /etc/os-release && printf '%s' "${ID:-}")
+  case "$id" in
+    ubuntu | debian)
+      DEBIAN_FRONTEND=noninteractive apt-get update -q
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends curl ca-certificates minisign zstd jq
+      ;;
+    fedora) dnf install -y -q curl ca-certificates minisign zstd jq ;;
+    *)
+      echo "error: unsupported distribution '$id'" >&2
+      exit 1
+      ;;
+  esac
+
+  if [[ -z "$version" ]]; then
+    version=$(curl -fsSL --retry 3 "https://api.github.com/repos/$repo/releases/latest" | jq -r '.tag_name // empty')
+    version=${version#v}
+  fi
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || {
+    echo "error: invalid release version '$version'" >&2
+    exit 1
+  }
+
+  local work asset="opentruffle-$version-linux-x64.tar.zst"
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  if [[ -n "$tarball" ]]; then
+    cp -- "$tarball" "$work/$asset"
+    cp -- "$tarball.minisig" "$work/$asset.minisig"
+  else
+    local base="https://github.com/$repo/releases/download/v$version"
+    curl -fL --retry 3 -sS -o "$work/$asset" "$base/$asset"
+    curl -fL --retry 3 -sS -o "$work/$asset.minisig" "$base/$asset.minisig"
+  fi
+  minisign -V -q -P "$key" -m "$work/$asset" -x "$work/$asset.minisig" >/dev/null || {
+    echo "error: signature verification FAILED for $asset" >&2
+    exit 1
+  }
+  install -d -m 0755 "$opt" "$opt/releases"
+  local dest="$opt/releases/$version" tmp
+  tmp=$(mktemp -d "$opt/releases/.extract.XXXXXX")
+  zstd -dc --quiet "$work/$asset" | tar -x --no-same-owner -C "$tmp"
+  [[ "$(tr -d '[:space:]' <"$tmp/VERSION")" == "$version" ]] || {
+    rm -rf "$tmp"
+    echo "error: tarball VERSION mismatch" >&2
+    exit 1
+  }
+  chmod -R go-w "$tmp"
+  chmod 0755 "$tmp"
+  rm -rf "$dest"
+  mv "$tmp" "$dest"
+  echo "release $version verified and extracted; starting its installer" >&2
+  rm -rf "$work"
+  trap - EXIT
+  OT_MINISIGN_PUBKEY=$key exec bash "$dest/deploy/install.sh" "${args[@]}"
+}
+
+if [[ -z "$OT_SRC_DEPLOY" || ! -f "$OT_SRC_DEPLOY/lib/common.sh" ]]; then
+  ot_bootstrap "$@"
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Full installer
+# ---------------------------------------------------------------------------
+
+_ot_lib="$OT_SRC_DEPLOY/lib"
+# shellcheck source=deploy/lib/common.sh
+source "$_ot_lib/common.sh"
+# shellcheck source=deploy/lib/preflight.sh
+source "$_ot_lib/preflight.sh"
+# shellcheck source=deploy/lib/packages.sh
+source "$_ot_lib/packages.sh"
+# shellcheck source=deploy/lib/user.sh
+source "$_ot_lib/user.sh"
+# shellcheck source=deploy/lib/kernel.sh
+source "$_ot_lib/kernel.sh"
+# shellcheck source=deploy/lib/release.sh
+source "$_ot_lib/release.sh"
+# shellcheck source=deploy/lib/config.sh
+source "$_ot_lib/config.sh"
+# shellcheck source=deploy/lib/images.sh
+source "$_ot_lib/images.sh"
+# shellcheck source=deploy/lib/models.sh
+source "$_ot_lib/models.sh"
+# shellcheck source=deploy/lib/units.sh
+source "$_ot_lib/units.sh"
+# shellcheck source=deploy/lib/airgap.sh
+source "$_ot_lib/airgap.sh"
+# shellcheck source=deploy/lib/backup.sh
+source "$_ot_lib/backup.sh"
+# shellcheck source=deploy/lib/update.sh
+source "$_ot_lib/update.sh"
+# shellcheck source=deploy/lib/reset.sh
+source "$_ot_lib/reset.sh"
+# shellcheck source=deploy/lib/steps.sh
+source "$_ot_lib/steps.sh"
+
+ot_env_load "$OT_SRC_DEPLOY/engines/versions.env"
+
+ot_usage() {
+  cat <<'EOF'
+Usage: install.sh [COMMAND] [OPTIONS]
+
+Commands:
+  install                 Install or resume the installation (default; spec §6.1)
+  preflight               Run the hardware and OS checks only
+  status                  Show install progress, versions and unit states
+  update --check          Check GitHub Releases for a newer version
+  update [--version V]    Download, verify and apply a release (with rollback)
+  update --apply-staged   Apply the update core downloaded (opentruffle-update.service)
+  backup                  Snapshot the database, adapters and vault (keeps 7)
+  reset --mode M          Factory reset; M is keep-models or all
+  airgap on|off|status|verify
+                          Air-gap mode: nftables per-UID egress drop (spec §6.3)
+  profile NAME            Switch the engine profile: standard, lean, turbo or max
+  lan-cert                Create or renew the LAN CA and server certificate
+
+Options:
+  -n, --dry-run           Print every change instead of making it
+  -y, --yes               Answer yes to prompts
+      --force             Continue despite failed preflight checks (unsupported)
+  -v, --verbose           Debug output
+      --profile NAME      Engine profile for a new install (default: standard)
+      --keep-iommu        Keep the IOMMU (iommu=pt) instead of amd_iommu=off
+      --no-dream          Skip the Dream checkpoint and smoke test
+      --no-lan            Disable the LAN fallback (opentruffle.local:7443)
+      --version V         Install or update to release V (default: latest)
+      --release-tarball F Use a local release tarball (F.minisig must exist)
+      --pubkey KEY|FILE   minisign public key for release verification
+      --redo STEP[,STEP]  Rerun completed steps (packages, models, doctor, all)
+  -h, --help              Show this help
+
+Exit codes: 0 success, 1 failure, 2 usage error, 10 reboot required.
+EOF
+}
+
+ot_usage_error() {
+  ot_err "$*"
+  ot_usage >&2
+  exit 2
+}
+
+OT_COMMAND=install
+OT_SUBARGS=()
+OT_UPDATE_MODE=apply
+OT_RESET_MODE=''
+OT_PUBKEY_ARG=''
+
+ot_parse_args() {
+  local arg command=''
+  while (($#)); do
+    arg=$1
+    shift
+    case "$arg" in
+      -n | --dry-run) OT_DRY_RUN=1 ;;
+      -y | --yes) OT_ASSUME_YES=1 ;;
+      --force) OT_FORCE=1 ;;
+      -v | --verbose) OT_VERBOSE=1 ;;
+      -h | --help)
+        ot_usage
+        exit 0
+        ;;
+      --profile | --profile=*)
+        if [[ "$arg" == *=* ]]; then OT_PROFILE=${arg#*=}; else OT_PROFILE=${1:-} && shift; fi
+        ot_valid_profile "$OT_PROFILE" || ot_usage_error "invalid profile '$OT_PROFILE'"
+        OT_PROFILE_EXPLICIT=1
+        ;;
+      --keep-iommu) OT_KEEP_IOMMU=1 ;;
+      --no-dream) OT_NO_DREAM=1 ;;
+      --no-lan) OT_NO_LAN=1 ;;
+      --version | --version=*)
+        if [[ "$arg" == *=* ]]; then OT_VERSION_ARG=${arg#*=}; else OT_VERSION_ARG=${1:-} && shift; fi
+        OT_VERSION_ARG=${OT_VERSION_ARG#v}
+        ot_valid_release_version "$OT_VERSION_ARG" || ot_usage_error "invalid version '$OT_VERSION_ARG'"
+        ;;
+      --release-tarball | --release-tarball=* | --tarball | --tarball=*)
+        if [[ "$arg" == *=* ]]; then OT_RELEASE_TARBALL=${arg#*=}; else OT_RELEASE_TARBALL=${1:-} && shift; fi
+        [[ -f "$OT_RELEASE_TARBALL" ]] || ot_usage_error "no such file: $OT_RELEASE_TARBALL"
+        ;;
+      --pubkey | --pubkey=*)
+        if [[ "$arg" == *=* ]]; then OT_PUBKEY_ARG=${arg#*=}; else OT_PUBKEY_ARG=${1:-} && shift; fi
+        ;;
+      --redo | --redo=*)
+        local redo
+        if [[ "$arg" == *=* ]]; then redo=${arg#*=}; else redo=${1:-} && shift; fi
+        OT_REDO+=" ${redo//,/ }"
+        ;;
+      --check) OT_UPDATE_MODE=check ;;
+      --apply-staged) OT_UPDATE_MODE=staged ;;
+      --mode | --mode=*)
+        if [[ "$arg" == *=* ]]; then OT_RESET_MODE=${arg#*=}; else OT_RESET_MODE=${1:-} && shift; fi
+        ;;
+      -*) ot_usage_error "unknown option '$arg'" ;;
+      *)
+        # The first word is the command (options may come before it).
+        if [[ -z "$command" ]]; then command=$arg; else OT_SUBARGS+=("$arg"); fi
+        ;;
+    esac
+  done
+  OT_COMMAND=${command:-install}
+  export OT_DRY_RUN OT_ASSUME_YES OT_FORCE OT_VERBOSE OT_PUBKEY_ARG OT_PROFILE OT_PROFILE_EXPLICIT \
+    OT_KEEP_IOMMU OT_NO_DREAM OT_NO_LAN
+}
+
+ot_cmd_status() {
+  ot_info "release: $(ot_current_version || echo 'not installed')"
+  ot_info "node:    $(ot_node_installed_version || echo 'not installed')"
+  ot_info "profile: $(ot_config_profile)"
+  ot_info "install state ($OT_STATE_FILE):"
+  if [[ -r "$OT_STATE_FILE" ]]; then
+    sed 's/^/  /' "$OT_STATE_FILE" >&2
+  else
+    ot_info "  (none)"
+  fi
+  if id -u "$OT_USER" >/dev/null 2>&1; then
+    systemctl --user -M "${OT_USER}@" list-units --all --no-pager 'opentruffle-*' 'ot-*' >&2 || true
+  fi
+  systemctl list-units --all --no-pager 'opentruffle-*' >&2 || true
+}
+
+ot_cmd_update() {
+  ot_require_root
+  case "$OT_UPDATE_MODE" in
+    check)
+      ot_update_check
+      ;;
+    staged)
+      ot_update_apply_staged
+      ;;
+    apply)
+      local version=$OT_VERSION_ARG tarball
+      if [[ -z "$version" ]]; then
+        if ot_is_dry_run; then
+          version=$(ot_current_version || echo 0.0.0)
+          ot_info "(dry-run: the latest version is resolved from $OT_RELEASE_LATEST_URL)"
+        else
+          version=$(ot_release_latest_version)
+        fi
+      fi
+      ot_pubkey_resolve || ot_is_dry_run || ot_die "no release signing key configured"
+      tarball=$(ot_release_download "$version" "$OT_RELEASE_TARBALL")
+      ot_update_apply "$version" "$tarball"
+      ;;
+  esac
+}
+
+ot_cmd_airgap() {
+  local action=${OT_SUBARGS[0]:-status}
+  case "$action" in
+    on)
+      ot_require_root
+      ot_airgap_on
+      ;;
+    off)
+      ot_require_root
+      ot_airgap_off
+      ;;
+    status) ot_airgap_status_json ;;
+    verify) ot_airgap_verify ;;
+    *) ot_usage_error "airgap expects on, off, status or verify" ;;
+  esac
+}
+
+ot_cmd_profile() {
+  ot_require_root
+  local profile=${OT_SUBARGS[0]:-}
+  ot_valid_profile "$profile" || ot_usage_error "profile expects standard, lean, turbo or max"
+  local dream=1
+  ot_dream_enabled || dream=0
+  ot_config_write "$profile" "$(ot_lan_enabled)" '' 1
+  ot_images_ensure "$OT_OPT/current/release-manifest.json" "$profile"
+  ot_models_pull "$profile" "$dream"
+  ot_models_apply_manifest
+  ot_profile_apply "$profile"
+  local u keep
+  for u in ot-llm-core ot-llm-embed ot-gufo; do
+    keep=0
+    while read -r k; do [[ "$k" == "$u" ]] && keep=1; done < <(ot_engine_units_for_profile "$profile")
+    if [[ $keep == 1 ]]; then
+      ot_user_systemctl restart --no-block "$u.service"
+    else
+      ot_user_systemctl stop "$u.service" || true
+    fi
+  done
+  ot_user_systemctl restart opentruffle-core.service
+  ot_ok "profile $profile active"
+}
+
+ot_main() {
+  ot_parse_args "$@"
+  case "$OT_COMMAND" in
+    install) ot_install_main ;;
+    preflight) ot_preflight ;;
+    status) ot_cmd_status ;;
+    update) ot_cmd_update ;;
+    backup)
+      ot_require_root
+      ot_backup_run
+      ;;
+    reset)
+      ot_require_root
+      [[ -n "$OT_RESET_MODE" ]] || ot_usage_error "reset needs --mode keep-models|all"
+      ot_factory_reset "$OT_RESET_MODE"
+      ;;
+    airgap) ot_cmd_airgap ;;
+    profile) ot_cmd_profile ;;
+    lan-cert)
+      ot_require_root
+      ot_lan_cert_ensure
+      ;;
+    __update-install)
+      ot_require_root
+      ot_update_install_phase "${OT_SUBARGS[@]}"
+      ;;
+    __units-install)
+      ot_require_root
+      ot_units_install "$OT_OPT/current/deploy"
+      ot_profile_apply "${OT_SUBARGS[0]:?profile}"
+      ;;
+    help) ot_usage ;;
+    *) ot_usage_error "unknown command '$OT_COMMAND'" ;;
+  esac
+}
+
+ot_main "$@"

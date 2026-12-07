@@ -1,0 +1,15 @@
+{
+  "nftables": [
+    { "metainfo": { "version": "1.1.5", "release_name": "Commodore Bullmoose #6", "json_schema_version": 1 } },
+    {
+      "counter": {
+        "family": "inet",
+        "name": "drops",
+        "table": "opentruffle_airgap",
+        "handle": 1,
+        "packets": 42,
+        "bytes": 2520
+      }
+    }
+  ]
+}

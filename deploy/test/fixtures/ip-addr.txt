@@ -1,0 +1,7 @@
+2: enp191s0    inet 192.168.1.42/24 brd 192.168.1.255 scope global dynamic noprefixroute enp191s0\       valid_lft 85365sec preferred_lft 85365sec
+3: wlp192s0    inet 10.0.0.17/24 brd 10.0.0.255 scope global dynamic noprefixroute wlp192s0\       valid_lft 85365sec preferred_lft 85365sec
+4: tailscale0    inet 100.101.102.103/32 scope global tailscale0\       valid_lft forever preferred_lft forever
+5: podman0    inet 10.88.0.1/16 brd 10.88.255.255 scope global podman0\       valid_lft forever preferred_lft forever
+6: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\       valid_lft forever preferred_lft forever
+7: enp2s0    inet 203.0.113.9/24 brd 203.0.113.255 scope global enp2s0\       valid_lft forever preferred_lft forever
+8: enp3s0    inet 172.20.5.6/16 brd 172.20.255.255 scope global enp3s0\       valid_lft forever preferred_lft forever

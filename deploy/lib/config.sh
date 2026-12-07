@@ -1,0 +1,324 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034 # globals here are read by the files that source this library
+# opentruffle installer: opentruffle.toml, sealed secrets (systemd-creds), VAPID
+# keys and the LAN local CA (spec §6.1 step 7, §6.2).
+
+: "${OT_LAN_HOSTNAME:=opentruffle.local}"
+: "${OT_CA_DAYS:=3650}"
+# Apple platforms reject TLS server certificates valid for more than 825 days.
+: "${OT_CERT_DAYS:=825}"
+OT_CERT_RENEW_SECONDS=$((30 * 24 * 3600))
+
+# ---------------------------------------------------------------------------
+# opentruffle.toml (schema: OtConfig in packages/shared/src/config.ts)
+# ---------------------------------------------------------------------------
+
+# ot_render_toml PROFILE LAN_ENABLED(true|false) DREAM_ENABLED(true|false|'') UID [TRAINER_IMAGE]
+ot_render_toml() {
+  local profile=$1 lan=$2 dream=$3 uid=$4 trainer=${5:-}
+  cat <<EOF
+# opentruffle configuration (spec §2.3), written by deploy/install.sh.
+# Restart core after editing:
+#   systemctl --user -M opentruffle@ restart opentruffle-core
+profile = "$profile"
+data_dir = "$OT_DATA"
+log_level = "info"
+
+[server]
+host = "127.0.0.1"
+port = $OT_PORT_CORE
+
+[lan]
+enabled = $lan
+port = $OT_PORT_LAN
+hostname = "$OT_LAN_HOSTNAME"
+cert_file = "$OT_TLS_DIR/server.crt"
+key_file = "$OT_TLS_DIR/server.key"
+
+[engines]
+supervisor = "systemd"
+EOF
+  if [[ -n "$dream" || -n "$trainer" ]]; then
+    printf '\n[dream]\n'
+    if [[ -n "$dream" ]]; then
+      printf '# Seeds the Dream settings at first boot only; change them in Settings afterwards.\nenabled = %s\n' "$dream"
+    fi
+    if [[ -n "$trainer" ]]; then
+      printf 'trainer_image = "%s"\n' "$trainer"
+    fi
+  fi
+  cat <<EOF
+
+[podman]
+socket = "/run/user/$uid/podman/podman.sock"
+apps_network = "ot-apps"
+
+[updates]
+# Daily signed-release check; opt-in during onboarding, off in air-gap mode.
+check = false
+channel = "stable"
+EOF
+}
+
+# Set a root-table key (before the first [section]) in TOML text from stdin.
+ot_toml_set_root_key() {
+  local key=$1 value=$2
+  awk -v k="$key" -v v="$value" '
+    BEGIN { done = 0; in_root = 1 }
+    /^[[:space:]]*\[/ {
+      if (in_root && !done) { print k " = " v; done = 1 }
+      in_root = 0
+    }
+    in_root && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { if (!done) { print k " = " v; done = 1 }; next }
+    { print }
+    END { if (!done) print k " = " v }
+  '
+}
+
+ot_config_write() {
+  local profile=$1 lan=$2 dream=$3 explicit_profile=${4:-0} trainer=${5:-}
+  local uid
+  uid=$(ot_user_uid)
+  if [[ -f "$OT_CONFIG_FILE" ]]; then
+    ot_ok "keeping existing $OT_CONFIG_FILE"
+    if [[ "$explicit_profile" == 1 ]]; then
+      local updated
+      updated=$(ot_toml_set_root_key profile "\"$profile\"" <"$OT_CONFIG_FILE")
+      printf '%s\n' "$updated" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
+    fi
+    return 0
+  fi
+  ot_render_toml "$profile" "$lan" "$dream" "$uid" "$trainer" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
+}
+
+# Profile from the existing config (or the default).
+ot_config_profile() {
+  local p=''
+  if [[ -r "$OT_CONFIG_FILE" ]]; then
+    p=$(sed -n '/^\[/q; s/^[[:space:]]*profile[[:space:]]*=[[:space:]]*"\([a-z]*\)".*/\1/p' "$OT_CONFIG_FILE" | head -n 1)
+  fi
+  printf '%s' "${p:-standard}"
+}
+
+# ---------------------------------------------------------------------------
+# Sealed secrets (systemd-creds; TPM2-bound when present)
+# ---------------------------------------------------------------------------
+
+# ot_cred_seal NAME OUT  (secret on stdin). Bound to the service user so its
+# user manager can decrypt it via LoadCredentialEncrypted=.
+ot_cred_seal() {
+  local name=$1 out=$2 secret
+  secret=$(cat)
+  if ot_is_dry_run; then
+    printf '+ systemd-creds encrypt --with-key=auto --uid=%s --name=%s - %s\n' "$OT_USER" "$name" "$out"
+    return 0
+  fi
+  local tmp
+  tmp=$(mktemp "$(dirname "$out")/.cred.XXXXXX")
+  if ! printf '%s' "$secret" | systemd-creds encrypt --with-key=auto --uid="$OT_USER" --name="$name" - "$tmp" 2>/dev/null; then
+    ot_warn "systemd-creds --with-key=auto failed for '$name'; retrying with the host key"
+    printf '%s' "$secret" | systemd-creds encrypt --with-key=host --uid="$OT_USER" --name="$name" - "$tmp" ||
+      {
+        rm -f "$tmp"
+        ot_die "systemd-creds could not seal '$name'"
+      }
+  fi
+  chown "root:$OT_USER" "$tmp"
+  chmod 0640 "$tmp"
+  mv -f "$tmp" "$out"
+}
+
+ot_random_key() { openssl rand -base64 32; }
+
+ot_vault_key_ensure() {
+  local force=${1:-0}
+  if [[ -s "$OT_VAULT_CRED" && "$force" != 1 ]]; then
+    ot_ok "vault key present ($OT_VAULT_CRED)"
+    return 0
+  fi
+  if ot_is_dry_run; then
+    printf '%s' '<32 random bytes>' | ot_cred_seal vault "$OT_VAULT_CRED"
+    return 0
+  fi
+  ot_random_key | ot_cred_seal vault "$OT_VAULT_CRED"
+  ot_ok "vault key sealed to $OT_VAULT_CRED"
+}
+
+# base64url without padding, from stdin (binary).
+ot_b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+# Hex string (stdin) to binary (stdout) without xxd.
+ot_hex_to_bin() {
+  local hex escaped='' i
+  hex=$(tr -d ' :\n')
+  for ((i = 0; i < ${#hex}; i += 2)); do
+    escaped+="\\x${hex:i:2}"
+  done
+  printf '%b' "$escaped"
+}
+
+# Generate a VAPID (P-256) key pair as JSON:
+# {"public_key":"<b64url 65-byte uncompressed point>","private_key":"<b64url 32 bytes>","subject":"..."}
+ot_vapid_generate() {
+  local dir pem text priv pub
+  dir=$(mktemp -d)
+  pem="$dir/vapid.pem"
+  openssl ecparam -name prime256v1 -genkey -noout -out "$pem" 2>/dev/null || {
+    rm -rf "$dir"
+    ot_die "openssl could not generate the VAPID key"
+  }
+  text=$(openssl pkey -in "$pem" -text -noout 2>/dev/null)
+  rm -rf "$dir"
+  priv=$(awk '/^priv:/ {f=1; next} /^pub:/ {f=0} f' <<<"$text" | tr -d ' :\n')
+  pub=$(awk '/^pub:/ {f=1; next} /^[A-Za-z]/ {f=0} f' <<<"$text" | tr -d ' :\n')
+  # OpenSSL may print a leading 00 byte or drop leading zero bytes; normalise to 32 bytes.
+  priv=${priv: -64}
+  while ((${#priv} < 64)); do priv="0$priv"; done
+  [[ ${#pub} == 130 && "$pub" == 04* ]] || ot_die "unexpected VAPID public key format"
+  printf '{"public_key":"%s","private_key":"%s","subject":"mailto:admin@%s"}' \
+    "$(ot_hex_to_bin <<<"$pub" | ot_b64url)" "$(ot_hex_to_bin <<<"$priv" | ot_b64url)" "$OT_LAN_HOSTNAME"
+}
+
+ot_vapid_ensure() {
+  if [[ -s "$OT_VAPID_CRED" ]]; then
+    ot_ok "VAPID keys present ($OT_VAPID_CRED)"
+    return 0
+  fi
+  if ot_is_dry_run; then
+    printf '%s' '<vapid json>' | ot_cred_seal vapid "$OT_VAPID_CRED"
+    return 0
+  fi
+  ot_vapid_generate | ot_cred_seal vapid "$OT_VAPID_CRED"
+  ot_ok "VAPID keys sealed to $OT_VAPID_CRED"
+}
+
+# ---------------------------------------------------------------------------
+# LAN local CA (§6.2 secure-context fallback on :7443)
+# ---------------------------------------------------------------------------
+
+ot_ip_is_private() {
+  local ip=$1 a b
+  [[ "$ip" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+\.[0-9]+$ ]] || return 1
+  a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]}
+  ((a == 10)) && return 0
+  ((a == 172 && b >= 16 && b <= 31)) && return 0
+  ((a == 192 && b == 168)) && return 0
+  return 1
+}
+
+# Interfaces that never carry the LAN address.
+OT_VIRTUAL_IFACE_RE='^(lo|tailscale[0-9]*|podman[0-9]*|cni[0-9-]*|veth.*|docker[0-9]*|br-.*|virbr.*|vnet.*|wg.*|tun.*|tap.*)$'
+
+# Private IPv4 addresses on physical interfaces, sorted and unique.
+ot_lan_ips() {
+  local out
+  if [[ -n "${OT_TEST_IP_ADDR_OUTPUT+x}" ]]; then
+    out=$OT_TEST_IP_ADDR_OUTPUT
+  else
+    out=$(ip -4 -o addr show scope global 2>/dev/null || true)
+  fi
+  local iface cidr ip
+  while read -r _ iface _ cidr _; do
+    [[ -n "$iface" && -n "$cidr" ]] || continue
+    [[ "$iface" =~ $OT_VIRTUAL_IFACE_RE ]] && continue
+    ip=${cidr%%/*}
+    ot_ip_is_private "$ip" && printf '%s\n' "$ip"
+  done <<<"$out" | sort -u -t. -k1,1n -k2,2n -k3,3n -k4,4n
+}
+
+ot_short_hostname() {
+  local h
+  h=${OT_TEST_HOSTNAME:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)}
+  h=${h,,}
+  [[ "$h" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] && printf '%s' "$h"
+}
+
+# subjectAltName list for the LAN server certificate.
+ot_lan_sans() {
+  local sans="DNS:$OT_LAN_HOSTNAME" host ip
+  host=$(ot_short_hostname || true)
+  if [[ -n "$host" && "$host.local" != "$OT_LAN_HOSTNAME" ]]; then
+    sans+=",DNS:$host.local"
+  fi
+  sans+=",DNS:localhost,IP:127.0.0.1"
+  while read -r ip; do
+    [[ -n "$ip" ]] && sans+=",IP:$ip"
+  done < <(ot_lan_ips)
+  printf '%s' "$sans"
+}
+
+# The CA is name-constrained to .local names and private addresses, so a
+# phone that trusts it cannot be served certificates for anything else.
+ot_lan_ca_create() {
+  local host
+  host=$(ot_short_hostname || true)
+  openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$OT_TLS_DIR/ca.key.new" -out "$OT_TLS_DIR/ca.crt.new" -days "$OT_CA_DAYS" \
+    -subj "/O=opentruffle/CN=opentruffle local CA${host:+ ($host)}" \
+    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -addext 'subjectKeyIdentifier=hash' \
+    -addext 'nameConstraints=critical,permitted;DNS:local,permitted;DNS:localhost,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:10.0.0.0/255.0.0.0,permitted;IP:172.16.0.0/255.240.0.0,permitted;IP:192.168.0.0/255.255.0.0' \
+    2>/dev/null || ot_die "openssl could not create the LAN CA"
+  chmod 0600 "$OT_TLS_DIR/ca.key.new"
+  chmod 0644 "$OT_TLS_DIR/ca.crt.new"
+  mv -f "$OT_TLS_DIR/ca.key.new" "$OT_TLS_DIR/ca.key"
+  mv -f "$OT_TLS_DIR/ca.crt.new" "$OT_TLS_DIR/ca.crt"
+}
+
+ot_cert_valid_for() {
+  local cert=$1 seconds=$2
+  [[ -r "$cert" ]] && openssl x509 -in "$cert" -noout -checkend "$seconds" >/dev/null 2>&1
+}
+
+ot_lan_cert_issue() {
+  local sans=$1 dir
+  dir=$(mktemp -d)
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n' \
+    "$sans" >"$dir/ext.cnf"
+  if ! openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$dir/server.key" -out "$dir/server.csr" -subj "/O=opentruffle/CN=$OT_LAN_HOSTNAME" 2>/dev/null ||
+    ! openssl x509 -req -in "$dir/server.csr" -CA "$OT_TLS_DIR/ca.crt" -CAkey "$OT_TLS_DIR/ca.key" \
+      -set_serial "0x$(openssl rand -hex 16)" -days "$OT_CERT_DAYS" -sha256 \
+      -extfile "$dir/ext.cnf" -out "$dir/server.crt" 2>/dev/null; then
+    rm -rf "$dir"
+    ot_die "openssl could not issue the LAN server certificate"
+  fi
+  if [[ "$(id -u)" == 0 ]]; then
+    chown "root:$OT_USER" "$dir/server.key"
+  fi
+  chmod 0640 "$dir/server.key"
+  chmod 0644 "$dir/server.crt"
+  mv -f "$dir/server.key" "$OT_TLS_DIR/server.key"
+  mv -f "$dir/server.crt" "$OT_TLS_DIR/server.crt"
+  printf '%s\n' "$sans" >"$OT_TLS_DIR/server.sans"
+  rm -rf "$dir"
+}
+
+# Ensure the CA and a server certificate covering the current SANs.
+# --if-changed: only reissue when the SANs changed or expiry is near (boot hook).
+ot_lan_cert_ensure() {
+  local sans
+  sans=$(ot_lan_sans)
+  if ot_is_dry_run; then
+    ot_cert_valid_for "$OT_TLS_DIR/ca.crt" "$OT_CERT_RENEW_SECONDS" ||
+      printf '+ openssl: create name-constrained LAN CA %s/ca.{crt,key}\n' "$OT_TLS_DIR"
+    printf '+ openssl: issue %s/server.{crt,key} for %s\n' "$OT_TLS_DIR" "$sans"
+    return 0
+  fi
+  [[ -d "$OT_TLS_DIR" ]] || ot_mkdir "$OT_TLS_DIR" 0750 root "$OT_USER"
+  local ca_new=0
+  if ! ot_cert_valid_for "$OT_TLS_DIR/ca.crt" "$OT_CERT_RENEW_SECONDS" || [[ ! -s "$OT_TLS_DIR/ca.key" ]]; then
+    ot_lan_ca_create
+    ca_new=1
+    ot_ok "LAN CA created ($OT_TLS_DIR/ca.crt); install it on your devices for https://$OT_LAN_HOSTNAME:$OT_PORT_LAN"
+  fi
+  local old_sans=''
+  [[ -r "$OT_TLS_DIR/server.sans" ]] && old_sans=$(<"$OT_TLS_DIR/server.sans")
+  if [[ $ca_new == 0 && "$old_sans" == "$sans" ]] && ot_cert_valid_for "$OT_TLS_DIR/server.crt" "$OT_CERT_RENEW_SECONDS"; then
+    ot_ok "LAN certificate current ($sans)"
+    return 0
+  fi
+  ot_lan_cert_issue "$sans"
+  ot_ok "LAN certificate issued for $sans"
+}

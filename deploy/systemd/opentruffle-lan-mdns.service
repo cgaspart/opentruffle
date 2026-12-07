@@ -1,0 +1,22 @@
+# LAN fallback name (spec §2.2, §6.1 step 10): publishes opentruffle.local for
+# every LAN IPv4 address through Avahi, following address changes, and reissues
+# the LAN server certificate (signed by the local CA) when the address set
+# changes. The DNS-SD record (_https._tcp / _opentruffle._tcp on :7443) is the
+# static Avahi service file /etc/avahi/services/opentruffle.service.
+
+[Unit]
+Description=opentruffle LAN name (opentruffle.local via Avahi)
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Requires=avahi-daemon.service
+After=avahi-daemon.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=-/opt/opentruffle/current/deploy/install.sh lan-cert
+ExecStart=/opt/opentruffle/current/deploy/lib/mdns.sh publish opentruffle.local
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

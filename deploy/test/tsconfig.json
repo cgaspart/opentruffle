@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "../..",
+    "customConditions": ["@opentruffle/source"],
+    "paths": {
+      "@opentruffle/*": ["../../packages/*/src/index.ts"]
+    }
+  },
+  "include": ["*.ts"]
+}

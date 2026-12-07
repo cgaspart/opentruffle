@@ -1,0 +1,37 @@
+// opentruffle polkit rule (spec §6.1 step 10). Installed to
+// /etc/polkit-1/rules.d/50-opentruffle.rules.
+//
+// Lets the unprivileged `opentruffle` user (core runs as it) manage exactly the
+// root helper units it needs, and nothing else:
+//   opentruffle-airgap.service            start/stop/restart  (air-gap toggle, §6.3)
+//   opentruffle-airgap-status.service     start               (Verify panel counters)
+//   opentruffle-lan-mdns.service          start/stop/restart  (LAN fallback toggle)
+//   opentruffle-update.service            start               (apply a staged, signed update, §6.4)
+//   opentruffle-reset@keep-models.service start               (factory reset, §6.4)
+//   opentruffle-reset@all.service         start               (factory reset including models)
+//
+// Written in ES5 because polkit's JavaScript engine (duktape or mozjs) varies
+// between distributions.
+
+polkit.addRule(function (action, subject) {
+  if (action.id !== 'org.freedesktop.systemd1.manage-units') {
+    return polkit.Result.NOT_HANDLED;
+  }
+  if (subject.user !== 'opentruffle') {
+    return polkit.Result.NOT_HANDLED;
+  }
+  var allowed = {
+    'opentruffle-airgap.service': ['start', 'stop', 'restart'],
+    'opentruffle-airgap-status.service': ['start'],
+    'opentruffle-lan-mdns.service': ['start', 'stop', 'restart'],
+    'opentruffle-update.service': ['start'],
+    'opentruffle-reset@keep-models.service': ['start'],
+    'opentruffle-reset@all.service': ['start'],
+  };
+  var unit = action.lookup('unit');
+  var verb = action.lookup('verb');
+  if (Object.prototype.hasOwnProperty.call(allowed, unit) && allowed[unit].indexOf(verb) !== -1) {
+    return polkit.Result.YES;
+  }
+  return polkit.Result.NOT_HANDLED;
+});

@@ -1,0 +1,15 @@
+# Factory reset (spec §6.4, POST /system/factory-reset). Instances:
+#   opentruffle-reset@keep-models.service  wipe /var/lib/opentruffle except models/
+#   opentruffle-reset@all.service          wipe everything including models/
+# Stops the units, wipes the data directory, regenerates the vault key, resets
+# tailscale serve and restarts core into onboarding. Core starts it through
+# polkit (deploy/polkit/50-opentruffle.rules).
+
+[Unit]
+Description=opentruffle factory reset (%i)
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+
+[Service]
+Type=oneshot
+ExecStart=/opt/opentruffle/current/deploy/install.sh reset --mode %i --yes
+TimeoutStartSec=30min

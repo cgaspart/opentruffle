@@ -1,0 +1,43 @@
+# opentruffle embeddings: llama-server --embedding serving harrier-oss-v1-0.6b
+# (spec §2.4). Rootless Podman Quadlet for the `opentruffle` user. Port 7302 is
+# published on loopback only. deploy/test/engine-flags.test.ts checks every flag
+# against EMBED_ENGINE_DEFAULTS in packages/shared/src/config.ts.
+
+[Unit]
+Description=opentruffle embedding server (llama-server, Vulkan)
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+ConditionPathExists=!/var/lib/opentruffle/engines/ot-llm-embed.disabled
+
+[Container]
+ContainerName=ot-llm-embed
+Image=localhost/opentruffle/llama-vulkan:current
+Pull=never
+AddDevice=/dev/dri
+GroupAdd=keep-groups
+SecurityLabelDisable=true
+PublishPort=127.0.0.1:7302:7302
+Volume=/var/lib/opentruffle/models:/models:ro
+Label=io.opentruffle.unit=ot-llm-embed
+HealthCmd=curl -fsS -o /dev/null http://127.0.0.1:7302/health
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=5m
+Notify=healthy
+Exec=--host 0.0.0.0 --port 7302 --alias embed \
+  -m ${OT_EMBED_MODEL} \
+  --embedding --pooling ${OT_EMBED_POOLING} \
+  -ngl 999 -fa on \
+  -c ${OT_EMBED_CTX} -np ${OT_EMBED_PARALLEL} \
+  -b ${OT_EMBED_BATCH} -ub ${OT_EMBED_UBATCH}
+
+[Service]
+EnvironmentFile=%h/.config/opentruffle/engines/llama-embed.env
+EnvironmentFile=-/var/lib/opentruffle/engines/ot-llm-embed.env
+Restart=always
+RestartSec=5
+TimeoutStartSec=10min
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
