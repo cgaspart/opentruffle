@@ -1,3 +1,4 @@
+import type { MeetingMode } from '@opentruffle/shared';
 import {
   Brain,
   CalendarPlus,
@@ -6,6 +7,7 @@ import {
   type Icon,
   LightbulbFilament,
   MagnifyingGlass,
+  Monitor,
   Notepad,
 } from '@phosphor-icons/react';
 import { useQueryClient } from '@tanstack/react-query';
@@ -15,7 +17,8 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { Spinner } from '../components/ui/Spinner';
 import { api } from '../lib/api';
 import { useCreateSideThread } from '../lib/convo';
-import { writePref } from '../lib/drafts';
+import { displayAudioSupported, useMeetingStore } from '../lib/meeting';
+import { isTouchPrimary } from '../lib/platform';
 import { qk } from '../lib/query';
 import { useUiStore } from '../lib/stores';
 import { errorMessage, toast } from '../lib/toast';
@@ -26,8 +29,6 @@ export interface QuickItem {
   icon: Icon;
   run: () => void | Promise<void>;
 }
-
-export const ACTIVE_MEETING_PREF = 'meeting.active';
 
 /**
  * The `+` quick menu (§5.2), standing in for the desktop tray: Create memory, Create schedule,
@@ -61,6 +62,18 @@ export function QuickMenu({ open, onClose, lead }: { open: boolean; onClose: () 
     };
   }, [open, onClose]);
 
+  // Online meetings record a shared tab's audio, which only desktop browsers offer.
+  const onlineMeetings = displayAudioSupported() && !isTouchPrimary();
+
+  /** Starts capture inside the click (tab sharing needs it), then opens the meeting's thread. */
+  const startMeeting = async (mode: MeetingMode) => {
+    const m = await useMeetingStore.getState().start(mode);
+    await qc.invalidateQueries({ queryKey: qk.threads });
+    if (m.thread_id !== null) {
+      void navigate({ to: '/convo/$threadId', params: { threadId: String(m.thread_id) } });
+    }
+  };
+
   const items: QuickItem[] = [
     ...(lead ?? []),
     { id: 'memory', label: 'Create memory', icon: Brain, run: () => setMemory(true) },
@@ -75,15 +88,18 @@ export function QuickMenu({ open, onClose, lead }: { open: boolean; onClose: () 
       id: 'meeting',
       label: 'Start meeting notes',
       icon: Notepad,
-      run: async () => {
-        const m = await api.call('POST /meetings', { body: { mode: 'in_person' } });
-        writePref(ACTIVE_MEETING_PREF, { id: m.id, thread_id: m.thread_id, started_at: m.started_at, autostart: true });
-        await qc.invalidateQueries({ queryKey: qk.threads });
-        if (m.thread_id !== null) {
-          void navigate({ to: '/convo/$threadId', params: { threadId: String(m.thread_id) } });
-        }
-      },
+      run: () => startMeeting('in_person'),
     },
+    ...(onlineMeetings
+      ? [
+          {
+            id: 'meeting-online',
+            label: 'Start online meeting notes',
+            icon: Monitor,
+            run: () => startMeeting('online'),
+          } satisfies QuickItem,
+        ]
+      : []),
     {
       id: 'side',
       label: 'New side chat',

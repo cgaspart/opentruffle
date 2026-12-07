@@ -1,7 +1,8 @@
 import type { AuthStatus, SessionInfo, Settings } from '@opentruffle/shared';
 import { type QueryClient, queryOptions, useQuery } from '@tanstack/react-query';
 import { api } from './api';
-import { restartEvents } from './events';
+import { forgetEventCursor, restartEvents } from './events';
+import { useMeetingStore } from './meeting';
 import { qk } from './query';
 import { useStreamStore } from './stores';
 import { credentialToJSON, passkeysSupported, requestOptionsFromJSON } from './webauthn';
@@ -94,6 +95,8 @@ export async function logout(qc: QueryClient): Promise<void> {
   try {
     await api.call('POST /auth/logout');
   } finally {
+    forgetEventCursor();
+    useMeetingStore.getState().discard();
     qc.clear();
     useStreamStore.getState().clearAll();
     qc.setQueryData<AuthStatus>(qk.authStatus, { setup_complete: true, authenticated: false, device_id: null });

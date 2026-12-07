@@ -141,8 +141,15 @@ export interface EventStreamOptions {
   since?: number;
   onEvent: (e: BusEvent) => void;
   onStatus?: (s: StreamStatus) => void;
+  /**
+   * Called every time the stream opens. `reconnect` is false for the first open of this stream
+   * object; `resumed` is true when the connection carried a `Last-Event-ID` (replay expected).
+   */
+  onOpen?: (info: { reconnect: boolean; resumed: boolean }) => void;
   /** Called after a reconnect re-opens the stream (not on the first open). */
   onReconnect?: () => void;
+  /** The persisted-event cursor advanced (to save it for the next cold start). */
+  onSeq?: (seq: number) => void;
   /** Backoff schedule in ms; the last value repeats. Jitter of ±20% is applied. */
   backoff?: readonly number[];
   random?: () => number;
@@ -194,6 +201,7 @@ export function createEventStream(o: EventStreamOptions): EventStream {
       // below the cursor was already delivered.
       if (seq <= lastSeq) return;
       lastSeq = seq;
+      o.onSeq?.(seq);
     }
     let payload: unknown;
     try {
@@ -232,7 +240,8 @@ export function createEventStream(o: EventStreamOptions): EventStream {
     const myCtrl = ctrl;
     setStatus(opened ? 'reconnecting' : 'connecting');
     const headers: Record<string, string> = { accept: 'text/event-stream' };
-    if (lastSeq >= 0) headers['last-event-id'] = String(lastSeq);
+    const resumed = lastSeq >= 0;
+    if (resumed) headers['last-event-id'] = String(lastSeq);
     let res: Response;
     try {
       res = await doFetch(`${o.baseUrl ?? ''}${API_PREFIX}/events`, {
@@ -259,6 +268,7 @@ export function createEventStream(o: EventStreamOptions): EventStream {
     opened = true;
     attempt = 0;
     setStatus('open');
+    o.onOpen?.({ reconnect: wasOpened, resumed });
     if (wasOpened) o.onReconnect?.();
     const parser = new SseParser(handle);
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();

@@ -4,7 +4,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { IconButton } from '../../components/ui/Button';
 import { useNode, useRenameThread, useThreads } from '../../lib/convo';
-import { threadTitle } from '../../lib/convo-cache';
+import { threadTitle, unreadTotal } from '../../lib/convo-cache';
 import { useUiStore } from '../../lib/stores';
 import { errorMessage, toast } from '../../lib/toast';
 
@@ -18,9 +18,7 @@ export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
-  const unreadElsewhere = (threads ?? [])
-    .filter((t) => t.id !== threadId && !t.hidden)
-    .reduce((n, t) => n + t.unread_count, 0);
+  const unreadElsewhere = unreadTotal(threads, threadId);
   const title = thread ? threadTitle(thread) : threadId === 0 ? 'Main' : '…';
   const canRename = !!thread && thread.kind !== 'main';
   const { data: parent } = useNode(thread?.parent_node_id ?? null);

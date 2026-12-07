@@ -1,6 +1,7 @@
 import type { MessageNodeData, Node } from '@opentruffle/shared';
 import {
   ArrowBendUpLeft,
+  ArrowClockwise,
   CaretDown,
   ChatsCircle,
   Copy,
@@ -270,6 +271,41 @@ export function PendingRow() {
   return (
     <div className="flex h-8 items-center" data-testid="pending">
       <Dots />
+    </div>
+  );
+}
+
+const RUN_STATUS_TEXT: Record<Extract<Row, { kind: 'run_status' }>['status'], string> = {
+  error: 'This reply failed.',
+  timeout: 'This reply took too long and was stopped.',
+  fence_lost: 'The engine restarted before answering. It will retry once.',
+  interrupted: 'Stopped before replying.',
+};
+
+/** A run that ended without a reply of its own: say so, and offer to ask again. */
+export function RunStatusRow({
+  row,
+  onRetry,
+}: {
+  row: Extract<Row, { kind: 'run_status' }>;
+  onRetry?: (() => void) | undefined;
+}) {
+  const failed = row.status === 'error' || row.status === 'timeout';
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-testid="run-status" data-status={row.status}>
+      <p className={cx('text-[13.5px]', failed ? 'text-stop' : 'text-ink-3')}>
+        {RUN_STATUS_TEXT[row.status]}
+        {failed && row.error ? <span className="text-ink-3"> {row.error}</span> : null}
+      </p>
+      {failed && onRetry ? (
+        <button
+          type="button"
+          onClick={onRetry}
+          className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[13px] font-medium text-accent hover:bg-accent-soft"
+        >
+          <ArrowClockwise size={13} weight="bold" /> Try again
+        </button>
+      ) : null}
     </div>
   );
 }

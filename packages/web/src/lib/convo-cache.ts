@@ -89,16 +89,35 @@ export function upsertThread(list: Thread[] | undefined, thread: Thread): Thread
   return next;
 }
 
-/** Sidebar order: Main first, then by most recent activity. Hidden system threads are excluded. */
+/**
+ * Bulletin and System threads hold proactive and maintenance output (C3). They are not `hidden`
+ * in the database, but the person never opens them, so they never count as conversations.
+ */
+export const isPersonThread = (t: Pick<Thread, 'kind'>): boolean => t.kind !== 'bulletin' && t.kind !== 'system';
+
+/** Sidebar order: Main first, then by most recent activity. System threads are excluded. */
 export function sortThreads(list: readonly Thread[]): Thread[] {
   return list
-    .filter((t) => t.kind !== 'bulletin' && t.kind !== 'system')
+    .filter(isPersonThread)
     .slice()
     .sort((a, b) => {
       if (a.kind === 'main') return -1;
       if (b.kind === 'main') return 1;
       return b.updated_at - a.updated_at;
     });
+}
+
+/**
+ * Unread replies across the conversations the drawer lists (not hidden, not system threads),
+ * optionally leaving one out. Drives the app badge and the header's "unread elsewhere" dot.
+ */
+export function unreadTotal(list: readonly Thread[] | undefined, exceptId?: number): number {
+  let n = 0;
+  for (const t of list ?? []) {
+    if (t.hidden || !isPersonThread(t) || t.id === exceptId) continue;
+    n += t.unread_count;
+  }
+  return n;
 }
 
 export function threadTitle(t: Pick<Thread, 'id' | 'kind' | 'title'>): string {

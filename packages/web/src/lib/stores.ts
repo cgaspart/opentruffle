@@ -57,20 +57,47 @@ export const isActiveRun = (r: ThreadRun | undefined): boolean => !!r && ACTIVE_
 
 interface RunState {
   byThread: Record<number, ThreadRun>;
+  /** Run ids whose terminal `run.status` has been seen (bounded, oldest dropped first). */
+  finished: readonly string[];
   setRun(threadId: number, run: ThreadRun): void;
+  /**
+   * `POST /threads/:id/messages` answered with `run_id`. Mark it queued unless the stream got
+   * there first: the run is already known, it already finished (a run that fails at once can
+   * report its terminal status before the POST response arrives), or another run is active.
+   */
+  noteQueued(threadId: number, runId: string): void;
   /** Seed from `Thread.running` when no event has been seen for the thread. */
   seed(threadId: number, running: boolean): void;
 }
 
+const MAX_FINISHED = 200;
+const TERMINAL: readonly RunStatus[] = ['ok', 'error', 'interrupted', 'timeout', 'fence_lost'];
+export const isTerminalRunStatus = (s: RunStatus): boolean => TERMINAL.includes(s);
+
 export const useRunStore = create<RunState>((set) => ({
   byThread: {},
+  finished: [],
   setRun: (threadId, run) =>
     set((s) => {
+      const finished =
+        isTerminalRunStatus(run.status) && run.runId !== '' && !s.finished.includes(run.runId)
+          ? [...s.finished.slice(-(MAX_FINISHED - 1)), run.runId]
+          : s.finished;
       const cur = s.byThread[threadId];
       // A finished earlier run must not clobber a newer active one (queue mode starts the next
-      // run right after the previous one ends; events can interleave).
-      if (cur && cur.runId !== run.runId && isActiveRun(cur) && !isActiveRun(run)) return s;
-      return { byThread: { ...s.byThread, [threadId]: run } };
+      // run right after the previous one ends; events can interleave). A seeded entry
+      // (`runId === ''`, from `Thread.running`) is only a placeholder: any real run replaces it.
+      if (cur && cur.runId !== '' && cur.runId !== run.runId && isActiveRun(cur) && !isActiveRun(run)) {
+        return finished === s.finished ? s : { finished };
+      }
+      return { byThread: { ...s.byThread, [threadId]: run }, finished };
+    }),
+  noteQueued: (threadId, runId) =>
+    set((s) => {
+      const cur = s.byThread[threadId];
+      if (s.finished.includes(runId)) return s;
+      if (cur && (cur.runId === runId || isActiveRun(cur))) return s;
+      return { byThread: { ...s.byThread, [threadId]: { runId, status: 'queued', error: null } } };
     }),
   seed: (threadId, running) =>
     set((s) => {

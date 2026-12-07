@@ -1,17 +1,21 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { OrbMark } from '../../components/ui/OrbMark';
-import { isApiError } from '../../lib/api';
+import { api, isApiError } from '../../lib/api';
 import { useAssistantName, useSettings } from '../../lib/auth';
-import { useInterrupt, useMarkRead, useNodes, useThread, useThreads } from '../../lib/convo';
+import { useInterrupt, useMarkRead, useNodes, useSendMessage, useThread, useThreads } from '../../lib/convo';
 import { latestReadableId } from '../../lib/convo-cache';
+import { qk } from '../../lib/query';
+import { unlockAudio } from '../../lib/speech';
 import { isActiveRun, useRunStore, useUiStore } from '../../lib/stores';
 import { errorMessage, toast } from '../../lib/toast';
 import { BottomBarFrame } from '../../shell/BottomBar';
+import { SpeakingBar, useAutoSpeak } from './AutoSpeak';
 import { Composer } from './Composer';
-import { buildRows } from './grouping';
-import { MeetingBar } from './MeetingBar';
-import { MessageList } from './MessageList';
+import { buildRows, FAILED_RUN_STATUSES, type FailedRun, type FailedRunStatus, isVisibleNode } from './grouping';
+import { MeetingSlot } from './MeetingBar';
+import { type JumpTarget, MessageList } from './MessageList';
 import { useConvoUi } from './store';
 import { ThreadDrawer } from './ThreadDrawer';
 import { ThreadHeader } from './ThreadHeader';
@@ -46,6 +50,7 @@ function EmptyThread({ kind }: { kind: string | undefined }) {
 /** Convo (§5.3): one thread with its header, the message list and the composer. */
 export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?: number | undefined }) {
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const thread = useThread(threadId);
   const threadsQ = useThreads();
   const nodesQ = useNodes(threadId);
@@ -72,10 +77,89 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
     void navigate({ to: '.', search: {}, replace: true });
   }, [jumpNode, threadId, jumpTo, navigate]);
 
-  const rows = useMemo(
-    () => buildRows(nodesQ.nodes, { pending: runActive && run?.status !== 'interaction_required' }),
-    [nodesQ.nodes, runActive, run?.status],
+  const failedRun = useMemo<FailedRun | null>(
+    () =>
+      run && run.runId !== '' && FAILED_RUN_STATUSES.includes(run.status)
+        ? { runId: run.runId, status: run.status as FailedRunStatus, error: run.error }
+        : null,
+    [run],
   );
+  const rows = useMemo(
+    () => buildRows(nodesQ.nodes, { pending: runActive && run?.status !== 'interaction_required', failedRun }),
+    [nodesQ.nodes, runActive, run?.status, failedRun],
+  );
+
+  // "Try again" after a failed run: ask the last question again, as it was asked.
+  const send = useSendMessage(threadId);
+  const lastAsk = useMemo(() => {
+    for (let i = nodesQ.nodes.length - 1; i >= 0; i--) {
+      const n = nodesQ.nodes[i]!;
+      if (n.role === 'user' && n.kind === 'message') return n;
+    }
+    return null;
+  }, [nodesQ.nodes]);
+  const onRetry = useMemo(() => {
+    if (!lastAsk || !failedRun) return undefined;
+    return () => {
+      unlockAudio();
+      send.mutate(
+        {
+          text: lastAsk.content,
+          attachmentIds: (lastAsk.attachments ?? []).map((a) => a.id),
+          ...(lastAsk.reply_to ? { replyTo: lastAsk.reply_to } : {}),
+        },
+        { onError: (e) => toast.error('Message not sent', { body: errorMessage(e) }) },
+      );
+    };
+  }, [lastAsk, failedRun, send.mutate]);
+
+  useAutoSpeak(threadId);
+
+  // Resolve a jump before paging: the node may sit in another thread, be gone, or have no row
+  // of its own (internal context), in which case the nearest row is shown instead.
+  const [target, setTarget] = useState<JumpTarget | null>(null);
+  const nodesRef = useRef(nodesQ.nodes);
+  nodesRef.current = nodesQ.nodes;
+  useEffect(() => {
+    if (!jump) {
+      setTarget(null);
+      return;
+    }
+    const local = nodesRef.current.find((n) => n.id === jump.nodeId);
+    if (local) {
+      setTarget({ nodeId: jump.nodeId, seq: jump.seq, exact: isVisibleNode(local) });
+      return;
+    }
+    let cancelled = false;
+    qc.fetchQuery({
+      queryKey: qk.node(jump.nodeId),
+      queryFn: async ({ signal }) => (await api.call('GET /nodes/:id', { params: { id: jump.nodeId }, signal })).node,
+      staleTime: 60_000,
+    }).then(
+      (node) => {
+        if (cancelled) return;
+        if (node.thread_id !== threadId) {
+          clearJump();
+          void navigate({
+            to: '/convo/$threadId',
+            params: { threadId: String(node.thread_id) },
+            search: { node: node.id },
+          });
+          return;
+        }
+        setTarget({ nodeId: jump.nodeId, seq: jump.seq, exact: isVisibleNode(node) });
+      },
+      (e: unknown) => {
+        if (cancelled) return;
+        if (isApiError(e, 404)) toast.info('That message is no longer in this conversation');
+        else toast.error('Could not open that message', { body: errorMessage(e) });
+        clearJump();
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [jump, threadId, qc, navigate, clearJump]);
 
   const activeRunId = useMemo(() => {
     if (!runActive) return null;
@@ -97,10 +181,6 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
     const t = setTimeout(() => markRead.mutate({ id: threadId, nodeId: latest }), 500);
     return () => clearTimeout(t);
   }, [thread, latest, atBottom, threadId, markRead.mutate]);
-
-  const loadOlder = useCallback(() => {
-    if (nodesQ.hasNextPage && !nodesQ.isFetchingNextPage) void nodesQ.fetchNextPage();
-  }, [nodesQ.hasNextPage, nodesQ.isFetchingNextPage, nodesQ.fetchNextPage]);
 
   const onJump = useCallback((nodeId: number) => jumpTo(threadId, nodeId), [jumpTo, threadId]);
   const onJumpDone = useCallback(() => clearJump(), [clearJump]);
@@ -147,17 +227,27 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
           runActive={runActive}
           hasMore={!!nodesQ.hasNextPage}
           loadingOlder={nodesQ.isFetchingNextPage}
-          loadOlder={loadOlder}
-          jump={jump}
+          ready={nodesQ.isSuccess}
+          oldestLoadedId={nodesQ.nodes[0]?.id ?? null}
+          loadOlder={nodesQ.loadOlder}
+          jump={target}
           onJumpDone={onJumpDone}
           onJump={onJump}
           topInset={96}
           bottomInset={bottomInset}
           onAtBottomChange={setAtBottom}
+          onRetry={onRetry}
           empty={nodesQ.isLoading ? null : <EmptyThread kind={thread?.kind} />}
         />
       )}
-      <BottomBarFrame above={thread?.kind === 'meeting' ? <MeetingBar threadId={threadId} /> : null}>
+      <BottomBarFrame
+        above={
+          <>
+            <MeetingSlot threadId={threadId} />
+            <SpeakingBar />
+          </>
+        }
+      >
         <MeasuredComposer onHeight={(h) => setBottomInset(h + 16)}>
           <Composer
             threadId={threadId}

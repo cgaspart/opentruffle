@@ -2,10 +2,12 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Outlet, useMatches } from '@tanstack/react-router';
 import { useEffect } from 'react';
 import { useThreads } from '../lib/convo';
+import { unreadTotal } from '../lib/convo-cache';
 import { startEvents } from '../lib/events';
 import { startPresence } from '../lib/presence';
 import { setBadge } from '../lib/push';
 import { useMood, useUiStore } from '../lib/stores';
+import { MeetingSlot } from '../views/convo/MeetingBar';
 import { SearchOverlay } from '../views/convo/SearchOverlay';
 import { AskBar, BottomBarFrame } from './BottomBar';
 import { GradientCanvas } from './GradientCanvas';
@@ -26,7 +28,7 @@ export function AppShell() {
 
   useEffect(() => {
     if (!threads) return;
-    setBadge(threads.filter((t) => !t.hidden).reduce((n, t) => n + t.unread_count, 0));
+    setBadge(unreadTotal(threads));
   }, [threads]);
 
   useEffect(() => {
@@ -49,7 +51,7 @@ export function AppShell() {
         <Outlet />
       </div>
       {ownBottomBar ? null : (
-        <BottomBarFrame>
+        <BottomBarFrame above={<MeetingSlot threadId={null} />}>
           <AskBar />
         </BottomBarFrame>
       )}

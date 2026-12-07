@@ -5,8 +5,17 @@ import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { Spinner } from '../../components/ui/Spinner';
 import { prefersReducedMotion } from '../../lib/platform';
 import { toast } from '../../lib/toast';
-import { type Row, rowKeyOfNode } from './grouping';
-import { AssistantTurn, ContextRow, EventRow, PendingRow, SeparatorRow, SummaryRow, UserMessage } from './Message';
+import { nearestRowIndex, type Row, rowKeyOfNode } from './grouping';
+import {
+  AssistantTurn,
+  ContextRow,
+  EventRow,
+  PendingRow,
+  RunStatusRow,
+  SeparatorRow,
+  SummaryRow,
+  UserMessage,
+} from './Message';
 
 const ESTIMATES: Record<Row['kind'], number> = {
   separator: 36,
@@ -16,10 +25,20 @@ const ESTIMATES: Record<Row['kind'], number> = {
   event: 32,
   context: 90,
   pending: 44,
+  run_status: 36,
 };
 
 const BOTTOM_SLACK = 96;
 const LOAD_OLDER_AT = 600;
+/** Pages of up to 200 nodes fetched while looking for a jump target before giving up. */
+export const MAX_JUMP_PAGES = 15;
+
+/** A resolved jump: `exact` when the node renders as (part of) a row, else the nearest row. */
+export interface JumpTarget {
+  nodeId: number;
+  seq: number;
+  exact: boolean;
+}
 
 export interface MessageListProps {
   rows: Row[];
@@ -27,14 +46,19 @@ export interface MessageListProps {
   runActive: boolean;
   hasMore: boolean;
   loadingOlder: boolean;
-  loadOlder: () => void;
+  /** The first page has loaded (jumps wait for it). */
+  ready: boolean;
+  /** Oldest loaded node id (including nodes that have no row). */
+  oldestLoadedId: number | null;
+  loadOlder: (deep?: boolean) => void;
   /** Node to scroll to and flash; `seq` re-triggers for the same node. */
-  jump: { nodeId: number; seq: number } | null;
+  jump: JumpTarget | null;
   onJumpDone: () => void;
   onJump: (nodeId: number) => void;
   topInset: number;
   bottomInset: number;
   onAtBottomChange?: (atBottom: boolean) => void;
+  onRetry?: (() => void) | undefined;
   empty?: ReactNode;
 }
 
@@ -49,6 +73,8 @@ export function MessageList({
   runActive,
   hasMore,
   loadingOlder,
+  ready,
+  oldestLoadedId,
   loadOlder,
   jump,
   onJumpDone,
@@ -56,6 +82,7 @@ export function MessageList({
   topInset,
   bottomInset,
   onAtBottomChange,
+  onRetry,
   empty,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -128,18 +155,36 @@ export function MessageList({
     return () => cancelAnimationFrame(id);
   }, [totalSize, scrollToEnd]);
 
-  // Jump to a node: load older pages until it exists, then centre and flash it.
+  // Jump to a node: page back (in large pages, a bounded number of times) until the loaded range
+  // covers it, then centre and flash its row. Nodes without a row of their own (internal
+  // context, system notes) land on the nearest row; nodes inside a collapsed trace flash their
+  // turn.
+  const jumpPages = useRef({ seq: -1, pages: 0 });
   useEffect(() => {
-    if (!jump) return;
-    const idx = rowKeyOfNode(rows, jump.nodeId);
+    if (!jump || !ready) return;
+    if (jumpPages.current.seq !== jump.seq) jumpPages.current = { seq: jump.seq, pages: 0 };
+    let idx = jump.exact ? rowKeyOfNode(rows, jump.nodeId) : -1;
     if (idx < 0) {
-      if (hasMore) {
-        if (!loadingOlder) loadOlder();
-      } else if (rows.length > 0) {
+      const covered = !hasMore || (oldestLoadedId !== null && oldestLoadedId <= jump.nodeId);
+      if (!covered) {
+        if (loadingOlder) return;
+        if (jumpPages.current.pages >= MAX_JUMP_PAGES) {
+          toast.info('That message is too far back to open here', {
+            body: 'Search with a more specific phrase, or scroll up to it.',
+          });
+          onJumpDone();
+          return;
+        }
+        jumpPages.current.pages += 1;
+        loadOlder(true);
+        return;
+      }
+      idx = nearestRowIndex(rows, jump.nodeId);
+      if (idx < 0) {
         toast.info('That message is no longer in this conversation');
         onJumpDone();
+        return;
       }
-      return;
     }
     atBottom.current = false;
     setShowLatest(true);
@@ -147,7 +192,11 @@ export function MessageList({
     let tries = 0;
     let raf = 0;
     const flash = () => {
-      const el = scrollRef.current?.querySelector<HTMLElement>(`[data-node-id="${jump.nodeId}"]`);
+      const root = scrollRef.current;
+      const el =
+        (jump.exact ? root?.querySelector<HTMLElement>(`[data-node-id="${jump.nodeId}"]`) : null) ??
+        root?.querySelector<HTMLElement>(`[data-index="${idx}"] > *`) ??
+        null;
       if (!el && tries++ < 30) {
         raf = requestAnimationFrame(flash);
         return;
@@ -163,7 +212,7 @@ export function MessageList({
     };
     raf = requestAnimationFrame(flash);
     return () => cancelAnimationFrame(raf);
-  }, [jump, rows, hasMore, loadingOlder, loadOlder, onJumpDone, virtualizer]);
+  }, [jump, ready, rows, hasMore, oldestLoadedId, loadingOlder, loadOlder, onJumpDone, virtualizer]);
 
   const items = virtualizer.getVirtualItems();
 
@@ -207,7 +256,7 @@ export function MessageList({
                   className="absolute inset-x-4 sm:inset-x-6"
                   style={{ transform: `translateY(${vi.start}px)` }}
                 >
-                  {renderRow(row, row.kind === 'assistant' && runActive && row.runId === activeRunId, onJump)}
+                  {renderRow(row, row.kind === 'assistant' && runActive && row.runId === activeRunId, onJump, onRetry)}
                 </div>
               );
             })}
@@ -237,7 +286,12 @@ export function MessageList({
   );
 }
 
-function renderRow(row: Row, active: boolean, onJump: (id: number) => void): ReactNode {
+function renderRow(
+  row: Row,
+  active: boolean,
+  onJump: (id: number) => void,
+  onRetry: (() => void) | undefined,
+): ReactNode {
   switch (row.kind) {
     case 'separator':
       return <SeparatorRow ts={row.ts} />;
@@ -253,5 +307,7 @@ function renderRow(row: Row, active: boolean, onJump: (id: number) => void): Rea
       return <ContextRow node={row.node} />;
     case 'pending':
       return <PendingRow />;
+    case 'run_status':
+      return <RunStatusRow row={row} onRetry={onRetry} />;
   }
 }

@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import { cx } from '../../components/ui/cx';
 import { api } from '../../lib/api';
 import { useNode } from '../../lib/convo';
+import { isHttpUrl, isLocalImageSrc } from '../../lib/markdown';
 import { formatBytes, formatSeparator } from '../../lib/time';
 
 /** "Sources" chip with a popover of quoted citations (§1.2 C6). */
@@ -89,7 +90,7 @@ export function SourcesChip({ citations }: { citations: Citation[] }) {
                     >
                       {body}
                     </button>
-                  ) : c.uri && /^https?:/.test(c.uri) ? (
+                  ) : c.uri && isHttpUrl(c.uri) ? (
                     <a
                       href={c.uri}
                       target="_blank"
@@ -111,23 +112,24 @@ export function SourcesChip({ citations }: { citations: Citation[] }) {
   );
 }
 
+/**
+ * Link preview card (C14). Previews come from fetched pages, so they are untrusted: only http(s)
+ * targets become links, and the preview image is shown only when the box stored it as an
+ * attachment. A third-party image URL is never loaded (that would reach the open internet from
+ * the browser without a click, around the box's air-gap and zero-telemetry promises).
+ */
 export function LinkCard({ preview }: { preview: LinkPreview }) {
+  const href = isHttpUrl(preview.url) ? preview.url : null;
   let host = preview.site_name ?? '';
   try {
-    host ||= new URL(preview.url).hostname.replace(/^www\./, '');
+    host ||= href ? new URL(href).hostname.replace(/^www\./, '') : '';
   } catch {
     // keep site_name
   }
-  return (
-    <a
-      href={preview.url}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="glass group flex max-w-[460px] overflow-hidden rounded-[20px] transition-transform hover:-translate-y-px"
-    >
-      {preview.image_url ? (
-        <img src={preview.image_url} alt="" loading="lazy" className="w-28 shrink-0 object-cover sm:w-36" />
-      ) : null}
+  const image = preview.image_url && isLocalImageSrc(preview.image_url) ? preview.image_url : null;
+  const body = (
+    <>
+      {image ? <img src={image} alt="" loading="lazy" className="w-28 shrink-0 object-cover sm:w-36" /> : null}
       <span className="min-w-0 flex-1 p-3.5">
         <span className="flex items-center gap-1.5 text-[12px] text-ink-3">
           <LinkSimple size={13} /> {host}
@@ -139,7 +141,23 @@ export function LinkCard({ preview }: { preview: LinkPreview }) {
           <span className="mt-0.5 line-clamp-2 block text-[13px] text-ink-2">{preview.description}</span>
         ) : null}
       </span>
+    </>
+  );
+  const cls = 'glass group flex max-w-[460px] overflow-hidden rounded-[20px]';
+  return href ? (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={cx(cls, 'transition-transform hover:-translate-y-px')}
+      data-testid="link-card"
+    >
+      {body}
     </a>
+  ) : (
+    <div className={cls} data-testid="link-card">
+      {body}
+    </div>
   );
 }
 

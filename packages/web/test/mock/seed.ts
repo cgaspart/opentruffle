@@ -214,6 +214,16 @@ export function seed(now: number): SeedState {
     created_at: now - 20 * DAY + 4000,
   });
 
+  // Proactive output in the Bulletin: never opened or marked read by the person (C3).
+  add({
+    thread_id: -1,
+    run_id: 'run_seed_bulletin',
+    role: 'assistant',
+    kind: 'message',
+    content: 'Morning digest: two new emails from Ada about the launch.',
+    created_at: now - 2 * HOUR,
+  });
+
   const last = (tid: number) => [...nodes].reverse().find((n) => n.thread_id === tid);
   const thread = (t: Partial<Thread> & Pick<Thread, 'id' | 'kind' | 'title'>): Omit<Thread, 'unread_count'> => ({
     parent_thread_id: null,
@@ -231,8 +241,9 @@ export function seed(now: number): SeedState {
 
   const threads = new Map<number, Omit<Thread, 'unread_count'>>([
     [0, thread({ id: 0, kind: 'main', title: 'Main', slot_hint: 0 })],
-    [-1, thread({ id: -1, kind: 'bulletin', title: 'Bulletin', hidden: true })],
-    [-2, thread({ id: -2, kind: 'system', title: 'System', hidden: true })],
+    // As seeded by 0001_init.sql: the system threads are not `hidden`, but the person never sees them.
+    [-1, thread({ id: -1, kind: 'bulletin', title: 'Bulletin', last_read_node_id: null })],
+    [-2, thread({ id: -2, kind: 'system', title: 'System' })],
     [
       1,
       thread({

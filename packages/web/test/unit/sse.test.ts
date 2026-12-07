@@ -137,6 +137,38 @@ describe('createEventStream', () => {
     expect(s.status).toBe('closed');
   });
 
+  it('reports every open (first one too) and each advance of the persisted cursor', async () => {
+    const f = scriptedFetch();
+    const timers: (() => void)[] = [];
+    const opens: { reconnect: boolean; resumed: boolean }[] = [];
+    const seqs: number[] = [];
+    const s = createEventStream({
+      fetch: f.fetch,
+      since: 41,
+      onEvent: () => {},
+      onOpen: (i) => opens.push(i),
+      onSeq: (n) => seqs.push(n),
+      setTimeout: (fn) => timers.push(fn),
+      clearTimeout: () => {},
+      random: () => 0.5,
+    });
+    s.start();
+    await tick();
+    expect(f.calls[0]!.headers['last-event-id']).toBe('41');
+    expect(opens).toEqual([{ reconnect: false, resumed: true }]);
+    f.write(frame(42, 'node.created', { node: node({ id: 1 }) }));
+    f.write(frame(42, 'node.delta', { node_id: 1, run_id: 'r', channel: 'text', delta: 'x' }));
+    f.write(frame(43, 'node.created', { node: node({ id: 2 }) }));
+    await tick();
+    expect(seqs).toEqual([42, 43]);
+    f.close();
+    await tick();
+    timers.shift()!();
+    await tick();
+    expect(opens[1]).toEqual({ reconnect: true, resumed: true });
+    s.stop();
+  });
+
   it('stops on 401 and can be restarted', async () => {
     const f = scriptedFetch();
     f.setStatus(401);

@@ -5,6 +5,7 @@ import { IconButton } from '../../components/ui/Button';
 import { Waveform } from '../../components/ui/Waveform';
 import { api } from '../../lib/api';
 import { useSettings } from '../../lib/auth';
+import { stopSpeaking, unlockAudio } from '../../lib/speech';
 import { useUiStore } from '../../lib/stores';
 import { formatDuration } from '../../lib/time';
 import { errorMessage, toast } from '../../lib/toast';
@@ -27,6 +28,8 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
   const pressAt = useRef(0);
   const mode = useRef<'tap' | 'hold'>('tap');
   const releasedEarly = useRef(false);
+  /** Bumped by cancel and unmount; a start that resolves under an old generation is discarded. */
+  const generation = useRef(0);
   const setListening = useUiStore((s) => s.setListening);
   const { data: settings } = useSettings();
   const deviceId = settings?.audio.mic_device_id ?? null;
@@ -34,7 +37,9 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
   useEffect(() => setListening(phase === 'recording'), [phase, setListening]);
   useEffect(
     () => () => {
+      generation.current += 1;
       rec.current?.cancel();
+      rec.current = null;
       setListening(false);
     },
     [setListening],
@@ -66,6 +71,7 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
   }, [onTranscript]);
 
   const cancel = useCallback(() => {
+    generation.current += 1;
     rec.current?.cancel();
     rec.current = null;
     setPhase('idle');
@@ -76,12 +82,23 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
     if (phase !== 'idle') return;
     setPhase('starting');
     releasedEarly.current = false;
+    const gen = ++generation.current;
+    // Replies being read aloud would end up in the transcript.
+    stopSpeaking();
+    unlockAudio();
     try {
-      rec.current = await startRecording({ deviceId });
+      const r = await startRecording({ deviceId });
+      if (gen !== generation.current) {
+        // Cancelled, or the composer unmounted, while the mic was starting.
+        r.cancel();
+        return;
+      }
+      rec.current = r;
       setPhase('recording');
       // The finger lifted while the mic was starting: treat it as a tap.
       if (releasedEarly.current) mode.current = 'tap';
     } catch (e) {
+      if (gen !== generation.current) return;
       setPhase('idle');
       toast.error(e instanceof MicError && e.reason === 'denied' ? 'Microphone blocked' : 'Microphone unavailable', {
         body: errorMessage(e),

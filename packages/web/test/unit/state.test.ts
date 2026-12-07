@@ -1,11 +1,14 @@
 import type { Approval, BusEvent } from '@opentruffle/shared';
 import { QueryClient } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { NodesData } from '../../src/lib/convo-cache.ts';
+import { applySendResult } from '../../src/lib/convo.ts';
+import { type NodesData, unreadTotal } from '../../src/lib/convo-cache.ts';
 import { clearDraft, loadDraft, readPref, saveDraft, writePref } from '../../src/lib/drafts.ts';
+import { CURSOR_MAX_AGE_MS, createCursorWriter, loadCursor } from '../../src/lib/event-cursor.ts';
 import { applyEvent, streamingNodeIds } from '../../src/lib/events.ts';
 import { qk } from '../../src/lib/query.ts';
-import { isActiveRun, useRunStore, useStreamStore } from '../../src/lib/stores.ts';
+import { isActiveRun, useRunStore, useStreamStore, useUiStore } from '../../src/lib/stores.ts';
+import { useToastStore } from '../../src/lib/toast.ts';
 import { node, thread } from './helpers.ts';
 
 class MemoryStorage {
@@ -65,7 +68,9 @@ describe('applyEvent', () => {
   beforeEach(() => {
     qc = new QueryClient();
     useStreamStore.getState().clearAll();
-    useRunStore.setState({ byThread: {} });
+    useRunStore.setState({ byThread: {}, finished: [] });
+    useUiStore.setState({ viewingThreadId: null });
+    useToastStore.setState({ toasts: [] });
   });
 
   const seedNodes = (...ids: number[]): NodesData => ({
@@ -98,6 +103,24 @@ describe('applyEvent', () => {
     expect(useRunStore.getState().byThread[0]).toMatchObject({ status: 'error', error: 'x' });
   });
 
+  it('lets the first real run event replace a seeded placeholder', () => {
+    // A page load during a run seeds `{ runId: '', running }` from Thread.running.
+    useRunStore.getState().seed(0, true);
+    applyEvent(qc, ev('run.status', { run_id: 'r1', thread_id: 0, trigger: 'user', status: 'error', error: 'boom' }));
+    expect(useRunStore.getState().byThread[0]).toMatchObject({ runId: 'r1', status: 'error', error: 'boom' });
+  });
+
+  it('toasts a failed run only when it is in another thread', () => {
+    useUiStore.setState({ viewingThreadId: 0 });
+    applyEvent(qc, ev('run.status', { run_id: 'r1', thread_id: 0, trigger: 'user', status: 'error', error: 'x' }));
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+    applyEvent(qc, ev('run.status', { run_id: 'r2', thread_id: 3, trigger: 'user', status: 'timeout' }));
+    applyEvent(qc, ev('run.status', { run_id: 'r3', thread_id: -1, trigger: 'proactive', status: 'error' }));
+    const toasts = useToastStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toMatchObject({ title: 'A reply took too long', link: '/convo/3', tone: 'error' });
+  });
+
   it('upserts threads and caches approvals', () => {
     qc.setQueryData(qk.threads, [thread({ id: 1 })]);
     applyEvent(qc, ev('thread.updated', { thread: thread({ id: 1, unread_count: 3 }) }));
@@ -124,5 +147,98 @@ describe('applyEvent', () => {
     } as unknown as Approval;
     applyEvent(qc, ev('approval.created', { approval }));
     expect(qc.getQueryData<Approval>(qk.approval('apr_1'))?.state).toBe('pending');
+  });
+});
+
+describe('run store: send response vs stream ordering', () => {
+  beforeEach(() => useRunStore.setState({ byThread: {}, finished: [] }));
+
+  it('marks a new run queued when the POST answers first', () => {
+    useRunStore.getState().noteQueued(0, 'r1');
+    expect(useRunStore.getState().byThread[0]).toMatchObject({ runId: 'r1', status: 'queued' });
+    useRunStore.getState().setRun(0, { runId: 'r1', status: 'running', error: null });
+    useRunStore.getState().setRun(0, { runId: 'r1', status: 'ok', error: null });
+    expect(isActiveRun(useRunStore.getState().byThread[0])).toBe(false);
+  });
+
+  it('does not resurrect a run whose terminal status arrived before the POST response', () => {
+    useRunStore.getState().setRun(0, { runId: 'r1', status: 'running', error: null });
+    useRunStore.getState().setRun(0, { runId: 'r1', status: 'error', error: 'engine down' });
+    useRunStore.getState().noteQueued(0, 'r1');
+    expect(useRunStore.getState().byThread[0]).toMatchObject({ runId: 'r1', status: 'error' });
+    // Even when another thread's event made it the only record.
+    useRunStore.setState({ byThread: {} });
+    useRunStore.getState().noteQueued(0, 'r1');
+    expect(useRunStore.getState().byThread[0]).toBeUndefined();
+  });
+
+  it('leaves an active run alone (steer and queue answer with the running run)', () => {
+    useRunStore.getState().setRun(0, { runId: 'r1', status: 'running', error: null });
+    useRunStore.getState().noteQueued(0, 'r2');
+    expect(useRunStore.getState().byThread[0]).toMatchObject({ runId: 'r1', status: 'running' });
+  });
+});
+
+describe('applySendResult', () => {
+  const sent = node({ id: 500, content: 'from the Ask bar' });
+
+  it('does not create a thread cache that would hide the history', async () => {
+    const qc = new QueryClient();
+    const fetchNode = vi.fn(async () => sent);
+    await applySendResult(qc, 0, { node_id: 500, run_id: 'r9' }, fetchNode);
+    expect(qc.getQueryData(qk.nodes(0))).toBeUndefined();
+    expect(fetchNode).not.toHaveBeenCalled();
+  });
+
+  it('patches the sent message into a loaded thread', async () => {
+    const qc = new QueryClient();
+    qc.setQueryData<NodesData>(qk.nodes(0), {
+      pages: [{ nodes: [node({ id: 499 })], has_more: true }],
+      pageParams: [null],
+    });
+    await applySendResult(qc, 0, { node_id: 500, run_id: 'r9' }, async () => sent);
+    const data = qc.getQueryData<NodesData>(qk.nodes(0))!;
+    expect(data.pages[0]!.nodes.map((n) => n.id)).toEqual([499, 500]);
+    expect(data.pages[0]!.has_more).toBe(true);
+  });
+});
+
+describe('event cursor', () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal('localStorage', new MemoryStorage());
+  });
+
+  it('saves throttled, flushes, and ignores stale or malformed cursors', () => {
+    let now = 1_000_000;
+    const w = createCursorWriter(() => now);
+    w.note(5);
+    expect(loadCursor(now)).toBe(5);
+    now += 100;
+    w.note(6);
+    expect(loadCursor(now)).toBe(5);
+    w.flush();
+    expect(loadCursor(now)).toBe(6);
+    expect(loadCursor(now + CURSOR_MAX_AGE_MS + 1)).toBeUndefined();
+    localStorage.setItem('ot.events.cursor', '{"seq":"x"}');
+    expect(loadCursor(now)).toBeUndefined();
+    w.note(9);
+    w.reset();
+    expect(loadCursor(now)).toBeUndefined();
+  });
+});
+
+describe('unreadTotal', () => {
+  it('counts only conversations the drawer lists', () => {
+    const list = [
+      thread({ id: 0, kind: 'main', unread_count: 1 }),
+      thread({ id: -1, kind: 'bulletin', unread_count: 7 }),
+      thread({ id: -2, kind: 'system', unread_count: 3 }),
+      thread({ id: 1, unread_count: 2 }),
+      thread({ id: 2, unread_count: 4, hidden: true }),
+    ];
+    expect(unreadTotal(list)).toBe(3);
+    expect(unreadTotal(list, 1)).toBe(1);
+    expect(unreadTotal(undefined)).toBe(0);
   });
 });

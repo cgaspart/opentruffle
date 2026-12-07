@@ -1,15 +1,20 @@
 import type { Approval, ApprovalDecision, Node, SendMode, Thread } from '@opentruffle/shared';
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useMemo } from 'react';
+import { type QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useMemo } from 'react';
 import { api } from './api';
 import { flattenNodes, type NodesData, type NodesPage, sortThreads, upsertNode, upsertThread } from './convo-cache';
 import { qk } from './query';
-import { isActiveRun, useRunStore, useStreamStore } from './stores';
+import { useRunStore, useStreamStore } from './stores';
 
 /** Hooks over the Convo routes (§3.4 Convo). Shared with Home's card mini-threads. */
 
 export const MAIN_THREAD_ID = 0;
 export const NODES_PAGE_SIZE = 50;
+/** The route's maximum `limit`; used while paging back to a jump target. */
+export const NODES_PAGE_MAX = 200;
+
+/** Size of the next older page per thread (`loadOlder({ deep })` raises it while jumping). */
+const olderPageLimit = new Map<number, number>();
 
 export function useThreads() {
   return useQuery({
@@ -39,7 +44,10 @@ export function useNodes(threadId: number) {
     queryFn: async ({ pageParam, signal }): Promise<NodesPage> => {
       const res = await api.call('GET /threads/:id/nodes', {
         params: { id: threadId },
-        query: { limit: NODES_PAGE_SIZE, ...(pageParam !== null ? { before: pageParam } : {}) },
+        query: {
+          limit: pageParam === null ? NODES_PAGE_SIZE : (olderPageLimit.get(threadId) ?? NODES_PAGE_SIZE),
+          ...(pageParam !== null ? { before: pageParam } : {}),
+        },
         signal,
       });
       // The fetched snapshot already contains whatever was streamed so far.
@@ -50,7 +58,17 @@ export function useNodes(threadId: number) {
     staleTime: Number.POSITIVE_INFINITY,
   });
   const nodes = useMemo(() => flattenNodes(q.data as NodesData | undefined), [q.data]);
-  return { ...q, nodes };
+  const { hasNextPage, isFetchingNextPage, fetchNextPage } = q;
+  /** Fetch the next older page; `deep` uses the largest page the route allows (jumps). */
+  const loadOlder = useCallback(
+    (deep = false) => {
+      if (!hasNextPage || isFetchingNextPage) return;
+      olderPageLimit.set(threadId, deep ? NODES_PAGE_MAX : NODES_PAGE_SIZE);
+      void fetchNextPage();
+    },
+    [threadId, hasNextPage, isFetchingNextPage, fetchNextPage],
+  );
+  return { ...q, nodes, loadOlder };
 }
 
 /** A single node, from any loaded thread cache or `GET /nodes/:id`. */
@@ -98,21 +116,31 @@ export function useSendMessage(threadId: number) {
       });
       return res;
     },
-    onSuccess: async (res) => {
-      const runs = useRunStore.getState();
-      if (!isActiveRun(runs.byThread[threadId])) {
-        runs.setRun(threadId, { runId: res.run_id, status: 'queued', error: null });
-      }
-      // SSE normally delivers node.created first; fetch anyway so the message shows even if the
-      // stream is reconnecting.
-      try {
-        const { node } = await api.call('GET /nodes/:id', { params: { id: res.node_id } });
-        qc.setQueryData<NodesData>(qk.nodes(threadId), (d) => upsertNode(d, node));
-      } catch {
-        // the SSE copy will arrive
-      }
-    },
+    onSuccess: (res) => applySendResult(qc, threadId, res),
   });
+}
+
+/**
+ * After `POST /threads/:id/messages`: record the run as queued (unless the stream already
+ * reported it) and make sure the sent message shows even if the stream is reconnecting. The
+ * node is only patched into a thread cache that is already loaded: creating one here would hold
+ * just this message with `has_more: false` and, with `staleTime: Infinity`, hide the thread's
+ * history when Convo opens (the Ask bar sends into Main from other screens).
+ */
+export async function applySendResult(
+  qc: QueryClient,
+  threadId: number,
+  res: { node_id: number; run_id: string },
+  fetchNode: (id: number) => Promise<Node> = async (id) => (await api.call('GET /nodes/:id', { params: { id } })).node,
+): Promise<void> {
+  useRunStore.getState().noteQueued(threadId, res.run_id);
+  if (!qc.getQueryData(qk.nodes(threadId))) return;
+  try {
+    const node = await fetchNode(res.node_id);
+    qc.setQueryData<NodesData>(qk.nodes(threadId), (d) => (d ? upsertNode(d, node) : d));
+  } catch {
+    // the SSE copy will arrive
+  }
 }
 
 export function useInterrupt(threadId: number) {

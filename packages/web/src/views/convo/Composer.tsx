@@ -10,6 +10,7 @@ import { useAssistantName } from '../../lib/auth';
 import { useNode, useSendMessage } from '../../lib/convo';
 import { clearDraft, loadDraft, readPref, saveDraft, writePref } from '../../lib/drafts';
 import { isTouchPrimary } from '../../lib/platform';
+import { unlockAudio } from '../../lib/speech';
 import { useUiStore } from '../../lib/stores';
 import { formatBytes } from '../../lib/time';
 import { errorMessage, toast } from '../../lib/toast';
@@ -154,6 +155,8 @@ export function Composer({
     const body = (override?.text ?? text).trim();
     if (!override && !canSend) return;
     if (!body && ready.length === 0) return;
+    // A tap on send is the gesture iOS needs before an auto-spoken reply can play.
+    unlockAudio();
     const voice = override?.voice ?? viaVoice;
     send.mutate(
       { text: body, attachmentIds: ready, mode, voice, ...(replyTo ? { replyTo } : {}) },

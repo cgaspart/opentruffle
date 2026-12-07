@@ -18,8 +18,11 @@ export function approvalState(node: Node, approval: Approval | undefined): Shown
 }
 
 /**
- * Inline approval (§1.2 C15, §4.3). The approval itself arrives with `approval.created`; after a
- * reload only the node is known, so the card falls back to the node's text.
+ * Inline approval (§1.2 C15, §4.3). The approval itself (tool, arguments, reason, reviewer
+ * verdict) arrives only with `approval.created` / `approval.decided`: the contract has no
+ * `GET /approvals/:id`. A cold start replays those events from the saved stream cursor, but when
+ * the details are still unknown the card never offers Approve. Approving something whose
+ * arguments the person cannot see would defeat the point of asking; rejecting is always safe.
  */
 export function ApprovalInline({ node }: { node: Node }) {
   const id = (node.data as Partial<ApprovalNodeData> | null)?.approval_id ?? '';
@@ -31,6 +34,7 @@ export function ApprovalInline({ node }: { node: Node }) {
   const tool = approval?.tool;
   const pairs = approval ? argPairs(approval.args) : [];
   const app = tool ? toolApp(tool) : null;
+  const blind = !approval;
 
   const submit = (decision: 'approve' | 'reject') =>
     decide.mutate(
@@ -54,12 +58,14 @@ export function ApprovalInline({ node }: { node: Node }) {
         </span>
         <div className="min-w-0">
           <h3 className="font-serif text-[19px] leading-snug text-ink">
-            {tool ? `${humanizeTool(tool)}?` : node.content || 'Approve this action?'}
+            {tool ? `${humanizeTool(tool)}?` : 'Your assistant is asking for approval'}
           </h3>
-          <p className="mt-0.5 text-[13.5px] text-ink-2">
-            {approval?.reason ?? (tool ? null : 'Your assistant is waiting for your decision.')}
-            {app ? <span className="text-ink-3"> Through {app}.</span> : null}
-          </p>
+          {blind ? null : (
+            <p className="mt-0.5 text-[13.5px] text-ink-2">
+              {approval.reason}
+              {app ? <span className="text-ink-3"> Through {app}.</span> : null}
+            </p>
+          )}
         </div>
       </header>
 
@@ -72,6 +78,16 @@ export function ApprovalInline({ node }: { node: Node }) {
             </div>
           ))}
         </dl>
+      ) : null}
+
+      {blind && state === 'pending' ? (
+        <div className="mt-3 rounded-[16px] bg-accent-soft/60 px-3.5 py-3 text-[13.5px]" data-testid="approval-blind">
+          {node.content ? <p className="whitespace-pre-wrap break-words text-ink">{node.content}</p> : null}
+          <p className={cx('text-ink-2', node.content && 'mt-2')}>
+            The details of this request (what it would run, and with which arguments) did not load, so it cannot be
+            approved from here. Reject it, or reopen the app while connected to see the full request.
+          </p>
+        </div>
       ) : null}
 
       {approval?.reviewer_verdict ? (
@@ -110,15 +126,17 @@ export function ApprovalInline({ node }: { node: Node }) {
           </form>
         ) : (
           <div className="mt-4 flex gap-2">
-            <Button
-              variant="go"
-              loading={decide.isPending && decide.variables?.decision === 'approve'}
-              disabled={decide.isPending}
-              onClick={() => submit('approve')}
-              icon={<Check size={15} weight="bold" />}
-            >
-              Approve
-            </Button>
+            {blind ? null : (
+              <Button
+                variant="go"
+                loading={decide.isPending && decide.variables?.decision === 'approve'}
+                disabled={decide.isPending}
+                onClick={() => submit('approve')}
+                icon={<Check size={15} weight="bold" />}
+              >
+                Approve
+              </Button>
+            )}
             <Button variant="ghost" disabled={decide.isPending} onClick={() => setRejecting(true)}>
               Reject
             </Button>
@@ -142,7 +160,7 @@ export function ApprovalInline({ node }: { node: Node }) {
               ? `Rejected${approval?.note ? `: ${approval.note}` : ''}`
               : state === 'expired'
                 ? 'Expired without a decision'
-                : 'Decided'}
+                : 'Already decided'}
         </p>
       )}
     </section>
