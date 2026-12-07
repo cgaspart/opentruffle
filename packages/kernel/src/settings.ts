@@ -15,6 +15,8 @@ export interface SettingsOptions {
   db: SqlDb;
   clock?: Clock;
   log?: Logger;
+  /** Values persisted for keys that have no stored row yet (first boot; e.g. settingsSeedFromConfig). */
+  seed?: Partial<Settings>;
 }
 
 /**
@@ -48,6 +50,21 @@ export function createSettings(o: SettingsOptions): SettingsRepo {
   const upsert = db.prepare(
     'INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
   );
+
+  if (o.seed) {
+    const insertIfAbsent = db.prepare(
+      'INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING',
+    );
+    const now = clock.now();
+    for (const [k, v] of Object.entries(o.seed)) {
+      if (v === undefined || !(k in shape)) continue;
+      const key = k as SettingsKey;
+      const value = shape[key].parse(v);
+      if (insertIfAbsent.run(key, JSON.stringify(value), now).changes > 0) {
+        (cache as Record<string, unknown>)[key] = value;
+      }
+    }
+  }
 
   const parseValue = <K extends SettingsKey>(key: K, value: unknown): Settings[K] => {
     if (!(key in shape)) throw new Error(`unknown setting: ${String(key)}`);

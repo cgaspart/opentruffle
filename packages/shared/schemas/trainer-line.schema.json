@@ -1,0 +1,306 @@
+{
+  "$id": "https://opentruffle.dev/schemas/trainer-line.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "progress"
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "generating",
+            "linting",
+            "exporting",
+            "stopping_engines",
+            "teacher",
+            "training",
+            "evals_likelihood",
+            "converting",
+            "evals_generation",
+            "gating",
+            "summarising",
+            "restoring"
+          ]
+        },
+        "pct": {
+          "type": "number"
+        },
+        "line": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "phase",
+        "pct"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "metric"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "number"
+        },
+        "step": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "type",
+        "name",
+        "value"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "eval"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "metric": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "likelihood",
+                "generation",
+                "personalization"
+              ]
+            },
+            "measure": {
+              "type": "string",
+              "enum": [
+                "ppl",
+                "accuracy",
+                "loglik",
+                "generation",
+                "margin"
+              ]
+            },
+            "higher_is_better": {
+              "type": "boolean"
+            },
+            "candidate": {
+              "type": "number"
+            },
+            "best": {
+              "type": "number"
+            },
+            "delta": {
+              "type": "number"
+            },
+            "se": {
+              "type": "number"
+            },
+            "regressed": {
+              "type": "boolean"
+            },
+            "improved": {
+              "type": "boolean"
+            },
+            "n": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "metric",
+            "kind",
+            "measure",
+            "higher_is_better",
+            "candidate",
+            "best",
+            "delta",
+            "se",
+            "regressed",
+            "improved"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "result"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "done"
+        },
+        "adapter_dir": {
+          "type": "string"
+        },
+        "gguf_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metrics": {
+          "type": "object",
+          "properties": {
+            "train_loss": {
+              "type": "number"
+            },
+            "steps": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            "scored_tokens": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            "wall_s": {
+              "type": "number"
+            },
+            "peak_mem_gb": {
+              "type": "number"
+            },
+            "consolidation": {
+              "type": "boolean"
+            },
+            "gate": {
+              "type": "object",
+              "properties": {
+                "decision": {
+                  "type": "string",
+                  "enum": [
+                    "promote",
+                    "reject"
+                  ]
+                },
+                "reasons": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "results": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "metric": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "likelihood",
+                          "generation",
+                          "personalization"
+                        ]
+                      },
+                      "measure": {
+                        "type": "string",
+                        "enum": [
+                          "ppl",
+                          "accuracy",
+                          "loglik",
+                          "generation",
+                          "margin"
+                        ]
+                      },
+                      "higher_is_better": {
+                        "type": "boolean"
+                      },
+                      "candidate": {
+                        "type": "number"
+                      },
+                      "best": {
+                        "type": "number"
+                      },
+                      "delta": {
+                        "type": "number"
+                      },
+                      "se": {
+                        "type": "number"
+                      },
+                      "regressed": {
+                        "type": "boolean"
+                      },
+                      "improved": {
+                        "type": "boolean"
+                      },
+                      "n": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "metric",
+                      "kind",
+                      "measure",
+                      "higher_is_better",
+                      "candidate",
+                      "best",
+                      "delta",
+                      "se",
+                      "regressed",
+                      "improved"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "decision",
+                "reasons",
+                "results"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "type",
+        "adapter_dir",
+        "gguf_path",
+        "metrics"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "error"
+        },
+        "message": {
+          "type": "string"
+        },
+        "fatal": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "message"
+      ]
+    }
+  ]
+}

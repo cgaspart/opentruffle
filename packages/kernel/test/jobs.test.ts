@@ -137,6 +137,93 @@ describe('leases', () => {
     await drained;
   });
 
+  it('automatic renewal never shortens a lease set by extendLease()', async () => {
+    const q = makeQueue();
+    const gate = deferred();
+    q.register('slow', async (_p, ctx) => {
+      ctx.extendLease(20 * LEASE);
+      await gate.promise;
+    });
+    const id = q.enqueue('slow', {});
+    const t0 = clock.now();
+    const drained = q.drain();
+    await flushPromises();
+    clock.advance(LEASE / 2);
+    expect(q.get(id)?.locked_until).toBe(t0 + 20 * LEASE);
+    clock.advance(LEASE * 2);
+    expect(q.get(id)?.locked_until).toBe(t0 + 20 * LEASE);
+    gate.resolve();
+    await drained;
+  });
+
+  it('fences outcomes by attempt: a worker whose lease was taken over cannot finish the job', async () => {
+    const a = makeQueue();
+    const b = makeQueue();
+    const gateA = deferred();
+    const gateB = deferred();
+    let signalA: AbortSignal | undefined;
+    a.register('work', async (_p, ctx) => {
+      signalA = ctx.signal;
+      await gateA.promise;
+      return 'A';
+    });
+    b.register('work', async () => {
+      await gateB.promise;
+      return 'B';
+    });
+    const id = a.enqueue('work', {});
+    const drainedA = a.drain();
+    await flushPromises();
+    // A stalls past its lease; B re-leases the job as attempt 2.
+    db.prepare('UPDATE jobs SET locked_until = ? WHERE id = ?').run(clock.now() - 1, id);
+    const drainedB = b.drain();
+    await flushPromises();
+    expect(b.get(id)).toMatchObject({ state: 'running', attempts: 2 });
+    gateA.resolve();
+    await drainedA;
+    expect(b.get(id)).toMatchObject({ state: 'running', attempts: 2, result: null });
+    gateB.resolve();
+    await drainedB;
+    expect(b.get(id)).toMatchObject({ state: 'done', attempts: 2, result: 'B' });
+    expect(signalA?.aborted).toBe(false);
+  });
+
+  it('aborts the handler when a renewal finds the lease lost', async () => {
+    const a = makeQueue();
+    let signal: AbortSignal | undefined;
+    a.register('work', (_p, ctx) => {
+      signal = ctx.signal;
+      return new Promise((_r, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason)));
+    });
+    const id = a.enqueue('work', {});
+    const drained = a.drain();
+    await flushPromises();
+    // Another process re-leased the job (attempt 2) after A stalled.
+    db.prepare('UPDATE jobs SET attempts = 2, locked_until = ? WHERE id = ?').run(clock.now() + LEASE, id);
+    clock.advance(LEASE / 2);
+    await drained;
+    expect(signal?.aborted).toBe(true);
+    expect((signal!.reason as Error).message).toBe('lease lost');
+    expect(a.get(id)).toMatchObject({ state: 'running', attempts: 2, error: null });
+  });
+
+  it('aborts the handler when another process cancels the job', async () => {
+    const a = makeQueue();
+    let signal: AbortSignal | undefined;
+    a.register('work', (_p, ctx) => {
+      signal = ctx.signal;
+      return new Promise((_r, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason)));
+    });
+    const id = a.enqueue('work', {});
+    const drained = a.drain();
+    await flushPromises();
+    makeQueue().cancel(id);
+    clock.advance(LEASE / 2);
+    await drained;
+    expect(signal?.aborted).toBe(true);
+    expect(a.get(id)?.state).toBe('cancelled');
+  });
+
   it('re-leases a job whose lease expired (crashed worker) and counts the attempt', async () => {
     const crashed = makeQueue();
     const id = crashed.enqueue('work', { x: 1 });
@@ -272,6 +359,50 @@ describe('dedupe', () => {
     gate.resolve();
     await drained;
     expect(runs).toEqual([1, 2]);
+  });
+
+  it('keeps the key while a job waits to retry', async () => {
+    const q = makeQueue();
+    let calls = 0;
+    q.register('t', async () => {
+      if (++calls === 1) throw new Error('once');
+    });
+    const a = q.enqueue('t', 1, { dedupeKey: 'k' });
+    await q.drain();
+    expect(q.get(a)).toMatchObject({ state: 'queued', attempts: 1, dedupe_key: 'k' });
+    expect(q.enqueue('t', 2, { dedupeKey: 'k' })).toBe(a);
+    expect(q.list({ type: 't', state: 'queued' })).toHaveLength(1);
+    clock.advance(1000);
+    await q.drain();
+    expect(q.get(a)).toMatchObject({ state: 'done', dedupe_key: null });
+    expect(calls).toBe(2);
+  });
+
+  it('queues a retry without the key when a follow-up took it; both run', async () => {
+    const q = makeQueue();
+    const gate = deferred();
+    const runs: unknown[] = [];
+    q.register('t', async (p) => {
+      runs.push(p);
+      if (p === 1 && runs.length === 1) {
+        await gate.promise;
+        throw new Error('first attempt failed');
+      }
+    });
+    const first = q.enqueue('t', 1, { dedupeKey: 'k' });
+    const drained = q.drain();
+    await flushPromises();
+    const follow = q.enqueue('t', 2, { dedupeKey: 'k', runAt: clock.now() + 5000 });
+    gate.resolve();
+    await drained;
+    expect(q.get(first)).toMatchObject({ state: 'queued', dedupe_key: null });
+    expect(q.enqueue('t', 3, { dedupeKey: 'k' })).toBe(follow);
+    expect(q.list({ type: 't', state: 'queued' })).toHaveLength(2);
+    clock.advance(5000);
+    await q.drain();
+    expect(runs.sort()).toEqual([1, 1, 2]);
+    expect(q.get(first)?.state).toBe('done');
+    expect(q.get(follow)?.state).toBe('done');
   });
 
   it('allows reuse of a key after completion or cancellation', async () => {
@@ -467,7 +598,38 @@ describe('start/stop (polling worker)', () => {
     await clock.advanceAsync(0);
     expect(q.get(id)?.state).toBe('running');
     await q.stop();
-    expect(q.get(id)).toMatchObject({ state: 'queued', attempts: 1 });
+    expect(q.get(id)).toMatchObject({ state: 'queued', attempts: 0 });
     expect(q.get(id)?.error).toMatch(/interrupted/);
+  });
+
+  it('a graceful stop during the final attempt does not use it up', async () => {
+    const q = makeQueue();
+    let calls = 0;
+    q.register('long', (_p, ctx) => {
+      calls++;
+      if (ctx.attempt < 3) return Promise.reject(new Error(`fail ${ctx.attempt}`));
+      return new Promise((_r, reject) => ctx.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+    });
+    const id = q.enqueue('long', {});
+    await q.drain();
+    clock.advance(1000);
+    await q.drain();
+    q.start();
+    clock.advance(2000);
+    await clock.advanceAsync(0);
+    expect(q.get(id)).toMatchObject({ state: 'running', attempts: 3 });
+    await q.stop();
+    expect(q.get(id)).toMatchObject({ state: 'queued', attempts: 2 });
+
+    const restarted = makeQueue();
+    let attempt = 0;
+    restarted.register('long', async (_p, ctx) => {
+      attempt = ctx.attempt;
+      return 'ok';
+    });
+    await restarted.drain();
+    expect(attempt).toBe(3);
+    expect(restarted.get(id)).toMatchObject({ state: 'done', attempts: 3, result: 'ok' });
+    expect(calls).toBe(3);
   });
 });

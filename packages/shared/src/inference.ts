@@ -26,20 +26,32 @@ export const ToolCall = z.object({
 });
 export type ToolCall = z.infer<typeof ToolCall>;
 
+export const SystemChatMessage = z.object({ role: z.literal('system'), content: z.string() });
+export const UserChatMessage = z.object({
+  role: z.literal('user'),
+  content: z.union([z.string(), z.array(ContentPart)]),
+  name: z.string().optional(),
+});
+/** An assistant turn: text and/or tool calls, plus the reasoning trace llama-server returns separately. */
+export const AssistantChatMessage = z.object({
+  role: z.literal('assistant'),
+  content: z.string().nullable(),
+  reasoning_content: z.string().optional(),
+  tool_calls: z.array(ToolCall).optional(),
+});
+export type AssistantChatMessage = z.infer<typeof AssistantChatMessage>;
+export const ToolChatMessage = z.object({
+  role: z.literal('tool'),
+  content: z.string(),
+  tool_call_id: z.string(),
+  name: z.string().optional(),
+});
+
 export const ChatMessage = z.discriminatedUnion('role', [
-  z.object({ role: z.literal('system'), content: z.string() }),
-  z.object({
-    role: z.literal('user'),
-    content: z.union([z.string(), z.array(ContentPart)]),
-    name: z.string().optional(),
-  }),
-  z.object({
-    role: z.literal('assistant'),
-    content: z.string().nullable(),
-    reasoning_content: z.string().optional(),
-    tool_calls: z.array(ToolCall).optional(),
-  }),
-  z.object({ role: z.literal('tool'), content: z.string(), tool_call_id: z.string(), name: z.string().optional() }),
+  SystemChatMessage,
+  UserChatMessage,
+  AssistantChatMessage,
+  ToolChatMessage,
 ]);
 export type ChatMessage = z.infer<typeof ChatMessage>;
 

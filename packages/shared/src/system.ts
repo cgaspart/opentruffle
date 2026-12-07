@@ -65,6 +65,24 @@ export const PasskeyVerifyResponse = z.object({
 export type PasskeyVerifyRequest = z.infer<typeof PasskeyVerifyRequest>;
 export type PasskeyVerifyResponse = z.infer<typeof PasskeyVerifyResponse>;
 
+/** Settings → Account: a registered passkey (`GET /auth/passkeys`). */
+export const Passkey = z.object({
+  id: Id,
+  label: z.string().nullable(),
+  device_id: Id.nullable(),
+  created_at: Timestamp,
+  last_used_at: Timestamp.nullable(),
+});
+export type Passkey = z.infer<typeof Passkey>;
+
+/** `POST /auth/passphrase`: change the passphrase (requires the current one). */
+export const PassphraseChange = z.object({ current: z.string().min(1), new: Passphrase });
+export type PassphraseChange = z.infer<typeof PassphraseChange>;
+
+/** `POST /auth/recovery-codes`: regenerate; invalidates all previous codes, shown once. */
+export const RecoveryCodesResponse = z.object({ recovery_codes: z.array(z.string()).length(10) });
+export type RecoveryCodesResponse = z.infer<typeof RecoveryCodesResponse>;
+
 export const AuthStatus = z.object({
   setup_complete: z.boolean(),
   authenticated: z.boolean(),
@@ -83,6 +101,28 @@ export const Device = z.object({
   last_seen_at: Timestamp.nullable(),
 });
 export type Device = z.infer<typeof Device>;
+
+/**
+ * `POST /presence`: the PWA pings while it is in the foreground (every PRESENCE_PING_MS, plus on
+ * visibilitychange) with the thread it is showing. The server forwards it to
+ * AgentApi.notePresence (unread bookkeeping, §4.1) and, when foreground, to
+ * DreamApi.noteActivity('pwa') (idle detection, §4.7.1).
+ */
+export const PresencePing = z.object({
+  /** Defaults to the session's device. */
+  device_id: Id.optional(),
+  foreground: z.boolean(),
+  /** Thread currently on screen (Convo view or a card's mini-thread); omitted elsewhere. */
+  thread_id: ThreadId.optional(),
+});
+export type PresencePing = z.infer<typeof PresencePing>;
+export const PRESENCE_PING_MS = 30_000;
+/** A device counts as viewing its thread_id until this long after its last foreground ping. */
+export const PRESENCE_TTL_MS = 90_000;
+
+/** Sources of user activity that reset Dream's idle timer (§4.7.1). */
+export const ActivitySource = z.enum(['user_message', 'pwa', 'v1', 'api']);
+export type ActivitySource = z.infer<typeof ActivitySource>;
 
 export const DeviceUpdate = z.object({ name: z.string().min(1).optional(), notify: z.boolean().optional() });
 export type DeviceUpdate = z.infer<typeof DeviceUpdate>;
@@ -165,6 +205,14 @@ export const AmbientSetArgs = z.object({
   until: Timestamp.optional(),
 });
 export type AmbientSetArgs = z.infer<typeof AmbientSetArgs>;
+
+/** `POST /ambient` response: the light state now in effect. */
+export const AmbientStatus = z.object({
+  state: AmbientState,
+  theme: z.string().nullable(),
+  until: Timestamp.nullable(),
+});
+export type AmbientStatus = z.infer<typeof AmbientStatus>;
 
 // ---------------------------------------------------------------------------
 // Speech and meetings (§1.2 C7, §1.5 A21, §3.4 Speech)
@@ -298,6 +346,26 @@ export type UpdateInfo = z.infer<typeof UpdateInfo>;
 export const BackupResult = z.object({ path: z.string(), bytes: z.number().int(), created_at: Timestamp });
 export type BackupResult = z.infer<typeof BackupResult>;
 
+/** `POST /system/export` (Settings → Privacy → data export): a tarball of the user's data. */
+export const ExportResult = z.object({
+  path: z.string(),
+  bytes: z.number().int(),
+  created_at: Timestamp,
+  /** One-time download path under /api (binary). */
+  download_url: z.string().nullable(),
+});
+export type ExportResult = z.infer<typeof ExportResult>;
+
+/** `GET /system/logs?tail=&unit=` (Settings → System → logs tail; `ot logs`). */
+export const LogsQuery = z.object({
+  tail: z.coerce.number().int().min(1).max(5000).default(200),
+  /** systemd unit, e.g. `opentruffle-core`, `ot-llm-core`; default the core service. */
+  unit: z.string().optional(),
+});
+export type LogsQuery = z.input<typeof LogsQuery>;
+export const LogsResponse = z.object({ unit: z.string(), lines: z.array(z.string()) });
+export type LogsResponse = z.infer<typeof LogsResponse>;
+
 export const FactoryResetRequest = z.object({ keep_models: z.boolean().default(true), confirm: z.literal('RESET') });
 export type FactoryResetRequest = z.input<typeof FactoryResetRequest>;
 
@@ -352,6 +420,20 @@ export const JOB_TYPES = {
   backup: 'system.backup',
   updateCheck: 'system.update_check',
   appUpdateCheck: 'apps.update_check',
+  /** Payload AppCycleJobPayload; enqueued by proactive for `{type:'app_cycle'}` schedule actions, handled by apps. */
   appCycle: 'apps.cycle',
   toolIndexRefresh: 'apps.tool_index_refresh',
 } as const;
+
+/**
+ * `JOB_TYPES.appCycle` payload. Proactive's scheduler does not call apps directly: a schedule
+ * action `{type:'app_cycle', connection_id?}` enqueues this job (dedupe key
+ * `apps.cycle:<connection_id ?? app_id>`), and apps registers the handler, which calls
+ * AppsApi.runCycle for the connection (or every enabled connection of `app_id`).
+ */
+export const AppCycleJobPayload = z.object({
+  connection_id: Id.optional(),
+  app_id: z.string().optional(),
+  schedule_id: Id.optional(),
+});
+export type AppCycleJobPayload = z.infer<typeof AppCycleJobPayload>;

@@ -1,0 +1,150 @@
+{
+  "$id": "https://opentruffle.dev/schemas/trainer-evals.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "number",
+      "const": 1
+    },
+    "likelihood": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "metric": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "likelihood",
+              "generation",
+              "personalization"
+            ]
+          },
+          "measure": {
+            "type": "string",
+            "enum": [
+              "ppl",
+              "accuracy",
+              "loglik",
+              "generation",
+              "margin"
+            ]
+          },
+          "higher_is_better": {
+            "type": "boolean"
+          },
+          "candidate": {
+            "type": "number"
+          },
+          "best": {
+            "type": "number"
+          },
+          "delta": {
+            "type": "number"
+          },
+          "se": {
+            "type": "number"
+          },
+          "regressed": {
+            "type": "boolean"
+          },
+          "improved": {
+            "type": "boolean"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "metric",
+          "kind",
+          "measure",
+          "higher_is_better",
+          "candidate",
+          "best",
+          "delta",
+          "se",
+          "regressed",
+          "improved"
+        ]
+      }
+    },
+    "personalization": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "metric": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "likelihood",
+              "generation",
+              "personalization"
+            ]
+          },
+          "measure": {
+            "type": "string",
+            "enum": [
+              "ppl",
+              "accuracy",
+              "loglik",
+              "generation",
+              "margin"
+            ]
+          },
+          "higher_is_better": {
+            "type": "boolean"
+          },
+          "candidate": {
+            "type": "number"
+          },
+          "best": {
+            "type": "number"
+          },
+          "delta": {
+            "type": "number"
+          },
+          "se": {
+            "type": "number"
+          },
+          "regressed": {
+            "type": "boolean"
+          },
+          "improved": {
+            "type": "boolean"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "metric",
+          "kind",
+          "measure",
+          "higher_is_better",
+          "candidate",
+          "best",
+          "delta",
+          "se",
+          "regressed",
+          "improved"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "likelihood",
+    "personalization"
+  ]
+}

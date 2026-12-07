@@ -30,6 +30,16 @@ describe('Settings repo', () => {
     expect(reloaded.get('quiet_hours').start).toBe('22:00');
   });
 
+  it('seeds keys that have no stored row (first boot) and never overrides stored ones', () => {
+    const db = testDb();
+    const seed = { dream: { ...defaultSettings().dream, window: ['02:00', '06:00'] as [string, string] } };
+    const first = createSettings({ db, seed });
+    expect(first.get('dream').window).toEqual(['02:00', '06:00']);
+    first.set('dream', { ...first.get('dream'), window: ['00:30', '05:30'] });
+    const second = createSettings({ db, seed });
+    expect(second.get('dream').window).toEqual(['00:30', '05:30']);
+  });
+
   it('validates values and rejects unknown keys', () => {
     const s = createSettings({ db: testDb() });
     // @ts-expect-error — wrong type

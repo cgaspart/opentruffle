@@ -1,0 +1,206 @@
+{
+  "$id": "https://opentruffle.dev/schemas/trainer-config.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "number",
+      "const": 1
+    },
+    "night": {
+      "type": "string"
+    },
+    "base_model_dir": {
+      "default": "/base",
+      "type": "string"
+    },
+    "work_dir": {
+      "default": "/work",
+      "type": "string"
+    },
+    "adapters_dir": {
+      "default": "/adapters",
+      "type": "string"
+    },
+    "output_adapter_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "init_adapter_dir": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "teacher_adapter_dir": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "best_adapter_dir": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "deadline": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "consolidation": {
+      "default": false,
+      "type": "boolean"
+    },
+    "seed": {
+      "default": 1234,
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "lora": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "r": {
+          "default": 16,
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "alpha": {
+          "default": 32,
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "dropout": {
+          "default": 0.05,
+          "type": "number"
+        },
+        "target_regex": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "loss": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "topk": {
+          "default": 64,
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "edge_mask": {
+          "default": 4,
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "gamma": {
+          "default": 8,
+          "type": "number"
+        },
+        "beta": {
+          "default": 2,
+          "type": "number"
+        },
+        "future_window": {
+          "default": 16,
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "signal_top_frac": {
+          "default": 0.1,
+          "type": "number"
+        },
+        "random_frac": {
+          "default": 0.05,
+          "type": "number"
+        },
+        "anchor_frac": {
+          "default": 0.25,
+          "type": "number"
+        }
+      }
+    },
+    "optim": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "lr": {
+          "default": 0.0001,
+          "type": "number"
+        },
+        "warmup_frac": {
+          "default": 0.03,
+          "type": "number"
+        },
+        "grad_clip": {
+          "default": 1,
+          "type": "number"
+        },
+        "effective_batch": {
+          "default": 16,
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "max_seq_len": {
+          "default": 8192,
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "evals": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "pack_dir": {
+          "default": "/evals",
+          "type": "string"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bootstrap": {
+          "default": 1000,
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "export": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "gguf": {
+          "default": true,
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "night",
+    "output_adapter_id",
+    "init_adapter_dir",
+    "teacher_adapter_dir",
+    "best_adapter_dir",
+    "deadline"
+  ]
+}

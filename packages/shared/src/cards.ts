@@ -23,18 +23,39 @@ export type CardKind = z.infer<typeof CardKind>;
 export const CardState = z.enum(['active', 'dismissed', 'expired', 'done']);
 export type CardState = z.infer<typeof CardState>;
 
-export const CardAction = z.object({
+const CardActionBase = {
   id: z.string().min(1),
   label: z.string().min(1),
   style: z.enum(['primary', 'secondary']).default('secondary'),
-  /** Qualified tool name; runs through the permission gate. */
-  tool: z.string(),
-  args: JsonObject.default({}),
-  confirm: z.boolean().optional(),
   /** Phosphor icon name. */
   icon: z.string().optional(),
-});
+};
+
+/**
+ * A card button (§4.8), discriminated on `type`:
+ * - `tool`: `POST /home/cards/:id/action` runs `tool` through AgentApi.callTool (registry plus
+ *   permission gate, trigger 'card'); `confirm` shows a confirmation first.
+ * - `navigate`: handled by the PWA without a server call. `href` is an app-relative path such as
+ *   `/convo?node=123` (approval node), `/api/browser/vnc?profile=x` (A5 sign-in), or
+ *   `/settings/system#updates` (O6 "Update ready"), or an absolute https URL.
+ */
+export const CardAction = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('tool'),
+    ...CardActionBase,
+    /** Built-in name or qualified `<app>.<connection>.<tool>`; runs through the permission gate. */
+    tool: z.string().min(1),
+    args: JsonObject.default({}),
+    confirm: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('navigate'),
+    ...CardActionBase,
+    href: z.string().min(1),
+  }),
+]);
 export type CardAction = z.infer<typeof CardAction>;
+export type CardActionInput = z.input<typeof CardAction>;
 
 export const CardLive = z.object({
   tool: z.string(),

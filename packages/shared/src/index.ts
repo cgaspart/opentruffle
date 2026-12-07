@@ -8,6 +8,7 @@ export * from './dream.js';
 export * from './events.js';
 export * from './inference.js';
 export * from './interfaces.js';
+export * from './json-schemas.js';
 export * from './map.js';
 export * from './memory.js';
 export * from './schedules.js';

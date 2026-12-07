@@ -105,6 +105,23 @@ export function splitLeadingPragmas(sql: string): { pragmas: string[]; body: str
   }
 }
 
+/**
+ * Connection-scoped pragmas a migration's leading PRAGMAs may change (e.g. `foreign_keys=OFF` for
+ * the standard table-rebuild procedure). Their previous values are restored after the migration,
+ * so they never leak to the rest of the process. Persistent pragmas such as journal_mode are not
+ * restored: changing them is the migration's intent.
+ */
+const RESTORED_PRAGMAS = new Set([
+  'foreign_keys',
+  'legacy_alter_table',
+  'ignore_check_constraints',
+  'recursive_triggers',
+  'defer_foreign_keys',
+  'writable_schema',
+]);
+
+const pragmaName = (stmt: string): string | undefined => /^PRAGMA\s+(?:\w+\.)?(\w+)/i.exec(stmt)?.[1]?.toLowerCase();
+
 const BOOKKEEPING = `CREATE TABLE IF NOT EXISTS schema_migrations(
   version INTEGER PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL,
   checksum TEXT NOT NULL, applied_at INTEGER NOT NULL)`;
@@ -116,9 +133,18 @@ export function appliedMigrations(db: SqlDb): AppliedMigration[] {
 
 /**
  * Apply pending migrations in ascending number order across all sources.
- * Each migration runs in its own transaction and is recorded in `schema_migrations`.
- * Idempotent: re-running applies nothing. A pending number lower than an already-applied
- * one (another chunk's range) is still applied — ranges are independent.
+ * Each migration runs in its own `BEGIN IMMEDIATE` transaction and is recorded in
+ * `schema_migrations`. Idempotent: re-running applies nothing. A pending number lower than an
+ * already-applied one (another chunk's range) is still applied — ranges are independent.
+ *
+ * - **Concurrent processes** (install script or `ot` while the core service starts): the write
+ *   lock is taken first (waiting busy_timeout) and the migration is re-checked inside the
+ *   transaction, so a migration applied meanwhile by another process is skipped.
+ * - **Leading PRAGMAs** run before the transaction (they are no-ops inside one); connection
+ *   pragmas in RESTORED_PRAGMAS are restored afterwards, success or failure.
+ * - **Foreign keys:** when the connection had foreign keys on, `PRAGMA foreign_key_check` runs
+ *   before commit and any violation fails (and rolls back) the migration, even if the migration
+ *   turned enforcement off for a table rebuild.
  */
 export function migrate(db: SqlDb, o: MigrateOptions = {}): MigrateResult {
   const sources = o.sources ?? [dbMigrationSource()];
@@ -140,19 +166,42 @@ export function migrate(db: SqlDb, o: MigrateOptions = {}): MigrateResult {
   const record = db.prepare(
     'INSERT INTO schema_migrations(version, name, owner, checksum, applied_at) VALUES (?, ?, ?, ?, ?)',
   );
+  const isApplied = db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?');
   const done: MigrationFile[] = [];
   for (const f of files) {
     if (applied.has(f.version)) continue;
     const { pragmas, body } = splitLeadingPragmas(f.sql);
-    for (const p of pragmas) db.exec(p);
+    const saved = new Map<string, unknown>();
+    for (const p of pragmas) {
+      const name = pragmaName(p);
+      if (name && RESTORED_PRAGMAS.has(name) && !saved.has(name)) saved.set(name, db.pragma(name, { simple: true }));
+    }
+    const checkForeignKeys = Number(db.pragma('foreign_keys', { simple: true })) === 1;
+    let ran = false;
     try {
-      db.transaction(() => {
-        db.exec(body);
-        record.run(f.version, f.name, f.owner, f.checksum, now());
-      })();
+      for (const p of pragmas) db.exec(p);
+      ran = db
+        .transaction((): boolean => {
+          if (isApplied.get(f.version)) return false; // applied meanwhile by another process
+          db.exec(body);
+          if (checkForeignKeys) {
+            const violations = db.prepare('PRAGMA foreign_key_check').all();
+            if (violations.length) {
+              throw new MigrationError(
+                `foreign key violations (${violations.length}): ${JSON.stringify(violations.slice(0, 5))}`,
+              );
+            }
+          }
+          record.run(f.version, f.name, f.owner, f.checksum, now());
+          return true;
+        })
+        .immediate();
     } catch (err) {
       throw new MigrationError(`migration ${f.version}_${f.name} failed: ${(err as Error).message}`, { cause: err });
+    } finally {
+      for (const [name, value] of saved) db.exec(`PRAGMA ${name} = ${Number(value)}`);
     }
+    if (!ran) continue;
     o.log?.('migration applied', { version: f.version, name: f.name, owner: f.owner });
     done.push(f);
   }

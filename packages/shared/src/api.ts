@@ -15,7 +15,16 @@ import {
 import { Card, CardActionRequest, CardAskRequest, CardAskResponse } from './cards.js';
 import { Id, NodeId, Ok, QueryBool, QueryInt, Sha256 } from './common.js';
 import { SettingsSchema } from './config.js';
-import { Approval, ApprovalDecision, AttachmentMeta, Node, SearchHit, SendMessage, Thread } from './convo.js';
+import {
+  Approval,
+  ApprovalDecision,
+  AttachmentMeta,
+  Node,
+  SearchHit,
+  SendMessage,
+  Thread,
+  ThreadReset,
+} from './convo.js';
 import { Adapter, Dream, DreamDetail, DreamSettings, DreamStatus, Lesson } from './dream.js';
 import { EventsQuery } from './events.js';
 import {
@@ -26,12 +35,15 @@ import {
 } from './inference.js';
 import {
   MapClusterItemsResponse,
+  MapItemsQuery,
+  MapItemsResponse,
   MapProjectRequest,
   MapProjectResult,
   MapQuery,
   MapQueryRequest,
   MapQueryResult,
   MapResponse,
+  MapSearchQuery,
 } from './map.js';
 import {
   CustomInstructions,
@@ -50,6 +62,8 @@ import {
 import { Schedule, ScheduleCreate, ScheduleUpdate } from './schedules.js';
 import {
   AirgapVerify,
+  AmbientSetArgs,
+  AmbientStatus,
   ApiKey,
   ApiKeyCreate,
   ApiKeyCreated,
@@ -57,18 +71,25 @@ import {
   BackupResult,
   Device,
   DeviceUpdate,
+  ExportResult,
   FactoryResetRequest,
   LoginRequest,
+  LogsQuery,
+  LogsResponse,
   Meeting,
   MeetingAudioAck,
   MeetingAudioQuery,
   MeetingCreate,
   MeetingEndResponse,
+  Passkey,
   PasskeyOptionsRequest,
   PasskeyVerifyRequest,
   PasskeyVerifyResponse,
+  PassphraseChange,
+  PresencePing,
   ProfileSetting,
   PushSubscriptionJSON,
+  RecoveryCodesResponse,
   RecoveryRequest,
   RecoveryResponse,
   RemoteRequest,
@@ -92,6 +113,10 @@ import {
 // one entry: method, path (Hono syntax), and zod schemas for params, query,
 // body and response. Server routes validate with these; the PWA and `ot`
 // derive request/response types from them.
+//
+// Order matters: Hono matches in registration order and mount helpers iterate
+// this table, so a static path must come before any `:param` sibling that
+// would also match it (asserted by the contract tests).
 // ---------------------------------------------------------------------------
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -104,7 +129,7 @@ export interface RouteDef {
   method: HttpMethod;
   path: string;
   /** Package whose `http(deps)` mounts this route. */
-  owner: 'server' | 'agent' | 'proactive' | 'memory' | 'map' | 'dream' | 'apps' | 'speech' | 'notify';
+  owner: 'server' | 'agent' | 'proactive' | 'memory' | 'map' | 'dream' | 'apps' | 'speech' | 'notify' | 'ambient';
   auth: 'none' | 'session' | 'app_token' | `scope:${string}`;
   params?: z.ZodType;
   query?: z.ZodType;
@@ -210,6 +235,46 @@ export const routes = {
     response: RecoveryResponse,
   }),
   'POST /auth/logout': route({ method: 'POST', path: '/auth/logout', owner: 'server', auth: 'session', response: Ok }),
+  // Settings → Account
+  'POST /auth/passphrase': route({
+    method: 'POST',
+    path: '/auth/passphrase',
+    owner: 'server',
+    auth: 'session',
+    body: PassphraseChange,
+    response: Ok,
+  }),
+  'GET /auth/passkeys': route({
+    method: 'GET',
+    path: '/auth/passkeys',
+    owner: 'server',
+    auth: 'session',
+    response: z.object({ passkeys: z.array(Passkey) }),
+  }),
+  'DELETE /auth/passkeys/:id': route({
+    method: 'DELETE',
+    path: '/auth/passkeys/:id',
+    owner: 'server',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+  'POST /auth/recovery-codes': route({
+    method: 'POST',
+    path: '/auth/recovery-codes',
+    owner: 'server',
+    auth: 'session',
+    response: RecoveryCodesResponse,
+  }),
+  /** PWA foreground ping (§4.1 unread, §4.7.1 idle). */
+  'POST /presence': route({
+    method: 'POST',
+    path: '/presence',
+    owner: 'server',
+    auth: 'session',
+    body: PresencePing,
+    response: Ok,
+  }),
   'GET /devices': route({
     method: 'GET',
     path: '/devices',
@@ -314,6 +379,15 @@ export const routes = {
   'POST /threads/:id/restore': threadAction('restore'),
   'POST /threads/:id/read': threadAction('read', z.object({ node_id: NodeId.optional() })),
   'POST /threads/:id/interrupt': threadAction('interrupt'),
+  'POST /threads/:id/reset': route({
+    method: 'POST',
+    path: '/threads/:id/reset',
+    owner: 'agent',
+    auth: 'session',
+    params: P.threadId,
+    body: ThreadReset,
+    response: z.object({ thread: Thread }),
+  }),
   'GET /threads/:id/nodes': route({
     method: 'GET',
     path: '/threads/:id/nodes',
@@ -423,6 +497,7 @@ export const routes = {
     auth: 'session',
     params: P.id,
     body: CardActionRequest,
+    /** Only `type:'tool'` actions are posted; `navigate` actions are handled by the PWA (400 otherwise). */
     response: z.object({
       status: z.enum(['done', 'approval_required', 'error']),
       result: z.unknown().optional(),
@@ -667,6 +742,22 @@ export const routes = {
     query: MapQuery,
     response: MapResponse,
   }),
+  'GET /map/search': route({
+    method: 'GET',
+    path: '/map/search',
+    owner: 'map',
+    auth: 'session',
+    query: MapSearchQuery,
+    response: MapItemsResponse,
+  }),
+  'GET /map/items': route({
+    method: 'GET',
+    path: '/map/items',
+    owner: 'map',
+    auth: 'session',
+    query: MapItemsQuery,
+    response: MapItemsResponse,
+  }),
   'GET /map/clusters/:id/items': route({
     method: 'GET',
     path: '/map/clusters/:id/items',
@@ -701,14 +792,6 @@ export const routes = {
     owner: 'dream',
     auth: 'session',
     response: z.object({ status: DreamStatus, dreams: z.array(Dream), adapters: z.array(Adapter) }),
-  }),
-  'GET /dreams/:id': route({
-    method: 'GET',
-    path: '/dreams/:id',
-    owner: 'dream',
-    auth: 'session',
-    params: P.id,
-    response: DreamDetail,
   }),
   'GET /dreams/pending-lessons': route({
     method: 'GET',
@@ -781,6 +864,14 @@ export const routes = {
     body: DreamSettings,
     response: DreamSettings,
   }),
+  'GET /dreams/:id': route({
+    method: 'GET',
+    path: '/dreams/:id',
+    owner: 'dream',
+    auth: 'session',
+    params: P.id,
+    response: DreamDetail,
+  }),
 
   // ---- Apps -------------------------------------------------------------------------------------
   'GET /apps/catalog': route({
@@ -806,6 +897,22 @@ export const routes = {
     body: InstallRequest,
     response: InstallSession,
     status: 201,
+  }),
+  'GET /apps/install/:session': route({
+    method: 'GET',
+    path: '/apps/install/:session',
+    owner: 'apps',
+    auth: 'session',
+    params: P.session,
+    response: InstallSession,
+  }),
+  'DELETE /apps/install/:session': route({
+    method: 'DELETE',
+    path: '/apps/install/:session',
+    owner: 'apps',
+    auth: 'session',
+    params: P.session,
+    response: Ok,
   }),
   'POST /apps/install/:session/step': route({
     method: 'POST',
@@ -1033,6 +1140,29 @@ export const routes = {
     auth: 'session',
     response: BackupResult,
   }),
+  'POST /system/export': route({
+    method: 'POST',
+    path: '/system/export',
+    owner: 'server',
+    auth: 'session',
+    response: ExportResult,
+  }),
+  'GET /system/logs': route({
+    method: 'GET',
+    path: '/system/logs',
+    owner: 'server',
+    auth: 'session',
+    query: LogsQuery,
+    response: LogsResponse,
+  }),
+  /** LAN local CA certificate (Settings → Remote → CA download). */
+  'GET /system/lan/ca.crt': route({
+    method: 'GET',
+    path: '/system/lan/ca.crt',
+    owner: 'server',
+    auth: 'session',
+    responseKind: 'binary',
+  }),
   'POST /system/factory-reset': route({
     method: 'POST',
     path: '/system/factory-reset',
@@ -1056,6 +1186,17 @@ export const routes = {
     auth: 'session',
     body: SettingsSchema.partial(),
     response: SettingsSchema,
+  }),
+
+  // ---- Ambient -------------------------------------------------------------------------------------
+  /** `+` menu "LEDs off" and Settings → Ambient preview. */
+  'POST /ambient': route({
+    method: 'POST',
+    path: '/ambient',
+    owner: 'ambient',
+    auth: 'session',
+    body: AmbientSetArgs,
+    response: AmbientStatus,
   }),
 
   // ---- Shortcuts -------------------------------------------------------------------------------------

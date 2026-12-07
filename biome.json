@@ -3,7 +3,7 @@
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!**/dist", "!**/node_modules", "!**/coverage", "!docs", "!assets"]
+    "includes": ["**", "!**/dist", "!**/node_modules", "!**/coverage", "!docs", "!assets", "!packages/shared/schemas"]
   },
   "formatter": {
     "enabled": true,

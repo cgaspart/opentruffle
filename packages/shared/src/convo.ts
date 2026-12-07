@@ -29,6 +29,29 @@ export const Thread = z.object({
 });
 export type Thread = z.infer<typeof Thread>;
 
+/**
+ * AgentApi.createThread input. Packages create threads only through this (never by writing the
+ * agent's `threads` table): card threads (`card_id`, H4), transient side threads (Map query,
+ * usually `hidden`), meeting threads and automation threads.
+ */
+export const ThreadCreate = z.object({
+  kind: ThreadKind.exclude(['main', 'bulletin', 'system']),
+  title: z.string().max(200).optional(),
+  parent_thread_id: ThreadId.optional(),
+  parent_node_id: NodeId.optional(),
+  card_id: Id.optional(),
+  hidden: z.boolean().optional(),
+});
+export type ThreadCreate = z.input<typeof ThreadCreate>;
+
+/**
+ * `POST /threads/:id/reset` (`ot convo reset [--hard]`, D9). Soft: appends a reset boundary so the
+ * next run starts from an empty active context (prefix + new turns); history stays stored and
+ * searchable. Hard: additionally deletes the thread's nodes, runs and their chunks.
+ */
+export const ThreadReset = z.object({ hard: z.boolean().default(false) });
+export type ThreadReset = z.input<typeof ThreadReset>;
+
 // ---------------------------------------------------------------------------
 // Runs (§4.1, §3.3 runs/run_steps)
 // ---------------------------------------------------------------------------
@@ -84,6 +107,11 @@ export const RunStepManifest = z.object({
   summary_ids: z.array(NodeId),
   node_ids: z.array(NodeId),
   memory_ids: z.array(Id),
+  /**
+   * sha256 of the canonical JSON `tools` array sent to the engine. The agent persists the body by
+   * hash (table `toolsets(hash, body, created_at)` in its 01xx range, like `prompt_versions`), so
+   * AgentApi.reconstructPrompt can recover the exact tool specs.
+   */
   toolset_hash: z.string(),
   /** Context nodes appended after the user message (bulletin digest, recall). */
   context_node_ids: z.array(NodeId).optional(),

@@ -90,6 +90,26 @@ export const MapQueryResult = z.object({
 });
 export type MapQueryResult = z.infer<typeof MapQueryResult>;
 
+/** `GET /map/search?q=&view=`: the Map search panel — matches across all items (M7), best first. */
+export const MapSearchQuery = z.object({
+  q: z.string().min(1),
+  view: MapView.default('all'),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+export type MapSearchQuery = z.input<typeof MapSearchQuery>;
+export const MapItemsResponse = z.object({ items: z.array(MapItem) });
+export type MapItemsResponse = z.infer<typeof MapItemsResponse>;
+
+/** `GET /map/items?ids=a,b,c`: fetch items by id (e.g. MapQueryResult.highlight_ids); unknown ids are skipped. */
+export const MapItemsQuery = z.object({
+  ids: z
+    .string()
+    .min(1)
+    .transform((s) => s.split(',').filter(Boolean))
+    .pipe(z.array(Id).min(1).max(500)),
+});
+export type MapItemsQuery = z.input<typeof MapItemsQuery>;
+
 export const MapProjectRequest = z.object({ name: z.string().min(1), query: z.string().min(1) });
 export type MapProjectRequest = z.infer<typeof MapProjectRequest>;
 

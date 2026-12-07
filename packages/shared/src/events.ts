@@ -14,14 +14,23 @@ import { AmbientState, SystemStatus } from './system.js';
 export const EVENT_PAYLOADS = {
   'thread.updated': z.object({ thread: Thread }),
   'node.created': z.object({ node: Node }),
-  /** Streaming deltas; carry a seq but are never persisted. */
+  /**
+   * Streaming deltas; never persisted (see EPHEMERAL_EVENTS for their seq). `progress` carries
+   * `ToolCtx.progress(msg)` for an action/tool_call node (C8 live status); its `delta` replaces
+   * the previous progress text rather than appending to it.
+   */
   'node.delta': z.object({
     node_id: NodeId,
     run_id: Id,
-    channel: z.enum(['text', 'thinking', 'tool_args']),
+    channel: z.enum(['text', 'thinking', 'tool_args', 'progress']),
     delta: z.string(),
   }),
   'node.completed': z.object({ node: Node }),
+  /**
+   * A stored node changed after creation: action status (running → ok/error), late citations or
+   * link previews, an approval node's state, `pending_user_response`. Carries the full node.
+   */
+  'node.updated': z.object({ node: Node }),
   'run.status': z.object({
     run_id: Id,
     thread_id: ThreadId,
@@ -80,7 +89,13 @@ export const EventType = z.enum(EVENT_TYPES as [EventType, ...EventType[]]);
 export type EventPayload<T extends EventType> = z.infer<(typeof EVENT_PAYLOADS)[T]>;
 export type EventPayloadInput<T extends EventType> = z.input<(typeof EVENT_PAYLOADS)[T]>;
 
-/** Event types that are emitted with a seq but never written to the `events` table. */
+/**
+ * Event types that are never written to the `events` table. They do not advance the replay cursor:
+ * their `seq` is the seq of the most recent persisted event, so an SSE client whose Last-Event-ID
+ * came from one of them replays exactly the persisted events it has not seen. Consequently seqs
+ * are unique and strictly increasing only among persisted events; SSE dedupe of replayed vs live
+ * events must compare seqs of persisted events only.
+ */
 export const EPHEMERAL_EVENTS: ReadonlySet<EventType> = new Set<EventType>(['node.delta']);
 
 /** A bus event as delivered to listeners and SSE clients. */

@@ -205,11 +205,17 @@ export const OtConfig = z.object({
       supervisor: z.enum(['systemd', 'none']).default('systemd'),
     })
     .prefault({}),
+  /**
+   * Dream's enabled flag, window and duration live in SettingsSchema.dream (the `settings` table,
+   * edited via `GET|PUT /dreams/settings`), which is authoritative. The optional keys here only
+   * seed those settings at first boot (when no `dream` settings row exists yet; see
+   * settingsSeedFromConfig); later edits to the toml do not override them.
+   */
   dream: z
     .object({
-      enabled: z.boolean().default(true),
-      window: z.tuple([TimeOfDay, TimeOfDay]).default(['01:00', '07:00']),
-      duration: z.enum(['light', 'regular', 'deep']).default('regular'),
+      enabled: z.boolean().optional(),
+      window: z.tuple([TimeOfDay, TimeOfDay]).optional(),
+      duration: z.enum(['light', 'regular', 'deep']).optional(),
       trainer_image: z.string().default('ghcr.io/opentruffle/dream-trainer:latest'),
     })
     .prefault({}),
@@ -328,3 +334,17 @@ export const SETTINGS_KEYS = Object.keys(SettingsSchema.shape) as SettingsKey[];
 
 /** Fully defaulted settings object. */
 export const defaultSettings = (): Settings => SettingsSchema.parse({});
+
+/**
+ * First-boot settings seeded from opentruffle.toml (passed to the kernel's createSettings as
+ * `seed`; applied only to keys that have no stored row).
+ */
+export function settingsSeedFromConfig(c: OtConfig): Partial<Settings> {
+  const { enabled, window, duration } = c.dream;
+  if (enabled === undefined && window === undefined && duration === undefined) return {};
+  const dream = { ...defaultSettings().dream };
+  if (enabled !== undefined) dream.enabled = enabled;
+  if (window !== undefined) dream.window = window;
+  if (duration !== undefined) dream.duration = duration;
+  return { dream };
+}

@@ -61,7 +61,7 @@ describe('EventBus', () => {
     expect(bus.replay(c)).toEqual([]);
   });
 
-  it('gives node.delta a seq but never persists it', () => {
+  it('never persists node.delta; it carries the latest persisted seq', () => {
     const db = testDb();
     const bus = createEventBus({ db });
     const seen: number[] = [];
@@ -69,9 +69,25 @@ describe('EventBus', () => {
     const s1 = bus.emit('node.delta', delta('Hel'));
     const s2 = bus.emit('map.updated', { view: 'all', epoch: 1, full: true });
     const s3 = bus.emit('node.delta', delta('lo'));
-    expect([s1, s2, s3]).toEqual([1, 2, 3]);
-    expect(seen).toEqual([1, 3]);
-    expect(bus.replay(0).map((e) => e.type)).toEqual(['map.updated']);
+    const s4 = bus.emit('map.updated', { view: 'all', epoch: 2, full: true });
+    expect([s1, s2, s3, s4]).toEqual([0, 1, 1, 2]);
+    expect(seen).toEqual([0, 1]);
+    expect(bus.lastSeq()).toBe(2);
+    expect(bus.replay(0).map((e) => e.type)).toEqual(['map.updated', 'map.updated']);
+    // A client whose Last-Event-ID came from the delta still gets the next persisted event.
+    expect(bus.replay(s3).map((e) => e.seq)).toEqual([s4]);
+  });
+
+  it('does not skip persisted events after a restart when the client last saw a delta', () => {
+    const db = testDb();
+    const first = createEventBus({ db });
+    first.emit('map.updated', { view: 'all', epoch: 1, full: true });
+    let lastDeltaSeq = 0;
+    for (let i = 0; i < 5; i++) lastDeltaSeq = first.emit('node.delta', delta(`t${i}`));
+    const second = createEventBus({ db });
+    const next = second.emit('run.status', { run_id: 'r1', thread_id: 0, trigger: 'user', status: 'ok' });
+    expect(next).toBeGreaterThan(lastDeltaSeq);
+    expect(second.replay(lastDeltaSeq).map((e) => e.seq)).toEqual([next]);
   });
 
   it('honours an explicit persist override', () => {

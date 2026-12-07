@@ -1,16 +1,20 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   AppManifest,
   BUILTIN_TOOL_ARGS,
   buildPath,
   CARD_DATA_BY_KIND,
+  CardAction,
   CardDraft,
   CardKind,
   CycleLine,
   DatasetRecord,
   defaultSettings,
+  EPHEMERAL_EVENTS,
   EVENT_PAYLOADS,
   EVENT_TYPES,
+  jsonSchemaFileContent,
   MIGRATION_RANGES,
   NODE_DATA_BY_KIND,
   NodeKind,
@@ -21,8 +25,17 @@ import {
   routes,
   ScheduleSpec,
   SendMessage,
+  settingsSeedFromConfig,
+  TRAINER_JSON_SCHEMAS,
   TrainerConfig,
+  TrainerEvalsFile,
+  TrainerMetricsFile,
+  trainerJsonSchemas,
 } from '../src/index.js';
+
+/** Hono-style matcher for a route path (`:param` matches one segment). */
+const pathMatcher = (path: string) =>
+  new RegExp(`^${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/:[a-zA-Z_]+/g, '[^/]+')}$`);
 
 describe('API route table', () => {
   it('has unique, well-formed keys matching method + path', () => {
@@ -144,6 +157,44 @@ describe('API route table', () => {
     expect(Object.keys(openaiRoutes)).toEqual(['GET /v1/models', 'POST /v1/chat/completions', 'POST /v1/embeddings']);
   });
 
+  it('registers static paths before any :param sibling that would shadow them', () => {
+    const all = Object.values(routes);
+    for (let i = 0; i < all.length; i++) {
+      const a = all[i]!;
+      if (!a.path.includes(':')) continue;
+      const re = pathMatcher(a.path);
+      for (const b of all.slice(i + 1)) {
+        if (b.method !== a.method || b.path === a.path) continue;
+        // b would be swallowed by a when b's literal path matches a's pattern.
+        expect(re.test(b.path), `${a.method} ${a.path} precedes ${b.method} ${b.path}`).toBe(false);
+      }
+    }
+  });
+
+  it('covers the v1 routes added after review (M7, Settings, D9, presence)', () => {
+    for (const k of [
+      'GET /map/search',
+      'GET /map/items',
+      'GET /auth/passkeys',
+      'DELETE /auth/passkeys/:id',
+      'POST /auth/passphrase',
+      'POST /auth/recovery-codes',
+      'GET /system/logs',
+      'POST /system/export',
+      'GET /system/lan/ca.crt',
+      'POST /ambient',
+      'GET /apps/install/:session',
+      'DELETE /apps/install/:session',
+      'POST /threads/:id/reset',
+      'POST /presence',
+    ]) {
+      expect(Object.keys(routes), k).toContain(k);
+    }
+    expect(routes['GET /map/items'].query.parse({ ids: 'a,b' })).toEqual({ ids: ['a', 'b'] });
+    expect(routes['POST /threads/:id/reset'].body.parse({})).toEqual({ hard: false });
+    expect(routes['GET /system/logs'].query.parse({})).toEqual({ tail: 200 });
+  });
+
   it('validates representative bodies', () => {
     expect(routes['POST /threads/:id/messages'].body.parse({ text: 'hi' })).toEqual({
       text: 'hi',
@@ -170,6 +221,7 @@ describe('events', () => {
         'node.created',
         'node.delta',
         'node.completed',
+        'node.updated',
         'run.status',
         'approval.created',
         'approval.decided',
@@ -198,7 +250,11 @@ describe('events', () => {
     });
     expect(e.type).toBe('dream.progress');
     expect(() => parseEvent({ seq: 1, ts: 2, type: 'x.y', payload: {} })).toThrow(/unknown event type/);
-    expect(Object.keys(EVENT_PAYLOADS)).toHaveLength(19);
+    expect(Object.keys(EVENT_PAYLOADS)).toHaveLength(20);
+    expect(EPHEMERAL_EVENTS.has('node.updated')).toBe(false);
+    expect(
+      EVENT_PAYLOADS['node.delta'].parse({ node_id: 1, run_id: 'r', channel: 'progress', delta: 'x' }).channel,
+    ).toBe('progress');
   });
 });
 
@@ -213,6 +269,18 @@ describe('domain schemas', () => {
     });
     expect(d).toMatchObject({ priority: 50, actions: [], source_context_ids: [] });
     expect(() => CardDraft.parse({ kind: 'tiles', title: 'x', dedupe_key: 'k', data: { rows: [] } })).toThrow();
+  });
+
+  it('cards: actions are tool calls or navigation', () => {
+    expect(CardAction.parse({ type: 'tool', id: 'a', label: 'Reorder', tool: 'erewhon.main.order' })).toMatchObject({
+      args: {},
+      style: 'secondary',
+    });
+    expect(
+      CardAction.parse({ type: 'navigate', id: 's', label: 'Sign in', href: '/api/browser/vnc?profile=x' }).type,
+    ).toBe('navigate');
+    expect(() => CardAction.parse({ type: 'navigate', id: 's', label: 'Sign in' })).toThrow();
+    expect(() => CardAction.parse({ id: 'a', label: 'x', tool: 't' })).toThrow();
   });
 
   it('nodes: one data schema per kind', () => {
@@ -280,15 +348,52 @@ describe('domain schemas', () => {
     expect(c.lora).toEqual({ r: 16, alpha: 32, dropout: 0.05 });
     expect(c.loss).toMatchObject({ topk: 64, edge_mask: 4, gamma: 8, beta: 2, future_window: 16 });
     expect(c.optim).toMatchObject({ lr: 1e-4, effective_batch: 16, max_seq_len: 8192 });
-    expect(
+    const anchor = DatasetRecord.parse({
+      type: 'anchor',
+      id: 'x',
+      source: 'bundled',
+      prompt: [{ role: 'user', content: 'hi' }],
+      completion: {
+        role: 'assistant',
+        content: null,
+        reasoning_content: 'look it up',
+        tool_calls: [{ id: 'c1', type: 'function', function: { name: 'web_search', arguments: '{"q":"x"}' } }],
+      },
+    });
+    expect(anchor).toMatchObject({ type: 'anchor', tools: [], chat_template_kwargs: {} });
+    expect(() =>
+      DatasetRecord.parse({ type: 'anchor', id: 'x', source: 'bundled', prompt: [], completion: 'yo' }),
+    ).toThrow();
+    expect(() =>
       DatasetRecord.parse({
-        type: 'anchor',
-        id: 'x',
-        source: 'bundled',
-        prompt: [{ role: 'user', content: 'hi' }],
-        completion: 'yo',
-      }).type,
-    ).toBe('anchor');
+        type: 'personalization',
+        id: 'p',
+        lesson_id: null,
+        kind: 'authored',
+        prompt: [],
+        target: 'a',
+        contrast: 'b',
+      }),
+    ).toThrow(); // target_role is required
+    expect(TrainerEvalsFile.parse({ schema_version: 1, likelihood: [], personalization: [] }).likelihood).toEqual([]);
+    expect(
+      TrainerMetricsFile.parse({ schema_version: 1, adapter_dir: '/adapters/a1', gguf_path: null }).gguf_path,
+    ).toBeNull();
+  });
+
+  it('dream: committed JSON Schemas for the Python trainer are up to date', () => {
+    const docs = trainerJsonSchemas();
+    expect(Object.keys(docs).sort()).toEqual(Object.keys(TRAINER_JSON_SCHEMAS).sort());
+    for (const [name, doc] of Object.entries(docs)) {
+      const file = new URL(`../schemas/${name}.schema.json`, import.meta.url);
+      let committed = '';
+      try {
+        committed = readFileSync(file, 'utf8');
+      } catch {}
+      expect(committed, `schemas/${name}.schema.json is stale: run pnpm --filter @opentruffle/shared gen:schemas`).toBe(
+        jsonSchemaFileContent(doc),
+      );
+    }
   });
 
   it('tools: every §4.2 tool has an argument schema', () => {
@@ -312,6 +417,13 @@ describe('domain schemas', () => {
     const c = OtConfig.parse({});
     expect(c.server.port).toBe(7300);
     expect(defaultSettings().dream.window).toEqual(['01:00', '07:00']);
+    // toml dream keys are first-boot seeds only; settings are authoritative.
+    expect(c.dream).toEqual({ trainer_image: 'ghcr.io/opentruffle/dream-trainer:latest' });
+    expect(settingsSeedFromConfig(c)).toEqual({});
+    expect(settingsSeedFromConfig(OtConfig.parse({ dream: { window: ['02:00', '06:00'] } })).dream).toEqual({
+      ...defaultSettings().dream,
+      window: ['02:00', '06:00'],
+    });
     const ranges = Object.values(MIGRATION_RANGES).sort((a, b) => a[0] - b[0]);
     for (let i = 1; i < ranges.length; i++) expect(ranges[i]![0]).toBeGreaterThan(ranges[i - 1]![1]);
   });

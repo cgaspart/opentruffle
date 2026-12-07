@@ -3,11 +3,25 @@ import type { AppManifest, Connection, CycleResult, InstallStep, ToolAnnotations
 import type { Card, CardDraft, ContextItemDraft } from './cards.js';
 import type { JSONSchema } from './common.js';
 import type { EngineUnit, LogLevel, OtConfig, Settings, SettingsKey } from './config.js';
-import type { ApprovalDraft, Citation, NodeDraft, RunTrigger, SendMessage, ThreadKind } from './convo.js';
+import type {
+  Approval,
+  ApprovalDraft,
+  Citation,
+  Node,
+  NodeDraft,
+  Run,
+  RunTrigger,
+  SendMessage,
+  Thread,
+  ThreadCreate,
+  ThreadKind,
+} from './convo.js';
 import type { DreamStatus } from './dream.js';
 import type { BusEvent, EventPayloadInput, EventType } from './events.js';
 import type {
+  AssistantChatMessage,
   ChatChunk,
+  ChatMessage,
   ChatRequest,
   ChatResult,
   EngineArgs,
@@ -17,11 +31,13 @@ import type {
   ModelManifest,
   PullProgress,
   SlotId,
+  ToolSpec,
 } from './inference.js';
 import type { MapQueryResult } from './map.js';
 import type {
   ChunkOwner,
   Insight,
+  InsightChange,
   InsightScope,
   ProfileEntry,
   RecallPack,
@@ -29,7 +45,15 @@ import type {
   RetrieveOpts,
 } from './memory.js';
 import type { ReminderDraft, Schedule, ScheduleCreate, ScheduleSpec } from './schedules.js';
-import type { AmbientSetArgs, AmbientState, Job, NotificationDraft, Transcript } from './system.js';
+import type {
+  ActivitySource,
+  AmbientSetArgs,
+  AmbientState,
+  Job,
+  NotificationDraft,
+  PresencePing,
+  Transcript,
+} from './system.js';
 
 // ===========================================================================
 // Storage (structural so `shared` does not depend on better-sqlite3)
@@ -51,12 +75,21 @@ export interface SqlStatement<Row = unknown> {
 export type SqlVariableArgFunction = (...params: any[]) => unknown;
 export type SqlArgumentTypes<F extends SqlVariableArgFunction> = F extends (...args: infer A) => unknown ? A : never;
 
+/** better-sqlite3's transaction function: call it for BEGIN (deferred), or pick the lock mode. */
+export interface SqlTransaction<F extends SqlVariableArgFunction> {
+  (...params: SqlArgumentTypes<F>): ReturnType<F>;
+  deferred(...params: SqlArgumentTypes<F>): ReturnType<F>;
+  /** BEGIN IMMEDIATE: take the write lock up front (waits busy_timeout); use for read-then-write across processes. */
+  immediate(...params: SqlArgumentTypes<F>): ReturnType<F>;
+  exclusive(...params: SqlArgumentTypes<F>): ReturnType<F>;
+}
+
 /** The subset of better-sqlite3's `Database` every package may rely on. */
 export interface SqlDb {
   // biome-ignore lint/suspicious/noExplicitAny: mirrors better-sqlite3's generic prepare()
   prepare<Row = any>(sql: string): SqlStatement<Row>;
   exec(sql: string): unknown;
-  transaction<F extends SqlVariableArgFunction>(fn: F): (...params: SqlArgumentTypes<F>) => ReturnType<F>;
+  transaction<F extends SqlVariableArgFunction>(fn: F): SqlTransaction<F>;
   pragma(source: string, options?: { simple?: boolean }): unknown;
   close(): unknown;
   readonly open: boolean;
@@ -86,7 +119,11 @@ export interface Logger {
 }
 
 export interface EventBus {
-  /** Emits an event; returns its seq. `node.delta` is never persisted. */
+  /**
+   * Emits an event; returns its seq. Ephemeral events (`node.delta`, or `persist:false`) are not
+   * persisted and do not advance the seq: they carry the seq of the latest persisted event, which
+   * is what SSE writes as `id:` so Last-Event-ID replay never skips persisted events.
+   */
   emit<T extends EventType>(type: T, payload: EventPayloadInput<T>, opts?: { persist?: boolean }): number;
   on<T extends EventType>(type: T | '*', fn: (e: BusEvent<T>) => void): () => void;
   /** Persisted events with seq > sinceSeq, ascending. */
@@ -98,7 +135,14 @@ export interface EnqueueOptions {
   runAt?: number;
   /** Higher runs first (default 50). */
   priority?: number;
-  /** While a job with this key is queued, enqueue returns that job's id. */
+  /**
+   * While a job with this key is queued, enqueue returns that job's id instead of adding one.
+   * Debounce semantics: the key stays on the job while it runs, but an enqueue with the same key
+   * during the run takes the key and creates exactly one follow-up job. A job re-queued for a
+   * retry (or by a graceful stop) keeps the key if no follow-up took it, so enqueue returns the
+   * retrying job; if a follow-up holds the key, the retry is queued without it and both run.
+   * Terminal jobs release the key.
+   */
   dedupeKey?: string;
   maxAttempts?: number;
 }
@@ -111,7 +155,11 @@ export interface JobCtx {
   maxAttempts: number;
   /** Aborted on cancel() or queue stop. */
   signal: AbortSignal;
-  /** Extend the lease (default: by the queue's lease length). */
+  /**
+   * Hold the lease until at least now + `ms` (default: the queue's lease length). Never shortens a
+   * lease; automatic renewal keeps the later of its own deadline and this one. If the lease was
+   * lost (expired and re-leased elsewhere, or cancelled by another process), `signal` is aborted.
+   */
   extendLease(ms?: number): void;
   log: Logger;
 }
@@ -214,9 +262,18 @@ export interface ToolCtx {
   threadId: number;
   trigger: RunTrigger;
   connectionId?: string;
+  /** Set when the call originates from a Home card (card action, live card poll). */
+  cardId?: string;
   signal: AbortSignal;
+  /** Live status for the tool's action chip; emitted as `node.delta` channel 'progress' (C8). */
   progress(msg: string): void;
 }
+
+/** Context for AgentApi.callTool: a ToolCtx without the run-loop-only fields. */
+export type CallToolCtx = Omit<ToolCtx, 'progress' | 'signal'> & { signal?: AbortSignal; cardId?: string };
+
+/** AgentApi.callTool outcome: the tool ran (possibly with isError), or it is parked on an approval. */
+export type CallToolResult = ToolResult | { approval: Approval };
 
 export interface Tool {
   name: string;
@@ -260,12 +317,66 @@ export interface ToolRegistry {
 // Agent, memory, proactive (§8.1)
 // ===========================================================================
 
+export interface RunOutcome {
+  run: Run;
+  /** Content of the run's final assistant message node (null if it produced none). */
+  finalText: string | null;
+  /** Every node written by the run, ascending id. */
+  nodes: Node[];
+}
+
+/** AgentApi.reconstructPrompt result: exactly what the engine received for one run step. */
+export interface ReconstructedPrompt {
+  messages: ChatMessage[];
+  /** Recovered from `run_steps.manifest.toolset_hash` via the agent's `toolsets` table. */
+  tools: ToolSpec[];
+  /** The recorded assistant turn for this step (`run_steps.completion_node_id`, with tool calls). */
+  completion: AssistantChatMessage;
+  /** `chat_template_kwargs` the request used (e.g. `{enable_thinking:true}`). */
+  chatTemplateKwargs: Record<string, unknown>;
+}
+
 export interface AgentApi {
   send(threadId: number, msg: SendMessage): Promise<{ nodeId: number; runId: string }>;
   startRun(threadId: number, trigger: RunTrigger, seed?: NodeDraft[]): Promise<string>;
   interrupt(threadId: number): void;
   appendNode(threadId: number, node: NodeDraft): number;
   registerProvider(p: ToolProvider): void;
+
+  /** Create a card/side/meeting/automation thread (§3.1: only the agent writes `threads`). */
+  createThread(t: ThreadCreate): Thread;
+  /** First thread matching every given field (e.g. the card thread for `card_id`, H4). */
+  findThread(q: { card_id?: string; kind?: ThreadKind }): Thread | undefined;
+
+  /**
+   * Execute a tool outside the run loop (card actions H5, live cards, schedule `gate_tool` and
+   * `{type:'tool'}` actions §4.8, sandbox `ot.call_tool` §4.10). Resolves built-ins and qualified
+   * app tools, runs the PermissionGate with `ctx.trigger`, writes `audit_log`, and when approval
+   * is needed creates the approval (and approval card when `ctx.cardId` is set) and returns it
+   * instead of executing.
+   */
+  callTool(name: string, args: unknown, ctx: CallToolCtx): Promise<CallToolResult>;
+
+  /**
+   * Resolve when the run reaches a terminal status (`ok`, `error`, `interrupted`, `timeout`,
+   * `fence_lost`) or parks on `interaction_required`. Rejects on timeout or abort; the run itself
+   * keeps going. Used by `POST /shortcuts/ask` (60 s), MCP `convo_send` and Dream datagen.
+   */
+  waitRun(runId: string, o?: { timeoutMs?: number; signal?: AbortSignal }): Promise<RunOutcome>;
+
+  /**
+   * Rebuild the exact prompt of a recorded run step from `run_steps.manifest` using the same
+   * assembler as live runs (§4.4), optionally swapping the insight set and inserting a `<lesson>`
+   * block into the system section (Dream export, §4.7.2 step 7).
+   */
+  reconstructPrompt(
+    runId: string,
+    step: number,
+    override?: { insights?: Insight[]; lesson?: string },
+  ): Promise<ReconstructedPrompt>;
+
+  /** Record a client presence ping (`POST /presence`); drives "unread++ if no client is viewing" (§4.1). */
+  notePresence(p: PresencePing & { device_id: string; at?: number }): void;
 }
 
 export interface Retriever {
@@ -278,6 +389,10 @@ export interface MemoryApi {
   insightsAsOf(ts: number, scope?: InsightScope): Insight[];
   profile(): ProfileEntry[];
   customInstructions(): string;
+  /** `insight_changes`, oldest first; `undreamed` = `dreamed_in IS NULL` (Dream datagen, §4.7.2 step 1). */
+  insightChanges(o: { undreamed?: boolean; since?: number; limit?: number }): InsightChange[];
+  /** Set `dreamed_in = dreamId` on these changes (after a dream consumed them). */
+  markDreamed(changeIds: string[], dreamId: string): void;
 }
 
 /** Implemented by proactive. */
@@ -346,6 +461,11 @@ export interface BuiltinApp {
 
 export interface AppsApi {
   vault: Vault;
+  /**
+   * Run one background cycle for a connection now (also the `JOB_TYPES.appCycle` handler that
+   * apps registers). Ingests through the ContextSink; three auth failures → needs_auth (A5).
+   */
+  runCycle(connectionId: string, signal?: AbortSignal): Promise<CycleResult>;
   /** Call an indexed app tool by qualified name (behind the permission gate in the agent). */
   callTool(qualifiedName: string, args: unknown, ctx: ToolCtx): Promise<ToolResult>;
   connections(appId?: string): Connection[];
@@ -360,6 +480,12 @@ export interface DreamApi {
   runNow(): Promise<void>;
   wake(): Promise<void>;
   activate(adapterId: string | null): Promise<void>;
+  /**
+   * Report user activity; resets the idle timer (§4.7.1: idle = no user message, PWA foreground
+   * ping or /v1 request for 45 min). Called by the agent (user messages), and by the server
+   * (`POST /presence` foreground, `/v1/*`, API-key requests).
+   */
+  noteActivity(source: ActivitySource, at?: number): void;
 }
 
 export interface SpeechApi {
@@ -419,6 +545,12 @@ export interface AgentDeps extends KernelDeps {
   retriever?: Retriever;
   notifier?: Notifier;
   apps?: AppsApi;
+  /**
+   * Lazy because dream is built after the agent. While `status().current?.status === 'training'`
+   * the agent queues user messages ("Dreaming — back by …") and calls `wake()`; every user message
+   * calls `noteActivity('user_message')`.
+   */
+  dream?: () => Pick<DreamApi, 'status' | 'wake' | 'noteActivity'>;
   blobsDir: string;
 }
 export type AgentModule = AgentApi & { tools: ToolRegistry; gate: PermissionGate };
@@ -428,11 +560,19 @@ export type CreateAgent = (deps: AgentDeps) => AgentModule;
 export interface MemoryDeps extends KernelDeps {
   chat: ChatEngine;
   embed: EmbedEngine;
+  /** Weekly review's automation-proposal cards (H9). Lazy: proactive is built after memory. */
+  cards?: () => CardStore;
 }
 export type MemoryModule = MemoryApi & { retriever: Retriever };
 export type CreateMemory = (deps: MemoryDeps) => MemoryModule;
 
 // --- proactive ---
+/**
+ * Built before apps. Schedule actions reach other packages without direct deps: `{type:'tool'}` and
+ * `gate_tool` go through `agent.callTool` (trigger 'schedule'), `{type:'app_cycle'}` enqueues
+ * `JOB_TYPES.appCycle` with an AppCycleJobPayload (apps registers the handler), and
+ * `{type:'job'}` enqueues the named job.
+ */
 export interface ProactiveDeps extends KernelDeps {
   agent: AgentApi;
   retriever: Retriever;
@@ -446,6 +586,10 @@ export type CreateProactive = (deps: ProactiveDeps) => ProactiveApi;
 export interface AppsDeps extends KernelDeps {
   sink: ContextSink;
   notifier: Notifier;
+  /** Creates/removes `owner:'app'` schedules from `background.default_schedule` (live, not via SQL). */
+  scheduler: Scheduler;
+  /** A5 sign-in cards, O6 app-update cards. */
+  cards: CardStore;
   embed?: EmbedEngine;
   builtinApps: BuiltinApp[];
   /** Podman libpod socket path; absent → ProcessRunner only. */
@@ -458,6 +602,7 @@ export interface BrowserDeps extends KernelDeps {
   vault?: Vault;
 }
 export type CreateBrowser = (deps: BrowserDeps) => BrowserApi;
+/** `ot.call_tool` goes through `agent.callTool` (built-ins and app tools, gate, audit). */
 export interface SandboxDeps extends KernelDeps {
   agent: AgentApi;
   gate: PermissionGate;
@@ -480,6 +625,8 @@ export interface MapDeps extends KernelDeps {
   embed: EmbedEngine;
   retriever: Retriever;
   agent: AgentApi;
+  /** `project_create` confirmation and M8 moodboard cards. Lazy for symmetry with MemoryDeps. */
+  cards?: () => CardStore;
 }
 export type CreateMap = (deps: MapDeps) => MapApi;
 

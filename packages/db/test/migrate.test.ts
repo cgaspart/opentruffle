@@ -254,6 +254,67 @@ describe('migration runner across package directories', () => {
     expect(appliedMigrations(db).map((m) => m.version)).toEqual([1]);
   });
 
+  it('restores foreign_keys after a table-rebuild migration that turns it off', () => {
+    const agent = dir('agent');
+    writeFileSync(
+      join(agent, '0100_parent.sql'),
+      'CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id)); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1, 1);',
+    );
+    writeFileSync(
+      join(agent, '0101_rebuild.sql'),
+      'PRAGMA foreign_keys=OFF;\nCREATE TABLE p_new(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p_new(id) SELECT id FROM p; DROP TABLE p; ALTER TABLE p_new RENAME TO p;',
+    );
+    const sources = [dbMigrationSource(), { owner: 'agent', dir: agent }];
+    expect(migrate(db, { sources }).applied.map((m) => m.version)).toEqual([1, 100, 101]);
+    expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+    expect(() => db.prepare('INSERT INTO c VALUES (2, 99)').run()).toThrow(/FOREIGN KEY/);
+  });
+
+  it('fails a migration that leaves foreign key violations, and still restores pragmas', () => {
+    const agent = dir('agent');
+    writeFileSync(
+      join(agent, '0100_parent.sql'),
+      'CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id)); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1, 1);',
+    );
+    writeFileSync(
+      join(agent, '0101_lossy.sql'),
+      'PRAGMA foreign_keys=OFF;\nCREATE TABLE p_new(id INTEGER PRIMARY KEY); DROP TABLE p; ALTER TABLE p_new RENAME TO p;',
+    );
+    const sources = [dbMigrationSource(), { owner: 'agent', dir: agent }];
+    expect(() => migrate(db, { sources })).toThrow(/101_lossy failed: foreign key violations/);
+    expect(appliedMigrations(db).map((m) => m.version)).toEqual([1, 100]);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM p').get()).toEqual({ n: 1 });
+    expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+  });
+
+  it('skips a migration another process applied after this one read the applied list', () => {
+    const file = join(tmp, 'shared.db');
+    const a = openDb(file);
+    const b = openDb(file);
+    try {
+      const agent = dir('agent');
+      writeFileSync(join(agent, '0100_a.sql'), 'CREATE TABLE a(id INTEGER);');
+      writeFileSync(join(agent, '0101_b.sql'), 'CREATE TABLE b(id INTEGER);');
+      const sources = [dbMigrationSource(), { owner: 'agent', dir: agent }];
+      let raced = false;
+      const res = migrate(b, {
+        sources,
+        log: (_msg, fields) => {
+          // After b applies 0100, another process applies the rest.
+          if (!raced && fields?.version === 100) {
+            raced = true;
+            expect(migrate(a, { sources }).applied.map((m) => m.version)).toEqual([101]);
+          }
+        },
+      });
+      expect(res.applied.map((m) => m.version)).toEqual([1, 100]);
+      expect(appliedMigrations(b).map((m) => m.version)).toEqual([1, 100, 101]);
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+
   it('detects edits to applied migrations', () => {
     const agent = dir('agent');
     const file = join(agent, '0100_a.sql');

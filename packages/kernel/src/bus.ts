@@ -26,7 +26,7 @@ export interface EventBusOptions {
 }
 
 export interface EventBusControl extends EventBus {
-  /** Highest seq handed out so far (persisted or not). */
+  /** Seq of the latest persisted event: the replay cursor (ephemeral events reuse it). */
   lastSeq(): number;
   /** Delete persisted events older than `beforeTs`; returns rows removed. */
   prune(beforeTs: number): number;
@@ -37,9 +37,12 @@ export interface EventBusControl extends EventBus {
 type Listener = (e: BusEvent) => void;
 
 /**
- * In-process event bus with a monotonically increasing seq. Persisted events go to
+ * In-process event bus. Persisted events get a strictly increasing seq and go to
  * `events(seq, ts, type, payload)` so SSE clients can replay with Last-Event-ID (§3.4).
- * `node.delta` gets a seq but is never persisted.
+ * Ephemeral events (`node.delta`, or `persist:false`) are never persisted and do not advance
+ * the seq: they carry the seq of the latest persisted event. That keeps the counter derivable
+ * from MAX(events.seq) after a restart, so an SSE `id:` taken from any event never runs ahead
+ * of what replay() can serve.
  */
 export function createEventBus(o: EventBusOptions = {}): EventBusControl {
   const clock = o.clock ?? systemClock;
@@ -73,14 +76,15 @@ export function createEventBus(o: EventBusOptions = {}): EventBusControl {
       const schema = EVENT_PAYLOADS[type];
       if (!schema) throw new Error(`unknown event type: ${type}`);
       const value = validate ? schema.parse(payload) : payload;
-      const e = { seq: ++seq, ts: clock.now(), type, payload: value } as BusEvent;
       const persist = opts?.persist ?? !EPHEMERAL_EVENTS.has(type);
+      const e = { seq: persist ? seq + 1 : seq, ts: clock.now(), type, payload: value } as BusEvent;
       if (persist) {
         if (insert) insert.run(e.seq, e.ts, e.type, JSON.stringify(e.payload));
         else {
           ring.push(e);
           if (ring.length > ringSize) ring.splice(0, ring.length - ringSize);
         }
+        seq = e.seq;
       }
       deliver(listeners.get(type), e);
       deliver(listeners.get('*'), e);
