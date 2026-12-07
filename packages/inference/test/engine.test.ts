@@ -1,5 +1,7 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { createMockLlm, type MockLlm, type MockLlmServerHandle } from '@opentruffle/mock-llm';
-import type { ChatChunk } from '@opentruffle/shared';
+import type { ChatChunk, EngineProfile } from '@opentruffle/shared';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   chatTemplateKwargs,
@@ -10,6 +12,9 @@ import {
   createLlamaCppEngine,
   createOpenAIChatEngine,
   EngineError,
+  engineFetch,
+  errorCode,
+  isConnectFailure,
   mapUsage,
   parseJsonAnswer,
   parsePrometheus,
@@ -276,6 +281,150 @@ describe('profile-based engine selection', () => {
     await expect(engine.setAdapterScales([{ id: 0, scale: 1 }])).rejects.toMatchObject({ code: 'unsupported' });
     await engine.complete({ messages: [{ role: 'user', content: 'x' }], reasoning: { effort: 'medium' } });
     expect(m.requests.at(-1)!.body.reasoning_effort).toBe('medium');
+  });
+});
+
+describe('profile-following chat engine', () => {
+  it('resolves flavour and URL from the live profile on every call', async () => {
+    const m = createMockLlm();
+    const urls: string[] = [];
+    const fetch = handlerFetch(async (req) => {
+      urls.push(new URL(req.url).origin);
+      return m.fetch(req);
+    });
+    let profile: EngineProfile = 'standard';
+    const engine = createChatEngine({
+      ...deps({ profile: 'standard' }, { fetch }),
+      baseUrl: 'http://ignored',
+      profile: () => profile,
+      engineUrls: { core: 'http://core', gufo: 'http://gufo' },
+    });
+    const ask = () => engine.complete({ messages: [{ role: 'user', content: 'x' }], reasoning: { effort: 'high' } });
+    await ask();
+    expect(urls.at(-1)).toBe('http://core');
+    expect(m.requests.at(-1)!.body.cache_prompt).toBe(true);
+    // PUT /system/profile → turbo: the same engine object now talks to Gufo.
+    profile = 'turbo';
+    await ask();
+    expect(urls.at(-1)).toBe('http://gufo');
+    expect(m.requests.at(-1)!.body.reasoning_effort).toBe('high');
+    await expect(engine.setAdapterScales([{ id: 0, scale: 1 }])).rejects.toMatchObject({ code: 'unsupported' });
+    profile = 'lean';
+    expect((await engine.health()).status).toBe('ok');
+    expect(urls.at(-1)).toBe('http://core');
+    // Without a profile source the default config URLs are not used: baseUrl is.
+    const fixed = createChatEngine({ ...deps({ profile: 'max' }, { fetch }), baseUrl: 'http://fixed' });
+    await fixed.complete({ messages: [{ role: 'user', content: 'x' }] });
+    expect(urls.at(-1)).toBe('http://fixed');
+  });
+});
+
+describe('truncated turns', () => {
+  const sse = (events: unknown[]) =>
+    new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+
+  it('never reports a tool call cut off by finish_reason=length as complete', async () => {
+    const fetch = handlerFetch(async () =>
+      sse([
+        {
+          choices: [
+            {
+              delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'get_weather', arguments: '{"ci' } }] },
+              finish_reason: null,
+            },
+          ],
+        },
+        { choices: [{ delta: {}, finish_reason: 'length' }] },
+      ]),
+    );
+    const engine = createLlamaCppEngine({ ...deps({}, { fetch }), baseUrl: 'http://e' });
+    const chunks = await all(engine.chat({ messages: [{ role: 'user', content: 'weather?' }] }));
+    expect(chunks.filter((c) => c.type === 'tool_call')).toEqual([]);
+    expect(chunks.filter((c) => c.type === 'tool_call_delta')).toHaveLength(1);
+    expect(chunks.at(-1)).toEqual({ type: 'done', finish_reason: 'length' });
+  });
+
+  it('complete() drops tool calls of a length-truncated turn', async () => {
+    const fetch = handlerFetch(async () =>
+      Response.json({
+        choices: [
+          {
+            finish_reason: 'length',
+            message: {
+              content: '',
+              tool_calls: [{ id: 'c1', type: 'function', function: { name: 'get_weather', arguments: '{"ci' } }],
+            },
+          },
+        ],
+      }),
+    );
+    const engine = createLlamaCppEngine({ ...deps({}, { fetch }), baseUrl: 'http://e' });
+    const r = await engine.complete({ messages: [{ role: 'user', content: 'weather?' }] });
+    expect(r).toMatchObject({ tool_calls: [], finish_reason: 'length' });
+  });
+});
+
+describe('transport and retries', () => {
+  const failing = (code: string) => {
+    let calls = 0;
+    const fetch = (async () => {
+      calls++;
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
+    }) as unknown as typeof globalThis.fetch;
+    return { fetch, calls: () => calls };
+  };
+
+  it('retries a chat POST only when the connection was never made', async () => {
+    const refused = failing('ECONNREFUSED');
+    const a = createLlamaCppEngine({ ...deps({}, { fetch: refused.fetch }), baseUrl: 'http://e', retryDelayMs: 1 });
+    await expect(a.complete({ messages: [{ role: 'user', content: 'x' }] })).rejects.toMatchObject({
+      code: 'unavailable',
+    });
+    expect(refused.calls()).toBe(3);
+
+    for (const code of ['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ECONNRESET', 'UND_ERR_SOCKET']) {
+      const f = failing(code);
+      const b = createLlamaCppEngine({ ...deps({}, { fetch: f.fetch }), baseUrl: 'http://e', retryDelayMs: 1 });
+      await expect(b.complete({ messages: [{ role: 'user', content: 'x' }] })).rejects.toMatchObject({
+        code: 'disconnected',
+      });
+      expect(f.calls()).toBe(1);
+      // Idempotent reads are still retried.
+      await expect(b.slots()).rejects.toMatchObject({ code: 'unavailable' });
+    }
+    expect(errorCode(new TypeError('x', { cause: { code: 'ECONNREFUSED' } }))).toBe('ECONNREFUSED');
+    expect(isConnectFailure(new TypeError('fetch failed'))).toBe(true);
+  });
+
+  it('the default transport has no 300 s header timeout (configurable)', { timeout: 15_000 }, async () => {
+    let hits = 0;
+    const server = createServer((_req, res) => {
+      hits++;
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'slow answer' } }] }));
+      }, 1500);
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      // A tight header timeout (undici's timers have ~1 s resolution) fails and is not retried:
+      // the engine may already be generating.
+      const tight = createLlamaCppEngine({ ...deps(), baseUrl: url, requestTimeoutMs: 50, retryDelayMs: 1 });
+      await expect(tight.complete({ messages: [{ role: 'user', content: 'x' }] })).rejects.toMatchObject({
+        code: 'disconnected',
+      });
+      expect(hits).toBe(1);
+      // The default (no timeout) waits for the slow completion.
+      const engine = createLlamaCppEngine({ ...deps(), baseUrl: url });
+      expect((await engine.complete({ messages: [{ role: 'user', content: 'x' }] })).text).toBe('slow answer');
+      expect(await (await engineFetch(0)(url)).json()).toMatchObject({ choices: [{ finish_reason: 'stop' }] });
+    } finally {
+      server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    }
   });
 });
 

@@ -2,7 +2,14 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakeClock } from '@opentruffle/kernel';
-import type { EngineHealth, EngineUnit, OtConfigInput } from '@opentruffle/shared';
+import {
+  EMBED_ENGINE_DEFAULTS,
+  type EngineHealth,
+  type EngineUnit,
+  type ModelFile,
+  type ModelManifest,
+  type OtConfigInput,
+} from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AdmissionError,
@@ -10,13 +17,53 @@ import {
   createFakeSupervisor,
   createSupervisorControl,
   type EngineProbe,
+  globToRegExp,
+  MAX_DRAFT_REPO,
+  MAX_MODEL_DIR,
+  MAX_REPO,
   mapActiveState,
+  modelSourcesFor,
   parseScales,
   parseSystemctlShow,
   parseUnixTimestamp,
+  StartCancelledError,
   SupervisorError,
 } from '../src/index.js';
-import { deps } from './helpers.js';
+import { deps, handlerFetch } from './helpers.js';
+
+const Q6 = [
+  'UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf',
+  'UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf',
+];
+const Q4 = [
+  'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
+  'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf',
+];
+const MAX_SHARDS = [1, 2, 3, 4].map((i) => `UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-0000${i}-of-00004.gguf`);
+
+/** A manifest as the registry writes it after pulling every profile. */
+function fullManifest(o: { max?: boolean } = {}): ModelManifest {
+  const file = (role: ModelFile['role'], repo: string, path: string, localDir: string): ModelFile => ({
+    role,
+    repo,
+    revision: 'a'.repeat(40),
+    path,
+    local_path: `${localDir}/${path}`,
+    sha256: 'b'.repeat(64),
+    bytes: 1,
+  });
+  const core = 'core/Qwen4-35B-A3B';
+  const files = [
+    ...[...Q6, ...Q4].map((p) => file('core', 'unsloth/Qwen4-35B-A3B-GGUF', p, core)),
+    file('mmproj', 'unsloth/Qwen4-35B-A3B-GGUF', 'mmproj-BF16.gguf', core),
+    file('embed', EMBED_ENGINE_DEFAULTS.hfRepo, EMBED_ENGINE_DEFAULTS.filename, 'embed'),
+  ];
+  if (o.max !== false) {
+    for (const p of [...MAX_SHARDS, 'mmproj-BF16.gguf']) files.push(file('max', MAX_REPO, p, MAX_MODEL_DIR));
+    files.push(file('max', MAX_DRAFT_REPO, 'Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf', `${MAX_MODEL_DIR}/draft`));
+  }
+  return { version: 1, profile: 'standard', updated_at: 0, files };
+}
 
 /** A fake `systemctl --user` backed by an in-memory unit table. */
 function fakeSystemd(initial: Partial<Record<EngineUnit, string>> = {}) {
@@ -261,11 +308,212 @@ describe('supervisor', () => {
 
   it('applies a profile by stopping unused units and starting the rest', async () => {
     const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active' });
-    const sup = make(sd, { 'ot-gufo': probe(), 'ot-llm-embed': probe() });
+    const persisted: string[] = [];
+    const sup = make(
+      sd,
+      { 'ot-gufo': probe(), 'ot-llm-embed': probe() },
+      {},
+      { manifest: () => fullManifest(), onProfileChange: (p: string) => persisted.push(p) },
+    );
+    expect(sup.profile()).toBe('standard');
     await sup.applyProfile('turbo');
     expect(sd.verbs()).toEqual(['stop ot-llm-core.service', 'start ot-gufo.service', 'start ot-llm-embed.service']);
-    expect(readFileSync(join(dir, 'engines', 'ot-gufo.env'), 'utf8')).toContain('OT_GUFO_MODEL="qwen4-35b-a3b"');
+    const gufoEnvText = readFileSync(join(dir, 'engines', 'ot-gufo.env'), 'utf8');
+    expect(gufoEnvText).toContain('OT_GUFO_MODEL="qwen4-35b-a3b"');
+    // Turbo serves the core GGUF through Gufo.
+    expect(gufoEnvText).toContain(`OT_GUFO_MODEL_PATH="/models/core/Qwen4-35B-A3B/${Q6[0]}"`);
+    expect(gufoEnvText).toContain('OT_GUFO_MMPROJ="/models/core/Qwen4-35B-A3B/mmproj-BF16.gguf"');
+    expect(sup.profile()).toBe('turbo');
+    expect(persisted).toEqual(['turbo']);
     await expect(sup.restartCore({})).rejects.toThrow(/standard profile/);
+  });
+
+  it('switching standard → lean restarts the running core with the new quant', async () => {
+    const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active' });
+    const sup = make(sd, { 'ot-llm-core': probe(), 'ot-llm-embed': probe() }, {}, { manifest: () => fullManifest() });
+    await sup.start('ot-llm-core');
+    await sup.start('ot-llm-embed');
+    sd.calls.length = 0;
+    await sup.applyProfile('lean');
+    expect(sd.verbs()).toEqual(['stop ot-gufo.service', 'restart ot-llm-core.service', 'start ot-llm-embed.service']);
+    expect(readFileSync(join(dir, 'engines', 'ot-llm-core.env'), 'utf8')).toContain(
+      `/models/core/Qwen4-35B-A3B/${Q4[0]}`,
+    );
+  });
+
+  it('checks model files and the memory budget before stopping anything', async () => {
+    const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active' });
+    const noMax = make(sd, { 'ot-gufo': probe() }, {}, { manifest: () => fullManifest({ max: false }) });
+    await expect(noMax.applyProfile('max')).rejects.toThrow(/missing max model unsloth\/Qwen3.8-Flash-Next-GGUF/);
+    await expect(make(sd, {}).applyProfile('turbo')).rejects.toThrow(/no models have been pulled/);
+    const small = make(sd, { 'ot-gufo': probe() }, {}, { manifest: () => fullManifest(), memoryBudgetBytes: 50e9 });
+    await expect(small.applyProfile('max')).rejects.toBeInstanceOf(AdmissionError);
+    expect(sd.verbs()).toEqual([]);
+    expect(noMax.profile()).toBe('standard');
+  });
+
+  it('rolls back to the previous profile when the new chat engine fails to start', async () => {
+    const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active' });
+    const failing = { health: async () => ({ status: 'down' as const, checked_at: 0 }) };
+    const run: CommandRunner = async (cmd, args) => {
+      const r = await sd.run(cmd, args);
+      if (args[1] === 'start' && args[2] === 'ot-gufo.service') sd.state.set('ot-gufo.service', 'failed');
+      return r;
+    };
+    const core = probe();
+    const persisted: string[] = [];
+    const sup = createSupervisorControl({
+      ...deps({ data_dir: dir }),
+      run,
+      probes: { 'ot-llm-core': core, 'ot-llm-embed': probe(), 'ot-gufo': failing },
+      manifest: () => fullManifest(),
+      healthPollMs: 1,
+      onProfileChange: (p) => {
+        persisted.push(p);
+      },
+    });
+    const err = (await sup.applyProfile('turbo').catch((e: unknown) => e)) as Error;
+    expect(err).toBeInstanceOf(SupervisorError);
+    expect(err.message).toMatch(/ot-gufo failed while starting.*rolled back to standard/);
+    expect(err.message).toContain('ot-llm-core=running');
+    expect(sd.verbs()).toEqual([
+      'stop ot-llm-core.service',
+      'start ot-gufo.service',
+      // rollback: stop what the new profile started, bring the core back
+      'stop ot-gufo.service',
+      'start ot-llm-core.service',
+      'start ot-llm-embed.service',
+    ]);
+    expect(sd.state.get('ot-llm-core.service')).toBe('active');
+    expect(sd.state.get('ot-gufo.service')).toBe('inactive');
+    expect(core.checks()).toBeGreaterThan(0);
+    expect(sup.profile()).toBe('standard');
+    expect(persisted).toEqual([]);
+  });
+
+  it('max: the Gufo env points at the files the registry downloads for the profile', async () => {
+    const sd = fakeSystemd();
+    const sup = make(
+      sd,
+      { 'ot-gufo': probe(), 'ot-llm-embed': probe() },
+      {},
+      {
+        manifest: () => fullManifest(),
+        initialProfile: 'max',
+      },
+    );
+    expect(sup.profile()).toBe('max');
+    const env = sup.launchEnv('ot-gufo');
+    expect(env.OT_GUFO_MODEL).toBe('qwen3.8-flash-next');
+    const sources = modelSourcesFor('max').filter((src) => src.role === 'max');
+    const weights = sources.find((src) => src.kind === 'hf' && src.repo === MAX_REPO);
+    const draft = sources.find((src) => src.kind === 'hf' && src.repo === MAX_DRAFT_REPO);
+    if (weights?.kind !== 'hf' || draft?.kind !== 'hf') throw new Error('max sources missing');
+    expect(weights.include).toEqual(['UD-Q4_K_XL/*.gguf', 'mmproj-BF16.gguf']);
+    expect(env.OT_GUFO_MODEL_PATH).toBe(`/models/${weights.localDir}/${MAX_SHARDS[0]}`);
+    expect(MAX_SHARDS.every((p) => weights.include.some((g) => globToRegExp(g).test(p)))).toBe(true);
+    expect(env.OT_GUFO_MMPROJ).toBe(`/models/${weights.localDir}/mmproj-BF16.gguf`);
+    expect(env.OT_GUFO_DRAFT_PATH).toBe(`/models/${draft.localDir}/${draft.include[0]}`);
+    await sup.start('ot-gufo');
+    expect(readFileSync(join(dir, 'engines', 'ot-gufo.env'), 'utf8')).toContain(
+      `OT_GUFO_MODEL_PATH="${env.OT_GUFO_MODEL_PATH}"`,
+    );
+  });
+
+  it('probes SearXNG on /healthz', async () => {
+    const seen: string[] = [];
+    const fakeSearx = handlerFetch(async (req) => {
+      const path = new URL(req.url).pathname;
+      seen.push(path);
+      return path === '/healthz' ? new Response('OK') : new Response('Not Found', { status: 404 });
+    });
+    const sd = fakeSystemd({ 'ot-searxng': 'active' });
+    const sup = createSupervisorControl({
+      ...deps({ data_dir: dir }, { fetch: fakeSearx }),
+      run: sd.run,
+      manifest: () => null,
+      healthPollMs: 1,
+      healthTimeoutMs: 1000,
+    });
+    await sup.start('ot-searxng');
+    const st = (await sup.status()).find((x) => x.unit === 'ot-searxng');
+    expect(st).toMatchObject({ state: 'active', health: { status: 'ok' } });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(new Set(seen)).toEqual(new Set(['/healthz']));
+  });
+
+  it('a stop cancels a start that is still waiting for health', async () => {
+    const sd = fakeSystemd();
+    const loading = probe(['loading']);
+    const sup = make(sd, { 'ot-llm-core': loading }, {}, { healthTimeoutMs: 60_000, healthPollMs: 5 });
+    const start = sup.start('ot-llm-core').catch((e: unknown) => e);
+    while (loading.checks() === 0) await new Promise((r) => setTimeout(r, 1));
+    const t = Date.now();
+    await sup.stop('ot-llm-core');
+    expect(Date.now() - t).toBeLessThan(1000);
+    expect(await start).toBeInstanceOf(StartCancelledError);
+    expect(sd.verbs()).toEqual(['start ot-llm-core.service', 'stop ot-llm-core.service']);
+    // Later starts work again.
+    const sup2 = make(sd, { 'ot-llm-core': probe() });
+    await sup2.start('ot-llm-core');
+  });
+
+  it('restartCore restores the previous adapters when the candidate breaks the engine', async () => {
+    const sd = fakeSystemd({ 'ot-llm-core': 'active' });
+    let breakNext = false;
+    const run: CommandRunner = async (cmd, args) => {
+      const r = await sd.run(cmd, args);
+      if (args[1] === 'restart' && breakNext) {
+        breakNext = false;
+        sd.state.set('ot-llm-core.service', 'failed');
+      }
+      return r;
+    };
+    let healthy = true;
+    const core: EngineProbe & { scales: { id: number; scale: number }[][] } = {
+      scales: [],
+      async health() {
+        return { status: healthy ? 'ok' : 'down', checked_at: 0 };
+      },
+      async setAdapterScales(s) {
+        this.scales.push(s);
+      },
+    };
+    const sup = createSupervisorControl({
+      ...deps({ data_dir: dir }),
+      run,
+      probes: { 'ot-llm-core': core },
+      manifest: () => null,
+      healthPollMs: 1,
+    });
+    const good = { activePath: join(dir, 'adapters', 'A1', 'adapter.gguf') };
+    await sup.restartCore(good);
+    const envFile = join(dir, 'engines', 'ot-llm-core.env');
+    const goodEnv = readFileSync(envFile, 'utf8');
+
+    // The candidate set crashes the engine; the restore restart then succeeds.
+    breakNext = true;
+    healthy = false;
+    const restoreHealth = setInterval(() => {
+      if (!breakNext && sd.state.get('ot-llm-core.service') === 'active') healthy = true;
+    }, 1);
+    const err = (await sup
+      .restartCore({ ...good, candidatePath: join(dir, 'adapters', 'C2', 'adapter.gguf') })
+      .catch((e: unknown) => e)
+      .finally(() => clearInterval(restoreHealth))) as Error;
+    expect(err).toBeInstanceOf(SupervisorError);
+    expect(err.message).toMatch(/failed while starting/);
+    expect(readFileSync(envFile, 'utf8')).toBe(goodEnv);
+    expect(sd.verbs()).toEqual([
+      'restart ot-llm-core.service',
+      'restart ot-llm-core.service',
+      'restart ot-llm-core.service',
+    ]);
+    // A later plain start loads the good set, not the candidate.
+    await sup.stop('ot-llm-core');
+    await sup.start('ot-llm-core');
+    expect(readFileSync(envFile, 'utf8')).not.toContain('C2');
+    expect(core.scales.at(-1)).toEqual([{ id: 0, scale: 1 }]);
   });
 
   it('with supervisor=none only waits for externally managed engines', async () => {

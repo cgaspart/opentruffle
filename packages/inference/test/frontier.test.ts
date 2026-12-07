@@ -1,4 +1,6 @@
 import {
+  ALWAYS_APPROVE_TOOLS,
+  ALWAYS_WRITE_PATTERNS,
   defaultSettings,
   type Settings,
   type SettingsKey,
@@ -239,11 +241,13 @@ describe('ask_frontier tool', () => {
     { id: 1, thread_id: 7, role: 'user', kind: 'message', content: 'Plan my trip to Lisbon.' },
     { id: 2, thread_id: 7, role: 'assistant', kind: 'message', content: 'Sure — when?' },
   ];
+  /** A node of another (private) thread that must never leave the device through thread 7. */
+  const foreign = { id: 3, thread_id: 8, role: 'user', kind: 'message', content: 'my bank PIN is 1234' };
   const db = {
     prepare: (sql: string) => ({
-      all: (...ids: number[]) => {
-        expect(sql).toMatch(/FROM nodes WHERE id IN \(\?(,\?)*\) ORDER BY id/);
-        return nodes.filter((n) => ids.includes(n.id));
+      all: (threadId: number, ...ids: number[]) => {
+        expect(sql).toMatch(/FROM nodes WHERE thread_id = \? AND id IN \(\?(,\?)*\) ORDER BY id/);
+        return [...nodes, foreign].filter((n) => n.thread_id === threadId && ids.includes(n.id));
       },
     }),
   } as unknown as SqlDb;
@@ -269,10 +273,12 @@ describe('ask_frontier tool', () => {
     const client = createFrontierClient({ ...deps(), settings, secret: keys({}) });
     const on = await frontierTools({ ...deps(), db, settings, frontier: client }).tools(tctx);
     expect(on.map((t) => t.name)).toEqual([ASK_FRONTIER_TOOL]);
-    expect(on[0]?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(on[0]?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, payment: true });
     settings.set('frontier', { ...settings.get('frontier'), approval: 'policy' });
     const policy = await frontierTools({ ...deps(), db, settings, frontier: client }).tools(tctx);
-    expect(policy[0]?.annotations?.destructiveHint).toBe(false);
+    expect(policy[0]?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, payment: false });
+    // The annotations follow the live setting, even on a tool built earlier.
+    expect(on[0]?.annotations.payment).toBe(false);
   });
 
   it('sends the prompt with the included nodes and returns the answer', async () => {
@@ -296,8 +302,15 @@ describe('ask_frontier tool', () => {
 
     expect(await tool!.execute({ prompt: 'x', include_node_ids: [99] }, ctx)).toMatchObject({
       isError: true,
-      content: 'unknown node ids: 99',
+      content: 'unknown node ids (not in this thread): 99',
     });
+    // Nodes of other threads are refused and nothing is sent.
+    const sends = seen.length;
+    expect(await tool!.execute({ prompt: 'x', include_node_ids: [1, 3] }, ctx)).toMatchObject({
+      isError: true,
+      content: 'unknown node ids (not in this thread): 3',
+    });
+    expect(seen).toHaveLength(sends);
     expect((await tool!.execute({ nope: 1 }, ctx)).isError).toBe(true);
   });
 
@@ -311,6 +324,79 @@ describe('ask_frontier tool', () => {
     // Disabled after listing (settings changed mid-run).
     settings.set('airgap', true);
     expect(await tool!.execute({ prompt: 'q' }, ctx)).toMatchObject({ isError: true });
+  });
+
+  it('cancels the in-flight frontier request when the run is interrupted', async () => {
+    for (const provider of ['openai', 'anthropic'] as const) {
+      let started!: () => void;
+      const inFlight = new Promise<void>((r) => {
+        started = r;
+      });
+      let sawAbort = false;
+      const fetch = handlerFetch(
+        (req) =>
+          new Promise<Response>((_resolve, reject) => {
+            started();
+            req.signal.addEventListener('abort', () => {
+              sawAbort = true;
+              reject(new DOMException('This operation was aborted', 'AbortError'));
+            });
+          }),
+      );
+      const settings = enabled(provider);
+      const frontier = createFrontierClient({
+        ...deps({}, { fetch }),
+        settings,
+        secret: keys({ [FRONTIER_SECRET_KEYS[provider]]: 'k' }),
+        anthropicBaseUrl: 'https://anthropic.test',
+        openaiBaseUrl: 'https://openai.test',
+      });
+      const [tool] = await frontierTools({ ...deps(), db, settings, frontier }).tools(tctx);
+      const ac = new AbortController();
+      const pending = tool!.execute({ prompt: 'q' }, { ...ctx, signal: ac.signal });
+      await inFlight;
+      ac.abort();
+      expect(await pending).toEqual({ content: 'Frontier request aborted (run interrupted).', isError: true });
+      expect(sawAbort).toBe(true);
+      // Already interrupted: nothing is sent.
+      expect(await tool!.execute({ prompt: 'q' }, { ...ctx, signal: ac.signal })).toMatchObject({ isError: true });
+    }
+  });
+
+  it('per-use approval holds under the §4.3 permission gate', async () => {
+    type Permission = 'read_only' | 'read_write' | 'auto_review';
+    type Ann = { readOnlyHint?: boolean; destructiveHint?: boolean; payment?: boolean };
+    /** The §4.3 decision table for a built-in tool (no connection: the global permission applies). */
+    const gate = (
+      name: string,
+      a: Ann,
+      permission: Permission,
+      trigger: 'user' | 'proactive' = 'user',
+    ): 'allow' | 'deny' | 'approve' | 'reviewer' => {
+      if (ALWAYS_APPROVE_TOOLS.includes(name as never)) return 'approve';
+      const isWrite = !a.readOnlyHint || Boolean(a.destructiveHint) || ALWAYS_WRITE_PATTERNS.some((p) => p.test(name));
+      if (!isWrite) return 'allow';
+      if (permission === 'read_only') return 'deny';
+      if (trigger === 'proactive') return 'approve';
+      if (permission === 'read_write') return a.payment ? 'approve' : 'allow';
+      return 'reviewer';
+    };
+    const settings = enabled('openai');
+    const client = createFrontierClient({ ...deps(), settings, secret: keys({}) });
+    const [tool] = await frontierTools({ ...deps(), db, settings, frontier: client }).tools(tctx);
+    const decide = (p: Permission, t?: 'user' | 'proactive') => gate(tool!.name, tool!.annotations, p, t);
+
+    // per_use: read_write asks every time (the case destructiveHint alone did not cover).
+    expect(decide('read_write')).toBe('approve');
+    expect(decide('read_write', 'proactive')).toBe('approve');
+    expect(decide('auto_review')).toBe('reviewer');
+    expect(decide('read_only')).toBe('deny');
+
+    // policy: the user's permission level decides.
+    settings.set('frontier', { ...settings.get('frontier'), approval: 'policy' });
+    expect(decide('read_write')).toBe('allow');
+    expect(decide('auto_review')).toBe('reviewer');
+    expect(decide('read_only')).toBe('deny');
   });
 
   it('truncates context to the budget', () => {

@@ -130,6 +130,20 @@ describe('profiles', () => {
     expect(modelSourcesFor('standard', { revisions: { 'unsloth/Qwen4-35B-A3B-GGUF': 'abc' } })[0]).toMatchObject({
       revision: 'abc',
     });
+    // Release-pinned commits by default; `track` follows main for an explicit update.
+    for (const src of modelSourcesFor('max', { includeDreamBase: true }).concat(
+      modelSourcesFor('standard', { includeDreamBase: true }),
+    )) {
+      if (src.kind === 'hf') expect(src.revision).toMatch(/^[0-9a-f]{40}$/);
+    }
+    expect(modelSourcesFor('standard', { track: true })[0]).toMatchObject({ revision: 'main' });
+    // max downloads Gufo's flash-next-q4 package, not the raw bf16 checkpoint.
+    const max = modelSourcesFor('max').filter((src) => src.role === 'max');
+    expect(max).toMatchObject([
+      { repo: 'unsloth/Qwen3.8-Flash-Next-GGUF', include: ['UD-Q4_K_XL/*.gguf', 'mmproj-BF16.gguf'] },
+      { repo: 'incoai/Qwen3.8-Flash-Next-DFlash2-GGUF', include: ['Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf'] },
+    ]);
+    expect(modelSourcesFor('max').some((src) => src.role === 'core')).toBe(false);
   });
 
   it('finds the first GGUF split from the manifest', () => {

@@ -21,8 +21,38 @@ export const CORE_REPO = 'unsloth/Qwen4-35B-A3B-GGUF';
 export const CORE_MODEL_DIR = 'core/Qwen4-35B-A3B';
 export const MMPROJ_FILE = 'mmproj-BF16.gguf';
 export const DREAM_BASE_REPO = 'Qwen/Qwen4-35B-A3B';
-export const MAX_REPO = 'Qwen/Qwen3.8-Flash-Next';
+/** Unsloth's GGUF build of `Qwen/Qwen3.8-Flash-Next`: the weights Gufo's `flash-next-q4` loads. */
+export const MAX_REPO = 'unsloth/Qwen3.8-Flash-Next-GGUF';
+/** The DFlash2 drafter Gufo installs with `flash-next-q4`. */
+export const MAX_DRAFT_REPO = 'incoai/Qwen3.8-Flash-Next-DFlash2-GGUF';
+export const MAX_MODEL_DIR = 'max/Qwen3.8-Flash-Next';
 export const SHERPA_REPO = 'k2-fsa/sherpa-onnx';
+
+/**
+ * The files Gufo loads for the `max` profile (§2.5 "in Gufo's packaged format, as Gufo
+ * specifies"). Gufo's docs/models/qwen3.8-flash-next.md: `gufo model install flash-next-q4`
+ * installs the four `UD-Q4_K_XL/*` shards, `mmproj-BF16.gguf` (looked up next to the target) and
+ * the DFlash2 drafter; `--model` takes the first shard and Gufo finds the others. Overridable
+ * (e.g. when a Gufo release changes its package) through `modelSourcesFor(..., {maxPackage})`.
+ */
+export interface GufoPackage {
+  repo: string;
+  /** Directory of the weight shards inside the repo. */
+  quantDir: string;
+  /** Globs of the weights plus the projector. */
+  include: string[];
+  /** Repo-relative path of the vision projector. */
+  mmproj: string;
+  draft?: { repo: string; file: string };
+}
+
+export const GUFO_MAX_PACKAGE: GufoPackage = {
+  repo: MAX_REPO,
+  quantDir: 'UD-Q4_K_XL',
+  include: ['UD-Q4_K_XL/*.gguf', MMPROJ_FILE],
+  mmproj: MMPROJ_FILE,
+  draft: { repo: MAX_DRAFT_REPO, file: 'Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf' },
+};
 
 export type CoreQuant = 'UD-Q6_K_XL' | 'UD-Q4_K_XL';
 
@@ -118,22 +148,34 @@ export function chatEngineUrl(config: OtConfig): string {
   return PROFILES[config.profile].engine === 'gufo' ? config.engines.gufo_url : config.engines.core_url;
 }
 
-/** Repo revisions to resolve (the registry pins the resolved commit in manifest.json). */
+/**
+ * Release-pinned commits of every Hugging Face repo (§6.4: model changes ship only in releases,
+ * pinned and tested together; §9 relies on the pin because Qwen4 is days old). Installs from the
+ * same release always get the same weights. `ot models pull --update` (`track: true`) follows
+ * `main` instead, and `revisions` overrides either.
+ */
 export const DEFAULT_REVISIONS: Record<string, string> = {
-  [CORE_REPO]: 'main',
-  [EMBED_ENGINE_DEFAULTS.hfRepo]: 'main',
-  [DREAM_BASE_REPO]: 'main',
-  [MAX_REPO]: 'main',
-  [SHERPA_REPO]: 'asr-models',
+  [CORE_REPO]: '400b9113d44de8dfb8541a690aebbeaf8f597d3b',
+  [EMBED_ENGINE_DEFAULTS.hfRepo]: 'd79decec1ab9442e969e79804515b9c31683d30e',
+  [DREAM_BASE_REPO]: 'e45bb9529f2e6c3f4c2c91984926a3e1619f296d',
+  [MAX_REPO]: 'f5d175de2cf7f720d45d6064019a81fcf056e986',
+  [MAX_DRAFT_REPO]: '4f5a39be8f0a9e9a573ac9824251830a8f4096d9',
 };
 
+export interface ModelSourceOptions {
+  includeDreamBase?: boolean;
+  /** Per-repo revision overrides (branch, tag or commit). */
+  revisions?: Record<string, string>;
+  /** Follow each repo's `main` instead of the release-pinned commits (explicit model update). */
+  track?: boolean;
+  /** Gufo package for the `max` profile (default GUFO_MAX_PACKAGE). */
+  maxPackage?: GufoPackage;
+}
+
 /** Model files a profile needs (§2.5), optionally including the bf16 Dream base. */
-export function modelSourcesFor(
-  profile: EngineProfile,
-  o: { includeDreamBase?: boolean; revisions?: Record<string, string> } = {},
-): ModelSource[] {
+export function modelSourcesFor(profile: EngineProfile, o: ModelSourceOptions = {}): ModelSource[] {
   const spec = PROFILES[profile];
-  const rev = (repo: string) => o.revisions?.[repo] ?? DEFAULT_REVISIONS[repo] ?? 'main';
+  const rev = (repo: string) => o.revisions?.[repo] ?? (o.track ? undefined : DEFAULT_REVISIONS[repo]) ?? 'main';
   const out: ModelSource[] = [];
   if (spec.coreQuant) {
     out.push({
@@ -156,14 +198,25 @@ export function modelSourcesFor(
     });
   }
   if (profile === 'max') {
+    const pkg = o.maxPackage ?? GUFO_MAX_PACKAGE;
     out.push({
       kind: 'hf',
       role: 'max',
-      repo: MAX_REPO,
-      revision: rev(MAX_REPO),
-      include: ['**'],
-      localDir: 'max/Qwen3.8-Flash-Next',
+      repo: pkg.repo,
+      revision: rev(pkg.repo),
+      include: [...pkg.include],
+      localDir: MAX_MODEL_DIR,
     });
+    if (pkg.draft) {
+      out.push({
+        kind: 'hf',
+        role: 'max',
+        repo: pkg.draft.repo,
+        revision: rev(pkg.draft.repo),
+        include: [pkg.draft.file],
+        localDir: `${MAX_MODEL_DIR}/draft`,
+      });
+    }
   }
   out.push({
     kind: 'hf',
@@ -235,4 +288,56 @@ export function coreModelFiles(
     `${CORE_MODEL_DIR}/${quant}/Qwen4-35B-A3B-${quant}-00001-of-00002.gguf`;
   const mmproj = manifest?.files.find((f) => f.role === 'mmproj')?.local_path ?? `${CORE_MODEL_DIR}/${MMPROJ_FILE}`;
   return { model, mmproj };
+}
+
+/** Local (models-relative) paths of what Gufo loads for a profile (turbo: the core GGUF). */
+export function gufoModelFiles(
+  manifest: ModelManifest | null,
+  profile: EngineProfile,
+  pkg: GufoPackage = GUFO_MAX_PACKAGE,
+): { model: string; mmproj: string; draft?: string } {
+  if (profile !== 'max') return coreModelFiles(manifest, profile);
+  const max = (manifest?.files ?? []).filter((f) => f.role === 'max');
+  const shards = max
+    .filter((f) => f.local_path.startsWith(`${MAX_MODEL_DIR}/${pkg.quantDir}/`))
+    .map((f) => f.local_path);
+  const model =
+    firstGgufSplit(shards) ??
+    // Before the manifest exists, fall back to the name Unsloth uses for the first shard.
+    `${MAX_MODEL_DIR}/${pkg.quantDir}/Qwen3.8-Flash-Next-${pkg.quantDir}-00001-of-00004.gguf`;
+  const mmproj = `${MAX_MODEL_DIR}/${pkg.mmproj}`;
+  const draftFile = pkg.draft ? `${MAX_MODEL_DIR}/draft/${pkg.draft.file}` : undefined;
+  const draft = draftFile && max.some((f) => f.local_path === draftFile) ? draftFile : undefined;
+  return { model, mmproj, ...(draft ? { draft } : {}) };
+}
+
+/**
+ * What the manifest lacks for a profile's engines to start (empty when complete). Used before a
+ * profile switch stops anything.
+ */
+export function missingModelFiles(
+  manifest: ModelManifest | null,
+  profile: EngineProfile,
+  pkg: GufoPackage = GUFO_MAX_PACKAGE,
+): string[] {
+  if (!manifest) return ['models/manifest.json (no models have been pulled)'];
+  const spec = PROFILES[profile];
+  const has = (pred: (f: ModelManifest['files'][number]) => boolean) => manifest.files.some(pred);
+  const missing: string[] = [];
+  if (spec.coreQuant) {
+    if (
+      !has((f) => f.role === 'core' && f.local_path.includes(`/${spec.coreQuant}/`) && f.local_path.endsWith('.gguf'))
+    )
+      missing.push(`core model ${CORE_REPO} ${spec.coreQuant}`);
+    if (!has((f) => f.role === 'mmproj')) missing.push(`vision projector ${CORE_REPO} ${MMPROJ_FILE}`);
+  }
+  if (profile === 'max') {
+    if (!has((f) => f.role === 'max' && f.local_path.startsWith(`${MAX_MODEL_DIR}/${pkg.quantDir}/`)))
+      missing.push(`max model ${pkg.repo} ${pkg.quantDir}`);
+    if (!has((f) => f.role === 'max' && f.local_path === `${MAX_MODEL_DIR}/${pkg.mmproj}`))
+      missing.push(`max vision projector ${pkg.repo} ${pkg.mmproj}`);
+  }
+  if (spec.units.includes('ot-llm-embed') && !has((f) => f.role === 'embed'))
+    missing.push(`embedding model ${EMBED_ENGINE_DEFAULTS.hfRepo}`);
+  return missing;
 }

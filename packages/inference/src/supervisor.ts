@@ -13,7 +13,7 @@
  * plus any `EngineArgs.env` entries. The Quadlets reference this file with `EnvironmentFile=`.
  */
 import { execFile } from 'node:child_process';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sleep } from '@opentruffle/kernel';
 import {
@@ -28,7 +28,7 @@ import {
   type Supervisor,
 } from '@opentruffle/shared';
 import { createEmbedEngineClient } from './embed.js';
-import { createOpenAICompatClient } from './engine-openai.js';
+import { createOpenAICompatClient, joinUrl } from './engine-openai.js';
 import { gufoEnv, WEIGHT_UPDATES_REQUIRE_STANDARD } from './gufo.js';
 import {
   type AdapterPaths,
@@ -42,7 +42,15 @@ import {
   shellJoin,
   shellSplit,
 } from './llamacpp.js';
-import { coreModelFiles, GTT_BUDGET_BYTES, PROFILES } from './profiles.js';
+import {
+  coreModelFiles,
+  GTT_BUDGET_BYTES,
+  GUFO_MAX_PACKAGE,
+  type GufoPackage,
+  gufoModelFiles,
+  missingModelFiles,
+  PROFILES,
+} from './profiles.js';
 
 export type CommandRunner = (cmd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
 
@@ -111,11 +119,26 @@ export interface SupervisorOptions extends InferenceDeps {
   healthPollMs?: number;
   /** `systemctl` binary (default 'systemctl'); `--user` is always passed. */
   systemctl?: string;
+  /**
+   * The profile the engines currently run (default config.profile). The server passes the
+   * persisted value so a restart does not write launch env files for the wrong profile.
+   */
+  initialProfile?: EngineProfile;
+  /** Called once applyProfile succeeded, before it resolves (persist the active profile here). */
+  onProfileChange?: (profile: EngineProfile) => void | Promise<void>;
+  /** Gufo package of the `max` profile (default GUFO_MAX_PACKAGE; must match the registry's). */
+  maxPackage?: GufoPackage;
 }
 
 export interface SupervisorControl extends Supervisor {
-  /** Start the units of `profile` and stop the inference units it does not use. */
+  /**
+   * Switch to `profile`: check its model files and memory budget first, stop the inference units
+   * it does not use, then start (or restart with the new launch env) its units. On failure the
+   * new units are stopped and the previous profile's units are brought back before rethrowing.
+   */
   applyProfile(profile: EngineProfile): Promise<void>;
+  /** The profile the engines run now (what ChatEngine resolution should follow). */
+  profile(): EngineProfile;
   /** The launch argv/env that start() would write for a unit. */
   launchEnv(unit: EngineUnit, args?: EngineArgs): Record<string, string>;
   /** Wait until the unit's probe reports ok (throws on timeout or unit failure). */
@@ -123,6 +146,36 @@ export interface SupervisorControl extends Supervisor {
 }
 
 const INFERENCE_UNITS: readonly EngineUnit[] = ['ot-llm-core', 'ot-llm-embed', 'ot-gufo'];
+
+/** Raised when a start (or its health wait) was cancelled because a stop of that unit came in. */
+export class StartCancelledError extends SupervisorError {
+  constructor(unit: EngineUnit) {
+    super(`start of ${unit} cancelled: a stop was requested`, unit);
+    this.name = 'StartCancelledError';
+  }
+}
+
+/** HTTP probe for a unit that serves a plain health route (2xx = ok, 503 = loading). */
+export function httpHealthProbe(
+  url: string,
+  o: { fetch?: typeof fetch; clock: { now(): number }; timeoutMs?: number },
+): EngineProbe {
+  const doFetch = o.fetch ?? fetch;
+  return {
+    async health() {
+      const checked_at = o.clock.now();
+      try {
+        const res = await doFetch(url, { signal: AbortSignal.timeout(o.timeoutMs ?? 5000) });
+        await res.body?.cancel().catch(() => {});
+        if (res.ok) return { status: 'ok', checked_at };
+        if (res.status === 503) return { status: 'loading', detail: 'HTTP 503', checked_at };
+        return { status: 'error', detail: `HTTP ${res.status}`, checked_at };
+      } catch (e) {
+        return { status: 'down', detail: (e as Error).message, checked_at };
+      }
+    },
+  };
+}
 
 /** Parse `systemctl show` KEY=VALUE output. */
 export function parseSystemctlShow(stdout: string): Record<string, string> {
@@ -234,15 +287,16 @@ function defaultProbes(o: SupervisorOptions): Partial<Record<EngineUnit, EngineP
   const core = createLlamaCppEngine({ ...base, baseUrl: o.config.engines.core_url });
   const embed = createEmbedEngineClient({ ...base, baseUrl: o.config.engines.embed_url });
   const gufo = createOpenAICompatClient({ ...base, baseUrl: o.config.engines.gufo_url });
-  const http = (url: string): EngineProbe => {
-    const c = createOpenAICompatClient({ ...base, baseUrl: url });
-    return { health: c.health };
-  };
   return {
     'ot-llm-core': llamaProbe(core),
     'ot-llm-embed': { health: embed.health },
     'ot-gufo': { health: gufo.health },
-    'ot-searxng': http(o.config.engines.searxng_url),
+    // SearXNG serves its health check on /healthz (it has no /health route).
+    'ot-searxng': httpHealthProbe(joinUrl(o.config.engines.searxng_url, '/healthz'), {
+      clock: o.clock,
+      ...(o.fetch ? { fetch: o.fetch } : {}),
+    }),
+    // ot-browser has no health route the core can reach: status comes from systemd alone.
   };
 }
 
@@ -266,9 +320,17 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
         return null;
       }
     });
+  const maxPackage = o.maxPackage ?? GUFO_MAX_PACKAGE;
   /** Adapters set by the last restartCore; undefined → keep what the env file already has. */
   let coreAdapters: AdapterPaths | undefined;
-  let currentProfile: EngineProfile = o.config.profile;
+  let currentProfile: EngineProfile = o.initialProfile ?? o.config.profile;
+  /**
+   * Stops requested per unit and not yet carried out. A start's health wait for such a unit is
+   * cancelled at once, so a stop never waits behind a 15-minute health timeout.
+   */
+  const pendingStops = new Map<EngineUnit, number>();
+  const healthWaits = new Map<EngineUnit, Set<AbortController>>();
+  const stopRequested = (unit: EngineUnit) => (pendingStops.get(unit) ?? 0) > 0;
   /** Serialise unit operations: concurrent start/stop of the same engine would race. */
   let queue: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -357,7 +419,18 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
       env.OT_ENGINE_ARGS = shellJoin([...embedEngineArgs(), ...extra]);
     } else if (unit === 'ot-gufo') {
       const gufoProfile: EngineProfile = PROFILES[profile].engine === 'gufo' ? profile : 'turbo';
-      Object.assign(env, gufoEnv(gufoProfile, { port: PORTS.gufo, slots: o.config.engines.parallel }));
+      const files = gufoModelFiles(manifest(), gufoProfile, maxPackage);
+      const at = (p: string) => `${CONTAINER_PATHS.models}/${p}`;
+      Object.assign(
+        env,
+        gufoEnv(gufoProfile, {
+          port: PORTS.gufo,
+          slots: o.config.engines.parallel,
+          modelPath: at(files.model),
+          mmprojPath: at(files.mmproj),
+          ...(files.draft ? { draftPath: at(files.draft) } : {}),
+        }),
+      );
       if (extra.length > 0) env.OT_GUFO_EXTRA_ARGS = shellJoin(extra);
     } else if (extra.length > 0) {
       env.OT_EXTRA_ARGS = shellJoin(extra);
@@ -366,39 +439,70 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     return env;
   }
 
-  function writeLaunchEnv(unit: EngineUnit, args?: EngineArgs): void {
-    const env = launchEnv(unit, args);
+  function writeFileAtomic(path: string, text: string): void {
     mkdirSync(envDir, { recursive: true });
-    const path = join(envDir, `${unit}.env`);
     const tmp = `${path}.tmp-${process.pid}`;
-    writeFileSync(tmp, envFileText(env), { mode: 0o640 });
+    writeFileSync(tmp, text, { mode: 0o640 });
     renameSync(tmp, path);
+  }
+
+  function writeLaunchEnv(unit: EngineUnit, args?: EngineArgs): void {
+    writeFileAtomic(join(envDir, `${unit}.env`), envFileText(launchEnv(unit, args)));
   }
 
   async function waitHealthy(unit: EngineUnit, timeoutMs = healthTimeout): Promise<void> {
     const probe = probes[unit];
     if (!probe) return;
-    const deadline = o.clock.now() + timeoutMs;
-    let last: EngineHealth | undefined;
-    for (;;) {
-      last = await probe.health();
-      if (last.status === 'ok') return;
-      if (managed) {
-        const st = mapActiveState((await showUnit(unit)).ActiveState);
-        if (st === 'failed')
-          throw new SupervisorError(`${unit} failed while starting (${last.detail ?? last.status})`, unit);
+    if (stopRequested(unit)) throw new StartCancelledError(unit);
+    const ac = new AbortController();
+    let waits = healthWaits.get(unit);
+    if (!waits) {
+      waits = new Set();
+      healthWaits.set(unit, waits);
+    }
+    waits.add(ac);
+    try {
+      const deadline = o.clock.now() + timeoutMs;
+      let last: EngineHealth | undefined;
+      for (;;) {
+        last = await probe.health();
+        if (ac.signal.aborted) throw new StartCancelledError(unit);
+        if (last.status === 'ok') return;
+        if (managed) {
+          const st = mapActiveState((await showUnit(unit)).ActiveState);
+          if (st === 'failed')
+            throw new SupervisorError(`${unit} failed while starting (${last.detail ?? last.status})`, unit);
+        }
+        if (o.clock.now() >= deadline) {
+          throw new SupervisorError(
+            `${unit} did not become healthy within ${Math.round(timeoutMs / 1000)} s (last: ${last.status}${last.detail ? `, ${last.detail}` : ''})`,
+            unit,
+          );
+        }
+        try {
+          await sleep(o.clock, pollMs, ac.signal);
+        } catch {
+          throw new StartCancelledError(unit);
+        }
       }
-      if (o.clock.now() >= deadline) {
-        throw new SupervisorError(
-          `${unit} did not become healthy within ${Math.round(timeoutMs / 1000)} s (last: ${last.status}${last.detail ? `, ${last.detail}` : ''})`,
-          unit,
-        );
-      }
-      await sleep(o.clock, pollMs);
+    } finally {
+      waits.delete(ac);
     }
   }
 
+  /** Cancel every pending health wait of `unit` and hold new ones off until the stop ran. */
+  function requestStop(unit: EngineUnit): () => void {
+    pendingStops.set(unit, (pendingStops.get(unit) ?? 0) + 1);
+    for (const ac of healthWaits.get(unit) ?? []) ac.abort();
+    return () => {
+      const n = (pendingStops.get(unit) ?? 1) - 1;
+      if (n > 0) pendingStops.set(unit, n);
+      else pendingStops.delete(unit);
+    };
+  }
+
   async function startUnit(unit: EngineUnit, args?: EngineArgs, verb: 'start' | 'restart' = 'start') {
+    if (stopRequested(unit)) throw new StartCancelledError(unit);
     if (!managed) {
       log.info('engines are managed externally (engines.supervisor = none); waiting for health only', { unit });
       await waitHealthy(unit);
@@ -464,38 +568,145 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     return status;
   }
 
+  const envPath = (unit: EngineUnit) => join(envDir, `${unit}.env`);
+
+  /**
+   * Whether the launch env start() would write differs from the env file the unit runs with. A
+   * unit without an env file was started by someone else (installer): it is left running.
+   */
+  function envChanged(unit: EngineUnit): boolean {
+    if (!existsSync(envPath(unit))) return false;
+    const current = readEnvFile(envPath(unit));
+    const next = launchEnv(unit);
+    const keys = new Set([...Object.keys(current), ...Object.keys(next)]);
+    for (const k of keys) if (current[k] !== next[k]) return true;
+    return false;
+  }
+
+  async function isActive(unit: EngineUnit): Promise<boolean> {
+    if (!managed) return (await probes[unit]?.health())?.status === 'ok';
+    const st = mapActiveState((await showUnit(unit)).ActiveState);
+    return st === 'active' || st === 'activating';
+  }
+
+  /** Bring `unit` up with the current profile's launch env (restart if it runs with another). */
+  async function ensureRunning(unit: EngineUnit, wasActive: boolean): Promise<void> {
+    await startUnit(unit, undefined, wasActive && managed && envChanged(unit) ? 'restart' : 'start');
+  }
+
+  async function applyProfileLocked(profile: EngineProfile): Promise<void> {
+    const spec = PROFILES[profile];
+    const prev = currentProfile;
+    if (managed) {
+      // Everything that can be known up front is checked before a single unit is touched.
+      const missing = missingModelFiles(manifest(), profile, maxPackage);
+      if (missing.length > 0) {
+        throw new SupervisorError(
+          `cannot switch to the ${profile} profile: missing ${missing.join('; ')} (run \`ot models pull --profile ${profile}\`)`,
+          spec.chatUnit,
+        );
+      }
+      let total = 0;
+      for (const u of spec.units) {
+        const need = PROFILES[profile].memoryBytes[u] ?? 0;
+        if (total + need > budget) throw new AdmissionError(u, need, total, budget);
+        total += need;
+      }
+    }
+    const before = new Map<EngineUnit, boolean>();
+    for (const u of INFERENCE_UNITS) before.set(u, await isActive(u));
+    log.info('applying engine profile', { from: prev, to: profile });
+
+    currentProfile = profile;
+    try {
+      for (const u of INFERENCE_UNITS) if (!spec.units.includes(u)) await stopUnit(u);
+      for (const u of spec.units) await ensureRunning(u, before.get(u) === true);
+      await o.onProfileChange?.(profile);
+      log.info('engine profile applied', { profile });
+    } catch (e) {
+      currentProfile = prev;
+      const cause = (e as Error).message;
+      log.error('engine profile switch failed; rolling back', { from: prev, to: profile, err: cause });
+      const problems: string[] = [];
+      // Stop what the new profile started, then bring back what ran before with its old env.
+      for (const u of spec.units) {
+        if (before.get(u)) continue;
+        await stopUnit(u).catch((err: unknown) => problems.push(`stop ${u}: ${(err as Error).message}`));
+      }
+      for (const u of INFERENCE_UNITS) {
+        if (!before.get(u)) continue;
+        await ensureRunning(u, true).catch((err: unknown) => problems.push(`start ${u}: ${(err as Error).message}`));
+      }
+      const state: string[] = [];
+      for (const u of INFERENCE_UNITS) {
+        state.push(`${u}=${(await isActive(u).catch(() => false)) ? 'running' : 'stopped'}`);
+      }
+      const err = new SupervisorError(
+        problems.length === 0
+          ? `switching to the ${profile} profile failed (${cause}); rolled back to ${prev} (${state.join(', ')})`
+          : `switching to the ${profile} profile failed (${cause}); rollback to ${prev} incomplete: ${problems.join('; ')} (${state.join(', ')})`,
+        e instanceof SupervisorError ? e.unit : spec.chatUnit,
+      );
+      (err as Error & { cause?: unknown }).cause = e;
+      throw err;
+    }
+  }
+
+  async function restartCoreLocked(adapters: AdapterPaths): Promise<void> {
+    const profile = profileOf();
+    if (!PROFILES[profile].dreamWeights) {
+      throw new SupervisorError(`${WEIGHT_UPDATES_REQUIRE_STANDARD} (current profile: ${profile})`, 'ot-llm-core');
+    }
+    // Validate paths before touching the running engine.
+    loraArgs(adapters, dataDir);
+    const prevAdapters = coreAdapters;
+    const path = envPath('ot-llm-core');
+    let prevEnvText: string | null = null;
+    try {
+      prevEnvText = readFileSync(path, 'utf8');
+    } catch {
+      prevEnvText = null;
+    }
+    coreAdapters = { ...adapters };
+    try {
+      await startUnit('ot-llm-core', undefined, 'restart');
+    } catch (e) {
+      // Never keep an adapter set the engine failed with: a later plain start, or systemd's
+      // Restart=always reading the env file, would load it again.
+      coreAdapters = prevAdapters;
+      if (prevEnvText !== null) writeFileAtomic(path, prevEnvText);
+      else rmSync(path, { force: true });
+      log.error('core restart with new adapters failed; restored the previous adapter set', {
+        err: (e as Error).message,
+      });
+      if (managed && !stopRequested('ot-llm-core') && prevEnvText !== null) {
+        try {
+          await startUnit('ot-llm-core', undefined, 'restart');
+        } catch (e2) {
+          const err = new SupervisorError(
+            `core restart failed (${(e as Error).message}); restarting with the previous adapters also failed: ${(e2 as Error).message}`,
+            'ot-llm-core',
+          );
+          (err as Error & { cause?: unknown }).cause = e;
+          throw err;
+        }
+      }
+      throw e;
+    }
+  }
+
   return {
     start: (unit, args) => serial(() => startUnit(EngineUnit.parse(unit), args)),
-    stop: (unit) => serial(() => stopUnit(EngineUnit.parse(unit))),
-
-    restartCore: (adapters) =>
-      serial(async () => {
-        const profile = profileOf();
-        if (!PROFILES[profile].dreamWeights) {
-          throw new SupervisorError(`${WEIGHT_UPDATES_REQUIRE_STANDARD} (current profile: ${profile})`, 'ot-llm-core');
-        }
-        // Validate paths before touching the running engine.
-        loraArgs(adapters, dataDir);
-        coreAdapters = { ...adapters };
-        await startUnit('ot-llm-core', undefined, 'restart');
-      }),
-
+    stop: (unit) => {
+      const u = EngineUnit.parse(unit);
+      // Cancel a start of this unit that is still waiting for health instead of queueing behind it.
+      const done = requestStop(u);
+      return serial(() => stopUnit(u)).finally(done);
+    },
+    restartCore: (adapters) => serial(() => restartCoreLocked(adapters)),
     status: () => Promise.all(EngineUnit.options.map((u) => unitStatus(u))),
-
-    applyProfile: (profile) =>
-      serial(async () => {
-        const spec = PROFILES[profile];
-        for (const u of INFERENCE_UNITS) if (!spec.units.includes(u)) await stopUnit(u);
-        const prev = currentProfile;
-        currentProfile = profile;
-        try {
-          for (const u of spec.units) await startUnit(u);
-        } catch (e) {
-          currentProfile = prev;
-          throw e;
-        }
-      }),
-
+    applyProfile: (profile) => serial(() => applyProfileLocked(profile)),
+    profile: profileOf,
     launchEnv,
     waitHealthy,
   };

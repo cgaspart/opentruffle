@@ -21,7 +21,10 @@ export interface RecorderOptions {
 
 export interface Recorder {
   handle(req: Request): Promise<Response>;
-  /** Resolves when every pending write has finished. */
+  /**
+   * Resolves when every pending write has finished; rejects with the write failures since the
+   * previous flush (later appends still run).
+   */
   flush(): Promise<void>;
 }
 
@@ -128,19 +131,40 @@ export function createRecorder(o: RecorderOptions): Recorder {
   let chain: Promise<void> = Promise.resolve();
   let seq = 0;
 
-  const append = (s: ScenarioInput) => {
-    chain = chain.then(() => {
-      mkdirSync(dirname(o.outFile), { recursive: true });
-      let list: unknown[] = [];
-      if (existsSync(o.outFile)) {
-        const doc = parseYaml(readFileSync(o.outFile, 'utf8')) as unknown;
-        list = Array.isArray(doc) ? doc : doc ? [doc] : [];
-      }
-      list.push(s);
-      writeFileSync(o.outFile, stringifyYaml(list, { lineWidth: 0 }));
-      o.onRecorded?.(s);
-    });
-    return chain;
+  /** Write failures since the last flush(); each write is isolated so one failure never blocks the next. */
+  let failures: Error[] = [];
+
+  const write = (s: ScenarioInput) => {
+    mkdirSync(dirname(o.outFile), { recursive: true });
+    let list: unknown[] = [];
+    if (existsSync(o.outFile)) {
+      const doc = parseYaml(readFileSync(o.outFile, 'utf8')) as unknown;
+      list = Array.isArray(doc) ? doc : doc ? [doc] : [];
+    }
+    list.push(s);
+    writeFileSync(o.outFile, stringifyYaml(list, { lineWidth: 0 }));
+    o.onRecorded?.(s);
+  };
+
+  const append = (s: ScenarioInput): void => {
+    chain = chain
+      .then(() => write(s))
+      .catch((e: unknown) => {
+        const err = e instanceof Error ? e : new Error(String(e));
+        failures.push(err);
+        process.stderr.write(`mock-llm record: could not append scenario ${s.name} to ${o.outFile}: ${err.message}\n`);
+      });
+  };
+
+  /** Wait for pending writes; rejects (once) with the failures since the previous flush. */
+  const flush = async (): Promise<void> => {
+    await chain;
+    if (failures.length === 0) return;
+    const errs = failures;
+    failures = [];
+    throw errs.length === 1
+      ? errs[0]
+      : new AggregateError(errs, `${errs.length} recorded scenarios could not be written to ${o.outFile}`);
   };
 
   const handle = async (req: Request): Promise<Response> => {
@@ -178,17 +202,20 @@ export function createRecorder(o: RecorderOptions): Recorder {
       },
       flush() {
         text += decoder.decode();
-        let captured: Captured;
+        let scenario: ScenarioInput;
         try {
-          captured = body.stream ? parseSseCompletion(text) : parseJsonCompletion(JSON.parse(text));
-        } catch {
+          const captured = body.stream ? parseSseCompletion(text) : parseJsonCompletion(JSON.parse(text));
+          scenario = scenarioFromExchange(body, captured, name);
+        } catch (e) {
+          // Never break the proxied response because a capture could not be converted.
+          process.stderr.write(`mock-llm record: could not convert ${name}: ${(e as Error).message}\n`);
           return;
         }
-        void append(scenarioFromExchange(body, captured, name));
+        append(scenario);
       },
     });
     return new Response(res.body.pipeThrough(tee), { status: res.status, headers: passHeaders });
   };
 
-  return { handle, flush: () => chain };
+  return { handle, flush };
 }

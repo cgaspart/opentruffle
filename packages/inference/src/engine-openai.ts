@@ -6,6 +6,11 @@
  * stream ends), `usage`/`timings` → usage, and a final `done`. Aborting the signal closes the HTTP
  * request (llama-server then stops generating) and the stream ends with `done{abort}`. A dropped
  * connection mid-stream raises `EngineError{code:'disconnected'}` (the agent maps it to fence_lost).
+ *
+ * Long generations: a non-streaming completion only receives response headers once generation
+ * finishes, and a queued request can sit silently for a long time. Node's global fetch would fail
+ * those after undici's 300 s header/body timeouts, so the default transport is undici's fetch with
+ * an Agent whose header/body timeouts are disabled (configurable through `requestTimeoutMs`).
  */
 import { sleep } from '@opentruffle/kernel';
 import type {
@@ -20,6 +25,7 @@ import type {
   ToolCall,
   Usage,
 } from '@opentruffle/shared';
+import { Agent, fetch as undiciFetch } from 'undici';
 
 export type EngineErrorCode =
   /** HTTP 503 "Loading model": the engine is up but still loading weights. */
@@ -77,6 +83,62 @@ export interface OpenAIEngineOptions extends InferenceDeps {
   /** Timeout for health checks (default 5000 ms). */
   healthTimeoutMs?: number;
   headers?: Record<string, string>;
+  /**
+   * Header and body timeout of the default transport in ms (default 0 = none: a completion may
+   * legitimately take longer than 5 minutes). Ignored when `fetch` is injected.
+   */
+  requestTimeoutMs?: number;
+}
+
+const agents = new Map<number, Agent>();
+
+/**
+ * undici fetch with an Agent whose header/body timeouts are `timeoutMs` (0 disables them). Agents
+ * are shared per timeout so every engine client reuses the same keep-alive pool.
+ */
+export function engineFetch(timeoutMs = 0): typeof fetch {
+  let agent = agents.get(timeoutMs);
+  if (!agent) {
+    agent = new Agent({ headersTimeout: timeoutMs, bodyTimeout: timeoutMs, connectTimeout: 10_000 });
+    agents.set(timeoutMs, agent);
+  }
+  const dispatcher = agent;
+  return ((input: string | URL | Request, init?: RequestInit) =>
+    undiciFetch(input as Parameters<typeof undiciFetch>[0], {
+      ...(init as Parameters<typeof undiciFetch>[1]),
+      dispatcher,
+    })) as unknown as typeof fetch;
+}
+
+/** Error codes meaning the connection was never established, so nothing reached the engine. */
+const CONNECT_FAILURE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+/** The first string `code` along an error's `cause` chain (undici wraps socket errors). */
+export function errorCode(e: unknown): string | undefined {
+  for (let cur = e, depth = 0; cur && depth < 5; depth++) {
+    const code = (cur as { code?: unknown }).code;
+    if (typeof code === 'string') return code;
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a fetch rejection happened before the request reached the engine. Errors without a code
+ * (plain "fetch failed") count as connection failures; header/body timeouts, resets and socket
+ * closes do not, because the engine may already be generating.
+ */
+export function isConnectFailure(e: unknown): boolean {
+  const code = errorCode(e);
+  return code === undefined || CONNECT_FAILURE_CODES.has(code);
 }
 
 /** The fields every OpenAI-compatible server accepts. */
@@ -241,7 +303,7 @@ export interface OpenAICompatClient {
 }
 
 export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatClient {
-  const doFetch = o.fetch ?? fetch;
+  const doFetch = o.fetch ?? engineFetch(o.requestTimeoutMs ?? 0);
   const flavor = o.flavor ?? openAIFlavor;
   const retries = o.retries ?? 2;
   const retryDelay = o.retryDelayMs ?? 1000;
@@ -250,6 +312,8 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
   async function request(path: string, init: RequestInit & { retries?: number } = {}): Promise<Response> {
     const max = init.retries ?? retries;
     const signal = init.signal ?? undefined;
+    const method = (init.method ?? 'GET').toUpperCase();
+    const idempotent = method === 'GET' || method === 'HEAD';
     for (let attempt = 0; ; attempt++) {
       let res: Response | undefined;
       let err: EngineError;
@@ -260,6 +324,15 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
         });
       } catch (e) {
         if (isAbort(e, signal)) throw signal?.reason ?? e;
+        if (!idempotent && !isConnectFailure(e)) {
+          // The request may have reached the engine (header/body timeout, reset mid-request):
+          // retrying a POST would run the whole generation again.
+          throw new EngineError(
+            'disconnected',
+            `${method} ${path} failed after reaching ${o.baseUrl} (${errorCode(e) ?? 'unknown'}): ${(e as Error).message}`,
+            { cause: e },
+          );
+        }
         err = new EngineError('unavailable', `engine unreachable at ${o.baseUrl}: ${(e as Error).message}`, {
           cause: e,
         });
@@ -388,7 +461,13 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
     if (finish === undefined && !sawDone) {
       throw new EngineError('disconnected', 'engine stream ended without a finish reason');
     }
-    const ordered = [...calls.entries()].sort((a, b) => a[0] - b[0]);
+    // finish_reason=length means generation stopped mid-turn: any tool call may be cut off, so
+    // none is reported as complete (the deltas were already streamed) and the turn ends `length`.
+    const truncated = finish === 'length';
+    if (truncated && calls.size > 0) {
+      log.warn('dropping tool calls cut off by finish_reason=length', { calls: calls.size });
+    }
+    const ordered = truncated ? [] : [...calls.entries()].sort((a, b) => a[0] - b[0]);
     for (const [index, c] of ordered) {
       const call: ToolCall = {
         id: c.id || genCallId(index),
@@ -398,7 +477,7 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
       yield { type: 'tool_call', index, call };
     }
     if (usage) yield { type: 'usage', usage };
-    yield { type: 'done', finish_reason: mapFinish(finish, calls.size > 0) };
+    yield { type: 'done', finish_reason: mapFinish(finish, ordered.length > 0) };
   }
 
   async function complete(req: ChatRequest, opt: { signal?: AbortSignal; slot?: SlotId } = {}): Promise<ChatResult> {
@@ -423,7 +502,12 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
     const choice = obj.choices?.[0];
     if (!choice?.message) throw new EngineError('bad_response', 'completion has no message', { text: raw });
     const msg = choice.message;
-    const toolCalls: ToolCall[] = (msg.tool_calls ?? []).map((c, i) => ({
+    // As in chat(): tool calls of a turn cut off by the token limit are never reported complete.
+    const truncated = choice.finish_reason === 'length';
+    if (truncated && (msg.tool_calls?.length ?? 0) > 0) {
+      log.warn('dropping tool calls cut off by finish_reason=length', { calls: msg.tool_calls?.length });
+    }
+    const toolCalls: ToolCall[] = (truncated ? [] : (msg.tool_calls ?? [])).map((c, i) => ({
       id: c.id || genCallId(i),
       type: 'function',
       function: { name: c.function?.name ?? '', arguments: c.function?.arguments ?? '' },

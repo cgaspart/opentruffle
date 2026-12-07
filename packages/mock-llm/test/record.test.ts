@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   createMockLlm,
+  createRecorder,
   loadScenarioFile,
   type MockLlmServerHandle,
   optionsFromEnv,
@@ -36,6 +37,43 @@ describe('record mode', () => {
   afterAll(async () => {
     await upstream.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a failed write neither crashes the process nor blocks later recordings', async () => {
+    const outFile = join(dir, 'blocked.yaml');
+    mkdirSync(outFile); // a directory where the YAML file should go: writes fail with EISDIR
+    const rejections: unknown[] = [];
+    const onRejection = (e: unknown) => rejections.push(e);
+    process.on('unhandledRejection', onRejection);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const recorder = createRecorder({ upstream: upstream.url, outFile });
+    const ask = async (content: string) => {
+      const res = await recorder.handle(
+        new Request('http://mock/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ messages: [{ role: 'user', content }] }),
+        }),
+      );
+      return res.text();
+    };
+    try {
+      // The proxied answer is unaffected by the failing write.
+      expect(JSON.parse(await ask('first'))).toMatchObject({ choices: [{ message: { content: 'Echo: first' } }] });
+      await expect(recorder.flush()).rejects.toMatchObject({ code: 'EISDIR' });
+      // Reported once; the queue keeps working once the path is writable again.
+      await expect(recorder.flush()).resolves.toBeUndefined();
+      rmSync(outFile, { recursive: true });
+      await ask('second');
+      await recorder.flush();
+      expect(loadScenarioFile(outFile).map((x) => x.match?.last_user_regex)).toEqual(['^\\s*second']);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(rejections).toEqual([]);
+      expect(stderr.mock.calls.some(([m]) => String(m).includes('could not append scenario'))).toBe(true);
+    } finally {
+      process.off('unhandledRejection', onRejection);
+      stderr.mockRestore();
+    }
   });
 
   it('proxies to the upstream, records scenarios and replays them', async () => {

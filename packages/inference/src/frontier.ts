@@ -14,6 +14,7 @@ import {
   type SettingsRepo,
   type Tool,
   type ToolProvider,
+  type ToolResult,
 } from '@opentruffle/shared';
 
 /** Vault keys holding the provider API keys. */
@@ -245,6 +246,8 @@ export function frontierPrompt(prompt: string, nodes: NodeRow[], maxChars: numbe
 
 export function frontierTools(deps: FrontierToolDeps): ToolProvider {
   const maxChars = deps.maxContextChars ?? 60_000;
+  const perUse = () => deps.settings.get('frontier').approval === 'per_use';
+  const aborted = (): ToolResult => ({ content: 'Frontier request aborted (run interrupted).', isError: true });
   const tool = (): Tool => ({
     name: ASK_FRONTIER_TOOL,
     description:
@@ -263,39 +266,57 @@ export function frontierTools(deps: FrontierToolDeps): ToolProvider {
       required: ['prompt'],
       additionalProperties: false,
     },
-    // Data leaves the device: never read-only. With approval 'per_use' it is also marked
-    // destructive so the permission gate asks every time (see contract gap notes).
+    // Data leaves the device, so the tool is never read-only. The §4.3 gate has no "always ask"
+    // annotation (ALWAYS_APPROVE_TOOLS in shared/tools.ts is a fixed list without ask_frontier;
+    // reported as a contract gap), and `destructiveHint` only marks a write, which read_write
+    // allows without asking. For approval 'per_use' the tool is therefore tagged `payment`: under
+    // read_write the gate then always asks (unless the user set "auto-pay under $X", which has no
+    // amount to compare here), proactive triggers ask, auto_review goes to the reviewer and
+    // read_only denies. The getters read the live setting, so a change applies without
+    // rebuilding the toolset.
     annotations: {
       readOnlyHint: false,
-      destructiveHint: deps.settings.get('frontier').approval === 'per_use',
+      get destructiveHint() {
+        return perUse();
+      },
+      get payment() {
+        return perUse();
+      },
     },
-    async execute(args) {
+    async execute(args, ctx) {
       const parsed = FrontierRequest.safeParse(args);
       if (!parsed.success) return { content: `invalid arguments: ${parsed.error.message}`, isError: true };
+      if (ctx.signal.aborted) return aborted();
       if (!deps.frontier.available()) {
         return { content: 'Frontier handoff is not available (disabled or air-gap mode).', isError: true };
       }
       const ids = [...new Set(parsed.data.include_node_ids ?? [])];
       let nodes: NodeRow[] = [];
       if (ids.length > 0) {
+        // Only nodes of the calling thread may leave the device: other conversations and System
+        // threads stay local even if the model (or an injected prompt) names their ids.
         const rows = deps.db
           .prepare<NodeRow>(
-            `SELECT id, thread_id, role, kind, content FROM nodes WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id`,
+            `SELECT id, thread_id, role, kind, content FROM nodes WHERE thread_id = ? AND id IN (${ids.map(() => '?').join(',')}) ORDER BY id`,
           )
-          .all(...ids);
-        nodes = rows;
-        const missing = ids.filter((id) => !rows.some((r) => r.id === id));
-        if (missing.length > 0) return { content: `unknown node ids: ${missing.join(', ')}`, isError: true };
+          .all(ctx.threadId, ...ids);
+        nodes = rows.filter((r) => r.thread_id === ctx.threadId);
+        const missing = ids.filter((id) => !nodes.some((r) => r.id === id));
+        if (missing.length > 0) {
+          return { content: `unknown node ids (not in this thread): ${missing.join(', ')}`, isError: true };
+        }
       }
       const full = frontierPrompt(parsed.data.prompt, nodes, maxChars);
+      const opt = { signal: ctx.signal };
       try {
         if (deps.frontier.askDetailed) {
-          const a = await deps.frontier.askDetailed(full);
+          const a = await deps.frontier.askDetailed(full, opt);
           return { content: a.text, data: { provider: a.provider, model: a.model, included_node_ids: ids } };
         }
-        const text = await deps.frontier.ask(full);
+        const text = await deps.frontier.ask(full, opt);
         return { content: text, data: { provider: deps.frontier.provider(), included_node_ids: ids } };
       } catch (e) {
+        if (ctx.signal.aborted) return aborted();
         deps.log.warn('ask_frontier failed', { err: (e as Error).message });
         return { content: `Frontier request failed: ${(e as Error).message}`, isError: true };
       }

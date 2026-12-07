@@ -40,9 +40,18 @@ export const WEIGHT_UPDATES_REQUIRE_STANDARD = 'Weight updates require the stand
 /**
  * Environment for `ot-gufo.container`. The flag names Gufo needs live in deploy/engines/gufo.env
  * (Chunk 15, checked against Gufo's docs/server.md at the pinned release); these OT_GUFO_*
- * variables are what that file interpolates.
+ * variables are what that file interpolates:
+ *   OT_GUFO_MODEL        Gufo's model id
+ *   OT_GUFO_MODEL_PATH   container path of the first weight shard (`--model`, Gufo finds the rest)
+ *   OT_GUFO_MMPROJ       container path of the vision projector (`--mmproj`)
+ *   OT_GUFO_DRAFT_PATH   DFlash2 drafter (`--dflash-model`), when downloaded
+ * The paths come from `gufoModelFiles()` over the manifest the registry wrote, so they always
+ * point at the files `modelSourcesFor()` downloaded (under the `/models` mount).
  */
-export function gufoEnv(profile: EngineProfile, o: { port?: number; host?: string; slots?: number } = {}) {
+export function gufoEnv(
+  profile: EngineProfile,
+  o: { port?: number; host?: string; slots?: number; modelPath?: string; mmprojPath?: string; draftPath?: string } = {},
+): Record<string, string> {
   const model = GUFO_MODELS[profile];
   if (!model) throw new RangeError(`profile ${profile} does not use Gufo`);
   return {
@@ -50,6 +59,9 @@ export function gufoEnv(profile: EngineProfile, o: { port?: number; host?: strin
     OT_GUFO_HOST: o.host ?? '0.0.0.0',
     OT_GUFO_PORT: String(o.port ?? PORTS.gufo),
     OT_GUFO_SLOTS: String(o.slots ?? 4),
+    ...(o.modelPath ? { OT_GUFO_MODEL_PATH: o.modelPath } : {}),
+    ...(o.mmprojPath ? { OT_GUFO_MMPROJ: o.mmprojPath } : {}),
+    ...(o.draftPath ? { OT_GUFO_DRAFT_PATH: o.draftPath } : {}),
   };
 }
 

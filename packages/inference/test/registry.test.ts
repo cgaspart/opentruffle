@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EMBED_ENGINE_DEFAULTS, ModelManifest, type PullProgress } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createModelRegistryControl, globToRegExp, RegistryError } from '../src/index.js';
+import { createModelRegistryControl, DEFAULT_REVISIONS, globToRegExp, RegistryError } from '../src/index.js';
 import { deps, handlerFetch } from './helpers.js';
 
 const HF = 'https://hf.test';
@@ -182,6 +182,9 @@ function fakeHub() {
   };
 }
 
+/** Follow `main` on every repo the lean profile pulls (instead of DEFAULT_REVISIONS). */
+const TRACK_MAIN = { 'unsloth/Qwen4-35B-A3B-GGUF': 'main', [EMBED_ENGINE_DEFAULTS.hfRepo]: 'main' };
+
 const CORE = {
   q4a: 'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
   q4b: 'UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf',
@@ -234,6 +237,8 @@ describe('model registry', () => {
       githubApi: GH,
       hfToken: 'hf_secret',
       retryDelayMs: 1,
+      // These tests exercise branch resolution; the release-pinned defaults have their own test.
+      revisions: TRACK_MAIN,
       // Fake `tar -xjf`: an archive holds one top-level directory.
       extract: async (archive: string, dest: string) => {
         extracted.push(archive);
@@ -401,7 +406,7 @@ describe('model registry', () => {
       dataDir: join(dir, 'other'),
       hfEndpoint: HF,
       githubApi: GH,
-      revisions: { 'unsloth/Qwen4-35B-A3B-GGUF': SHA_B },
+      revisions: { ...TRACK_MAIN, 'unsloth/Qwen4-35B-A3B-GGUF': SHA_B },
       extract: async (_a, d) => {
         mkdirSync(join(d, 'x'));
         writeFileSync(join(d, 'x', 'f'), '1');
@@ -410,6 +415,34 @@ describe('model registry', () => {
     const fourth = hub.log.length;
     await fresh.pull({ profile: 'lean' });
     expect(hub.log.slice(fourth).filter((l) => l.url.includes('unsloth') && l.url.includes('/revision/'))).toEqual([]);
+  });
+
+  it('uses the release-pinned commits by default without calling the revision API', async () => {
+    const core = 'unsloth/Qwen4-35B-A3B-GGUF';
+    const embed = EMBED_ENGINE_DEFAULTS.hfRepo;
+    for (const repo of [core, embed]) {
+      expect(DEFAULT_REVISIONS[repo]).toMatch(/^[0-9a-f]{40}$/);
+      // The release commit is an older commit; the branch head has moved on.
+      hub.advance(repo, DEFAULT_REVISIONS[repo] as string);
+      hub.advance(repo, SHA_B);
+    }
+    const reg = make({ revisions: {} });
+    const m = await reg.pull({ profile: 'lean' });
+    expect(hub.log.filter((l) => l.url.includes('/revision/'))).toEqual([]);
+    expect(m.files.filter((f) => f.repo === core).every((f) => f.revision === DEFAULT_REVISIONS[core])).toBe(true);
+    expect(m.files.filter((f) => f.repo === embed).every((f) => f.revision === DEFAULT_REVISIONS[embed])).toBe(true);
+    expect(
+      hub
+        .downloads()
+        .filter((l) => l.url.includes('/resolve/'))
+        .every((l) => !l.url.includes(SHA_B)),
+    ).toBe(true);
+
+    // An explicit update follows main instead.
+    const before = hub.log.length;
+    const updated = await reg.pull({ profile: 'lean', update: true });
+    expect(hub.log.slice(before).filter((l) => l.url.includes('/revision/main'))).toHaveLength(3);
+    expect(updated.files.filter((f) => f.repo === core).every((f) => f.revision === SHA_B)).toBe(true);
   });
 
   it('fails clearly on missing repos, empty matches, missing assets and HTTP errors', async () => {
@@ -448,6 +481,7 @@ describe('model registry', () => {
       hfEndpoint: HF,
       githubApi: GH,
       retryDelayMs: 1,
+      revisions: TRACK_MAIN,
     });
     await expect(reg.pull({ profile: 'lean' })).rejects.toThrow(/failed \(404\): Entry not found/);
     // 404 is fatal: no retries.

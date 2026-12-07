@@ -61,7 +61,10 @@ export interface PullOptions {
   profile: string;
   includeDreamBase?: boolean;
   signal?: AbortSignal;
-  /** Re-resolve revisions instead of reusing the commits pinned in the manifest. */
+  /**
+   * Explicit model update (`ot models pull --update`): follow each repo's `main` instead of the
+   * release-pinned commits (DEFAULT_REVISIONS) or the commits pinned in the manifest.
+   */
   update?: boolean;
 }
 
@@ -449,6 +452,8 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
       const sources = modelSourcesFor(profile, {
         ...(po.includeDreamBase !== undefined ? { includeDreamBase: po.includeDreamBase } : {}),
         ...(o.revisions ? { revisions: o.revisions } : {}),
+        // A plain pull uses the release-pinned commits; `update` follows each repo's main.
+        ...(po.update ? { track: true } : {}),
       });
 
       const plan: PlannedFile[] = [];
