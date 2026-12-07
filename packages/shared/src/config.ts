@@ -16,6 +16,7 @@ export const PORTS = {
   searxng: 7304,
   browser: 7305,
   novnc: 7306,
+  llmRerank: 7307,
   appMcp: 8080,
 } as const;
 
@@ -90,6 +91,19 @@ export const EMBED_ENGINE_DEFAULTS = {
   batchSize: 64,
 } as const;
 
+/** Optional cross-encoder reranker defaults (§2.4, §4.6). */
+export const RERANK_ENGINE_DEFAULTS = {
+  alias: 'rerank',
+  hfRepo: 'mradermacher/mxbai-rerank-large-v2-GGUF',
+  filename: 'mxbai-rerank-large-v2.Q8_0.gguf',
+  pooling: 'rank',
+  ctx: 8192,
+  parallel: 2,
+  batch: 4096,
+  topKIn: 40,
+  timeoutMs: 1500,
+} as const;
+
 /** Agent loop limits (§4.1, §4.4, §4.5). */
 export const AGENT_LIMITS = {
   maxSteps: 40,
@@ -113,11 +127,18 @@ export const RETRIEVAL = {
   chunkOverlap: 64,
   ftsTopK: 50,
   vecTopK: 50,
+  graphTopK: 30,
+  graphMaxHops: 2,
+  graphHopDecay: 0.65,
+  rerankTopK: 40,
   rrfK: 60,
   typeBoost: { profile: 1.3, memory: 1.2, node: 1.0, context_item: 0.9 },
+  kindBoost: { decision: 1.35, preference: 1.35, fact: 1.2, episode: 1.05 },
+  trustBoost: { user: 1.1, agent: 1.0, external: 0.85 },
   nodeHalfLifeDays: 45,
   mmrLambda: 0.7,
   dedupeCosine: 0.92,
+  entityMergeCosine: 0.88,
   minNodeChars: 200,
 } as const;
 
@@ -198,6 +219,7 @@ export const OtConfig = z.object({
     .object({
       core_url: z.string().default(`http://127.0.0.1:${PORTS.llmCore}`),
       embed_url: z.string().default(`http://127.0.0.1:${PORTS.llmEmbed}`),
+      rerank_url: z.string().optional(),
       gufo_url: z.string().default(`http://127.0.0.1:${PORTS.gufo}`),
       searxng_url: z.string().default(`http://127.0.0.1:${PORTS.searxng}`),
       browser_url: z.string().default(`http://127.0.0.1:${PORTS.browser}`),

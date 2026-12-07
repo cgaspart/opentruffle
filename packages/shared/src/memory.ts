@@ -6,11 +6,21 @@ import { Citation } from './convo.js';
 // Layer 2 memory (§1.4 L5–L11, §3.3, §4.6)
 // ---------------------------------------------------------------------------
 
+export const MemoryTrust = z.enum(['user', 'agent', 'external']);
+export type MemoryTrust = z.infer<typeof MemoryTrust>;
+
+export const MemoryKind = z.enum(['fact', 'episode', 'preference', 'decision']);
+export type MemoryKind = z.infer<typeof MemoryKind>;
+
 export const ProfileEntry = z.object({
   id: Id,
   key: z.string(),
   value: z.string(),
   source_node_ids: z.array(NodeId),
+  valid_from: Timestamp.nullable().optional(),
+  valid_to: Timestamp.nullable().optional(),
+  superseded_by: Id.nullable().optional(),
+  trust: MemoryTrust.optional(),
   created_at: Timestamp,
   updated_at: Timestamp,
   retired_at: Timestamp.nullable(),
@@ -22,10 +32,15 @@ export type MemoryCreatedBy = z.infer<typeof MemoryCreatedBy>;
 
 export const Memory = z.object({
   id: Id,
+  kind: MemoryKind.optional(),
   text: z.string(),
   tags: z.array(z.string()),
   entity_ids: z.array(Id),
   importance: z.number().min(0).max(1),
+  confidence: z.number().min(0).max(1).optional(),
+  trust: MemoryTrust.optional(),
+  valid_from: Timestamp.nullable().optional(),
+  valid_to: Timestamp.nullable().optional(),
   source_node_ids: z.array(NodeId),
   superseded_by: Id.nullable(),
   retired_at: Timestamp.nullable(),
@@ -133,12 +148,21 @@ export type ChunkOwner = z.infer<typeof ChunkOwner>;
 export const RetrieveOpts = z.object({
   limit: z.number().int().positive().optional(),
   types: z.array(ChunkOwnerType).optional(),
+  kinds: z.array(MemoryKind).optional(),
   thread_id: ThreadId.optional(),
   from: Timestamp.optional(),
   to: Timestamp.optional(),
+  /** Point-in-time query: match facts whose [valid_from, valid_to] covers this timestamp. */
+  as_of: Timestamp.optional(),
+  /** Include superseded/historical memories (defaults false unless `as_of` or past window is queried). */
+  include_historical: z.boolean().optional(),
   budget_tokens: z.number().int().positive().optional(),
   /** Set false to skip the vector leg (e.g. air-gapped embeds down). */
   vector: z.boolean().optional(),
+  /** Entity-graph traversal depth (0 disables graph leg; default 2). */
+  graph_hops: z.number().int().min(0).max(3).optional(),
+  /** Set false to skip cross-encoder reranking. */
+  rerank: z.boolean().optional(),
   mmr_lambda: z.number().min(0).max(1).optional(),
   tags: z.array(z.string()).optional(),
 });
@@ -150,6 +174,10 @@ export const RetrievedItem = z.object({
   text: z.string(),
   score: z.number(),
   occurred_at: Timestamp.nullable(),
+  kind: MemoryKind.optional(),
+  trust: MemoryTrust.optional(),
+  valid_from: Timestamp.nullable().optional(),
+  valid_to: Timestamp.nullable().optional(),
   /** Source metadata for citation chips. */
   citation: Citation,
 });
@@ -170,20 +198,45 @@ export type RecallPack = z.infer<typeof RecallPack>;
 // Reflector output (§4.6 "Write") — used as the json_schema response format
 // ---------------------------------------------------------------------------
 
+export const ReflectorRelation = z.object({
+  from: z.object({ kind: EntityKind, name: z.string() }),
+  rel: z.string().min(1),
+  to: z.object({ kind: EntityKind, name: z.string() }),
+  valid_from: Timestamp.optional(),
+  valid_to: Timestamp.optional(),
+});
+export type ReflectorRelation = z.infer<typeof ReflectorRelation>;
+
 export const ReflectorOutput = z.object({
-  profile: z.array(z.object({ key: z.string(), value: z.string(), source_node_ids: z.array(NodeId) })).default([]),
+  profile: z
+    .array(
+      z.object({
+        key: z.string(),
+        value: z.string(),
+        valid_from: Timestamp.optional(),
+        source_node_ids: z.array(NodeId),
+      }),
+    )
+    .default([]),
   memories: z
     .array(
       z.object({
         op: InsightOp,
         id: Id.optional(),
+        kind: MemoryKind.optional(),
         text: z.string(),
+        valid_from: Timestamp.optional(),
+        valid_to: Timestamp.optional(),
+        confidence: z.number().min(0).max(1).optional(),
         tags: z.array(z.string()).default([]),
-        entities: z.array(z.object({ kind: EntityKind, name: z.string() })).default([]),
+        entities: z
+          .array(z.object({ kind: EntityKind, name: z.string(), aliases: z.array(z.string()).optional() }))
+          .default([]),
         source_node_ids: z.array(NodeId).default([]),
       }),
     )
     .default([]),
+  relations: z.array(ReflectorRelation).optional(),
   insights: z
     .array(
       z.object({
@@ -224,15 +277,23 @@ export const ProfileEntryCreate = z.object({ key: z.string().min(1), value: z.st
 export const ProfileEntryUpdate = ProfileEntryCreate.partial();
 export const MemoryCreate = z.object({
   text: z.string().min(1),
+  kind: MemoryKind.optional(),
   tags: z.array(z.string()).default([]),
   entity_ids: z.array(Id).default([]),
   importance: z.number().min(0).max(1).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  valid_from: Timestamp.optional(),
+  valid_to: Timestamp.optional(),
 });
 export const MemoryUpdate = z.object({
   text: z.string().min(1).optional(),
+  kind: MemoryKind.optional(),
   tags: z.array(z.string()).optional(),
   entity_ids: z.array(Id).optional(),
   importance: z.number().min(0).max(1).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  valid_from: Timestamp.nullable().optional(),
+  valid_to: Timestamp.nullable().optional(),
 });
 export const InsightUpdate = z.object({
   text: z.string().min(1).optional(),

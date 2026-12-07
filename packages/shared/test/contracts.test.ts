@@ -21,7 +21,9 @@ import {
   OtConfig,
   openaiRoutes,
   parseEvent,
+  RERANK_ENGINE_DEFAULTS,
   ReflectorOutput,
+  RetrieveOpts,
   routes,
   ScheduleSpec,
   SendMessage,
@@ -331,8 +333,30 @@ describe('domain schemas', () => {
     expect(CycleLine.parse({ type: 'context', content: 'x' })).toMatchObject({ priority: 'normal', uris: [] });
   });
 
-  it('memory: reflector output defaults', () => {
+  it('memory: reflector output defaults and structured bi-temporal fields', () => {
     expect(ReflectorOutput.parse({})).toEqual({ profile: [], memories: [], insights: [], corrections: [] });
+    const full = ReflectorOutput.parse({
+      memories: [
+        {
+          op: 'create',
+          kind: 'decision',
+          text: 'Acme standardized on PostgreSQL 16 on 2026-12-08.',
+          valid_from: 1_796_688_000_000,
+          confidence: 0.95,
+          entities: [{ kind: 'org', name: 'Acme', aliases: ['Acme Corp'] }],
+        },
+      ],
+      relations: [{ from: { kind: 'org', name: 'Acme' }, rel: 'uses', to: { kind: 'topic', name: 'PostgreSQL 16' } }],
+    });
+    expect(full.memories[0]?.kind).toBe('decision');
+    expect(full.relations).toHaveLength(1);
+    expect(RetrieveOpts.parse({ as_of: 1000, graph_hops: 2, rerank: true, include_historical: true })).toMatchObject({
+      as_of: 1000,
+      graph_hops: 2,
+      rerank: true,
+      include_historical: true,
+    });
+    expect(RERANK_ENGINE_DEFAULTS.hfRepo).toBe('mradermacher/mxbai-rerank-large-v2-GGUF');
   });
 
   it('dream: trainer config defaults match §4.7.3/§4.7.4', () => {

@@ -16,6 +16,7 @@
 | Core engine | **llama.cpp `llama-server`, Vulkan RADV build at a pinned tag (≥ PR #33626)**, in a Podman Quadlet. Chosen because Dream needs runtime LoRA hot-swap, which llama.cpp documents. |
 | Alternate engine profiles | `turbo`: **Gufo** serving Qwen4-35B-A3B (about 3.4x prefill), with Dream adapters inactive. `max`: Gufo serving **Qwen3.8-Flash-Next** (Truffle's "180B" parity), with Dream disabled. |
 | Embeddings | `microsoft/harrier-oss-v1-0.6b` (`mradermacher/harrier-oss-v1-0.6b-GGUF` Q8_0) on a second `llama-server --embedding` |
+| Reranker | `mixedbread-ai/mxbai-rerank-large-v2` (`mradermacher/mxbai-rerank-large-v2-GGUF` Q8_0, Apache-2.0) on an optional `llama-server --reranking` (port 7307; degrades cleanly to RRF+MMR if off) |
 | Speech | **sherpa-onnx 2.0.3 (Node, CPU)**: Parakeet-TDT-0.6B-v3 int8 for STT, TEN-VAD, Kokoro-82M for TTS |
 | Vision | Qwen4-35B-A3B with `mmproj-BF16.gguf` |
 | Backend | **TypeScript on Node 26.14.0 LTS**, Hono 4.13.23, better-sqlite3 13.2.0 with sqlite-vec 0.1.9 and FTS5, croner 11.1.0, MCP SDK v2 2.4.0 |
@@ -242,6 +243,7 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
                      │  Quadlets (rootless podman, user=opentruffle):                                  │
                      │   ot-llm-core     llama-server Vulkan  127.0.0.1:7301  (/dev/dri)               │
                      │   ot-llm-embed    llama-server Vulkan  127.0.0.1:7302                           │
+                     │   ot-llm-rerank   llama-server Vulkan  127.0.0.1:7307  (optional; off in lean)  │
                      │   ot-gufo         (profile turbo|max)  127.0.0.1:7303  (/dev/dri,/dev/kfd)      │
                      │   ot-searxng      127.0.0.1:7304                                                │
                      │   ot-browser      agent-browser + Chromium + Xvfb + noVNC  127.0.0.1:7305/7306  │
@@ -258,6 +260,7 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | 7443 | 0.0.0.0 | opentruffle-core LAN TLS (local CA); can be disabled |
 | 7301 | 127.0.0.1 | llama-server core |
 | 7302 | 127.0.0.1 | llama-server embed |
+| 7307 | 127.0.0.1 | llama-server rerank (optional; disabled in `lean` profile) |
 | 7303 | 127.0.0.1 | Gufo (only in the `turbo` or `max` profile) |
 | 7304 | 127.0.0.1 | SearXNG |
 | 7305 | 127.0.0.1 | browser control (agent-browser daemon / CDP) |
@@ -280,6 +283,7 @@ Engines bind only to loopback. Gufo and llama-server have no meaningful auth, so
     core/Qwen4-35B-A3B/UD-Q6_K_XL/*.gguf, mmproj-BF16.gguf
     core-hf/Qwen4-35B-A3B/                 # bf16 safetensors for Dream (downloaded only if Dream enabled)
     embed/harrier-oss-v1-0.6b.Q8_0.gguf
+    rerank/mxbai-rerank-large-v2.Q8_0.gguf
     speech/parakeet-tdt-0.6b-v3-int8/, ten-vad.onnx, kokoro-multi-lang-v1_0/
     manifest.json                          # repo, revision, sha256 per file
   adapters/<adapter_id>/{adapter_model.safetensors, adapter.gguf, metrics.json, lessons.jsonl}
@@ -331,6 +335,15 @@ llama-server --host 0.0.0.0 --port 7302 --alias embed \
 ```
 Queries are prefixed `Instruct: Given a personal-assistant query, retrieve relevant memories and messages\nQuery: `. Documents have no prefix. The vector dimension is 1024 (L2-normalised; Harrier does not use MRL truncation, so Map clustering operates on the full 1024-d vectors).
 
+**Reranker (`ot-llm-rerank.container`, optional; enabled in `standard`/`turbo`, off in `lean`):**
+```
+llama-server --host 0.0.0.0 --port 7307 --alias rerank \
+  -m /models/rerank/mxbai-rerank-large-v2.Q8_0.gguf \
+  --reranking --pooling rank -ngl 999 -fa on \
+  -c 8192 -np 2 -b 4096 -ub 4096
+```
+Serves `POST /v1/rerank` for 4-way memory retrieval (§4.6). Stopped alongside `ot-llm-core` and `ot-llm-embed` during Dream; if unavailable, `retrieve.ts` falls back transparently to RRF + type/trust/temporal scoring + MMR.
+
 **Gufo (profiles `turbo` / `max`, `ot-gufo.container`)** uses the image `ghcr.io/opentruffle/gufo:<pinned release>`. The model is `qwen4-35b-a3b` for turbo or `qwen3.8-flash-next` for max, served on 127.0.0.1:7303 with the OpenAI and Responses routes. Exact flag names live in `deploy/engines/gufo.env`, are checked against Gufo's `docs/server.md` at the pinned release, and are asserted by `ot doctor` with `gufo --help`. In these profiles `ot-llm-core` is stopped, and the Dream UI shows "Weight updates require the standard profile".
 
 **Speech** runs in-process (sherpa-onnx Node in a worker thread):
@@ -345,11 +358,12 @@ Queries are prefixed `Instruct: Given a personal-assistant query, retrieve relev
 | Vision | `unsloth/Qwen4-35B-A3B-GGUF` | `mmproj-BF16.gguf` | ~1 GB |
 | Dream base (training) | `Qwen/Qwen4-35B-A3B` | `*.safetensors`, `config.json`, tokenizer | ~114 GB bf16 (only if Dream is enabled) |
 | Embeddings | `mradermacher/harrier-oss-v1-0.6b-GGUF` (from `microsoft/harrier-oss-v1-0.6b`, MIT) | `harrier-oss-v1-0.6b.Q8_0.gguf` | ~0.64 GB |
+| Reranker | `mradermacher/mxbai-rerank-large-v2-GGUF` (from `mixedbread-ai/mxbai-rerank-large-v2`, Apache-2.0) | `mxbai-rerank-large-v2.Q8_0.gguf` | ~1.6 GB |
 | STT | sherpa-onnx release assets | `sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2` | ~0.65 GB |
 | VAD | sherpa-onnx assets | `ten-vad.onnx` | ~0.3 MB |
 | TTS | sherpa-onnx assets | `kokoro-multi-lang-v1_0.tar.bz2` | ~0.35 GB |
 | `max` profile | `Qwen/Qwen3.8-Flash-Next` in Gufo's packaged format | as Gufo specifies | 65–95 GB |
-| Upgrade options | `Qwen/Qwen3-Embedding-4B-GGUF` (higher English/code accuracy, ~4.3 GB, MRL); `google/embeddinggemma-2` (multimodal, 8K ctx); `Qwen/Qwen3-ASR-1.7B` (via Gufo) | | |
+| Upgrade options | `Qwen/Qwen3-Embedding-4B-GGUF` (higher English/code accuracy, ~4.3 GB, MRL); `google/embeddinggemma-2` (multimodal, 8K ctx); `gscoppino/Qwen3-Reranker-4B-GGUF-llama_cpp` (heavier instruction-aware/code reranker, ~4.3 GB); `Qwen/Qwen3-ASR-1.7B` (via Gufo) | | |
 
 The downloader (`packages/inference/src/registry.ts`) resolves `revision` to a commit SHA, downloads with HTTP Range resume, verifies sha256 against the HF API `lfs.oid`, and writes `models/manifest.json`. The research says Qwen4 is four days old, so the manifest pins a revision.
 
@@ -361,14 +375,15 @@ The downloader (`packages/inference/src/registry.ts`) resolves `revision` to a c
 | KV + compute, 4 × 131K slots, f16 (hybrid linear attention keeps this small) | GTT | ~10–14 GB (measured at install) |
 | LoRA adapters ×2 (rank 16) | GTT | <0.5 GB |
 | Embedding server | GTT | ~1.5 GB |
+| Reranker server (optional; off in `lean`) | GTT | ~2.5 GB |
 | sherpa-onnx STT + VAD + TTS | RAM | ~1.5 GB |
 | Browser container | RAM | ~1.5 GB |
 | Node core, SQLite page cache | RAM | ~1.5 GB |
 | App containers (about 10) + SearXNG | RAM | ~1.5 GB |
-| **Resident total** | | **~72–76 GB** |
-| Headroom (UMAP, image captioning bursts, OS page cache) | | ~50 GB |
+| **Resident total** | | **~74–79 GB** |
+| Headroom (UMAP, image captioning bursts, OS page cache) | | ~45 GB |
 
-**During Dream** `ot-llm-core` and `ot-llm-embed` are stopped. The trainer gets `MemoryMax=96G` and `PYTORCH_CUDA_ALLOC_CONF` capping use at 0.8. Its estimated peak is about 70–80 GB: NF4 linear layers at about 17.5 GB, bf16 engram embeddings at about 40 GB, LoRA and optimizer under 1 GB, and activations for 8K sequences with gradient checkpointing at about 8–12 GB.
+**During Dream** `ot-llm-core`, `ot-llm-embed` and `ot-llm-rerank` are stopped. The trainer gets `MemoryMax=96G` and `PYTORCH_CUDA_ALLOC_CONF` capping use at 0.8. Its estimated peak is about 70–80 GB: NF4 linear layers at about 17.5 GB, bf16 engram embeddings at about 40 GB, LoRA and optimizer under 1 GB, and activations for 8K sequences with gradient checkpointing at about 8–12 GB.
 
 ---
 
@@ -732,29 +747,43 @@ Items 1–4 change rarely. When they change, the next request re-prefills, so in
 - **Lossless guarantee:** nothing is deleted. `history_expand(summary_id)` returns the covered nodes, paged, and anchors let the model jump directly to them.
 - Compaction runs on slot 3 between runs. For Main, the next run restores slot 0 from the slot save made after compaction, so there is no cold prefill.
 
-### 4.6 Layer 2: memory write and recall pipeline
-**Indexing:** every node (user, assistant and tool result over 200 characters), context item, memory, extracted document and image caption is chunked (512 tokens, 64 overlap). The chunks go into `chunks` and FTS, and a `memory.embed` job batches 64 per call to `/v1/embeddings` and fills `chunks_vec`. Images get a caption from the core model with vision (slot 3, low priority), and the caption is embedded.
+### 4.6 Layer 2: structured memory write and 4-way TEMPR recall pipeline
+Designed around late-2026 LongMemEval/LoCoMo evidence (`docs/research/structured-memory.md`): typed cognitive memory banks, bi-temporal ADD-only history, write-time coreference/date normalization, canonical entity aliasing, 4-way hybrid retrieval + cross-encoder reranking, and source-trust anti-poisoning boundaries — all inside our single SQLite file.
 
-**Recall (`retrieve.ts`):**
-1. Retrieve FTS5 bm25 top 50 and vector top 50 (query with the instruction prefix).
-2. Fuse with RRF (k=60).
-3. Boost by type: profile 1.3, memory 1.2, node 1.0, context 0.9.
-4. Apply recency decay (half-life 45 days for nodes; none for memories).
-5. Apply MMR (λ=0.7).
-6. Pack into the token budget. Results carry source metadata for citation chips.
+**Schema extension (`packages/memory/migrations/0200_structured_memory.sql`, owned by Chunk 3):**
+- Adds to `memories`: `kind TEXT NOT NULL DEFAULT 'fact' CHECK(kind IN('fact','episode','preference','decision'))`, `valid_from INTEGER`, `valid_to INTEGER`, `confidence REAL NOT NULL DEFAULT 0.85`, `trust TEXT NOT NULL DEFAULT 'agent' CHECK(trust IN('user','agent','external'))`.
+- Adds to `profile_entries`: `valid_from INTEGER`, `valid_to INTEGER`, `superseded_by TEXT`, `trust TEXT NOT NULL DEFAULT 'user' CHECK(trust IN('user','agent','external'))`.
+- Adds `entity_aliases(alias_norm TEXT NOT NULL, entity_id TEXT NOT NULL, PRIMARY KEY(alias_norm, entity_id))` plus reverse indexes `memories(valid_to, retired_at, kind)` and `entity_links(target_type, target_id)` for fast O(1) alias lookup and 1–2 hop graph traversal.
 
-**Write (`reflector.ts`):** a job on slot 3 with reasoning off and a JSON-schema response format. Its input is the nodes since the last reflection, the top 20 related memories, the current insights and any tool errors or approval rejections in the window. Its output:
+**Indexing:** every node (user, assistant and tool result over 200 characters), context item, memory, entity summary, extracted document and image caption is chunked (512 tokens, 64 overlap). Chunks go into `chunks` and `chunks_fts`, and a `memory.embed` job batches 64 per call to `/v1/embeddings` (`harrier-oss-v1-0.6b`) and fills `chunks_vec`. Images get a caption from the core model with vision (slot 3, low priority), and the caption is embedded.
+
+**4-way TEMPR Recall + Rerank (`retrieve.ts`, `graph.ts`, `temporal.ts`, `rerank.ts`):**
+1. **Leg 1 — Lexical (FTS5 BM25):** top 50 candidates.
+2. **Leg 2 — Semantic (`sqlite-vec` cosine):** top 50 candidates (query with Harrier's instruction prefix).
+3. **Leg 3 — Entity-graph hop (`graph.ts`):** match entities mentioned in the query via `entity_aliases` + FTS on `entities`, traverse 1–2 hops across `entity_links` (`valid_to IS NULL`, or overlapping the query time window) with hop decay `0.65`, returning up to 30 entity-connected memories, nodes and context items.
+4. **Leg 4 — Temporal filter (`temporal.ts`):** parse explicit/relative time expressions from the query (or honour explicit `as_of` / `from` / `to` / `include_historical` opts). By default prefer active truths (`valid_to IS NULL`); when a query asks about a past period, include superseded rows whose `[valid_from, valid_to]` interval overlaps that window and annotate them with their validity range.
+5. **Fusion & weighting:** fuse all legs with RRF (`k=60`) → boost by owner/memory kind (`profile` 1.3, `decision`/`preference` 1.35, `fact` 1.2, `episode` 1.05, `node` 1.0, `context_item` 0.9) → multiply by trust weight (`user` 1.1, `agent` 1.0, `external` 0.85) → apply recency decay (45-day half-life for raw nodes and `episode` memories; none for active `fact`/`decision`/`preference`).
+6. **Cross-encoder rerank (`rerank.ts`):** send top 40 fused candidates to `RerankEngine` (`mxbai-rerank-large-v2` via `/v1/rerank`, 1.5 s timeout). Blend normalised rerank score with temporal/trust validity. If the reranker is disabled or unreachable, skip cleanly and keep step 5's ranking.
+7. **Diversity & pack:** apply MMR (`λ=0.7`) and pack into the token budget (2.5K tokens). Results carry source metadata for citation chips plus `[valid_from..valid_to]` markers on historical facts.
+
+**Structured Write (`reflector.ts`, `entities.ts`):** a job on slot 3 with reasoning off and a JSON-schema response format. Its input is the nodes since the last reflection (with message timestamps and source provenance), the top 20 related active memories, current insights, canonical entity matches, and any tool errors or approval rejections in the window. Its output:
 ```json
-{"profile":[{"key","value","source_node_ids"}],
- "memories":[{"op":"create|update|retire","id?","text","tags","entities":[{"kind","name"}],"source_node_ids"}],
+{"profile":[{"key","value","valid_from?","source_node_ids"}],
+ "memories":[{"op":"create|update|retire","id?","kind":"fact|episode|preference|decision","text","valid_from?","valid_to?","confidence?","tags","entities":[{"kind","name","aliases?"}],"source_node_ids"}],
+ "relations":[{"from":{"kind","name"},"rel","to":{"kind","name"},"valid_from?","valid_to?"}],
  "insights":[{"op":"create|update|retire","id?","text","scope","scope_ref?","cause_kind","cause_node_ids"}],
  "corrections":[{"old":"…","new":"…","source_node_ids"}]}
 ```
-The reflector then validates the output and dedupes by cosine: above 0.92 a create becomes an update. Every insight op writes an `insight_changes` row, and every correction enqueues a `memory.sweep` job. Entity mentions upsert `entities` and `entity_links`. User edits in Settings also write `insight_changes` with `cause_kind='user_edit'`.
+Write-time guarantees:
+- **Coreference & absolute-date normalization:** the Reflector prompt requires every memory/profile statement to be self-contained — resolving pronouns to canonical entity names and relative dates (*"yesterday"*, *"next Tuesday"*) to ISO-8601 dates anchored to the turn timestamp.
+- **Bi-temporal ADD-only superseding:** `update` on an existing `memory` or `profile_entry` **never overwrites `text` in place**. It closes the previous row (`valid_to = event_ts ?? now`, `retired_at = now`, `superseded_by = new_id`) and inserts a fresh row (`valid_from = event_ts ?? now`, `valid_to = NULL`). Cosine > 0.92 dedupe checks semantics: identical restatements reinforce `confidence` and `updated_at`; state changes supersede via ADD-only.
+- **Canonical entity resolution (`entities.ts`):** before creating an entity, match normalized names/aliases in `entity_aliases` (lowercased, diacritic-folded) and same-kind entity embeddings (cosine > 0.88). Merge new aliases onto the existing canonical entity and write `entity_links` with `valid_from`/`valid_to`.
+- **Trust & anti-poisoning gate:** derive `trust` from the causing source (`user` for direct user turns/edits, `agent` for agent synthesis, `external` for ingested `context_items` from mail/chat/web). **`external`-trust sources may create `external`-trust memories/episodes, but cannot overwrite or retire `user`-trust profile entries, decisions or insights** — conflicting external claims are recorded as lower-trust candidates or flagged for user review.
+- Every insight op writes an `insight_changes` row, and every correction enqueues a `memory.sweep` job. User edits in Settings write `trust='user'` and `insight_changes` with `cause_kind='user_edit'`.
 
-**Sweeper (`sweeper.ts`):** for each correction, a hybrid search finds memories, profile entries and insights that mention `old`. The LLM rewrites each one or reports no change. Every change is logged and a `memory.changed` event is emitted.
+**Sweeper (`sweeper.ts`):** for each correction, a 4-way search finds active memories, profile entries and insights referencing `old`. For each item needing change, it applies ADD-only superseding (closing `valid_to` + `superseded_by` on the old row and inserting the updated row) while honouring trust boundaries. Every change is logged and a `memory.changed` event is emitted.
 
-**Weekly review (`weekly-review.ts`, Sunday 02:00, before Dream):** pages through the profile, memories and insights in batches of 50, with the newest related entries as context. It retires superseded, nonexistent or stale entries with reasons, merges near-duplicates, and mines repeated manual workflows, which become proposal cards (H9).
+**Weekly review (`weekly-review.ts`, Sunday 02:00, before Dream):** pages through the profile, memories, entities and insights in batches of 50 with the newest related entries as context. It retires superseded or stale entries with reasons, decays low-confidence stale episodes, merges duplicate entities (`entity_aliases` + re-pointed `entity_links`), refreshes entity summaries, and mines repeated manual workflows into proposal cards (H9).
 
 ### 4.7 Layer 3: Dream (nightly consolidation into weights)
 
@@ -1187,7 +1216,7 @@ export interface MapApi { rebuild(o: { full: boolean }): Promise<void>; query(q:
 | 0 | **Foundation** | `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `biome.json`, `vitest.workspace.ts`, `.nvmrc`, `.github/workflows/ci.yml`, `packages/shared/**`, `packages/kernel/src/{bus,jobs,clock,log,config,settings,index}.ts`, `packages/db/src/{open,migrate,index}.ts`, `packages/db/migrations/0001_init.sql` | — | Builds; job queue (lease, retry, dedupe) and bus (replay) tests; schema applies with sqlite-vec loaded |
 | 1 | **Inference + mock** | `packages/inference/src/{engine-openai,llamacpp,gufo,embed,supervisor,registry,profiles,frontier,index}.ts`, `packages/mock-llm/src/{server,scenarios,embeddings,faults,record,index}.ts`, `packages/mock-llm/scenarios/*.yaml`, `packages/inference/test/contract.ts` | 0 | ChatEngine/EmbedEngine against mock; supervisor via an injectable `systemctl` runner; HF downloader with resume and sha checks (mocked HTTP) |
 | 2 | **Agent runtime** | `packages/agent/src/{threads,nodes,runs,run-manager,slots,context,compaction,approvals,dynamic-tools,attachments,search,http,index}.ts`, `packages/agent/src/runtime/{types,pi}.ts`, `packages/agent/src/tools/{registry,gate,reviewer}.ts`, `packages/agent/src/tools/builtin/{history,threads,attachments}.ts`, `packages/agent/prompts/{system,compaction,reviewer}.md`, `packages/agent/migrations/01xx_*.sql` | 0, 1 (mock) | Scenario tests: streaming, steer and queue, interrupt, approvals parking and resume, compaction plus `history_expand`, prefix-stability test (assembled prefix bytes are unchanged across turns) |
-| 3 | **Memory** | `packages/memory/src/{repo,chunker,indexer,retrieve,reflector,sweeper,weekly-review,entities,insights,tools,http,index}.ts`, `packages/memory/prompts/*.md` | 0, 1 | RRF/MMR unit tests; reflector dedupe; `insightsAsOf` correctness; sweeper rewrites |
+| 3 | **Memory** | `packages/memory/src/{repo,chunker,indexer,retrieve,graph,temporal,rerank,reflector,sweeper,weekly-review,entities,insights,tools,http,index}.ts`, `packages/memory/prompts/*.md`, `packages/memory/migrations/0200_structured_memory.sql` | 0, 1 | 4-way TEMPR retrieval (FTS5 + vec + entity graph hop + temporal filter) + optional reranker fallback; bi-temporal ADD-only superseding & `as_of` point-in-time queries; entity alias canonicalization; external-trust poisoning block; `insightsAsOf` correctness; sweeper ADD-only rewrites |
 | 4 | **Proactive** | `packages/proactive/src/{ingest,triage,bulletin,scheduler,automations,reminders,briefing,meeting-prep,onboarding-research,tools,http,index}.ts`, `packages/proactive/src/cards/{repo,score,live}.ts`, `packages/proactive/prompts/*.md` | 0, 2 (AgentApi), 3 (Retriever) via interfaces | Fake-clock scheduler tests (windows, days, coalescing, no overlap, gates); triage batching; card dedupe and expiry |
 | 5 | **Apps runtime** | `packages/apps/src/{manifest,catalog,installer,steps,connections,mcp-manager,background,oauth,vault,updater,tools,http,index}.ts`, `packages/apps/src/runners/{podman,process}.ts`, `sdk/python/opentruffle_app/**`, `templates/app-python/**`, `docs/app-sdk.md` | 0, 2 (ToolProvider) | Process-runner MCP round trip with an example app; JSONL cycle parsing; three-failure intervention; OAuth PKCE with a mock authorization server; vault seal/unseal |
 | 6a | **Connectors: mail and calendar** | `packages/connectors/src/{google,imap,caldav}/**` | 0, 5 (`BuiltinApp`) | MockAgent fixtures; GreenMail and Radicale in the container tier |

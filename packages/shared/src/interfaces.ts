@@ -221,6 +221,16 @@ export interface EmbedEngine {
   dim: number;
 }
 
+export interface RerankResult {
+  index: number;
+  score: number;
+}
+
+/** Optional cross-encoder reranker backed by `llama-server --reranking` (§4.6). */
+export interface RerankEngine {
+  rerank(query: string, documents: string[], o?: { topN?: number; signal?: AbortSignal }): Promise<RerankResult[]>;
+}
+
 export interface Supervisor {
   start(unit: EngineUnit, args?: EngineArgs): Promise<void>;
   stop(unit: EngineUnit): Promise<void>;
@@ -528,6 +538,7 @@ export interface InferenceDeps extends Pick<KernelDeps, 'clock' | 'log' | 'confi
 }
 export type CreateChatEngine = (deps: InferenceDeps & { baseUrl: string; model?: string }) => ChatEngine;
 export type CreateEmbedEngine = (deps: InferenceDeps & { baseUrl: string; dim?: number }) => EmbedEngine;
+export type CreateRerankEngine = (deps: InferenceDeps & { baseUrl: string; model?: string }) => RerankEngine;
 export type CreateSupervisor = (
   deps: InferenceDeps & {
     run?: (cmd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
@@ -560,6 +571,8 @@ export type CreateAgent = (deps: AgentDeps) => AgentModule;
 export interface MemoryDeps extends KernelDeps {
   chat: ChatEngine;
   embed: EmbedEngine;
+  /** Optional cross-encoder reranker (§4.6); retrieval degrades to RRF+MMR when absent. */
+  rerank?: RerankEngine;
   /** Weekly review's automation-proposal cards (H9). Lazy: proactive is built after memory. */
   cards?: () => CardStore;
 }
