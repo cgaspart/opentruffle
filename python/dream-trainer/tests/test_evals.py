@@ -1,0 +1,248 @@
+"""Likelihood evals: aggregation, paired bootstrap, the regression rule and pack loading (§4.7.5)."""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from ot_dream.data import AnchorExample, PersonalizationExample, TokenSeq
+from ot_dream.evals_likelihood import (
+    EvalTask,
+    PackError,
+    Scores,
+    Unit,
+    aggregate,
+    build_pack_tasks,
+    compare,
+    judge,
+    load_items,
+    load_manifest,
+    paired_bootstrap_se,
+    reduce_unit,
+    regression_delta,
+)
+from ot_dream.personalization import build_personalization_tasks, margin
+
+
+def _task(task: str, measure: str = "ppl", normalize: bool = False, higher: bool = False) -> EvalTask:
+    return EvalTask("m", "likelihood", task, measure, higher, normalize=normalize)  # type: ignore[arg-type]
+
+
+def test_aggregate_measures() -> None:
+    num = np.array([-2.0, -4.0])
+    den = np.array([2.0, 2.0])
+    assert aggregate("ppl", num, den) == pytest.approx(math.exp(1.5))
+    assert aggregate("loglik", num, den) == pytest.approx(-1.5)
+    assert aggregate("accuracy", np.array([1.0, 0.0, 1.0, 1.0]), np.ones(4)) == pytest.approx(75.0)
+    assert aggregate("margin", np.array([0.5, -0.1]), np.ones(2)) == pytest.approx(0.2)
+    assert math.isnan(aggregate("ppl", np.zeros(0), np.zeros(0)))
+
+
+def test_reduce_unit_per_task() -> None:
+    unit = Unit("u", (), answer=1)
+    lp = [np.array([-1.0, -1.0, -1.0])]
+    assert reduce_unit(_task("text"), unit, lp) == (-3.0, 3.0)
+    # mc: raw sum picks the short option, length-normalised picks the better per-token option.
+    choices = [np.array([-0.9]), np.array([-0.5, -0.5])]
+    assert reduce_unit(_task("mc", "accuracy"), unit, choices) == (0.0, 1.0)
+    assert reduce_unit(_task("mc", "accuracy"), Unit("u", (), answer=0), choices) == (1.0, 1.0)
+    assert reduce_unit(_task("mc", "accuracy", normalize=True), unit, choices) == (1.0, 1.0)
+    pair = [np.array([-1.0, -2.0]), np.array([-3.0])]
+    assert reduce_unit(_task("pair", "margin"), unit, pair) == pytest.approx((1.5, 1.0))
+
+
+def test_paired_bootstrap_se() -> None:
+    rng = np.random.default_rng(0)
+    n = 200
+    base = rng.normal(-2.0, 0.5, n)
+    den = np.full(n, 10.0)
+    same = paired_bootstrap_se("loglik", (base, den), (base, den), 500, np.random.default_rng(1))
+    assert same == 0.0  # identical paired scores never differ under resampling
+    shifted = base + rng.normal(0.1, 0.3, n)
+    se = paired_bootstrap_se("loglik", (shifted, den), (base, den), 1000, np.random.default_rng(1))
+    # Analytic SE of a mean difference: sd(diff/den) / sqrt(n).
+    expected = np.std((shifted - base) / 10.0, ddof=1) / math.sqrt(n)
+    assert se == pytest.approx(expected, rel=0.15)
+    assert paired_bootstrap_se("ppl", (base[:1], den[:1]), (base[:1], den[:1]), 100, rng) == 0.0
+
+
+def test_regression_delta_and_judge() -> None:
+    assert regression_delta("ppl", 10.0) == pytest.approx(0.15)
+    assert regression_delta("accuracy", 50.0) == 1.0
+    assert regression_delta("generation", 50.0) == 2.0
+    assert regression_delta("margin", 1.0) == 0.0
+    # ppl (lower is better): +1% is within the 1.5% tolerance, +2% is a regression.
+    assert judge("ppl", False, 10.1, 10.0, 0.0) == (False, False)
+    assert judge("ppl", False, 10.2, 10.0, 0.0) == (True, False)
+    # ... unless noise (2·SE) is larger than the tolerance.
+    assert judge("ppl", False, 10.2, 10.0, 0.2) == (False, False)
+    # accuracy (higher is better): −1.5 pt regresses, +3 pt with SE 1 improves.
+    assert judge("accuracy", True, 48.5, 50.0, 0.1) == (True, False)
+    assert judge("accuracy", True, 53.0, 50.0, 1.0) == (False, True)
+    assert judge("margin", True, 0.5, 0.4, 0.0) == (False, True)
+
+
+def test_compare_builds_results_and_is_deterministic() -> None:
+    task = _task("text")
+    task.units = [Unit(str(i), ()) for i in range(5)]
+    cand = {"m": Scores(np.array([-1.0, -1.2, -0.9, -1.1, -1.0]), np.ones(5))}
+    best = {"m": Scores(np.array([-1.1, -1.3, -1.0, -1.0, -1.2]), np.ones(5))}
+    a = compare([task], cand, best, 200, seed=7)
+    b = compare([task], cand, best, 200, seed=7)
+    assert a == b and len(a) == 1
+    r = a[0]
+    assert r.metric == "m" and r.n == 5 and r.measure == "ppl" and not r.higher_is_better
+    assert r.delta == pytest.approx(r.candidate - r.best)
+    assert r.candidate < r.best and r.se > 0
+    assert compare([task], cand, {}, 200, seed=7) == []
+
+
+def _write_pack(root: Path, metrics: dict[str, Any], files: dict[str, list[dict[str, Any]]]) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    for name, rows in files.items():
+        (root / name).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (root / "manifest.json").write_text(json.dumps({"schema_version": 1, "seed": 1, "metrics": metrics}))
+    return root
+
+
+def _spec(task: str, file: str, measure: str = "ppl", n: int = 10, **kw: Any) -> dict[str, Any]:
+    return {"task": task, "measure": measure, "higher_is_better": measure != "ppl", "n": n, "file": file, **kw}
+
+
+def test_manifest_errors(tmp_path: Path) -> None:
+    with pytest.raises(PackError, match="cannot read"):
+        load_manifest(tmp_path)
+    (tmp_path / "manifest.json").write_text('{"schema_version": 2, "seed": 0, "metrics": {}}')
+    with pytest.raises(PackError, match="invalid eval pack manifest"):
+        load_manifest(tmp_path)
+
+
+def test_items_are_checked_and_capped(tmp_path: Path) -> None:
+    rows = [{"id": f"t{i}", "text": f"text {i}"} for i in range(5)]
+    pack = _write_pack(tmp_path, {"t": _spec("text", "t.jsonl", n=3)}, {"t.jsonl": rows})
+    spec = load_manifest(pack).metrics["t"]
+    assert [i.id for i in load_items(pack, "t", spec)] == ["t0", "t1", "t2"]  # type: ignore[attr-defined]
+
+    spec_sha = spec.model_copy(update={"sha256": "0" * 64})
+    with pytest.raises(PackError, match="sha256"):
+        load_items(pack, "t", spec_sha)
+    (pack / "t.jsonl").write_text('{"id": "x"}\n')
+    with pytest.raises(PackError, match=r"t.jsonl:1: invalid text item"):
+        load_items(pack, "t", spec)
+    (pack / "t.jsonl").write_text("\n")
+    with pytest.raises(PackError, match="no items"):
+        load_items(pack, "t", spec)
+    (pack / "t.jsonl").unlink()
+    with pytest.raises(PackError, match="missing"):
+        load_items(pack, "t", spec)
+
+
+def test_build_pack_tasks_tokenises_every_task_type(tmp_path: Path, tokenizer: Any) -> None:
+    chat = {
+        "id": "c0",
+        "messages": [
+            {"role": "user", "content": "What's the weather?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "1", "type": "function", "function": {"name": "w", "arguments": "{}"}}],
+            },
+        ],
+        "tools": [{"type": "function", "function": {"name": "w", "description": "weather", "parameters": {}}}],
+    }
+    bad_chat = {"id": "c1", "messages": [{"role": "user", "content": "no answer"}]}
+    pack = _write_pack(
+        tmp_path,
+        {
+            "text": _spec("text", "text.jsonl"),
+            "comp": _spec("completion", "comp.jsonl", "loglik"),
+            "chat": _spec("chat", "chat.jsonl"),
+            "mc": _spec("mc", "mc.jsonl", "accuracy", normalize=True),
+            "pair": _spec("pair", "pair.jsonl", "margin"),
+            "broken": _spec("text", "missing.jsonl"),
+        },
+        {
+            "text.jsonl": [{"id": "t0", "text": "A short document."}],
+            "comp.jsonl": [{"id": "q0", "prompt": "Q: 1+1?\nA:", "target": " 2"}],
+            "chat.jsonl": [chat, bad_chat],
+            "mc.jsonl": [{"id": "m0", "prompt": "Sky colour:", "choices": [" blue", " green"], "answer": 0}],
+            "pair.jsonl": [
+                {
+                    "id": "p0",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "chosen": "Hello!",
+                    "rejected": "Go away.",
+                }
+            ],
+        },
+    )
+    errors: list[str] = []
+    tasks = build_pack_tasks(
+        pack, tokenizer, 512, ["text", "comp", "chat", "mc", "pair", "broken", "absent"], on_error=errors.append
+    )
+    by = {t.metric: t for t in tasks}
+    assert list(by) == ["text", "comp", "chat", "mc", "pair"]
+    assert len(by["mc"].units[0].seqs) == 2 and by["mc"].normalize
+    assert len(by["pair"].units[0].seqs) == 2
+    assert by["chat"].skipped == 1 and len(by["chat"].units) == 1
+    chat_text = tokenizer.decode(list(by["chat"].units[0].seqs[0].scored_ids))
+    assert '"name": "w"' in chat_text and chat_text.endswith("<|im_end|>")
+    pair_texts = [tokenizer.decode(list(s.scored_ids)) for s in by["pair"].units[0].seqs]
+    assert pair_texts == ["Hello!", "Go away."]
+    assert len(errors) == 2
+    assert any("missing.jsonl is missing" in e for e in errors)
+    assert any("absent is not in the eval pack" in e for e in errors)
+
+
+def test_dataset_turns_replace_the_pack_multiturn_metric(tmp_path: Path, tokenizer: Any) -> None:
+    pack = _write_pack(
+        tmp_path, {"multiturn_chat_ppl": _spec("chat", "mt.jsonl")}, {"mt.jsonl": [{"id": "x", "messages": []}]}
+    )
+    turns = [AnchorExample("user-turn-9", "user_unchanged", TokenSeq((1, 2, 3, 4), 2))]
+    tasks = build_pack_tasks(pack, tokenizer, 512, None, dataset_chat=turns)
+    assert len(tasks) == 1 and tasks[0].units[0].id == "user-turn-9"
+    assert tasks[0].measure == "ppl" and not tasks[0].higher_is_better
+
+
+def test_pack_from_the_builder_loads(eval_pack: Path, tokenizer: Any) -> None:
+    manifest = load_manifest(eval_pack)
+    assert len(manifest.metrics) == 15
+    errors: list[str] = []
+    tasks = build_pack_tasks(eval_pack, tokenizer, 1024, on_error=errors.append)
+    assert errors == []
+    assert {t.metric for t in tasks} == set(manifest.metrics)
+    assert all(t.units and t.skipped == 0 for t in tasks)
+
+
+def test_tampered_pack_file_is_reported(eval_pack: Path, tmp_path: Path, tokenizer: Any) -> None:
+    pack = tmp_path / "pack"
+    shutil.copytree(eval_pack, pack)
+    target = pack / load_manifest(pack).metrics["wikitext_ppl"].file
+    target.write_text(target.read_text().replace("Article", "Artikel"))
+    errors: list[str] = []
+    tasks = build_pack_tasks(pack, tokenizer, 1024, ["wikitext_ppl", "mmlu_pro"], on_error=errors.append)
+    assert [t.metric for t in tasks] == ["mmlu_pro"]
+    assert len(errors) == 1 and "sha256" in errors[0]
+
+
+def test_personalization_tasks() -> None:
+    seq = TokenSeq((1, 2, 3, 4), 2)
+    examples = [
+        PersonalizationExample("g", "gold", seq, seq),
+        PersonalizationExample("a", "authored", seq, seq),
+    ]
+    tasks = build_personalization_tasks(examples)
+    by = {t.metric: t for t in tasks}
+    assert list(by) == ["gold_ppl", "preference_margin", "authorship_margin"]
+    assert by["gold_ppl"].measure == "ppl" and [u.id for u in by["gold_ppl"].units] == ["g"]
+    assert by["preference_margin"].measure == "margin" and by["preference_margin"].higher_is_better
+    assert [u.id for u in by["authorship_margin"].units] == ["a"]
+    assert [t.metric for t in build_personalization_tasks(examples[1:])] == ["authorship_margin"]
+    assert all(t.kind == "personalization" for t in tasks)
+    assert margin(np.array([-1.0, -1.0]), np.array([-2.0])) == pytest.approx(1.0)
