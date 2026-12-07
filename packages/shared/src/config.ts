@@ -78,8 +78,11 @@ export const CORE_ENGINE_DEFAULTS = {
 /** Embedding server defaults (§2.4). */
 export const EMBED_ENGINE_DEFAULTS = {
   alias: 'embed',
+  hfRepo: 'mradermacher/harrier-oss-v1-0.6b-GGUF',
+  filename: 'harrier-oss-v1-0.6b.Q8_0.gguf',
+  pooling: 'last',
   dim: 1024,
-  mapDim: 256,
+  mapDim: 1024,
   ctx: 32_768,
   parallel: 4,
   batch: 8192,

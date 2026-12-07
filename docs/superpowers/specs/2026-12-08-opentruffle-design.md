@@ -15,8 +15,8 @@
 | Core LLM | **Qwen/Qwen4-35B-A3B** (Apache-2.0, 35B MoE with 3B active, 1M context, vision, MTP head), quant `unsloth/Qwen4-35B-A3B-GGUF` **UD-Q6_K_XL** |
 | Core engine | **llama.cpp `llama-server`, Vulkan RADV build at a pinned tag (≥ PR #33626)**, in a Podman Quadlet. Chosen because Dream needs runtime LoRA hot-swap, which llama.cpp documents. |
 | Alternate engine profiles | `turbo`: **Gufo** serving Qwen4-35B-A3B (about 3.4x prefill), with Dream adapters inactive. `max`: Gufo serving **Qwen3.8-Flash-Next** (Truffle's "180B" parity), with Dream disabled. |
-| Embeddings | `Qwen/Qwen3-Embedding-0.6B-GGUF` Q8_0 on a second `llama-server --embedding` |
-| Speech | **sherpa-onnx 2.0.3 (Node, CPU)**: Parakeet-TDT-0.6B-v3 int8 for STT, Silero VAD, Kokoro-82M for TTS |
+| Embeddings | `microsoft/harrier-oss-v1-0.6b` (`mradermacher/harrier-oss-v1-0.6b-GGUF` Q8_0) on a second `llama-server --embedding` |
+| Speech | **sherpa-onnx 2.0.3 (Node, CPU)**: Parakeet-TDT-0.6B-v3 int8 for STT, TEN-VAD, Kokoro-82M for TTS |
 | Vision | Qwen4-35B-A3B with `mmproj-BF16.gguf` |
 | Backend | **TypeScript on Node 26.14.0 LTS**, Hono 4.13.23, better-sqlite3 13.2.0 with sqlite-vec 0.1.9 and FTS5, croner 11.1.0, MCP SDK v2 2.4.0 |
 | Agent harness | **pi** (`@earendil-works/pi-agent-core` / `pi-ai` 1.8.0) behind our own `AgentRuntime` interface |
@@ -146,7 +146,7 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | L5 | Layer 2: user profile (weighted heavily), memories (people, projects, details), behavioural insights (global, per-context or situational) | `profile_entries`, `memories`, `insights` with scope | v1 | |
 | L6 | Insights written or revised after feedback, tool errors or interactions; each change recorded with its cause | Reflector job; `insight_changes` with `cause_node_ids` and `cause_kind` | v1 | |
 | L7 | View and edit User profile, memories with tag search, filter and autocomplete; Custom instructions | Settings → Memory, Settings → Custom instructions | v1 | |
-| L8 | Local embeddings model for memory | Qwen3-Embedding-0.6B | v1 | |
+| L8 | Local embeddings model for memory | `microsoft/harrier-oss-v1-0.6b` | v1 | |
 | L9 | Create Memory quick action; reminder tools | `+` menu → Create memory; `reminder_create` tool | v1 | |
 | L10 | Stale-memory sweepers triggered by corrections | `sweeper.ts` job | v1 | |
 | L11 | Weekly review retires superseded or stale entries | `weekly-review.ts`, Sunday 02:00 | v1 | |
@@ -279,8 +279,8 @@ Engines bind only to loopback. Gufo and llama-server have no meaningful auth, so
   models/
     core/Qwen4-35B-A3B/UD-Q6_K_XL/*.gguf, mmproj-BF16.gguf
     core-hf/Qwen4-35B-A3B/                 # bf16 safetensors for Dream (downloaded only if Dream enabled)
-    embed/Qwen3-Embedding-0.6B-Q8_0.gguf
-    speech/parakeet-tdt-0.6b-v3-int8/, silero_vad.onnx, kokoro-multi-lang-v1_0/
+    embed/harrier-oss-v1-0.6b.Q8_0.gguf
+    speech/parakeet-tdt-0.6b-v3-int8/, ten-vad.onnx, kokoro-multi-lang-v1_0/
     manifest.json                          # repo, revision, sha256 per file
   adapters/<adapter_id>/{adapter_model.safetensors, adapter.gguf, metrics.json, lessons.jsonl}
   dream/<YYYY-MM-DD>/{dataset.jsonl, teacher_topk.safetensors, train.log, evals.json}
@@ -325,17 +325,17 @@ llama-server \
 **Embeddings (`ot-llm-embed.container`):**
 ```
 llama-server --host 0.0.0.0 --port 7302 --alias embed \
-  -m /models/embed/Qwen3-Embedding-0.6B-Q8_0.gguf \
+  -m /models/embed/harrier-oss-v1-0.6b.Q8_0.gguf \
   --embedding --pooling last -ngl 999 -fa on \
   -c 32768 -np 4 -b 8192 -ub 8192
 ```
-Queries are prefixed `Instruct: Given a personal-assistant query, retrieve relevant memories and messages\nQuery: `. Documents have no prefix. The vector dimension is 1024 (Map clustering truncates to 256 using MRL).
+Queries are prefixed `Instruct: Given a personal-assistant query, retrieve relevant memories and messages\nQuery: `. Documents have no prefix. The vector dimension is 1024 (L2-normalised; Harrier does not use MRL truncation, so Map clustering operates on the full 1024-d vectors).
 
 **Gufo (profiles `turbo` / `max`, `ot-gufo.container`)** uses the image `ghcr.io/opentruffle/gufo:<pinned release>`. The model is `qwen4-35b-a3b` for turbo or `qwen3.8-flash-next` for max, served on 127.0.0.1:7303 with the OpenAI and Responses routes. Exact flag names live in `deploy/engines/gufo.env`, are checked against Gufo's `docs/server.md` at the pinned release, and are asserted by `ot doctor` with `gufo --help`. In these profiles `ot-llm-core` is stopped, and the Dream UI shows "Weight updates require the standard profile".
 
 **Speech** runs in-process (sherpa-onnx Node in a worker thread):
 - STT `sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`, num_threads 4.
-- VAD `silero_vad.onnx`.
+- VAD `ten-vad.onnx` (`tenVad`, window size 256 at 16 kHz).
 - TTS `kokoro-multi-lang-v1_0`, num_threads 4, default voice `af_heart` (configurable).
 
 ### 2.5 Models: exact repos and files
@@ -344,12 +344,12 @@ Queries are prefixed `Instruct: Given a personal-assistant query, retrieve relev
 | Core | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q6_K_XL/*` (lean profile: `UD-Q4_K_XL/*`) | 52.2 GB (36.2) |
 | Vision | `unsloth/Qwen4-35B-A3B-GGUF` | `mmproj-BF16.gguf` | ~1 GB |
 | Dream base (training) | `Qwen/Qwen4-35B-A3B` | `*.safetensors`, `config.json`, tokenizer | ~114 GB bf16 (only if Dream is enabled) |
-| Embeddings | `Qwen/Qwen3-Embedding-0.6B-GGUF` | `Qwen3-Embedding-0.6B-Q8_0.gguf` | ~0.65 GB |
+| Embeddings | `mradermacher/harrier-oss-v1-0.6b-GGUF` (from `microsoft/harrier-oss-v1-0.6b`, MIT) | `harrier-oss-v1-0.6b.Q8_0.gguf` | ~0.64 GB |
 | STT | sherpa-onnx release assets | `sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2` | ~0.65 GB |
-| VAD | sherpa-onnx assets | `silero_vad.onnx` | 2 MB |
+| VAD | sherpa-onnx assets | `ten-vad.onnx` | ~0.3 MB |
 | TTS | sherpa-onnx assets | `kokoro-multi-lang-v1_0.tar.bz2` | ~0.35 GB |
 | `max` profile | `Qwen/Qwen3.8-Flash-Next` in Gufo's packaged format | as Gufo specifies | 65–95 GB |
-| Upgrade options | `microsoft/harrier-oss-v1-0.6b` (embeddings, if a GGUF is published); `Qwen/Qwen3-ASR-1.7B` (via Gufo) | | |
+| Upgrade options | `Qwen/Qwen3-Embedding-4B-GGUF` (higher English/code accuracy, ~4.3 GB, MRL); `google/embeddinggemma-2` (multimodal, 8K ctx); `Qwen/Qwen3-ASR-1.7B` (via Gufo) | | |
 
 The downloader (`packages/inference/src/registry.ts`) resolves `revision` to a commit SHA, downloads with HTTP Range resume, verifies sha256 against the HF API `lfs.oid`, and writes `models/manifest.json`. The research says Qwen4 is four days old, so the manifest pins a revision.
 
@@ -946,7 +946,7 @@ Idle means no user message, PWA foreground ping or `/v1` request for 45 minutes.
 ### 4.11 Map (knowledge map)
 - **Items:** documents and attachments (with captions), context items grouped by conversation (an email thread, a Slack thread), memories, entities (people, projects), calendar events and saved images. Each item's embedding is the mean of its chunk vectors.
 - **Projection (`project.ts`, worker thread):** umap-js with nNeighbors 15, minDist 0.1 and a fixed seed, run on up to 40K sampled items. The rest are placed at the inverse-distance-weighted mean of their 5 nearest projected neighbours. Each epoch is initialised from the previous coordinates to keep the layout stable.
-- **Clusters (`cluster.ts`):** recursive spherical k-means on 256-d MRL-truncated normalised vectors. k is chosen from 4–12 by silhouette, depth is at most 3, and a cluster stops splitting at 60 items or fewer. Cluster identity is kept across epochs by Hungarian matching of centroids (cosine above 0.8 keeps the id and label).
+- **Clusters (`cluster.ts`):** recursive spherical k-means on 1024-d L2-normalised vectors (no MRL truncation). k is chosen from 4–12 by silhouette, depth is at most 3, and a cluster stops splitting at 60 items or fewer. Cluster identity is kept across epochs by Hungarian matching of centroids (cosine above 0.8 keeps the id and label).
 - **Labels (`label.ts`):** for new or changed clusters only, the core model (slot 3) receives 12 representative titles and the parent label and returns a label of at most 4 words.
 - **Views:** `all`, and `now` (items from the last 7 days, clustered separately with depth 2).
 - **Query (`query.ts`):** embed the query, find the nearest items and the cluster with the highest mass, and return the highlight ids and the focus cluster. An agent run in a transient side thread, using `map_query` and `history_search`, produces the answer with citations.
