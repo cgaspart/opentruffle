@@ -1,0 +1,33 @@
+import { QueryClient } from '@tanstack/react-query';
+import { isApiError } from './api';
+
+/** Query keys shared by every view (other chunks patch the same caches). */
+export const qk = {
+  authStatus: ['auth', 'status'] as const,
+  settings: ['settings'] as const,
+  threads: ['threads'] as const,
+  nodes: (threadId: number) => ['nodes', threadId] as const,
+  node: (nodeId: number) => ['node', nodeId] as const,
+  approval: (id: string) => ['approval', id] as const,
+  search: (q: string, thread: number | null) => ['search', q, thread] as const,
+  remote: ['system', 'remote'] as const,
+};
+
+export function createQueryClient(): QueryClient {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        // SSE keeps caches fresh; refetching on focus would only duplicate that.
+        staleTime: 30_000,
+        refetchOnWindowFocus: false,
+        retry: (count, err) => {
+          if (isApiError(err) && err.status >= 400 && err.status < 500) return false;
+          return count < 2;
+        },
+      },
+      mutations: { retry: false },
+    },
+  });
+}
+
+export const queryClient: QueryClient = createQueryClient();

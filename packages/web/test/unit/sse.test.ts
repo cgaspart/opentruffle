@@ -1,0 +1,211 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createEventStream, EventHub, type SseMessage, SseParser } from '../../src/lib/sse.ts';
+import { node } from './helpers.ts';
+
+describe('SseParser', () => {
+  const collect = (chunks: string[]) => {
+    const out: SseMessage[] = [];
+    const p = new SseParser((m) => out.push(m));
+    for (const c of chunks) p.push(c);
+    return out;
+  };
+
+  it('parses id, event and multi-line data across chunk boundaries', () => {
+    const out = collect(['id: 4\nevent: node.cre', 'ated\ndata: {"a":\ndata: 1}\n', '\n']);
+    expect(out).toEqual([{ id: '4', event: 'node.created', data: '{"a":\n1}' }]);
+  });
+
+  it('handles CRLF split between chunks, comments and the default event name', () => {
+    const out = collect([': ping\r\n\r\ndata: x\r', '\n\r\n']);
+    expect(out).toEqual([{ id: null, event: 'message', data: 'x' }]);
+  });
+
+  it('keeps the last id for following events and reports retry', () => {
+    const out = collect(['retry: 300\n\n', 'id: 7\nevent: a\ndata: 1\n\nevent: b\ndata: 2\n\n']);
+    expect(out[0]).toMatchObject({ event: '__retry', retry: 300 });
+    expect(out[1]).toMatchObject({ id: '7', event: 'a' });
+    expect(out[2]).toMatchObject({ id: '7', event: 'b' });
+  });
+
+  it('drops an unterminated event at end of stream', () => {
+    const out: SseMessage[] = [];
+    const p = new SseParser((m) => out.push(m));
+    p.push('event: a\ndata: 1\n');
+    p.end();
+    p.push('\n');
+    expect(out).toEqual([]);
+  });
+});
+
+describe('EventHub', () => {
+  it('delivers to typed and wildcard listeners and survives a throwing listener', () => {
+    const hub = new EventHub();
+    const seen: string[] = [];
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    hub.on('node.created', () => {
+      throw new Error('boom');
+    });
+    const off = hub.on('node.created', (e) => seen.push(`typed:${e.payload.node.id}`));
+    hub.on('*', (e) => seen.push(`any:${e.type}`));
+    const e = { seq: 1, ts: 0, type: 'node.created' as const, payload: { node: node({ id: 9 }) } };
+    hub.emit(e);
+    off();
+    hub.emit(e);
+    expect(seen).toEqual(['typed:9', 'any:node.created', 'any:node.created']);
+    err.mockRestore();
+  });
+});
+
+/** A fetch whose response bodies the test writes into. */
+function scriptedFetch() {
+  const calls: { headers: Record<string, string> }[] = [];
+  const bodies: ReadableStreamDefaultController<Uint8Array>[] = [];
+  let status = 200;
+  const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    calls.push({ headers: { ...(init?.headers as Record<string, string>) } });
+    if (status !== 200) return new Response(null, { status });
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        bodies.push(c);
+        init?.signal?.addEventListener('abort', () => {
+          try {
+            c.error(new DOMException('aborted', 'AbortError'));
+          } catch {
+            // already closed
+          }
+        });
+      },
+    });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+  const enc = new TextEncoder();
+  return {
+    fetch: fetch as unknown as typeof globalThis.fetch,
+    calls,
+    setStatus: (s: number) => {
+      status = s;
+    },
+    write: (text: string) => bodies[bodies.length - 1]!.enqueue(enc.encode(text)),
+    close: () => bodies[bodies.length - 1]!.close(),
+  };
+}
+
+const frame = (seq: number, type: string, payload: unknown) =>
+  `id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
+
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+describe('createEventStream', () => {
+  it('delivers parsed events, dedupes replayed seqs and resumes with Last-Event-ID', async () => {
+    const f = scriptedFetch();
+    const timers: (() => void)[] = [];
+    const events: { type: string; seq: number }[] = [];
+    const reconnects = vi.fn();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const s = createEventStream({
+      fetch: f.fetch,
+      onEvent: (e) => events.push({ type: e.type, seq: e.seq }),
+      onReconnect: reconnects,
+      setTimeout: (fn) => timers.push(fn),
+      clearTimeout: () => {},
+      random: () => 0.5,
+    });
+    s.start();
+    await tick();
+    expect(s.status).toBe('open');
+    expect(f.calls[0]!.headers['last-event-id']).toBeUndefined();
+    f.write(frame(1, 'node.created', { node: node({ id: 1 }) }));
+    f.write(frame(1, 'node.delta', { node_id: 1, run_id: 'r', channel: 'text', delta: 'hi' }));
+    f.write(frame(1, 'node.created', { node: node({ id: 1 }) })); // replayed duplicate
+    f.write(frame(2, 'not.a.type', {}));
+    await tick();
+    expect(events).toEqual([
+      { type: 'node.created', seq: 1 },
+      { type: 'node.delta', seq: 1 },
+    ]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+
+    f.close();
+    await tick();
+    expect(s.status).toBe('reconnecting');
+    timers.shift()!();
+    await tick();
+    expect(f.calls[1]!.headers['last-event-id']).toBe(String(s.lastSeq));
+    expect(reconnects).toHaveBeenCalledTimes(1);
+    s.stop();
+    expect(s.status).toBe('closed');
+  });
+
+  it('reports every open (first one too) and each advance of the persisted cursor', async () => {
+    const f = scriptedFetch();
+    const timers: (() => void)[] = [];
+    const opens: { reconnect: boolean; resumed: boolean }[] = [];
+    const seqs: number[] = [];
+    const s = createEventStream({
+      fetch: f.fetch,
+      since: 41,
+      onEvent: () => {},
+      onOpen: (i) => opens.push(i),
+      onSeq: (n) => seqs.push(n),
+      setTimeout: (fn) => timers.push(fn),
+      clearTimeout: () => {},
+      random: () => 0.5,
+    });
+    s.start();
+    await tick();
+    expect(f.calls[0]!.headers['last-event-id']).toBe('41');
+    expect(opens).toEqual([{ reconnect: false, resumed: true }]);
+    f.write(frame(42, 'node.created', { node: node({ id: 1 }) }));
+    f.write(frame(42, 'node.delta', { node_id: 1, run_id: 'r', channel: 'text', delta: 'x' }));
+    f.write(frame(43, 'node.created', { node: node({ id: 2 }) }));
+    await tick();
+    expect(seqs).toEqual([42, 43]);
+    f.close();
+    await tick();
+    timers.shift()!();
+    await tick();
+    expect(opens[1]).toEqual({ reconnect: true, resumed: true });
+    s.stop();
+  });
+
+  it('stops on 401 and can be restarted', async () => {
+    const f = scriptedFetch();
+    f.setStatus(401);
+    const s = createEventStream({ fetch: f.fetch, onEvent: () => {}, setTimeout: () => 0, clearTimeout: () => {} });
+    s.start();
+    await tick();
+    expect(s.status).toBe('unauthorized');
+    f.setStatus(200);
+    s.reconnect();
+    await tick();
+    expect(s.status).toBe('open');
+    s.stop();
+  });
+
+  it('backs off with jitter on server errors', async () => {
+    const f = scriptedFetch();
+    f.setStatus(503);
+    const delays: number[] = [];
+    const pending: (() => void)[] = [];
+    const s = createEventStream({
+      fetch: f.fetch,
+      onEvent: () => {},
+      backoff: [100, 200],
+      random: () => 1,
+      setTimeout: (fn, ms) => {
+        delays.push(ms);
+        pending.push(fn);
+      },
+      clearTimeout: () => {},
+    });
+    s.start();
+    await tick();
+    pending.shift()!();
+    await tick();
+    pending.shift()!();
+    await tick();
+    expect(delays).toEqual([120, 240, 240]);
+    s.stop();
+  });
+});

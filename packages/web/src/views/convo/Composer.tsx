@@ -1,0 +1,392 @@
+import type { AttachmentMeta, SendMode } from '@opentruffle/shared';
+import { ArrowUp, Camera, Paperclip, Plus, Stop, X } from '@phosphor-icons/react';
+import { AnimatePresence, motion } from 'motion/react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { IconButton } from '../../components/ui/Button';
+import { cx } from '../../components/ui/cx';
+import { Spinner } from '../../components/ui/Spinner';
+import { api } from '../../lib/api';
+import { useAssistantName } from '../../lib/auth';
+import { useNode, useSendMessage } from '../../lib/convo';
+import { clearDraft, loadDraft, readPref, saveDraft, writePref } from '../../lib/drafts';
+import { isTouchPrimary } from '../../lib/platform';
+import { unlockAudio } from '../../lib/speech';
+import { useUiStore } from '../../lib/stores';
+import { formatBytes } from '../../lib/time';
+import { errorMessage, toast } from '../../lib/toast';
+import { AskCapsule } from '../../shell/BottomBar';
+import { QuickMenu } from '../../shell/QuickMenu';
+import { useConvoUi } from './store';
+import { VoiceInput } from './VoiceInput';
+
+interface Upload {
+  key: string;
+  name: string;
+  size: number;
+  progress: number;
+  meta?: AttachmentMeta;
+  previewUrl?: string;
+  error?: string;
+}
+
+const RUN_MODE_PREF = 'composer.run-mode';
+const MAX_FILE_BYTES = 200 * 1024 * 1024;
+
+function ReplyPreview({ nodeId, onClear }: { nodeId: number; onClear: () => void }) {
+  const { data: node } = useNode(nodeId);
+  return (
+    <div
+      className="glass flex items-center gap-2 rounded-[18px] py-1.5 pr-1.5 pl-3.5 text-[13.5px]"
+      data-testid="reply-preview"
+    >
+      <span className="shrink-0 text-ink-3">Replying to</span>
+      <span className="min-w-0 flex-1 truncate text-ink">{node?.content || '…'}</span>
+      <IconButton label="Cancel reply" size="sm" onClick={onClear}>
+        <X size={14} />
+      </IconButton>
+    </div>
+  );
+}
+
+/**
+ * Convo composer (§5.3): drafts persist per thread, images and files can be pasted, dropped or
+ * picked, and while a run is active the message can be queued or used to steer it; Stop
+ * interrupts the run.
+ */
+export function Composer({
+  threadId,
+  runActive,
+  onInterrupt,
+  interrupting,
+}: {
+  threadId: number;
+  runActive: boolean;
+  onInterrupt: () => void;
+  interrupting: boolean;
+}) {
+  const name = useAssistantName();
+  const send = useSendMessage(threadId);
+  const [text, setText] = useState('');
+  const [viaVoice, setViaVoice] = useState(false);
+  const [uploads, setUploads] = useState<Upload[]>([]);
+  const [runMode, setRunMode] = useState<Exclude<SendMode, 'send'>>(() => readPref(RUN_MODE_PREF, 'steer'));
+  const [dragging, setDragging] = useState(false);
+  const replyTo = useConvoUi((s) => s.replyTo[threadId]);
+  const setReplyTo = useConvoUi((s) => s.setReplyTo);
+  const quickOpen = useUiStore((s) => s.quickMenuOpen);
+  const setQuick = useUiStore((s) => s.setQuickMenu);
+  const areaRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const loadedFor = useRef<number | null>(null);
+
+  // Load the draft when the thread changes.
+  useEffect(() => {
+    const d = loadDraft(threadId);
+    loadedFor.current = threadId;
+    setText(d?.text ?? '');
+    setViaVoice(false);
+    setUploads([]);
+    if (d?.replyTo !== undefined) setReplyTo(threadId, d.replyTo);
+  }, [threadId, setReplyTo]);
+
+  // Persist (debounced).
+  useEffect(() => {
+    if (loadedFor.current !== threadId) return;
+    const t = setTimeout(() => saveDraft(threadId, { text, ...(replyTo ? { replyTo } : {}) }), 250);
+    return () => clearTimeout(t);
+  }, [threadId, text, replyTo]);
+
+  // Auto-size the textarea.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure whenever the text changes
+  useLayoutEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    el.style.height = '0px';
+    el.style.height = `${Math.min(el.scrollHeight, Math.round(window.innerHeight * 0.38))}px`;
+  }, [text]);
+
+  useEffect(() => {
+    if (replyTo) areaRef.current?.focus();
+  }, [replyTo]);
+
+  const previewUrls = useRef(new Set<string>());
+  useEffect(() => {
+    const urls = previewUrls.current;
+    return () => {
+      for (const u of urls) URL.revokeObjectURL(u);
+    };
+  }, []);
+
+  const addFiles = useCallback((files: File[]) => {
+    const accepted = files.filter((f) => {
+      if (f.size > MAX_FILE_BYTES) {
+        toast.error(`${f.name} is too large`, { body: `Files up to ${formatBytes(MAX_FILE_BYTES)} can be attached.` });
+        return false;
+      }
+      return true;
+    });
+    for (const f of accepted) {
+      const key = `${f.name}-${f.size}-${Math.random().toString(36).slice(2)}`;
+      const previewUrl = f.type.startsWith('image/') ? URL.createObjectURL(f) : undefined;
+      if (previewUrl) previewUrls.current.add(previewUrl);
+      setUploads((u) => [
+        ...u,
+        { key, name: f.name || 'Pasted image', size: f.size, progress: 0, ...(previewUrl ? { previewUrl } : {}) },
+      ]);
+      api
+        .upload([f], {
+          onProgress: (p) =>
+            setUploads((u) => u.map((x) => (x.key === key ? { ...x, progress: p.total ? p.loaded / p.total : 0 } : x))),
+        })
+        .then(([meta]) =>
+          setUploads((u) => u.map((x) => (x.key === key ? { ...x, progress: 1, ...(meta ? { meta } : {}) } : x))),
+        )
+        .catch((e) => setUploads((u) => u.map((x) => (x.key === key ? { ...x, error: errorMessage(e) } : x))));
+    }
+  }, []);
+
+  const uploading = uploads.some((u) => !u.meta && !u.error);
+  const ready = uploads.filter((u) => u.meta).map((u) => u.meta!.id);
+  const canSend = (text.trim().length > 0 || ready.length > 0) && !uploading && !send.isPending;
+  const mode: SendMode = runActive ? runMode : 'send';
+
+  const submit = (override?: { text: string; voice: boolean }) => {
+    const body = (override?.text ?? text).trim();
+    if (!override && !canSend) return;
+    if (!body && ready.length === 0) return;
+    // A tap on send is the gesture iOS needs before an auto-spoken reply can play.
+    unlockAudio();
+    const voice = override?.voice ?? viaVoice;
+    send.mutate(
+      { text: body, attachmentIds: ready, mode, voice, ...(replyTo ? { replyTo } : {}) },
+      {
+        onSuccess: () => {
+          if (!override) setText('');
+          setViaVoice(false);
+          setUploads([]);
+          setReplyTo(threadId, undefined);
+          clearDraft(threadId);
+        },
+        onError: (e) => toast.error('Message not sent', { body: errorMessage(e) }),
+      },
+    );
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Escape' && replyTo) {
+      setReplyTo(threadId, undefined);
+      return;
+    }
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+    const force = e.metaKey || e.ctrlKey;
+    if (force || (!e.shiftKey && !isTouchPrimary())) {
+      e.preventDefault();
+      submit();
+    }
+  };
+
+  const onPaste = (e: React.ClipboardEvent) => {
+    const files = [...e.clipboardData.files];
+    if (files.length > 0) {
+      e.preventDefault();
+      addFiles(files);
+    }
+  };
+
+  const setMode = (m: Exclude<SendMode, 'send'>) => {
+    setRunMode(m);
+    writePref(RUN_MODE_PREF, m);
+  };
+
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: a drop target for files; attaching also works from the + menu and by paste
+    <div
+      className="relative flex flex-col gap-2"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          setDragging(true);
+        }
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(e) => {
+        if (e.dataTransfer.files.length === 0) return;
+        e.preventDefault();
+        setDragging(false);
+        addFiles([...e.dataTransfer.files]);
+      }}
+    >
+      <AnimatePresence initial={false}>
+        {runActive ? (
+          <motion.div
+            key="modes"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            className="flex items-center gap-2 pl-1"
+          >
+            <div
+              role="radiogroup"
+              aria-label="While it is answering"
+              className="glass flex rounded-full p-0.5 text-[13px]"
+            >
+              {(['steer', 'queue'] as const).map((m) => (
+                // biome-ignore lint/a11y/useSemanticElements: a segmented control styled as pills
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={runMode === m}
+                  onClick={() => setMode(m)}
+                  className={cx(
+                    'rounded-full px-3 py-1 font-medium transition-colors',
+                    runMode === m ? 'bg-ink text-canvas' : 'text-ink-2 hover:text-ink',
+                  )}
+                >
+                  {m === 'steer' ? 'Steer' : 'Queue'}
+                </button>
+              ))}
+            </div>
+            <span className="text-[12.5px] text-ink-3">
+              {runMode === 'steer' ? 'Adjusts the reply in progress' : 'Sends after this reply'}
+            </span>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+
+      {replyTo ? <ReplyPreview nodeId={replyTo} onClear={() => setReplyTo(threadId, undefined)} /> : null}
+
+      {uploads.length > 0 ? (
+        <ul className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5" aria-label="Attachments">
+          {uploads.map((u) => (
+            <li
+              key={u.key}
+              className={cx(
+                'glass relative flex h-14 shrink-0 items-center gap-2 overflow-hidden rounded-[16px] pr-2',
+                u.previewUrl ? 'pl-0' : 'pl-3',
+                u.error && 'border-stop/40',
+              )}
+              data-testid="upload"
+              data-state={u.error ? 'error' : u.meta ? 'done' : 'uploading'}
+            >
+              {u.previewUrl ? <img src={u.previewUrl} alt="" className="h-full w-14 object-cover" /> : null}
+              <span className="max-w-36 min-w-0">
+                <span className="block truncate text-[13px] font-medium text-ink">{u.name}</span>
+                <span className={cx('block text-[11.5px]', u.error ? 'text-stop' : 'text-ink-3')}>
+                  {u.error ?? (u.meta ? formatBytes(u.size) : `${Math.round(u.progress * 100)}%`)}
+                </span>
+              </span>
+              {!u.meta && !u.error ? <Spinner size={14} className="text-accent" /> : null}
+              <IconButton
+                label={`Remove ${u.name}`}
+                size="sm"
+                onClick={() => setUploads((list) => list.filter((x) => x.key !== u.key))}
+              >
+                <X size={13} />
+              </IconButton>
+              {!u.meta && !u.error ? (
+                <span
+                  className="absolute bottom-0 left-0 h-0.5 bg-accent transition-[width]"
+                  style={{ width: `${Math.round(u.progress * 100)}%` }}
+                />
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+
+      <div className="relative">
+        <QuickMenu
+          open={quickOpen}
+          onClose={() => setQuick(false)}
+          lead={[
+            { id: 'attach', label: 'Attach files', icon: Paperclip, run: () => fileRef.current?.click() },
+            { id: 'photo', label: 'Take a photo', icon: Camera, run: () => cameraRef.current?.click() },
+          ]}
+        />
+        <AskCapsule className={cx(dragging && 'shadow-[0_0_0_2px_var(--accent),var(--shadow-float)]')}>
+          <IconButton label="Quick actions" onClick={() => setQuick(!quickOpen)} pressed={quickOpen}>
+            <Plus size={20} weight="bold" className={cx('transition-transform', quickOpen && 'rotate-45')} />
+          </IconButton>
+          <label htmlFor={`composer-${threadId}`} className="sr-only">
+            Message {name}
+          </label>
+          <textarea
+            ref={areaRef}
+            id={`composer-${threadId}`}
+            rows={1}
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value);
+              setViaVoice(false);
+            }}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+            placeholder={runActive ? (runMode === 'steer' ? 'Steer the reply…' : 'Queue a message…') : `Ask ${name}`}
+            enterKeyHint={isTouchPrimary() ? 'enter' : 'send'}
+            className="no-scrollbar max-h-[38vh] min-h-10 min-w-0 flex-1 resize-none bg-transparent px-1 py-[9px] text-[16px] leading-[22px] text-ink outline-none placeholder:text-ink-3"
+          />
+          <VoiceInput
+            onTranscript={(t, how) => {
+              if (how === 'hold') {
+                submit({ text: t, voice: true });
+                return;
+              }
+              setText((cur) => (cur.trim() ? `${cur.trimEnd()} ${t}` : t));
+              setViaVoice(true);
+              areaRef.current?.focus();
+            }}
+          />
+          {runActive ? (
+            <IconButton
+              label="Stop"
+              tone="stop"
+              onClick={onInterrupt}
+              disabled={interrupting}
+              data-testid="interrupt"
+              className={cx(!canSend && 'mr-0')}
+            >
+              {interrupting ? <Spinner size={14} /> : <Stop size={15} weight="fill" />}
+            </IconButton>
+          ) : null}
+          {!runActive || canSend ? (
+            <IconButton
+              label={runActive ? (runMode === 'steer' ? 'Steer' : 'Queue') : 'Send'}
+              tone="accent"
+              disabled={!canSend}
+              onClick={() => submit()}
+              data-testid="send"
+              className={cx(!canSend && 'bg-accent-soft text-ink-3')}
+            >
+              {send.isPending ? <Spinner size={15} /> : <ArrowUp size={18} weight="bold" />}
+            </IconButton>
+          ) : null}
+        </AskCapsule>
+      </div>
+
+      <input
+        ref={fileRef}
+        type="file"
+        multiple
+        hidden
+        data-testid="file-input"
+        onChange={(e) => {
+          addFiles([...(e.target.files ?? [])]);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={cameraRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        hidden
+        onChange={(e) => {
+          addFiles([...(e.target.files ?? [])]);
+          e.target.value = '';
+        }}
+      />
+    </div>
+  );
+}
