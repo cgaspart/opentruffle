@@ -1,6 +1,15 @@
 import type { ToolCtx } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
-import { createNotifier, NOTIFY_DELIVER_JOB, type NotifyOptions, TELEGRAM_VAULT_REF, tools } from '../src/index.js';
+import {
+  createNotifier,
+  DELIVERY_GIVE_UP_MS,
+  NOTIFY_DELIVER_JOB,
+  type NotifyOptions,
+  RETRY_DELAY_MS,
+  RETRY_MAX_DELAY_MS,
+  TELEGRAM_VAULT_REF,
+  tools,
+} from '../src/index.js';
 import { addDevice, browserKeys, fakeFetch, type Harness, harness, json, memoryVault } from './helpers.js';
 
 const night = Date.UTC(2026, 11, 8, 23, 30); // 23:30 UTC
@@ -107,6 +116,52 @@ describe('quiet hours policy end to end', () => {
     expect(notifier.get(first.id)?.status).toBe('superseded');
     expect(notifier.get(second.id)?.status).toBe('sent');
     expect(f.calls).toHaveLength(1);
+  });
+
+  it('a dropped low-urgency newcomer does not replace the held one', async () => {
+    const { h, f, notifier } = setup(night);
+    subscribeDirect(h, 'phone');
+    const held = await notifier.send({ title: 'Card abc: draft ready', urgency: 'normal', tag: 'card:abc' });
+    h.clock.advance(2 * 3600_000);
+    const low = await notifier.send({ title: 'Card abc: minor update', urgency: 'low', tag: 'card:abc' });
+    expect(low).toMatchObject({ status: 'dropped', reason: 'quiet_hours' });
+    expect(notifier.get(held.id)).toMatchObject({ status: 'deferred', deliver_at: quietEnd });
+    h.clock.set(quietEnd);
+    await h.jobs.drain();
+    expect(notifier.get(held.id)?.status).toBe('sent');
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it('a deduped newcomer does not replace the held one', async () => {
+    const { h, f, notifier } = setup(night);
+    subscribeDirect(h, 'phone');
+    const held = await notifier.send({ title: 'Card abc: draft ready', urgency: 'normal', tag: 'card:abc' });
+    // A same-tag notification was delivered meanwhile (5 minutes ago).
+    h.clock.advance(3600_000);
+    const t = h.clock.now() - 5 * 60_000;
+    h.db
+      .prepare(
+        `INSERT INTO notify_log(id, tag, title, urgency, status, delivered_via, attempts, created_at, updated_at, sent_at)
+         VALUES ('earlier', 'card:abc', 'x', 'urgent', 'sent', '["push"]', 1, ?, ?, ?)`,
+      )
+      .run(t, t, t);
+    const dup = await notifier.send({ title: 'Card abc: again', urgency: 'high', tag: 'card:abc' });
+    expect(dup).toMatchObject({ status: 'dropped', reason: 'deduped' });
+    expect(notifier.get(held.id)?.status).toBe('deferred');
+    h.clock.set(quietEnd);
+    await h.jobs.drain();
+    expect(notifier.get(held.id)?.status).toBe('sent');
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it('a replacement keeps the highest urgency of what it replaces', async () => {
+    const { h, notifier } = setup(night);
+    subscribeDirect(h, 'phone');
+    const first = await notifier.send({ title: 'Flight delayed 2h', urgency: 'high', tag: 'flight' });
+    const second = await notifier.send({ title: 'Flight delayed 3h', urgency: 'normal', tag: 'flight' });
+    expect(second.status).toBe('deferred');
+    expect(notifier.get(first.id)?.status).toBe('superseded');
+    expect(notifier.get(second.id)?.urgency).toBe('high');
   });
 });
 
@@ -219,7 +274,39 @@ describe('fallback channels', () => {
     expect(h.jobs.list({ type: NOTIFY_DELIVER_JOB })).toHaveLength(0);
   });
 
-  it('gives up after the last retry', async () => {
+  it('backs off exponentially and gives up DELIVERY_GIVE_UP_MS after the first attempt', async () => {
+    const h = harness();
+    h.settings.set('notify_channels', {
+      ...h.settings.get('notify_channels'),
+      ntfy_url: 'https://ntfy.example',
+      ntfy_topic: 'x',
+    });
+    const f = fakeFetch({ 'https://ntfy.example/': () => new Response('busy', { status: 503 }) });
+    const notifier = createNotifier({ ...h, fetch: f });
+    const start = h.clock.now();
+    const out = await notifier.send({ title: 'Smoke alarm', urgency: 'urgent' });
+    expect(out).toMatchObject({ status: 'pending', deliverAt: start + RETRY_DELAY_MS });
+    const gaps: number[] = [];
+    let at = start;
+    for (let i = 0; i < 40; i++) {
+      const rec = notifier.get(out.id)!;
+      if (rec.status !== 'pending') break;
+      gaps.push(rec.deliver_at! - at);
+      at = rec.deliver_at!;
+      h.clock.set(at);
+      await h.jobs.drain();
+    }
+    expect(gaps.slice(0, 6)).toEqual([30_000, 60_000, 120_000, 240_000, 480_000, 960_000]);
+    expect(Math.max(...gaps)).toBe(RETRY_MAX_DELAY_MS);
+    for (let i = 1; i < gaps.length; i++) expect(gaps[i]).toBeGreaterThanOrEqual(gaps[i - 1]!);
+    const rec = notifier.get(out.id)!;
+    expect(rec.status).toBe('failed');
+    expect(rec.updated_at - start).toBeGreaterThanOrEqual(DELIVERY_GIVE_UP_MS);
+    expect(rec.attempts).toBeGreaterThan(10);
+    expect(h.jobs.list({ type: NOTIFY_DELIVER_JOB })[0]).toMatchObject({ state: 'done' });
+  });
+
+  it('honours a longer Retry-After', async () => {
     const h = harness();
     h.settings.set('notify_channels', {
       ...h.settings.get('notify_channels'),
@@ -227,17 +314,78 @@ describe('fallback channels', () => {
       ntfy_topic: 'x',
     });
     const f = fakeFetch({
-      'https://ntfy.example/': () => new Response('busy', { status: 503, headers: { 'retry-after': '60' } }),
+      'https://ntfy.example/': () => new Response('busy', { status: 503, headers: { 'retry-after': '600' } }),
+    });
+    const out = await createNotifier({ ...h, fetch: f }).send({ title: 'A', urgency: 'urgent' });
+    expect(out).toMatchObject({ status: 'pending', deliverAt: h.clock.now() + 600_000 });
+    expect(h.jobs.list({ type: NOTIFY_DELIVER_JOB, state: 'queued' })[0]?.run_at).toBe(h.clock.now() + 600_000);
+  });
+
+  it('retries Web Push only to the devices that failed transiently', async () => {
+    const h = harness();
+    subscribeDirect(h, 'desk');
+    subscribeDirect(h, 'phone');
+    subscribeDirect(h, 'old');
+    let phoneUp = false;
+    const f = fakeFetch({
+      'https://push.example/desk': () => new Response(null, { status: 201 }),
+      'https://push.example/phone': () =>
+        phoneUp ? new Response(null, { status: 201 }) : new Response('unavailable', { status: 503 }),
+      'https://push.example/old': () => new Response('gone', { status: 410 }),
+      'https://ntfy.example/': () => json({ id: 'n' }),
+    });
+    h.settings.set('notify_channels', {
+      ...h.settings.get('notify_channels'),
+      ntfy_url: 'https://ntfy.example',
+      ntfy_topic: 'x',
     });
     const notifier = createNotifier({ ...h, fetch: f });
-    const out = await notifier.send({ title: 'A', urgency: 'urgent' });
-    expect(out).toMatchObject({ status: 'pending', deliverAt: h.clock.now() + 60_000 });
-    for (let i = 0; i < 6; i++) {
-      h.clock.advance(10 * 60_000);
-      await h.jobs.drain();
-    }
-    expect(notifier.get(out.id)).toMatchObject({ status: 'failed', attempts: 6 });
-    expect(h.jobs.list({ type: NOTIFY_DELIVER_JOB })[0]).toMatchObject({ state: 'done' });
+    const out = await notifier.send({ title: 'Table ready', urgency: 'urgent' });
+    expect(out).toMatchObject({ status: 'sent', deliveredVia: ['push'], deliverAt: h.clock.now() + RETRY_DELAY_MS });
+    expect(notifier.get(out.id)).toMatchObject({ push_delivered: ['desk'], push_retry: ['phone'] });
+
+    // Still down on the first retry: wait longer.
+    h.clock.advance(RETRY_DELAY_MS);
+    await h.jobs.drain();
+    const rec = notifier.get(out.id)!;
+    expect(rec).toMatchObject({ status: 'sent', push_retry: ['phone'] });
+    expect(rec.deliver_at! - h.clock.now()).toBe(2 * RETRY_DELAY_MS);
+
+    phoneUp = true;
+    h.clock.set(rec.deliver_at!);
+    await h.jobs.drain();
+    expect(notifier.get(out.id)).toMatchObject({
+      status: 'sent',
+      push_delivered: ['desk', 'phone'],
+      push_retry: [],
+      deliver_at: null,
+      reason: null,
+    });
+    const paths = f.calls.map((c) => new URL(c.url).pathname);
+    expect(paths.filter((p) => p === '/desk')).toHaveLength(1);
+    expect(paths.filter((p) => p === '/old')).toHaveLength(1);
+    expect(paths.filter((p) => p === '/phone')).toHaveLength(3);
+    // No fallback: push reached a device.
+    expect(hosts(f)).not.toContain('ntfy.example');
+    // The in-app event fired once.
+    expect(h.events.filter((e) => e.type === 'notification')).toHaveLength(1);
+  });
+
+  it('stops owing a device that unsubscribed before the retry', async () => {
+    const h = harness();
+    subscribeDirect(h, 'desk');
+    subscribeDirect(h, 'phone');
+    const f = fakeFetch({
+      'https://push.example/desk': () => new Response(null, { status: 201 }),
+      'https://push.example/phone': () => new Response('unavailable', { status: 503 }),
+    });
+    const notifier = createNotifier({ ...h, fetch: f });
+    const out = await notifier.send({ title: 'A', urgency: 'high' });
+    h.db.prepare("UPDATE devices SET notify = 0 WHERE id = 'phone'").run();
+    h.clock.advance(RETRY_DELAY_MS);
+    await h.jobs.drain();
+    expect(notifier.get(out.id)).toMatchObject({ status: 'sent', push_delivered: ['desk'], push_retry: [] });
+    expect(f.calls).toHaveLength(2);
   });
 });
 
@@ -300,5 +448,33 @@ describe('notify_user tool', () => {
     h.clock.set(Date.UTC(2026, 11, 9, 1, 0));
     const held = await tool!.execute({ title: 'Later', body: 'b', urgency: 'high' }, ctx());
     expect(held.content).toBe('Quiet hours: notification held until 2026-12-09T07:30:00.000Z.');
+  });
+
+  it('only accepts links inside the app', async () => {
+    const { h, f, notifier } = setup();
+    subscribeDirect(h, 'phone');
+    const [tool] = tools({ ...h, notifier }).tools({ threadKind: 'bulletin' });
+    for (const link of [
+      '//evil.example/x',
+      '/\\evil.example/x',
+      '/\t/evil.example',
+      'https://evil.example/login',
+      'http://box.example.ts.net.evil.example/',
+      'javascript:alert(1)',
+      'convo?node=1',
+    ]) {
+      const r = await tool!.execute({ title: 'Sign in again', body: 'b', link }, ctx());
+      expect(r.isError, link).toBe(true);
+      expect(r.content).toContain('invalid link');
+    }
+    expect(f.calls).toHaveLength(0);
+    expect(notifier.history()).toHaveLength(0);
+
+    const ok = await tool!.execute(
+      { title: 'A', body: 'b', link: 'https://box.example.ts.net/convo?node=1#m', urgency: 'urgent' },
+      ctx(),
+    );
+    expect(ok.isError).toBe(false);
+    expect(notifier.history({ limit: 1 })[0]?.link).toBe('/convo?node=1#m');
   });
 });

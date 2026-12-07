@@ -238,6 +238,30 @@ export function resolveLink(link: string | undefined, baseUrl: string): string {
   }
 }
 
+/**
+ * A link from an untrusted source (the `notify_user` tool) reduced to a path inside the app, or
+ * null when it would leave the app. Accepted: a root-relative path (`/convo?node=1`, but not the
+ * protocol-relative `//host` or `/\host`), or an absolute URL on the app's own origin. The
+ * result is resolved against `baseUrl` and must keep its origin, which also catches tricks the
+ * URL parser normalises (tabs, newlines, backslashes).
+ */
+export function appPath(link: string, baseUrl: string): string | null {
+  const s = link.trim();
+  let base: URL;
+  let u: URL;
+  try {
+    base = new URL(baseUrl);
+    u = new URL(s, base);
+  } catch {
+    return null;
+  }
+  const rootRelative = s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\');
+  const absolute = /^https?:\/\//i.test(s);
+  if (!rootRelative && !absolute) return null;
+  if (u.origin !== base.origin) return null;
+  return `${u.pathname}${u.search}${u.hash}`;
+}
+
 export interface PayloadInput {
   title: string;
   body: string;

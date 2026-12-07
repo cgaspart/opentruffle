@@ -42,10 +42,25 @@ export * from './states.js';
 export * from './tools.js';
 export * from './wled.js';
 
-/** Vault record `{url, token}` for the Home Assistant light (when no HA connector connection exists). */
+/**
+ * Vault record for the Home Assistant light: `{url: string, token: string}`, where `url` is the
+ * REST base (e.g. `http://homeassistant.local:8123`) and `token` a long-lived access token.
+ *
+ * Contract gap: no shared route, tool or settings key writes it yet (`SettingsSchema.ambient` has
+ * only `ha_entity_id`). Until one does, the module also reads the vault record of the first
+ * healthy `connections` row whose `app_id` is `homeassistant` (or `home_assistant` / `ha`), taking
+ * the URL from `url` | `base_url` | `ha_url` and the token from `token` | `access_token` |
+ * `ha_token`. The Home Assistant connector (chunks 6b/6c) must store those keys for the light to
+ * work through it; otherwise a missing-credentials warning names this record.
+ */
 export const HA_VAULT_REF = 'ambient.homeassistant';
 /** Retry delay after the light could not be reached. */
 export const RENDER_RETRY_MS = 30_000;
+/**
+ * Longest single timer. `until` may be weeks away, beyond what setTimeout accepts (2^31−1 ms; a
+ * larger delay fires after 1 ms and would spin); waking daily is harmless since update() reschedules.
+ */
+export const MAX_WAKE_MS = 24 * 3600_000;
 
 export class AmbientError extends Error {
   override name = 'AmbientError';
@@ -178,7 +193,7 @@ export function createAmbient(deps: AmbientModuleDeps): AmbientModule {
     );
     if (!times.length) return;
     const at = Math.min(...times);
-    cancelWake = clock.setTimeout(update, Math.max(0, at - now));
+    cancelWake = clock.setTimeout(update, Math.min(Math.max(0, at - now), MAX_WAKE_MS));
   };
 
   const target = async (): Promise<Target | null> => {
@@ -190,10 +205,32 @@ export function createAmbient(deps: AmbientModuleDeps): AmbientModule {
     if (amb.provider === 'homeassistant' && amb.ha_entity_id) {
       const entity = amb.ha_entity_id;
       const conn = await haConn();
-      if (!conn) throw new Error('Home Assistant is not connected (no URL and token found)');
+      if (!conn) {
+        throw new Error(
+          `Home Assistant is not connected: no URL and token found (store {url, token} in vault record "${HA_VAULT_REF}" or connect the Home Assistant connector)`,
+        );
+      }
       return { key: `ha|${conn.url}|${entity}`, apply: (spec) => ha.apply(spec, entity, conn) };
     }
     return null;
+  };
+
+  /** Why a selected provider cannot be used (settings incomplete), or null. */
+  const incompleteConfig = (): string | null => {
+    const amb = settings.get('ambient');
+    if (amb.provider === 'wled' && !amb.wled_url) return 'ambient provider is "wled" but ambient.wled_url is not set';
+    if (amb.provider === 'homeassistant' && !amb.ha_entity_id) {
+      return 'ambient provider is "homeassistant" but ambient.ha_entity_id is not set';
+    }
+    return null;
+  };
+  let configWarning: string | null = null;
+
+  /** The light we drove before is no longer the target: switch it off, best effort, once. */
+  const retirePrevious = async () => {
+    const old = prevTarget;
+    prevTarget = null;
+    if (old) await old.apply(OFF_SPEC).catch((err) => log.debug('could not switch old light off', { err }));
   };
 
   const setError = (msg: string | null) => {
@@ -218,21 +255,28 @@ export function createAmbient(deps: AmbientModuleDeps): AmbientModule {
     try {
       t = await target();
     } catch (err) {
+      // The light can no longer be resolved (e.g. Home Assistant credentials gone): do not leave
+      // the old one in its last state (say, blinking for attention).
+      lastKey = null;
+      await retirePrevious();
       setError((err as Error).message);
       return;
     }
     if (!t) {
+      const note = incompleteConfig();
+      if (note && note !== configWarning) log.warn(note);
+      configWarning = note;
       lastKey = null;
+      // Provider switched to none (or its settings were cleared): switch the old light off.
+      await retirePrevious();
       setError(null);
       return;
     }
+    configWarning = null;
     const key = `${t.key}|${JSON.stringify(spec)}`;
     if (key === lastKey) return;
-    if (prevTarget && prevTarget.key !== t.key) {
-      // The light moved (provider or device changed): switch the old one off, best effort.
-      await prevTarget.apply(OFF_SPEC).catch((err) => log.debug('could not switch old light off', { err }));
-      prevTarget = null;
-    }
+    // The light moved (provider or device changed): switch the old one off, best effort.
+    if (prevTarget && prevTarget.key !== t.key) await retirePrevious();
     try {
       await t.apply(spec);
       lastKey = key;

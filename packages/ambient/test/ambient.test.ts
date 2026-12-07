@@ -8,8 +8,16 @@ import {
   type EventBusControl,
   type FakeClock,
   flushPromises,
+  systemClock,
 } from '@opentruffle/kernel';
-import { type Approval, type BusEvent, OtConfig, type SettingsRepo, type ToolCtx } from '@opentruffle/shared';
+import {
+  type Approval,
+  type BusEvent,
+  type Clock,
+  OtConfig,
+  type SettingsRepo,
+  type ToolCtx,
+} from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
 import {
   type AmbientModule,
@@ -17,6 +25,7 @@ import {
   createAmbient,
   HA_VAULT_REF,
   http,
+  MAX_WAKE_MS,
   RENDER_RETRY_MS,
   TOOL_DEFAULT_HOLD_MS,
   tools,
@@ -367,6 +376,100 @@ describe('resilience', () => {
       ['http://wled.test/json/state', false],
       ['http://other.test/json/state', true],
     ]);
+  });
+
+  it('switches the old light off when the provider is set to none', async () => {
+    const f = fakeFetch(ok);
+    const h = setup({ fetch: f });
+    h.bus.emit('notification', { title: 'x', body: '', urgency: 'urgent' });
+    await h.ambient.settled();
+    expect(lastWled(f)?.on).toBe(true);
+    h.settings.set('ambient', { ...h.settings.get('ambient'), provider: 'none' });
+    await h.ambient.settled();
+    expect(f.calls.map((c) => (c.body as { on: boolean }).on)).toEqual([true, true, false]);
+    // Nothing further once the old light is off.
+    running(h, 'r1');
+    await h.ambient.settled();
+    expect(f.calls).toHaveLength(3);
+  });
+
+  it('switches the old light off when the new one cannot be resolved', async () => {
+    const f = fakeFetch(ok);
+    const h = setup({ fetch: f, homeAssistant: async () => null });
+    await h.ambient.settled();
+    h.settings.set('ambient', { ...h.settings.get('ambient'), provider: 'homeassistant', ha_entity_id: 'light.desk' });
+    await h.ambient.settled();
+    expect(h.ambient.lastError()).toContain(HA_VAULT_REF);
+    expect(f.calls.map((c) => [c.url, (c.body as { on: boolean }).on])).toEqual([
+      ['http://wled.test/json/state', true],
+      ['http://wled.test/json/state', false],
+    ]);
+  });
+
+  it('warns once when the selected provider is incomplete', async () => {
+    const db = openDb();
+    migrate(db);
+    const clock = createFakeClock(Date.UTC(2026, 11, 8, 12, 0));
+    const { log, records } = createMemoryLogger('warn');
+    const settings = createSettings({ db, clock });
+    settings.set('ambient', { ...settings.get('ambient'), provider: 'homeassistant', ha_entity_id: null });
+    const bus = createEventBus({ db, clock });
+    const ambient = createAmbient({
+      db,
+      bus,
+      clock,
+      settings,
+      log,
+      jobs: createJobQueue({ db, clock, log }),
+      config: OtConfig.parse({}),
+      fetch: fakeFetch(ok),
+    });
+    await ambient.settled();
+    bus.emit('run.status', { run_id: 'r', thread_id: 0, trigger: 'user', status: 'running' });
+    await ambient.settled();
+    expect(records.filter((r) => String(r.msg).includes('ha_entity_id is not set'))).toHaveLength(1);
+    ambient.stop();
+  });
+
+  it('caps the wake timer when `until` is weeks away', async () => {
+    const f = fakeFetch(ok);
+    const h = setup({ fetch: f });
+    await h.ambient.settled();
+    h.ambient.stop();
+    // Real timers: an uncapped 40-day delay overflows setTimeout and fires every millisecond.
+    const delays: number[] = [];
+    const clock: Clock = {
+      now: () => Date.now(),
+      setTimeout(fn, ms) {
+        delays.push(ms);
+        return systemClock.setTimeout(fn, ms);
+      },
+    };
+    const bus = createEventBus({ db: h.db, clock });
+    const ambient = createAmbient({ ...h.deps, bus, clock });
+    try {
+      await ambient.set({ state: 'thinking', until: Date.now() + 40 * 86_400_000 });
+      await new Promise((r) => setTimeout(r, 100));
+      await ambient.settled();
+      expect(delays.length).toBeLessThanOrEqual(3);
+      expect(Math.max(...delays)).toBe(MAX_WAKE_MS);
+      expect(ambient.state()).toBe('thinking');
+    } finally {
+      ambient.stop();
+    }
+  });
+
+  it('a far `until` still expires on time', async () => {
+    const f = fakeFetch(ok);
+    const h = setup({ fetch: f });
+    const until = h.clock.now() + 40 * 86_400_000;
+    await h.ambient.set({ state: 'off', until });
+    await h.clock.advanceAsync(until - h.clock.now() - 1);
+    expect(h.ambient.state()).toBe('off');
+    await h.clock.advanceAsync(1);
+    await h.ambient.settled();
+    expect(h.ambient.state()).toBe('idle');
+    expect(lastWled(f)?.on).toBe(true);
   });
 
   it('does nothing without a provider', async () => {
