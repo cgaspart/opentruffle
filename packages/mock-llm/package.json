@@ -1,0 +1,26 @@
+{
+  "name": "@opentruffle/mock-llm",
+  "version": "0.0.0",
+  "private": true,
+  "description": "OpenAI/llama-server-compatible mock engine for tests and dev on macOS.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "exports": {
+    ".": {
+      "@opentruffle/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  }
+}

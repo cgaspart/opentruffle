@@ -1,0 +1,1166 @@
+import { z } from 'zod';
+import {
+  App,
+  AppContextSubmit,
+  CatalogEntry,
+  Connection,
+  ConnectionCreate,
+  ConnectionUpdate,
+  GlobalPermissionSetting,
+  InstallRequest,
+  InstallSession,
+  InstallStepAnswer,
+  OAuthCallbackQuery,
+} from './apps.js';
+import { Card, CardActionRequest, CardAskRequest, CardAskResponse } from './cards.js';
+import { Id, NodeId, Ok, QueryBool, QueryInt, Sha256 } from './common.js';
+import { SettingsSchema } from './config.js';
+import { Approval, ApprovalDecision, AttachmentMeta, Node, SearchHit, SendMessage, Thread } from './convo.js';
+import { Adapter, Dream, DreamDetail, DreamSettings, DreamStatus, Lesson } from './dream.js';
+import { EventsQuery } from './events.js';
+import {
+  OpenAIChatCompletionRequest,
+  OpenAIEmbeddingsRequest,
+  OpenAIEmbeddingsResponse,
+  OpenAIModelsResponse,
+} from './inference.js';
+import {
+  MapClusterItemsResponse,
+  MapProjectRequest,
+  MapProjectResult,
+  MapQuery,
+  MapQueryRequest,
+  MapQueryResult,
+  MapResponse,
+} from './map.js';
+import {
+  CustomInstructions,
+  Entity,
+  EntityWithLinks,
+  Insight,
+  InsightUpdate,
+  Memory,
+  MemoryCreate,
+  MemoryUpdate,
+  ProfileEntry,
+  ProfileEntryCreate,
+  ProfileEntryUpdate,
+  TagCount,
+} from './memory.js';
+import { Schedule, ScheduleCreate, ScheduleUpdate } from './schedules.js';
+import {
+  AirgapVerify,
+  ApiKey,
+  ApiKeyCreate,
+  ApiKeyCreated,
+  AuthStatus,
+  BackupResult,
+  Device,
+  DeviceUpdate,
+  FactoryResetRequest,
+  LoginRequest,
+  Meeting,
+  MeetingAudioAck,
+  MeetingAudioQuery,
+  MeetingCreate,
+  MeetingEndResponse,
+  PasskeyOptionsRequest,
+  PasskeyVerifyRequest,
+  PasskeyVerifyResponse,
+  ProfileSetting,
+  PushSubscriptionJSON,
+  RecoveryRequest,
+  RecoveryResponse,
+  RemoteRequest,
+  RemoteStatus,
+  SessionInfo,
+  SetupRequest,
+  SetupResponse,
+  ShortcutAskRequest,
+  ShortcutTextResponse,
+  SystemStatus,
+  ToggleRequest,
+  Transcript,
+  TtsRequest,
+  UpdateInfo,
+  VapidResponse,
+  WebAuthnJSON,
+} from './system.js';
+
+// ---------------------------------------------------------------------------
+// HTTP API contract (§3.4). Every route under `/api` (plus /v1, /if2/v1) has
+// one entry: method, path (Hono syntax), and zod schemas for params, query,
+// body and response. Server routes validate with these; the PWA and `ot`
+// derive request/response types from them.
+// ---------------------------------------------------------------------------
+
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+/** Non-JSON payloads. */
+export type BodyKind = 'json' | 'multipart' | 'binary' | 'none';
+export type ResponseKind = 'json' | 'sse' | 'binary' | 'redirect' | 'html';
+
+export interface RouteDef {
+  method: HttpMethod;
+  path: string;
+  /** Package whose `http(deps)` mounts this route. */
+  owner: 'server' | 'agent' | 'proactive' | 'memory' | 'map' | 'dream' | 'apps' | 'speech' | 'notify';
+  auth: 'none' | 'session' | 'app_token' | `scope:${string}`;
+  params?: z.ZodType;
+  query?: z.ZodType;
+  body?: z.ZodType;
+  bodyKind?: BodyKind;
+  response?: z.ZodType;
+  responseKind?: ResponseKind;
+  /** Success status (default 200). */
+  status?: number;
+  /** Accepted content types for binary bodies. */
+  accepts?: readonly string[];
+}
+
+const route = <const R extends RouteDef>(r: R): R => r;
+
+const P = {
+  id: z.object({ id: Id }),
+  intId: z.object({ id: z.coerce.number().int() }),
+  threadId: z.object({ id: z.coerce.number().int() }),
+  session: z.object({ session: Id }),
+};
+
+/** Passkey ceremonies; `{register,login}/{options,verify}`. */
+const passkeyRoutes = {
+  'POST /auth/passkey/register/options': route({
+    method: 'POST',
+    path: '/auth/passkey/register/options',
+    owner: 'server',
+    auth: 'session',
+    body: PasskeyOptionsRequest,
+    response: WebAuthnJSON,
+  }),
+  'POST /auth/passkey/register/verify': route({
+    method: 'POST',
+    path: '/auth/passkey/register/verify',
+    owner: 'server',
+    auth: 'session',
+    body: PasskeyVerifyRequest,
+    response: PasskeyVerifyResponse,
+  }),
+  'POST /auth/passkey/login/options': route({
+    method: 'POST',
+    path: '/auth/passkey/login/options',
+    owner: 'server',
+    auth: 'none',
+    body: PasskeyOptionsRequest,
+    response: WebAuthnJSON,
+  }),
+  'POST /auth/passkey/login/verify': route({
+    method: 'POST',
+    path: '/auth/passkey/login/verify',
+    owner: 'server',
+    auth: 'none',
+    body: PasskeyVerifyRequest,
+    response: PasskeyVerifyResponse,
+  }),
+} as const;
+
+const threadAction = (action: 'hide' | 'restore' | 'read' | 'interrupt', body?: z.ZodType) =>
+  route({
+    method: 'POST',
+    path: `/threads/:id/${action}`,
+    owner: 'agent',
+    auth: 'session',
+    params: P.threadId,
+    ...(body ? { body } : {}),
+    response: action === 'interrupt' ? Ok : z.object({ thread: Thread }),
+  });
+
+export const routes = {
+  // ---- Auth and devices (server) -------------------------------------------------
+  'GET /auth/status': route({
+    method: 'GET',
+    path: '/auth/status',
+    owner: 'server',
+    auth: 'none',
+    response: AuthStatus,
+  }),
+  'POST /auth/setup': route({
+    method: 'POST',
+    path: '/auth/setup',
+    owner: 'server',
+    auth: 'none',
+    body: SetupRequest,
+    response: SetupResponse,
+    status: 201,
+  }),
+  'POST /auth/login': route({
+    method: 'POST',
+    path: '/auth/login',
+    owner: 'server',
+    auth: 'none',
+    body: LoginRequest,
+    response: z.object({ session: SessionInfo }),
+  }),
+  ...passkeyRoutes,
+  'POST /auth/recovery': route({
+    method: 'POST',
+    path: '/auth/recovery',
+    owner: 'server',
+    auth: 'none',
+    body: RecoveryRequest,
+    response: RecoveryResponse,
+  }),
+  'POST /auth/logout': route({ method: 'POST', path: '/auth/logout', owner: 'server', auth: 'session', response: Ok }),
+  'GET /devices': route({
+    method: 'GET',
+    path: '/devices',
+    owner: 'server',
+    auth: 'session',
+    response: z.object({ devices: z.array(Device) }),
+  }),
+  'GET /devices/:id': route({
+    method: 'GET',
+    path: '/devices/:id',
+    owner: 'server',
+    auth: 'session',
+    params: P.id,
+    response: Device,
+  }),
+  'PATCH /devices/:id': route({
+    method: 'PATCH',
+    path: '/devices/:id',
+    owner: 'server',
+    auth: 'session',
+    params: P.id,
+    body: DeviceUpdate,
+    response: Device,
+  }),
+  'DELETE /devices/:id': route({
+    method: 'DELETE',
+    path: '/devices/:id',
+    owner: 'server',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+  'POST /devices/:id/push': route({
+    method: 'POST',
+    path: '/devices/:id/push',
+    owner: 'notify',
+    auth: 'session',
+    params: P.id,
+    body: PushSubscriptionJSON,
+    response: Device,
+  }),
+  'GET /push/vapid': route({
+    method: 'GET',
+    path: '/push/vapid',
+    owner: 'notify',
+    auth: 'session',
+    response: VapidResponse,
+  }),
+  'GET /api-keys': route({
+    method: 'GET',
+    path: '/api-keys',
+    owner: 'server',
+    auth: 'session',
+    response: z.object({ keys: z.array(ApiKey) }),
+  }),
+  'POST /api-keys': route({
+    method: 'POST',
+    path: '/api-keys',
+    owner: 'server',
+    auth: 'session',
+    body: ApiKeyCreate,
+    response: ApiKeyCreated,
+    status: 201,
+  }),
+  'DELETE /api-keys/:id': route({
+    method: 'DELETE',
+    path: '/api-keys/:id',
+    owner: 'server',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+
+  // ---- Convo (agent) -------------------------------------------------------------
+  'GET /threads': route({
+    method: 'GET',
+    path: '/threads',
+    owner: 'agent',
+    auth: 'session',
+    query: z.object({ include_hidden: QueryBool.optional() }),
+    response: z.object({ threads: z.array(Thread) }),
+  }),
+  'POST /threads': route({
+    method: 'POST',
+    path: '/threads',
+    owner: 'agent',
+    auth: 'session',
+    body: z.object({ kind: z.literal('side'), parent_node_id: NodeId.optional(), title: z.string().optional() }),
+    response: z.object({ thread: Thread }),
+    status: 201,
+  }),
+  'PATCH /threads/:id': route({
+    method: 'PATCH',
+    path: '/threads/:id',
+    owner: 'agent',
+    auth: 'session',
+    params: P.threadId,
+    body: z.object({ title: z.string().min(1).max(200) }),
+    response: z.object({ thread: Thread }),
+  }),
+  'POST /threads/:id/hide': threadAction('hide'),
+  'POST /threads/:id/restore': threadAction('restore'),
+  'POST /threads/:id/read': threadAction('read', z.object({ node_id: NodeId.optional() })),
+  'POST /threads/:id/interrupt': threadAction('interrupt'),
+  'GET /threads/:id/nodes': route({
+    method: 'GET',
+    path: '/threads/:id/nodes',
+    owner: 'agent',
+    auth: 'session',
+    params: P.threadId,
+    query: z.object({ before: QueryInt.optional(), limit: QueryInt.pipe(z.number().min(1).max(200)).optional() }),
+    response: z.object({ nodes: z.array(Node), has_more: z.boolean() }),
+  }),
+  'POST /threads/:id/messages': route({
+    method: 'POST',
+    path: '/threads/:id/messages',
+    owner: 'agent',
+    auth: 'session',
+    params: P.threadId,
+    body: SendMessage,
+    response: z.object({ node_id: NodeId, run_id: Id }),
+    status: 202,
+  }),
+  'GET /nodes/:id': route({
+    method: 'GET',
+    path: '/nodes/:id',
+    owner: 'agent',
+    auth: 'session',
+    params: P.intId,
+    response: z.object({ node: Node }),
+  }),
+  'POST /approvals/:id': route({
+    method: 'POST',
+    path: '/approvals/:id',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    body: ApprovalDecision,
+    response: z.object({ approval: Approval }),
+  }),
+  'GET /search': route({
+    method: 'GET',
+    path: '/search',
+    owner: 'agent',
+    auth: 'session',
+    query: z.object({ q: z.string().min(1), thread: QueryInt.optional(), limit: QueryInt.optional() }),
+    response: z.object({ hits: z.array(SearchHit) }),
+  }),
+  'POST /attachments': route({
+    method: 'POST',
+    path: '/attachments',
+    owner: 'agent',
+    auth: 'session',
+    bodyKind: 'multipart',
+    response: z.object({ attachments: z.array(AttachmentMeta) }),
+    status: 201,
+  }),
+  'GET /attachments/:id': route({
+    method: 'GET',
+    path: '/attachments/:id',
+    owner: 'agent',
+    auth: 'session',
+    params: z.object({ id: Sha256 }),
+    responseKind: 'binary',
+  }),
+  'GET /attachments/:id/thumb': route({
+    method: 'GET',
+    path: '/attachments/:id/thumb',
+    owner: 'agent',
+    auth: 'session',
+    params: z.object({ id: Sha256 }),
+    responseKind: 'binary',
+  }),
+  'GET /runs/:id/events': route({
+    method: 'GET',
+    path: '/runs/:id/events',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    responseKind: 'sse',
+  }),
+
+  // ---- Home (proactive) -------------------------------------------------------------
+  'GET /home/cards': route({
+    method: 'GET',
+    path: '/home/cards',
+    owner: 'proactive',
+    auth: 'session',
+    response: z.object({ cards: z.array(Card) }),
+  }),
+  'POST /home/cards/:id/dismiss': route({
+    method: 'POST',
+    path: '/home/cards/:id/dismiss',
+    owner: 'proactive',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+  'POST /home/cards/:id/engage': route({
+    method: 'POST',
+    path: '/home/cards/:id/engage',
+    owner: 'proactive',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+  'POST /home/cards/:id/action': route({
+    method: 'POST',
+    path: '/home/cards/:id/action',
+    owner: 'proactive',
+    auth: 'session',
+    params: P.id,
+    body: CardActionRequest,
+    response: z.object({
+      status: z.enum(['done', 'approval_required', 'error']),
+      result: z.unknown().optional(),
+      approval_id: Id.optional(),
+      error: z.string().optional(),
+    }),
+  }),
+  'POST /home/cards/:id/ask': route({
+    method: 'POST',
+    path: '/home/cards/:id/ask',
+    owner: 'proactive',
+    auth: 'session',
+    params: P.id,
+    body: CardAskRequest,
+    response: CardAskResponse,
+    status: 202,
+  }),
+  'GET /schedules': route({
+    method: 'GET',
+    path: '/schedules',
+    owner: 'proactive',
+    auth: 'session',
+    query: z.object({ owner: z.enum(['user', 'app', 'system']).optional() }),
+    response: z.object({ schedules: z.array(Schedule) }),
+  }),
+  'GET /schedules/:id': route({
+    method: 'GET',
+    path: '/schedules/:id',
+    owner: 'proactive',
+    auth: 'session',
+    params: P.id,
+    response: Schedule,
+  }),
+  'POST /schedules': route({
+    method: 'POST',
+    path: '/schedules',
+    owner: 'proactive',
+    auth: 'session',
+    body: ScheduleCreate,
+    response: Schedule,
+    status: 201,
+  }),
+  'PATCH /schedules/:id': route({
+    method: 'PATCH',
+    path: '/schedules/:id',
+    owner: 'proactive',
+    auth: 'session',
+    params: P.id,
+    body: ScheduleUpdate,
+    response: Schedule,
+  }),
+  'DELETE /schedules/:id': route({
+    method: 'DELETE',
+    path: '/schedules/:id',
+    owner: 'proactive',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+  'POST /schedules/:id/run': route({
+    method: 'POST',
+    path: '/schedules/:id/run',
+    owner: 'proactive',
+    auth: 'session',
+    params: P.id,
+    response: z.object({ run_id: Id.nullable(), job_id: Id.nullable() }),
+    status: 202,
+  }),
+
+  // ---- Memory ----------------------------------------------------------------------------
+  'GET /memory/profile': route({
+    method: 'GET',
+    path: '/memory/profile',
+    owner: 'memory',
+    auth: 'session',
+    response: z.object({ entries: z.array(ProfileEntry) }),
+  }),
+  'GET /memory/profile/:id': route({
+    method: 'GET',
+    path: '/memory/profile/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    response: ProfileEntry,
+  }),
+  'POST /memory/profile': route({
+    method: 'POST',
+    path: '/memory/profile',
+    owner: 'memory',
+    auth: 'session',
+    body: ProfileEntryCreate,
+    response: ProfileEntry,
+    status: 201,
+  }),
+  'PATCH /memory/profile/:id': route({
+    method: 'PATCH',
+    path: '/memory/profile/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    body: ProfileEntryUpdate,
+    response: ProfileEntry,
+  }),
+  'DELETE /memory/profile/:id': route({
+    method: 'DELETE',
+    path: '/memory/profile/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+  'GET /memory/items': route({
+    method: 'GET',
+    path: '/memory/items',
+    owner: 'memory',
+    auth: 'session',
+    query: z.object({
+      q: z.string().optional(),
+      tag: z.string().optional(),
+      include_retired: QueryBool.optional(),
+      cursor: z.string().optional(),
+      limit: QueryInt.optional(),
+    }),
+    response: z.object({ items: z.array(Memory), next_cursor: z.string().nullable() }),
+  }),
+  'GET /memory/items/:id': route({
+    method: 'GET',
+    path: '/memory/items/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    response: Memory,
+  }),
+  'POST /memory/items': route({
+    method: 'POST',
+    path: '/memory/items',
+    owner: 'memory',
+    auth: 'session',
+    body: MemoryCreate,
+    response: Memory,
+    status: 201,
+  }),
+  'PATCH /memory/items/:id': route({
+    method: 'PATCH',
+    path: '/memory/items/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    body: MemoryUpdate,
+    response: Memory,
+  }),
+  'DELETE /memory/items/:id': route({
+    method: 'DELETE',
+    path: '/memory/items/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+  'GET /memory/tags': route({
+    method: 'GET',
+    path: '/memory/tags',
+    owner: 'memory',
+    auth: 'session',
+    query: z.object({ prefix: z.string().optional() }),
+    response: z.object({ tags: z.array(TagCount) }),
+  }),
+  'GET /memory/insights': route({
+    method: 'GET',
+    path: '/memory/insights',
+    owner: 'memory',
+    auth: 'session',
+    query: z.object({
+      scope: z.enum(['global', 'thread', 'situational']).optional(),
+      include_retired: QueryBool.optional(),
+    }),
+    response: z.object({ insights: z.array(Insight) }),
+  }),
+  'GET /memory/insights/:id': route({
+    method: 'GET',
+    path: '/memory/insights/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    response: Insight,
+  }),
+  'PATCH /memory/insights/:id': route({
+    method: 'PATCH',
+    path: '/memory/insights/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    body: InsightUpdate,
+    response: Insight,
+  }),
+  'DELETE /memory/insights/:id': route({
+    method: 'DELETE',
+    path: '/memory/insights/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+  'GET /memory/custom-instructions': route({
+    method: 'GET',
+    path: '/memory/custom-instructions',
+    owner: 'memory',
+    auth: 'session',
+    response: CustomInstructions,
+  }),
+  'PUT /memory/custom-instructions': route({
+    method: 'PUT',
+    path: '/memory/custom-instructions',
+    owner: 'memory',
+    auth: 'session',
+    body: CustomInstructions,
+    response: CustomInstructions,
+  }),
+  'GET /memory/entities': route({
+    method: 'GET',
+    path: '/memory/entities',
+    owner: 'memory',
+    auth: 'session',
+    query: z.object({ q: z.string().optional(), kind: z.string().optional() }),
+    response: z.object({ entities: z.array(Entity) }),
+  }),
+  'GET /memory/entities/:id': route({
+    method: 'GET',
+    path: '/memory/entities/:id',
+    owner: 'memory',
+    auth: 'session',
+    params: P.id,
+    response: EntityWithLinks,
+  }),
+
+  // ---- Map ---------------------------------------------------------------------------------
+  'GET /map': route({
+    method: 'GET',
+    path: '/map',
+    owner: 'map',
+    auth: 'session',
+    query: MapQuery,
+    response: MapResponse,
+  }),
+  'GET /map/clusters/:id/items': route({
+    method: 'GET',
+    path: '/map/clusters/:id/items',
+    owner: 'map',
+    auth: 'session',
+    params: P.id,
+    query: z.object({ cursor: z.string().optional(), limit: QueryInt.optional() }),
+    response: MapClusterItemsResponse,
+  }),
+  'POST /map/query': route({
+    method: 'POST',
+    path: '/map/query',
+    owner: 'map',
+    auth: 'session',
+    body: MapQueryRequest,
+    response: MapQueryResult,
+  }),
+  'POST /map/projects': route({
+    method: 'POST',
+    path: '/map/projects',
+    owner: 'map',
+    auth: 'session',
+    body: MapProjectRequest,
+    response: MapProjectResult,
+    status: 201,
+  }),
+
+  // ---- Dream ---------------------------------------------------------------------------------
+  'GET /dreams': route({
+    method: 'GET',
+    path: '/dreams',
+    owner: 'dream',
+    auth: 'session',
+    response: z.object({ status: DreamStatus, dreams: z.array(Dream), adapters: z.array(Adapter) }),
+  }),
+  'GET /dreams/:id': route({
+    method: 'GET',
+    path: '/dreams/:id',
+    owner: 'dream',
+    auth: 'session',
+    params: P.id,
+    response: DreamDetail,
+  }),
+  'GET /dreams/pending-lessons': route({
+    method: 'GET',
+    path: '/dreams/pending-lessons',
+    owner: 'dream',
+    auth: 'session',
+    response: z.object({ lessons: z.array(Lesson) }),
+  }),
+  'POST /lessons/:id/reject': route({
+    method: 'POST',
+    path: '/lessons/:id/reject',
+    owner: 'dream',
+    auth: 'session',
+    params: P.id,
+    response: Lesson,
+  }),
+  'POST /lessons/:id/restore': route({
+    method: 'POST',
+    path: '/lessons/:id/restore',
+    owner: 'dream',
+    auth: 'session',
+    params: P.id,
+    response: Lesson,
+  }),
+  'POST /adapters/:id/activate': route({
+    method: 'POST',
+    path: '/adapters/:id/activate',
+    owner: 'dream',
+    auth: 'session',
+    params: P.id,
+    response: DreamStatus,
+    status: 202,
+  }),
+  'POST /adapters/reset': route({
+    method: 'POST',
+    path: '/adapters/reset',
+    owner: 'dream',
+    auth: 'session',
+    response: DreamStatus,
+    status: 202,
+  }),
+  'POST /dreams/run-now': route({
+    method: 'POST',
+    path: '/dreams/run-now',
+    owner: 'dream',
+    auth: 'session',
+    response: DreamStatus,
+    status: 202,
+  }),
+  'POST /dreams/wake': route({
+    method: 'POST',
+    path: '/dreams/wake',
+    owner: 'dream',
+    auth: 'session',
+    response: DreamStatus,
+    status: 202,
+  }),
+  'GET /dreams/settings': route({
+    method: 'GET',
+    path: '/dreams/settings',
+    owner: 'dream',
+    auth: 'session',
+    response: DreamSettings,
+  }),
+  'PUT /dreams/settings': route({
+    method: 'PUT',
+    path: '/dreams/settings',
+    owner: 'dream',
+    auth: 'session',
+    body: DreamSettings,
+    response: DreamSettings,
+  }),
+
+  // ---- Apps -------------------------------------------------------------------------------------
+  'GET /apps/catalog': route({
+    method: 'GET',
+    path: '/apps/catalog',
+    owner: 'apps',
+    auth: 'session',
+    query: z.object({ q: z.string().optional() }),
+    response: z.object({ apps: z.array(CatalogEntry) }),
+  }),
+  'GET /apps': route({
+    method: 'GET',
+    path: '/apps',
+    owner: 'apps',
+    auth: 'session',
+    response: z.object({ apps: z.array(App) }),
+  }),
+  'POST /apps/install': route({
+    method: 'POST',
+    path: '/apps/install',
+    owner: 'apps',
+    auth: 'session',
+    body: InstallRequest,
+    response: InstallSession,
+    status: 201,
+  }),
+  'POST /apps/install/:session/step': route({
+    method: 'POST',
+    path: '/apps/install/:session/step',
+    owner: 'apps',
+    auth: 'session',
+    params: P.session,
+    body: InstallStepAnswer,
+    response: InstallSession,
+  }),
+  'DELETE /apps/:id': route({
+    method: 'DELETE',
+    path: '/apps/:id',
+    owner: 'apps',
+    auth: 'session',
+    params: P.id,
+    query: z.object({ purge_data: QueryBool.optional() }),
+    response: Ok,
+  }),
+  'GET /apps/:id/connections': route({
+    method: 'GET',
+    path: '/apps/:id/connections',
+    owner: 'apps',
+    auth: 'session',
+    params: P.id,
+    response: z.object({ connections: z.array(Connection) }),
+  }),
+  'POST /apps/:id/connections': route({
+    method: 'POST',
+    path: '/apps/:id/connections',
+    owner: 'apps',
+    auth: 'session',
+    params: P.id,
+    body: ConnectionCreate,
+    response: InstallSession,
+    status: 201,
+  }),
+  'PATCH /connections/:id': route({
+    method: 'PATCH',
+    path: '/connections/:id',
+    owner: 'apps',
+    auth: 'session',
+    params: P.id,
+    body: ConnectionUpdate,
+    response: Connection,
+  }),
+  'POST /connections/:id/reconnect': route({
+    method: 'POST',
+    path: '/connections/:id/reconnect',
+    owner: 'apps',
+    auth: 'session',
+    params: P.id,
+    response: InstallSession,
+  }),
+  'DELETE /connections/:id': route({
+    method: 'DELETE',
+    path: '/connections/:id',
+    owner: 'apps',
+    auth: 'session',
+    params: P.id,
+    query: z.object({ purge_data: QueryBool.optional() }),
+    response: Ok,
+  }),
+  'GET /oauth/callback': route({
+    method: 'GET',
+    path: '/oauth/callback',
+    owner: 'apps',
+    auth: 'none',
+    query: OAuthCallbackQuery,
+    responseKind: 'html',
+  }),
+  'POST /apps/context': route({
+    method: 'POST',
+    path: '/apps/context',
+    owner: 'apps',
+    auth: 'app_token',
+    body: AppContextSubmit,
+    response: z.object({ id: Id, deduped: z.boolean() }),
+    status: 202,
+  }),
+  'GET /permissions/global': route({
+    method: 'GET',
+    path: '/permissions/global',
+    owner: 'apps',
+    auth: 'session',
+    response: GlobalPermissionSetting,
+  }),
+  'PUT /permissions/global': route({
+    method: 'PUT',
+    path: '/permissions/global',
+    owner: 'apps',
+    auth: 'session',
+    body: GlobalPermissionSetting,
+    response: GlobalPermissionSetting,
+  }),
+  'GET /browser/vnc': route({
+    method: 'GET',
+    path: '/browser/vnc',
+    owner: 'server',
+    auth: 'session',
+    query: z.object({ profile: z.string() }),
+    responseKind: 'html',
+  }),
+
+  // ---- Speech ------------------------------------------------------------------------------------
+  'POST /speech/transcribe': route({
+    method: 'POST',
+    path: '/speech/transcribe',
+    owner: 'speech',
+    auth: 'session',
+    bodyKind: 'binary',
+    accepts: ['audio/webm', 'audio/ogg', 'audio/wav', 'audio/mp4'],
+    response: Transcript,
+  }),
+  'POST /speech/tts': route({
+    method: 'POST',
+    path: '/speech/tts',
+    owner: 'speech',
+    auth: 'session',
+    body: TtsRequest,
+    responseKind: 'binary',
+  }),
+  'POST /meetings': route({
+    method: 'POST',
+    path: '/meetings',
+    owner: 'speech',
+    auth: 'session',
+    body: MeetingCreate,
+    response: Meeting,
+    status: 201,
+  }),
+  'POST /meetings/:id/audio': route({
+    method: 'POST',
+    path: '/meetings/:id/audio',
+    owner: 'speech',
+    auth: 'session',
+    params: P.id,
+    query: MeetingAudioQuery,
+    bodyKind: 'binary',
+    accepts: ['audio/webm', 'audio/ogg', 'audio/wav'],
+    response: MeetingAudioAck,
+  }),
+  'POST /meetings/:id/end': route({
+    method: 'POST',
+    path: '/meetings/:id/end',
+    owner: 'speech',
+    auth: 'session',
+    params: P.id,
+    response: MeetingEndResponse,
+  }),
+
+  // ---- System ------------------------------------------------------------------------------------
+  'GET /system/status': route({
+    method: 'GET',
+    path: '/system/status',
+    owner: 'server',
+    auth: 'session',
+    response: SystemStatus,
+  }),
+  'GET /system/profile': route({
+    method: 'GET',
+    path: '/system/profile',
+    owner: 'server',
+    auth: 'session',
+    response: ProfileSetting,
+  }),
+  'PUT /system/profile': route({
+    method: 'PUT',
+    path: '/system/profile',
+    owner: 'server',
+    auth: 'session',
+    body: ProfileSetting,
+    response: ProfileSetting,
+    status: 202,
+  }),
+  'POST /system/airgap': route({
+    method: 'POST',
+    path: '/system/airgap',
+    owner: 'server',
+    auth: 'session',
+    body: ToggleRequest,
+    response: AirgapVerify,
+  }),
+  'GET /system/airgap/verify': route({
+    method: 'GET',
+    path: '/system/airgap/verify',
+    owner: 'server',
+    auth: 'session',
+    response: AirgapVerify,
+  }),
+  'POST /system/remote': route({
+    method: 'POST',
+    path: '/system/remote',
+    owner: 'server',
+    auth: 'session',
+    body: RemoteRequest,
+    response: RemoteStatus,
+  }),
+  'GET /system/remote': route({
+    method: 'GET',
+    path: '/system/remote',
+    owner: 'server',
+    auth: 'session',
+    response: RemoteStatus,
+  }),
+  'GET /system/updates': route({
+    method: 'GET',
+    path: '/system/updates',
+    owner: 'server',
+    auth: 'session',
+    response: UpdateInfo,
+  }),
+  'POST /system/updates/apply': route({
+    method: 'POST',
+    path: '/system/updates/apply',
+    owner: 'server',
+    auth: 'session',
+    response: UpdateInfo,
+    status: 202,
+  }),
+  'POST /system/backup': route({
+    method: 'POST',
+    path: '/system/backup',
+    owner: 'server',
+    auth: 'session',
+    response: BackupResult,
+  }),
+  'POST /system/factory-reset': route({
+    method: 'POST',
+    path: '/system/factory-reset',
+    owner: 'server',
+    auth: 'session',
+    body: FactoryResetRequest,
+    response: Ok,
+    status: 202,
+  }),
+  'GET /settings': route({
+    method: 'GET',
+    path: '/settings',
+    owner: 'server',
+    auth: 'session',
+    response: SettingsSchema,
+  }),
+  'PUT /settings': route({
+    method: 'PUT',
+    path: '/settings',
+    owner: 'server',
+    auth: 'session',
+    body: SettingsSchema.partial(),
+    response: SettingsSchema,
+  }),
+
+  // ---- Shortcuts -------------------------------------------------------------------------------------
+  'POST /shortcuts/ask': route({
+    method: 'POST',
+    path: '/shortcuts/ask',
+    owner: 'server',
+    auth: 'scope:shortcuts',
+    body: ShortcutAskRequest,
+    response: ShortcutTextResponse,
+  }),
+  'GET /shortcuts/summary': route({
+    method: 'GET',
+    path: '/shortcuts/summary',
+    owner: 'server',
+    auth: 'scope:shortcuts',
+    response: ShortcutTextResponse,
+  }),
+
+  // ---- Events ------------------------------------------------------------------------------------------
+  'GET /events': route({
+    method: 'GET',
+    path: '/events',
+    owner: 'server',
+    auth: 'session',
+    query: EventsQuery,
+    responseKind: 'sse',
+  }),
+} as const satisfies Record<string, RouteDef>;
+
+export type RouteKey = keyof typeof routes;
+export const API_PREFIX = '/api';
+
+/** OpenAI-compatible routes, mounted at `/v1` and aliased at `/if2/v1` (not under /api). */
+export const openaiRoutes = {
+  'GET /v1/models': route({
+    method: 'GET',
+    path: '/v1/models',
+    owner: 'server',
+    auth: 'scope:infer',
+    response: OpenAIModelsResponse,
+  }),
+  'POST /v1/chat/completions': route({
+    method: 'POST',
+    path: '/v1/chat/completions',
+    owner: 'server',
+    auth: 'scope:infer',
+    body: OpenAIChatCompletionRequest,
+    responseKind: 'json',
+  }),
+  'POST /v1/embeddings': route({
+    method: 'POST',
+    path: '/v1/embeddings',
+    owner: 'server',
+    auth: 'scope:infer',
+    body: OpenAIEmbeddingsRequest,
+    response: OpenAIEmbeddingsResponse,
+  }),
+} as const satisfies Record<string, RouteDef>;
+export const OPENAI_ALIAS_PREFIX = '/if2';
+
+/** MCP server tools exposed at `/mcp` (scope `mcp`, §3.4). */
+export const MCP_SERVER_TOOLS = [
+  'convo_send',
+  'convo_history',
+  'memory_search',
+  'memory_write',
+  'home_cards',
+  'schedule_create',
+] as const;
+export type McpServerTool = (typeof MCP_SERVER_TOOLS)[number];
+
+// ---- Type helpers ------------------------------------------------------------------------------------
+
+type InferOr<T, Fallback> = T extends z.ZodType ? z.infer<T> : Fallback;
+type InputOr<T, Fallback> = T extends z.ZodType ? z.input<T> : Fallback;
+
+export type RouteParams<K extends RouteKey> = InputOr<
+  (typeof routes)[K] extends { params: infer P } ? P : undefined,
+  undefined
+>;
+export type RouteQuery<K extends RouteKey> = InputOr<
+  (typeof routes)[K] extends { query: infer Q } ? Q : undefined,
+  undefined
+>;
+/** Request body as the client sends it (pre-defaults). */
+export type RouteBody<K extends RouteKey> = InputOr<
+  (typeof routes)[K] extends { body: infer B } ? B : undefined,
+  undefined
+>;
+/** Parsed request body as the server sees it. */
+export type RouteBodyParsed<K extends RouteKey> = InferOr<
+  (typeof routes)[K] extends { body: infer B } ? B : undefined,
+  undefined
+>;
+export type RouteResponse<K extends RouteKey> = InferOr<
+  (typeof routes)[K] extends { response: infer R } ? R : undefined,
+  unknown
+>;
+
+/** Substitute `:param` segments in a route path. */
+export function buildPath(path: string, params: Record<string, string | number> = {}): string {
+  return path.replace(/:([a-zA-Z_]+)/g, (_, name: string) => {
+    const v = params[name];
+    if (v === undefined) throw new Error(`missing path param :${name} for ${path}`);
+    return encodeURIComponent(String(v));
+  });
+}

@@ -1,0 +1,37 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# build output
+dist/
+*.tsbuildinfo
+coverage/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# local data / runtime state
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.data/
+/var/
+
+# env & secrets
+.env
+.env.*
+!.env.example
+*.cred
+vault.age
+
+# tooling
+.DS_Store
+*.log
+.vite/
+playwright-report/
+test-results/
+.claude/settings.local.json

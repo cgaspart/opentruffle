@@ -1,0 +1,346 @@
+import { z } from 'zod';
+import { Id, NodeId, TimeOfDay, Timestamp } from './common.js';
+import { ChatMessage } from './inference.js';
+
+// ---------------------------------------------------------------------------
+// Dream: Layer 3 (§1.4 L12–L22, §3.3 dreams/lessons/adapters, §4.7)
+// ---------------------------------------------------------------------------
+
+/** `dreams.status` — the per-night state machine (§4.7.1). */
+export const DreamRunStatus = z.enum([
+  'scheduled',
+  'generating',
+  'awaiting_review',
+  'training',
+  'evaluating',
+  'promoted',
+  'rejected',
+  'skipped',
+  'aborted',
+  'failed',
+]);
+export type DreamRunStatus = z.infer<typeof DreamRunStatus>;
+
+export const DreamDuration = z.enum(['light', 'regular', 'deep']);
+export type DreamDuration = z.infer<typeof DreamDuration>;
+
+/** `weights` = full Dream; `insights_only` = smoke test failed; `disabled_profile` = turbo/max engine profile. */
+export const DreamMode = z.enum(['weights', 'insights_only', 'disabled_profile', 'disabled']);
+export type DreamMode = z.infer<typeof DreamMode>;
+
+export const DreamPhase = z.enum([
+  'generating',
+  'linting',
+  'exporting',
+  'stopping_engines',
+  'teacher',
+  'training',
+  'evals_likelihood',
+  'converting',
+  'evals_generation',
+  'gating',
+  'summarising',
+  'restoring',
+]);
+export type DreamPhase = z.infer<typeof DreamPhase>;
+
+/** Orb palette: hex colours, accumulated across adapters (§4.7.5 Summary). */
+export const Palette = z.array(z.string().regex(/^#[0-9a-fA-F]{6}$/));
+export type Palette = z.infer<typeof Palette>;
+
+export const LessonCategory = z.enum(['intent', 'preference', 'voice', 'tool_use', 'recovery', 'grounding']);
+export type LessonCategory = z.infer<typeof LessonCategory>;
+
+export const LessonSplit = z.enum(['train', 'heldout']);
+export type LessonSplit = z.infer<typeof LessonSplit>;
+
+export const LessonLint = z.object({
+  ok: z.boolean(),
+  overlap6: z.number(),
+  post_moment_hits: z.array(z.string()),
+  too_long: z.boolean(),
+  reasons: z.array(z.string()),
+});
+export type LessonLint = z.infer<typeof LessonLint>;
+
+export const Lesson = z.object({
+  id: Id,
+  dream_id: Id.nullable(),
+  moment_node_id: NodeId,
+  moment_run_id: Id.nullable(),
+  moment_step: z.number().int().nullable(),
+  insight_change_id: Id.nullable(),
+  category: LessonCategory,
+  text: z.string().max(600),
+  /** Other moments (node ids) where the same lesson applies (max 8). */
+  applies_to: z.array(NodeId),
+  split: LessonSplit,
+  lint: LessonLint.nullable(),
+  rejected: z.boolean(),
+  created_at: Timestamp,
+});
+export type Lesson = z.infer<typeof Lesson>;
+
+export const EvalKind = z.enum(['likelihood', 'generation', 'personalization']);
+export type EvalKind = z.infer<typeof EvalKind>;
+
+/** The 15 likelihood metrics, 2 generation evals and 3 personalization metrics (§4.7.5). */
+export const EVAL_METRICS = {
+  likelihood: [
+    'fineweb_edu_ppl',
+    'wikitext_ppl',
+    'mmlu_pro',
+    'arc_challenge',
+    'hellaswag',
+    'gsm8k_gold_ll',
+    'math500_gold_ll',
+    'mbpp_ppl',
+    'humaneval_ppl',
+    'hermes_fc_traj_ppl',
+    'bfcl_traj_ppl',
+    'multiturn_chat_ppl',
+    'flores_ppl',
+    'needle_16k_ll',
+    'refusal_pref_ll',
+  ],
+  generation: ['ifeval', 'hermes_fc'],
+  personalization: ['gold_ppl', 'preference_margin', 'authorship_margin'],
+} as const;
+export type EvalMetricName =
+  | (typeof EVAL_METRICS.likelihood)[number]
+  | (typeof EVAL_METRICS.generation)[number]
+  | (typeof EVAL_METRICS.personalization)[number];
+
+export const EvalResult = z.object({
+  metric: z.string(),
+  kind: EvalKind,
+  /** 'ppl' metrics: relative δ +1.5%; 'accuracy': −1.0 pt; 'generation': −2.0 pt (§4.7.5). */
+  measure: z.enum(['ppl', 'accuracy', 'loglik', 'generation', 'margin']),
+  higher_is_better: z.boolean(),
+  candidate: z.number(),
+  best: z.number(),
+  delta: z.number(),
+  /** Paired-bootstrap standard error of the delta (1,000 resamples). */
+  se: z.number(),
+  regressed: z.boolean(),
+  improved: z.boolean(),
+  n: z.number().int().optional(),
+});
+export type EvalResult = z.infer<typeof EvalResult>;
+
+export const GateDecision = z.object({
+  decision: z.enum(['promote', 'reject']),
+  reasons: z.array(z.string()),
+  results: z.array(EvalResult),
+});
+export type GateDecision = z.infer<typeof GateDecision>;
+
+export const Dream = z.object({
+  id: Id,
+  /** Local date `YYYY-MM-DD` of the night. */
+  night: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  status: DreamRunStatus,
+  adapter_id: Id.nullable(),
+  summary: z.string().nullable(),
+  lessons_count: z.number().int().nonnegative(),
+  scored_tokens: z.number().int().nullable(),
+  duration_setting: DreamDuration.nullable(),
+  palette: Palette.nullable(),
+  evals: GateDecision.nullable(),
+  log_path: z.string().nullable(),
+  started_at: Timestamp.nullable(),
+  ended_at: Timestamp.nullable(),
+});
+export type Dream = z.infer<typeof Dream>;
+
+export const AdapterStatus = z.enum(['candidate', 'active', 'previous', 'retired', 'rejected']);
+export type AdapterStatus = z.infer<typeof AdapterStatus>;
+
+export const AdapterMetrics = z.object({
+  train_loss: z.number().optional(),
+  steps: z.number().int().optional(),
+  scored_tokens: z.number().int().optional(),
+  wall_s: z.number().optional(),
+  peak_mem_gb: z.number().optional(),
+  consolidation: z.boolean().optional(),
+  gate: GateDecision.optional(),
+});
+export type AdapterMetrics = z.infer<typeof AdapterMetrics>;
+
+export const Adapter = z.object({
+  id: Id,
+  dream_id: Id.nullable(),
+  parent_id: Id.nullable(),
+  base_model: z.string(),
+  rank: z.number().int().positive(),
+  path: z.string(),
+  status: AdapterStatus,
+  metrics: AdapterMetrics.nullable(),
+  created_at: Timestamp,
+  promoted_at: Timestamp.nullable(),
+  palette: Palette.optional(),
+});
+export type Adapter = z.infer<typeof Adapter>;
+
+/** `GET|PUT /dreams/settings` (§3.4). */
+export const DreamSettings = z.object({
+  window: z.tuple([TimeOfDay, TimeOfDay]),
+  duration: DreamDuration,
+  review_before: z.boolean(),
+  enabled: z.boolean(),
+});
+export type DreamSettings = z.infer<typeof DreamSettings>;
+
+/** DreamApi.status(): overall Dream state for the PWA and `ot`. */
+export const DreamStatus = z.object({
+  mode: DreamMode,
+  mode_reason: z.string().nullable(),
+  current: Dream.nullable(),
+  phase: DreamPhase.nullable(),
+  pct: z.number().min(0).max(100).nullable(),
+  active_adapter_id: Id.nullable(),
+  previous_adapter_id: Id.nullable(),
+  pending_lessons: z.number().int().nonnegative(),
+  next_window_start: Timestamp.nullable(),
+  idle_since: Timestamp.nullable(),
+  /** While training: when core is expected back ("Dreaming — back by 05:40"). */
+  back_by: Timestamp.nullable(),
+});
+export type DreamStatus = z.infer<typeof DreamStatus>;
+
+export const DreamDetail = z.object({
+  dream: Dream,
+  lessons: z.array(Lesson),
+  adapter: Adapter.nullable(),
+  parent_adapter: Adapter.nullable(),
+});
+export type DreamDetail = z.infer<typeof DreamDetail>;
+
+// ---------------------------------------------------------------------------
+// Datagen agent output (§4.7.2)
+// ---------------------------------------------------------------------------
+
+export const DatagenLessonOutput = z.object({
+  lessons: z.array(
+    z.object({
+      moment_node_id: NodeId,
+      insight_change_id: Id.optional(),
+      category: LessonCategory,
+      text: z.string(),
+      applies_to: z.array(NodeId).max(8).default([]),
+    }),
+  ),
+});
+export type DatagenLessonOutput = z.infer<typeof DatagenLessonOutput>;
+
+// ---------------------------------------------------------------------------
+// Trainer contract: dream/<night>/config.json and dataset.jsonl (§4.7.3/4)
+// Mirrored as pydantic models in python/dream-trainer (Chunk 10b).
+// ---------------------------------------------------------------------------
+
+export const TrainerConfig = z.object({
+  schema_version: z.literal(1),
+  night: z.string(),
+  base_model_dir: z.string().default('/base'),
+  work_dir: z.string().default('/work'),
+  adapters_dir: z.string().default('/adapters'),
+  output_adapter_id: Id,
+  /** Initialise from this adapter (continual training); null = from base (consolidation). */
+  init_adapter_dir: z.string().nullable(),
+  /** Teacher pre-pass uses the active adapter. */
+  teacher_adapter_dir: z.string().nullable(),
+  /** Best adapter evaluated against the candidate. */
+  best_adapter_dir: z.string().nullable(),
+  /** Unix ms wall-clock deadline for the whole trainer run. */
+  deadline: Timestamp,
+  consolidation: z.boolean().default(false),
+  seed: z.number().int().default(1234),
+  lora: z
+    .object({
+      r: z.number().int().default(16),
+      alpha: z.number().int().default(32),
+      dropout: z.number().default(0.05),
+      target_regex: z.array(z.string()).optional(),
+    })
+    .prefault({}),
+  loss: z
+    .object({
+      topk: z.number().int().default(64),
+      edge_mask: z.number().int().default(4),
+      gamma: z.number().default(8),
+      beta: z.number().default(2),
+      future_window: z.number().int().default(16),
+      signal_top_frac: z.number().default(0.1),
+      random_frac: z.number().default(0.05),
+      anchor_frac: z.number().default(0.25),
+    })
+    .prefault({}),
+  optim: z
+    .object({
+      lr: z.number().default(1e-4),
+      warmup_frac: z.number().default(0.03),
+      grad_clip: z.number().default(1.0),
+      effective_batch: z.number().int().default(16),
+      max_seq_len: z.number().int().default(8192),
+    })
+    .prefault({}),
+  evals: z
+    .object({
+      pack_dir: z.string().default('/evals'),
+      metrics: z.array(z.string()).optional(),
+      bootstrap: z.number().int().default(1000),
+    })
+    .prefault({}),
+  export: z.object({ gguf: z.boolean().default(true) }).prefault({}),
+});
+export type TrainerConfig = z.infer<typeof TrainerConfig>;
+export type TrainerConfigInput = z.input<typeof TrainerConfig>;
+
+/** One line of dataset.jsonl. */
+export const DatasetRecord = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('lesson'),
+    id: z.string(),
+    lesson_id: Id,
+    category: LessonCategory,
+    split: LessonSplit,
+    moment_node_id: NodeId,
+    student_prompt: z.array(ChatMessage),
+    teacher_prompt: z.array(ChatMessage),
+    completion: z.string(),
+  }),
+  z.object({
+    type: z.literal('anchor'),
+    id: z.string(),
+    source: z.enum(['bundled', 'user_unchanged']),
+    prompt: z.array(ChatMessage),
+    completion: z.string(),
+  }),
+  z.object({
+    type: z.literal('personalization'),
+    id: z.string(),
+    lesson_id: Id.nullable(),
+    kind: z.enum(['gold', 'authored']),
+    prompt: z.array(ChatMessage),
+    /** gold: user-edited/approved final; authored: the user's real message. */
+    target: z.string(),
+    /** gold: the model's first version; authored: a generic rewrite. */
+    contrast: z.string(),
+  }),
+]);
+export type DatasetRecord = z.infer<typeof DatasetRecord>;
+
+/** Trainer stdout JSONL protocol, relayed as `dream.progress` events. */
+export const TrainerLine = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('progress'), phase: DreamPhase, pct: z.number(), line: z.string().optional() }),
+  z.object({ type: z.literal('metric'), name: z.string(), value: z.number(), step: z.number().int().optional() }),
+  z.object({ type: z.literal('eval'), result: EvalResult }),
+  z.object({
+    type: z.literal('done'),
+    adapter_dir: z.string(),
+    gguf_path: z.string().nullable(),
+    metrics: AdapterMetrics,
+  }),
+  z.object({ type: z.literal('error'), message: z.string(), fatal: z.boolean().default(true) }),
+]);
+export type TrainerLine = z.infer<typeof TrainerLine>;

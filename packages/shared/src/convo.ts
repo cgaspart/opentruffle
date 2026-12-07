@@ -1,0 +1,365 @@
+import { z } from 'zod';
+import { Id, JsonObject, NodeId, Sha256, ThreadId, Timestamp } from './common.js';
+import { SlotId } from './inference.js';
+
+// ---------------------------------------------------------------------------
+// Threads (§1.2, §3.3 threads)
+// ---------------------------------------------------------------------------
+
+export const ThreadKind = z.enum(['main', 'side', 'card', 'bulletin', 'system', 'automation', 'meeting']);
+export type ThreadKind = z.infer<typeof ThreadKind>;
+
+export const Thread = z.object({
+  id: ThreadId,
+  kind: ThreadKind,
+  title: z.string().nullable(),
+  parent_thread_id: ThreadId.nullable(),
+  parent_node_id: NodeId.nullable(),
+  card_id: Id.nullable(),
+  hidden: z.boolean(),
+  last_read_node_id: NodeId.nullable(),
+  latest_node_id: NodeId.nullable(),
+  /** Derived: assistant nodes after last_read_node_id (not a column). */
+  unread_count: z.number().int().nonnegative(),
+  slot_hint: SlotId.nullable(),
+  /** Derived: whether a run is currently active on this thread. */
+  running: z.boolean().optional(),
+  created_at: Timestamp,
+  updated_at: Timestamp,
+});
+export type Thread = z.infer<typeof Thread>;
+
+// ---------------------------------------------------------------------------
+// Runs (§4.1, §3.3 runs/run_steps)
+// ---------------------------------------------------------------------------
+
+export const RunTrigger = z.enum(['user', 'card', 'schedule', 'proactive', 'worker', 'dream', 'api']);
+export type RunTrigger = z.infer<typeof RunTrigger>;
+
+export const RunStatus = z.enum([
+  'queued',
+  'running',
+  'ok',
+  'error',
+  'interaction_required',
+  'interrupted',
+  'timeout',
+  'fence_lost',
+]);
+export type RunStatus = z.infer<typeof RunStatus>;
+
+export const TERMINAL_RUN_STATUSES: readonly RunStatus[] = ['ok', 'error', 'interrupted', 'timeout', 'fence_lost'];
+
+export const RunMetrics = z.object({
+  steps: z.number().int().optional(),
+  tool_calls: z.number().int().optional(),
+  prompt_tokens: z.number().int().optional(),
+  completion_tokens: z.number().int().optional(),
+  cached_tokens: z.number().int().optional(),
+  ttft_ms: z.number().optional(),
+  prefill_ms: z.number().optional(),
+  decode_ms: z.number().optional(),
+  wall_ms: z.number().optional(),
+});
+export type RunMetrics = z.infer<typeof RunMetrics>;
+
+export const Run = z.object({
+  id: Id,
+  thread_id: ThreadId,
+  trigger: RunTrigger,
+  status: RunStatus,
+  slot: SlotId.nullable(),
+  adapter_id: Id.nullable(),
+  started_at: Timestamp.nullable(),
+  ended_at: Timestamp.nullable(),
+  error: z.string().nullable(),
+  metrics: RunMetrics.nullable(),
+});
+export type Run = z.infer<typeof Run>;
+
+/** `run_steps.manifest`: exactly what the context assembler included (§4.4). Dream rebuilds prompts from it. */
+export const RunStepManifest = z.object({
+  prompt_hash: z.string(),
+  insights_asof: Timestamp,
+  summary_ids: z.array(NodeId),
+  node_ids: z.array(NodeId),
+  memory_ids: z.array(Id),
+  toolset_hash: z.string(),
+  /** Context nodes appended after the user message (bulletin digest, recall). */
+  context_node_ids: z.array(NodeId).optional(),
+  custom_instructions_hash: z.string().optional(),
+  profile_ids: z.array(Id).optional(),
+  adapter_id: Id.nullable().optional(),
+});
+export type RunStepManifest = z.infer<typeof RunStepManifest>;
+
+export const RunStep = z.object({
+  run_id: Id,
+  step: z.number().int().nonnegative(),
+  manifest: RunStepManifest,
+  completion_node_id: NodeId.nullable(),
+});
+export type RunStep = z.infer<typeof RunStep>;
+
+// ---------------------------------------------------------------------------
+// Nodes: the global store (§3.3 nodes)
+// ---------------------------------------------------------------------------
+
+export const NodeRole = z.enum(['user', 'assistant', 'tool', 'context', 'system', 'event']);
+export type NodeRole = z.infer<typeof NodeRole>;
+
+export const NodeKind = z.enum([
+  'message',
+  'thinking',
+  'tool_call',
+  'tool_result',
+  'summary',
+  'context_item',
+  'action',
+  'card_ref',
+  'approval',
+  'meeting',
+  'lesson_ref',
+]);
+export type NodeKind = z.infer<typeof NodeKind>;
+
+/** `nodes.status`: in-progress nodes are 'streaming'; run outcomes otherwise. */
+export const NodeStatus = z.enum(['ok', 'streaming', 'error', 'interrupted', 'timeout', 'fence_lost', 'pending']);
+export type NodeStatus = z.infer<typeof NodeStatus>;
+
+/** Source citation shown in the "Sources" chip (§1.2 C6). */
+export const Citation = z.object({
+  /** e.g. 'node' | 'memory' | 'context_item' | 'attachment' | 'web'. */
+  owner_type: z.string(),
+  owner_id: z.string(),
+  node_id: NodeId.optional(),
+  thread_id: ThreadId.optional(),
+  quote: z.string().optional(),
+  title: z.string().optional(),
+  uri: z.string().optional(),
+  app_id: z.string().optional(),
+  occurred_at: Timestamp.optional(),
+});
+export type Citation = z.infer<typeof Citation>;
+
+export const LinkPreview = z.object({
+  url: z.string(),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  image_url: z.string().optional(),
+  site_name: z.string().optional(),
+});
+export type LinkPreview = z.infer<typeof LinkPreview>;
+
+/** Typed `nodes.data` payloads, keyed by node kind. Stored as JSON TEXT. */
+export const MessageNodeData = z.object({
+  citations: z.array(Citation).optional(),
+  link_previews: z.array(LinkPreview).optional(),
+  voice: z.boolean().optional(),
+  mode: z.enum(['send', 'queue', 'steer']).optional(),
+  /** Draft-edit tracking for Dream voice lessons (§4.7.2 step 4). */
+  edited_from_node_id: NodeId.optional(),
+});
+export const ToolCallNodeData = z.object({
+  tool_call_id: z.string(),
+  name: z.string(),
+  args: z.unknown(),
+  app_id: z.string().optional(),
+  connection_id: z.string().optional(),
+});
+export const ToolResultNodeData = z.object({
+  tool_call_id: z.string(),
+  name: z.string(),
+  result: z.unknown(),
+  is_error: z.boolean().default(false),
+  duration_ms: z.number().optional(),
+});
+export const ActionNodeData = z.object({
+  label: z.string(),
+  status: z.enum(['running', 'ok', 'error']),
+  tool: z.string().optional(),
+  tool_call_id: z.string().optional(),
+  progress: z.string().optional(),
+});
+export const ApprovalNodeData = z.object({ approval_id: Id });
+export const CardRefNodeData = z.object({ card_id: Id });
+export const SummaryNodeData = z.object({
+  level: z.number().int().min(1),
+  covered_summary_ids: z.array(NodeId).optional(),
+});
+export const ContextItemNodeData = z.object({
+  context_item_id: Id.optional(),
+  app_id: z.string().optional(),
+  /** 'bulletin_digest' | 'recall' | 'card_seed' | 'context_message' | 'onboarding' ... */
+  purpose: z.string().optional(),
+  from_thread_id: ThreadId.optional(),
+});
+export const MeetingNodeData = z.object({ meeting_id: Id });
+export const LessonRefNodeData = z.object({ lesson_id: Id, dream_id: Id.optional() });
+export type MessageNodeData = z.infer<typeof MessageNodeData>;
+export type ToolCallNodeData = z.infer<typeof ToolCallNodeData>;
+export type ToolResultNodeData = z.infer<typeof ToolResultNodeData>;
+export type ActionNodeData = z.infer<typeof ActionNodeData>;
+export type ApprovalNodeData = z.infer<typeof ApprovalNodeData>;
+export type CardRefNodeData = z.infer<typeof CardRefNodeData>;
+export type SummaryNodeData = z.infer<typeof SummaryNodeData>;
+export type ContextItemNodeData = z.infer<typeof ContextItemNodeData>;
+export type MeetingNodeData = z.infer<typeof MeetingNodeData>;
+export type LessonRefNodeData = z.infer<typeof LessonRefNodeData>;
+
+export const NODE_DATA_BY_KIND = {
+  message: MessageNodeData,
+  thinking: JsonObject,
+  tool_call: ToolCallNodeData,
+  tool_result: ToolResultNodeData,
+  summary: SummaryNodeData,
+  context_item: ContextItemNodeData,
+  action: ActionNodeData,
+  card_ref: CardRefNodeData,
+  approval: ApprovalNodeData,
+  meeting: MeetingNodeData,
+  lesson_ref: LessonRefNodeData,
+} as const satisfies Record<NodeKind, z.ZodType>;
+
+export const AttachmentMeta = z.object({
+  id: Sha256,
+  mime: z.string(),
+  bytes: z.number().int().nonnegative(),
+  filename: z.string().nullable(),
+  caption: z.string().nullable(),
+  thumb_id: Sha256.nullable(),
+  created_at: Timestamp,
+});
+export type AttachmentMeta = z.infer<typeof AttachmentMeta>;
+
+export const Node = z.object({
+  id: NodeId,
+  thread_id: ThreadId,
+  run_id: Id.nullable(),
+  role: NodeRole,
+  kind: NodeKind,
+  content: z.string(),
+  data: JsonObject.nullable(),
+  reply_to: NodeId.nullable(),
+  status: NodeStatus,
+  pending_user_response: z.boolean(),
+  covers_from: NodeId.nullable(),
+  covers_to: NodeId.nullable(),
+  tokens: z.number().int().nullable(),
+  source_app: z.string().nullable(),
+  source_uri: z.string().nullable(),
+  occurred_at: Timestamp.nullable(),
+  created_at: Timestamp,
+  attachments: z.array(AttachmentMeta).optional(),
+});
+export type Node = z.infer<typeof Node>;
+
+/** Input to AgentApi.appendNode / startRun seeds. */
+export const NodeDraft = z.object({
+  role: NodeRole,
+  kind: NodeKind,
+  content: z.string().default(''),
+  data: JsonObject.nullable().optional(),
+  run_id: Id.nullable().optional(),
+  reply_to: NodeId.nullable().optional(),
+  status: NodeStatus.optional(),
+  pending_user_response: z.boolean().optional(),
+  covers_from: NodeId.nullable().optional(),
+  covers_to: NodeId.nullable().optional(),
+  tokens: z.number().int().nullable().optional(),
+  source_app: z.string().nullable().optional(),
+  source_uri: z.string().nullable().optional(),
+  occurred_at: Timestamp.nullable().optional(),
+  attachment_ids: z.array(Sha256).optional(),
+});
+export type NodeDraft = z.input<typeof NodeDraft>;
+
+// ---------------------------------------------------------------------------
+// Sending (§3.4 POST /threads/:id/messages)
+// ---------------------------------------------------------------------------
+
+export const SendMode = z.enum(['send', 'queue', 'steer']);
+export type SendMode = z.infer<typeof SendMode>;
+
+export const SendMessage = z.object({
+  text: z.string(),
+  attachment_ids: z.array(Sha256).default([]),
+  reply_to: NodeId.optional(),
+  mode: SendMode.default('send'),
+  voice: z.boolean().optional(),
+});
+export type SendMessage = z.input<typeof SendMessage>;
+
+// ---------------------------------------------------------------------------
+// Approvals (§1.2 C15, §4.3)
+// ---------------------------------------------------------------------------
+
+export const ApprovalState = z.enum(['pending', 'approved', 'rejected', 'expired']);
+export type ApprovalState = z.infer<typeof ApprovalState>;
+
+export const ReviewerVerdict = z.object({ verdict: z.enum(['allow', 'escalate']), reason: z.string() });
+export type ReviewerVerdict = z.infer<typeof ReviewerVerdict>;
+
+export const Approval = z.object({
+  id: Id,
+  run_id: Id.nullable(),
+  thread_id: ThreadId.nullable(),
+  node_id: NodeId.nullable(),
+  card_id: Id.nullable(),
+  tool: z.string(),
+  args: z.unknown(),
+  connection_id: Id.nullable(),
+  reason: z.string().nullable(),
+  reviewer_verdict: ReviewerVerdict.nullable(),
+  state: ApprovalState,
+  created_at: Timestamp,
+  decided_at: Timestamp.nullable(),
+  /** Decision note supplied by the user (returned to the model on reject). */
+  note: z.string().nullable().optional(),
+});
+export type Approval = z.infer<typeof Approval>;
+
+export const ApprovalDraft = z.object({
+  tool: z.string(),
+  args: z.unknown(),
+  connection_id: Id.nullable().optional(),
+  card_id: Id.nullable().optional(),
+  reason: z.string(),
+  reviewer_verdict: ReviewerVerdict.nullable().optional(),
+});
+export type ApprovalDraft = z.infer<typeof ApprovalDraft>;
+
+export const ApprovalDecision = z.object({ decision: z.enum(['approve', 'reject']), note: z.string().optional() });
+export type ApprovalDecision = z.infer<typeof ApprovalDecision>;
+
+// ---------------------------------------------------------------------------
+// Search (§1.2 C13)
+// ---------------------------------------------------------------------------
+
+export const SearchHit = z.object({
+  node_id: NodeId,
+  thread_id: ThreadId,
+  thread_title: z.string().nullable(),
+  role: NodeRole,
+  kind: NodeKind,
+  /** FTS5 snippet containing `<mark>` highlights; everything else is escaped. */
+  snippet: z.string(),
+  rank: z.number(),
+  created_at: Timestamp,
+});
+export type SearchHit = z.infer<typeof SearchHit>;
+
+// ---------------------------------------------------------------------------
+// Audit log (§4.3)
+// ---------------------------------------------------------------------------
+
+export const AuditEntry = z.object({
+  id: z.number().int(),
+  ts: Timestamp,
+  /** 'user' | 'agent:<run_id>' | 'reviewer' | 'system' | 'app:<id>' */
+  actor: z.string(),
+  action: z.string(),
+  target: z.string().nullable(),
+  details: JsonObject.nullable(),
+});
+export type AuditEntry = z.infer<typeof AuditEntry>;
