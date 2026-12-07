@@ -22,5 +22,14 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.14.0",
+    "@opentruffle/kernel": "workspace:*",
+    "@opentruffle/shared": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@opentruffle/mock-llm": "workspace:*"
   }
 }

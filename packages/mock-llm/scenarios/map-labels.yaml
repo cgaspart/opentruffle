@@ -1,0 +1,16 @@
+# Map cluster labels (§4.11): at most four words.
+scenarios:
+  - name: map-label-json
+    description: Structured label for a cluster.
+    match:
+      system_contains: [cluster, label]
+      response_format: json_schema
+    steps:
+      - json:
+          label: Related Notes
+  - name: map-label-text
+    description: Plain-text label for a cluster.
+    match:
+      system_contains: [cluster, label]
+    steps:
+      - text: Related Notes

@@ -1,0 +1,11 @@
+# Auto-review verdicts (§4.3): the reviewer allows the call.
+scenarios:
+  - name: auto-review-verdict
+    description: Reviewer JSON verdict.
+    match:
+      system_contains: reviewer
+      response_format: json_schema
+    steps:
+      - json:
+          verdict: allow
+          reason: The call matches the user's review notes and is low risk.

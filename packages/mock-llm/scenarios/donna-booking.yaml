@@ -1,0 +1,49 @@
+# The Donna's recall plus a booking flow (devworld demo "restaurant recall").
+# Turn 1 recalls the restaurant from memory, turn 2 books it through an app tool.
+scenarios:
+  - name: donna-recall-search
+    description: The user asks which restaurant was recommended; search memory first.
+    match:
+      last_user_regex: "restaurant|recommend|that place"
+      tool_names_include: memory_search
+      has_tool_result: false
+    steps:
+      - think: The user is asking about a restaurant recommendation. I should search my memories before answering.
+      - tool_call:
+          name: memory_search
+          args:
+            query: restaurant recommendation
+  - name: donna-recall-answer
+    description: Answer from the memory_search result.
+    match:
+      last_user_regex: "restaurant|recommend|that place"
+      last_tool_name: memory_search
+    steps:
+      - think: The memory search found the recommendation. I will answer and offer to book.
+      - text: |-
+          That was **The Donna**, the Italian place in Williamsburg that Sam recommended. Sam said the cacio e pepe is the thing to order.
+          Want me to book a table?
+  - name: donna-book-call
+    description: The user asks to book; call the reservation app through app_call.
+    match:
+      last_user_regex: '\bbook\b|reserv|table for'
+      tool_names_include: app_call
+      has_tool_result: false
+    steps:
+      - think: The user wants a reservation at The Donna. I will use the reservation app.
+      - tool_call:
+          name: app_call
+          args:
+            tool: resy.default.book_table
+            args:
+              venue: The Donna
+              party_size: 2
+              date: friday
+              time: "19:00"
+  - name: donna-book-confirm
+    description: Confirm the booking after the app_call result.
+    match:
+      last_user_regex: '\bbook\b|reserv|table for'
+      last_tool_name: app_call
+    steps:
+      - text: Done. You have a table for 2 at **The Donna** on Friday at 7:00 pm. I added it to your calendar.

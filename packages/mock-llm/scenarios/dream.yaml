@@ -1,0 +1,24 @@
+# Dream datagen lessons and the dream summary (§4.7.2, §4.7.1).
+scenarios:
+  - name: dream-datagen-lessons
+    description: One preference lesson per moment anchor [n:<id>] in the prompt.
+    match:
+      system_contains: lesson
+      response_format: json_schema
+    steps:
+      - json:
+          lessons:
+            $each: '\[n:(\d+)\]'
+            $in: all
+            $template:
+              moment_node_id: "{{1|int}}"
+              category: preference
+              text: When the user asks for a recommendation, lead with one clear pick and give the reason in a single sentence.
+              applies_to: []
+  - name: dream-summary
+    description: First-person dream summary written by the core model.
+    match:
+      system_contains: dream summary
+    steps:
+      - text: |-
+          Last night I went back over a few moments where I could have done better. I practised leading with one clear recommendation instead of a list, and checking your calendar before proposing times. These lessons are now part of how I respond.

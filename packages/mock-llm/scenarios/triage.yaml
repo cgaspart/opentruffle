@@ -1,0 +1,17 @@
+# Triage batch labelling (§4.8): one decision per item id found in the batch prompt.
+scenarios:
+  - name: triage-batch
+    description: Label every item in the batch; ids are echoed from the prompt.
+    match:
+      system_contains: triage
+      response_format: json_schema
+    steps:
+      - json:
+          items:
+            $each: '\bid\b["'']?\s*[:=]\s*["'']?([A-Za-z0-9_:.-]+)'
+            $in: user
+            $template:
+              id: "{{1}}"
+              label: memory
+              why: Mock triage, worth remembering for later.
+              urgency: normal
