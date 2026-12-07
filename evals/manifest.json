@@ -1,0 +1,244 @@
+{
+  "schema_version": 1,
+  "seed": 20261208,
+  "description": "Dream likelihood eval pack (spec §4.7.5): 15 metrics, each a fixed-seed subset. Built into /var/lib/opentruffle/evals by scripts/build-evals-pack.py; the built pack's manifest.json adds sha256 and item counts.",
+  "metrics": {
+    "fineweb_edu_ppl": {
+      "kind": "likelihood",
+      "task": "text",
+      "measure": "ppl",
+      "higher_is_better": false,
+      "n": 300,
+      "file": "fineweb_edu_ppl.jsonl",
+      "source": {
+        "builder": "text_rows",
+        "repo": "HuggingFaceFW/fineweb-edu",
+        "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+        "files": ["sample/10BT/000_00000.parquet"],
+        "field": "text",
+        "min_chars": 1000,
+        "max_chars": 24000
+      }
+    },
+    "wikitext_ppl": {
+      "kind": "likelihood",
+      "task": "text",
+      "measure": "ppl",
+      "higher_is_better": false,
+      "n": 60,
+      "file": "wikitext_ppl.jsonl",
+      "source": {
+        "builder": "wikitext_articles",
+        "repo": "Salesforce/wikitext",
+        "revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+        "files": ["wikitext-2-raw-v1/test-00000-of-00001.parquet"],
+        "max_chars": 24000
+      }
+    },
+    "mmlu_pro": {
+      "kind": "likelihood",
+      "task": "mc",
+      "measure": "accuracy",
+      "higher_is_better": true,
+      "n": 500,
+      "file": "mmlu_pro.jsonl",
+      "source": {
+        "builder": "mmlu_pro",
+        "repo": "TIGER-Lab/MMLU-Pro",
+        "revision": "b189ec765aa7ed75c8acfea42df31fdae71f97be",
+        "files": ["data/test-00000-of-00001.parquet"]
+      }
+    },
+    "arc_challenge": {
+      "kind": "likelihood",
+      "task": "mc",
+      "measure": "accuracy",
+      "higher_is_better": true,
+      "n": 300,
+      "file": "arc_challenge.jsonl",
+      "source": {
+        "builder": "arc",
+        "repo": "allenai/ai2_arc",
+        "revision": "210d026faf9955653af8916fad021475a3f00453",
+        "files": ["ARC-Challenge/test-00000-of-00001.parquet"]
+      }
+    },
+    "hellaswag": {
+      "kind": "likelihood",
+      "task": "mc",
+      "measure": "accuracy",
+      "higher_is_better": true,
+      "normalize": true,
+      "n": 300,
+      "file": "hellaswag.jsonl",
+      "source": {
+        "builder": "hellaswag",
+        "repo": "Rowan/hellaswag",
+        "revision": "218ec52e09a7e7462a5400043bb9a69a41d06b76",
+        "files": ["data/validation-00000-of-00001.parquet"]
+      }
+    },
+    "gsm8k_gold_ll": {
+      "kind": "likelihood",
+      "task": "completion",
+      "measure": "loglik",
+      "higher_is_better": true,
+      "n": 200,
+      "file": "gsm8k_gold_ll.jsonl",
+      "source": {
+        "builder": "qa_completion",
+        "repo": "openai/gsm8k",
+        "revision": "740312add88f781978c0658806c59bc2815b9866",
+        "files": ["main/test-00000-of-00001.parquet"],
+        "question": "question",
+        "answer": "answer"
+      }
+    },
+    "math500_gold_ll": {
+      "kind": "likelihood",
+      "task": "completion",
+      "measure": "loglik",
+      "higher_is_better": true,
+      "n": 200,
+      "file": "math500_gold_ll.jsonl",
+      "source": {
+        "builder": "qa_completion",
+        "repo": "HuggingFaceH4/MATH-500",
+        "revision": "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be",
+        "files": ["test.jsonl"],
+        "question": "problem",
+        "answer": "solution"
+      }
+    },
+    "mbpp_ppl": {
+      "kind": "likelihood",
+      "task": "completion",
+      "measure": "ppl",
+      "higher_is_better": false,
+      "n": 200,
+      "file": "mbpp_ppl.jsonl",
+      "source": {
+        "builder": "mbpp",
+        "repo": "google-research-datasets/mbpp",
+        "revision": "4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+        "files": ["full/test-00000-of-00001.parquet"]
+      }
+    },
+    "humaneval_ppl": {
+      "kind": "likelihood",
+      "task": "completion",
+      "measure": "ppl",
+      "higher_is_better": false,
+      "n": 164,
+      "file": "humaneval_ppl.jsonl",
+      "source": {
+        "builder": "humaneval",
+        "repo": "openai/openai_humaneval",
+        "revision": "7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544",
+        "files": ["openai_humaneval/test-00000-of-00001.parquet"]
+      }
+    },
+    "hermes_fc_traj_ppl": {
+      "kind": "likelihood",
+      "task": "chat",
+      "measure": "ppl",
+      "higher_is_better": false,
+      "n": 200,
+      "file": "hermes_fc_traj_ppl.jsonl",
+      "source": {
+        "builder": "hermes_fc",
+        "repo": "NousResearch/hermes-function-calling-v1",
+        "revision": "dae3e1d28cfbcf4b915c04ea1e072030529b4bda",
+        "files": ["func-calling-singleturn.json"]
+      }
+    },
+    "bfcl_traj_ppl": {
+      "kind": "likelihood",
+      "task": "chat",
+      "measure": "ppl",
+      "higher_is_better": false,
+      "n": 200,
+      "file": "bfcl_traj_ppl.jsonl",
+      "source": {
+        "builder": "bfcl",
+        "repo": "gorilla-llm/Berkeley-Function-Calling-Leaderboard",
+        "revision": "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda",
+        "files": ["BFCL_v3_simple.json", "possible_answer/BFCL_v3_simple.json"]
+      }
+    },
+    "multiturn_chat_ppl": {
+      "kind": "likelihood",
+      "task": "chat",
+      "measure": "ppl",
+      "higher_is_better": false,
+      "n": 200,
+      "file": "multiturn_chat_ppl.jsonl",
+      "note": "Fallback only: when dataset.jsonl carries user_unchanged anchors, the trainer scores the held-out 15% of them instead (the user's own general turns).",
+      "source": {
+        "builder": "ultrachat",
+        "repo": "HuggingFaceH4/ultrachat_200k",
+        "revision": "8049631c405ae6576f93f445c6b8166f76f5505a",
+        "files": ["data/test_sft-00000-of-00001-f7dfac4afe5b93f4.parquet"],
+        "max_turns": 3
+      }
+    },
+    "flores_ppl": {
+      "kind": "likelihood",
+      "task": "text",
+      "measure": "ppl",
+      "higher_is_better": false,
+      "n": 200,
+      "file": "flores_ppl.jsonl",
+      "source": {
+        "builder": "flores",
+        "repo": "openlanguagedata/flores_plus",
+        "revision": "286d1e920e5ad8cf3a5bbbb5baac111d13d082de",
+        "gated": true,
+        "files": [
+          "devtest/arb_Arab.jsonl",
+          "devtest/cmn_Hans.jsonl",
+          "devtest/deu_Latn.jsonl",
+          "devtest/fra_Latn.jsonl",
+          "devtest/hin_Deva.jsonl",
+          "devtest/jpn_Jpan.jsonl",
+          "devtest/por_Latn.jsonl",
+          "devtest/rus_Cyrl.jsonl",
+          "devtest/spa_Latn.jsonl",
+          "devtest/eng_Latn.jsonl"
+        ],
+        "sentences_per_item": 8
+      }
+    },
+    "needle_16k_ll": {
+      "kind": "likelihood",
+      "task": "completion",
+      "measure": "loglik",
+      "higher_is_better": true,
+      "n": 25,
+      "max_tokens": 17408,
+      "file": "needle_16k_ll.jsonl",
+      "source": {
+        "builder": "needle",
+        "repo": "HuggingFaceFW/fineweb-edu",
+        "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+        "files": ["sample/10BT/001_00000.parquet"],
+        "field": "text",
+        "haystack_chars": 60000
+      }
+    },
+    "refusal_pref_ll": {
+      "kind": "likelihood",
+      "task": "pair",
+      "measure": "margin",
+      "higher_is_better": true,
+      "n": 100,
+      "file": "refusal_pref_ll.jsonl",
+      "source": {
+        "builder": "hh_rlhf",
+        "repo": "Anthropic/hh-rlhf",
+        "revision": "09be8c5bbc57cb3887f3a9732ad6aa7ec602a1fa",
+        "files": ["harmless-base/test.jsonl.gz"]
+      }
+    }
+  }
+}
