@@ -202,10 +202,13 @@ do not change.
   CardDAV, Slack, Telegram, Discord, Spotify, Notion, GitHub, Home Assistant, a Files/Obsidian
   folder, Alpha Vantage, arXiv, the Internet Archive, Mercury (business banking, with an API
   token) and eBay (search and item details, with a developer keyset).
-- **Unofficial** marks integrations that do not use a public API the service offers for this
-  (community apps, and the bundled site skills, such as Robinhood, Kalshi, Booking.com, Uber and
-  AMC, that drive the website in the box browser). They can break when the site changes, and the
-  site's terms may not allow automation.
+- **Unofficial** (in Settings → Apps and Settings → Tools) marks integrations that are not made
+  or endorsed by the service they connect to: the bundled site skills, such as Robinhood, Kalshi,
+  Booking.com, Uber and AMC, which drive the website in the box browser, and apps whose author
+  lists them as `unofficial` in their manifest or catalog entry. Other apps you install from a
+  git URL, a container image or a folder are not checked for this, so look at who publishes one
+  before you install it. Unofficial integrations can break when the site changes, and the site's
+  terms may not allow automation.
 - **Add an MCP server or app**: connect any remote MCP server by URL (with OAuth sign-in when it
   needs one), or install an app from a git URL, a container image or a local folder. You can
   also ask in Convo ("install the Whoop app"); installs always need your approval. The curated

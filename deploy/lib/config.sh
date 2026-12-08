@@ -68,6 +68,28 @@ ot_config_sync_public_url() {
   ot_ok "public URL set to $url ([server] public_url in $OT_CONFIG_FILE)"
 }
 
+# --oauth-client-metadata: auto (derive from public_url when it looks
+# internet-reachable), on (derive even on a tailnet name: Tailscale Funnel),
+# off, or the https URL to publish. Core reads it as OT_OAUTH_CLIENT_METADATA_URL
+# (resolveClientMetadataUrl in packages/apps/src/oauth.ts).
+ot_valid_oauth_client_metadata() {
+  [[ "$1" =~ ^(auto|on|off)$ ]] && return 0
+  [[ "$1" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]
+}
+
+# Record an explicit $OT_OAUTH_CLIENT_METADATA in $OT_CORE_ENV_FILE (read by
+# opentruffle-core.service through EnvironmentFile=). Core picks it up on its
+# next restart.
+ot_core_env_sync() {
+  [[ -n "${OT_OAUTH_CLIENT_METADATA:-}" ]] || return 0
+  ot_valid_oauth_client_metadata "$OT_OAUTH_CLIENT_METADATA" ||
+    ot_die "invalid --oauth-client-metadata '$OT_OAUTH_CLIENT_METADATA'; expected auto, on, off or an https URL"
+  [[ "$(ot_env_get "$OT_CORE_ENV_FILE" OT_OAUTH_CLIENT_METADATA_URL 2>/dev/null || true)" == "$OT_OAUTH_CLIENT_METADATA" ]] &&
+    return 0
+  ot_env_set "$OT_CORE_ENV_FILE" OT_OAUTH_CLIENT_METADATA_URL "$OT_OAUTH_CLIENT_METADATA" 0640 root "$OT_USER"
+  ot_ok "OAuth client metadata document: $OT_OAUTH_CLIENT_METADATA ($OT_CORE_ENV_FILE; restart core to apply)"
+}
+
 # ot_render_toml PROFILE LAN_ENABLED(true|false) DREAM_ENABLED(true|false|'') UID [TRAINER_IMAGE]
 ot_render_toml() {
   local profile=$1 lan=$2 dream=$3 uid=$4 trainer=${5:-} repo public_url=''
@@ -213,6 +235,7 @@ ot_config_write() {
     ot_ok "keeping existing $OT_CONFIG_FILE"
     ot_config_sync_repo
     ot_config_sync_public_url
+    ot_core_env_sync
     if [[ "$explicit_profile" == 1 ]]; then
       ot_config_update '' profile "\"$profile\""
     fi
@@ -226,6 +249,7 @@ ot_config_write() {
   ot_github_repo >/dev/null
   if [[ -n "${OT_PUBLIC_URL:-}" ]]; then ot_public_url >/dev/null; fi
   ot_render_toml "$profile" "$lan" "$dream" "$uid" "$trainer" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
+  ot_core_env_sync
 }
 
 # Pin [dream] trainer_image to REF (image@sha256:...). Every release pins its

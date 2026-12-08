@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DEFAULT_PROFILE, PROFILE_RE } from './driver.js';
 
@@ -84,10 +84,29 @@ export interface SiteGrants {
 export function createSiteGrants(o: { profilesDir: string; now: () => number }): SiteGrants {
   const file = join(o.profilesDir, SITE_GRANTS_FILE);
   let cache: FileShape | null = null;
+  /** Identity of the file the cache reflects: every save renames a new file into place. */
+  let cachedStamp: string | null = null;
+
+  const stamp = (): string | null => {
+    try {
+      const s = statSync(file, { bigint: true });
+      return `${s.ino}:${s.mtimeNs}:${s.size}`;
+    } catch {
+      return null;
+    }
+  };
 
   const load = (): FileShape => {
-    if (cache) return cache;
+    // Another SiteGrants on the same directory (a second module instance, the CLI) may have
+    // written the file since: a grant or revoke must take effect for the tools at once.
+    if (cache) {
+      const now = stamp();
+      if (now === cachedStamp && now !== null) return cache;
+      cache = null;
+    }
     if (existsSync(file)) {
+      // Stamped before reading: a write landing in between is picked up on the next load.
+      const before = stamp();
       try {
         const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<FileShape>;
         const profiles: FileShape['profiles'] = {};
@@ -101,6 +120,7 @@ export function createSiteGrants(o: { profilesDir: string; now: () => number }):
           profiles[p] = { signed_in_at: typeof v.signed_in_at === 'number' ? v.signed_in_at : null, sites };
         }
         cache = { version: 1, profiles };
+        cachedStamp = before;
         return cache;
       } catch {
         // A damaged file fails closed below: every existing site profile counts as signed in.
@@ -127,6 +147,7 @@ export function createSiteGrants(o: { profilesDir: string; now: () => number }):
     const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, `${JSON.stringify(cache, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, file);
+    cachedStamp = stamp();
   };
 
   const view = (profile: string): ProfileAccess => {

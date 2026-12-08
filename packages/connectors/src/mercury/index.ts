@@ -13,8 +13,15 @@ import { clip, defineTool, READ, requireSecret, squash, ToolFailure, toMs } from
 
 export const MERCURY_BUNDLE_ID = 'dev.opentruffle.mercury';
 export const MERCURY_API = 'https://api.mercury.com/api/v1';
-/** Transactions submitted per cycle (the rest wait for the next run). */
-export const MERCURY_CYCLE_MAX = 50;
+/**
+ * Transactions submitted per cycle. The cursor only moves past what was submitted, so the rest
+ * are picked up by the next run.
+ */
+export const MERCURY_CYCLE_MAX = 200;
+/** Page size of the cycle's transaction listing (oldest first, `offset` paging). */
+export const MERCURY_PAGE = 100;
+/** Pages read per account per cycle, so a runaway listing cannot stall the cycle. */
+const MERCURY_MAX_PAGES = 20;
 /** An absolute amount at or above this (USD) is a large movement. */
 export const MERCURY_LARGE_USD = 5_000;
 
@@ -86,6 +93,25 @@ const publicAccount = (a: MercuryAccount) => {
   const { accountNumber, routingNumber: _r, ...rest } = a;
   return { ...rest, accountNumber: maskAccountNumber(accountNumber) };
 };
+
+/**
+ * What the model and the trace see of a transaction: an allowlist. Mercury's transaction objects
+ * also carry counterparty routing and account numbers and addresses (`details.*RoutingInfo`,
+ * `details.address`), which never leave the connector.
+ */
+export const publicTransaction = (t: MercuryTransaction) => ({
+  id: t.id,
+  amount: t.amount,
+  status: t.status,
+  ...(t.kind ? { kind: t.kind } : {}),
+  counterpartyName: t.counterpartyName ?? null,
+  bankDescription: t.bankDescription ?? null,
+  note: t.note ?? null,
+  externalMemo: t.externalMemo ?? null,
+  createdAt: t.createdAt,
+  postedAt: t.postedAt ?? null,
+  dashboardLink: t.dashboardLink ?? null,
+});
 
 const isoDate = z
   .string()
@@ -159,7 +185,7 @@ export function mercuryTools(conn: ConnectionCtx): Tool[] {
               `${txs.length}${body.total && body.total > txs.length ? ` of ${body.total}` : ''} transactions, net ${money(total)}:`,
               ...txs.map(fmtTransaction),
             ].join('\n'),
-            data: txs,
+            data: txs.map(publicTransaction),
           };
         },
       },
@@ -175,8 +201,11 @@ export function txPriority(t: MercuryTransaction): ContextPriority {
 }
 
 /**
- * Background cycle: transactions created since the cursor (an ISO timestamp), across all
- * accounts, one context item each (deduped by transaction id).
+ * Background cycle: transactions created at or after the cursor (an ISO timestamp), across all
+ * accounts, oldest first, one context item each (deduped by transaction id, so the transactions
+ * at the cursor's own timestamp may be submitted again harmlessly). Each account is read oldest
+ * first with `offset` paging, so a busy account never loses transactions between runs; at most
+ * MERCURY_CYCLE_MAX are submitted per run and the cursor moves only to the last one submitted.
  */
 export async function mercuryCycle(conn: ConnectionCtx, sink: ContextSink, signal: AbortSignal): Promise<CycleResult> {
   const api = createMercuryClient(conn);
@@ -193,21 +222,37 @@ export async function mercuryCycle(conn: ConnectionCtx, sink: ContextSink, signa
   }
   // First run: only the last day, not the whole history.
   const start = since ?? new Date(Date.now() - 86_400_000).toISOString();
-  const found: { tx: MercuryTransaction; account: MercuryAccount }[] = [];
+  const startMs = Date.parse(start);
+  const found: { tx: MercuryTransaction; account: MercuryAccount; at: number }[] = [];
   for (const account of accounts) {
-    if (signal.aborted) break;
-    const body = await api<{ transactions?: MercuryTransaction[] }>(
-      `/account/${encodeURIComponent(account.id)}/transactions`,
-      { limit: MERCURY_CYCLE_MAX, order: 'desc', start: start.slice(0, 10) },
-      signal,
-    );
-    for (const tx of body.transactions ?? []) {
-      if (Date.parse(tx.createdAt) > Date.parse(start)) found.push({ tx, account });
+    // The oldest MERCURY_CYCLE_MAX of each account after the cursor are enough to pick the
+    // oldest MERCURY_CYCLE_MAX overall.
+    let kept = 0;
+    for (let page = 0; page < MERCURY_MAX_PAGES && kept < MERCURY_CYCLE_MAX && !signal.aborted; page++) {
+      const body = await api<{ transactions?: MercuryTransaction[] }>(
+        `/account/${encodeURIComponent(account.id)}/transactions`,
+        // `start` is a date: the listing also holds the cursor day's earlier transactions.
+        { limit: MERCURY_PAGE, offset: page * MERCURY_PAGE, order: 'asc', start: start.slice(0, 10) },
+        signal,
+      );
+      const txs = body.transactions ?? [];
+      for (const tx of txs) {
+        const at = Date.parse(tx.createdAt);
+        if (Number.isFinite(at) && at >= startMs) {
+          found.push({ tx, account, at });
+          kept++;
+        }
+      }
+      if (txs.length < MERCURY_PAGE) break;
     }
   }
-  found.sort((x, y) => Date.parse(x.tx.createdAt) - Date.parse(y.tx.createdAt));
+  if (signal.aborted) return { items: 0, cursor: start };
+  found.sort((x, y) => x.at - y.at);
   const batch = found.slice(0, MERCURY_CYCLE_MAX);
+  let cursor = start;
+  let items = 0;
   for (const { tx, account } of batch) {
+    if (signal.aborted) break;
     const direction = tx.amount < 0 ? 'Paid' : 'Received';
     const occurred = toMs(tx.postedAt || tx.createdAt);
     await sink.submit({
@@ -221,9 +266,10 @@ export async function mercuryCycle(conn: ConnectionCtx, sink: ContextSink, signa
       priority: txPriority(tx),
       ...(occurred !== undefined ? { occurred_at: occurred } : {}),
     });
+    cursor = tx.createdAt;
+    items++;
   }
-  const last = batch.at(-1)?.tx.createdAt;
-  return { items: batch.length, cursor: last ?? start };
+  return { items, cursor };
 }
 
 export const mercury: BuiltinApp = {

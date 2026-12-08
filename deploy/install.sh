@@ -229,6 +229,11 @@ Options:
       --public-url URL    The box's public https URL (https://host[:port]); OAuth
                           redirects use it, and when the internet can reach it,
                           sign-ins offer the OAuth client metadata document
+      --oauth-client-metadata auto|on|off|URL
+                          Publish the OAuth client metadata document: auto
+                          (default: when --public-url looks internet-reachable),
+                          on (also on a .ts.net name, for Tailscale Funnel),
+                          off, or at an explicit https URL
       --version V         Install or update to release V (default: latest)
       --release-tarball F Use a local release tarball (F.minisig must exist)
       --pubkey KEY|FILE   minisign public key for release verification
@@ -268,7 +273,7 @@ ot_parse_args() {
       inline=1
     fi
     case "$arg" in
-      --profile | --version | --release-tarball | --tarball | --pubkey | --redo | --mode | --public-url)
+      --profile | --version | --release-tarball | --tarball | --pubkey | --redo | --mode | --public-url | --oauth-client-metadata)
         if (($# == 0)) || [[ $inline == 0 && ("$1" == -* || -z "$1") ]]; then
           ot_usage_error "$arg needs a value"
         fi
@@ -310,6 +315,11 @@ ot_parse_args() {
         OT_PUBLIC_URL=$value
         ot_valid_public_url "$OT_PUBLIC_URL" || ot_usage_error "invalid public URL '$OT_PUBLIC_URL'; expected https://host[:port]"
         ;;
+      --oauth-client-metadata)
+        OT_OAUTH_CLIENT_METADATA=$value
+        ot_valid_oauth_client_metadata "$OT_OAUTH_CLIENT_METADATA" ||
+          ot_usage_error "invalid --oauth-client-metadata '$OT_OAUTH_CLIENT_METADATA'; expected auto, on, off or an https URL"
+        ;;
       --redo) OT_REDO+=" ${value//,/ }" ;;
       --check) OT_UPDATE_MODE=check ;;
       --apply-staged) OT_UPDATE_MODE=staged ;;
@@ -324,7 +334,8 @@ ot_parse_args() {
   done
   OT_COMMAND=${command:-install}
   export OT_DRY_RUN OT_ASSUME_YES OT_FORCE OT_VERBOSE OT_PUBKEY_ARG OT_PROFILE OT_PROFILE_EXPLICIT \
-    OT_KEEP_IOMMU OT_NO_DREAM OT_NO_LAN OT_KEEP_IOMMU_SET OT_NO_DREAM_SET OT_NO_LAN_SET OT_PUBLIC_URL
+    OT_KEEP_IOMMU OT_NO_DREAM OT_NO_LAN OT_KEEP_IOMMU_SET OT_NO_DREAM_SET OT_NO_LAN_SET OT_PUBLIC_URL \
+    OT_OAUTH_CLIENT_METADATA
 }
 
 ot_cmd_status() {

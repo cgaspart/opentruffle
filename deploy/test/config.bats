@@ -230,9 +230,9 @@ setup() {
   run ot_render_toml standard true "" 991
   [[ "$output" != *'public_url'* ]]
   ot_valid_public_url https://box.example.com:8443
-  ! ot_valid_public_url http://box.example.com
-  ! ot_valid_public_url 'https://box.example.com/path'
-  ! ot_valid_public_url 'https://user@box.example.com'
+  run ! ot_valid_public_url http://box.example.com
+  run ! ot_valid_public_url 'https://box.example.com/path'
+  run ! ot_valid_public_url 'https://user@box.example.com'
   run env OT_PUBLIC_URL='http://insecure' bash -c "source '$DEPLOY_DIR/lib/common.sh'; source '$DEPLOY_DIR/lib/config.sh'; ot_config_write standard true '' 0"
   [ "$status" -ne 0 ]
   [ ! -f "$OT_CONFIG_FILE" ]
@@ -246,4 +246,25 @@ setup() {
   [ "$(ot_toml_get server port)" = 7300 ]
   OT_PUBLIC_URL=https://box.example.com ot_config_write standard true "" 0
   [ "$(grep -c '^public_url = ' "$OT_CONFIG_FILE")" -eq 1 ]
+}
+
+@test "config write: --oauth-client-metadata lands in the core env file" {
+  ot_valid_oauth_client_metadata auto
+  ot_valid_oauth_client_metadata on
+  ot_valid_oauth_client_metadata off
+  ot_valid_oauth_client_metadata https://box.tail1234.ts.net/api/oauth/client-metadata.json
+  run ! ot_valid_oauth_client_metadata http://box.example.com/x
+  run ! ot_valid_oauth_client_metadata 'https://box.example.com/a b'
+  run ! ot_valid_oauth_client_metadata yes
+  ot_config_write standard true "" 0
+  [ ! -e "$OT_CORE_ENV_FILE" ]
+  OT_OAUTH_CLIENT_METADATA=on ot_config_write standard true "" 0
+  [ "$(ot_env_get "$OT_CORE_ENV_FILE" OT_OAUTH_CLIENT_METADATA_URL)" = on ]
+  [ "$(stat -c %a "$OT_CORE_ENV_FILE")" = 640 ]
+  OT_OAUTH_CLIENT_METADATA=off ot_config_write standard true "" 0
+  [ "$(ot_env_get "$OT_CORE_ENV_FILE" OT_OAUTH_CLIENT_METADATA_URL)" = off ]
+  [ "$(grep -c '^OT_OAUTH_CLIENT_METADATA_URL=' "$OT_CORE_ENV_FILE")" -eq 1 ]
+  run env OT_OAUTH_CLIENT_METADATA=maybe bash -c "source '$DEPLOY_DIR/lib/common.sh'; source '$DEPLOY_DIR/lib/config.sh'; ot_core_env_sync"
+  [ "$status" -ne 0 ]
+  grep -qx 'EnvironmentFile=-/etc/opentruffle/core.env' "$DEPLOY_DIR/systemd/opentruffle-core.service"
 }

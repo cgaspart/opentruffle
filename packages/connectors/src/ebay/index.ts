@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { BuiltinApp, ConnectionCtx, Tool } from '@opentruffle/shared';
 import { z } from 'zod';
 import { HttpError, type Query, request, requestJson } from '../web/http.js';
@@ -61,15 +62,27 @@ export interface EbayItem extends EbayItemSummary {
   localizedAspects?: { name: string; value: string }[];
 }
 
-const tokens = new WeakMap<ConnectionCtx, { token: string; expiresAt: number; key: string }>();
+/**
+ * Application tokens by connection. The apps runtime builds a new ConnectionCtx for every tool
+ * call and cycle, so the cache is keyed by the connection's id, with a fingerprint of the keyset
+ * so a changed client id or secret gets a new token.
+ */
+const tokens = new Map<string, { token: string; expiresAt: number; fingerprint: string }>();
+const tokenKey = (conn: ConnectionCtx) => `${conn.appId}\0${conn.connectionId}`;
+
+function pruneTokens(now: number) {
+  for (const [k, v] of tokens) if (v.expiresAt - TOKEN_MARGIN_MS <= now) tokens.delete(k);
+}
 
 /** An application access token (client credentials grant), cached per connection until it expires. */
 export async function ebayAppToken(conn: ConnectionCtx, signal?: AbortSignal): Promise<string> {
   const clientId = await requireSecret(conn, 'client_id', 'eBay');
   const clientSecret = await requireSecret(conn, 'client_secret', 'eBay');
   const key = `${clientId}:${clientSecret}`;
-  const cached = tokens.get(conn);
-  if (cached && cached.key === key && cached.expiresAt - TOKEN_MARGIN_MS > Date.now()) return cached.token;
+  const fingerprint = createHash('sha256').update(key).digest('hex');
+  pruneTokens(Date.now());
+  const cached = tokens.get(tokenKey(conn));
+  if (cached && cached.fingerprint === fingerprint) return cached.token;
   const body = await requestJson<{ access_token?: string; expires_in?: number }>(
     conn.fetch,
     `${EBAY_API}/identity/v1/oauth2/token`,
@@ -91,9 +104,9 @@ export async function ebayAppToken(conn: ConnectionCtx, signal?: AbortSignal): P
     throw err;
   });
   if (!body?.access_token) throw new ToolFailure('eBay did not issue an application token');
-  tokens.set(conn, {
+  tokens.set(tokenKey(conn), {
     token: body.access_token,
-    key,
+    fingerprint,
     expiresAt: Date.now() + Math.max(60, body.expires_in ?? 7200) * 1000,
   });
   return body.access_token;
@@ -115,7 +128,7 @@ export function createEbayClient(conn: ConnectionCtx) {
     let res = await call();
     if (res.status === 401) {
       // The cached token expired early or was revoked: one fresh token, then give up.
-      tokens.delete(conn);
+      tokens.delete(tokenKey(conn));
       res = await call();
     }
     const out = await requestJsonFrom<T>(res);

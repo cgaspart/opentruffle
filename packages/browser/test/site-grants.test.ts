@@ -186,6 +186,30 @@ describe('sign-in page and profile routes', () => {
     expect((await app().request('/api/browser/profiles/bank', { method: 'DELETE' })).status).toBe(200);
   });
 
+  it('the HTTP routes and the tools share one module per bus', () => {
+    const deps = { ...h, driver, lookup: async () => ['93.184.216.34'] as string[] };
+    expect(createBrowser(deps)).toBe(browser);
+    http(deps);
+    expect(createBrowser(deps)).toBe(browser);
+  });
+
+  it('sign-ins, grants and revokes through another module instance reach the tools at once', async () => {
+    // A second module on the same profiles directory (its own bus, so its own SiteGrants).
+    const other = app();
+    expect((await call('browser_open', { url: 'https://bank.example.org/', profile: 'bank' })).isError).toBeFalsy();
+    await other.request('/api/browser/vnc?profile=bank&url=https%3A%2F%2Fbank.example.org%2F');
+    expect(await call('browser_open', { url: 'https://bank.example.org/', profile: 'bank' })).toMatchObject({
+      isError: true,
+      data: { blocked: true },
+    });
+    await other.request('/api/browser/profiles/bank/sites', json('PUT', { site: 'bank.example.org' }));
+    expect((await call('browser_open', { url: 'https://bank.example.org/', profile: 'bank' })).isError).toBeFalsy();
+    await other.request('/api/browser/profiles/bank/sites/bank.example.org', { method: 'DELETE' });
+    expect((await call('browser_snapshot', { profile: 'bank' })).isError).toBe(true);
+    await other.request('/api/browser/profiles/bank', { method: 'DELETE' });
+    expect(browser.grants.access('bank').signed_in).toBe(false);
+  });
+
   it('the page has no allow box without a site, and keeps the site out of the script verbatim', () => {
     expect(loginPage({ profile: 'a', base: '/api/browser/vnc' })).not.toContain('id="allow"');
     expect(loginPage({ profile: 'a', base: '/api/browser/vnc', site: '</script><b>' })).not.toContain('"</script>');

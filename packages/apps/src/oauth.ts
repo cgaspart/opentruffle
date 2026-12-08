@@ -516,7 +516,7 @@ export const CLIENT_METADATA_PATH = '/api/oauth/client-metadata.json';
 /**
  * Host suffixes an authorization server on the internet cannot reach: LAN names, and tailnet
  * names (`tailscale serve`, which remote access uses, is private to the tailnet; Funnel users opt
- * in with OT_OAUTH_CLIENT_METADATA_URL).
+ * in with OT_OAUTH_CLIENT_METADATA_URL=on, set by `install.sh --oauth-client-metadata on`).
  */
 const UNREACHABLE_SUFFIXES = ['.lan', '.home', '.home.arpa', '.intranet', '.corp', '.private', '.ts.net', '.onion'];
 
@@ -526,7 +526,10 @@ const UNREACHABLE_SUFFIXES = ['.lan', '.home', '.home.arpa', '.intranet', '.corp
  * when the box has an https public URL on a host the internet can resolve, else null (DCR or a
  * user-supplied client id are used instead).
  */
-export function clientMetadataUrlFor(publicUrl: string | undefined | null): string | null {
+export function clientMetadataUrlFor(
+  publicUrl: string | undefined | null,
+  o: { reachable?: boolean } = {},
+): string | null {
   if (!publicUrl?.trim()) return null;
   let u: URL;
   try {
@@ -538,15 +541,19 @@ export function clientMetadataUrlFor(publicUrl: string | undefined | null): stri
   const host = normalizeHost(u.hostname);
   if (!host.includes('.') && !isIPv6(host)) return null;
   if (isLoopbackHost(host) || isMetadataHost(host) || isPrivateOrLocalHost(host)) return null;
-  if (UNREACHABLE_SUFFIXES.some((s) => host.endsWith(s))) return null;
+  // `reachable`: the owner says the internet reaches this name (Tailscale Funnel on `.ts.net`).
+  if (!o.reachable && UNREACHABLE_SUFFIXES.some((s) => host.endsWith(s))) return null;
   const base = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
   return `${base}${CLIENT_METADATA_PATH}`;
 }
 
 /**
- * The client ID metadata URL core uses: `OT_OAUTH_CLIENT_METADATA_URL` when set (`off` disables
- * the document; an https URL publishes it there, e.g. behind Tailscale Funnel), else derived from
- * `server.public_url` (clientMetadataUrlFor).
+ * The client ID metadata URL core uses, from `OT_OAUTH_CLIENT_METADATA_URL` (written to
+ * /etc/opentruffle/core.env by `install.sh --oauth-client-metadata`):
+ *   unset or `auto`  derived from `server.public_url` when it looks internet-reachable
+ *   `on`             derived from `server.public_url` even on a tailnet name (Tailscale Funnel)
+ *   `off`            no document (dynamic client registration or a user-supplied client id)
+ *   an https URL     published at that address
  */
 export function resolveClientMetadataUrl(
   publicUrl: string | undefined | null,
@@ -555,6 +562,8 @@ export function resolveClientMetadataUrl(
   const raw = env.OT_OAUTH_CLIENT_METADATA_URL?.trim();
   if (raw) {
     if (/^(off|false|0|no|none)$/i.test(raw)) return null;
+    if (/^(on|true|1|yes)$/i.test(raw)) return clientMetadataUrlFor(publicUrl, { reachable: true });
+    if (/^auto$/i.test(raw)) return clientMetadataUrlFor(publicUrl);
     try {
       const u = validateExternalUrl(raw, { label: 'OT_OAUTH_CLIENT_METADATA_URL' });
       return u.href;

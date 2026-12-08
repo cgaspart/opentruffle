@@ -4,6 +4,9 @@ import { builtinApps } from '../src/index.js';
 import {
   fmtTransaction,
   MERCURY_BUNDLE_ID,
+  MERCURY_CYCLE_MAX,
+  MERCURY_PAGE,
+  type MercuryTransaction,
   maskAccountNumber,
   mercury,
   mercuryCycle,
@@ -42,6 +45,11 @@ const TXS = {
       postedAt: '2026-12-08T10:00:00Z',
       note: 'December payroll',
       dashboardLink: 'https://app.mercury.com/transactions/tx_3',
+      details: {
+        address: { address1: '1 Payroll Way', city: 'Austin' },
+        domesticWireRoutingInfo: { accountNumber: '998877665544', routingNumber: '121000248' },
+        electronicRoutingInfo: { accountNumber: '998877665544', routingNumber: '121000248' },
+      },
     },
     {
       id: 'tx_2',
@@ -54,7 +62,19 @@ const TXS = {
   ],
 };
 
-function mercuryFetch() {
+/** Mercury's listing: `start` (a date), `order` by createdAt, `limit` and `offset`. */
+function listing(all: readonly MercuryTransaction[], params: URLSearchParams) {
+  const start = params.get('start');
+  const asc = params.get('order') === 'asc';
+  const list = all
+    .filter((t) => !start || t.createdAt.slice(0, 10) >= start)
+    .sort((a, b) => (asc ? 1 : -1) * (Date.parse(a.createdAt) - Date.parse(b.createdAt)));
+  const offset = Number(params.get('offset') ?? 0);
+  const limit = Number(params.get('limit') ?? 500);
+  return { total: list.length, transactions: list.slice(offset, offset + limit) };
+}
+
+function mercuryFetch(txs: readonly MercuryTransaction[] = TXS.transactions) {
   return fakeFetch(
     on('GET', 'api.mercury.com/api/v1/accounts', (req) =>
       req.headers.authorization === 'Bearer secret-token-ro'
@@ -63,19 +83,18 @@ function mercuryFetch() {
     ),
     on('GET', 'api.mercury.com/api/v1/account/acc_ops', () => json(ACCOUNTS.accounts[0])),
     on('GET', 'api.mercury.com/api/v1/account/acc_ops/transactions', (req) => {
-      const start = req.url.searchParams.get('start');
-      const list = TXS.transactions.filter((t) => !start || t.createdAt.slice(0, 10) >= start);
-      return json({ total: TXS.total, transactions: list });
+      const page = listing(txs, req.url.searchParams);
+      return json(req.url.searchParams.has('offset') ? page : { ...page, total: TXS.total });
     }),
   );
 }
 
 describe('Mercury', () => {
-  const conn = (token = 'secret-token-ro', cursor?: string) =>
+  const conn = (token = 'secret-token-ro', cursor?: string, txs?: MercuryTransaction[]) =>
     fakeConn({
       appId: MERCURY_BUNDLE_ID,
       secrets: { api_token: token },
-      fetch: mercuryFetch(),
+      fetch: mercuryFetch(txs),
       ...(cursor ? { cursor } : {}),
     });
 
@@ -108,6 +127,21 @@ describe('Mercury', () => {
         '2026-12-07       $250.25  STRIPE TRANSFER (pending)',
       ].join('\n'),
     );
+    // Counterparty routing and account numbers and addresses never reach the model or the trace.
+    const data = JSON.stringify(r.data);
+    for (const leak of ['998877665544', '121000248', 'Payroll Way', 'details']) expect(data).not.toContain(leak);
+    expect((r.data as Record<string, unknown>[])[0]).toEqual({
+      id: 'tx_3',
+      amount: -12000,
+      status: 'sent',
+      counterpartyName: 'Acme Payroll',
+      bankDescription: null,
+      note: 'December payroll',
+      externalMemo: null,
+      createdAt: '2026-12-08T09:00:00Z',
+      postedAt: '2026-12-08T10:00:00Z',
+      dashboardLink: 'https://app.mercury.com/transactions/tx_3',
+    });
     expect((await run(tools, 'mercury_transactions', { account_id: 'acc_ops', start: '12/07' })).isError).toBe(true);
   });
 
@@ -123,23 +157,70 @@ describe('Mercury', () => {
     const c = conn('secret-token-ro', '2026-12-06T12:00:00Z');
     const sink = fakeSink();
     const r = await mercuryCycle(c, sink, new AbortController().signal);
-    expect(r).toEqual({ items: 2, cursor: '2026-12-08T09:00:00Z' });
+    // The transaction at the cursor itself comes again (the sink dedupes by external id).
+    expect(r).toEqual({ items: 3, cursor: '2026-12-08T09:00:00Z' });
     expect(sink.items.map((i) => [i.external_id, i.priority])).toEqual([
+      ['mercury:tx:tx_1', 'high'],
       ['mercury:tx:tx_2', 'low'],
       ['mercury:tx:tx_3', 'normal'],
     ]);
-    expect(sink.items[1]).toMatchObject({
+    const listed = (c.fetch as ReturnType<typeof fakeFetch>).calls.at(-1)! as Call;
+    expect(Object.fromEntries(listed.url.searchParams)).toEqual({
+      limit: String(MERCURY_PAGE),
+      offset: '0',
+      order: 'asc',
+      start: '2026-12-06',
+    });
+    expect(sink.items[2]).toMatchObject({
       content: 'Mercury Ops: Paid $12,000.00 to Acme Payroll (sent). Note: December payroll',
       uris: ['https://app.mercury.com/transactions/tx_3'],
       occurred_at: Date.parse('2026-12-08T10:00:00Z'),
     });
     c.cursor.set('2026-12-08T09:00:00Z');
     expect(await mercuryCycle(c, fakeSink(), new AbortController().signal)).toEqual({
-      items: 0,
+      items: 1,
       cursor: '2026-12-08T09:00:00Z',
+    });
+    c.cursor.set('2026-12-08T09:00:01Z');
+    expect(await mercuryCycle(c, fakeSink(), new AbortController().signal)).toEqual({
+      items: 0,
+      cursor: '2026-12-08T09:00:01Z',
     });
     expect(txPriority({ ...TXS.transactions[2]!, status: 'failed' })).toBe('high');
     expect(fmtTransaction(TXS.transactions[2]!)).toContain('(failed)');
+  });
+
+  it('a busy account loses no transactions: pages oldest first and resumes after the last submitted', async () => {
+    const base = Date.parse('2026-12-07T00:00:00Z');
+    const busy: MercuryTransaction[] = Array.from({ length: MERCURY_CYCLE_MAX + 2 * MERCURY_PAGE + 7 }, (_, i) => ({
+      id: `b${String(i).padStart(4, '0')}`,
+      amount: -(i + 1),
+      status: 'sent',
+      counterpartyName: `Vendor ${i}`,
+      createdAt: new Date(base + i * 60_000).toISOString(),
+    }));
+    const c = conn('secret-token-ro', new Date(base - 1).toISOString(), busy);
+    const seen = new Set<string>();
+    let runs = 0;
+    for (;;) {
+      const sink = fakeSink();
+      const r = await mercuryCycle(c, sink, new AbortController().signal);
+      runs++;
+      expect(sink.items.length).toBeLessThanOrEqual(MERCURY_CYCLE_MAX);
+      const fresh = sink.items.map((i) => i.external_id!).filter((id) => !seen.has(id));
+      for (const id of fresh) seen.add(id);
+      c.cursor.set(r.cursor!);
+      if (fresh.length === 0) break;
+      expect(runs).toBeLessThan(10);
+    }
+    expect(seen.size).toBe(busy.length);
+    expect([...seen].sort()).toEqual(busy.map((t) => `mercury:tx:${t.id}`));
+    expect(c.cursor.get()).toBe(busy.at(-1)!.createdAt);
+    // Pages were read with offset until a short page.
+    const offsets = (c.fetch as ReturnType<typeof fakeFetch>).calls
+      .filter((x) => x.url.pathname.endsWith('/transactions'))
+      .map((x) => x.url.searchParams.get('offset'));
+    expect(offsets).toContain(String(MERCURY_PAGE));
   });
 });
 
@@ -201,15 +282,20 @@ function ebayFetch(o: { expireFirst?: boolean } = {}) {
 }
 
 describe('eBay Browse', () => {
-  const conn = (o: { secret?: string; expireFirst?: boolean; marketplace?: string } = {}) =>
+  let n = 0;
+  // A distinct connection per test: the token cache is per connection, across ctx objects.
+  const conn = (
+    o: { secret?: string; expireFirst?: boolean; marketplace?: string; id?: string; fetch?: typeof fetch } = {},
+  ) =>
     fakeConn({
       appId: EBAY_BUNDLE_ID,
+      connectionId: o.id ?? `ebay-${++n}`,
       secrets: {
         client_id: 'app-id',
         client_secret: o.secret ?? 'cert-id',
         ...(o.marketplace ? { marketplace: o.marketplace } : {}),
       },
-      fetch: ebayFetch(o),
+      fetch: o.fetch ?? ebayFetch(o),
     });
 
   it('searches with an application token and filters', async () => {
@@ -240,9 +326,15 @@ describe('eBay Browse', () => {
       filter: 'price:[..3500],priceCurrency:USD,conditions:{USED}',
       sort: 'price',
     });
-    // The token is reused until it expires.
-    await run(ebay.foreground!(c), 'ebay_search', { query: 'leica' });
+    // The token is reused until it expires, although the runtime builds a new ctx for every call.
+    const again = conn({ id: c.connectionId, marketplace: 'EBAY_GB', fetch: c.fetch });
+    expect(again).not.toBe(c);
+    await run(ebay.foreground!(again), 'ebay_search', { query: 'leica' });
+    await run(ebay.foreground!(conn({ id: c.connectionId, fetch: c.fetch })), 'ebay_item', { item_id: 'v1|111|0' });
     expect(calls.filter((x) => x.url.pathname.endsWith('/token'))).toHaveLength(1);
+    // Another connection, or a changed secret, gets its own token.
+    await run(ebay.foreground!(conn({ fetch: c.fetch })), 'ebay_search', { query: 'leica' });
+    expect(calls.filter((x) => x.url.pathname.endsWith('/token'))).toHaveLength(2);
     expect(r.citations).toHaveLength(2);
   });
 

@@ -54,6 +54,15 @@ describe('clientMetadataUrlFor', () => {
       funnel,
     );
     expect(resolveClientMetadataUrl('https://box.example.com', { OT_OAUTH_CLIENT_METADATA_URL: 'off' })).toBeNull();
+    // `on`: the owner says the tailnet name is reachable (Funnel); still https and not private.
+    expect(resolveClientMetadataUrl('https://box.tail1234.ts.net', { OT_OAUTH_CLIENT_METADATA_URL: 'on' })).toBe(
+      `https://box.tail1234.ts.net${CLIENT_METADATA_PATH}`,
+    );
+    expect(
+      resolveClientMetadataUrl('https://box.tail1234.ts.net', { OT_OAUTH_CLIENT_METADATA_URL: 'auto' }),
+    ).toBeNull();
+    expect(resolveClientMetadataUrl('https://192.168.1.10', { OT_OAUTH_CLIENT_METADATA_URL: 'on' })).toBeNull();
+    expect(resolveClientMetadataUrl(undefined, { OT_OAUTH_CLIENT_METADATA_URL: 'on' })).toBeNull();
     // A malformed override falls back to the derived URL.
     expect(resolveClientMetadataUrl('https://box.example.com', { OT_OAUTH_CLIENT_METADATA_URL: 'http://x' })).toBe(
       `https://box.example.com${CLIENT_METADATA_PATH}`,
