@@ -5,9 +5,10 @@
 # IPv4 address and follows address changes (opentruffle-lan-mdns.service, as
 # root). When the address set changes, the LAN server certificate is reissued
 # for the new addresses (its SANs list them; ot_lan_cert_ensure does nothing
-# when they are unchanged). Core loads the certificate when it starts, so the
-# new one is served after core's next restart; https://NAME keeps working with
-# the current one meanwhile, since NAME is always in the SANs.
+# when they are unchanged) and core is asked to load it at once over its
+# control socket (POST /tls/reload). Core also watches the certificate files
+# and reloads them by itself within 30 s, so a missed nudge only delays it;
+# https://NAME keeps working meanwhile, since NAME is always in the SANs.
 #   mdns.sh publish NAME
 
 : "${OT_MDNS_POLL_SECONDS:=30}"
@@ -33,13 +34,18 @@ ot_mdns_all_alive() {
   return 0
 }
 
-# Reissue the LAN certificate for the current addresses. Never fatal: the
-# name keeps being published even when openssl fails.
+# Reissue the LAN certificate for the current addresses, then have core load
+# it. Never fatal: the name keeps being published even when openssl fails, and
+# core picks the files up by itself when its control socket does not answer.
 ot_mdns_cert_refresh() {
   local ips=$1
   [[ -n "${ips// /}" ]] || return 0
   if ! (ot_lan_cert_ensure) >&2; then
     ot_warn "could not reissue the LAN certificate for ${ips% }; rerun: sudo install.sh lan-cert"
+    return 0
+  fi
+  if declare -F ot_control_request >/dev/null; then
+    ot_control_request POST /tls/reload '' 10 >/dev/null 2>&1 || true
   fi
 }
 
@@ -79,6 +85,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   source "$_ot_lib/common.sh"
   # shellcheck source=deploy/lib/config.sh
   source "$_ot_lib/config.sh"
+  # shellcheck source=deploy/lib/control.sh
+  source "$_ot_lib/control.sh"
   case "${1:-}" in
     publish) ot_mdns_publish_loop "${2:-opentruffle.local}" ;;
     *) ot_die "usage: mdns.sh publish NAME" ;;

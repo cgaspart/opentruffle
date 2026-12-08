@@ -1,8 +1,9 @@
 # LAN fallback name (spec §2.2, §6.1 step 10): publishes opentruffle.local for
 # every LAN IPv4 address through Avahi, following address changes, and reissues
 # the LAN server certificate (signed by the local CA) when the address set
-# changes; core serves the new certificate from its next start (the
-# opentruffle.local name is in every certificate). The DNS-SD record (_https._tcp / _opentruffle._tcp on :7443) is the
+# changes; core reloads it in place (control socket POST /tls/reload, and its
+# own file watch) without a restart (the opentruffle.local name is in every
+# certificate). The DNS-SD record (_https._tcp / _opentruffle._tcp on :7443) is the
 # static Avahi service file /etc/avahi/services/opentruffle.service.
 
 [Unit]

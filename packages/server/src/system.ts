@@ -1,5 +1,14 @@
 import { createHash, X509Certificate } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statfsSync,
+  writeFileSync,
+} from 'node:fs';
 import { connect } from 'node:net';
 import { freemem, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -34,6 +43,48 @@ export type ServerSupervisor = ProfileSupervisor;
 export function caFingerprint(cert: Buffer | string): string {
   return createHash('sha256').update(new X509Certificate(cert).raw).digest('hex');
 }
+
+/**
+ * Whether `tailscale serve status --json` (a ServeConfig) proxies HTTPS :443 at `/` to `target`.
+ * Empty or unparsable output counts as "not served".
+ */
+export function servesTarget(json: string, target: string): boolean {
+  let cfg: {
+    TCP?: Record<string, { HTTPS?: boolean }>;
+    Web?: Record<string, { Handlers?: Record<string, { Proxy?: string }> }>;
+  };
+  try {
+    cfg = JSON.parse(json.trim() || '{}');
+  } catch {
+    return false;
+  }
+  if (!cfg || typeof cfg !== 'object') return false;
+  const norm = (u: string) => u.replace(/\/+$/, '');
+  if (cfg.TCP?.['443'] && cfg.TCP['443'].HTTPS !== true) return false;
+  return Object.entries(cfg.Web ?? {}).some(
+    ([hostPort, web]) => hostPort.endsWith(':443') && norm(web?.Handlers?.['/']?.Proxy ?? '') === norm(target),
+  );
+}
+
+const GIB = 1024 ** 3;
+/** Free space under the data directory below which the System page warns (`ot doctor` uses the same). */
+export const DISK_LOW_BYTES = 50 * GIB;
+/** ... and below which it is critical (Dream, backups and model pulls start failing). */
+export const DISK_CRITICAL_BYTES = 5 * GIB;
+
+/**
+ * `GET /system/storage`: free space on the disk that holds the data directory (device health on
+ * the System page; contract gap: SystemStatus has no disk figure, so this is a server extra).
+ */
+export interface StorageStatus {
+  path: string;
+  total_bytes: number;
+  free_bytes: number;
+  used_bytes: number;
+  level: 'ok' | 'low' | 'critical';
+}
+
+export type StatFs = (path: string) => { blocks: number | bigint; bavail: number | bigint; bsize: number | bigint };
 
 export class SystemError extends Error {
   override name = 'SystemError';
@@ -137,6 +188,8 @@ export interface SystemDeps {
   sysfs?: string;
   /** `tailscale serve` target (default the core port on loopback). */
   serveTarget?: string;
+  /** Disk statistics (tests; default fs.statfsSync). */
+  statfs?: StatFs;
 }
 
 /** Dream night states during which the night owns the inference engines. */
@@ -267,6 +320,27 @@ export class SystemService {
       remote: { on: remote.enabled, url: remote.enabled ? this.remoteUrlCache : null },
       latency: this.latency(),
       jobs: this.jobs(),
+    };
+  }
+
+  /** `GET /system/storage`: free space under the data directory. */
+  storage(): StorageStatus {
+    const path = this.d.config.data_dir;
+    let fs: ReturnType<StatFs>;
+    try {
+      fs = (this.d.statfs ?? statfsSync)(path);
+    } catch (err) {
+      throw new SystemError(500, 'statfs_failed', `cannot read the disk usage of ${path}: ${(err as Error).message}`);
+    }
+    const bsize = Number(fs.bsize);
+    const total = Number(fs.blocks) * bsize;
+    const free = Number(fs.bavail) * bsize;
+    return {
+      path,
+      total_bytes: total,
+      free_bytes: free,
+      used_bytes: Math.max(0, total - free),
+      level: free < DISK_CRITICAL_BYTES ? 'critical' : free < DISK_LOW_BYTES ? 'low' : 'ok',
     };
   }
 
@@ -411,83 +485,177 @@ export class SystemService {
 
   // ---- remote access (§6.2) -------------------------------------------------------------------
 
+  /** The served ts.net address, for status() (null until `tailscale serve` is in place). */
   private remoteUrlCache: string | null = null;
+  /** `tailscale serve` is known to proxy the tailnet's :443 to core (reset when the node stops). */
+  private serving = false;
+  private serveInflight: Promise<boolean> | null = null;
+  private lastServeError: string | null = null;
+  private remoteTimer: ReturnType<typeof setInterval> | null = null;
 
+  private serveTarget(): string {
+    return this.d.serveTarget ?? `http://127.0.0.1:${this.d.config.server.port}`;
+  }
+
+  /**
+   * Make sure the tailnet's HTTPS :443 proxies to core. Checks `tailscale serve status --json`
+   * first (so a restart does not rewrite a config that is already right) and runs
+   * `tailscale serve --bg --https=443 <core>` when it is missing. One attempt at a time.
+   */
+  private ensureServe(): Promise<boolean> {
+    if (this.serving) return Promise.resolve(true);
+    this.serveInflight ??= this.applyServe().finally(() => {
+      this.serveInflight = null;
+    });
+    return this.serveInflight;
+  }
+
+  private async applyServe(): Promise<boolean> {
+    const target = this.serveTarget();
+    const st = await this.d.run('tailscale', ['serve', 'status', '--json'], { timeoutMs: 15_000 });
+    if (st.code === 0 && servesTarget(st.stdout, target)) {
+      this.serving = true;
+      this.lastServeError = null;
+      return true;
+    }
+    const args = ['serve', '--bg', '--https=443', target];
+    const r = await this.d.run('tailscale', args, { timeoutMs: 30_000 });
+    if (r.code !== 0) {
+      this.lastServeError = commandError('tailscale', args, r);
+      this.d.log.warn('tailscale serve failed', { detail: this.lastServeError });
+      return false;
+    }
+    this.d.log.info('remote access is served on the tailnet', { target });
+    this.serving = true;
+    this.lastServeError = null;
+    return true;
+  }
+
+  /**
+   * `GET /system/remote`. `on` is the owner's switch (always off in air-gap); `url` is set only
+   * once the node runs and `tailscale serve` proxies to core. When the node comes up after a
+   * sign-in that finished elsewhere (the login link on a phone, `tailscale up`), the serve config
+   * is put in place here, so the address shown is one that answers.
+   */
   async remoteStatus(): Promise<RemoteStatus> {
     const remote = this.d.settings.get('remote');
+    const wanted = remote.enabled && !this.d.settings.get('airgap');
     const lanUrl = this.d.config.lan.enabled ? `https://${this.d.config.lan.hostname}:${this.d.config.lan.port}` : null;
     const r = await this.d.run('tailscale', ['status', '--json'], { timeoutMs: 15_000 });
     const lanCa = this.lanCaSha256();
-    if (r.code === 127)
+    if (r.code === 127) {
+      this.serving = false;
+      this.remoteUrlCache = null;
       return {
-        on: false,
+        on: wanted,
         tailscale: 'not_installed',
         url: null,
         login_url: null,
         lan_url: lanUrl,
         lan_ca_sha256: lanCa,
       };
+    }
     let state: RemoteStatus['tailscale'] = 'stopped';
-    let url: string | null = null;
+    let dnsUrl: string | null = null;
     let loginUrl: string | null = null;
     try {
       const s = JSON.parse(r.stdout) as { BackendState?: string; AuthURL?: string; Self?: { DNSName?: string } };
       if (s.BackendState === 'Running') state = 'running';
       else if (s.BackendState === 'NeedsLogin' || s.BackendState === 'NeedsMachineAuth') state = 'needs_login';
       const dns = s.Self?.DNSName?.replace(/\.$/, '');
-      if (dns) url = `https://${dns}`;
+      if (dns) dnsUrl = `https://${dns}`;
       if (s.AuthURL) loginUrl = s.AuthURL;
     } catch {
       if (/logged out|NeedsLogin/i.test(`${r.stdout}${r.stderr}`)) state = 'needs_login';
     }
+    if (state !== 'running') this.serving = false;
+    let url: string | null = null;
+    if (wanted && state === 'running' && dnsUrl && (await this.ensureServe())) url = dnsUrl;
     this.remoteUrlCache = url;
     return {
-      on: remote.enabled && state === 'running',
+      on: wanted,
       tailscale: state,
-      url: remote.enabled && state === 'running' ? url : null,
-      login_url: loginUrl,
+      url,
+      login_url: state === 'running' ? null : loginUrl,
       lan_url: lanUrl,
       lan_ca_sha256: lanCa,
     };
   }
 
-  /** `POST /system/remote`: `tailscale serve --bg --https=443` on, `tailscale serve reset` off. */
+  /**
+   * `POST /system/remote`: on runs `tailscale up` when the node is not signed in, then
+   * `tailscale serve --bg --https=443` once it runs; off runs `tailscale serve reset`.
+   */
   async setRemote(on: boolean, loginServer?: string): Promise<RemoteStatus> {
     if (on && this.d.settings.get('airgap'))
       throw new SystemError(409, 'airgap_on', 'remote access is off in air-gap mode');
-    const remote = this.d.settings.get('remote');
-    const login = loginServer ?? remote.login_server ?? undefined;
-    if (on) {
-      let st = await this.remoteStatus();
-      if (st.tailscale === 'not_installed')
-        throw new SystemError(409, 'tailscale_missing', 'Tailscale is not installed');
-      if (st.tailscale !== 'running') {
-        // `up --json` returns once there is an auth URL (or the node is up).
-        const args = ['up', '--json', '--timeout=20s', ...(login ? [`--login-server=${login}`] : [])];
-        const r = await this.d.run('tailscale', args, { timeoutMs: 30_000 });
-        let authUrl: string | null = null;
-        try {
-          authUrl = (JSON.parse(r.stdout) as { AuthURL?: string }).AuthURL ?? null;
-        } catch {
-          authUrl = /https:\/\/\S+/.exec(`${r.stdout}\n${r.stderr}`)?.[0] ?? null;
-        }
-        st = await this.remoteStatus();
-        if (st.tailscale !== 'running') {
-          this.d.settings.set('remote', { enabled: true, login_server: login ?? null });
-          return { ...st, on: false, login_url: authUrl ?? st.login_url };
-        }
-      }
-      const target = this.d.serveTarget ?? `http://127.0.0.1:${this.d.config.server.port}`;
-      const args = ['serve', '--bg', '--https=443', target];
-      const r = await this.d.run('tailscale', args, { timeoutMs: 30_000 });
-      if (r.code !== 0) throw new SystemError(502, 'tailscale_failed', commandError('tailscale', args, r));
-    } else {
+    const before = this.d.settings.get('remote');
+    const login = loginServer ?? before.login_server ?? undefined;
+    if (!on) {
       const r = await this.d.run('tailscale', ['serve', 'reset'], { timeoutMs: 30_000 });
       if (r.code !== 0 && r.code !== 127)
         throw new SystemError(502, 'tailscale_failed', commandError('tailscale', ['serve', 'reset'], r));
+      this.serving = false;
+      this.d.settings.set('remote', { enabled: false, login_server: login ?? null });
+      return this.remoteStatus();
     }
-    this.d.settings.set('remote', { enabled: on, login_server: login ?? null });
-    return this.remoteStatus();
+    const first = await this.d.run('tailscale', ['status', '--json'], { timeoutMs: 15_000 });
+    if (first.code === 127) throw new SystemError(409, 'tailscale_missing', 'Tailscale is not installed');
+    let running = false;
+    try {
+      running = (JSON.parse(first.stdout) as { BackendState?: string }).BackendState === 'Running';
+    } catch {
+      // unparsable status: bring the node up
+    }
+    let authUrl: string | null = null;
+    if (!running) {
+      // `up --json` returns once there is an auth URL (or the node is up).
+      const args = ['up', '--json', '--timeout=20s', ...(login ? [`--login-server=${login}`] : [])];
+      const r = await this.d.run('tailscale', args, { timeoutMs: 30_000 });
+      try {
+        authUrl = (JSON.parse(r.stdout) as { AuthURL?: string }).AuthURL || null;
+      } catch {
+        authUrl = /https:\/\/\S+/.exec(`${r.stdout}\n${r.stderr}`)?.[0] ?? null;
+      }
+    }
+    // Saved before the sign-in finishes: remoteStatus (polled by Settings) and the background
+    // reconcile put `tailscale serve` in place as soon as the node runs.
+    this.d.settings.set('remote', { enabled: true, login_server: login ?? null });
+    this.serving = false;
+    const st = await this.remoteStatus();
+    if (st.tailscale !== 'running') return { ...st, login_url: authUrl ?? st.login_url };
+    if (!st.url) {
+      this.d.settings.set('remote', before);
+      throw new SystemError(502, 'tailscale_failed', this.lastServeError ?? 'tailscale serve did not start');
+    }
+    return st;
+  }
+
+  /**
+   * Bring the tailnet serve config in line with the switch (at core start, then on an interval
+   * while remote access is on but not served yet): covers a sign-in that finished after
+   * `POST /system/remote` answered, and a reboot. True when the address is served.
+   */
+  async reconcileRemote(): Promise<boolean> {
+    if (!this.d.settings.get('remote').enabled || this.d.settings.get('airgap')) return false;
+    return (await this.remoteStatus()).url !== null;
+  }
+
+  /** Run reconcileRemote now and every `intervalMs` while remote access is on and not served. */
+  watchRemote(intervalMs = 30_000): void {
+    if (this.remoteTimer) return;
+    const tick = () => {
+      if (this.serving || this.serveInflight || !this.d.settings.get('remote').enabled) return;
+      this.reconcileRemote().catch((err) => this.d.log.warn('remote access reconcile failed', { err }));
+    };
+    tick();
+    this.remoteTimer = setInterval(tick, intervalMs);
+    this.remoteTimer.unref?.();
+  }
+
+  unwatchRemote(): void {
+    if (this.remoteTimer) clearInterval(this.remoteTimer);
+    this.remoteTimer = null;
   }
 
   // ---- logs, LAN CA, reset --------------------------------------------------------------------

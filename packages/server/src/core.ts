@@ -577,6 +577,9 @@ export function createCore(o: CoreOptions): Core {
       requireProactive().start();
       if (o.dreamAutoStart !== false) requireDream().start();
       auth.sessions.prune();
+      // Remote access left on (a reboot, or a sign-in that finished after the toggle answered):
+      // put `tailscale serve` back in place once the node runs.
+      system.watchRemote();
       log.info('core started', { version, profile: supervisor.profile(), airgap: settings.get('airgap') });
     },
     async stop() {
@@ -587,6 +590,7 @@ export function createCore(o: CoreOptions): Core {
           log.warn(`shutdown: ${what} failed`, { err });
         }
       };
+      system.unwatchRemote();
       await step('proactive', () => proactive?.stop());
       await step('dream', () => dream?.stop());
       await step('agent', () => agent.stop());

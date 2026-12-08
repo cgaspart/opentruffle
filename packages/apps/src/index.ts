@@ -41,7 +41,7 @@ import {
   freshTokens,
   loadSecrets,
 } from './connections.js';
-import { type ContextSocketServer, createAppsHttp, createContextSocketServer } from './http.js';
+import { type ContextSocketServer, createAppsHttp, createContextSocketServer, type DataSource } from './http.js';
 import { createInstaller, InstallError, type Installer } from './installer.js';
 import { createMcpPool, type McpPool } from './mcp-manager.js';
 import { OAuthError } from './oauth.js';
@@ -137,6 +137,13 @@ export interface AppsModule extends AppsApi {
   updateConnection(id: string, u: ConnectionUpdate): Promise<Connection | undefined>;
   removeConnection(id: string, o?: { purgeData?: boolean }): Promise<boolean>;
   uninstall(appId: string, o?: { purgeData?: boolean }): Promise<boolean>;
+  /** Sources of context items, removed apps and connections included (`GET /apps/data`). */
+  dataSources(): DataSource[];
+  /**
+   * "Delete data from this connection" (O10): delete the context a connection or an app
+   * contributed, without removing it (`DELETE /connections/:id/data`, `DELETE /apps/:id/data`).
+   */
+  purgeData(target: { connectionId: string } | { appId: string }): { deleted: number; found: boolean };
   discoverTools(connectionId: string): ReturnType<typeof discoverTools>;
   /**
    * Hybrid search over installed app tools (lexical + the tool embeddings apps stores). Contract
@@ -337,11 +344,22 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   registerUpdateJob(rt, updater);
   ensureUpdateSchedule(rt);
 
-  const purgeContext = (appId: string, connectionId?: string) => {
-    const where = connectionId ? 'app_id = ? AND connection_id = ?' : 'app_id = ?';
-    const args = connectionId ? [appId, connectionId] : [appId];
+  /** Delete what a source contributed (context items and their search chunks); the count deleted. */
+  const purgeContext = (appId: string | null, connectionId?: string): number => {
+    const conds: string[] = [];
+    const args: string[] = [];
+    if (appId !== null) {
+      conds.push('app_id = ?');
+      args.push(appId);
+    }
+    if (connectionId) {
+      conds.push('connection_id = ?');
+      args.push(connectionId);
+    }
+    if (!conds.length) return 0;
+    const where = conds.join(' AND ');
     try {
-      deps.db.transaction(() => {
+      return deps.db.transaction(() => {
         const ids = deps.db
           .prepare<{ id: string }>(`SELECT id FROM context_items WHERE ${where}`)
           .all(...args)
@@ -360,10 +378,69 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
           deps.db.prepare("DELETE FROM chunks WHERE owner_type = 'context_item' AND owner_id = ?").run(id);
         }
         deps.db.prepare(`DELETE FROM context_items WHERE ${where}`).run(...args);
+        return ids.length;
       })();
     } catch (err) {
       log.warn('could not purge context items', { app: appId, connection: connectionId, err: String(err) });
+      throw err;
     }
+  };
+
+  /** Every source of context on the box, removed apps and connections included (O10). */
+  const dataSources = (): DataSource[] => {
+    const rows = deps.db
+      .prepare<{ app_id: string; connection_id: string | null; n: number; first_at: number; last_at: number }>(
+        `SELECT app_id, connection_id, COUNT(*) AS n, MIN(ingested_at) AS first_at, MAX(ingested_at) AS last_at
+         FROM context_items GROUP BY app_id, connection_id ORDER BY app_id, connection_id`,
+      )
+      .all();
+    return rows.map((r) => {
+      const app = repo.app(r.app_id);
+      const conn = r.connection_id ? repo.connection(r.connection_id) : undefined;
+      const live = r.connection_id ? conn !== undefined : app !== undefined;
+      return {
+        app_id: r.app_id,
+        app_name: app?.name ?? null,
+        connection_id: r.connection_id,
+        label: conn?.label ?? null,
+        items: r.n,
+        first_at: r.first_at,
+        last_at: r.last_at,
+        status: live ? 'connected' : 'removed',
+      };
+    });
+  };
+
+  /**
+   * "Delete data from this connection" (O10), separate from removing it: forget what a
+   * connection (or every connection of an app) contributed. The connection keeps working when it
+   * is still there; for a removed one, its leftover files go too.
+   */
+  const purgeData = (target: { connectionId: string } | { appId: string }): { deleted: number; found: boolean } => {
+    if ('connectionId' in target) {
+      const id = target.connectionId;
+      const conn = repo.connection(id);
+      const appId =
+        conn?.app_id ??
+        deps.db.prepare<{ app_id: string }>('SELECT app_id FROM context_items WHERE connection_id = ? LIMIT 1').get(id)
+          ?.app_id ??
+        null;
+      if (!conn && appId === null) return { deleted: 0, found: false };
+      const deleted = purgeContext(appId, id);
+      if (!conn && appId) rmSync(join(rt.appsDir, appId, 'data', 'connections', id), { recursive: true, force: true });
+      repo.audit('user', 'app.connection_purge', id, { app_id: appId, deleted, connected: !!conn });
+      log.info('connection data deleted', { connection: id, app: appId, deleted });
+      return { deleted, found: true };
+    }
+    const appId = target.appId;
+    const installed = repo.app(appId) !== undefined;
+    const has = deps.db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM context_items WHERE app_id = ?').get(appId);
+    if (!installed && !has?.n) return { deleted: 0, found: false };
+    const deleted = purgeContext(appId);
+    if (!installed) rmSync(join(rt.appsDir, appId), { recursive: true, force: true });
+    repo.audit('user', 'app.data_purge', appId, { deleted, installed });
+    log.info('app data deleted', { app: appId, deleted });
+    return { deleted, found: true };
   };
 
   const removeConnection = async (id: string, o: { purgeData?: boolean } = {}) => {
@@ -378,7 +455,11 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     if (card) deps.cards.remove(card.id);
     repo.deleteConnection(id);
     if (o.purgeData) {
-      purgeContext(conn.app_id, id);
+      try {
+        purgeContext(conn.app_id, id);
+      } catch {
+        // logged; the connection is gone either way, and its data can be deleted later (purgeData)
+      }
       rmSync(join(rt.appsDir, conn.app_id, 'data', 'connections', id), { recursive: true, force: true });
     }
     repo.audit('user', 'app.connection_remove', id, { app_id: conn.app_id, purge_data: !!o.purgeData });
@@ -398,7 +479,11 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     removeSkills(rt, appId);
     repo.deleteApp(appId);
     if (o.purgeData) {
-      purgeContext(appId);
+      try {
+        purgeContext(appId);
+      } catch {
+        // logged; the app is gone either way, and its data can be deleted later (purgeData)
+      }
       rmSync(join(rt.appsDir, appId), { recursive: true, force: true });
     } else {
       rmSync(join(rt.appsDir, appId, 'src'), { recursive: true, force: true });
@@ -447,6 +532,8 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     },
     removeConnection,
     uninstall,
+    dataSources,
+    purgeData,
     discoverTools: (id) => discoverTools(rt, id),
     findTools: (q, o) => findTools(rt, q, o),
     submitContext,
@@ -509,6 +596,8 @@ export function http(deps: AppsModuleDeps & { apps?: AppsModule }): Hono {
     updateConnection: (id, u) => m.updateConnection(id, u),
     reconnect: (id) => m.installer.reconnect(id),
     removeConnection: (id, o) => m.removeConnection(id, o),
+    dataSources: () => m.dataSources(),
+    purgeData: (t) => m.purgeData(t),
     oauthCallback: (q) => m.installer.oauthCallback(q),
     submitContext: (token, body) => m.submitContext(token, body),
     getGlobalPermission: () => m.globalPermission(),

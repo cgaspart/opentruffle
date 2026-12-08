@@ -1,11 +1,11 @@
-import type { EngineProfile, EngineStatus, RunTrigger, SystemStatus } from '@opentruffle/shared';
+import type { EngineProfile, EngineStatus, SystemStatus } from '@opentruffle/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { cx } from '../../../components/ui/cx';
 import { api } from '../../../lib/api';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk } from '../data';
-import { formatGiB, formatMs, formatRate, formatUptime, percent } from '../system/format';
+import { formatGiB, formatRate, formatUptime, percent } from '../system/format';
 import { Badge, ConfirmDialog, Loaded, Panel, SectionHeader, type Tone } from '../ui';
 
 export const PROFILES: readonly { value: EngineProfile; label: string; hint: string; dream: boolean }[] = [
@@ -58,16 +58,6 @@ export function engineLabel(e: EngineStatus): string {
   if (e.state === 'inactive') return 'Stopped';
   return 'Unknown';
 }
-
-const TRIGGER_LABEL: Record<RunTrigger, string> = {
-  user: 'Your messages',
-  card: 'Home cards',
-  schedule: 'Schedules',
-  proactive: 'Proactive',
-  worker: 'Background workers',
-  dream: 'Dream',
-  api: 'API',
-};
 
 function ProfilePanel({ current }: { current: EngineProfile }) {
   const qc = useQueryClient();
@@ -160,7 +150,6 @@ function Meter({ label, used, total }: { label: string; used: number; total: num
 }
 
 function StatusPanels({ s }: { s: SystemStatus }) {
-  const latency = (Object.keys(s.latency) as RunTrigger[]).filter((k) => s.latency[k]);
   return (
     <>
       <Panel title="Engines" description={`Version ${s.version} · up ${formatUptime(s.uptime_s)}`} testId="engines">
@@ -227,39 +216,6 @@ function StatusPanels({ s }: { s: SystemStatus }) {
           {s.jobs.failed_24h ? `, ${s.jobs.failed_24h} failed today` : ''}
         </p>
       </Panel>
-      {latency.length ? (
-        <Panel title="Time to finish" description="How long tasks take from start to answer." testId="latency">
-          <table className="w-full text-[13.5px]">
-            <thead>
-              <tr className="text-left text-[12px] text-ink-3">
-                <th scope="col" className="pb-1.5 font-medium">
-                  Started by
-                </th>
-                <th scope="col" className="pb-1.5 text-right font-medium">
-                  Typical
-                </th>
-                <th scope="col" className="pb-1.5 text-right font-medium">
-                  Slow (p90)
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {latency.map((k) => {
-                const l = s.latency[k]!;
-                return (
-                  <tr key={k} className="border-t border-line">
-                    <td className="py-1.5 text-ink">
-                      {TRIGGER_LABEL[k]} <span className="text-ink-3">({l.n})</span>
-                    </td>
-                    <td className="py-1.5 text-right tabular-nums text-ink-2">{formatMs(l.p50_ms)}</td>
-                    <td className="py-1.5 text-right tabular-nums text-ink-2">{formatMs(l.p90_ms)}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </Panel>
-      ) : null}
     </>
   );
 }

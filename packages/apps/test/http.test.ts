@@ -117,6 +117,95 @@ describe('apps HTTP routes', () => {
     expect(m.apps()).toEqual([]);
   });
 
+  describe('"Delete data from this connection" (O10)', () => {
+    const items = (where: string, ...args: unknown[]) =>
+      (h.db.prepare(`SELECT COUNT(*) AS n FROM context_items WHERE ${where}`).get(...args) as { n: number }).n;
+    const submit = async (conn: Connection, content: string, external_id: string) => {
+      const { app_token } = (await m.vault.get(conn.vault_ref!)) as { app_token: string };
+      const r = await call('POST', '/apps/context', { content, external_id }, { authorization: `Bearer ${app_token}` });
+      expect(r.status).toBe(202);
+    };
+
+    it('removing a connection without purging keeps what it learned; deleting it later is its own action', async () => {
+      const conn = await installTodo();
+      await submit(conn, 'Milk is low', 'm1');
+      await submit(conn, 'Eggs are low', 'm2');
+      expect(items('connection_id = ?', conn.id)).toBe(2);
+
+      // Revoking access does not erase data.
+      expect((await call('DELETE', `/connections/${conn.id}`)).body).toEqual({ ok: true });
+      expect(m.repo.connection(conn.id)).toBeUndefined();
+      expect(items('connection_id = ?', conn.id)).toBe(2);
+
+      const listed = await call('GET', '/apps/data');
+      expect(listed.status).toBe(200);
+      expect(listed.body.sources).toEqual([
+        {
+          app_id: 'dev.opentruffle.builtin.todo',
+          app_name: 'Todo',
+          connection_id: conn.id,
+          label: null,
+          items: 2,
+          first_at: expect.any(Number),
+          last_at: expect.any(Number),
+          status: 'removed',
+        },
+      ]);
+
+      // ... and the owner can still delete it afterwards.
+      const purged = await call('DELETE', `/connections/${conn.id}/data`);
+      expect(purged).toEqual({ status: 200, body: { ok: true, deleted: 2 } });
+      expect(items('connection_id = ?', conn.id)).toBe(0);
+      expect((await call('GET', '/apps/data')).body.sources).toEqual([]);
+      expect((await call('DELETE', `/connections/${conn.id}/data`)).status).toBe(404);
+    });
+
+    it('deletes a live connection’s data and leaves the connection working', async () => {
+      const conn = await installTodo();
+      await submit(conn, 'Milk is low', 'm1');
+      expect((await call('GET', '/apps/data')).body.sources).toMatchObject([
+        { connection_id: conn.id, label: 'Groceries', items: 1, status: 'connected' },
+      ]);
+      expect((await call('DELETE', `/connections/${conn.id}/data`)).body).toEqual({ ok: true, deleted: 1 });
+      expect(m.repo.connection(conn.id)).toMatchObject({ label: 'Groceries' });
+      expect(items('connection_id = ?', conn.id)).toBe(0);
+      // It keeps contributing.
+      await submit(conn, 'Bread is low', 'b1');
+      expect(items('connection_id = ?', conn.id)).toBe(1);
+      expect(h.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'app.connection_purge'").get()).toEqual({
+        n: 1,
+      });
+    });
+
+    it('deletes what an uninstalled app left behind, and only that', async () => {
+      const conn = await installTodo();
+      await submit(conn, 'Milk is low', 'm1');
+      h.db
+        .prepare(
+          "INSERT INTO context_items(id, app_id, connection_id, external_id, content, ingested_at) VALUES ('other', 'dev.other', NULL, 'x', 'kept', 1)",
+        )
+        .run();
+      expect((await call('DELETE', '/apps/dev.opentruffle.builtin.todo')).body).toEqual({ ok: true });
+      expect(items('app_id = ?', 'dev.opentruffle.builtin.todo')).toBe(1);
+      const sources = (await call('GET', '/apps/data')).body.sources as { app_id: string; app_name: string | null }[];
+      expect(sources.map((x) => [x.app_id, x.app_name])).toEqual([
+        ['dev.opentruffle.builtin.todo', null],
+        ['dev.other', null],
+      ]);
+      expect((await call('DELETE', '/apps/dev.opentruffle.builtin.todo/data')).body).toEqual({ ok: true, deleted: 1 });
+      expect(items('app_id = ?', 'dev.opentruffle.builtin.todo')).toBe(0);
+      expect(items('app_id = ?', 'dev.other')).toBe(1);
+      expect((await call('DELETE', '/apps/dev.nothing/data')).status).toBe(404);
+    });
+
+    it('purging on removal still deletes at once', async () => {
+      const conn = await installTodo();
+      await submit(conn, 'Milk is low', 'm1');
+      expect((await call('DELETE', `/connections/${conn.id}?purge_data=true`)).body).toEqual({ ok: true });
+      expect(items('connection_id = ?', conn.id)).toBe(0);
+    });
+  });
+
   it('cancels sessions and reports unknown ones', async () => {
     const started = await call('POST', '/apps/install', { source: 'dev.opentruffle.builtin.todo' });
     const id = (started.body as unknown as InstallSession).id;

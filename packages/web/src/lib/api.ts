@@ -79,6 +79,15 @@ export interface ApiClient {
     key: K,
     o: { params: Defined<RouteParams<K>>; query: Defined<RouteQuery<K>>; body: Blob; signal?: AbortSignal },
   ): Promise<RouteResponse<K>>;
+  /**
+   * A JSON route the box serves beside the shared table (contract gaps, see lib/extras.ts),
+   * validated with `schema`. Errors are ApiRequestErrors like `call`'s.
+   */
+  extra<T>(
+    route: { method: string; path: string },
+    schema: z.ZodType<T>,
+    o?: { body?: unknown; signal?: AbortSignal },
+  ): Promise<T>;
   /** URL of an attachment (or its thumbnail) for `<img src>` / download links. */
   attachmentUrl(id: string, variant?: 'full' | 'thumb'): string;
   url(path: string): string;
@@ -249,9 +258,39 @@ export function createApiClient(o: ApiClientOptions = {}): ApiClient {
     return parseWith(route.response, await res.json(), key);
   }
 
+  async function extra<T>(
+    route: { method: string; path: string },
+    schema: z.ZodType<T>,
+    eo: { body?: unknown; signal?: AbortSignal } = {},
+  ): Promise<T> {
+    const key = `${route.method} ${route.path}`;
+    const init: RequestInit = {
+      method: route.method,
+      credentials: 'same-origin',
+      headers: { accept: 'application/json' },
+      signal: eo.signal,
+    };
+    if (eo.body !== undefined) {
+      init.body = JSON.stringify(eo.body);
+      init.headers = { ...init.headers, 'content-type': 'application/json' };
+    }
+    let res: Response;
+    try {
+      res = await doFetch(url(route.path), init);
+    } catch (e) {
+      if ((e as Error)?.name === 'AbortError') throw e;
+      throw new ApiRequestError(0, 'network', 'Could not reach your box. Check the connection and try again.');
+    }
+    if (res.status === 401) o.onUnauthorized?.(key);
+    if (!res.ok) throw await errorFrom(res);
+    const text = await res.text();
+    return parseWith(schema, text ? JSON.parse(text) : null, key) as T;
+  }
+
   return {
     call: call as ApiClient['call'],
     binary: binary as ApiClient['binary'],
+    extra,
     upload,
     transcribe,
     attachmentUrl: (id, variant = 'full') =>

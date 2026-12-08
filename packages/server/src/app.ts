@@ -79,6 +79,7 @@ export function createApp(core: Core, o: AppOptions = {}): ServerApp {
     '/',
     systemRoutes({
       db: core.db,
+      settings: core.settings,
       system: core.system,
       updates: core.updates,
       backup: () => core.backup(),

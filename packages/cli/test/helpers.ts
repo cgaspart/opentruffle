@@ -42,7 +42,7 @@ export interface FakeCoreOptions {
   handlers?: Partial<Record<RouteKey, Handler>>;
   /** Bearer key accepted for authenticated routes (default `test-key`). */
   apiKey?: string;
-  /** Requests outside /api (e.g. /v1, /mcp): return true when handled. */
+  /** Requests outside the route table (/v1, /mcp, server extras under /api): return true when handled. */
   extra?: (req: IncomingMessage, res: ServerResponse, body: Buffer) => boolean | Promise<boolean>;
   /** Listen on a unix socket instead of TCP. */
   socketPath?: string;
@@ -104,7 +104,11 @@ export async function startFakeCore(o: FakeCoreOptions = {}): Promise<FakeCore> 
         return apiError(res, 404, 'not_found', `no route ${req.method} ${url.pathname}`);
       }
       const hit = compiled.find((c) => c.method === req.method && c.re.test(url.pathname));
-      if (!hit) return apiError(res, 404, 'not_found', `no route ${req.method} ${url.pathname}`);
+      if (!hit) {
+        // Server extras beside the contract (src/extras.ts) go to `extra`, like /v1 and /mcp.
+        if (o.extra && (await o.extra(req, res, rawBody))) return;
+        return apiError(res, 404, 'not_found', `no route ${req.method} ${url.pathname}`);
+      }
       const route = routes[hit.key] as (typeof routes)[RouteKey] & {
         body?: z.ZodType;
         response?: z.ZodType;
