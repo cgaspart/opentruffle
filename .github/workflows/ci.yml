@@ -5,7 +5,7 @@ name: ci
 # profile on both), and on Linux the container tier (`pnpm test:containers`:
 # the PodmanRunner and its MCP relay under rootless Podman, the sandbox and
 # browser images, the app template, GreenMail and Radicale) and the Dream
-# trainer's CPU tests. The deploy checks and the release images run in
+# trainer's ruff lint and CPU tests. The deploy checks and the release images run in
 # images.yml.
 
 on:
@@ -141,5 +141,7 @@ jobs:
           cache-dependency-glob: python/dream-trainer/uv.lock
       - name: Sync the locked environment (Python from .python-version)
         run: uv sync --locked
+      - name: Lint (ruff)
+        run: uv run --locked ruff check src
       - name: Tests
         run: uv run --locked pytest

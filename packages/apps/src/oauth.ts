@@ -549,7 +549,8 @@ export function clientMetadataUrlFor(
 
 /**
  * The client ID metadata URL core uses, from `OT_OAUTH_CLIENT_METADATA_URL` (written to
- * /etc/opentruffle/core.env by `install.sh --oauth-client-metadata`):
+ * /etc/opentruffle/core.env by `install.sh --oauth-client-metadata`), else `configured` (the
+ * `server.oauth_client_metadata` config key):
  *   unset or `auto`  derived from `server.public_url` when it looks internet-reachable
  *   `on`             derived from `server.public_url` even on a tailnet name (Tailscale Funnel)
  *   `off`            no document (dynamic client registration or a user-supplied client id)
@@ -558,8 +559,9 @@ export function clientMetadataUrlFor(
 export function resolveClientMetadataUrl(
   publicUrl: string | undefined | null,
   env: Record<string, string | undefined> = {},
+  configured?: string | null,
 ): string | null {
-  const raw = env.OT_OAUTH_CLIENT_METADATA_URL?.trim();
+  const raw = env.OT_OAUTH_CLIENT_METADATA_URL?.trim() || configured?.trim();
   if (raw) {
     if (/^(off|false|0|no|none)$/i.test(raw)) return null;
     if (/^(on|true|1|yes)$/i.test(raw)) return clientMetadataUrlFor(publicUrl, { reachable: true });

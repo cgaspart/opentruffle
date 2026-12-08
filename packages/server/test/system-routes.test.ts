@@ -1,6 +1,5 @@
-import { UpdateInfo } from '@opentruffle/shared';
+import { routes, UpdateInfo } from '@opentruffle/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { SYSTEM_EXTRA_ROUTES } from '../src/routes/system.js';
 import { releaseAssetName } from '../src/updates.js';
 import { type Booted, boot, Client, signedIn, until } from './helpers.js';
 
@@ -61,7 +60,7 @@ describe('system routes: updates and storage', () => {
     expect(before.body).toMatchObject({ enabled: false, latest: null, downloading: false, can_download: true });
 
     // The download is held: the check still answers, saying it is downloading.
-    const checked = await c.req('POST', `/api${SYSTEM_EXTRA_ROUTES.updatesCheck.path}`);
+    const checked = await c.req('POST', `/api${routes['POST /system/updates/check'].path}`);
     expect(checked.status).toBe(200);
     expect(checked.body).toMatchObject({
       latest: '9.9.0',
@@ -122,7 +121,7 @@ describe('system routes: updates and storage', () => {
 
     const refused = await c.req<{ error: { code: string; message: string } }>(
       'POST',
-      `/api${SYSTEM_EXTRA_ROUTES.updatesDownload.path}`,
+      `/api${routes['POST /system/updates/download'].path}`,
     );
     expect(refused.status).toBe(501);
     expect(refused.body.error.code).toBe('download_unsupported');
@@ -131,9 +130,9 @@ describe('system routes: updates and storage', () => {
     expect(notStaged.status).toBe(409);
     expect(notStaged.body.error.code).toBe('not_staged');
 
-    expect((await new Client(b.url).req('POST', `/api${SYSTEM_EXTRA_ROUTES.updatesCheck.path}`)).status).toBe(401);
+    expect((await new Client(b.url).req('POST', `/api${routes['POST /system/updates/check'].path}`)).status).toBe(401);
     b.ot.core.settings.set('airgap', true);
-    const gapped = await c.req<{ error: { code: string } }>('POST', `/api${SYSTEM_EXTRA_ROUTES.updatesCheck.path}`);
+    const gapped = await c.req<{ error: { code: string } }>('POST', `/api${routes['POST /system/updates/check'].path}`);
     expect(gapped.status).toBe(409);
     expect(rf.calls).toEqual([]);
   });
@@ -143,7 +142,7 @@ describe('system routes: updates and storage', () => {
     b = await boot({ start: { fetch: rf.fetch, updates: { apiBase: API, download: true } } });
     b.ot.core.state.set('updates', { latest: '9.9.0', notes: null, checked_at: 1 });
     const c = await signedIn(b.url);
-    const r = await c.req('POST', `/api${SYSTEM_EXTRA_ROUTES.updatesDownload.path}`);
+    const r = await c.req('POST', `/api${routes['POST /system/updates/download'].path}`);
     expect(r.status).toBe(202);
     expect(r.body).toMatchObject({ apply_after_download: false });
     await until(async () => (await c.req('GET', '/api/system/updates')).body.downloaded === true);
@@ -160,7 +159,7 @@ describe('system routes: updates and storage', () => {
     const c = await signedIn(b.url);
     const r = await c.req<{ error: { code: string; message: string } }>(
       'POST',
-      `/api${SYSTEM_EXTRA_ROUTES.updatesCheck.path}`,
+      `/api${routes['POST /system/updates/check'].path}`,
     );
     expect(r.status).toBe(502);
     expect(r.body.error).toMatchObject({ code: 'check_failed', message: expect.stringContaining('HTTP 403') });
@@ -175,7 +174,7 @@ describe('system routes: updates and storage', () => {
     }) as typeof fetch;
     b = await boot({ start: { fetch: failing, updates: { apiBase: API, download: true } } });
     const c = await signedIn(b.url);
-    const r = await c.req('POST', `/api${SYSTEM_EXTRA_ROUTES.updatesCheck.path}`);
+    const r = await c.req('POST', `/api${routes['POST /system/updates/check'].path}`);
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ latest: '9.9.0', available: true });
     await until(async () => {
@@ -197,10 +196,10 @@ describe('system routes: updates and storage', () => {
   it('reports free disk space under the data directory', async () => {
     b = await boot();
     const c = await signedIn(b.url);
-    const r = await c.req<Record<string, unknown>>('GET', `/api${SYSTEM_EXTRA_ROUTES.storage.path}`);
+    const r = await c.req<Record<string, unknown>>('GET', `/api${routes['GET /system/storage'].path}`);
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ path: b.dataDir, level: expect.stringMatching(/^(ok|low|critical)$/) });
     expect(r.body.total_bytes as number).toBeGreaterThan(0);
-    expect((await new Client(b.url).req('GET', `/api${SYSTEM_EXTRA_ROUTES.storage.path}`)).status).toBe(401);
+    expect((await new Client(b.url).req('GET', `/api${routes['GET /system/storage'].path}`)).status).toBe(401);
   });
 });

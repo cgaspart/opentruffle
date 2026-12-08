@@ -312,6 +312,10 @@ describe('installing a remote MCP server with OAuth', () => {
     expect((await m.installer.oauthCallback(back)).ok).toBe(true);
     expect((await m.installer.settled(s.id))!.status).toBe('done');
     expect(m.repo.connection(id)).toMatchObject({ status: 'ok', consecutive_auth_failures: 0 });
+    // Clients hear that the connection works again, once.
+    expect(h.events.filter((e) => e.type === 'app.reconnected').map((e) => e.payload)).toEqual([
+      { app_id: m.repo.connection(id)!.app_id, connection_id: id },
+    ]);
     expect(h.cards.active()).toEqual([]);
     expect((await m.callTool(search.qualified_name, { q: 'x' }, toolCtx())).isError).toBeUndefined();
   });

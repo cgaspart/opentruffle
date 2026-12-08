@@ -1,10 +1,10 @@
-import type { UserTool } from '@opentruffle/shared';
+import type { SkillInfo, UserTool } from '@opentruffle/shared';
 import { Code, Trash } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button } from '../../../components/ui/Button';
 import { Dialog } from '../../../components/ui/Overlay';
 import { Spinner } from '../../../components/ui/Spinner';
-import { extraCall, type SkillInfo } from '../../../lib/extra-api';
+import { api } from '../../../lib/api';
 import { formatRelative } from '../../../lib/time';
 import { errorMessage, toast } from '../../../lib/toast';
 import { UnofficialBadge } from '../apps/AppsSection';
@@ -29,7 +29,7 @@ const SKILLS = ['sandbox', 'skills'] as const;
 function CodeDialog({ name, onClose }: { name: string | null; onClose: () => void }) {
   const q = useQuery({
     queryKey: ['sandbox', 'tool', name],
-    queryFn: ({ signal }) => extraCall('sandboxTool', { args: [name!], signal }),
+    queryFn: ({ signal }) => api.call('GET /sandbox/tools/:name', { params: { name: name! }, signal }),
     enabled: name !== null,
   });
   return (
@@ -63,7 +63,8 @@ function CodeDialog({ name, onClose }: { name: string | null; onClose: () => voi
 function ToolRow({ t, onView, onDelete }: { t: UserTool; onView: () => void; onDelete: () => void }) {
   const qc = useQueryClient();
   const toggle = useMutation({
-    mutationFn: (enabled: boolean) => extraCall('setSandboxTool', { args: [t.name], body: { enabled } }),
+    mutationFn: (enabled: boolean) =>
+      api.call('PATCH /sandbox/tools/:name', { params: { name: t.name }, body: { enabled } }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: TOOLS }),
     onError: (e) => toast.error('Not changed', { body: errorMessage(e) }),
   });
@@ -128,16 +129,16 @@ export function ToolsSection() {
   const qc = useQueryClient();
   const tools = useQuery({
     queryKey: TOOLS,
-    queryFn: ({ signal }) => extraCall('sandboxTools', { signal }).then((r) => sortTools(r.tools)),
+    queryFn: ({ signal }) => api.call('GET /sandbox/tools', { signal }).then((r) => sortTools(r.tools)),
   });
   const skills = useQuery({
     queryKey: SKILLS,
-    queryFn: ({ signal }) => extraCall('skills', { signal }).then((r) => r.skills),
+    queryFn: ({ signal }) => api.call('GET /sandbox/skills', { signal }).then((r) => r.skills),
   });
   const [viewing, showCode, hideCode] = useDialogState<string>();
   const [deleting, showDelete, hideDelete] = useDialogState<string>();
   const remove = useMutation({
-    mutationFn: (name: string) => extraCall('deleteSandboxTool', { args: [name] }),
+    mutationFn: (name: string) => api.call('DELETE /sandbox/tools/:name', { params: { name } }),
     onSuccess: (_r, name) => {
       toast.success(`${name} deleted`);
       void qc.invalidateQueries({ queryKey: TOOLS });

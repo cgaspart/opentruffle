@@ -8,6 +8,7 @@ import {
   type Citation,
   type MapItem,
   type MapItemType,
+  MoodboardCreate,
   type Tool,
   type ToolProvider,
   type ToolResult,
@@ -26,33 +27,8 @@ export interface MapToolDeps {
   moodboards: Moodboards;
 }
 
-/**
- * `moodboard_create` arguments. The shared stable toolset (BUILTIN_TOOL_ARGS) has no mood board
- * tool, so the schema lives here.
- */
-export const MoodboardCreateArgs = z
-  .object({
-    query: z
-      .string()
-      .max(500)
-      .optional()
-      .describe('What the board is about, in the user’s words (e.g. "autumn shoot, warm film tones").'),
-    title: z.string().max(120).optional().describe('Board title; defaults to "<subject> mood board".'),
-    project: z
-      .string()
-      .max(200)
-      .optional()
-      .describe('A project name or entity id: its filed images join the board, which becomes its board.'),
-    attachment_ids: z
-      .array(z.string().regex(/^[a-f0-9]{64}$/))
-      .max(48)
-      .optional()
-      .describe('Exact saved images (attachment ids) to put on the board.'),
-    layout: z.enum(['grid', 'collage']).optional(),
-  })
-  .refine((a) => !!a.query?.trim() || !!a.project?.trim() || (a.attachment_ids?.length ?? 0) > 0, {
-    message: 'give a query, a project or attachment_ids',
-  });
+/** `moodboard_create` arguments: the shared MoodboardCreate (also `POST /map/moodboards`). */
+export const MoodboardCreateArgs = MoodboardCreate;
 
 const schema = (s: z.ZodType) => z.toJSONSchema(s, { io: 'input' }) as Record<string, unknown>;
 
@@ -85,6 +61,8 @@ const OWNER_TYPE: Partial<Record<MapItemType, string>> = {
   document: 'attachment',
   attachment: 'attachment',
   image: 'attachment',
+  table: 'attachment',
+  video: 'attachment',
   memory: 'memory',
   person: 'entity',
   project: 'entity',

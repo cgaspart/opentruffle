@@ -1,4 +1,4 @@
-import type { AuthStatus, BackupResult, UpdateLastResult } from '@opentruffle/shared';
+import type { AuthStatus, BackupResult, LongJobList, UpdateInfo, UpdateLastResult } from '@opentruffle/shared';
 import { Archive, ArrowClockwise, ArrowsClockwise, DownloadSimple, Warning, X } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
@@ -10,15 +10,7 @@ import { Spinner } from '../../../components/ui/Spinner';
 import { api } from '../../../lib/api';
 import { clearAllDrafts } from '../../../lib/drafts';
 import { forgetEventCursor } from '../../../lib/events';
-import { EXTRA, UpdateStatus } from '../../../lib/extras';
-import {
-  type LongJobList,
-  longJobDetail,
-  longJobEngineText,
-  longJobOpen,
-  longJobStatusText,
-  longJobsApi,
-} from '../../../lib/long-jobs';
+import { longJobDetail, longJobEngineText, longJobOpen, longJobStatusText } from '../../../lib/long-job-text';
 import { renderMarkdown } from '../../../lib/markdown';
 import { useMeetingStore } from '../../../lib/meeting';
 import { qk } from '../../../lib/query';
@@ -49,7 +41,7 @@ const TAILS = [
 export const RESET_WORD = 'RESET';
 
 /** While a download runs, poll so the panel moves on by itself. */
-export function updatesPollInterval(u: UpdateStatus | undefined): number | false {
+export function updatesPollInterval(u: UpdateInfo | undefined): number | false {
   return u?.downloading ? 2000 : false;
 }
 
@@ -73,11 +65,11 @@ function UpdatesPanel() {
   const qc = useQueryClient();
   const query = useQuery({
     queryKey: sk.updates,
-    queryFn: ({ signal }) => api.extra(EXTRA.updates, UpdateStatus, { signal }),
+    queryFn: ({ signal }) => api.call('GET /system/updates', { signal }),
     refetchInterval: (q) => updatesPollInterval(q.state.data),
   });
   const check = useMutation({
-    mutationFn: () => api.extra(EXTRA.updatesCheck, UpdateStatus),
+    mutationFn: () => api.call('POST /system/updates/check'),
     onSuccess: (u) => {
       qc.setQueryData(sk.updates, u);
       if (!u.available) toast.success('Up to date', { body: `You have the latest release (${u.current}).` });
@@ -85,7 +77,7 @@ function UpdatesPanel() {
     onError: (e) => toast.error('Could not check for updates', { body: errorMessage(e) }),
   });
   const apply = useMutation({
-    mutationFn: () => api.extra(EXTRA.updatesApply, UpdateStatus),
+    mutationFn: () => api.call('POST /system/updates/apply'),
     onSuccess: (u) => {
       qc.setQueryData(sk.updates, u);
       if (u.downloading)
@@ -100,7 +92,7 @@ function UpdatesPanel() {
     onError: (e) => toast.error('Update not started', { body: errorMessage(e) }),
   });
   const download = useMutation({
-    mutationFn: () => api.extra(EXTRA.updatesDownload, UpdateStatus),
+    mutationFn: () => api.call('POST /system/updates/download'),
     onSuccess: (u) => qc.setQueryData(sk.updates, u),
     onError: (e) => toast.error('Download not started', { body: errorMessage(e) }),
   });
@@ -121,7 +113,7 @@ function UpdatesPanel() {
       testId="updates"
     >
       <Loaded query={query} label="Checking">
-        {(u: UpdateStatus) => {
+        {(u: UpdateInfo) => {
           const last = lastUpdateLine(u.last_result);
           const canDownload = u.can_download !== false;
           return (
@@ -210,12 +202,12 @@ function LongJobsPanel() {
   const qc = useQueryClient();
   const query = useQuery({
     queryKey: sk.longJobs,
-    queryFn: ({ signal }) => longJobsApi.list({ limit: 10, signal }),
+    queryFn: ({ signal }) => api.call('GET /long-jobs', { query: { limit: 10 }, signal }),
     // Follow a job while it is queued or running.
     refetchInterval: (q) => (q.state.data?.jobs.some(longJobOpen) || q.state.data?.engine.active ? 3000 : false),
   });
   const cancel = useMutation({
-    mutationFn: (id: string) => longJobsApi.cancel(id),
+    mutationFn: (id: string) => api.call('POST /long-jobs/:id/cancel', { params: { id } }).then((r) => r.job),
     onSuccess: () => void qc.invalidateQueries({ queryKey: sk.longJobs }),
     onError: (e) => toast.error('Could not cancel the job', { body: errorMessage(e) }),
   });

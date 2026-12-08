@@ -1,7 +1,19 @@
 import { createHash } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, Tool } from '@opentruffle/shared';
+import {
+  type BuiltinApp,
+  type ConnectionCtx,
+  type ContextSink,
+  type CycleResult,
+  FEEDS_LIST_TOOL,
+  FEEDS_RECENT_TOOL,
+  type FeedItemRecord,
+  type FeedStatus,
+  FeedsRecentArgs,
+  type FeedsRecentResult,
+  type Tool,
+} from '@opentruffle/shared';
 import { z } from 'zod';
 import { classifyIp, guardedDispatcher, type Lookup } from '../web/fetch.js';
 import { ensureOk, HttpError, readLimited, request } from '../web/http.js';
@@ -28,7 +40,7 @@ export {
 //
 // - Tools: `feeds_list` (the subscriptions) and `feeds_recent` (recent entries across them). The
 //   morning briefing reads `feeds_recent` of every connection through AgentApi.callTool
-//   (proactive/src/feeds.ts); its result `data` is FeedsRecentResult below.
+//   (proactive/src/feeds.ts); its result `data` is the shared FeedsRecentResult.
 // - Background cycle (hourly): new entries per feed become one low-priority context item (a
 //   digest), so triage can surface an interesting post on Home and memory learns the user's
 //   interests. ETag / Last-Modified make unchanged feeds cost one 304. A subscription that is a
@@ -43,9 +55,8 @@ export {
 // ---------------------------------------------------------------------------
 
 export const FEEDS_BUNDLE_ID = 'dev.opentruffle.feeds';
-/** Bare name of the tool the morning briefing calls on every feeds connection. */
-export const FEEDS_RECENT_TOOL = 'feeds_recent';
-export const FEEDS_LIST_TOOL = 'feeds_list';
+/** Bare names of the tools (shared feeds tool contract); the briefing calls `feeds_recent`. */
+export { FEEDS_LIST_TOOL, FEEDS_RECENT_TOOL } from '@opentruffle/shared';
 /** Install answer (connection scope) holding the feed URLs. */
 export const FEEDS_STEP_ID = 'feeds';
 
@@ -64,35 +75,8 @@ const FEED_UA = 'opentruffle-feeds/1.0 (+https://github.com/opentruffle/opentruf
 const ACCEPT =
   'application/rss+xml, application/atom+xml, application/feed+json, application/rdf+xml;q=0.9, application/xml;q=0.9, text/xml;q=0.9, text/html;q=0.5, */*;q=0.3';
 
-/** One entry as `feeds_recent` returns it (`data.items[]`). */
-export interface FeedItemRecord {
-  feed_url: string;
-  feed_title: string;
-  id: string;
-  title: string;
-  url?: string;
-  summary?: string;
-  /** Unix ms. */
-  published?: number;
-  author?: string;
-}
-
-export interface FeedStatus {
-  url: string;
-  title?: string;
-  ok: boolean;
-  error?: string;
-  /** Entries returned from this feed. */
-  items: number;
-}
-
-/** `feeds_recent` result `data`. */
-export interface FeedsRecentResult {
-  since: number;
-  feeds: FeedStatus[];
-  /** Newest first. */
-  items: FeedItemRecord[];
-}
+/** The `feeds_recent` result contract (shared apps.ts FeedsRecentResult). */
+export type { FeedItemRecord, FeedStatus, FeedsRecentResult } from '@opentruffle/shared';
 
 // ---------------------------------------------------------------------------
 // Subscriptions
@@ -375,11 +359,7 @@ export function feedsTools(conn: ConnectionCtx, net: FeedNetOptions = {}): Tool[
         name: FEEDS_RECENT_TOOL,
         description:
           "Recent posts from the user's RSS/Atom feeds, newest first. hours: how far back (default 24). max_per_feed: cap per feed (default 10). feed: optional filter, part of a feed URL.",
-        args: z.object({
-          hours: z.number().int().min(1).max(336).default(24),
-          max_per_feed: z.number().int().min(1).max(50).default(10),
-          feed: z.string().min(1).optional(),
-        }),
+        args: FeedsRecentArgs,
         annotations: READ,
         async run(a, ctx) {
           const all = await subscriptions(conn);

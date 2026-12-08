@@ -4,6 +4,7 @@ import { EngineProfile } from './config.js';
 import { RunTrigger } from './convo.js';
 import { DreamMode } from './dream.js';
 import { EngineStatus, SlotState } from './inference.js';
+import { LongContextState } from './long-jobs.js';
 
 // ---------------------------------------------------------------------------
 // Auth, sessions, devices, API keys (§1.6 D7, §3.3, §3.4 Auth and devices)
@@ -281,6 +282,43 @@ export const MeetingCreate = z.object({
 });
 export type MeetingCreate = z.infer<typeof MeetingCreate>;
 
+/**
+ * The "start a meeting" link convention (meeting prep's "Join to take notes" card action, §4.8):
+ * the Home route with `meeting=start` plus the MeetingCreate fields as search params. The PWA's
+ * Home reads it, asks for one click to start recording (capture needs a user gesture) and creates
+ * the meeting with those fields (`POST /meetings`), so its notes are tied to the calendar event.
+ */
+export const MEETING_START_PATH = '/';
+/** The search params of the link; Home drops them once the request is handled. */
+export const MEETING_START_PARAMS = ['meeting', 'mode', 'title', 'calendar_event_id'] as const;
+const MEETING_TITLE_MAX = 200;
+const MEETING_EVENT_ID_MAX = 500;
+
+/** The app-relative href that asks the PWA to start a meeting (a `navigate` CardAction). */
+export function meetingStartHref(m: MeetingCreate): string {
+  const q = new URLSearchParams({ meeting: 'start', mode: m.mode });
+  if (m.title) q.set('title', m.title);
+  if (m.calendar_event_id) q.set('calendar_event_id', m.calendar_event_id);
+  return `${MEETING_START_PATH}?${q.toString()}`;
+}
+
+/**
+ * The meeting a Home URL's search asks to start, or null when it asks for none. Lenient: an
+ * unknown mode is `in_person`, the title is collapsed and capped, numbers are accepted as strings.
+ */
+export function parseMeetingStart(search: Record<string, unknown>): MeetingCreate | null {
+  const str = (v: unknown): string | undefined =>
+    typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : undefined;
+  if (str(search.meeting) !== 'start') return null;
+  const title = str(search.title)?.replace(/\s+/g, ' ').trim().slice(0, MEETING_TITLE_MAX);
+  const eventId = str(search.calendar_event_id)?.trim().slice(0, MEETING_EVENT_ID_MAX);
+  return {
+    mode: str(search.mode) === 'online' ? 'online' : 'in_person',
+    ...(title ? { title } : {}),
+    ...(eventId ? { calendar_event_id: eventId } : {}),
+  };
+}
+
 /** Query for `POST /meetings/:id/audio` (raw audio body, ordered by seq). */
 export const MeetingAudioQuery = z.object({ seq: z.coerce.number().int().nonnegative() });
 export const MeetingAudioAck = z.object({ seq: z.number().int(), partial: Transcript.optional() });
@@ -338,8 +376,28 @@ export const SystemStatus = z.object({
   /** O9: task-completion latency per run trigger. */
   latency: z.partialRecord(RunTrigger, LatencyPercentiles),
   jobs: z.object({ queued: z.number().int(), running: z.number().int(), failed_24h: z.number().int() }),
+  /**
+   * The long-context mode of the core engine (§1.4 L4, one-off long jobs): whether it can run and
+   * whether core runs in it right now. Absent from older cores and where no long-job runner is
+   * wired.
+   */
+  long_context: LongContextState.optional(),
 });
 export type SystemStatus = z.infer<typeof SystemStatus>;
+
+/** Free-space level of the data disk: `low` warns, `critical` means Dream, backups and pulls fail. */
+export const StorageLevel = z.enum(['ok', 'low', 'critical']);
+export type StorageLevel = z.infer<typeof StorageLevel>;
+
+/** `GET /system/storage`: the disk that holds the data directory (System page device health). */
+export const StorageStatus = z.object({
+  path: z.string(),
+  total_bytes: z.number(),
+  free_bytes: z.number(),
+  used_bytes: z.number(),
+  level: StorageLevel,
+});
+export type StorageStatus = z.infer<typeof StorageStatus>;
 
 export const ProfileSetting = z.object({ profile: EngineProfile });
 export type ProfileSetting = z.infer<typeof ProfileSetting>;
@@ -401,6 +459,19 @@ export const UpdateInfo = z.object({
   enabled: z.boolean(),
   /** The last update attempt (UpdateLastResult), null when none was recorded. */
   last_result: UpdateLastResult.nullable().optional(),
+  /**
+   * Background download state. Optional so older cores (which never send them) still parse:
+   * a release download is running (daily check, "Download" or "Download and install") ...
+   */
+  downloading: z.boolean().optional(),
+  /** ... for this version. */
+  downloading_version: z.string().nullable().optional(),
+  /** The last download failure since core started (cleared by the next successful one). */
+  download_error: z.string().nullable().optional(),
+  /** Core downloads releases itself here (an installed box under systemd). */
+  can_download: z.boolean().optional(),
+  /** "Download and install": the update starts as soon as the download is verified and staged. */
+  apply_after_download: z.boolean().optional(),
 });
 export type UpdateInfo = z.infer<typeof UpdateInfo>;
 
@@ -636,3 +707,37 @@ export const AppCycleJobPayload = z.object({
   schedule_id: Id.optional(),
 });
 export type AppCycleJobPayload = z.infer<typeof AppCycleJobPayload>;
+
+// ---------------------------------------------------------------------------
+// Browser profiles and site grants (Settings → Browser, §4.10 A5; owner: browser)
+// ---------------------------------------------------------------------------
+
+/** Browser profile names (`GET /browser/vnc?profile=`, `/browser/profiles/:profile`). */
+export const BROWSER_PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** A site a profile may be driven on: a host name, covering its subdomains. */
+export const SiteGrant = z.object({ site: z.string(), granted_at: Timestamp });
+export type SiteGrant = z.infer<typeof SiteGrant>;
+
+export const ProfileAccess = z.object({
+  profile: z.string(),
+  /** The user opened a sign-in for this profile, so its cookies may be signed in somewhere. */
+  signed_in: z.boolean(),
+  signed_in_at: Timestamp.nullable(),
+  sites: z.array(SiteGrant),
+});
+export type ProfileAccess = z.infer<typeof ProfileAccess>;
+
+/** `GET /browser/profiles`. `access` is absent from older cores. */
+export const BrowserProfiles = z.object({
+  profiles: z.array(z.string()),
+  access: z.array(ProfileAccess).default([]),
+});
+export type BrowserProfiles = z.infer<typeof BrowserProfiles>;
+
+/** `PUT /browser/profiles/:profile/sites`: a host name (a URL is reduced to its host). */
+export const SiteGrantRequest = z.object({ site: z.string().min(1).max(2048) });
+export type SiteGrantRequest = z.infer<typeof SiteGrantRequest>;
+
+export const ProfileAccessResponse = z.object({ access: ProfileAccess });
+export type ProfileAccessResponse = z.infer<typeof ProfileAccessResponse>;

@@ -41,7 +41,7 @@ import {
   freshTokens,
   loadSecrets,
 } from './connections.js';
-import { type AppsConvoPort, notifyConvo } from './convo.js';
+import { notifyConvo } from './convo.js';
 import { type ContextSocketServer, createAppsHttp, createContextSocketServer, type DataSource } from './http.js';
 import { createInstaller, InstallError, type Installer } from './installer.js';
 import { createMcpPool, type McpPool } from './mcp-manager.js';
@@ -127,8 +127,6 @@ export interface AppsOptions {
   keepAliveMs?: number;
   /** Install routes wait this long for quick steps (default 1500 ms). */
   httpWaitMs?: number;
-  /** Keeps Convo's inline setup and sign-in prompts current (the agent's UserActions). */
-  convo?: AppsConvoPort;
 }
 
 export type AppsModuleDeps = AppsDeps & AppsOptions;

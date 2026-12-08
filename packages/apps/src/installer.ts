@@ -29,7 +29,7 @@ import {
   type RunnerKind,
   type StoredSecrets,
 } from './connections.js';
-import { notifyConvo } from './convo.js';
+import { reportInstallEnded, reportReconnected } from './convo.js';
 import {
   imageRepository,
   isValidOciRef,
@@ -273,7 +273,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     );
     if (terminal && !TERMINAL.has(cur.status)) {
       const ended = row(id);
-      if (ended) notifyConvo(rt, (c) => c.installEnded(toSession(ended)));
+      if (ended) reportInstallEnded(rt, toSession(ended));
     }
   };
 
@@ -293,9 +293,11 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (work.has(s.id)) continue;
       if (!TERMINAL.has(s.status)) {
         // Nobody finished it in a day: the Convo prompt waiting on it stops waiting.
-        notifyConvo(rt, (c) =>
-          c.installEnded({ ...toSession(s), status: 'cancelled', error: 'The setup expired before it was finished.' }),
-        );
+        reportInstallEnded(rt, {
+          ...toSession(s),
+          status: 'cancelled',
+          error: 'The setup expired before it was finished.',
+        });
       }
       clearWake(s.id);
       try {
@@ -751,7 +753,9 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       };
       await rt.vault.put(conn.vault_ref!, next as unknown as Record<string, unknown>);
       rt.repo.patchState(conn.id, { config: { ...(rt.repo.state(conn.id)?.config ?? {}), ...st.answers } });
-      // authOk first: it clears the sign-in card and audits while the status is still needs_auth.
+      // authOk first: it clears the sign-in card and audits while the status is still needs_auth
+      // (and reports the connection as reconnected; a reconnect of a working one is reported below).
+      const wasNeedsAuth = conn.status === 'needs_auth';
       await rt.authOk(conn.id);
       rt.repo.setStatus(conn.id, 'ok', 0);
       await rt.foreground.restart(conn.id);
@@ -761,6 +765,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         log.warn('tool discovery after reconnect failed', { connection: conn.id, err: String(err) });
       }
       rt.repo.audit('user', 'app.reconnect', conn.id, { app_id: appId });
+      if (!wasNeedsAuth) reportReconnected(rt, { appId, connectionId: conn.id });
       rt.supervisor.ensure(conn.id);
       await done(id, st);
       return;

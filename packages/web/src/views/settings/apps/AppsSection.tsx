@@ -1,4 +1,4 @@
-import type { App, CatalogEntry, Connection, GlobalPermission } from '@opentruffle/shared';
+import type { App, CatalogEntry, Connection, DataSource, GlobalPermission } from '@opentruffle/shared';
 import { ArrowsClockwise, ArrowUp, Eraser, MagnifyingGlass, PencilSimple, Plus, Trash } from '@phosphor-icons/react';
 import { type UseQueryResult, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
@@ -8,7 +8,6 @@ import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
 import { api, isApiError } from '../../../lib/api';
 import { useEvent } from '../../../lib/events';
-import { type DataSource, DataSources, EXTRA, PurgeResult } from '../../../lib/extras';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk, useAirgap } from '../data';
 import { reconnectRequest, withoutReconnect } from '../deep-link';
@@ -54,7 +53,7 @@ export function useDataSources() {
     queryKey: sk.dataSources,
     queryFn: ({ signal }) =>
       api
-        .extra(EXTRA.dataSources, DataSources, { signal })
+        .call('GET /apps/data', { signal })
         .then((r) => r.sources)
         .catch((e: unknown) => {
           if (isApiError(e, 404)) return null;
@@ -241,7 +240,7 @@ function InstalledApp({
                     : 'Container'}
               {app.enabled ? '' : ' · Disabled'}
             </p>
-            {isUnofficial(app.manifest.categories) ? <UnofficialBadge /> : null}
+            {isUnofficial(app) ? <UnofficialBadge /> : null}
             {airgap && app.source === 'remote_mcp' ? <Badge tone="muted">Off while air-gap is on</Badge> : null}
           </div>
         </div>
@@ -388,7 +387,7 @@ function CatalogList({
                   <div className="min-w-0 flex-1">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className="truncate text-[14.5px] font-medium text-ink">{entry.name}</span>
-                      {isUnofficial(entry.categories) ? <UnofficialBadge /> : null}
+                      {isUnofficial(entry) ? <UnofficialBadge /> : null}
                     </div>
                     <div className="line-clamp-2 text-[12.5px] text-ink-3">{entry.description}</div>
                   </div>
@@ -569,7 +568,9 @@ function ForgetDialog({ target, onClose }: { target: Forget | null; onClose: () 
   const qc = useQueryClient();
   const forget = useMutation({
     mutationFn: (t: Forget) =>
-      api.extra(t.kind === 'connection' ? EXTRA.connectionData(t.id) : EXTRA.appData(t.id), PurgeResult),
+      t.kind === 'connection'
+        ? api.call('DELETE /connections/:id/data', { params: { id: t.id } })
+        : api.call('DELETE /apps/:id/data', { params: { id: t.id } }),
     onSuccess: (r, t) => {
       toast.success(r.deleted ? `Deleted ${itemsLabel(r.deleted)}` : 'Deleted', {
         body: `What ${t.name} brought in is gone from the box, with its Bulletin posts and Home cards. ${MEMORY_STAYS}`,
@@ -694,7 +695,10 @@ export function AppsSection() {
   }, [focusId, apps.data]);
 
   useEvent('app.installed', () => void qc.invalidateQueries({ queryKey: ['apps'] }));
+  useEvent('app.updated', () => void qc.invalidateQueries({ queryKey: ['apps'] }));
   useEvent('app.needs_auth', (e) => void qc.invalidateQueries({ queryKey: sk.connections(e.payload.app_id) }));
+  useEvent('app.reconnected', (e) => void qc.invalidateQueries({ queryKey: sk.connections(e.payload.app_id) }));
+  useEvent('app.install_ended', (e) => void qc.invalidateQueries({ queryKey: sk.connections(e.payload.app_id) }));
 
   const g: GlobalPermission = global.data?.permission ?? 'read_only';
   return (

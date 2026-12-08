@@ -128,7 +128,8 @@ export interface CoreOptions {
   podman?: boolean;
   /**
    * The OAuth client ID metadata document URL (A6). Default: OT_OAUTH_CLIENT_METADATA_URL, else
-   * derived from `server.public_url` when authorization servers can reach it; `null` turns it off.
+   * `server.oauth_client_metadata`, else derived from `server.public_url` when authorization
+   * servers can reach it; `null` turns it off.
    */
   clientMetadataUrl?: string | null;
   mapRunner?: mapPkg.MapOptions['runner'];
@@ -381,7 +382,7 @@ export function createCore(o: CoreOptions): Core {
     clientMetadataUrl:
       o.clientMetadataUrl !== undefined
         ? o.clientMetadataUrl
-        : appsPkg.resolveClientMetadataUrl(config.server.public_url, process.env),
+        : appsPkg.resolveClientMetadataUrl(config.server.public_url, process.env, config.server.oauth_client_metadata),
     ...(podmanSocket && o.podman !== false ? { podmanSocket } : {}),
     ...(o.podman === false ? { podmanRunner: null } : {}),
     ...(o.appsProcessRunner ? { processRunner: o.appsProcessRunner } : {}),
@@ -498,6 +499,7 @@ export function createCore(o: CoreOptions): Core {
     supervisor,
     dream: () => dream,
     longContextActive: () => longEngine.active() !== null,
+    longContext: () => agent.longJobs.engineState(),
     version,
     startedAt,
     ...o.system,

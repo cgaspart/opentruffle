@@ -44,9 +44,10 @@ interface Spec {
   ageDays: number;
   itemId?: string;
   thumb?: string;
+  mime?: string;
 }
 
-/** A video attachment in the world (its HEAD answers `video/mp4`). */
+/** A video attachment in the world (`mime` says `video/mp4`; so does its HEAD, for older clients). */
 export const MOCK_VIDEO_SHA = 'f'.repeat(64);
 /** The saved images of the world's mood board. */
 export const MOCK_BOARD_IMAGES = ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64)];
@@ -134,21 +135,22 @@ export function mapWorld(now: number, o: { empty?: boolean; epoch?: number; rich
       { id: 's2', type: 'image', title: 'Lighting test, softbox', ageDays: 8 },
       { id: 's3', type: 'context_thread', title: 'Email: gate code for the studio', ageDays: 6 },
     ],
-    // Rich items: a table document with tags, a video, a mood board.
+    // Rich items: a table with tags, a video, a mood board.
     fall: [
-      { id: 'f1', type: 'document', title: 'Shot list, fall lookbook', preview: SHOT_LIST, ageDays: 10 },
+      { id: 'f1', type: 'table', title: 'Shot list, fall lookbook', preview: SHOT_LIST, ageDays: 10 },
       {
         id: 'f2',
-        type: 'attachment',
+        type: 'video',
         title: 'Lighthouse walk.mp4',
         preview: 'Video (0:42): a windy walk up to a white lighthouse. Speech: “Keep the coat moving.”',
         ageDays: 11,
         itemId: MOCK_VIDEO_SHA,
         thumb: MOCK_VIDEO_SHA,
+        mime: 'video/mp4',
       },
       {
         id: 'mb:board-fall',
-        type: 'image',
+        type: 'moodboard',
         title: 'Autumn coats mood board',
         preview: 'Mood board · 4 images · autumn coats',
         ageDays: 12,
@@ -175,6 +177,7 @@ export function mapWorld(now: number, o: { empty?: boolean; epoch?: number; rich
         title: s.title,
         preview: s.preview ?? null,
         thumb_id: s.thumb ?? null,
+        mime: s.mime ?? null,
         occurred_at: now - s.ageDays * DAY,
         x: c.x + Math.cos(angle) * r,
         y: c.y + Math.sin(angle) * r,
@@ -455,7 +458,7 @@ export class MapMockBackend extends MockBackend {
     if (api === '/map/moodboards' && method === 'POST') {
       const query = typeof body.query === 'string' ? body.query.trim() : '';
       if (!query) return this.err(res, 400, 'invalid_request', 'Say what the mood board is about.');
-      const images = this.matches(query, 'all').filter((it) => it.item_type === 'image' && !it.id.startsWith('mb:'));
+      const images = this.matches(query, 'all').filter((it) => it.item_type === 'image');
       if (images.length < 2) {
         return this.err(
           res,

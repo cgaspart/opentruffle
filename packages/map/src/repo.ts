@@ -21,6 +21,8 @@ interface ItemDbRow {
   cluster_path: string | null;
   now_cluster_path: string | null;
   epoch: number;
+  /** The backing attachment's media type (ITEM_COLS subquery). */
+  mime?: string | null;
 }
 
 interface ClusterDbRow {
@@ -121,6 +123,7 @@ const toItem = (r: ItemDbRow, view: MapView): MapItem => ({
   z: r.z,
   cluster_path: view === 'now' ? r.now_cluster_path : r.cluster_path,
   epoch: r.epoch,
+  mime: r.mime ?? null,
 });
 
 const toCluster = (r: ClusterDbRow): StoredCluster => ({
@@ -154,8 +157,10 @@ export const publicCluster = (c: StoredCluster): MapCluster => ({
   epoch: c.epoch,
 });
 
+/** Item columns plus the backing attachment's mime (null for items that are not attachments). */
 const ITEM_COLS =
-  'id, item_type, item_id, title, preview, thumb_id, occurred_at, x, y, z, cluster_path, now_cluster_path, epoch';
+  'id, item_type, item_id, title, preview, thumb_id, occurred_at, x, y, z, cluster_path, now_cluster_path, epoch, ' +
+  '(SELECT a.mime FROM attachments a WHERE a.id = map_items.item_id) AS mime';
 
 export interface Repo {
   state(view: MapView): MapState | null;

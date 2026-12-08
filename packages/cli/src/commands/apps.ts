@@ -3,7 +3,6 @@ import type { AppManifestParsed, InstallRequest, PermissionLevel, ScheduleSpec }
 import { type Args, bool, type Command, intOption, list, requirePositional, str } from '../command.js';
 import type { Ctx } from '../context.js';
 import { ApiCallError, CliError, EXIT, UsageError } from '../exit.js';
-import { DataSources, EXTRA, PurgeResult } from '../extras.js';
 import type { ApiClient } from '../http/client.js';
 import { formatBytes, formatTime, table, truncate } from '../output.js';
 import { packAppDir } from '../tar-pack.js';
@@ -63,7 +62,10 @@ async function forget(ctx: Ctx, a: Args, kind: 'connection' | 'app'): Promise<nu
   const what = kind === 'app' ? `everything ${id} brought in` : `everything connection ${id} brought in`;
   const question = `Delete ${what}, with its Bulletin posts and Home cards? It stays connected (if it still is); facts already learned from it stay in memory. [y/N] `;
   if (!(await confirmed(ctx, a, question))) return EXIT.error;
-  const r = await ctx.client().extra(kind === 'app' ? EXTRA.appData(id) : EXTRA.connectionData(id), PurgeResult);
+  const r =
+    kind === 'app'
+      ? await ctx.client().call('DELETE /apps/:id/data', { params: { id } })
+      : await ctx.client().call('DELETE /connections/:id/data', { params: { id } });
   if (ctx.json) ctx.printJson(r);
   else {
     ctx.out(`deleted ${r.deleted} item${r.deleted === 1 ? '' : 's'} from ${id}`);
@@ -521,7 +523,7 @@ Examples:
       summary: 'what each app and connection brought in, removed ones included',
       maxPositionals: 0,
       async run(ctx) {
-        const { sources } = await ctx.client().extra(EXTRA.dataSources, DataSources);
+        const { sources } = await ctx.client().call('GET /apps/data');
         if (ctx.json) ctx.printJson({ sources });
         else if (!sources.length) ctx.out('no app has brought anything in');
         else

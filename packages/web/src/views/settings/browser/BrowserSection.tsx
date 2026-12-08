@@ -1,10 +1,11 @@
+import type { ProfileAccess } from '@opentruffle/shared';
 import { ArrowSquareOut, Globe, Plus, SignIn, Trash, X } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { type FormEvent, useState } from 'react';
 import { Button, buttonClass } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
-import { browserSignInUrl, extraCall, type ProfileAccess } from '../../../lib/extra-api';
+import { api, browserSignInUrl } from '../../../lib/api';
 import { errorMessage, toast } from '../../../lib/toast';
 import { Badge, ConfirmDialog, EmptyState, inputClass, Loaded, Panel, SectionHeader, useDialogState } from '../ui';
 import { normaliseSiteInput, profileForSite, signInStartUrl, validProfileName } from './model';
@@ -15,7 +16,7 @@ function useProfiles() {
   return useQuery({
     queryKey: KEY,
     queryFn: async ({ signal }) => {
-      const r = await extraCall('browserProfiles', { signal });
+      const r = await api.call('GET /browser/profiles', { signal });
       // Profiles with browser data but no grants entry yet browse anonymously.
       const byName = new Map(r.access.map((a) => [a.profile, a]));
       for (const p of r.profiles) {
@@ -34,7 +35,7 @@ function openSignIn(profile: string, url?: string) {
 function SiteChip({ profile, site }: { profile: string; site: string }) {
   const qc = useQueryClient();
   const revoke = useMutation({
-    mutationFn: () => extraCall('revokeSite', { args: [profile, site] }),
+    mutationFn: () => api.call('DELETE /browser/profiles/:profile/sites/:site', { params: { profile, site } }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: KEY }),
     onError: (e) => toast.error('Not changed', { body: errorMessage(e) }),
   });
@@ -63,7 +64,8 @@ function AllowSiteForm({ profile }: { profile: string }) {
   const [value, setValue] = useState('');
   const [error, setError] = useState<string | null>(null);
   const grant = useMutation({
-    mutationFn: (site: string) => extraCall('grantSite', { args: [profile], body: { site } }),
+    mutationFn: (site: string) =>
+      api.call('PUT /browser/profiles/:profile/sites', { params: { profile }, body: { site } }),
     onSuccess: (r) => {
       setValue('');
       void qc.invalidateQueries({ queryKey: KEY });
@@ -158,7 +160,8 @@ function NewSignIn() {
     mutationFn: async () => {
       if (!normal) throw new Error('Enter the site to sign in to, e.g. amctheatres.com');
       if (!validProfileName(name)) throw new Error('Profile names use a–z, 0–9, - and _');
-      if (allow) await extraCall('grantSite', { args: [name], body: { site: normal } });
+      if (allow)
+        await api.call('PUT /browser/profiles/:profile/sites', { params: { profile: name }, body: { site: normal } });
       return { name, url: `https://${normal}/` };
     },
     onSuccess: (r) => {
@@ -238,7 +241,7 @@ export function BrowserSection() {
   const profiles = useProfiles();
   const [deleting, showDelete, hideDelete] = useDialogState<string>();
   const remove = useMutation({
-    mutationFn: (profile: string) => extraCall('deleteBrowserProfile', { args: [profile] }),
+    mutationFn: (profile: string) => api.call('DELETE /browser/profiles/:profile', { params: { profile } }),
     onSuccess: (_r, profile) => {
       toast.success(`${profile} deleted`);
       void qc.invalidateQueries({ queryKey: KEY });

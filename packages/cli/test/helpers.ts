@@ -42,7 +42,11 @@ export interface FakeCoreOptions {
   handlers?: Partial<Record<RouteKey, Handler>>;
   /** Bearer key accepted for authenticated routes (default `test-key`). */
   apiKey?: string;
-  /** Requests outside the route table (/v1, /mcp, server extras under /api): return true when handled. */
+  /**
+   * Raw handling for requests outside the route table (/v1, /mcp) and for table routes without a
+   * typed handler: return true when handled. Unhandled requests get the server's generic
+   * "no route for" 404, like a core that does not mount the route.
+   */
   extra?: (req: IncomingMessage, res: ServerResponse, body: Buffer) => boolean | Promise<boolean>;
   /** Listen on a unix socket instead of TCP. */
   socketPath?: string;
@@ -105,8 +109,12 @@ export async function startFakeCore(o: FakeCoreOptions = {}): Promise<FakeCore> 
       }
       const hit = compiled.find((c) => c.method === req.method && c.re.test(url.pathname));
       if (!hit) {
-        // Package routes outside the shared table (e.g. POST /api/apps/update) go to `extra`.
         if (o.extra && (await o.extra(req, res, rawBody))) return;
+        return apiError(res, 404, 'not_found', `no route for ${req.method} ${url.pathname}`);
+      }
+      if (!o.handlers?.[hit.key] && o.extra) {
+        // No typed handler: the raw hook may answer (an older core's shapes, odd statuses).
+        if (await o.extra(req, res, rawBody)) return;
         return apiError(res, 404, 'not_found', `no route for ${req.method} ${url.pathname}`);
       }
       const route = routes[hit.key] as (typeof routes)[RouteKey] & {
@@ -140,7 +148,15 @@ export async function startFakeCore(o: FakeCoreOptions = {}): Promise<FakeCore> 
       const fr: FakeRequest = { key: hit.key, params, query: url.searchParams, body, rawBody, headers: req.headers };
       calls.push(fr);
       const handler = o.handlers?.[hit.key];
-      if (!handler) return apiError(res, 404, 'not_found', `${hit.key} is not implemented by this fake`);
+      if (!handler) {
+        // Like a core that does not mount the route (the server's generic 404).
+        return apiError(
+          res,
+          404,
+          'not_found',
+          `no route for ${req.method} ${url.pathname} (${hit.key} is not implemented by this fake)`,
+        );
+      }
       const out = await handler(fr);
       if ('sse' in out) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });

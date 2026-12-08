@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { candidateTitles, moodboardAsItem, moodboardIdOf } from '../../src/views/map/create.ts';
 import { openTarget } from '../../src/views/map/links.ts';
 import {
-  isVideoName,
+  isMoodboardItem,
   parsePreviewTable,
   previewLine,
   richKind,
@@ -126,27 +126,26 @@ describe('rich items', () => {
     expect(tagTone('Hero')).toBe(tagTone(' hero '));
   });
 
-  it('tells mood boards, tables and videos apart', () => {
-    expect(richKind(item({ id: 'mb:b1', item_type: 'image' }))).toBe('moodboard');
-    expect(richKind(item({ id: 'att:1', item_type: 'document', preview: SHOT_LIST }))).toBe('table');
-    expect(richKind(item({ id: 'att:2', item_type: 'attachment', title: 'Lighthouse.MOV' }))).toBe('video');
-    expect(richKind(item({ id: 'att:3', item_type: 'attachment', title: 'Video' }))).toBe('video');
-    expect(
-      richKind(item({ id: 'att:4', item_type: 'attachment', title: 'clip', preview: 'Video (1:02:03): waves' })),
-    ).toBe('video');
-    expect(richKind(item({ id: 'att:5', item_type: 'attachment', title: 'x', preview: 'Video with speech.' }))).toBe(
-      'video',
-    );
-    expect(richKind(item({ id: 'att:6', item_type: 'attachment', title: 'Videos of 2024.pdf' }))).toBeNull();
+  it('tells mood boards, tables and videos apart by their item type', () => {
+    expect(richKind(item({ id: 'mb:b1', item_type: 'moodboard' }))).toBe('moodboard');
+    expect(isMoodboardItem({ item_type: 'moodboard' })).toBe(true);
+    expect(isMoodboardItem({ item_type: 'image' })).toBe(false);
+    expect(richKind(item({ id: 'att:1', item_type: 'table', preview: SHOT_LIST }))).toBe('table');
+    // A table whose preview is not a Markdown table gets the plain card (labelled by its type).
+    expect(richKind(item({ id: 'att:7', item_type: 'table', preview: 'Rows of numbers' }))).toBeNull();
+    expect(richKind(item({ id: 'att:2', item_type: 'video', title: 'Lighthouse.MOV' }))).toBe('video');
+    // Older types are what they say: a document with a table preview is no table card.
+    expect(richKind(item({ id: 'att:3', item_type: 'document', preview: SHOT_LIST }))).toBeNull();
+    expect(richKind(item({ id: 'att:6', item_type: 'attachment', title: 'clip.mp4' }))).toBeNull();
     expect(richKind(item({ id: 'p1', item_type: 'image', title: 'Hero shot' }))).toBeNull();
-    expect(isVideoName('a.webm')).toBe(true);
     expect(richLabel('moodboard')).toBe('Mood board');
     expect(richLabel(null)).toBeNull();
   });
 
   it('a mood board is not a file to open, and peeks from its own record', () => {
-    expect(openTarget({ id: 'mb:b1', item_type: 'image', item_id: 'b1' })).toBeNull();
+    expect(openTarget({ id: 'mb:b1', item_type: 'moodboard', item_id: 'b1' })).toBeNull();
     expect(openTarget({ id: 'att:1', item_type: 'image', item_id: 'a'.repeat(64) })).toMatchObject({ kind: 'href' });
+    expect(openTarget({ id: 'att:2', item_type: 'video', item_id: 'b'.repeat(64) })).toMatchObject({ kind: 'href' });
     expect(moodboardIdOf('mb:b1')).toBe('b1');
     expect(moodboardIdOf('att:1')).toBeNull();
     expect(moodboardIdOf('mb:')).toBeNull();
@@ -164,8 +163,9 @@ describe('rich items', () => {
     });
     expect(it).toMatchObject({
       id: 'mb:b1',
-      item_type: 'image',
+      item_type: 'moodboard',
       item_id: 'b1',
+      mime: null,
       thumb_id: 'a'.repeat(64),
       preview: 'Mood board · 2 images · autumn coats',
       x: null,

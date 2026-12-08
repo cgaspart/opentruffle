@@ -9,8 +9,15 @@ import {
   type SqlDb,
   THREAD_IDS,
   type ToolResult,
+  USER_ACTION_KEY,
+  type UserActionData,
+  UserActionRequest,
+  type UserActionRequestParsed,
+  type UserActionState,
+  type UserActionsPort,
+  type UserActionType,
+  userActionRequestOf,
 } from '@opentruffle/shared';
-import { z } from 'zod';
 import type { NodeStore } from './nodes.js';
 import type { ThreadStore } from './threads.js';
 
@@ -18,57 +25,24 @@ import type { ThreadStore } from './threads.js';
 // Pending user actions in Convo (§1.2 C5, Truffle: "setup, OAuth and action nodes set
 // pending_user_response; it tells you in Convo when an app needs sign-in").
 //
-// Contract gap: shared NodeKind has no `setup`/`oauth` kind and ActionNodeData has no field for
-// what the user has to do. A prompt is therefore an `action` node (role `event`) whose data carries
-// a `user_action` object, with `pending_user_response` set until it is resolved. Tools request one
-// by returning `data.user_action` (apps' `app_install` and app tools whose connection needs a new
-// sign-in); apps reports how install sessions end through the composition root (AppsConvoPort).
+// Contract: @opentruffle/shared convo.ts (USER_ACTION_KEY, UserActionRequest, UserActionData). A
+// prompt is an `action` node (role `event`) whose data carries `user_action`, with
+// `pending_user_response` set until it is resolved. Tools request one by returning
+// `data.user_action` (apps' `app_install` and app tools whose connection needs a new sign-in);
+// apps reports how install sessions end through the shared UserActionsPort (AppsDeps.convo).
 // ---------------------------------------------------------------------------
 
-/** Key of the request on a tool result's `data` and on the action node's `data`. */
-export const USER_ACTION_KEY = 'user_action';
-
-/** `setup`: an app install waits for the user (form, files, welcome); `oauth`: a sign-in. */
-export const UserActionType = z.enum(['setup', 'oauth']);
-export type UserActionType = z.infer<typeof UserActionType>;
-
-export const UserActionRequest = z.object({
-  type: UserActionType,
-  app_id: z.string().min(1),
-  app_name: z.string().min(1),
-  /** The connection being set up or signed in again. */
-  connection_id: z.string().min(1).nullable().default(null),
-  /** The install session waiting for the user (`GET /apps/install/:session`); null for a sign-in. */
-  install_session_id: z.string().min(1).nullable().default(null),
-  /** InstallPrompt type the session waits on (form, oauth, device_code, browser_login, files). */
-  prompt_type: z.string().nullable().default(null),
-  /** What `app_install` was asked to install, so the PWA can start over after the session expired. */
-  source: z.string().min(1).optional(),
-  title: z.string().min(1).max(200),
-  detail: z.string().max(2000).optional(),
-});
-export type UserActionRequest = z.input<typeof UserActionRequest>;
-export type UserActionRequestParsed = z.infer<typeof UserActionRequest>;
-
-export const UserActionState = z.enum(['pending', 'done', 'cancelled', 'error', 'superseded']);
-export type UserActionState = z.infer<typeof UserActionState>;
-
-/** `data.user_action` as stored on the node. */
-export const UserActionData = UserActionRequest.extend({
-  state: UserActionState,
-  resolved_at: z.number().int().optional(),
-  error: z.string().optional(),
-});
-export type UserActionData = z.infer<typeof UserActionData>;
+export {
+  USER_ACTION_KEY,
+  UserActionData,
+  UserActionRequest,
+  type UserActionRequestParsed,
+  UserActionState,
+  UserActionType,
+} from '@opentruffle/shared';
 
 /** The request a tool result carries, or null (absent or malformed). */
-export function userActionOf(data: unknown): UserActionRequestParsed | null {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
-  const raw = (data as Record<string, unknown>)[USER_ACTION_KEY];
-  if (raw === undefined) return null;
-  const p = UserActionRequest.safeParse(raw);
-  return p.success ? p.data : null;
-}
+export const userActionOf = userActionRequestOf;
 
 /** Status line shown on the chip while the prompt waits. */
 export function waitingText(r: Pick<UserActionRequestParsed, 'type' | 'app_name' | 'detail'>): string {
@@ -116,7 +90,7 @@ export interface UserActionOutcome {
  * root (`installEnded`, `needsSignIn`, `signedIn`, `removed`), so a prompt stops waiting whether the user
  * finishes it inline, in Settings → Apps or from the Home sign-in card.
  */
-export class UserActions {
+export class UserActions implements UserActionsPort {
   private readonly calls = new AsyncLocalStorage<CallScope | undefined>();
 
   constructor(private readonly d: { db: SqlDb; nodes: NodeStore; threads: ThreadStore; clock: Clock; log: Logger }) {}

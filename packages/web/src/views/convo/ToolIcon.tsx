@@ -45,8 +45,8 @@ import {
 } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { api } from '../../lib/api';
 import { useEvent } from '../../lib/events';
-import { extraCall } from '../../lib/extra-api';
 import { type ToolIconSpec, toolIconFor } from './tool-icons';
 
 /**
@@ -110,11 +110,12 @@ export function useToolIcons(): Record<string, string> | undefined {
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ['tools', 'icons'],
-    queryFn: ({ signal }) => extraCall('toolIcons', { signal }).then((r) => r.icons),
+    queryFn: ({ signal }) => api.call('GET /tools/icons', { signal }).then((r) => r.icons),
     staleTime: 5 * 60_000,
     retry: false,
   });
   useEvent('app.installed', () => void qc.invalidateQueries({ queryKey: ['tools', 'icons'] }));
+  useEvent('app.updated', () => void qc.invalidateQueries({ queryKey: ['tools', 'icons'] }));
   return q.data;
 }
 

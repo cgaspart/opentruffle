@@ -8,6 +8,7 @@ import {
   type CreateBrowser,
   DATA_SUBDIRS,
   type EventBus,
+  routes,
   type ToolProvider,
 } from '@opentruffle/shared';
 import { Hono } from 'hono';
@@ -183,11 +184,9 @@ const apiError = (code: string, message: string): ApiError => ({ error: { code, 
 
 /**
  * The noVNC sign-in routes (`GET /browser/vnc` is listed under the server in api.ts; the server
- * mounts these) plus profile management (Settings → Browser; not in the api.ts contract yet):
- *   GET    /browser/profiles                     {profiles: string[], access: ProfileAccess[]}
- *   DELETE /browser/profiles/:profile            {ok: true}
- *   PUT    /browser/profiles/:profile/sites      {site} → {access: ProfileAccess}
- *   DELETE /browser/profiles/:profile/sites/:site        → {access: ProfileAccess}
+ * mounts these) plus profile management (Settings → Browser; shared route table, owner browser):
+ * `GET /browser/profiles`, `DELETE /browser/profiles/:profile`,
+ * `PUT /browser/profiles/:profile/sites` and `DELETE /browser/profiles/:profile/sites/:site`.
  * The VNC WebSocket is not a Hono route: wire `createVncUpgradeHandler` on the HTTP server.
  */
 export function http(deps: BrowserModuleDeps): Hono {
@@ -209,8 +208,10 @@ export function http(deps: BrowserModuleDeps): Hono {
       },
     }),
   );
-  app.get('/browser/profiles', (c) => c.json({ profiles: browser.profiles(), access: browser.profileAccess() }));
-  app.put('/browser/profiles/:profile/sites', async (c) => {
+  app.get(routes['GET /browser/profiles'].path, (c) =>
+    c.json({ profiles: browser.profiles(), access: browser.profileAccess() }),
+  );
+  app.put(routes['PUT /browser/profiles/:profile/sites'].path, async (c) => {
     const profile = c.req.param('profile');
     if (!PROFILE_RE.test(profile)) return c.json(apiError('invalid_profile', 'invalid profile'), 400);
     let body: unknown;
@@ -219,12 +220,12 @@ export function http(deps: BrowserModuleDeps): Hono {
     } catch {
       return c.json(apiError('invalid_json', 'request body must be JSON'), 400);
     }
-    const raw = (body as { site?: unknown } | null)?.site;
-    const site = typeof raw === 'string' && raw.length <= 2048 ? normaliseSite(raw) : null;
+    const parsed = routes['PUT /browser/profiles/:profile/sites'].body.safeParse(body);
+    const site = parsed.success ? normaliseSite(parsed.data.site) : null;
     if (!site) return c.json(apiError('invalid_site', 'site must be a host name such as amctheatres.com'), 400);
     return c.json({ access: browser.grants.grant(profile, site) });
   });
-  app.delete('/browser/profiles/:profile/sites/:site', (c) => {
+  app.delete(routes['DELETE /browser/profiles/:profile/sites/:site'].path, (c) => {
     const profile = c.req.param('profile');
     if (!PROFILE_RE.test(profile)) return c.json(apiError('invalid_profile', 'invalid profile'), 400);
     if (!browser.grants.revoke(profile, c.req.param('site'))) {
@@ -232,7 +233,7 @@ export function http(deps: BrowserModuleDeps): Hono {
     }
     return c.json({ access: browser.grants.access(profile) });
   });
-  app.delete('/browser/profiles/:profile', async (c) => {
+  app.delete(routes['DELETE /browser/profiles/:profile'].path, async (c) => {
     const profile = c.req.param('profile');
     if (!PROFILE_RE.test(profile)) return c.json(apiError('invalid_profile', 'invalid profile'), 400);
     if (!(await browser.deleteProfile(profile))) return c.json(apiError('not_found', 'no such profile'), 404);

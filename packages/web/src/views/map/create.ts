@@ -1,81 +1,28 @@
-import type { MapItem, MapProjectRequest } from '@opentruffle/shared';
+import type { MapItem, MapProjectRequest, Moodboard, MoodboardCreate } from '@opentruffle/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { z } from 'zod';
-import { ApiRequestError, api, errorFrom } from '../../lib/api';
+import { ApiRequestError, api } from '../../lib/api';
 import { homeKeys } from '../home/data';
 import { mapKeys } from './data';
 
 /**
  * M8 from the Map: start a project (`POST /map/projects`, then the confirmation card's File action
- * `POST /home/cards/:id/action`) and mood boards. The mood board routes are the map module's own
- * (`/map/moodboards`), which the shared route table does not list yet, so their schemas mirror
- * `packages/map/src/moodboards.ts` here.
+ * `POST /home/cards/:id/action`) and mood boards (`/map/moodboards`).
  */
 
-export const Moodboard = z.object({
-  id: z.string(),
-  item_id: z.string(),
-  title: z.string(),
-  query: z.string().nullable(),
-  attachment_ids: z.array(z.string()),
-  layout: z.enum(['grid', 'collage']),
-  project_entity_id: z.string().nullable(),
-  card_id: z.string().nullable(),
-  created_at: z.number(),
-  updated_at: z.number(),
-});
-export type Moodboard = z.infer<typeof Moodboard>;
-
-export interface MoodboardRequest {
-  query?: string;
-  title?: string;
-  project?: string;
-  attachment_ids?: string[];
-  layout?: 'grid' | 'collage';
-}
+export type { Moodboard } from '@opentruffle/shared';
+export type MoodboardRequest = MoodboardCreate;
 
 export const moodboardKeys = {
   one: (id: string) => ['map', 'moodboard', id] as const,
 };
-
-async function moodboardCall<T>(
-  method: 'GET' | 'POST' | 'DELETE',
-  path: string,
-  schema: z.ZodType<T>,
-  o: { body?: unknown; signal?: AbortSignal } = {},
-): Promise<T> {
-  let res: Response;
-  try {
-    res = await fetch(api.url(path), {
-      method,
-      credentials: 'same-origin',
-      headers: {
-        accept: 'application/json',
-        ...(o.body !== undefined ? { 'content-type': 'application/json' } : {}),
-      },
-      ...(o.body !== undefined ? { body: JSON.stringify(o.body) } : {}),
-      ...(o.signal ? { signal: o.signal } : {}),
-    });
-  } catch (e) {
-    if ((e as Error)?.name === 'AbortError') throw e;
-    throw new ApiRequestError(0, 'network', 'Could not reach your box. Check the connection and try again.');
-  }
-  if (!res.ok) throw await errorFrom(res);
-  const r = schema.safeParse(await res.json());
-  if (!r.success) throw new ApiRequestError(0, 'bad_response', `Unexpected response from ${method} ${path}`);
-  return r.data;
-}
-
-const BoardResponse = z.object({ moodboard: Moodboard });
 
 /** One mood board (its images for the collage). Null id: nothing to load. */
 export function useMoodboard(id: string | null) {
   return useQuery({
     queryKey: moodboardKeys.one(id ?? ''),
     queryFn: ({ signal }) =>
-      moodboardCall('GET', `/map/moodboards/${encodeURIComponent(id!)}`, BoardResponse, { signal }).then(
-        (r) => r.moodboard,
-      ),
+      api.call('GET /map/moodboards/:id', { params: { id: id! }, signal }).then((r) => r.moodboard),
     enabled: id !== null,
     staleTime: 60_000,
     retry: (n, e) => !(e instanceof ApiRequestError && e.status === 404) && n < 2,
@@ -85,8 +32,7 @@ export function useMoodboard(id: string | null) {
 export function useCreateMoodboard() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: MoodboardRequest) =>
-      moodboardCall('POST', '/map/moodboards', BoardResponse.extend({ created: z.boolean() }), { body }),
+    mutationFn: (body: MoodboardRequest) => api.call('POST /map/moodboards', { body }),
     onSuccess: (r) => {
       qc.setQueryData(moodboardKeys.one(r.moodboard.id), r.moodboard);
       void qc.invalidateQueries({ queryKey: homeKeys.cards });
@@ -97,8 +43,7 @@ export function useCreateMoodboard() {
 export function useDeleteMoodboard() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) =>
-      moodboardCall('DELETE', `/map/moodboards/${encodeURIComponent(id)}`, z.object({ ok: z.boolean() })),
+    mutationFn: (id: string) => api.call('DELETE /map/moodboards/:id', { params: { id } }),
     onSuccess: (_r, id) => {
       qc.removeQueries({ queryKey: moodboardKeys.one(id) });
       void qc.invalidateQueries({ queryKey: mapKeys.root });
@@ -168,7 +113,7 @@ export function moodboardAsItem(board: Moodboard): MapItem {
   const n = board.attachment_ids.length;
   return {
     id: board.item_id,
-    item_type: 'image',
+    item_type: 'moodboard',
     item_id: board.id,
     title: board.title,
     preview: `Mood board · ${n} image${n === 1 ? '' : 's'}${board.query ? ` · ${board.query}` : ''}`,
@@ -179,6 +124,7 @@ export function moodboardAsItem(board: Moodboard): MapItem {
     z: null,
     cluster_path: null,
     epoch: 0,
+    mime: null,
   };
 }
 

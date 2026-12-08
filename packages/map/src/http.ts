@@ -1,8 +1,7 @@
 /**
  * Map routes (§3.4 Map): the map of a view, cluster items with a breadcrumb, items by id, the
  * search panel, Ask-the-map, project creation and mood boards. Every request and response follows
- * the zod schemas in `@opentruffle/shared` (`routes`), except the mood board routes, which the
- * shared table does not have yet (their schemas live here and in tools.ts).
+ * the zod schemas in `@opentruffle/shared` (`routes`).
  */
 import { type ApiError, type MapResponse, type MapView, routes } from '@opentruffle/shared';
 import { type Context, Hono } from 'hono';
@@ -13,7 +12,6 @@ import type { Moodboards } from './moodboards.js';
 import type { Projects } from './projects.js';
 import type { QueryEngine } from './query.js';
 import { publicCluster, type Repo } from './repo.js';
-import { MoodboardCreateArgs } from './tools.js';
 
 export interface MapHttpDeps {
   ctx: MapContext;
@@ -173,10 +171,9 @@ export function createMapHttp(d: MapHttpDeps): Hono {
     );
   });
 
-  // ---- mood boards (M8) ---------------------------------------------------------------------
-  // Not in the shared route table (contract gap): the PWA's Map builds and shows boards here.
-  app.post(MOODBOARD_ROUTES.create, async (c) => {
-    const b = await readBody(c, MoodboardCreateArgs);
+  // ---- mood boards (M8): the PWA's Map builds and shows boards here ------------------------------
+  app.post(routes['POST /map/moodboards'].path, async (c) => {
+    const b = await readBody(c, routes['POST /map/moodboards'].body);
     if (!b.ok) return b.res;
     const r = await moodboards.build({
       ...(b.data.query?.trim() ? { query: b.data.query } : {}),
@@ -193,28 +190,22 @@ export function createMapHttp(d: MapHttpDeps): Hono {
     return c.json({ moodboard: r.board, created: r.created }, r.created ? 201 : 200);
   });
 
-  app.get(MOODBOARD_ROUTES.list, (c) => {
-    const limit = Number(c.req.query('limit') ?? 100);
-    return c.json({ moodboards: moodboards.list(Number.isFinite(limit) ? limit : 100) }, 200);
+  app.get(routes['GET /map/moodboards'].path, (c) => {
+    const q = readQuery(c, routes['GET /map/moodboards'].query);
+    if (!q.ok) return q.res;
+    return c.json({ moodboards: moodboards.list(q.data.limit ?? 100) }, 200);
   });
 
-  app.get(MOODBOARD_ROUTES.one, (c) => {
+  app.get(routes['GET /map/moodboards/:id'].path, (c) => {
     const board = moodboards.get(c.req.param('id'));
     if (!board) return fail(404, 'not_found', 'mood board not found');
     return c.json({ moodboard: board }, 200);
   });
 
-  app.delete(MOODBOARD_ROUTES.one, (c) => {
+  app.delete(routes['DELETE /map/moodboards/:id'].path, (c) => {
     if (!moodboards.remove(c.req.param('id'))) return fail(404, 'not_found', 'mood board not found');
     return c.json({ ok: true }, 200);
   });
 
   return app;
 }
-
-/** Mood board routes (under `/api`): create, list, read, delete. */
-export const MOODBOARD_ROUTES = {
-  create: '/map/moodboards',
-  list: '/map/moodboards',
-  one: '/map/moodboards/:id',
-} as const;

@@ -129,6 +129,8 @@ describe('Convo prompts from apps (C5)', () => {
         error: null,
       }),
     ]);
+    // Clients only hear about sessions that ended without finishing.
+    expect(h.events.filter((e) => e.type === 'app.install_ended')).toEqual([]);
   });
 
   it('reports a cancelled session once, and sessions that expire unfinished', async () => {
@@ -137,6 +139,15 @@ describe('Convo prompts from apps (C5)', () => {
     await m.installer.cancel(s.id);
     await m.installer.cancel(s.id);
     expect(rec.ended).toEqual([expect.objectContaining({ id: s.id, status: 'cancelled' })]);
+    expect(h.events.filter((e) => e.type === 'app.install_ended').map((e) => e.payload)).toEqual([
+      {
+        session_id: s.id,
+        app_id: 'dev.opentruffle.test.weather',
+        connection_id: s.connection_id,
+        status: 'cancelled',
+        error: rec.ended[0]!.error,
+      },
+    ]);
 
     const stale = await m.install({ source: 'dev.opentruffle.test.weather', label: 'Cabin' });
     await m.installer.settled(stale.id);
@@ -148,6 +159,13 @@ describe('Convo prompts from apps (C5)', () => {
     expect(rec.ended).toContainEqual(
       expect.objectContaining({
         id: stale.id,
+        status: 'cancelled',
+        error: 'The setup expired before it was finished.',
+      }),
+    );
+    expect(h.events.filter((e) => e.type === 'app.install_ended').map((e) => e.payload)).toContainEqual(
+      expect.objectContaining({
+        session_id: stale.id,
         status: 'cancelled',
         error: 'The setup expired before it was finished.',
       }),
@@ -220,10 +238,13 @@ describe('Convo prompts from apps (C5)', () => {
     await m.runtime.authOk(id);
     expect(m.repo.connection(id)!.status).toBe('ok');
     expect(rec.signedIn).toEqual([{ appId: 'dev.opentruffle.test.weather', connectionId: id }]);
+    const reconnected = () => h.events.filter((e) => e.type === 'app.reconnected').map((e) => e.payload);
+    expect(reconnected()).toEqual([{ app_id: 'dev.opentruffle.test.weather', connection_id: id }]);
     // A connection that was never paused reports nothing.
     await m.runtime.authFailed(id, 'blip');
     await m.runtime.authOk(id);
     expect(rec.signedIn).toHaveLength(1);
+    expect(reconnected()).toHaveLength(1);
   });
 
   it('reports removed connections and uninstalled apps', async () => {

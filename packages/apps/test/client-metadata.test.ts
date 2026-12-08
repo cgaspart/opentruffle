@@ -71,6 +71,20 @@ describe('clientMetadataUrlFor', () => {
       `https://box.example.com${CLIENT_METADATA_PATH}`,
     );
   });
+
+  it('reads server.oauth_client_metadata from config; the environment wins over it', () => {
+    const funnel = 'https://box.tail1234.ts.net/api/oauth/client-metadata.json';
+    expect(resolveClientMetadataUrl('https://box.example.com', {}, 'off')).toBeNull();
+    expect(resolveClientMetadataUrl('https://box.tail1234.ts.net', {}, 'on')).toBe(
+      `https://box.tail1234.ts.net${CLIENT_METADATA_PATH}`,
+    );
+    expect(resolveClientMetadataUrl('https://box.tail1234.ts.net', {}, funnel)).toBe(funnel);
+    expect(resolveClientMetadataUrl('https://box.tail1234.ts.net', {}, 'auto')).toBeNull();
+    expect(
+      resolveClientMetadataUrl('https://box.example.com', { OT_OAUTH_CLIENT_METADATA_URL: 'off' }, 'on'),
+    ).toBeNull();
+    expect(resolveClientMetadataUrl('https://box.example.com', { OT_OAUTH_CLIENT_METADATA_URL: '' }, 'off')).toBeNull();
+  });
 });
 
 describe('the apps module publishes the document from server.public_url', () => {

@@ -34,6 +34,9 @@ const ICONS: Record<MapItemType, Icon> = {
   entity: Tag,
   calendar_event: CalendarBlank,
   conversation: ChatsCircle,
+  moodboard: SquaresFour,
+  table: Table,
+  video: FilmStrip,
 };
 
 const RICH_ICONS: Record<Exclude<RichKind, null>, Icon> = {
@@ -59,7 +62,7 @@ export function ItemIcon({
 }
 
 /** The label of an item's kind ("Mood board", "Video", "Table", else its type). */
-export function itemLabel(item: Pick<MapItem, 'id' | 'item_type' | 'title' | 'preview'>): string {
+export function itemLabel(item: Pick<MapItem, 'item_type' | 'preview'>): string {
   return richLabel(richKind(item)) ?? ITEM_TYPE_LABEL[item.item_type];
 }
 

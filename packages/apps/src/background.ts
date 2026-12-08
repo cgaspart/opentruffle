@@ -20,7 +20,7 @@ import {
   connectionCtx,
   isRejectedRefresh,
 } from './connections.js';
-import { notifyConvo, signInRequest } from './convo.js';
+import { notifyConvo, reportReconnected, signInRequest } from './convo.js';
 import { McpAuthError } from './mcp-manager.js';
 import { LINE_OVERFLOW_MARKER } from './runners/exec.js';
 
@@ -150,7 +150,7 @@ export async function recordAuthOk(rt: AppsRuntime, connectionId: string): Promi
     const card = rt.deps.cards.active().find((c) => c.dedupe_key === signInCardKey(connectionId));
     if (card) rt.deps.cards.remove(card.id);
     // The Convo sign-in prompts reflect the connection's state like the card (C5, A5).
-    notifyConvo(rt, (c) => c.signedIn({ appId: conn.app_id, connectionId }));
+    reportReconnected(rt, { appId: conn.app_id, connectionId });
     rt.repo.audit('system', 'app.auth_restored', connectionId, { app_id: conn.app_id });
   }
 }

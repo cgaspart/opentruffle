@@ -288,6 +288,9 @@ export function fakeAgent(db: SqlDb, clock: FakeClock): FakeAgent {
       throw new Error('not used');
     },
     notePresence() {},
+    updateNode() {
+      throw new Error('not used');
+    },
     runTool(name, args, o = {}) {
       for (const p of agent.providers) {
         const t = p.tools({ threadKind: 'bulletin' }).find((x) => x.name === name);

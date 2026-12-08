@@ -37,7 +37,8 @@ const CardActionBase = {
  *   permission gate, trigger 'card'); `confirm` shows a confirmation first.
  * - `navigate`: handled by the PWA without a server call. `href` is an app-relative path such as
  *   `/convo?node=123` (approval node), `/api/browser/vnc?profile=x` (A5 sign-in), or
- *   `/settings/system#updates` (O6 "Update ready"), or an absolute https URL.
+ *   `/settings/system#updates` (O6 "Update ready"), `/?meeting=start&…` (meeting prep "Join to
+ *   take notes", built with `meetingStartHref` in system.ts), or an absolute https URL.
  */
 export const CardAction = z.discriminatedUnion('type', [
   z.object({

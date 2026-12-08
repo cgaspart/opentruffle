@@ -11,6 +11,7 @@ import {
   type ConnectionCtx,
   type ConnectionStatus,
   type ConnectionUpdate,
+  hasUnofficialCategory,
   type JSONSchema,
   type OAuthTokens,
   type PermissionLevel,
@@ -104,18 +105,22 @@ interface ConnectionRow {
   created_at: number;
 }
 
-const toApp = (r: AppRow): App => ({
-  id: r.id,
-  name: r.name,
-  version: r.version,
-  source: r.source,
-  manifest: AppManifest.parse(JSON.parse(r.manifest)),
-  image_digest: r.image_digest,
-  enabled: r.enabled === 1,
-  installed_at: r.installed_at,
-  updated_at: r.updated_at,
-  ...(r.connection_count !== undefined ? { connection_count: r.connection_count } : {}),
-});
+const toApp = (r: AppRow): App => {
+  const manifest = AppManifest.parse(JSON.parse(r.manifest));
+  return {
+    id: r.id,
+    name: r.name,
+    version: r.version,
+    source: r.source,
+    manifest,
+    image_digest: r.image_digest,
+    enabled: r.enabled === 1,
+    installed_at: r.installed_at,
+    updated_at: r.updated_at,
+    ...(r.connection_count !== undefined ? { connection_count: r.connection_count } : {}),
+    unofficial: hasUnofficialCategory(manifest.categories),
+  };
+};
 
 const toConnection = (r: ConnectionRow): Connection => ({
   ...r,

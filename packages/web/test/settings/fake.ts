@@ -62,7 +62,7 @@ import {
  * - `POST /__fake/remote-login`: finish the pending Tailscale sign-in.
  * - `POST /__fake/updates {…}`: patch the release-update state (e.g. a `last_result`, `can_download`).
  *
- * Server extras beside the contract (lib/extras.ts) are faked too: `POST /system/updates/check`,
+ * The §1.7 routes are faked too (all in the shared route table): `POST /system/updates/check`,
  * `POST /system/updates/download`, `GET /system/storage`, `GET /apps/data`,
  * `DELETE /connections/:id/data` and `DELETE /apps/:id/data`.
  * - `GET  /__fake/oauth/:session`: the "provider" page an OAuth install opens; visiting it signs in.
@@ -738,7 +738,7 @@ export class SettingsBackend extends MockBackend {
           this.st.context = this.st.context.filter((x) => x.connection_id !== m[1]);
         this.json(res, 200, { ok: true });
       }),
-      // ---- routes outside the api.ts contract (src/lib/extra-api.ts) ----
+      // ---- package routes (tool icons, sandbox tools and skills, browser profiles) ----
       r('GET', '/tools/icons', ({ res }) =>
         this.json(res, 200, {
           icons: { 'com.slack.work.send_message': 'SlackLogo', com__slack__work__send_message: 'SlackLogo' },
@@ -980,7 +980,7 @@ export class SettingsBackend extends MockBackend {
         else return this.err(res, 409, 'not_staged', 'no downloaded update to apply');
         this.json(res, 202, this.updatesView());
       }),
-      // Long-context jobs (§1.4 L4; agent-local contract, see src/lib/long-jobs.ts).
+      // Long-context jobs (§1.4 L4; shared long-jobs.ts).
       r('GET', '/long-jobs', ({ res }) =>
         this.json(res, 200, {
           jobs: [],

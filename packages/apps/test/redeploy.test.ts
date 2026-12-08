@@ -139,10 +139,11 @@ describe('redeploying an installed app in place', () => {
     );
     expect(h.events.slice(before)).toContainEqual(
       expect.objectContaining({
-        type: 'app.installed',
-        payload: { app_id: 'dev.example.notes', version: '0.2.0', connection_id: null },
+        type: 'app.updated',
+        payload: { app_id: 'dev.example.notes', from_version: '0.1.0', version: '0.2.0' },
       }),
     );
+    expect(h.events.slice(before).some((e) => e.type === 'app.installed')).toBe(false);
     const audit = h.db.prepare('SELECT details FROM audit_log WHERE action = ?').get('app.redeploy') as {
       details: string;
     };

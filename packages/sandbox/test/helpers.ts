@@ -101,6 +101,7 @@ export function harness(): Harness {
       waitRun: unused('agent.waitRun'),
       reconstructPrompt: unused('agent.reconstructPrompt'),
       notePresence: unused('agent.notePresence'),
+      updateNode: unused('agent.updateNode'),
     },
     gate: { check: unused('gate.check') },
     apps: {

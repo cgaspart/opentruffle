@@ -271,7 +271,9 @@ def distill_loss(
     )
 
 
-def anchor_loss(student_logits: torch.Tensor, base_logits: torch.Tensor, edge: int, chunk_size: int = 128) -> torch.Tensor:
+def anchor_loss(
+    student_logits: torch.Tensor, base_logits: torch.Tensor, edge: int, chunk_size: int = 128
+) -> torch.Tensor:
     """Anchor replay: mean over masked completion tokens of ``KL(p_s‖p_base)`` on the full vocabulary.
 
     Chunked along the sequence dimension so full-vocab fp32 log-softmax never materialises a

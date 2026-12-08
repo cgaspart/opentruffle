@@ -10,11 +10,12 @@ export function thumbUrl(item: Pick<MapItem, 'thumb_id'>): string | null {
 export function openTarget(
   item: Pick<MapItem, 'id' | 'item_type' | 'item_id'>,
 ): { kind: 'thread'; threadId: string } | { kind: 'href'; href: string } | null {
-  // A mood board (`mb:`) is not a file: its peek is the collage.
-  if (item.id.startsWith('mb:')) return null;
+  // A mood board is not a file: its peek is the collage.
   switch (item.item_type) {
     case 'image':
     case 'attachment':
+    case 'video':
+    case 'table':
       return { kind: 'href', href: api.attachmentUrl(item.item_id) };
     case 'conversation':
       return /^\d+$/.test(item.item_id) ? { kind: 'thread', threadId: item.item_id } : null;

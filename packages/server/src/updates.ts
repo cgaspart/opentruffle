@@ -96,22 +96,13 @@ const ANNOUNCED_DOWNLOAD_KEY = 'updates.announced_download';
 export const MANUAL_UPDATE_HINT = 'sudo /opt/opentruffle/current/deploy/install.sh update';
 
 /**
- * `GET /system/updates` and the other update routes: the contract's UpdateInfo plus the state of
- * the background download (contract gap: UpdateInfo has `downloaded` but no in-progress state;
- * the extra keys are additive, so clients that parse UpdateInfo strictly just drop them).
+ * `GET /system/updates` and the other update routes: the shared UpdateInfo with the background
+ * download fields (optional in the contract for older cores) always set.
  */
-export type UpdateStatus = UpdateInfo & {
-  /** A release download is running (from the daily check, "Download" or "Download and install"). */
-  downloading: boolean;
-  /** The version being downloaded, while `downloading`. */
-  downloading_version: string | null;
-  /** The last download failure since core started (cleared by the next successful one). */
-  download_error: string | null;
-  /** Core downloads releases itself here (an installed box under systemd). */
-  can_download: boolean;
-  /** "Download and install": the update unit starts as soon as the download is verified and staged. */
-  apply_after_download: boolean;
-};
+export type UpdateStatus = UpdateInfo &
+  Required<
+    Pick<UpdateInfo, 'downloading' | 'downloading_version' | 'download_error' | 'can_download' | 'apply_after_download'>
+  >;
 
 /** The asset name of a release tarball (deploy/lib/release.sh ot_release_asset_name). */
 export const releaseAssetName = (v: string) => `opentruffle-${v}-linux-x64.tar.zst`;

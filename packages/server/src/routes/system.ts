@@ -41,16 +41,6 @@ export interface SystemRoutesDeps {
 
 const R = routes;
 
-/**
- * Server extras beside the contract's routes (contract gaps; session auth like every `/api`
- * route not in the table): a forced release check, an on-demand download and the disk figure.
- */
-export const SYSTEM_EXTRA_ROUTES = {
-  updatesCheck: { method: 'POST', path: '/system/updates/check' },
-  updatesDownload: { method: 'POST', path: '/system/updates/download' },
-  storage: { method: 'GET', path: '/system/storage' },
-} as const;
-
 const UPDATE_ERROR_STATUS: Record<UpdateError['code'], 409 | 501 | 502> = {
   not_staged: 409,
   no_update: 409,
@@ -132,7 +122,7 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
   // "Check now" (Settings → System, `ot update check`): asks GitHub even when the daily check is
   // off, since the owner asked; never in air-gap.
   // A newer release then downloads in the background (the answer says `downloading`).
-  app.post(SYSTEM_EXTRA_ROUTES.updatesCheck.path, async (c) => {
+  app.post(R['POST /system/updates/check'].path, async (c) => {
     try {
       return c.json(await d.updates.checkNow());
     } catch (err) {
@@ -140,7 +130,7 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
     }
   });
 
-  app.post(SYSTEM_EXTRA_ROUTES.updatesDownload.path, async (c) => {
+  app.post(R['POST /system/updates/download'].path, async (c) => {
     try {
       const info = await d.updates.startDownload();
       log('system.update_download', info.latest ?? undefined);
@@ -150,7 +140,7 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
     }
   });
 
-  app.get(SYSTEM_EXTRA_ROUTES.storage.path, (c) => {
+  app.get(R['GET /system/storage'].path, (c) => {
     try {
       return c.json(system.storage());
     } catch (err) {

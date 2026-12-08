@@ -2,7 +2,14 @@ import {
   type ChatEngine,
   type ChatMessage,
   type Clock,
+  LONG_JOB_ACTIVE,
   type Logger,
+  LongContextState,
+  type LongJob,
+  LongJobCreate,
+  type LongJobHistory,
+  type LongJobSources,
+  LongJobStatus,
   type Node,
   type NodeDraft,
   type Notifier,
@@ -42,77 +49,21 @@ import { AgentError, errorMessage, estimateTokens, parseJson, truncate } from '.
  */
 
 // ---------------------------------------------------------------------------
-// Contract (local: packages/shared has no long-job schemas yet; see the chunk's contract gaps)
+// Contract: @opentruffle/shared long-jobs.ts (re-exported here for the package's consumers)
 // ---------------------------------------------------------------------------
 
-export const LONG_JOB_ACTIVE = ['preparing', 'starting', 'running', 'restoring'] as const;
-export const LongJobStatus = z.enum(['queued', 'waiting', ...LONG_JOB_ACTIVE, 'done', 'failed', 'cancelled']);
-export type LongJobStatus = z.infer<typeof LongJobStatus>;
-
-export const LongJobHistory = z.object({
-  thread_id: z.number().int(),
-  from_node_id: z.number().int().positive().optional(),
-  to_node_id: z.number().int().positive().optional(),
-});
-export type LongJobHistory = z.infer<typeof LongJobHistory>;
-
-export const LongJobSources = z.object({
-  attachment_ids: z.array(z.string().min(1)).max(50),
-  history: LongJobHistory.nullable(),
-});
-export type LongJobSources = z.infer<typeof LongJobSources>;
-
-export const LongJob = z.object({
-  id: z.string(),
-  thread_id: z.number().int(),
-  run_id: z.string().nullable(),
-  title: z.string(),
-  instruction: z.string(),
-  sources: LongJobSources,
-  status: LongJobStatus,
-  /** 'slot': fit a normal 131K slot; 'long': core restarted with the 1M context. */
-  mode: z.enum(['slot', 'long']).nullable(),
-  input_tokens: z.number().int().nullable(),
-  output_tokens: z.number().int().nullable(),
-  result_node_id: z.number().int().nullable(),
-  error: z.string().nullable(),
-  retry_at: z.number().int().nullable(),
-  created_at: z.number().int(),
-  started_at: z.number().int().nullable(),
-  ended_at: z.number().int().nullable(),
-});
-export type LongJob = z.infer<typeof LongJob>;
-
-/** `POST /long-jobs`. */
-export const LongJobCreate = z
-  .object({
-    thread_id: z.number().int(),
-    instruction: z.string().trim().min(1).max(8000),
-    title: z.string().trim().min(1).max(120).optional(),
-    attachment_ids: z.array(z.string().min(1)).max(50).default([]),
-    history: LongJobHistory.optional(),
-  })
-  .refine((b) => b.attachment_ids.length > 0 || b.history !== undefined, {
-    message: 'name at least one attachment or a conversation history to read',
-  });
-export type LongJobCreate = z.input<typeof LongJobCreate>;
-
-export const LongJobEngineState = z.object({
-  /** Whether jobs larger than one slot can run (the core can restart with the long context). */
-  available: z.boolean(),
-  reason: z.string().nullable(),
-  /** Core runs in long-context mode right now. */
-  active: z.boolean(),
-  /** Prompt plus answer one job may use in long-context mode. */
-  max_tokens: z.number().int(),
-  /** Prompt plus answer that fits a normal slot (no restart). */
-  slot_tokens: z.number().int(),
-});
-export type LongJobEngineState = z.infer<typeof LongJobEngineState>;
-
-/** `GET /long-jobs`. */
-export const LongJobList = z.object({ jobs: z.array(LongJob), engine: LongJobEngineState });
-export type LongJobList = z.infer<typeof LongJobList>;
+export {
+  LONG_JOB_ACTIVE,
+  LongJob,
+  LongJobCreate,
+  LongJobHistory,
+  LongJobList,
+  LongJobSources,
+  LongJobStatus,
+} from '@opentruffle/shared';
+/** The engine state of `GET /long-jobs` (shared LongContextState). */
+export const LongJobEngineState = LongContextState;
+export type LongJobEngineState = LongContextState;
 
 // ---------------------------------------------------------------------------
 // The engine seam

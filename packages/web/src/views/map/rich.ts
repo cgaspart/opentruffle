@@ -1,14 +1,12 @@
 import type { MapItem } from '@opentruffle/shared';
 
 /**
- * Rich items in the constellation (M3, M8). The shared `MapItemType` has no table, mood board or
- * video type, so the map module marks them inside the existing fields and the PWA reads them
- * back here:
- * - a mood board is an `image` item whose id starts with `mb:` (its `item_id` is the board id;
- *   `GET /map/moodboards/:id` lists its images);
- * - a table-shaped document carries a Markdown table as its preview;
- * - a video is an `attachment` whose file name has a video extension (its thumbnail is a
- *   keyframe); the peek confirms the type from the stored file before playing it.
+ * Rich items in the constellation (M3, M8), by their shared `MapItemType`:
+ * - `moodboard`: its `item_id` is the board id (`GET /map/moodboards/:id` lists its images);
+ * - `table`: a table-shaped document whose preview is a Markdown table;
+ * - `video`: a video attachment (its thumbnail is a keyframe, `mime` its media type).
+ * A box retypes stored items when it upgrades (map migration 0502), so the types are all a
+ * client needs; the table preview is still parsed defensively, since it is free text.
  */
 
 export type RichKind = 'moodboard' | 'table' | 'video' | null;
@@ -20,16 +18,10 @@ export interface PreviewTable {
   more: number;
 }
 
-const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv)$/i;
 const SEPARATOR_CELL = /^:?-{2,}:?$/;
 const MORE_ROWS = /^…and (\d+) more rows?$/;
 
-export const isMoodboardItem = (item: Pick<MapItem, 'id'>): boolean => item.id.startsWith('mb:');
-
-/** The memory captioner's video captions: "Video (1:02): …", "Video: …", "Video with speech." */
-const VIDEO_CAPTION = /^Video(?: \((?:\d+:)?\d+:\d\d\))?(?:[:\n]| with speech|$)/;
-
-export const isVideoName = (name: string | null | undefined): boolean => !!name && VIDEO_EXT.test(name.trim());
+export const isMoodboardItem = (item: Pick<MapItem, 'item_type'>): boolean => item.item_type === 'moodboard';
 
 /** Cells of one Markdown table row, honouring `\|` escapes. */
 export function splitRow(line: string): string[] {
@@ -77,18 +69,10 @@ export function parsePreviewTable(preview: string | null | undefined): PreviewTa
 }
 
 /** Which kind of rich card an item gets. */
-export function richKind(item: Pick<MapItem, 'id' | 'item_type' | 'title' | 'preview'>): RichKind {
-  if (isMoodboardItem(item)) return 'moodboard';
-  if ((item.item_type === 'document' || item.item_type === 'attachment') && parsePreviewTable(item.preview)) {
-    return 'table';
-  }
-  // A video's caption starts "Video (m:ss): …" (or "Video with speech."); an untitled one is "Video".
-  if (
-    item.item_type === 'attachment' &&
-    (isVideoName(item.title) || item.title === 'Video' || VIDEO_CAPTION.test(item.preview ?? ''))
-  ) {
-    return 'video';
-  }
+export function richKind(item: Pick<MapItem, 'item_type' | 'preview'>): RichKind {
+  if (item.item_type === 'moodboard') return 'moodboard';
+  if (item.item_type === 'table') return parsePreviewTable(item.preview) ? 'table' : null;
+  if (item.item_type === 'video') return 'video';
   return null;
 }
 
@@ -130,7 +114,7 @@ export function tagTone(value: string): TagTone {
   return TAG_TONES[h % TAG_TONES.length]!;
 }
 
-/** Map item label for the kinds the shared enum lacks. */
+/** Map item label of a rich kind. */
 export function richLabel(kind: RichKind): string | null {
   return kind === 'moodboard' ? 'Mood board' : kind === 'video' ? 'Video' : kind === 'table' ? 'Table' : null;
 }

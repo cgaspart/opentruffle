@@ -24,10 +24,20 @@ export const Thread = z.object({
   slot_hint: SlotId.nullable(),
   /** Derived: whether a run is currently active on this thread. */
   running: z.boolean().optional(),
+  /** Derived: `unread_count > 0` (Truffle thread JSON parity). Absent from older cores. */
+  has_unread: z.boolean().optional(),
+  /**
+   * The conversation backend, as Truffle's thread JSON names it: always `NODE` (the node store);
+   * what the thread is for is `kind`. Absent from older cores.
+   */
+  thread_kind: z.literal('NODE').optional(),
   created_at: Timestamp,
   updated_at: Timestamp,
 });
 export type Thread = z.infer<typeof Thread>;
+
+/** `Thread.thread_kind` of every thread (the node-store backend; there is no other). */
+export const THREAD_KIND_NODE = 'NODE' as const;
 
 /**
  * AgentApi.createThread input. Packages create threads only through this (never by writing the
@@ -202,12 +212,69 @@ export const ToolResultNodeData = z.object({
   is_error: z.boolean().default(false),
   duration_ms: z.number().optional(),
 });
+// ---------------------------------------------------------------------------
+// Pending user actions (§1.2 C5: "setup, OAuth and action nodes set pending_user_response; it
+// tells you in Convo when an app needs sign-in"). A prompt is an `action` node (role `event`)
+// whose data carries `user_action`, with `pending_user_response` set until it is resolved. A tool
+// asks for one by returning `data.user_action` (USER_ACTION_KEY) on its ToolResult (apps'
+// `app_install`, and app tools whose connection needs a new sign-in); apps reports how install
+// sessions end through UserActionsPort (interfaces.ts), wired by the composition root.
+// ---------------------------------------------------------------------------
+
+/** Key of the request on a tool result's `data` and on the action node's `data`. */
+export const USER_ACTION_KEY = 'user_action';
+
+/** `setup`: an app install waits for the user (form, files, welcome); `oauth`: a sign-in. */
+export const UserActionType = z.enum(['setup', 'oauth']);
+export type UserActionType = z.infer<typeof UserActionType>;
+
+/** What a tool result asks the user to do (`ToolResult.data.user_action`). */
+export const UserActionRequest = z.object({
+  type: UserActionType,
+  app_id: z.string().min(1),
+  app_name: z.string().min(1),
+  /** The connection being set up or signed in again. */
+  connection_id: z.string().min(1).nullable().default(null),
+  /** The install session waiting for the user (`GET /apps/install/:session`); null for a sign-in. */
+  install_session_id: z.string().min(1).nullable().default(null),
+  /** InstallPrompt type the session waits on (form, oauth, device_code, browser_login, files). */
+  prompt_type: z.string().nullable().default(null),
+  /** What `app_install` was asked to install, so a client can start over after the session expired. */
+  source: z.string().min(1).optional(),
+  title: z.string().min(1).max(200),
+  detail: z.string().max(2000).optional(),
+});
+export type UserActionRequest = z.input<typeof UserActionRequest>;
+export type UserActionRequestParsed = z.infer<typeof UserActionRequest>;
+
+export const UserActionState = z.enum(['pending', 'done', 'cancelled', 'error', 'superseded']);
+export type UserActionState = z.infer<typeof UserActionState>;
+
+/** `data.user_action` as stored on the action node. */
+export const UserActionData = UserActionRequest.extend({
+  state: UserActionState,
+  resolved_at: z.number().int().optional(),
+  error: z.string().optional(),
+});
+export type UserActionData = z.infer<typeof UserActionData>;
+
+/** The request a tool result's `data` carries, or null (absent or malformed). */
+export function userActionRequestOf(data: unknown): UserActionRequestParsed | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const raw = (data as Record<string, unknown>)[USER_ACTION_KEY];
+  if (raw === undefined) return null;
+  const p = UserActionRequest.safeParse(raw);
+  return p.success ? p.data : null;
+}
+
 export const ActionNodeData = z.object({
   label: z.string(),
   status: z.enum(['running', 'ok', 'error']),
   tool: z.string().optional(),
   tool_call_id: z.string().optional(),
   progress: z.string().optional(),
+  /** Set on a setup or sign-in prompt (see USER_ACTION_KEY). */
+  user_action: UserActionData.optional(),
 });
 export const ApprovalState = z.enum(['pending', 'approved', 'rejected', 'expired']);
 export type ApprovalState = z.infer<typeof ApprovalState>;
@@ -234,16 +301,41 @@ export const SummaryNodeData = z.object({
   level: z.number().int().min(1),
   covered_summary_ids: z.array(NodeId).optional(),
 });
+/**
+ * Known `ContextItemNodeData.purpose` values. The field stays an open string (apps and older
+ * producers write others); these are the ones clients render specially.
+ */
+export const CONTEXT_PURPOSES = [
+  'bulletin_digest',
+  'recall',
+  'card_seed',
+  'context_message',
+  'onboarding',
+  'meeting_transcript',
+  'long_job',
+] as const;
+export type ContextPurpose = (typeof CONTEXT_PURPOSES)[number];
+
 export const ContextItemNodeData = z.object({
   context_item_id: Id.optional(),
   app_id: z.string().optional(),
-  /** 'bulletin_digest' | 'recall' | 'card_seed' | 'context_message' | 'onboarding' | 'meeting_transcript' ... */
+  /** One of CONTEXT_PURPOSES, or a producer's own value. */
   purpose: z.string().optional(),
   from_thread_id: ThreadId.optional(),
   /** `purpose: 'meeting_transcript'`: the meeting and the audio span (ms from its start) the text covers. */
   meeting_id: Id.optional(),
   from_ms: z.number().int().nonnegative().optional(),
   to_ms: z.number().int().nonnegative().optional(),
+  /** `purpose: 'long_job'`: the job whose answer (or failure) the node holds (`GET /long-jobs/:id`). */
+  long_job_id: Id.optional(),
+  /** `purpose: 'long_job'`: the job's title. */
+  title: z.string().optional(),
+  /** `purpose: 'long_job'`: how the job ended. */
+  status: z.enum(['done', 'failed']).optional(),
+  /** `purpose: 'long_job'`: 'slot' (a normal context) or 'long' (the long-context mode). */
+  mode: z.enum(['slot', 'long']).optional(),
+  /** `purpose: 'long_job'`: estimated prompt size. */
+  input_tokens: z.number().int().nonnegative().optional(),
 });
 export const MeetingNodeData = z.object({ meeting_id: Id });
 export const LessonRefNodeData = z.object({ lesson_id: Id, dream_id: Id.optional() });
