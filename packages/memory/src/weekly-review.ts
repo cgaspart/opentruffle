@@ -11,13 +11,14 @@ import {
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { audit, type MemoryContext, stateGet, stateSet } from './context.js';
-import type { Entities } from './entities.js';
+import { type Entities, isStrongAlias, normalizeAlias } from './entities.js';
 import type { Insights } from './insights.js';
 import { completeJson } from './llm.js';
 import { renderPrompt } from './prompts.js';
 import type { Repo } from './repo.js';
 import { zonedMidnight, zonedParts } from './temporal.js';
-import { batches, isoDay, parseJson, placeholders, truncate, uniq } from './util.js';
+import { INTERNAL_TOOLS } from './trust.js';
+import { batches, contentWords, isoDay, parseJson, placeholders, truncate, uniq } from './util.js';
 
 /**
  * Weekly review (§4.6, L11; Sunday 02:00 before Dream): pages through profile, memories,
@@ -34,12 +35,18 @@ export const STALE_EPISODE_DAYS = 90;
 /** Confidence multiplier per review for stale episodes, and the retirement floor. */
 export const EPISODE_DECAY = 0.85;
 export const EPISODE_RETIRE_BELOW = 0.3;
-const MAX_LLM_BATCHES = 40;
+/**
+ * LLM batches per section and run. Each section has its own budget so a large memory bank
+ * cannot starve the profile, insights and entities; memory paging resumes from a cursor in
+ * memory_state on later weeks.
+ */
+export const SECTION_BUDGET = { memories: 30, profile: 4, insights: 3, entities: 3 } as const;
+type Section = keyof typeof SECTION_BUDGET;
+const MEMORY_CURSOR_KEY = 'weekly_review:memory_cursor';
+const CONTEXT_SIZE = 20;
 const MAX_SUMMARIES = 60;
 const WORKFLOW_LOOKBACK_DAYS = 21;
 const WORKFLOW_MIN_DAYS = 3;
-const INTERNAL_TOOLS =
-  /^(memory_|profile_set|insight_|history_|tools_find|threads_list|context_message|attachment_read|doc_extract)/;
 
 export const ReviewDecisions = z.object({
   retire: z
@@ -163,16 +170,26 @@ export function createWeeklyReview(d: {
     }
   }
 
-  /** Same-kind entities sharing an alias, or with name embeddings > 0.88, merge into the oldest. */
+  /**
+   * Same-kind entities that share a canonical name (one's full name is the other's name or a
+   * strong alias — several words or an address), or whose name embeddings are > 0.88, merge
+   * into the oldest. A shared short alias ("sarah") alone is not evidence: two Sarahs stay two.
+   */
   function dedupeEntities(r: WeeklyReviewReport): void {
     const pairs = db
-      .prepare<{ a: string; b: string }>(
-        `SELECT DISTINCT x.entity_id AS a, y.entity_id AS b FROM entity_aliases x
+      .prepare<{ a: string; b: string; alias: string; name_a: string; name_b: string }>(
+        `SELECT x.entity_id AS a, y.entity_id AS b, x.alias_norm AS alias, ea.name AS name_a, eb.name AS name_b
+         FROM entity_aliases x
          JOIN entity_aliases y ON x.alias_norm = y.alias_norm AND x.entity_id < y.entity_id
          JOIN entities ea ON ea.id = x.entity_id JOIN entities eb ON eb.id = y.entity_id
          WHERE ea.kind = eb.kind`,
       )
-      .all();
+      .all()
+      .filter((p) => {
+        const na = normalizeAlias(p.name_a);
+        const nb = normalizeAlias(p.name_b);
+        return na === nb || ((p.alias === na || p.alias === nb) && isStrongAlias(p.alias));
+      });
     const merged = new Set<string>();
     const mergeInto = (a: string, b: string, cause: string) => {
       if (merged.has(a) || merged.has(b)) return;
@@ -201,10 +218,92 @@ export function createWeeklyReview(d: {
     }
   }
 
+  const activeSql = 'retired_at IS NULL AND (valid_to IS NULL OR valid_to > ?)';
+
+  /** Newest active memories linked to these entities (excluding `exclude`). */
+  function linkedMemories(entityIds: string[], exclude: Set<string>, limit = CONTEXT_SIZE): Memory[] {
+    if (entityIds.length === 0) return [];
+    const ids = batches(uniq(entityIds), 500).flatMap((part) =>
+      db
+        .prepare<{ id: string }>(
+          `SELECT DISTINCT l.target_id AS id FROM entity_links l JOIN memories m ON m.id = l.target_id
+           WHERE l.target_type = 'memory' AND l.entity_id IN (${placeholders(part.length)}) AND m.retired_at IS NULL
+           ORDER BY m.created_at DESC LIMIT 60`,
+        )
+        .all(...part)
+        .map((x) => x.id),
+    );
+    return repo.memoriesByIds(uniq(ids).filter((id) => !exclude.has(id))).slice(0, limit);
+  }
+
+  /** Newest active memories sharing content words with `texts` (best overlap first). */
+  function relatedByWords(texts: string[], exclude: Set<string>, limit = CONTEXT_SIZE): Memory[] {
+    const want = new Set(texts.flatMap((t) => contentWords(t)).filter((w) => w.length > 2));
+    const recent = db
+      .prepare<{ id: string; text: string }>(
+        `SELECT id, text FROM memories WHERE ${activeSql} ORDER BY created_at DESC, id DESC LIMIT 400`,
+      )
+      .all(ctx.clock.now())
+      .filter((m) => !exclude.has(m.id));
+    const scored = recent
+      .map((m, i) => ({ id: m.id, i, n: contentWords(m.text).filter((w) => want.has(w)).length }))
+      .filter((x) => x.n > 0)
+      .sort((a, b) => b.n - a.n || a.i - b.i)
+      .slice(0, limit);
+    return repo.memoriesByIds(scored.map((x) => x.id));
+  }
+
+  /** Pad a context list with the newest active memories. */
+  function padNewest(related: Memory[], exclude: Set<string>, limit = CONTEXT_SIZE): Memory[] {
+    if (related.length >= limit / 2) return related;
+    const have = new Set(related.map((m) => m.id));
+    const newest = db
+      .prepare<{ id: string }>(`SELECT id FROM memories WHERE ${activeSql} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(ctx.clock.now(), limit + exclude.size)
+      .map((x) => x.id)
+      .filter((id) => !exclude.has(id) && !have.has(id));
+    return [...related, ...repo.memoriesByIds(newest.slice(0, limit - related.length))];
+  }
+
+  /**
+   * The next memory pages: active memories after the stored cursor in (updated_at, id) order,
+   * wrapping to the oldest-touched once the end is reached, so every memory is reviewed over
+   * successive weeks however large the bank is. Snapshotted up front so retirements during the
+   * review do not shift the pages.
+   */
+  function memoryPages(): { id: string; updated_at: number }[][] {
+    const max = REVIEW_BATCH * SECTION_BUDGET.memories;
+    const now = ctx.clock.now();
+    const cur = stateGet<{ updated_at: number; id: string }>(ctx, MEMORY_CURSOR_KEY);
+    type Row = { id: string; updated_at: number };
+    let rows: Row[] = cur
+      ? db
+          .prepare<Row>(
+            `SELECT id, updated_at FROM memories WHERE ${activeSql}
+               AND (updated_at > ? OR (updated_at = ? AND id > ?)) ORDER BY updated_at, id LIMIT ?`,
+          )
+          .all(now, cur.updated_at, cur.updated_at, cur.id, max)
+      : [];
+    if (rows.length < max) {
+      const seen = new Set(rows.map((x) => x.id));
+      const head = db
+        .prepare<Row>(`SELECT id, updated_at FROM memories WHERE ${activeSql} ORDER BY updated_at, id LIMIT ?`)
+        .all(now, max)
+        .filter((x) => !seen.has(x.id))
+        .slice(0, max - rows.length);
+      rows = [...rows, ...head];
+    }
+    return batches(rows, REVIEW_BATCH);
+  }
+
   async function llmReview(r: WeeklyReviewReport, signal?: AbortSignal): Promise<void> {
     const system = renderPrompt(ctx.prompts['weekly-review'], { today: isoDay(ctx.clock.now()) });
-    const run = async (section: string, items: string[], context: string[], allowed: Set<string>) => {
-      if (items.length === 0 || r.llm_batches >= MAX_LLM_BATCHES || signal?.aborted) return;
+    const used: Record<Section, number> = { memories: 0, profile: 0, insights: 0, entities: 0 };
+    /** Returns false when the section's budget is spent (or the run is aborted). */
+    const run = async (section: Section, items: string[], context: string[], allowed: Set<string>) => {
+      if (signal?.aborted || used[section] >= SECTION_BUDGET[section]) return false;
+      if (items.length === 0) return true;
+      used[section]++;
       r.llm_batches++;
       let out: ReviewDecisions;
       try {
@@ -219,7 +318,7 @@ export function createWeeklyReview(d: {
         });
       } catch (err) {
         ctx.log.warn('weekly review batch failed', { section, err: String(err) });
-        return;
+        return true;
       }
       for (const x of out.retire) {
         if (!allowed.has(`${x.type}:${x.id}`)) continue;
@@ -259,74 +358,85 @@ export function createWeeklyReview(d: {
         entities.merge(a.id, b.id, 'review: duplicate');
         r.merged_entities++;
       }
+      return true;
     };
 
-    // Memories, oldest-touched first, each batch with the newest related memories as context.
-    // Snapshot the ids first: retirements during the review must not shift the pages.
-    const activeIds = repo.activeMemories({ limit: REVIEW_BATCH * MAX_LLM_BATCHES }).map((m) => m.id);
-    for (const page of batches(activeIds, REVIEW_BATCH)) {
-      const batch = repo.memoriesByIds(page).filter((m) => m.retired_at === null);
-      if (batch.length === 0) continue;
-      const ids = new Set(batch.map((m) => m.id));
-      const entityIds = uniq(batch.flatMap((m) => m.entity_ids));
-      let related: Memory[] = [];
-      if (entityIds.length) {
-        related = db
-          .prepare<{ id: string }>(
-            `SELECT DISTINCT l.target_id AS id FROM entity_links l JOIN memories m ON m.id = l.target_id
-             WHERE l.target_type = 'memory' AND l.entity_id IN (${placeholders(entityIds.length)}) AND m.retired_at IS NULL
-             ORDER BY m.created_at DESC LIMIT 60`,
-          )
-          .all(...entityIds)
-          .map((x) => x.id)
-          .filter((id) => !ids.has(id))
-          .slice(0, 20)
-          .flatMap((id) => repo.memoriesByIds([id]));
-      }
-      if (related.length < 10) {
-        const newest = db
-          .prepare<{ id: string }>('SELECT id FROM memories WHERE retired_at IS NULL ORDER BY created_at DESC LIMIT 30')
-          .all()
-          .map((x) => x.id)
-          .filter((id) => !ids.has(id) && !related.some((m) => m.id === id));
-        related.push(...repo.memoriesByIds(newest.slice(0, 20 - related.length)));
-      }
-      await run('memories', batch.map(memLine), related.map(memLine), new Set(batch.map((m) => `memory:${m.id}`)));
+    // Memories, oldest-touched first from where last week's review stopped, each batch with the
+    // newest related memories (linked by entity, else the newest overall) as context.
+    let reviewedTo: { updated_at: number; id: string } | null = null;
+    for (const page of memoryPages()) {
+      const batch = repo.memoriesByIds(page.map((x) => x.id)).filter((m) => m.retired_at === null);
+      const ids = new Set(page.map((x) => x.id));
+      const related = padNewest(
+        linkedMemories(
+          batch.flatMap((m) => m.entity_ids),
+          ids,
+        ),
+        ids,
+      );
+      const ok = await run(
+        'memories',
+        batch.map(memLine),
+        related.map(memLine),
+        new Set(batch.map((m) => `memory:${m.id}`)),
+      );
+      if (!ok) break;
+      const last = page[page.length - 1]!;
+      reviewedTo = { updated_at: last.updated_at, id: last.id };
     }
-    // Profile (agent/external entries can be retired; user entries are only flagged).
+    if (reviewedTo) stateSet(ctx, MEMORY_CURSOR_KEY, reviewedTo);
+
+    // Profile (agent/external entries can be retired; user entries are only flagged), with the
+    // memories that mention the same things as context.
     for (const part of batches(repo.activeProfile(), REVIEW_BATCH)) {
-      await run(
+      const texts = part.map((p) => `${p.key.replace(/_/g, ' ')} ${p.value}`);
+      const related = padNewest(relatedByWords(texts, new Set()), new Set());
+      const ok = await run(
         'profile',
         part.map(
           (p) =>
             `[profile:${p.id}] ${p.key}: ${truncate(p.value, 300)} (trust ${p.trust}, since ${isoDay(p.valid_from ?? p.created_at)})`,
         ),
-        [],
+        related.map(memLine),
         new Set(part.map((p) => `profile:${p.id}`)),
       );
+      if (!ok) break;
     }
-    // Insights.
+    // Insights, with the newest related preferences/decisions and memories as context.
     for (const part of batches(insights.list(), REVIEW_BATCH)) {
-      await run(
+      const related = padNewest(
+        relatedByWords(
+          part.map((i) => i.text),
+          new Set(),
+        ),
+        new Set(),
+      );
+      const ok = await run(
         'insights',
         part.map(
           (i) =>
             `[insight:${i.id}] (${i.scope}${i.scope_ref ? `: ${i.scope_ref}` : ''}, revised ${isoDay(i.updated_at)}) ${truncate(i.text, 300)}`,
         ),
-        [],
+        related.map(memLine),
         new Set(part.map((i) => `insight:${i.id}`)),
       );
+      if (!ok) break;
     }
-    // Entities (duplicate detection beyond aliases and embeddings).
-    for (const part of batches(entities.list({ limit: 2000 }), REVIEW_BATCH)) {
-      await run(
+    // Entities (duplicate detection beyond aliases and embeddings), with their newest memories.
+    for (const part of batches(entities.list({ limit: REVIEW_BATCH * SECTION_BUDGET.entities }), REVIEW_BATCH)) {
+      const related = linkedMemories(
+        part.map((e) => e.id),
+        new Set(),
+      );
+      const ok = await run(
         'entities',
         part.map(
           (e) => `[entity:${e.id}] ${e.name} (${e.kind})${e.aliases.length ? ` aka ${e.aliases.join(', ')}` : ''}`,
         ),
-        [],
+        related.map(memLine),
         new Set(part.map((e) => `entity:${e.id}`)),
       );
+      if (!ok) break;
     }
   }
 

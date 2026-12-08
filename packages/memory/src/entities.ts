@@ -8,7 +8,7 @@ import {
 } from '@opentruffle/shared';
 import { emitChanged, type MemoryContext } from './context.js';
 import type { Indexer } from './indexer.js';
-import { blobVec, cosine, isStopword, parseStringArray, placeholders, uniq, vecBlob } from './util.js';
+import { batches, blobVec, cosine, isStopword, parseStringArray, placeholders, uniq, vecBlob } from './util.js';
 
 export interface EntityRow {
   id: string;
@@ -81,6 +81,31 @@ export function aliasNgrams(text: string, maxWords = 5): string[] {
   return [...out];
 }
 
+/** Alias n-grams looked up per query, and the cap per text (≈ a 12k-token window's worth). */
+const MENTION_BATCH = 500;
+const MAX_MENTION_GRAMS = 50_000;
+
+/** Token set of a normalized name. */
+const nameTokens = (s: string): string[] => normalizeAlias(s).split(/\s+/).filter(Boolean);
+
+/**
+ * A "strong" alias identifies one entity on its own: several words ("sarah chen") or an
+ * address/handle. A single token ("sarah", "acme") is shared by many people and things.
+ */
+export const isStrongAlias = (alias: string): boolean => {
+  const norm = normalizeAlias(alias);
+  return nameTokens(norm).length >= 2 || /[@#]/.test(norm);
+};
+
+/** Names compatible as one entity: equal, or one's tokens all within the other's. */
+export function namesCompatible(a: string, b: string): boolean {
+  const A = nameTokens(a);
+  const B = nameTokens(b);
+  if (A.length === 0 || B.length === 0) return false;
+  const [small, big] = A.length <= B.length ? [A, new Set(B)] : [B, new Set(A)];
+  return small.every((t) => big.has(t));
+}
+
 export interface EntityDraft {
   kind: EntityKind;
   name: string;
@@ -148,13 +173,42 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
     byAlias: db.prepare<EntityRow>(
       'SELECT e.* FROM entity_aliases a JOIN entities e ON e.id = a.entity_id WHERE a.alias_norm = ? ORDER BY e.created_at, e.id',
     ),
+    /**
+     * Assert an edge. The table keeps one interval per edge, so a re-assertion merges into it:
+     * the start is the earliest known; an open assertion reopens a closed edge only when it
+     * starts at or after the close (a later re-assertion, not an old one replayed); a closing
+     * assertion closes an open edge, and extends a closed one.
+     */
     upsertLink: db.prepare(
       `INSERT INTO entity_links(entity_id, target_type, target_id, rel, weight, valid_from, valid_to)
        VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(entity_id, target_type, target_id, rel) DO UPDATE SET
          weight = MAX(entity_links.weight, excluded.weight),
-         valid_from = COALESCE(entity_links.valid_from, excluded.valid_from),
-         valid_to = excluded.valid_to`,
+         valid_from = CASE
+           WHEN entity_links.valid_from IS NULL THEN excluded.valid_from
+           WHEN excluded.valid_from IS NULL THEN entity_links.valid_from
+           ELSE MIN(entity_links.valid_from, excluded.valid_from) END,
+         valid_to = CASE
+           WHEN excluded.valid_to IS NULL THEN CASE
+             WHEN entity_links.valid_to IS NULL THEN NULL
+             WHEN excluded.valid_from IS NULL OR excluded.valid_from >= entity_links.valid_to THEN NULL
+             ELSE entity_links.valid_to END
+           WHEN entity_links.valid_to IS NULL THEN excluded.valid_to
+           ELSE MAX(entity_links.valid_to, excluded.valid_to) END`,
+    ),
+    /** Merge two copies of an edge (entity merge): the union of their intervals. */
+    mergeLink: db.prepare(
+      `INSERT INTO entity_links(entity_id, target_type, target_id, rel, weight, valid_from, valid_to)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(entity_id, target_type, target_id, rel) DO UPDATE SET
+         weight = MAX(entity_links.weight, excluded.weight),
+         valid_from = CASE
+           WHEN entity_links.valid_from IS NULL THEN excluded.valid_from
+           WHEN excluded.valid_from IS NULL THEN entity_links.valid_from
+           ELSE MIN(entity_links.valid_from, excluded.valid_from) END,
+         valid_to = CASE
+           WHEN entity_links.valid_to IS NULL OR excluded.valid_to IS NULL THEN NULL
+           ELSE MAX(entity_links.valid_to, excluded.valid_to) END`,
     ),
     closeLinksTo: db.prepare(
       'UPDATE entity_links SET valid_to = ? WHERE target_type = ? AND target_id = ? AND valid_to IS NULL',
@@ -276,14 +330,20 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
     },
     findByAlias,
     mentionedIn(text, limit = 10) {
-      const grams = aliasNgrams(text);
+      const grams = aliasNgrams(text).slice(0, MAX_MENTION_GRAMS);
       if (grams.length === 0) return [];
-      const rows = db
-        .prepare<EntityRow & { alias_norm: string }>(
-          `SELECT e.*, a.alias_norm FROM entity_aliases a JOIN entities e ON e.id = a.entity_id
-           WHERE a.alias_norm IN (${placeholders(grams.length)})`,
-        )
-        .all(...grams);
+      // Bound the bound parameters (SQLite's limit is 32766): long texts query in batches.
+      const rows: (EntityRow & { alias_norm: string })[] = [];
+      for (const part of batches(grams, MENTION_BATCH)) {
+        rows.push(
+          ...db
+            .prepare<EntityRow & { alias_norm: string }>(
+              `SELECT e.*, a.alias_norm FROM entity_aliases a JOIN entities e ON e.id = a.entity_id
+               WHERE a.alias_norm IN (${placeholders(part.length)})`,
+            )
+            .all(...part),
+        );
+      }
       // Longer alias matches first ("sarah chen" beats "sarah").
       rows.sort((a, b) => b.alias_norm.length - a.alias_norm.length || a.created_at - b.created_at);
       const seen = new Set<string>();
@@ -299,16 +359,43 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
     resolve(d, vec) {
       const name = d.name.trim();
       const names = uniq([name, ...(d.aliases ?? []).map((a) => a.trim())]).filter((n) => normalizeAlias(n));
+      const pick = (hits: Entity[]): Entity | undefined => {
+        if (hits.length <= 1) return hits[0];
+        // Several entities share this alias: the one named exactly so, else the closest name
+        // embedding, else the oldest.
+        const exact = hits.find((h) => normalizeAlias(h.name) === normalizeAlias(name));
+        if (exact) return exact;
+        if (vec) {
+          const scored = hits
+            .map((h) => {
+              const v = stmt.getVec.get(h.id);
+              return { h, sim: v ? cosine(vec, blobVec(v.embedding)) : -1 };
+            })
+            .sort((a, b) => b.sim - a.sim);
+          if (scored[0] && scored[0].sim > 0) return scored[0].h;
+        }
+        return hits[0];
+      };
       return db.transaction((): ResolveResult => {
-        for (const n of names) {
-          const hit = findByAlias(n, d.kind)[0];
-          if (hit) {
-            const added = addAliases(hit, names);
-            if (added.length) {
-              reindex(hit.id);
-              emitChanged(ctx, { entity: 'entity', op: 'update', id: hit.id, cause: 'alias_merge' });
-            }
-            return { entity: get(hit.id)!, created: false, aliasesAdded: added, matchedBy: 'alias' };
+        const accept = (hit: Entity): ResolveResult => {
+          const added = addAliases(hit, names);
+          if (added.length) {
+            reindex(hit.id);
+            emitChanged(ctx, { entity: 'entity', op: 'update', id: hit.id, cause: 'alias_merge' });
+          }
+          return { entity: get(hit.id)!, created: false, aliasesAdded: added, matchedBy: 'alias' };
+        };
+        // The draft's own name first.
+        const byName = pick(findByAlias(name, d.kind));
+        if (byName) return accept(byName);
+        // Secondary aliases: a strong alias (full name, address) identifies the entity; a
+        // short one ("Sarah") is only a candidate, confirmed by a compatible name or a close
+        // name embedding — two Sarahs must not merge.
+        for (const n of names.slice(1)) {
+          for (const hit of findByAlias(n, d.kind)) {
+            if (isStrongAlias(n) || namesCompatible(hit.name, name)) return accept(hit);
+            const v = vec ? stmt.getVec.get(hit.id) : undefined;
+            if (vec && v && cosine(vec, blobVec(v.embedding)) > RETRIEVAL.entityMergeCosine) return accept(hit);
           }
         }
         if (vec) {
@@ -375,14 +462,14 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
         // Outgoing links of the dropped entity.
         for (const l of stmt.linksOf.all(dropId)) {
           if (!(l.target_type === 'entity' && l.target_id === keepId)) {
-            stmt.upsertLink.run(keepId, l.target_type, l.target_id, l.rel, l.weight, l.valid_from, l.valid_to);
+            stmt.mergeLink.run(keepId, l.target_type, l.target_id, l.rel, l.weight, l.valid_from, l.valid_to);
           }
         }
         db.prepare('DELETE FROM entity_links WHERE entity_id = ?').run(dropId);
         // Incoming entity→entity links.
         for (const l of stmt.linksTo.all('entity', dropId)) {
           if (l.entity_id !== keepId) {
-            stmt.upsertLink.run(l.entity_id, 'entity', keepId, l.rel, l.weight, l.valid_from, l.valid_to);
+            stmt.mergeLink.run(l.entity_id, 'entity', keepId, l.rel, l.weight, l.valid_from, l.valid_to);
           }
         }
         stmt.deleteLinksTo.run('entity', dropId);

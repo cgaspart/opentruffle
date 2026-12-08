@@ -124,7 +124,7 @@ export interface SupersedeOptions {
 }
 
 export type ProfileSetResult =
-  | { op: 'create' | 'update' | 'reinforce'; entry: ProfileEntry; previous?: ProfileEntry }
+  | { op: 'create' | 'update' | 'reinforce' | 'historical'; entry: ProfileEntry; previous?: ProfileEntry }
   | { op: 'blocked'; existing: ProfileEntry };
 
 export interface ListMemoriesOptions {
@@ -143,6 +143,11 @@ export class TrustBlockedError extends Error {
   override name = 'TrustBlockedError';
 }
 
+/** The row (or its chain head) is retired: it is never reopened or re-closed by an update. */
+export class MemoryRetiredError extends Error {
+  override name = 'MemoryRetiredError';
+}
+
 export interface Repo {
   // memories
   getMemory(id: string): Memory | undefined;
@@ -152,7 +157,12 @@ export interface Repo {
   listMemories(o?: ListMemoriesOptions): { items: Memory[]; next_cursor: string | null };
   activeMemories(o?: { limit?: number; offset?: number; kind?: MemoryKind }): Memory[];
   createMemory(d: MemoryDraft): Memory;
-  /** ADD-only update: close `id` (valid_to, retired_at, superseded_by) and insert the new row. */
+  /**
+   * ADD-only update: close the head of `id`'s chain (valid_to, retired_at, superseded_by) and
+   * insert the new row. A state change dated before the head's valid_from (an out-of-order
+   * event) is inserted as history behind the head instead, which stays current. Throws
+   * MemoryRetiredError when the head is retired.
+   */
   supersedeMemory(id: string, d: MemoryDraft, o?: SupersedeOptions): Memory;
   /** A restatement: bump confidence and updated_at, merge sources and tags. */
   reinforceMemory(id: string, o?: { sourceNodeIds?: number[]; tags?: string[]; confidence?: number }): Memory;
@@ -178,7 +188,7 @@ export interface Repo {
     value: string,
     o: { trust: MemoryTrust; sourceNodeIds?: number[]; validFrom?: number | null; cause?: string },
   ): ProfileSetResult;
-  /** ADD-only edit of one entry (key and/or value). */
+  /** ADD-only edit of one entry (key and/or value); out-of-order events land as history. */
   supersedeProfile(
     id: string,
     patch: { key?: string; value?: string },
@@ -186,6 +196,34 @@ export interface Repo {
   ): ProfileEntry;
   retireProfile(id: string, reason: string, o?: { retract?: boolean; validTo?: number | null }): ProfileEntry;
   deleteProfile(id: string): boolean;
+}
+
+/**
+ * Where an out-of-order event at `t` belongs in an ADD-only chain ending at `head`: `next` is
+ * the earliest version (walking back along the non-retracted predecessors) that starts after
+ * `t`, `prev` the version before it (starting at or before `t`), if any.
+ */
+function placeInChain<
+  T extends { id: string; retired_at: number | null; valid_to?: number | null; retire_reason?: string | null },
+>(head: T, t: number, preds: (id: string) => T[], from: (x: T) => number): { next: T; prev: T | undefined } {
+  let next = head;
+  const seen = new Set<string>([head.id]);
+  for (;;) {
+    const candidates = preds(next.id).filter(
+      (x) =>
+        !seen.has(x.id) &&
+        !isRetracted({
+          retired_at: x.retired_at,
+          valid_to: x.valid_to ?? null,
+          retire_reason: x.retire_reason ?? null,
+        }),
+    );
+    if (candidates.length === 0) return { next, prev: undefined };
+    const prev = candidates.reduce((a, b) => (from(b) > from(a) ? b : a));
+    if (from(prev) <= t) return { next, prev };
+    seen.add(prev.id);
+    next = prev;
+  }
 }
 
 const encodeCursor = (createdAt: number, id: string) => Buffer.from(`${createdAt}:${id}`).toString('base64url');
@@ -210,6 +248,8 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
       'UPDATE memories SET valid_to = ?, retired_at = ?, superseded_by = ?, retire_reason = ?, updated_at = ? WHERE id = ?',
     ),
     predecessors: db.prepare<{ id: string }>('SELECT id FROM memories WHERE superseded_by = ?'),
+    /** Re-point a closed predecessor at an inserted historical row (interval shortened). */
+    relink: db.prepare('UPDATE memories SET valid_to = ?, superseded_by = ?, updated_at = ? WHERE id = ?'),
     del: db.prepare('DELETE FROM memories WHERE id = ?'),
   };
   const p = {
@@ -233,6 +273,7 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
        WHERE id = ?`,
     ),
     predecessors: db.prepare<{ id: string }>('SELECT id FROM profile_entries WHERE superseded_by = ?'),
+    relink: db.prepare('UPDATE profile_entries SET valid_to = ?, superseded_by = ?, updated_at = ? WHERE id = ?'),
     del: db.prepare('DELETE FROM profile_entries WHERE id = ?'),
   };
 
@@ -394,36 +435,60 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
       const next = db.transaction(() => {
         const old = repo.headMemory(id);
         if (!old) throw new MemoryNotFoundError(`memory ${id} not found`);
+        if (old.retired_at !== null) throw new MemoryRetiredError(`memory ${old.id} is retired (${old.retire_reason})`);
         if (!canModify(d.trust, { type: 'memory', trust: old.trust ?? 'agent', kind: old.kind ?? 'fact' })) {
           throw new TrustBlockedError(`a ${d.trust}-trust source cannot overwrite ${old.trust}-trust memory ${old.id}`);
         }
         const oldFrom = old.valid_from ?? old.created_at;
+        const draft = (validFrom: number, validTo: number | null): MemoryDraft => ({
+          text: d.text,
+          kind: d.kind ?? old.kind,
+          tags: d.tags ?? old.tags,
+          entity_ids: d.entity_ids ?? old.entity_ids,
+          importance: d.importance ?? old.importance,
+          confidence: d.confidence ?? old.confidence,
+          valid_from: validFrom,
+          valid_to: validTo,
+          source_node_ids: d.source_node_ids ?? [],
+          created_by: d.created_by,
+          trust: d.trust,
+        });
+        const eventStart = d.valid_from ?? o.eventTs ?? now;
+        if (reason !== 'corrected' && eventStart < oldFrom) {
+          // Out of order: this state held before the current one. Record it as history behind
+          // the version that followed it; the head stays the current truth.
+          const { next: after, prev } = placeInChain(
+            old,
+            eventStart,
+            (x) => m.predecessors.all(x).flatMap((r) => getMemory(r.id) ?? []),
+            (x) => x.valid_from ?? x.created_at,
+          );
+          const end = after.valid_from ?? after.created_at;
+          const validTo = d.valid_to != null ? Math.min(d.valid_to, end) : end;
+          const created = insertMemory(draft(eventStart, validTo), now);
+          m.close.run(validTo, now, after.id, 'superseded', now, created.id);
+          if (prev && canModify(d.trust, { type: 'memory', trust: prev.trust ?? 'agent', kind: prev.kind ?? 'fact' })) {
+            const prevTo = prev.valid_to ?? end;
+            m.relink.run(Math.min(prevTo, eventStart), created.id, now, prev.id);
+            entities.closeLinksTo('memory', prev.id, Math.min(prevTo, eventStart));
+          }
+          return { created: getMemory(created.id)!, oldId: null };
+        }
         // A correction restates the same interval; a state change starts at the event.
-        const start =
-          reason === 'corrected' ? (d.valid_from ?? oldFrom) : Math.max(d.valid_from ?? o.eventTs ?? now, oldFrom);
+        const start = reason === 'corrected' ? (d.valid_from ?? oldFrom) : Math.max(eventStart, oldFrom);
         const closeAt = old.valid_to !== null && old.valid_to !== undefined ? Math.min(old.valid_to, start) : start;
-        const created = insertMemory(
-          {
-            text: d.text,
-            kind: d.kind ?? old.kind,
-            tags: d.tags ?? old.tags,
-            entity_ids: d.entity_ids ?? old.entity_ids,
-            importance: d.importance ?? old.importance,
-            confidence: d.confidence ?? old.confidence,
-            valid_from: start,
-            valid_to: d.valid_to ?? null,
-            source_node_ids: d.source_node_ids ?? [],
-            created_by: d.created_by,
-            trust: d.trust,
-          },
-          now,
-        );
+        const created = insertMemory(draft(start, d.valid_to ?? null), now);
         m.close.run(Math.max(closeAt, oldFrom), now, created.id, reason, now, old.id);
         entities.closeLinksTo('memory', old.id, Math.max(closeAt, oldFrom));
         return { created, oldId: old.id };
       })();
-      emitChanged(ctx, { entity: 'memory', op: 'retire', id: next.oldId, cause: o.cause ?? reason });
-      emitChanged(ctx, { entity: 'memory', op: 'update', id: next.created.id, cause: o.cause ?? reason });
+      if (next.oldId) emitChanged(ctx, { entity: 'memory', op: 'retire', id: next.oldId, cause: o.cause ?? reason });
+      emitChanged(ctx, {
+        entity: 'memory',
+        op: next.oldId ? 'update' : 'create',
+        id: next.created.id,
+        cause: o.cause ?? (next.oldId ? reason : 'historical'),
+      });
       return next.created;
     },
     reinforceMemory(id, o = {}) {
@@ -546,7 +611,9 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
           { key: k, value: v },
           { trust: o.trust, sourceNodeIds: o.sourceNodeIds ?? [], eventTs: o.validFrom ?? null },
         );
-        return { op: 'update', entry, previous: getProfile(existing.id)! };
+        const previous = getProfile(existing.id)!;
+        // An older value (out-of-order event) is recorded as history; `existing` stays current.
+        return { op: previous.retired_at === null ? 'historical' : 'update', entry, previous };
       }
       const id = ctx.newId();
       db.transaction(() => {
@@ -561,35 +628,63 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
       const reason = o.reason ?? 'superseded';
       const res = db.transaction(() => {
         let old = mustProfile(id);
-        while (old.superseded_by) {
+        const seen = new Set<string>();
+        while (old.superseded_by && !seen.has(old.id)) {
+          seen.add(old.id);
           const next = getProfile(old.superseded_by);
           if (!next) break;
           old = next;
         }
+        if (old.retired_at !== null) throw new MemoryRetiredError(`profile entry ${old.id} is retired`);
         if (!canModify(o.trust, { type: 'profile', trust: old.trust ?? 'user' })) {
           throw new TrustBlockedError(
             `a ${o.trust}-trust source cannot overwrite ${old.trust}-trust profile ${old.id}`,
           );
         }
         const oldFrom = old.valid_from ?? old.created_at;
-        const start = reason === 'corrected' ? oldFrom : Math.max(o.eventTs ?? now, oldFrom);
+        const eventStart = o.eventTs ?? now;
         const newId = ctx.newId();
-        p.insert.run(
-          newId,
-          (patch.key ?? old.key).trim(),
-          (patch.value ?? old.value).trim(),
-          JSON.stringify(uniq(o.sourceNodeIds ?? [])),
-          now,
-          now,
-          start,
-          o.trust,
-        );
+        const insert = (start: number) =>
+          p.insert.run(
+            newId,
+            (patch.key ?? old.key).trim(),
+            (patch.value ?? old.value).trim(),
+            JSON.stringify(uniq(o.sourceNodeIds ?? [])),
+            now,
+            now,
+            start,
+            o.trust,
+          );
+        if (reason !== 'corrected' && eventStart < oldFrom) {
+          // Out of order: an older value is history behind the version that followed it.
+          const { next: after, prev } = placeInChain(
+            p.get.get(old.id)!,
+            eventStart,
+            (x) => p.predecessors.all(x).flatMap((r) => p.get.get(r.id) ?? []),
+            (x) => x.valid_from ?? x.created_at,
+          );
+          const end = after.valid_from ?? after.created_at;
+          insert(eventStart);
+          p.close.run(end, now, after.id, 'superseded', now, newId);
+          if (prev && canModify(o.trust, { type: 'profile', trust: prev.trust ?? 'user' })) {
+            p.relink.run(Math.min(prev.valid_to ?? end, eventStart), newId, now, prev.id);
+          }
+          indexProfile(getProfile(newId)!);
+          return { newId, oldId: null };
+        }
+        const start = reason === 'corrected' ? oldFrom : Math.max(eventStart, oldFrom);
+        insert(start);
         p.close.run(start, now, newId, reason, now, old.id);
         indexProfile(getProfile(newId)!);
-        return { newId, oldId: old.id };
+        return { newId, oldId: old.id as string | null };
       })();
-      emitChanged(ctx, { entity: 'profile', op: 'retire', id: res.oldId, cause: reason });
-      emitChanged(ctx, { entity: 'profile', op: 'update', id: res.newId, cause: reason });
+      if (res.oldId) emitChanged(ctx, { entity: 'profile', op: 'retire', id: res.oldId, cause: reason });
+      emitChanged(ctx, {
+        entity: 'profile',
+        op: res.oldId ? 'update' : 'create',
+        id: res.newId,
+        cause: res.oldId ? reason : 'historical',
+      });
       return getProfile(res.newId)!;
     },
     retireProfile(id, reason, o = {}) {

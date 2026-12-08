@@ -627,10 +627,15 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
     // Leg 3: entity graph hop.
     const hops = o.graph_hops ?? RETRIEVAL.graphMaxHops;
     if (hops > 0) {
-      for (const g of graphLeg(ctx, entities, q, { hops, limit: RETRIEVAL.graphTopK * OVERSAMPLE, from, to, asOf })) {
-        if (types && !types.includes(g.owner.type)) continue;
-        const h = firstChunk.get(g.owner.type, g.owner.id);
-        if (h) addHit('graph', h, g.score);
+      try {
+        for (const g of graphLeg(ctx, entities, q, { hops, limit: RETRIEVAL.graphTopK * OVERSAMPLE, from, to, asOf })) {
+          if (types && !types.includes(g.owner.type)) continue;
+          const h = firstChunk.get(g.owner.type, g.owner.id);
+          if (h) addHit('graph', h, g.score);
+        }
+      } catch (err) {
+        // A failing leg degrades recall; it never fails the search.
+        ctx.log.warn('graph leg failed', { err: String(err) });
       }
     }
     // Leg 4: temporal.

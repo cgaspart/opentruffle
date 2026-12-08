@@ -43,6 +43,10 @@ const MONTHS = [
 ];
 const MONTH_RE =
   'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
+/** Months that are also common words or first names. */
+const NAME_LIKE_MONTHS = new Set(['may', 'mar', 'march', 'april', 'june', 'july', 'august']);
+/** Three-letter abbreviations that are not common words on their own. */
+const SHORT_MONTHS = new Set(['jan', 'feb', 'apr', 'aug', 'sep', 'oct', 'nov', 'dec']);
 const NUMBER_WORDS: Record<string, number> = {
   a: 1,
   an: 1,
@@ -172,6 +176,8 @@ function applyPrefix(prefix: string | undefined, start: number, end: number): Bo
 export function parseTemporal(query: string, now: number, timezone = 'UTC'): TemporalQuery {
   const tz = validTz(timezone);
   const q = query.toLowerCase();
+  // Offsets in `q` map onto `query` (for case checks) unless lower-casing changed the length.
+  const sameLength = q.length === query.length;
   const today = zonedParts(now, tz);
   const startToday = startOfDay(now, tz);
   const bounds: Bound[] = [];
@@ -253,26 +259,40 @@ export function parseTemporal(query: string, now: number, timezone = 'UTC'): Tem
     }
     return applyPrefix(m[1], start, end);
   });
-  // <month> [year] — "may"/"march" need a preposition or a year (they are also common words).
+  // <month> [day] [year]. Months that are also common words or first names ("may", "march",
+  // "april", "june", "july", "august") need a preposition, a day or a year, and are never a
+  // date when a capitalised word follows ("from April Jones").
   take(
     new RegExp(
-      `(?:\\b(as of|before|after|since|until|from|in|during|early|late|mid|of|by|last)\\s+)?\\b(${MONTH_RE})\\b\\.?(?:\\s+(\\d{4}))?`,
+      `(?:\\b(as of|before|after|since|until|from|in|during|early|late|mid|of|by|last|on)\\s+)?\\b(${MONTH_RE})\\b\\.?(?:\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b)?(?:,?\\s+(\\d{4}))?`,
     ),
     (m) => {
-      const prep = m[1];
+      const day = m[3] ? Number(m[3]) : undefined;
+      // "on" only dates a day ("on April 3"); "work on May …" is not a month.
+      const prep = m[1] === 'on' && day === undefined ? undefined : m[1];
       const word = m[2]!;
-      const year = m[3] ? Number(m[3]) : undefined;
-      if ((word === 'may' || word === 'mar' || word === 'march') && !prep && !year) return null;
-      if (
-        word.length === 3 &&
-        !prep &&
-        !year &&
-        !['jan', 'feb', 'apr', 'aug', 'sep', 'oct', 'nov', 'dec'].includes(word)
-      )
-        return null;
+      const year = m[4] ? Number(m[4]) : undefined;
+      if (NAME_LIKE_MONTHS.has(word)) {
+        if (!prep && !year && day === undefined) return null;
+        // The original casing: a capitalised word right after the month is a surname.
+        if (day === undefined && year === undefined && sameLength) {
+          const at = (m.index ?? 0) + m[0].length;
+          if (/^\s+\p{Lu}/u.test(query.slice(at))) return null;
+        }
+      }
+      if (word.length === 3 && !prep && !year && day === undefined && !SHORT_MONTHS.has(word)) return null;
       const mi = monthIndex(word);
       if (mi < 0) return null;
       let y = year ?? today.y;
+      if (day !== undefined) {
+        if (day < 1 || day > 31) return null;
+        const s = zonedMidnight(y, mi + 1, day, tz);
+        if (year === undefined && s > now) y -= 1;
+        const ds = zonedMidnight(y, mi + 1, day, tz);
+        const p =
+          prep && ['in', 'during', 'early', 'late', 'mid', 'of', 'last', 'on'].includes(prep) ? undefined : prep;
+        return applyPrefix(p, ds, zonedMidnight(y, mi + 1, day + 1, tz));
+      }
       if (year === undefined && (mi + 1 > today.m || prep === 'last')) y -= 1;
       const s = zonedMidnight(y, mi + 1, 1, tz);
       const e = zonedMidnight(y, mi + 2, 1, tz);

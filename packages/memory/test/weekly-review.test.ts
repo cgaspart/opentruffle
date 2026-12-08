@@ -88,7 +88,8 @@ describe('weekly review', () => {
     const bob = entities.resolve({ kind: 'person', name: 'Bob Smith', aliases: ['Bobby'] }).entity;
     h.clock.advance(1000);
     const robert = entities.resolve({ kind: 'person', name: 'Robert Smith' }).entity;
-    // A later import gave Robert the same alias.
+    // A later import gave Robert Bob's full name as an alias (and the same nickname).
+    h.db.prepare('INSERT INTO entity_aliases(alias_norm, entity_id) VALUES (?, ?)').run('bob smith', robert.id);
     h.db.prepare('INSERT INTO entity_aliases(alias_norm, entity_id) VALUES (?, ?)').run('bobby', robert.id);
     const acme = entities.resolve({ kind: 'org', name: 'Acme Corp' }, axisVec(3)).entity;
     h.clock.advance(1000);
@@ -113,6 +114,25 @@ describe('weekly review', () => {
     expect(entities.findByAlias('robert smith').map((e) => e.id)).toEqual([bob.id]);
     expect(h.memory.repo.getMemory(m.memory!.id)!.entity_ids).toEqual([bob.id]);
     expect(entities.findByAlias('acme corporation').map((e) => e.id)).toEqual([acme.id]);
+  });
+
+  it('does not merge different people who only share a first name', async () => {
+    const h = harness();
+    quietLlm(h);
+    const { entities, weeklyReview } = h.memory;
+    const chen = entities.resolve({ kind: 'person', name: 'Sarah Chen', aliases: ['Sarah'] }).entity;
+    const lee = entities.resolve({ kind: 'person', name: 'Sarah Lee', aliases: ['Sarah'] }).entity;
+    expect(lee.id).not.toBe(chen.id);
+    expect(
+      entities
+        .findByAlias('sarah')
+        .map((e) => e.id)
+        .sort(),
+    ).toEqual([chen.id, lee.id].sort());
+    const r = await weeklyReview.run();
+    expect(r.merged_entities).toBe(0);
+    expect(entities.get(chen.id)).toBeDefined();
+    expect(entities.get(lee.id)).toBeDefined();
   });
 
   it('LLM review retires agent rows, skips user-trust rows and only touches its own batch', async () => {

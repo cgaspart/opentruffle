@@ -5,7 +5,7 @@ import type { z } from 'zod';
 import { emitChanged, type MemoryContext } from './context.js';
 import type { Entities } from './entities.js';
 import type { Insights } from './insights.js';
-import { MemoryNotFoundError, normText, type Repo, TrustBlockedError } from './repo.js';
+import { MemoryNotFoundError, MemoryRetiredError, normText, type Repo, TrustBlockedError } from './repo.js';
 import type { Writer } from './writer.js';
 
 /**
@@ -65,6 +65,7 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.onError((err) => {
     if (err instanceof MemoryNotFoundError) return fail(404, 'not_found', err.message);
     if (err instanceof TrustBlockedError) return fail(409, 'trust_blocked', err.message);
+    if (err instanceof MemoryRetiredError) return fail(409, 'not_current', err.message);
     ctx.log.error('memory http error', { err: String(err) });
     return fail(500, 'internal', 'internal error');
   });
@@ -95,6 +96,20 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
     const key = b.data.key?.trim() || cur.key;
     const value = b.data.value?.trim() || cur.value;
     if (key === cur.key && normText(value) === normText(cur.value) && value === cur.value) return c.json(cur, 200);
+    if (cur.superseded_by !== null || cur.retired_at !== null) {
+      // Correcting a historical version would retract the current truth: edit the head instead.
+      let head = cur;
+      const seen = new Set<string>();
+      while (head.superseded_by && !seen.has(head.id)) {
+        seen.add(head.id);
+        const next = repo.getProfile(head.superseded_by);
+        if (!next) break;
+        head = next;
+      }
+      return fail(409, 'not_current', 'profile entry is not the current version; edit the current one', {
+        current_id: head.id !== cur.id && head.retired_at === null ? head.id : null,
+      });
+    }
     // A Settings edit corrects the entry: the old row is retracted, the new one keeps its validity.
     const next = repo.supersedeProfile(cur.id, { key, value }, { trust: 'user', reason: 'corrected' });
     return c.json(next, 200);
@@ -167,6 +182,13 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
     let result = cur;
     const textChanged = p.text !== undefined && p.text.trim() !== cur.text;
     const kindChanged = p.kind !== undefined && p.kind !== cur.kind;
+    if ((textChanged || kindChanged) && (cur.superseded_by !== null || cur.retired_at !== null)) {
+      // Correcting a historical or retired version would retract the current truth.
+      const head = repo.headMemory(cur.id);
+      return fail(409, 'not_current', 'memory is not the current version; edit the current one', {
+        current_id: head && head.id !== cur.id && head.retired_at === null ? head.id : null,
+      });
+    }
     if (textChanged || kindChanged) {
       // ADD-only: the user's edit corrects the statement; the old version is retracted history.
       result = repo.supersedeMemory(

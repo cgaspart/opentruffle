@@ -15,7 +15,7 @@ import { completeJson } from './llm.js';
 import { renderPrompt } from './prompts.js';
 import type { Repo } from './repo.js';
 import type { Retrieval } from './retrieve.js';
-import { combineTrust, nodeTrust } from './trust.js';
+import { combineTrust, nodeTrust, signalTrust, supportedBy, type TrustNode } from './trust.js';
 import { estimateTokens, isoDay, isoMinute, parseJson, placeholders, truncate, uniq } from './util.js';
 import type { Writer } from './writer.js';
 
@@ -41,6 +41,22 @@ const MAX_WINDOW_NODES = 120;
 const MAX_WINDOW_TOKENS = 12_000;
 const MAX_NODE_CHARS = 2_000;
 const MAX_TOOL_RESULT_CHARS = 600;
+/**
+ * Failed attempts at the same cursor before the window there is skipped. After a failure the
+ * nodes of the failed window are re-reflected in windows a quarter of its size, so a
+ * deterministic failure (invalid output, an oversized input) is narrowed down to a few nodes
+ * before they are given up, instead of blocking the thread's reflection for good.
+ */
+const MAX_WINDOW_ATTEMPTS = 3;
+
+/** Failure bookkeeping in memory_state: shrink windows until node `to`; `tries` at `cursor`. */
+interface WindowFailure {
+  cursor: number;
+  tries: number;
+  size: number;
+  to: number;
+  error?: string;
+}
 
 export interface ReflectSummary {
   windows: number;
@@ -73,7 +89,16 @@ export interface WindowSource {
   anchor: string;
   nodeId?: number;
   ts: number;
+  /** Provenance of the content (who said it). */
   trust: MemoryTrust;
+  /**
+   * Trust as a causal signal for insights (a tool error, a rejected approval or an internal
+   * observation is the agent's own experience even when its payload is external). Defaults to
+   * `trust`.
+   */
+  signal?: MemoryTrust;
+  /** Raw content (for checking that a cited user turn supports a statement). */
+  text?: string;
   line: string;
 }
 
@@ -143,6 +168,8 @@ export function createReflector(d: ReflectorDeps): Reflector {
   const { ctx, repo, insights, entities, retrieval, writer, indexer } = d;
   const { db } = ctx;
   const cursorKey = (threadId: number) => `reflect:thread:${threadId}`;
+  const failKey = (threadId: number) => `reflect:thread:${threadId}:failure`;
+  const stateDel = (c: MemoryContext, key: string) => c.db.prepare('DELETE FROM memory_state WHERE key = ?').run(key);
 
   /** Make sure the window's nodes are in the retrieval index (§4.6 Indexing). */
   function ensureIndexed(n: NodeRow, text: string): void {
@@ -287,14 +314,35 @@ export function createReflector(d: ReflectorDeps): Reflector {
   const sourceNodes = (w: ReflectWindow, ids: number[] | undefined) =>
     uniq((ids ?? []).filter((id) => w.nodeIds.has(id)));
 
-  /** Trust and event time of a statement from its cited sources (the window's when none are cited). */
-  function provenance(w: ReflectWindow, ids: number[]): { trust: MemoryTrust; eventTs: number } {
+  /**
+   * Trust and event time of a statement from its cited sources (the window's when none are
+   * cited). The LLM picks the citations, so when the window also holds external content a `user`
+   * citation only counts if that user turn actually supports the statement; otherwise the claim
+   * may have been injected by the external content and is capped at `agent`.
+   */
+  function provenance(w: ReflectWindow, ids: number[], statement?: string): { trust: MemoryTrust; eventTs: number } {
     const cited = w.sources.filter((s) => s.nodeId !== undefined && ids.includes(s.nodeId));
     if (cited.length === 0) return { trust: w.trust, eventTs: w.endTs };
-    return {
-      trust: combineTrust(cited.map((s) => s.trust)),
-      eventTs: Math.max(...cited.map((s) => s.ts)),
-    };
+    let trust = combineTrust(cited.map((s) => s.trust));
+    if (trust === 'user' && statement && w.sources.some((s) => s.trust === 'external')) {
+      const userText = cited.filter((s) => s.trust === 'user').map((s) => s.text ?? s.line);
+      if (!supportedBy(statement, userText, [ctx.settings.get('user_name') ?? ''])) trust = 'agent';
+    }
+    return { trust, eventTs: Math.max(...cited.map((s) => s.ts)) };
+  }
+
+  /**
+   * May an insight with these cited causes be written? Insights learn from the agent's own
+   * experience: feedback, tool errors, rejected approvals, observations. They are blocked only
+   * when their cited evidence is entirely ingested external content (or, uncited, when the
+   * whole window is).
+   */
+  function insightAllowed(w: ReflectWindow, ids: number[]): boolean {
+    const signals = (xs: WindowSource[]) => xs.map((s) => s.signal ?? s.trust);
+    const cited = w.sources.filter((s) => s.nodeId !== undefined && ids.includes(s.nodeId));
+    if (cited.length > 0) return signals(cited).some((t) => t !== 'external');
+    if (w.sources.length === 0) return w.extras.length > 0 && w.trust !== 'external';
+    return signals(w.sources).some((t) => t !== 'external');
   }
 
   const createdBy = (t: MemoryTrust) =>
@@ -308,7 +356,7 @@ export function createReflector(d: ReflectorDeps): Reflector {
       for (const p of out.profile) {
         if (!p.key.trim() || !p.value.trim()) continue;
         const ids = sourceNodes(w, p.source_node_ids);
-        const prov = provenance(w, ids);
+        const prov = provenance(w, ids, p.value);
         const r = await writer.setProfile(p.key, p.value, {
           trust: prov.trust,
           sourceNodeIds: ids,
@@ -321,7 +369,7 @@ export function createReflector(d: ReflectorDeps): Reflector {
       // Memories.
       for (const m of out.memories) {
         const ids = sourceNodes(w, m.source_node_ids);
-        const prov = provenance(w, ids);
+        const prov = provenance(w, ids, m.text);
         const draft = {
           text: m.text,
           ...(m.kind ? { kind: m.kind } : {}),
@@ -372,11 +420,10 @@ export function createReflector(d: ReflectorDeps): Reflector {
         });
         s.relations++;
       }
-      // Insights (behavioural lessons): never from external-only windows.
+      // Insights (behavioural lessons): never from purely external evidence.
       for (const i of out.insights) {
         const nodeIds = sourceNodes(w, i.cause_node_ids);
-        const prov = provenance(w, nodeIds);
-        if (prov.trust === 'external') {
+        if (!insightAllowed(w, nodeIds)) {
           audit(ctx, 'insight.trust_blocked', i.id ?? null, { op: i.op, text: i.text });
           bump(s.insights, 'blocked');
           s.blocked++;
@@ -413,7 +460,7 @@ export function createReflector(d: ReflectorDeps): Reflector {
       for (const c of out.corrections) {
         if (!c.old.trim() || !c.new.trim()) continue;
         const ids = sourceNodes(w, c.source_node_ids);
-        const prov = provenance(w, ids);
+        const prov = provenance(w, ids, c.new);
         ctx.jobs.enqueue(JOB_TYPES.memorySweep, { old: c.old, new: c.new, source_node_ids: ids, trust: prov.trust });
         s.corrections++;
       }
@@ -426,38 +473,60 @@ export function createReflector(d: ReflectorDeps): Reflector {
       const lastRun = stored?.last_run_at ?? 0;
       let total = emptySummary();
       let approvals = rejectedApprovals(threadId, lastRun);
+      // Every status: a still-streaming node ends the window (it is reflected once complete).
       const select = db.prepare<NodeRow>(
         `SELECT id, thread_id, run_id, role, kind, content, data, status, source_app, source_uri, occurred_at, created_at
-         FROM nodes WHERE thread_id = ? AND id > ? AND status <> 'streaming' ORDER BY id LIMIT ?`,
+         FROM nodes WHERE thread_id = ? AND id > ? ORDER BY id LIMIT ?`,
       );
       for (;;) {
         if (o.signal?.aborted) break;
-        const rows = select.all(threadId, cursor, MAX_WINDOW_NODES);
+        const failState = stateGet<WindowFailure>(ctx, failKey(threadId));
+        const failure = failState && cursor < failState.to ? failState : undefined;
+        const tries = failure?.cursor === cursor ? failure.tries : 0;
+        const limit = failure ? Math.max(1, failure.size) : MAX_WINDOW_NODES;
+        const rows = select.all(threadId, cursor, limit);
         if (rows.length === 0) break;
         const sources: WindowSource[] = [];
         let tokens = 0;
         let last = cursor;
+        let blocked = false;
+        let consumed = 0;
         for (const n of rows) {
+          if (n.status === 'streaming') {
+            blocked = true;
+            break;
+          }
           const line = nodeLine(n);
           last = n.id;
+          consumed++;
           if (line) {
             ensureIndexed(n, n.content);
+            const tn: TrustNode = {
+              role: n.role,
+              kind: n.kind,
+              source_app: n.source_app,
+              status: n.status,
+              content: n.content,
+              data: parseJson<Record<string, unknown>>(n.data, {}),
+            };
             sources.push({
               anchor: `n:${n.id}`,
               nodeId: n.id,
               ts: n.occurred_at ?? n.created_at,
-              trust: nodeTrust(n),
+              trust: nodeTrust(tn),
+              signal: signalTrust(tn),
+              text: truncate(n.content, MAX_NODE_CHARS),
               line,
             });
             tokens += estimateTokens(line);
           }
           if (tokens > MAX_WINDOW_TOKENS) break;
         }
+        if (last === cursor) break; // the next node is still streaming
         const extras = [
           ...sources.filter((x) => x.line.includes('(ERROR)')).map((x) => x.line.slice(0, 600)),
           ...approvals,
         ];
-        approvals = [];
         if (sources.length > 0 || extras.length > 0) {
           const w: ReflectWindow = {
             label: `thread ${threadId}`,
@@ -471,11 +540,45 @@ export function createReflector(d: ReflectorDeps): Reflector {
               'agent',
             ),
           };
-          total = mergeSummary(total, await runWindow(w, o.signal));
+          try {
+            total = mergeSummary(total, await runWindow(w, o.signal));
+          } catch (err) {
+            if (o.signal?.aborted) throw err;
+            const n = tries + 1;
+            if (n < MAX_WINDOW_ATTEMPTS) {
+              // Retried in smaller windows by the next memory.reflect job.
+              const next: WindowFailure = {
+                cursor,
+                tries: n,
+                size: Math.max(1, Math.floor(consumed / 4)),
+                to: Math.max(failure?.to ?? 0, last),
+                error: truncate(String(err), 300),
+              };
+              stateSet(ctx, failKey(threadId), next);
+              throw err;
+            }
+            ctx.log.warn('reflector: giving up on a window after repeated failures', {
+              thread: threadId,
+              from_node: cursor + 1,
+              to_node: last,
+              err: String(err),
+            });
+            audit(ctx, 'reflect.window_skipped', `thread:${threadId}`, {
+              from_node: cursor + 1,
+              to_node: last,
+              attempts: n,
+              error: truncate(String(err), 300),
+            });
+          }
         }
+        approvals = [];
         cursor = last;
         stateSet(ctx, cursorKey(threadId), { last_node_id: cursor, last_run_at: ctx.clock.now() });
-        if (rows.length < MAX_WINDOW_NODES && last === rows[rows.length - 1]!.id) break;
+        if (failState) {
+          if (failure && last < failure.to) stateSet(ctx, failKey(threadId), { ...failure, cursor: last, tries: 0 });
+          else stateDel(ctx, failKey(threadId));
+        }
+        if (blocked || (rows.length < limit && last === rows[rows.length - 1]!.id)) break;
       }
       if (!stored && total.windows === 0) {
         stateSet(ctx, cursorKey(threadId), { last_node_id: cursor, last_run_at: ctx.clock.now() });
@@ -525,7 +628,15 @@ export function createReflector(d: ReflectorDeps): Reflector {
         if (!indexer.isIndexed({ type: 'context_item', id: r.id })) {
           indexer.index({ type: 'context_item', id: r.id }, r.content, ts);
         }
-        batch.push({ anchor, ...(r.node_id ? { nodeId: r.node_id } : {}), ts, trust: 'external', line });
+        batch.push({
+          anchor,
+          ...(r.node_id ? { nodeId: r.node_id } : {}),
+          ts,
+          trust: 'external',
+          signal: 'external',
+          text: truncate(r.content, MAX_NODE_CHARS),
+          line,
+        });
         tokens += estimateTokens(line);
         if (tokens > MAX_WINDOW_TOKENS) await flush();
       }

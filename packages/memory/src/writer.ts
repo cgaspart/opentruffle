@@ -1,8 +1,8 @@
-import { type Memory, type MemoryTrust, type ProfileEntry, RETRIEVAL } from '@opentruffle/shared';
+import { type Memory, type MemoryKind, type MemoryTrust, type ProfileEntry, RETRIEVAL } from '@opentruffle/shared';
 import { audit, emitChanged, type MemoryContext } from './context.js';
 import type { Entities, EntityDraft } from './entities.js';
 import type { Indexer } from './indexer.js';
-import { type MemoryDraft, normText, type Repo, TrustBlockedError } from './repo.js';
+import { type MemoryDraft, MemoryRetiredError, normText, type Repo, TrustBlockedError } from './repo.js';
 import { canModify } from './trust.js';
 import { blobVec, contentWords, cosine, jaccard, uniq, vecBlob } from './util.js';
 
@@ -12,7 +12,8 @@ import { blobVec, contentWords, cosine, jaccard, uniq, vecBlob } from './util.js
  * external-trust anti-poisoning gate. Used by the reflector, sweeper, memory tools and HTTP.
  */
 
-export type WriteOp = 'create' | 'reinforce' | 'supersede' | 'candidate' | 'blocked' | 'retire' | 'noop';
+/** `historical`: an older state recorded behind the current one (an out-of-order event). */
+export type WriteOp = 'create' | 'reinforce' | 'supersede' | 'historical' | 'candidate' | 'blocked' | 'retire' | 'noop';
 
 export interface WriteResult {
   op: WriteOp;
@@ -30,11 +31,22 @@ export interface MemoryWriteDraft extends Omit<MemoryDraft, 'entity_ids'> {
 
 const NEGATIONS = new Set(['not', 'no', 'never', "don't", "doesn't", "didn't", "isn't", "won't", "can't", 'nor']);
 
+/** Lower-cased words that appear capitalized in `text` (names, places, organisations). */
+function capitalized(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of text.normalize('NFKC').matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu)) {
+    if (/^\p{Lu}/u.test(m[0])) out.add(m[0].toLowerCase());
+  }
+  return out;
+}
+
 /**
  * Two near-identical statements: same text, or the same content words apart from a small
- * difference that carries no number, date or negation. Anything else is a state change.
+ * difference that carries no number, date, negation or name. A changed proper noun ("Acme" →
+ * "Initech", "Berlin" → "Munich") or alias in `names` is a state change, however long the
+ * statement.
  */
-export function isRestatement(a: string, b: string): boolean {
+export function isRestatement(a: string, b: string, names: Iterable<string> = []): boolean {
   if (normText(a) === normText(b)) return true;
   const A = contentWords(a);
   const B = contentWords(b);
@@ -43,6 +55,9 @@ export function isRestatement(a: string, b: string): boolean {
   const diff = [...setA].filter((x) => !setB.has(x)).concat([...setB].filter((x) => !setA.has(x)));
   if (diff.length === 0) return true;
   if (diff.some((t) => /\d/.test(t) || NEGATIONS.has(t))) return false;
+  const proper = new Set([...capitalized(a), ...capitalized(b)]);
+  for (const n of names) for (const w of contentWords(n)) proper.add(w);
+  if (diff.some((t) => proper.has(t))) return false;
   return jaccard(setA, setB) >= 0.85;
 }
 
@@ -51,18 +66,25 @@ export interface Writer {
   embedText(text: string): Promise<Float32Array | null>;
   /** Resolve entity drafts to canonical entity ids (embeds names for same-kind matching). */
   resolveEntities(drafts: EntityDraft[], o?: { trust?: MemoryTrust }): Promise<string[]>;
-  /** Most similar active memories to `vec` (cosine), best first. */
-  similarActive(vec: Float32Array, limit?: number): { memory: Memory; sim: number }[];
+  /** Most similar active memories to `vec` (cosine), best first; optionally of one kind. */
+  similarActive(vec: Float32Array, limit?: number, kind?: MemoryKind): { memory: Memory; sim: number }[];
   /**
-   * Write a statement with dedupe: an exact or > 0.92-cosine match reinforces (restatement) or
-   * supersedes ADD-only (state change, subject to the trust gate); otherwise create. A blocked
-   * supersede from an external source is stored as a separate low-confidence candidate.
+   * Write a statement with dedupe against active memories of the same kind: an exact or
+   * > 0.92-cosine match reinforces (restatement) or supersedes ADD-only (state change of a fact,
+   * preference or decision, subject to the trust gate); otherwise create. Episodes are dated
+   * events, never states: a similar episode is a new row unless it is a restatement. A blocked
+   * supersede from an external source is stored as a separate low-confidence candidate. A state
+   * older than the current one is recorded as history behind it (`historical`).
    */
   write(
     d: MemoryWriteDraft,
     o?: { eventTs?: number | null; cause?: string; vec?: Float32Array | null },
   ): Promise<WriteResult>;
-  /** ADD-only update of a known memory (follows the chain to its head). */
+  /**
+   * ADD-only update of a known memory (follows the chain to its head). An explicit update is a
+   * change unless the text is identical; a retired head is never reopened — the statement is
+   * then written as a new memory.
+   */
   update(
     id: string,
     d: MemoryWriteDraft,
@@ -82,7 +104,7 @@ export interface Writer {
     value: string,
     o: { trust: MemoryTrust; sourceNodeIds?: number[]; validFrom?: number | null; cause?: string },
   ): Promise<{
-    op: 'create' | 'update' | 'reinforce' | 'candidate' | 'blocked';
+    op: 'create' | 'update' | 'reinforce' | 'historical' | 'candidate' | 'blocked';
     entry?: ProfileEntry;
     memory?: Memory;
   }>;
@@ -101,8 +123,10 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
     }
   }
 
-  function similarActive(vec: Float32Array, limit = 5): { memory: Memory; sim: number }[] {
+  function similarActive(vec: Float32Array, limit = 5, kind?: MemoryKind): { memory: Memory; sim: number }[] {
     const now = ctx.clock.now();
+    const kindSql = kind ? 'AND m.kind = ?' : '';
+    const kindArg = kind ? [kind] : [];
     let rows: { id: string; d: number }[];
     try {
       rows = db
@@ -110,18 +134,18 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
           `SELECT m.id AS id, MIN(vec_distance_cosine(v.embedding, ?)) AS d
            FROM memories m JOIN chunks c ON c.owner_type = 'memory' AND c.owner_id = m.id
            JOIN chunks_vec v ON v.rowid = c.id
-           WHERE m.retired_at IS NULL AND (m.valid_to IS NULL OR m.valid_to > ?)
+           WHERE m.retired_at IS NULL AND (m.valid_to IS NULL OR m.valid_to > ?) ${kindSql}
            GROUP BY m.id ORDER BY d ASC LIMIT ?`,
         )
-        .all(vecBlob(vec), now, limit);
+        .all(vecBlob(vec), now, ...kindArg, limit);
     } catch {
       rows = db
         .prepare<{ id: string; embedding: Buffer }>(
           `SELECT m.id AS id, v.embedding AS embedding FROM memories m
            JOIN chunks c ON c.owner_type = 'memory' AND c.owner_id = m.id JOIN chunks_vec v ON v.rowid = c.id
-           WHERE m.retired_at IS NULL AND (m.valid_to IS NULL OR m.valid_to > ?)`,
+           WHERE m.retired_at IS NULL AND (m.valid_to IS NULL OR m.valid_to > ?) ${kindSql}`,
         )
-        .all(now)
+        .all(now, ...kindArg)
         .map((r) => ({ id: r.id, d: 1 - cosine(vec, blobVec(r.embedding)) }))
         .sort((a, b) => a.d - b.d)
         .slice(0, limit);
@@ -145,14 +169,14 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
     if (pending.length) await indexer.embedOwners(pending.map((r) => ({ type: 'memory' as const, id: r.owner_id })));
   }
 
-  function exactActive(text: string): Memory | undefined {
+  function exactActive(text: string, kind: MemoryKind): Memory | undefined {
     const n = normText(text);
     const rows = db
       .prepare<{ id: string; text: string }>(
         `SELECT id, text FROM memories WHERE retired_at IS NULL AND (valid_to IS NULL OR valid_to > ?)
-           AND lower(text) = lower(?)`,
+           AND kind = ? AND lower(text) = lower(?)`,
       )
-      .all(ctx.clock.now(), text.trim());
+      .all(ctx.clock.now(), kind, text.trim());
     const hit = rows.find((r) => normText(r.text) === n);
     return hit ? repo.getMemory(hit.id) : undefined;
   }
@@ -188,6 +212,14 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
     return { ...rest, entity_ids: uniq([...(d.entity_ids ?? []), ...fromEntities]) };
   }
 
+  /** Names and aliases of entities, for spotting a changed name between two statements. */
+  function entityNames(ids: string[]): string[] {
+    return uniq(ids).flatMap((eid) => {
+      const e = entities.get(eid);
+      return e ? [e.name, ...e.aliases] : [];
+    });
+  }
+
   function storeCandidate(d: MemoryDraft, blockedBy: Memory, cause?: string): WriteResult {
     const candidate = repo.createMemory({
       ...d,
@@ -219,7 +251,9 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
         reason: o.reason ?? 'superseded',
         ...(o.cause ? { cause: o.cause } : {}),
       });
-      return { op: 'supersede', memory, previous: old };
+      // An out-of-order (older) state lands behind the head, which stays current.
+      const historical = memory.retired_at !== null && repo.getMemory(old.id)?.retired_at === null;
+      return { op: historical ? 'historical' : 'supersede', memory, previous: old };
     } catch (err) {
       if (err instanceof TrustBlockedError) return storeCandidate(d, old, o.cause);
       throw err;
@@ -234,7 +268,8 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
       const d = await prepare(raw);
       const text = d.text.trim();
       if (!text) return { op: 'noop', reason: 'empty text' };
-      const exact = exactActive(text);
+      const kind = d.kind ?? 'fact';
+      const exact = exactActive(text, kind);
       if (exact) {
         const memory = repo.reinforceMemory(exact.id, {
           sourceNodeIds: d.source_node_ids ?? [],
@@ -248,9 +283,11 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
       await catchUpActiveVectors();
       const vec = o.vec !== undefined ? o.vec : await embedText(text);
       if (vec) {
-        const best = similarActive(vec, 3)[0];
+        const best = similarActive(vec, 3, kind)[0];
         if (best && best.sim > RETRIEVAL.dedupeCosine) {
-          if (isRestatement(best.memory.text, text)) {
+          if (
+            isRestatement(best.memory.text, text, entityNames([...best.memory.entity_ids, ...(d.entity_ids ?? [])]))
+          ) {
             const memory = repo.reinforceMemory(best.memory.id, {
               sourceNodeIds: d.source_node_ids ?? [],
               tags: d.tags ?? [],
@@ -258,7 +295,12 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
             });
             return { op: 'reinforce', memory, previous: best.memory };
           }
-          return supersedeOrCandidate(best.memory, d, o);
+          // Episodes are dated events, not states: a similar one is another event.
+          if (kind !== 'episode') {
+            const res = supersedeOrCandidate(best.memory, d, o);
+            if (res.memory) await indexer.embedOwners([{ type: 'memory', id: res.memory.id }]);
+            return res;
+          }
         }
       }
       const memory = repo.createMemory(d);
@@ -268,8 +310,15 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
     async update(id, raw, o = {}) {
       const head = repo.headMemory(id);
       if (!head) return { op: 'noop', reason: `memory ${id} not found` };
+      if (!raw.text.trim()) return { op: 'noop', reason: 'empty text' };
+      if (head.retired_at !== null) {
+        // Retired (retracted, expired or deleted from the current truth): never reopen or
+        // re-close it. The statement stands on its own as a new memory.
+        return writer.write({ ...raw, kind: raw.kind ?? head.kind }, o);
+      }
       const d = await prepare(raw);
-      if (head.retired_at === null && isRestatement(head.text, d.text)) {
+      // An explicit update names its target: only an identical text is a no-op restatement.
+      if (normText(head.text) === normText(d.text) && (d.kind === undefined || d.kind === head.kind)) {
         const memory = repo.reinforceMemory(head.id, {
           sourceNodeIds: d.source_node_ids ?? [],
           tags: d.tags ?? [],
@@ -277,7 +326,13 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
         });
         return { op: 'reinforce', memory, previous: head };
       }
-      const res = supersedeOrCandidate(head, d, o);
+      let res: WriteResult;
+      try {
+        res = supersedeOrCandidate(head, d, o);
+      } catch (err) {
+        if (err instanceof MemoryRetiredError) return writer.write(raw, o);
+        throw err;
+      }
       if (res.memory) await indexer.embedOwners([{ type: 'memory', id: res.memory.id }]);
       return res;
     },

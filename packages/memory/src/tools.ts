@@ -10,8 +10,9 @@ import type { Writer } from './writer.js';
 /**
  * Memory tools (§4.2): memory_search, memory_write, memory_update, memory_retire, profile_set,
  * insight_write, insight_revise. Writes go through the structured writer (dedupe, ADD-only,
- * trust gate). Trust follows the run trigger: proactive runs act on ingested data, so their
- * writes are external-trust and cannot overwrite the user's own memories.
+ * trust gate). Trust follows the run trigger: only conversational runs write as `agent`;
+ * proactive, scheduled, card, worker and API runs act on ingested data, so their writes are
+ * external-trust and cannot overwrite the user's own memories (see `triggerTrust`).
  */
 
 export interface MemoryToolDeps {
@@ -88,6 +89,7 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
         create: `Saved memory m:${id}.`,
         reinforce: `Already known (m:${id}); reinforced.`,
         supersede: `Updated: m:${r.previous?.id} superseded by m:${id}.`,
+        historical: `Saved m:${id} as history: m:${r.previous?.id} is newer and stays current.`,
         candidate: `Saved as unverified m:${id} (conflicts with a memory from a more trusted source).`,
         noop: `Nothing saved (${r.reason ?? 'no change'}).`,
       };
@@ -180,7 +182,7 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
       const p = parse(A.insight_write, args);
       if (!p.ok) return p.res;
       if (triggerTrust(ctx.trigger) === 'external') {
-        return { content: 'Insights cannot be written from proactive runs on ingested data.', isError: true };
+        return { content: 'Insights cannot be written from background runs on ingested data.', isError: true };
       }
       const scopeRef =
         p.data.scope === 'thread' ? (p.data.scope_ref ?? String(ctx.threadId)) : (p.data.scope_ref ?? null);
@@ -201,7 +203,7 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
       const p = parse(A.insight_revise, args);
       if (!p.ok) return p.res;
       if (triggerTrust(ctx.trigger) === 'external') {
-        return { content: 'Insights cannot be revised from proactive runs on ingested data.', isError: true };
+        return { content: 'Insights cannot be revised from background runs on ingested data.', isError: true };
       }
       const id = p.data.id.replace(/^i:/, '');
       const cur = insights.get(id);

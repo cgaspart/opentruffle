@@ -209,6 +209,16 @@ export function createSweeper(d: {
               },
               { reason: 'corrected', cause: 'sweep' },
             );
+            if (r.op === 'reinforce' || r.op === 'noop') {
+              // Nothing was rewritten: do not log a correction that did not happen.
+              changes.push({
+                target_type: 'memory',
+                target_id: t.id,
+                action: 'no_change',
+                reason: r.reason ?? 'already states the correction',
+              });
+              continue;
+            }
             changes.push({
               target_type: 'memory',
               target_id: t.id,

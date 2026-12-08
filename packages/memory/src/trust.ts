@@ -1,4 +1,5 @@
 import type { MemoryKind, MemoryTrust, RunTrigger } from '@opentruffle/shared';
+import { contentWords } from './util.js';
 
 /** Rank used to combine sources: the least trusted source wins. */
 const RANK: Record<MemoryTrust, number> = { external: 0, agent: 1, user: 2 };
@@ -22,19 +23,101 @@ export function combineTrust(sources: Iterable<MemoryTrust>, fallback: MemoryTru
 
 export const minTrust = (a: MemoryTrust, b: MemoryTrust): MemoryTrust => (RANK[a] <= RANK[b] ? a : b);
 
-/** Trust of a node by role/kind/provenance. */
-export function nodeTrust(n: { role: string; kind: string; source_app: string | null }): MemoryTrust {
+/**
+ * Tools whose output is the agent's own state (memory, history, thread and tool plumbing), not
+ * ingested app/web data.
+ */
+export const INTERNAL_TOOLS =
+  /^(memory_|profile_set|insight_|history_|tools_find|threads_list|context_message|attachment_read|doc_extract)/;
+
+/** Context-node purposes that carry ingested items (as opposed to internal observations). */
+const INGESTED_CONTEXT_PURPOSES = new Set(['card_seed', 'onboarding', 'recall', 'bulletin_digest']);
+
+export interface TrustNode {
+  role: string;
+  kind: string;
+  source_app: string | null;
+  status?: string | undefined;
+  content?: string | undefined;
+  /** Parsed `nodes.data`. */
+  data?: Record<string, unknown> | undefined;
+}
+
+/**
+ * A context node that is an internal observation (card engagement statistics, thread hand-offs):
+ * no source app, no ingested context item and no ingesting purpose.
+ */
+export function isInternalObservation(n: TrustNode): boolean {
+  if (n.kind !== 'context_item' || n.source_app) return false;
+  const d = n.data ?? {};
+  if (typeof d.context_item_id === 'string' || typeof d.app_id === 'string') return false;
+  return !(typeof d.purpose === 'string' && INGESTED_CONTEXT_PURPOSES.has(d.purpose));
+}
+
+/** Trust of a node's content by role/kind/provenance. */
+export function nodeTrust(n: TrustNode): MemoryTrust {
   if (n.source_app) return 'external';
   if (n.role === 'user' && n.kind === 'message') return 'user';
+  if (isInternalObservation(n)) return 'agent';
   // Tool output carries app/web data: never more trusted than its origin.
   if (n.role === 'tool' || n.kind === 'tool_result' || n.kind === 'context_item') return 'external';
   return 'agent';
 }
 
-/** Trust of a memory written through a tool, by the run's trigger. */
+/**
+ * Trust of a node as a *causal signal* for an insight (as opposed to the provenance of its
+ * content): that a tool failed, that the user rejected an approval or that a card was ignored is
+ * an observation of the agent's own behaviour, even when the tool's payload is external data.
+ * Only ingested content (app/web data, successful app tool output) is `external`.
+ */
+export function signalTrust(n: TrustNode): MemoryTrust {
+  if (n.source_app) return 'external';
+  if (n.role === 'user' && n.kind === 'message') return 'user';
+  if (n.kind === 'tool_result' || n.role === 'tool') {
+    const d = n.data ?? {};
+    if (d.is_error === true || n.status === 'error') return 'agent';
+    if (d.rejected === true || /^\s*(the )?user rejected\b/i.test(n.content ?? '')) return 'agent';
+    if (typeof d.name === 'string' && INTERNAL_TOOLS.test(d.name)) return 'agent';
+    return 'external';
+  }
+  if (n.kind === 'context_item') return isInternalObservation(n) ? 'agent' : 'external';
+  return 'agent';
+}
+
+/**
+ * Trust of a memory written through a tool, by the run's trigger. Only runs the user started
+ * in conversation (and Dream's own synthesis) write as `agent`: proactive, scheduled, card,
+ * worker and API runs act on ingested context (mail, chat, web, feeds, third-party callers), so
+ * their writes are `external` and cannot overwrite the user's own rows (§4.6 anti-poisoning).
+ */
 export function triggerTrust(trigger: RunTrigger): MemoryTrust {
-  // Proactive runs act on ingested context items (mail, chat, web): their writes are external.
-  return trigger === 'proactive' ? 'external' : 'agent';
+  return trigger === 'user' || trigger === 'dream' ? 'agent' : 'external';
+}
+
+/**
+ * Does the text of the cited user turns support `statement`? Two checks, both prefix-tolerant
+ * ("prefer"/"prefers"): the distinctive tokens of the statement — names (capitalised words
+ * after the first) and numbers — must mostly occur in the user's text, and at least a third of
+ * its content words must. The user's own name, which the reflector substitutes for "I", is
+ * ignored. A claim injected by external content and pinned on an unrelated user turn fails.
+ */
+export function supportedBy(statement: string, sources: string[], ignore: string[] = []): boolean {
+  const key = (w: string) => w.slice(0, 5);
+  const skip = new Set(['user', ...ignore.flatMap((x) => contentWords(x))]);
+  const have = new Set(sources.flatMap((s) => contentWords(s)).map(key));
+  const tokens = [...statement.normalize('NFKC').matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu)].map((m) => m[0]);
+  const distinctive = tokens
+    .filter((t, i) => (i > 0 && /^\p{Lu}/u.test(t)) || /\d/.test(t))
+    .map((t) => t.toLowerCase())
+    .filter((t) => !skip.has(t));
+  if (distinctive.length > 0) {
+    const found = distinctive.filter((t) => have.has(key(t))).length;
+    if (found / distinctive.length < 0.5) return false;
+  }
+  const want = contentWords(statement).filter((w) => w.length > 2 && !skip.has(w));
+  if (want.length === 0) return true;
+  const hit = want.filter((w) => have.has(key(w))).length;
+  return hit / want.length >= 1 / 3;
 }
 
 export type TrustTarget =
