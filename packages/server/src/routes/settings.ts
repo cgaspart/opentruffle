@@ -1,9 +1,8 @@
-import { routes, type Settings, type SettingsRepo, SettingsSchema, type SqlDb } from '@opentruffle/shared';
+import { routes, SecretKey, type SettingsRepo, SettingsSchema, type SqlDb } from '@opentruffle/shared';
 import { Hono } from 'hono';
-import { z } from 'zod';
 import type { AuthEnv } from '../auth/index.js';
 import { HttpError, readJson } from '../http-util.js';
-import { isSecretKey, SECRET_KEYS, type Secrets } from '../secrets.js';
+import type { Secrets } from '../secrets.js';
 import { audit } from '../state.js';
 import { SystemError, type SystemService } from '../system.js';
 
@@ -16,15 +15,20 @@ export interface SettingsRoutesDeps {
 }
 
 const R = routes;
-const SecretValue = z.object({ value: z.string().min(1).max(4096) });
+
+/** The `:key` of a secret route, or 404 for a key that is not a SecretKey. */
+function secretKey(raw: string): SecretKey {
+  const k = SecretKey.safeParse(raw);
+  if (!k.success) {
+    throw new HttpError(404, 'unknown_secret', `unknown secret; one of ${SecretKey.options.join(', ')}`);
+  }
+  return k.data;
+}
 
 /**
- * `GET|PUT /settings`, plus the vault-backed secret routes Settings needs (outside the contract):
- *   GET    /secrets            {secrets: {key, set}[]}
- *   PUT    /secrets/:key       {value}  -> {key, set: true}
- *   DELETE /secrets/:key       -> {ok: true}
- * Air-gap and remote access go through their system flows (marker, units, Tailscale), not a bare
- * settings write.
+ * `GET|PUT /settings` and the vault-backed `GET|PUT|DELETE /secrets[/:key]` (SecretKey). Air-gap
+ * and remote access go through their system flows (marker, units, Tailscale), not a bare settings
+ * write.
  */
 export function settingsRoutes(d: SettingsRoutesDeps): Hono<AuthEnv> {
   const app = new Hono<AuthEnv>();
@@ -32,14 +36,8 @@ export function settingsRoutes(d: SettingsRoutesDeps): Hono<AuthEnv> {
   app.get(R['GET /settings'].path, (c) => c.json(d.settings.all()));
 
   app.put(R['PUT /settings'].path, async (c) => {
-    const parsed = (await readJson(c, R['PUT /settings'].body)) as Partial<Settings>;
-    // The body schema is `SettingsSchema.partial()`, whose fields keep their `.default()`s: zod
-    // fills every key the client left out with its default. A PUT is a patch, so keep only the
-    // keys that were actually sent (Hono caches the body, so reading it again is free).
-    const sent = await c.req.json<Record<string, unknown>>().catch(() => ({}));
-    const body = Object.fromEntries(
-      Object.entries(parsed).filter(([k]) => Object.hasOwn(sent ?? {}, k)),
-    ) as Partial<Settings>;
+    // SettingsPatch: keys the client left out stay out (a PUT is a patch).
+    const body = await readJson(c, R['PUT /settings'].body);
     const { airgap, remote, ...rest } = body;
     if (rest.timezone !== undefined) {
       try {
@@ -65,21 +63,18 @@ export function settingsRoutes(d: SettingsRoutesDeps): Hono<AuthEnv> {
     return c.json(SettingsSchema.parse(d.settings.all()));
   });
 
-  app.get('/secrets', async (c) => c.json({ secrets: await d.secrets.status() }));
+  app.get(R['GET /secrets'].path, async (c) => c.json({ secrets: await d.secrets.status() }));
 
-  app.put('/secrets/:key', async (c) => {
-    const key = c.req.param('key');
-    if (!isSecretKey(key))
-      throw new HttpError(404, 'unknown_secret', `unknown secret; one of ${Object.keys(SECRET_KEYS).join(', ')}`);
-    const { value } = await readJson(c, SecretValue);
+  app.put(R['PUT /secrets/:key'].path, async (c) => {
+    const key = secretKey(c.req.param('key'));
+    const { value } = await readJson(c, R['PUT /secrets/:key'].body);
     await d.secrets.set(key, value.trim());
     audit(d.db, { now: d.now }, 'user', 'secret.set', key);
     return c.json({ key, set: true });
   });
 
-  app.delete('/secrets/:key', async (c) => {
-    const key = c.req.param('key');
-    if (!isSecretKey(key)) throw new HttpError(404, 'unknown_secret', 'unknown secret');
+  app.delete(R['DELETE /secrets/:key'].path, async (c) => {
+    const key = secretKey(c.req.param('key'));
     await d.secrets.delete(key);
     audit(d.db, { now: d.now }, 'user', 'secret.deleted', key);
     return c.json({ ok: true as const });

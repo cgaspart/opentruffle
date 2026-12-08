@@ -255,6 +255,9 @@ export function fakeAgent(db: SqlDb, clock: FakeClock): FakeAgent {
         );
       return thread(Number(r.lastInsertRowid));
     },
+    getThread(id) {
+      return db.prepare('SELECT 1 FROM threads WHERE id = ?').get(id) ? thread(id) : undefined;
+    },
     findThread(q) {
       const r = db
         .prepare<{ id: number }>(

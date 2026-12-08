@@ -1,12 +1,13 @@
 import { readFileSync, statSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
-import type { Approval, Node, SendMode } from '@opentruffle/shared';
+import { type Approval, ApprovalState, type Node, type SendMode } from '@opentruffle/shared';
 import { type Args, bool, type Command, intOption, list, requirePositional, str } from '../command.js';
 import type { Ctx } from '../context.js';
 import { CliError, EXIT, errorMessage, UsageError } from '../exit.js';
 import type { ApiClient } from '../http/client.js';
-import { stripMarks, table, truncate } from '../output.js';
+import { formatTime, stripMarks, table, truncate } from '../output.js';
 import {
+  completeRunApprovals,
   exitCodeForRun,
   fetchRunNodes,
   parseThreadId,
@@ -244,7 +245,13 @@ export async function followRun(ctx: Ctx, client: ApiClient, o: FollowOptions): 
   }
   let output: RunOutput;
   try {
-    output = summarizeRun(await fetchRunNodes(client, o.threadId, wait.runId, o.nodeId), wait.approvals);
+    const nodes = await fetchRunNodes(client, o.threadId, wait.runId, o.nodeId);
+    try {
+      await completeRunApprovals(client, wait.runId, nodes, wait.approvals);
+    } catch (err) {
+      ctx.verbose(`could not fetch the run's approvals: ${errorMessage(err)}`);
+    }
+    output = summarizeRun(nodes, wait.approvals);
   } catch (err) {
     ctx.verbose(`could not fetch the run's nodes: ${errorMessage(err)}`);
     output = summarizeRun([], wait.approvals);
@@ -637,45 +644,109 @@ pauses on a new approval. --return-on-approval exits 75 as soon as the run is pa
   ],
 };
 
+const approvalsListCommand: Command = {
+  name: 'list',
+  summary: 'tool calls waiting for you (or decided ones, with --state)',
+  maxPositionals: 0,
+  options: {
+    state: {
+      type: 'string',
+      value: '<state>',
+      description: `${ApprovalState.options.join(', ')} or all (default pending)`,
+    },
+    thread: { type: 'string', value: '<id>', description: 'only this thread (an id, main, bulletin or system)' },
+    run: { type: 'string', value: '<run-id>', description: 'only this run' },
+    limit: { type: 'string', value: '<n>', description: 'at most this many (default 50, max 500)' },
+  },
+  async run(ctx, a) {
+    const stateRaw = (str(a, 'state') ?? 'pending').toLowerCase();
+    let state: Approval['state'] | undefined;
+    if (stateRaw !== 'all') {
+      const p = ApprovalState.safeParse(stateRaw);
+      if (!p.success) throw new UsageError(`unknown state "${stateRaw}" (${ApprovalState.options.join(', ')} or all)`);
+      state = p.data;
+    }
+    const threadRaw = str(a, 'thread');
+    const runId = str(a, 'run');
+    const limit = intOption(a, 'limit', { min: 1, max: 500 }) ?? 50;
+    const client = ctx.client();
+    const { approvals } = await client.call('GET /approvals', {
+      query: {
+        limit,
+        ...(state ? { state } : {}),
+        ...(threadRaw !== undefined ? { thread_id: parseThreadId(threadRaw) } : {}),
+        ...(runId ? { run_id: runId } : {}),
+      },
+    });
+    if (ctx.json) {
+      ctx.printJson({ approvals });
+      return EXIT.ok;
+    }
+    if (!approvals.length) {
+      ctx.out(state === 'pending' ? 'nothing is waiting for approval' : 'no approvals');
+      return EXIT.ok;
+    }
+    ctx.out(
+      table(
+        approvals.map((x) => [
+          x.id,
+          x.state,
+          x.tool,
+          x.thread_id ?? '-',
+          formatTime(x.created_at),
+          truncate(x.reason ?? '', 60),
+        ]),
+        ['ID', 'STATE', 'TOOL', 'THREAD', 'ASKED', 'REASON'],
+      ),
+    );
+    if (state === 'pending')
+      ctx.out('\ndecide with: ot approvals approve <id>  |  ot approvals reject <id> [--note …]');
+    return EXIT.ok;
+  },
+};
+
 export const approvalsCommand: Command = {
   name: 'approvals',
-  summary: 'approve or reject tool calls waiting for you',
-  subcommands: (['approve', 'reject'] as const).map(
-    (decision): Command => ({
-      name: decision,
-      summary: `${decision} a pending tool call (id from \`ot convo --json\` approvals[])`,
-      usage: '<approval-id>',
-      maxPositionals: 1,
-      options: {
-        note: { type: 'string', value: '<text>', description: 'note returned to the assistant' },
-        wait: { type: 'boolean', description: 'then wait for the run to finish (like ot convo)' },
-        timeout: SEND_OPTIONS.timeout,
-        thinking: SEND_OPTIONS.thinking,
-      },
-      async run(ctx, a) {
-        const id = requirePositional(a, 0, 'approval id');
-        const client = ctx.client();
-        const note = str(a, 'note');
-        const { approval } = await decide(client, id, decision, note);
-        if (bool(a, 'wait') && approval.run_id && approval.thread_id !== null) {
-          return followRun(ctx, client, {
-            threadId: approval.thread_id,
-            runId: approval.run_id,
-            nodeId: approval.node_id ?? 0,
-            timeoutMs: (intOption(a, 'timeout', { min: 1 }) ?? DEFAULT_TIMEOUT_S) * 1000,
-            interruptOnTimeout: false,
-            thinking: bool(a, 'thinking'),
-            json: ctx.json,
-            started: ctx.deps.now(),
-            // The run stays parked until core resumes it: wait through this approval only.
-            throughApprovals: true,
-            expectApprovals: [approval.id],
-          });
-        }
-        if (ctx.json) ctx.printJson({ ok: true, approval });
-        else ctx.out(`${approval.state} ${approval.id} (${approval.tool})`);
-        return EXIT.ok;
-      },
-    }),
-  ),
+  summary: 'list, approve or reject tool calls waiting for you',
+  subcommands: [
+    approvalsListCommand,
+    ...(['approve', 'reject'] as const).map(
+      (decision): Command => ({
+        name: decision,
+        summary: `${decision} a pending tool call (id from \`ot convo --json\` approvals[])`,
+        usage: '<approval-id>',
+        maxPositionals: 1,
+        options: {
+          note: { type: 'string', value: '<text>', description: 'note returned to the assistant' },
+          wait: { type: 'boolean', description: 'then wait for the run to finish (like ot convo)' },
+          timeout: SEND_OPTIONS.timeout,
+          thinking: SEND_OPTIONS.thinking,
+        },
+        async run(ctx, a) {
+          const id = requirePositional(a, 0, 'approval id');
+          const client = ctx.client();
+          const note = str(a, 'note');
+          const { approval } = await decide(client, id, decision, note);
+          if (bool(a, 'wait') && approval.run_id && approval.thread_id !== null) {
+            return followRun(ctx, client, {
+              threadId: approval.thread_id,
+              runId: approval.run_id,
+              nodeId: approval.node_id ?? 0,
+              timeoutMs: (intOption(a, 'timeout', { min: 1 }) ?? DEFAULT_TIMEOUT_S) * 1000,
+              interruptOnTimeout: false,
+              thinking: bool(a, 'thinking'),
+              json: ctx.json,
+              started: ctx.deps.now(),
+              // The run stays parked until core resumes it: wait through this approval only.
+              throughApprovals: true,
+              expectApprovals: [approval.id],
+            });
+          }
+          if (ctx.json) ctx.printJson({ ok: true, approval });
+          else ctx.out(`${approval.state} ${approval.id} (${approval.tool})`);
+          return EXIT.ok;
+        },
+      }),
+    ),
+  ],
 };

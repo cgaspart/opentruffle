@@ -4,7 +4,9 @@ import { dirname, join } from 'node:path';
 import { newId as defaultNewId } from '@opentruffle/kernel';
 import {
   type AgentApi,
+  type AttachmentWriter,
   type Clock,
+  type EventBus,
   type JobCtx,
   type JobQueue,
   type Logger,
@@ -118,6 +120,14 @@ export interface MeetingManagerDeps {
   transcriber: Transcriber;
   /** Content-addressed blob directory (`<data>/blobs/sha256`); null disables stored recordings. */
   blobsDir: string | null;
+  /**
+   * The shared attachment writer (agent's AttachmentStore). When given, finished recordings are
+   * registered through it (extraction hooks, one owner of the attachments table); without it they
+   * are moved into `blobsDir` and inserted directly (standalone/tests).
+   */
+  attachments?: AttachmentWriter;
+  /** `meeting.updated` (persisted) and `meeting.transcript` (ephemeral) go here when given. */
+  bus?: EventBus;
   newId?: () => string;
   options?: MeetingOptions;
 }
@@ -386,6 +396,7 @@ export class MeetingManager {
     });
     this.armIdleTimer(id, now);
     this.d.log.info('meeting started', { meeting_id: id, mode: input.mode, thread_id: thread.id });
+    this.emitUpdated(id);
     return toMeeting(this.mustRow(id));
   }
 
@@ -495,7 +506,7 @@ export class MeetingManager {
         const tail = session.recorder.finish();
         session.recorder = null;
         if (tail.length) this.writeSpill(session.spill, tail);
-        attachmentId = this.finalizeRecordingSpill(m, session.spill, now);
+        attachmentId = await this.finalizeRecordingSpill(m, session.spill, now);
         session.spill = null;
       } catch (err) {
         this.d.log.warn('meeting recording could not be stored', { meeting_id: id, error: errorMessage(err) });
@@ -536,6 +547,7 @@ export class MeetingManager {
       this.enqueueSummaryJob(id);
     }
     this.d.log.info('meeting ended', { meeting_id: id, segments: segCount, summary_run_id: runId });
+    this.emitUpdated(id);
     return { meeting: toMeeting(this.mustRow(id)), summary_run_id: runId };
   }
 
@@ -691,6 +703,7 @@ export class MeetingManager {
         this.d.db.prepare("UPDATE meetings SET summary_status = 'done' WHERE id = ?").run(cur.id);
       }
     })();
+    this.emitUpdated(m.id);
   }
 
   /** Give up on the notes and tell the user, in the meeting thread and in Main. */
@@ -699,6 +712,7 @@ export class MeetingManager {
       .prepare("UPDATE meetings SET summary_status = 'failed' WHERE id = ? AND summary_status = 'pending'")
       .run(m.id).changes;
     if (!changed) return;
+    this.emitUpdated(m.id);
     this.d.log.warn('meeting notes could not be generated', { meeting_id: m.id, reason });
     const what = m.title ? `"${m.title}"` : 'your meeting';
     const content =
@@ -888,6 +902,19 @@ export class MeetingManager {
       processed++;
     }
     this.publishTranscript(m, false);
+    if (fresh.length && this.d.bus) {
+      try {
+        this.d.bus.emit('meeting.transcript', {
+          meeting_id: m.id,
+          thread_id: m.thread_id,
+          seq: Math.max(0, expected - 1),
+          segments: fresh,
+          final: true,
+        });
+      } catch (err) {
+        this.d.log.warn('meeting.transcript could not be emitted', { meeting_id: m.id, error: errorMessage(err) });
+      }
+    }
     if (triggerError && !o.final) throw triggerError;
     return {
       processed,
@@ -1138,12 +1165,29 @@ export class MeetingManager {
   }
 
   /** Atomically move the spilled recording into the blob store and register it as an attachment. */
-  private finalizeRecordingSpill(m: MeetingRow, spill: RecordingSpill, now: number): string | null {
+  private async finalizeRecordingSpill(m: MeetingRow, spill: RecordingSpill, now: number): Promise<string | null> {
     if (spill.fd !== null) {
       closeSync(spill.fd);
       spill.fd = null;
     }
-    if (!this.d.blobsDir || !spill.bytes) {
+    if (!spill.bytes || (!this.d.blobsDir && !this.d.attachments)) {
+      this.cleanupSpill(spill);
+      return null;
+    }
+    if (this.d.attachments) {
+      try {
+        const meta = await this.d.attachments.putFile(spill.path, {
+          move: true,
+          mime: 'audio/ogg',
+          filename: `meeting-${m.id}.ogg`,
+          ...(m.title ? { caption: m.title } : {}),
+        });
+        return meta.id;
+      } finally {
+        this.cleanupSpill(spill);
+      }
+    }
+    if (!this.d.blobsDir) {
       this.cleanupSpill(spill);
       return null;
     }
@@ -1167,6 +1211,17 @@ export class MeetingManager {
   // -------------------------------------------------------------------------------------------
   // Helpers
   // -------------------------------------------------------------------------------------------
+
+  /** `meeting.updated` with the meeting's current state (persisted; clients replay it). */
+  private emitUpdated(id: string): void {
+    const r = this.row(id);
+    if (!r || !this.d.bus) return;
+    try {
+      this.d.bus.emit('meeting.updated', { meeting: toMeeting(r) });
+    } catch (err) {
+      this.d.log.warn('meeting.updated could not be emitted', { meeting_id: id, error: errorMessage(err) });
+    }
+  }
 
   /** Serialise all work on one meeting. */
   private locked<T>(id: string, fn: () => Promise<T>): Promise<T> {

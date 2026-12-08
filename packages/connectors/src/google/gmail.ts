@@ -188,6 +188,16 @@ export class Gmail {
     });
   }
 
+  /** `users.messages.attachments.get`: one attachment's bytes (attachment ids change between reads). */
+  async attachment(messageId: string, attachmentId: string, signal?: AbortSignal): Promise<Buffer> {
+    const r = await this.client.get<{ size?: number; data?: string }>(
+      this.url(`messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`),
+      undefined,
+      signal,
+    );
+    return base64UrlDecode(r.data ?? '');
+  }
+
   trash(id: string, signal?: AbortSignal) {
     return this.client.request<GmailMessageResource>('POST', this.url(`messages/${encodeURIComponent(id)}/trash`), {
       signal,

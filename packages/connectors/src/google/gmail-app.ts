@@ -1,6 +1,12 @@
 import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, ScheduleSpec, Tool } from '@opentruffle/shared';
 import { z } from 'zod';
 import {
+  DOWNLOAD_ATTACHMENT_DESCRIPTION,
+  downloadAttachmentArgs,
+  pickAttachment,
+  storeEmailAttachment,
+} from '../imap/attachments.js';
+import {
   ConnectorError,
   defineTool,
   guardCycle,
@@ -164,6 +170,18 @@ function gmailTools(conn: ConnectionCtx, o: GmailAppOptions): Tool[] {
             },
           ],
         };
+      },
+    }),
+    defineTool(conn, {
+      name: 'download_attachment',
+      description: DOWNLOAD_ATTACHMENT_DESCRIPTION,
+      args: downloadAttachmentArgs(z.string().min(1).describe('Gmail message id')),
+      annotations: { readOnlyHint: true },
+      async run(a, ctx) {
+        const [m] = await toMessages(gmail, [await gmail.getMessage(a.id, 'full', ctx.signal)], ctx.signal);
+        const { att } = pickAttachment(m!, a);
+        if (!att.id) throw new UserInputError(`${att.filename} has no downloadable body`);
+        return storeEmailAttachment(conn, m!, att, await gmail.attachment(m!.id, att.id, ctx.signal));
       },
     }),
     defineTool(conn, {

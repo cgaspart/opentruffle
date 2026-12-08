@@ -10,6 +10,7 @@ import { useSettings } from '../../../lib/auth';
 import { errorMessage, toast } from '../../../lib/toast';
 import { merge, usePatchSettings } from '../data';
 import { describeWindow } from '../notifications/quiet';
+import { SecretField } from '../secrets';
 import { Loaded, Panel, Row, SectionHeader, Segmented, Switch, TimeInput } from '../ui';
 
 /**
@@ -129,7 +130,7 @@ function LightPanel({ s }: { s: Settings }) {
               onChange={(e) => setEntity(e.target.value)}
               placeholder="light.desk_strip"
               error={entityError}
-              hint="Needs the Home Assistant app connected under Apps."
+              hint="Uses the Home Assistant address and token below, or the Home Assistant app connected under Apps."
               className="min-w-0 flex-1 basis-64"
               autoComplete="off"
               spellCheck={false}
@@ -148,6 +149,25 @@ function LightPanel({ s }: { s: Settings }) {
       ) : (
         <p className="text-[14px] text-ink-3">No light is connected.</p>
       )}
+      {a.provider === 'homeassistant' ? (
+        <div className="mt-4 flex flex-col gap-3 border-t border-line pt-4" data-testid="ambient-ha-credentials">
+          <SecretField
+            vaultKey="ambient.homeassistant.url"
+            label="Home Assistant address"
+            what="The light"
+            secret={false}
+            placeholder="http://homeassistant.local:8123"
+            testId="secret-ha-url"
+          />
+          <SecretField
+            vaultKey="ambient.homeassistant.token"
+            label="Long-lived access token"
+            what="The light"
+            hint="Create one in Home Assistant under your profile → Security."
+            testId="secret-ha-token"
+          />
+        </div>
+      ) : null}
     </Panel>
   );
 }

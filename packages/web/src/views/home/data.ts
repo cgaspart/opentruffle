@@ -2,7 +2,7 @@ import type { Approval, ApprovalDecision, Card, CardAction, RouteResponse } from
 import { type QueryClient, skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { api } from '../../lib/api';
-import { applySendResult } from '../../lib/convo';
+import { applySendResult, fetchApproval } from '../../lib/convo';
 import { useEvent } from '../../lib/events';
 import { qk } from '../../lib/query';
 import { useConnectionStore } from '../../lib/stores';
@@ -201,7 +201,18 @@ export function useCardApproval(id: string): {
   const cached = useQuery<Approval>({ queryKey: qk.approval(id), queryFn: skipToken });
   const replay = useQuery({
     queryKey: homeKeys.approvalReplay(id),
-    queryFn: async ({ signal }) => (await replayApproval(qc, id, { signal })) ?? null,
+    // `GET /approvals/:id` first; replaying the persisted approval events stays as the fallback
+    // for a core that predates the route.
+    queryFn: async ({ signal }) => {
+      try {
+        const a = await fetchApproval(qc, id, signal);
+        qc.setQueryData(qk.approval(id), a);
+        return a;
+      } catch (err) {
+        if (signal.aborted) throw err;
+        return (await replayApproval(qc, id, { signal })) ?? null;
+      }
+    },
     enabled: cached.data === undefined && id !== '',
     staleTime: Number.POSITIVE_INFINITY,
     gcTime: 60_000,

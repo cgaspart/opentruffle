@@ -290,6 +290,26 @@ describe('ot convo subcommands', () => {
     expect(core.callsTo('POST /threads/:id/reset')[0]!.body).toEqual({ hard: true });
   });
 
+  it('approvals list shows what waits, filtered by state and thread', async () => {
+    const { t, core } = await setup({
+      extra: { 'GET /approvals': () => ({ json: { approvals: [approval] } }) },
+    });
+    const r = await ot(t, 'approvals', 'list');
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/ap-1\s+pending\s+gmail\.send/);
+    expect(r.out).toContain('sends an email');
+    const q = core.callsTo('GET /approvals')[0]!.query;
+    expect(q.get('state')).toBe('pending');
+    expect(q.get('limit')).toBe('50');
+
+    const j = await ot(t, 'approvals', 'list', '--state', 'all', '--thread', 'main', '--json');
+    expect(j.json()).toEqual({ approvals: [approval] });
+    const q2 = core.callsTo('GET /approvals')[1]!.query;
+    expect(q2.has('state')).toBe(false);
+    expect(q2.get('thread_id')).toBe('0');
+    expect((await ot(t, 'approvals', 'list', '--state', 'maybe')).code).toBe(EXIT.usage);
+  });
+
   it('approvals approve sends the decision', async () => {
     const { t, core } = await setup({
       extra: {
@@ -440,6 +460,25 @@ describe('waiting through approvals', () => {
         state: 'pending',
       },
     ]);
+  });
+
+  it('fills approvals the stream did not deliver from GET /approvals?run_id=', async () => {
+    // No tool_call node: the nodes alone would leave args unknown and the reason generic.
+    const { t, core } = await setup({
+      events: [runStatus('interaction_required')],
+      nodes: [approvalNode('ap-1', 'gmail.send', 'c9')],
+      extra: {
+        'GET /approvals': (r) => ({
+          json: { approvals: r.query.get('run_id') === 'run-1' ? [approval] : [] },
+        }),
+      },
+    });
+    const r = await ot(t, 'convo', 'wait', 'run-1', '--return-on-approval', '--json');
+    expect(r.code).toBe(EXIT.tempfail);
+    expect(r.json<ConvoResult>().approvals).toEqual([
+      { id: 'ap-1', tool: 'gmail.send', args: { to: 'sam@example.com' }, reason: 'sends an email', state: 'pending' },
+    ]);
+    expect(core.callsTo('GET /approvals').every((c) => c.query.get('run_id') === 'run-1')).toBe(true);
   });
 
   it('detects a parked run from its approval nodes when polling', async () => {

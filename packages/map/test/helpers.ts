@@ -168,6 +168,7 @@ export function fakeAgent(): FakeAgent {
     interrupt: notUsed,
     registerProvider: notUsed,
     findThread: notUsed,
+    getThread: (id) => a.threads.find((t) => t.id === id),
     callTool: notUsed,
     waitRun: notUsed,
     reconstructPrompt: notUsed,

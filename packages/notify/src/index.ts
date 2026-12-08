@@ -70,15 +70,17 @@ export const notifyMigrationSource = (): { owner: 'notify'; dir: string } => ({
  */
 export const NOTIFY_DELIVER_JOB = 'notify.deliver';
 /**
- * Vault record `{bot_token: string}` for the Telegram fallback channel. Contract gap: no shared
- * route or tool writes it yet. Until one does, the notifier also accepts the vault record of the
- * first healthy `connections` row with `app_id = 'telegram'`, read as `{bot_token}` or `{token}`
- * (the Telegram connector, chunk 6b/6c, must store its bot token under one of those keys).
+ * Vault record `{bot_token: string}` for the Telegram fallback channel, written through the
+ * shared SecretKey `notify.telegram.bot_token` (`PUT /secrets/:key`, Settings → Notifications).
+ * Without it, the notifier also accepts the vault record of the first healthy `connections` row
+ * with `app_id = 'telegram'`, read as `{bot_token}` or `{token}`.
  */
 export const TELEGRAM_VAULT_REF = 'notify.telegram';
 /**
  * Vault record `{token: string}` or `{username: string, password: string}` for an ntfy server
- * that needs auth (contract gap: nothing writes it yet; an open ntfy server needs no record).
+ * that needs auth, written through the shared SecretKeys `notify.ntfy.token`,
+ * `notify.ntfy.username` and `notify.ntfy.password` (Settings → Notifications). An open ntfy
+ * server needs no record; a token wins over a user name and password.
  */
 export const NTFY_VAULT_REF = 'notify.ntfy';
 /** First retry delay after a transient failure; doubles per attempt up to RETRY_MAX_DELAY_MS. */

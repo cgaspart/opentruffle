@@ -19,6 +19,7 @@ import {
   type JsonObject,
   type Logger,
   type MemoryApi,
+  NODE_ROLE_BY_KIND,
   type Node,
   NodeDraft,
   type Notifier,
@@ -556,7 +557,7 @@ export class RunManager {
     if (!this.dreamNodes.has(run.id) && INTERACTIVE_TRIGGERS.includes(run.trigger)) {
       const text = backBy ? `Dreaming — back by ${this.formatTime(backBy)}` : 'Dreaming — back soon';
       const node = this.d.nodes.insert(run.thread_id, {
-        role: 'event',
+        role: NODE_ROLE_BY_KIND.action,
         kind: 'action',
         content: text,
         data: { label: text, status: 'running' },
@@ -1382,7 +1383,7 @@ export class RunManager {
       threadId: st.thread.id,
     });
     const node = this.d.nodes.insert(st.thread.id, {
-      role: 'event',
+      role: NODE_ROLE_BY_KIND.approval,
       kind: 'approval',
       content: `${resolved.name}(${describeArgs(resolved.args)}) — ${approval.reason ?? 'needs approval'}`,
       data: { approval_id: approval.id, tool_call_id: callId, tool: resolved.name, state: 'pending' },
@@ -1433,7 +1434,7 @@ export class RunManager {
   private onToolStart(st: RunState, call: RuntimeToolCall): void {
     const label = actionLabel(call.name, call.args);
     const node = this.d.nodes.insert(st.thread.id, {
-      role: 'event',
+      role: NODE_ROLE_BY_KIND.action,
       kind: 'action',
       content: label,
       data: { label, status: 'running', tool: call.name, tool_call_id: call.id },
@@ -1957,7 +1958,7 @@ export class RunManager {
       if (this.d.threads.get(threadId)) {
         const label = `${resolved.name} (approved)`;
         this.d.nodes.insert(threadId, {
-          role: 'event',
+          role: NODE_ROLE_BY_KIND.action,
           kind: 'action',
           content: `${label}: ${truncate(result.content, 2000)}`,
           data: { label, status: result.isError ? 'error' : 'ok', tool: resolved.name, approval_id: a.id },
@@ -2023,7 +2024,7 @@ export class RunManager {
       let nodeId: number | null = null;
       if (threadOk) {
         nodeId = this.d.nodes.insert(c.threadId, {
-          role: 'event',
+          role: NODE_ROLE_BY_KIND.approval,
           kind: 'approval',
           content: `${resolved.name}(${describeArgs(resolved.args)}) — ${approval.reason ?? 'needs approval'}`,
           data: { approval_id: approval.id, tool: resolved.name, state: 'pending', trigger: c.trigger },
@@ -2166,7 +2167,7 @@ export class RunManager {
         this.d.nodes.update(p.id, { status: 'interrupted' });
       }
       const node = this.d.nodes.insert(thread.id, {
-        role: 'event',
+        role: NODE_ROLE_BY_KIND.action,
         kind: 'action',
         content: 'Context reset',
         data: { label: 'Context reset', status: 'ok' },

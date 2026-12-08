@@ -11,6 +11,8 @@ import {
   type ReviewerVerdict,
   type SettingsRepo,
   type SqlDb,
+  type Tool,
+  type ToolAnnotations,
   type ToolCtx,
 } from '@opentruffle/shared';
 
@@ -155,6 +157,28 @@ export function paymentAmountUsd(args: unknown): number | null {
   return first;
 }
 
+/**
+ * The annotations of one call: the tool's per-call `classify(args)` (Tool contract) when it has
+ * one, else its static annotations. A classifier that throws falls back to the static ones, which
+ * are the conservative reading.
+ */
+export function callAnnotations(tool: Pick<Tool, 'annotations' | 'classify'>, args: unknown): ToolAnnotations {
+  if (tool.classify) {
+    try {
+      const a = tool.classify(args);
+      if (a && typeof a === 'object') return { ...a };
+    } catch {
+      // fall through to the static annotations
+    }
+  }
+  return { ...tool.annotations };
+}
+
+/** The call with its per-call annotations applied (a no-op for tools without `classify`). */
+function classified(call: ResolvedToolCall): ResolvedToolCall {
+  return call.tool?.classify ? { ...call, annotations: callAnnotations(call.tool, call.args) } : call;
+}
+
 /** Whether a call writes (§4.3 `isWrite`). Built-ins without a connection are gated only when destructive. */
 export function isWriteCall(call: ResolvedToolCall): boolean {
   const a = call.annotations ?? {};
@@ -180,9 +204,12 @@ export function isWriteCall(call: ResolvedToolCall): boolean {
  * effective == auto_review                             → reviewer (allow | escalate → approve)
  * ```
  * Plus: `app_install`, `app_uninstall`, `tool_create` always need approval, and `ask_frontier`
- * does when the frontier policy is per-use.
+ * does when the frontier policy is per-use. Annotations are the call's own when the tool
+ * classifies calls (`Tool.classify`), else the tool's static ones.
  */
-export function evaluateGate(call: ResolvedToolCall, trigger: ToolCtx['trigger'], s: GateInputs): GateRule {
+export function evaluateGate(resolved: ResolvedToolCall, trigger: ToolCtx['trigger'], s: GateInputs): GateRule {
+  // Per-call classification (Tool.classify) replaces the static annotations for this call.
+  const call = classified(resolved);
   const name = bareToolName(call.name);
   if (!call.appId && (ALWAYS_APPROVE_TOOLS as string[]).includes(name)) {
     return { kind: 'approve', reason: `${name} always requires approval` };

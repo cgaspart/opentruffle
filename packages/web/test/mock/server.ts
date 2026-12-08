@@ -5,7 +5,16 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { extname, join, normalize } from 'node:path';
 import { Readable } from 'node:stream';
-import type { Approval, AttachmentMeta, Node, NodeDraft, RunStatus, SearchHit, Thread } from '@opentruffle/shared';
+import {
+  type Approval,
+  type AttachmentMeta,
+  type Node,
+  type NodeDraft,
+  type RunStatus,
+  type SearchHit,
+  SecretKey,
+  type Thread,
+} from '@opentruffle/shared';
 import { baseNode, PASSPHRASE, RECOVERY_CODES, seed } from './seed.ts';
 
 /**
@@ -72,6 +81,7 @@ export class MockBackend {
   nextNodeId = 1;
   nextThreadId = 10;
   approvals = new Map<string, Approval>();
+  secrets = new Set<SecretKey>();
   attachments = new Map<string, { meta: AttachmentMeta; bytes: Buffer }>();
   runs = new Map<string, Run>();
   activeRun = new Map<number, Run>();
@@ -123,6 +133,7 @@ export class MockBackend {
     this.nextNodeId = s.nextNodeId;
     this.nextThreadId = 10;
     this.approvals.clear();
+    this.secrets.clear();
     this.attachments.clear();
     this.runs.clear();
     this.activeRun.clear();
@@ -402,12 +413,13 @@ export class MockBackend {
     const approvalNode = this.addNode({
       thread_id: run.threadId,
       run_id: run.id,
-      role: 'assistant',
+      // NODE_ROLE_BY_KIND.approval (shared/convo.ts), as the agent writes it.
+      role: 'event',
       kind: 'approval',
       content: 'Book a table at Taberna da Rua das Flores?',
       status: 'pending',
       pending_user_response: true,
-      data: { approval_id: approvalId },
+      data: { approval_id: approvalId, state: 'pending', tool: 'opentable.main.book_table' },
     });
     const approval: Approval = {
       id: approvalId,
@@ -434,6 +446,7 @@ export class MockBackend {
     if (run.aborted) return this.finishInterrupted(run, null);
     approvalNode.pending_user_response = false;
     approvalNode.status = 'ok';
+    approvalNode.data = { ...(approvalNode.data as object), state: decision.approved ? 'approved' : 'rejected' };
     this.update(approvalNode);
     this.setRun(run, 'running');
 
@@ -670,6 +683,30 @@ export class MockBackend {
       const n = this.nodes.find((x) => x.id === Number(m![1]));
       if (!n) return this.err(res, 404, 'not_found', 'No such node.');
       return this.json(res, 200, { node: { ...n } });
+    }
+    if (api === '/secrets' && method === 'GET') {
+      return this.json(res, 200, {
+        secrets: SecretKey.options.map((key) => ({ key, set: this.secrets.has(key) })),
+      });
+    }
+    if ((m = /^\/secrets\/([\w.]+)$/.exec(api)) && (method === 'PUT' || method === 'DELETE')) {
+      const key = SecretKey.safeParse(m[1]);
+      if (!key.success) return this.err(res, 404, 'not_found', 'Unknown secret.');
+      if (method === 'PUT') this.secrets.add(key.data);
+      else this.secrets.delete(key.data);
+      return method === 'PUT' ? this.json(res, 200, { key: key.data, set: true }) : this.json(res, 200, { ok: true });
+    }
+    if (api === '/approvals' && method === 'GET') {
+      const state = url.searchParams.get('state');
+      const list = [...this.approvals.values()]
+        .filter((a) => !state || a.state === state)
+        .sort((a, b) => b.created_at - a.created_at);
+      return this.json(res, 200, { approvals: list });
+    }
+    if ((m = /^\/approvals\/([\w-]+)$/.exec(api)) && method === 'GET') {
+      const a = this.approvals.get(m[1]!);
+      if (!a) return this.err(res, 404, 'not_found', 'No such approval.');
+      return this.json(res, 200, { approval: a });
     }
     if ((m = /^\/approvals\/([\w-]+)$/.exec(api)) && method === 'POST') {
       const a = this.approvals.get(m[1]!);

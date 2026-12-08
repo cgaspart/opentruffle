@@ -244,14 +244,39 @@ export type CatalogIndex = z.infer<typeof CatalogIndex>;
 // --- install sessions (§3.4 Apps) ---------------------------------------------
 
 export const InstallRequest = z.object({
-  /** Catalog bundle id, git URL, OCI reference, remote MCP URL or local path. */
+  /**
+   * Catalog bundle id, git URL, OCI reference, remote MCP URL, local path (on the box), or the
+   * `upload:<sha256>` source returned by `POST /apps/bundles`.
+   */
   source: z.string().min(1),
-  kind: z.enum(['catalog', 'git', 'oci', 'remote_mcp', 'local']).optional(),
+  kind: z.enum(['catalog', 'git', 'oci', 'remote_mcp', 'local', 'upload']).optional(),
   /** Add a connection to an already-installed app instead of installing. */
   app_id: z.string().optional(),
   label: z.string().optional(),
 });
 export type InstallRequest = z.infer<typeof InstallRequest>;
+
+/**
+ * `POST /apps/bundles` (`ot apps deploy` from another machine): the body is a tar archive
+ * (optionally gzip-compressed) of an app directory with `opentruffle.app.yaml` at its root.
+ * Core unpacks it (regular files and directories only, nothing outside the root) into its own
+ * storage and returns a source to pass to `POST /apps/install` with kind `upload`. Uploaded code
+ * is treated like a git checkout: it must build or ship a container outside dev mode.
+ */
+export const AppBundleUploaded = z.object({
+  source: z.string().regex(/^upload:[0-9a-f]{64}$/),
+  kind: z.literal('upload'),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  bytes: z.number().int().nonnegative(),
+  files: z.number().int().nonnegative(),
+  bundle_id: z.string(),
+  version: z.string(),
+});
+export type AppBundleUploaded = z.infer<typeof AppBundleUploaded>;
+/** Upload limits for `POST /apps/bundles` (archive bytes, unpacked bytes, entries). */
+export const APP_BUNDLE_MAX_BYTES = 64 * 1024 * 1024;
+export const APP_BUNDLE_MAX_UNPACKED_BYTES = 256 * 1024 * 1024;
+export const APP_BUNDLE_MAX_FILES = 5000;
 
 /** What the PWA must render for the current step. */
 export const InstallPrompt = z.discriminatedUnion('type', [
@@ -382,3 +407,75 @@ export const OAuthCallbackQuery = z.object({
   error_description: z.string().optional(),
 });
 export type OAuthCallbackQuery = z.infer<typeof OAuthCallbackQuery>;
+
+// ---------------------------------------------------------------------------
+// Calendar feed between calendar apps and proactive (§4.8 briefing, meeting prep, H7)
+// ---------------------------------------------------------------------------
+
+/**
+ * Calendar apps (the CalDAV and Google Calendar connectors, or any app) expose their events to
+ * proactive through a read-only tool with this bare name. Proactive calls every indexed
+ * `<app>.<connection>.list_events` (AgentApi.callTool, trigger `proactive`) and reads the tool
+ * result's `data` as CalendarListEventsResult.
+ */
+export const CALENDAR_LIST_EVENTS_TOOL = 'list_events';
+
+export const CalendarResponseStatus = z.enum(['accepted', 'declined', 'tentative', 'needs_action', 'delegated']);
+export type CalendarResponseStatus = z.infer<typeof CalendarResponseStatus>;
+
+export const CalendarAttendee = z.object({
+  name: z.string().optional(),
+  email: z.string(),
+  status: CalendarResponseStatus.optional(),
+  self: z.boolean().optional(),
+  optional: z.boolean().optional(),
+});
+export type CalendarAttendee = z.infer<typeof CalendarAttendee>;
+
+/** One event occurrence as `list_events` returns it. */
+export const CalendarEventRecord = z.object({
+  /** The provider's id (Google event id, CalDAV object URL); with `instance`, one occurrence. */
+  id: z.string(),
+  uid: z.string().optional(),
+  /** Recurrence instance (ISO) for occurrences of a recurring series. */
+  instance: z.string().optional(),
+  calendar_id: z.string(),
+  calendar: z.string(),
+  title: z.string(),
+  /** ISO date-time with offset, or `YYYY-MM-DD` for all-day events (local to `time_zone`). */
+  start: z.string(),
+  /** Exclusive end, same format as `start`. */
+  end: z.string(),
+  all_day: z.boolean(),
+  time_zone: z.string(),
+  status: z.enum(['confirmed', 'tentative', 'cancelled']),
+  location: z.string().optional(),
+  /** Meeting link (Meet, Zoom, Teams ...). */
+  conference_url: z.string().optional(),
+  organizer: z.object({ name: z.string().optional(), email: z.string().optional() }).optional(),
+  attendees: z.array(CalendarAttendee),
+  /** The user's own response when they are an attendee. */
+  your_response: CalendarResponseStatus.optional(),
+  recurring: z.boolean(),
+  /** The event in the provider's UI. */
+  url: z.string().optional(),
+});
+export type CalendarEventRecord = z.infer<typeof CalendarEventRecord>;
+
+export const CalendarListEventsArgs = z.object({
+  /** Window start (ISO date-time or date; default now). */
+  start: z.string().optional(),
+  /** Window end (default start + 7 days). */
+  end: z.string().optional(),
+  query: z.string().optional(),
+  max_results: z.number().int().min(1).max(250).optional(),
+});
+export type CalendarListEventsArgs = z.infer<typeof CalendarListEventsArgs>;
+
+/** `data` of a `list_events` result: events ascending by start, cancelled ones left out. */
+export const CalendarListEventsResult = z.object({
+  /** Zone the times are shown in (the user's or the calendar's). */
+  time_zone: z.string(),
+  events: z.array(CalendarEventRecord),
+});
+export type CalendarListEventsResult = z.infer<typeof CalendarListEventsResult>;

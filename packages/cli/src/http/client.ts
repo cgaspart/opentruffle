@@ -9,6 +9,7 @@ import {
   type RouteQuery,
   type RouteResponse,
   routes,
+  SESSION_COOKIE_NAME,
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { ApiCallError, CliError } from '../exit.js';
@@ -94,6 +95,11 @@ export class ApiClient {
   /** The session cookie captured from a login response, if any. */
   get sessionCookie(): string | undefined {
     return this.cookie;
+  }
+
+  /** Use a session token returned by `POST /auth/login` with `return_token` (no cookie jar needed). */
+  useSessionToken(token: string): void {
+    this.cookie = `${SESSION_COOKIE_NAME}=${token}`;
   }
 
   private headers(extra: Record<string, string> = {}): Record<string, string> {
@@ -201,6 +207,20 @@ export class ApiClient {
     } finally {
       res.body.destroy();
     }
+  }
+
+  /** `POST /apps/bundles`: upload a gzip-compressed tar of an app directory. */
+  async uploadBundle(data: Buffer, signal?: AbortSignal): Promise<RouteResponse<'POST /apps/bundles'>> {
+    const res = await this.raw('POST', `${API_PREFIX}${routes['POST /apps/bundles'].path}`, {
+      body: data,
+      headers: { 'content-type': 'application/gzip' },
+      ...(signal ? { signal } : {}),
+      timeoutMs: 600_000,
+    });
+    if (res.status < 200 || res.status >= 300) throw apiError(res, 'POST /apps/bundles');
+    const parsed = routes['POST /apps/bundles'].response.safeParse(JSON.parse(res.body.toString('utf8')));
+    if (!parsed.success) throw new CliError(`POST /apps/bundles: unexpected response shape from ${this.origin}`);
+    return parsed.data;
   }
 
   /** `POST /attachments` (multipart): upload files and return their metadata. */

@@ -36,25 +36,30 @@ import { TagChip, TagCombo, useDebounced } from './TagInput';
 
 const PAGE = 50;
 /**
- * "True on <date>" is worked out here from every version (GET /memory/items has no `as_of`;
- * reported as a contract gap), so that view pulls in the remaining pages by itself, up to this
- * many, before handing over to "Load more".
+ * "True on <date>" asks core for that instant (`GET /memory/items?as_of=`). An older core ignores
+ * `as_of` (the response then has no `as_of` echo) and sends every version instead; the snapshot
+ * is then worked out here, and that view pulls in the remaining pages by itself, up to this many,
+ * before handing over to "Load more".
  */
 const AS_OF_MAX_PAGES = 40;
+/** "True on <date>": the end of that local day. */
+const endOfDay = (dayStart: number) => dayStart + 86_399_999;
 
 const TRUST_LABEL = { user: 'You said', agent: 'Learned', external: 'From an app' } as const;
 const TRUST_TONE: Record<keyof typeof TRUST_LABEL, Tone> = { user: 'accent', agent: 'muted', external: 'warn' };
 
-function useMemoryPages(q: string, tag: string | null, history: boolean) {
+function useMemoryPages(q: string, tag: string | null, history: boolean, asOf: number | null) {
   return useInfiniteQuery({
-    queryKey: sk.memoryItems(q, tag, history),
+    queryKey: sk.memoryItems(q, tag, history, asOf),
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) =>
       api.call('GET /memory/items', {
         query: {
           ...(q ? { q } : {}),
           ...(tag ? { tag } : {}),
+          // `include_retired` too: an older core ignores `as_of` and must send every version.
           ...(history ? { include_retired: true } : {}),
+          ...(asOf !== null ? { as_of: asOf } : {}),
           ...(pageParam ? { cursor: pageParam } : {}),
           limit: PAGE,
         },
@@ -123,7 +128,7 @@ function MemoryCard({
           <Badge tone="stop">Retired{chain.head.retire_reason ? `: ${chain.head.retire_reason}` : ''}</Badge>
         ) : null}
         {state === 'ended' ? <Badge tone="muted">No longer true</Badge> : null}
-        {m.id !== chain.head.id ? <Badge tone="warn">Older version</Badge> : null}
+        {m.id !== chain.head.id || m.superseded_by !== null ? <Badge tone="warn">Older version</Badge> : null}
         {m.tags.map((t) => (
           <TagChip key={t} tag={t} onClick={() => onTag(t)} />
         ))}
@@ -192,17 +197,25 @@ export function MemoriesTab() {
   const parsed = parseMemoryQuery(input);
   const q = useDebounced(parsed.q.trim(), 250);
   const tag = tagFilter ?? parsed.tag;
-  const pages = useMemoryPages(q, tag, history);
-  const items = useMemo(() => pages.data?.pages.flatMap((p) => p.items) ?? [], [pages.data]);
-  const chains = useMemo(
-    () => (history ? buildChains(items) : items.map((m) => ({ head: m, versions: [m] }))),
-    [items, history],
-  );
   const asOfTs = history ? fromDateInput(asOf) : null;
   const asOfMode = typeof asOfTs === 'number';
+  const asOfEnd = asOfMode ? endOfDay(asOfTs) : null;
+  const pages = useMemoryPages(q, tag, history, asOfEnd);
+  /** Core filtered the pages to `as_of` itself (it echoes the instant); older cores do not. */
+  const serverAsOf = asOfEnd !== null && !pages.isPlaceholderData && pages.data?.pages[0]?.as_of === asOfEnd;
+  const items = useMemo(() => pages.data?.pages.flatMap((p) => p.items) ?? [], [pages.data]);
+  const chains = useMemo(
+    () => (history && !serverAsOf ? buildChains(items) : items.map((m): MemoryChain => ({ head: m, versions: [m] }))),
+    [items, history, serverAsOf],
+  );
   const loadedPages = pages.data?.pages.length ?? 0;
   const autoLoading =
-    asOfMode && pages.hasNextPage && !pages.isError && !pages.isPlaceholderData && loadedPages < AS_OF_MAX_PAGES;
+    asOfMode &&
+    !serverAsOf &&
+    pages.hasNextPage &&
+    !pages.isError &&
+    !pages.isPlaceholderData &&
+    loadedPages < AS_OF_MAX_PAGES;
   const { fetchNextPage, isFetching } = pages;
   // biome-ignore lint/correctness/useExhaustiveDependencies: loadedPages re-arms the loop after each page lands
   useEffect(() => {
@@ -212,13 +225,12 @@ export function MemoriesTab() {
   const partial = asOfMode && pages.hasNextPage;
   const initialTags = useMemo(() => (tag ? [tag] : undefined), [tag]);
   const visible = useMemo(() => {
-    if (typeof asOfTs === 'number') {
-      // End of the chosen day: "what was true on that date".
-      const ts = asOfTs + 86_399_999;
-      return snapshotAt(chains, ts).map(({ chain, version }) => ({ chain, shown: version }));
+    // Core's `as_of` pages already hold exactly what was true then: one version per statement.
+    if (asOfEnd !== null && !serverAsOf) {
+      return snapshotAt(chains, asOfEnd).map(({ chain, version }) => ({ chain, shown: version }));
     }
     return chains.map((chain) => ({ chain, shown: chain.head }));
-  }, [chains, asOfTs]);
+  }, [chains, asOfEnd, serverAsOf]);
 
   const forget = useMutation({
     mutationFn: (id: string) => api.call('DELETE /memory/items/:id', { params: { id } }),

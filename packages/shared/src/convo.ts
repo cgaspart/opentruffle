@@ -209,7 +209,26 @@ export const ActionNodeData = z.object({
   tool_call_id: z.string().optional(),
   progress: z.string().optional(),
 });
-export const ApprovalNodeData = z.object({ approval_id: Id });
+export const ApprovalState = z.enum(['pending', 'approved', 'rejected', 'expired']);
+export type ApprovalState = z.infer<typeof ApprovalState>;
+
+/**
+ * An approval node (role `event`, see NODE_ROLE_BY_KIND). The agent mirrors the approval's
+ * decision onto the node (`state`, `note`) and clears `pending_user_response`, so a client that
+ * loaded the node cold knows the outcome without the approval itself (`GET /approvals/:id` has
+ * the full record).
+ */
+export const ApprovalNodeData = z.object({
+  approval_id: Id,
+  /** Mirrors Approval.state; absent on nodes written before decisions were mirrored. */
+  state: ApprovalState.optional(),
+  tool: z.string().optional(),
+  tool_call_id: z.string().optional(),
+  /** Decision note (on reject). */
+  note: z.string().optional(),
+  /** Trigger of an approval raised outside a run (AgentApi.callTool). */
+  trigger: RunTrigger.optional(),
+});
 export const CardRefNodeData = z.object({ card_id: Id });
 export const SummaryNodeData = z.object({
   level: z.number().int().min(1),
@@ -218,9 +237,13 @@ export const SummaryNodeData = z.object({
 export const ContextItemNodeData = z.object({
   context_item_id: Id.optional(),
   app_id: z.string().optional(),
-  /** 'bulletin_digest' | 'recall' | 'card_seed' | 'context_message' | 'onboarding' ... */
+  /** 'bulletin_digest' | 'recall' | 'card_seed' | 'context_message' | 'onboarding' | 'meeting_transcript' ... */
   purpose: z.string().optional(),
   from_thread_id: ThreadId.optional(),
+  /** `purpose: 'meeting_transcript'`: the meeting and the audio span (ms from its start) the text covers. */
+  meeting_id: Id.optional(),
+  from_ms: z.number().int().nonnegative().optional(),
+  to_ms: z.number().int().nonnegative().optional(),
 });
 export const MeetingNodeData = z.object({ meeting_id: Id });
 export const LessonRefNodeData = z.object({ lesson_id: Id, dream_id: Id.optional() });
@@ -234,6 +257,16 @@ export type SummaryNodeData = z.infer<typeof SummaryNodeData>;
 export type ContextItemNodeData = z.infer<typeof ContextItemNodeData>;
 export type MeetingNodeData = z.infer<typeof MeetingNodeData>;
 export type LessonRefNodeData = z.infer<typeof LessonRefNodeData>;
+
+/**
+ * The role a node of these kinds is always written with. A run's action chips and approval
+ * requests are `event` nodes (not `assistant`): they belong to the run's turn (`run_id`) but are
+ * not model output and never enter the prompt as assistant text.
+ */
+export const NODE_ROLE_BY_KIND = {
+  action: 'event',
+  approval: 'event',
+} as const satisfies Partial<Record<NodeKind, NodeRole>>;
 
 export const NODE_DATA_BY_KIND = {
   message: MessageNodeData,
@@ -322,9 +355,6 @@ export type SendMessage = z.input<typeof SendMessage>;
 // Approvals (§1.2 C15, §4.3)
 // ---------------------------------------------------------------------------
 
-export const ApprovalState = z.enum(['pending', 'approved', 'rejected', 'expired']);
-export type ApprovalState = z.infer<typeof ApprovalState>;
-
 export const ReviewerVerdict = z.object({ verdict: z.enum(['allow', 'escalate']), reason: z.string() });
 export type ReviewerVerdict = z.infer<typeof ReviewerVerdict>;
 
@@ -359,6 +389,15 @@ export type ApprovalDraft = z.infer<typeof ApprovalDraft>;
 
 export const ApprovalDecision = z.object({ decision: z.enum(['approve', 'reject']), note: z.string().optional() });
 export type ApprovalDecision = z.infer<typeof ApprovalDecision>;
+
+/** `GET /approvals` filters (newest first). `ot approvals`, Home and Convo cold loads. */
+export const ApprovalsQuery = z.object({
+  state: ApprovalState.optional(),
+  thread_id: z.coerce.number().int().optional(),
+  run_id: Id.optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+});
+export type ApprovalsQuery = z.input<typeof ApprovalsQuery>;
 
 // ---------------------------------------------------------------------------
 // Search (§1.2 C13)

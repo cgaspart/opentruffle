@@ -84,6 +84,9 @@ export function createApp(core: Core, o: AppOptions = {}): ServerApp {
       backup: () => core.backup(),
       exportData: () => core.exportData(),
       downloads: core.downloads,
+      listBackups: () => core.listBackups(),
+      lastRestore: () => core.lastRestore(),
+      restore: (req) => core.restore(req),
       now,
     }),
   );

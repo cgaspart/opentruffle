@@ -1,3 +1,4 @@
+import { createHash, X509Certificate } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { freemem, totalmem } from 'node:os';
@@ -13,20 +14,25 @@ import {
   type Logger,
   type LogsResponse,
   type OtConfig,
+  type ProfileSupervisor,
   type RemoteStatus,
   RunTrigger,
   type SettingsRepo,
   type SlotState,
   type SqlDb,
-  type Supervisor,
   type SystemStatus,
 } from '@opentruffle/shared';
 import { type CommandRunner, commandError } from './commands.js';
 
-/** The supervisor the server drives: the contract's Supervisor plus profile switching. */
-export interface ServerSupervisor extends Supervisor {
-  applyProfile(profile: EngineProfile): Promise<void>;
-  profile(): EngineProfile;
+/**
+ * The supervisor the server drives: the contract's ProfileSupervisor (Supervisor plus profile
+ * switching, shared/interfaces.ts). Kept as an alias for existing imports.
+ */
+export type ServerSupervisor = ProfileSupervisor;
+
+/** SHA-256 of a PEM (or DER) certificate's DER encoding, lowercase hex: RemoteStatus.lan_ca_sha256. */
+export function caFingerprint(cert: Buffer | string): string {
+  return createHash('sha256').update(new X509Certificate(cert).raw).digest('hex');
 }
 
 export class SystemError extends Error {
@@ -411,7 +417,16 @@ export class SystemService {
     const remote = this.d.settings.get('remote');
     const lanUrl = this.d.config.lan.enabled ? `https://${this.d.config.lan.hostname}:${this.d.config.lan.port}` : null;
     const r = await this.d.run('tailscale', ['status', '--json'], { timeoutMs: 15_000 });
-    if (r.code === 127) return { on: false, tailscale: 'not_installed', url: null, login_url: null, lan_url: lanUrl };
+    const lanCa = this.lanCaSha256();
+    if (r.code === 127)
+      return {
+        on: false,
+        tailscale: 'not_installed',
+        url: null,
+        login_url: null,
+        lan_url: lanUrl,
+        lan_ca_sha256: lanCa,
+      };
     let state: RemoteStatus['tailscale'] = 'stopped';
     let url: string | null = null;
     let loginUrl: string | null = null;
@@ -432,6 +447,7 @@ export class SystemService {
       url: remote.enabled && state === 'running' ? url : null,
       login_url: loginUrl,
       lan_url: lanUrl,
+      lan_ca_sha256: lanCa,
     };
   }
 
@@ -494,6 +510,15 @@ export class SystemService {
   lanCaPath(): string {
     const certDir = this.d.config.lan.cert_file ? dirname(this.d.config.lan.cert_file) : '/etc/opentruffle/tls';
     return join(certDir, 'ca.crt');
+  }
+
+  /** SHA-256 of the LAN CA certificate's DER (lowercase hex), null without a readable one. */
+  lanCaSha256(): string | null {
+    try {
+      return caFingerprint(readFileSync(this.lanCaPath()));
+    } catch {
+      return null;
+    }
   }
 
   /** `POST /system/factory-reset` (202): the reset unit stops core, wipes data and restarts onboarding. */

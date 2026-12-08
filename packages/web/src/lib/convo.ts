@@ -149,6 +149,30 @@ export function useInterrupt(threadId: number) {
   });
 }
 
+/**
+ * `GET /approvals/:id` (cold load of an approval card or inline approval): the cache is otherwise
+ * fed by `approval.created` / `approval.decided` events. A fetched pending approval never replaces
+ * a decision already cached from a newer event.
+ */
+export async function fetchApproval(qc: QueryClient, id: string, signal?: AbortSignal): Promise<Approval> {
+  const a = (await api.call('GET /approvals/:id', { params: { id }, ...(signal ? { signal } : {}) })).approval;
+  const cur = qc.getQueryData<Approval>(qk.approval(id));
+  return cur && cur.state !== 'pending' && a.state === 'pending' ? cur : a;
+}
+
+/** The approval with `id`: from the event-fed cache, else fetched once. */
+export function useApproval(id: string) {
+  const qc = useQueryClient();
+  return useQuery<Approval>({
+    queryKey: qk.approval(id),
+    queryFn: ({ signal }) => fetchApproval(qc, id, signal),
+    enabled: id !== '',
+    // Events keep it current; a refetch would only race them.
+    staleTime: Number.POSITIVE_INFINITY,
+    retry: false,
+  });
+}
+
 export function useDecideApproval() {
   const qc = useQueryClient();
   return useMutation({

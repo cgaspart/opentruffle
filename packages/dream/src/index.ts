@@ -112,9 +112,9 @@ export interface DreamModule extends DreamApi {
 }
 
 /**
- * Contract gap: `Supervisor` (shared/interfaces.ts) has no profile accessor, though the inference
- * package's SupervisorControl does. Use it when present so a runtime profile switch is seen at
- * night start; fall back to the static config.
+ * DreamDeps.supervisor is the plain `Supervisor`; the composition root passes a
+ * `ProfileSupervisor` (shared/interfaces.ts). Use its `profile()` when present so a runtime profile
+ * switch is seen at night start; fall back to the static config (the CLI's composed module).
  */
 function liveProfile(deps: DreamModuleDeps): () => EngineProfile {
   const sup = deps.supervisor as Partial<{ profile(): EngineProfile }>;
@@ -174,6 +174,8 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
       : (container as NonNullable<typeof container>));
   const orchestrator = createOrchestrator(ctx, trainer);
   const toolProvider = dreamToolProvider({ store, orchestrator });
+  const doctor = (o: { steps?: number; maxSeqLen?: number; signal?: AbortSignal } = {}) =>
+    orchestrator.exclusive('the smoke test', () => runDoctor(ctx, orchestrator.registry, doctorRunner, o));
 
   return {
     status: () => orchestrator.status(),
@@ -186,10 +188,8 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
     orchestrator,
     registry: orchestrator.registry,
     toolProvider,
-    routes: () => createDreamHttp({ ctx, orchestrator }),
-    doctor(o = {}) {
-      return orchestrator.exclusive('the smoke test', () => runDoctor(ctx, orchestrator.registry, doctorRunner, o));
-    },
+    routes: () => createDreamHttp({ ctx, orchestrator, doctor }),
+    doctor,
     start: () => orchestrator.start(),
     stop: () => orchestrator.stop(),
     whenIdle: () => orchestrator.whenIdle(),

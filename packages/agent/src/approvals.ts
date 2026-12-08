@@ -102,6 +102,31 @@ export class ApprovalStore {
     return this.get(id)!;
   }
 
+  /** `GET /approvals`: newest first, filtered. */
+  list(q: { state?: ApprovalState; threadId?: number; runId?: string; limit?: number } = {}): Approval[] {
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (q.state) {
+      where.push('state = ?');
+      args.push(q.state);
+    }
+    if (q.threadId !== undefined) {
+      where.push('thread_id = ?');
+      args.push(q.threadId);
+    }
+    if (q.runId) {
+      where.push('run_id = ?');
+      args.push(q.runId);
+    }
+    return this.db
+      .prepare<ApprovalRow>(
+        `SELECT * FROM approvals ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(...args, Math.min(Math.max(q.limit ?? 100, 1), 500))
+      .map(rowToApproval);
+  }
+
   forRun(runId: string, state?: ApprovalState): Approval[] {
     return this.db
       .prepare<ApprovalRow>(

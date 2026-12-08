@@ -690,6 +690,7 @@ export function connectionCtx(rt: AppsRuntime, connection: Connection, app: Buil
     dataDir: connectionDataDir(rt, app.manifest.bundle_id, connection.id),
     log,
     fetch: rt.fetch,
+    ...(rt.deps.attachments ? { attachments: rt.deps.attachments } : {}),
   };
 }
 

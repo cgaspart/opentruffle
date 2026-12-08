@@ -17,6 +17,7 @@ import {
 import { z } from 'zod';
 import type { InlinedToolSource } from './context.js';
 import { validateArgs } from './runtime/pi.js';
+import { callAnnotations } from './tools/gate.js';
 import type { Registry } from './tools/registry.js';
 import { lexicalScore, parseJson, parseJsonObject, sha256, truncate } from './util.js';
 
@@ -288,7 +289,7 @@ export class DynamicTools implements InlinedToolSource {
     }
     const tool = this.registry.resolve(name);
     if (!tool) throw new ToolCallError(`Unknown tool "${name}".`);
-    return { callId, name, args, annotations: { ...tool.annotations }, tool };
+    return { callId, name, args, annotations: callAnnotations(tool, args), tool };
   }
 
   /**

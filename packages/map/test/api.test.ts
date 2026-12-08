@@ -117,6 +117,14 @@ describe('map http', () => {
     const body = MapResponse.parse(await res.json());
     expect(body).toMatchObject({ view: 'all', epoch: 1, built_at: h.clock.now() });
     expect(body.items).toHaveLength(72);
+    // Recency for every point, index-aligned with the compact tuples (§5.3 "sized by recency").
+    expect(body.occurred_at).toHaveLength(72);
+    const full = h.map.repo.items(body.items.map((p) => p[0]));
+    const byId = new Map(full.map((i) => [i.id, i.occurred_at]));
+    body.items.forEach((p, i) => {
+      expect(body.occurred_at![i]).toBe(byId.get(p[0]) ?? null);
+    });
+    expect(body.occurred_at!.some((t) => typeof t === 'number')).toBe(true);
     expect(body.clusters.length).toBe(h.map.repo.clusters('all').length);
     const etag = res.headers.get('etag')!;
     expect((await app.request('/map?view=all', { headers: { 'if-none-match': etag } })).status).toBe(304);
@@ -128,7 +136,7 @@ describe('map http', () => {
   it('GET /map before the first build is empty', async () => {
     const h = harness();
     const body = MapResponse.parse(await (await h.map.routes().request('/map')).json());
-    expect(body).toEqual({ view: 'all', epoch: 0, built_at: null, clusters: [], items: [] });
+    expect(body).toEqual({ view: 'all', epoch: 0, built_at: null, clusters: [], items: [], occurred_at: [] });
   });
 
   it('GET /map/clusters/:id/items pages items with a breadcrumb', async () => {

@@ -1,13 +1,24 @@
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { Readable } from 'node:stream';
-import { type BackupResult, type ExportResult, LogsQuery, routes, type SqlDb } from '@opentruffle/shared';
+import {
+  type BackupFile,
+  type BackupResult,
+  type ExportResult,
+  LogsQuery,
+  type RestoreOutcome,
+  type RestoreRequest,
+  type RestoreResult,
+  routes,
+  type SqlDb,
+} from '@opentruffle/shared';
 import { Hono } from 'hono';
 import type { AuthEnv } from '../auth/index.js';
-import { EXPORT_DOWNLOAD_PREFIX, type ExportDownloads } from '../backup.js';
+import type { ExportDownloads } from '../backup.js';
 import { HttpError, readJson, readQuery } from '../http-util.js';
+import { RestoreError } from '../restore.js';
 import { audit } from '../state.js';
-import { SystemError, type SystemService } from '../system.js';
+import { caFingerprint, SystemError, type SystemService } from '../system.js';
 import { UpdateError, type Updates } from '../updates.js';
 
 export interface SystemRoutesDeps {
@@ -17,6 +28,12 @@ export interface SystemRoutesDeps {
   backup: () => Promise<BackupResult>;
   exportData: () => Promise<ExportResult>;
   downloads: ExportDownloads;
+  /** `GET /system/backups` (absent: an empty list). */
+  listBackups?: () => BackupFile[];
+  /** `GET /system/backups` `last_restore` (absent: null). */
+  lastRestore?: () => RestoreOutcome | null;
+  /** `POST /system/restore` (absent: 501). */
+  restore?: (req: RestoreRequest) => Promise<RestoreResult>;
   now: () => number;
 }
 
@@ -24,6 +41,7 @@ const R = routes;
 
 function rethrow(err: unknown): never {
   if (err instanceof SystemError) throw new HttpError(err.status, err.code, err.message);
+  if (err instanceof RestoreError) throw new HttpError(err.status, err.code, err.message);
   if (err instanceof UpdateError) throw new HttpError(err.code === 'not_staged' ? 409 : 502, err.code, err.message);
   throw err;
 }
@@ -97,7 +115,7 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
     return c.json(out);
   });
 
-  app.get(`${EXPORT_DOWNLOAD_PREFIX}:token`, (c) => {
+  app.get(R['GET /system/exports/:token'].path, (c) => {
     const path = d.downloads.take(c.req.param('token'));
     if (!path) throw new HttpError(404, 'not_found', 'this download link has expired');
     const size = statSync(path).size;
@@ -111,6 +129,22 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
     });
   });
 
+  app.get(R['GET /system/backups'].path, (c) =>
+    c.json({ backups: d.listBackups?.() ?? [], last_restore: d.lastRestore?.() ?? null }),
+  );
+
+  app.post(R['POST /system/restore'].path, async (c) => {
+    const body = await readJson(c, R['POST /system/restore'].body);
+    if (!d.restore) throw new HttpError(501, 'not_supported', 'restore is not available here (use: ot restore)');
+    try {
+      const out = await d.restore(body);
+      log('system.restore', out.backup.name, { extras: out.extras });
+      return c.json(out, 202);
+    } catch (err) {
+      rethrow(err);
+    }
+  });
+
   app.get(R['GET /system/logs'].path, async (c) => {
     const q = readQuery(c, LogsQuery);
     try {
@@ -121,12 +155,25 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
   });
 
   app.get(R['GET /system/lan/ca.crt'].path, () => {
+    // Public (auth 'none'): a client bootstraps trust from it before it can sign in. It is only a
+    // certificate; clients pin it by the SHA-256 fingerprint the owner confirms (RemoteStatus
+    // `lan_ca_sha256`, shown in Settings → Remote and by `ot status` / `ot remote status`), never
+    // by having downloaded it; `ot login --ca-fingerprint` pins only the one certificate checked.
     const path = system.lanCaPath();
     if (!existsSync(path)) throw new HttpError(404, 'not_found', 'no LAN certificate authority on this box');
-    return new Response(readFileSync(path), {
+    const pem = readFileSync(path);
+    let sha256: string | null = null;
+    try {
+      sha256 = caFingerprint(pem);
+    } catch {
+      // not a parseable certificate: served as is, without the informational header
+    }
+    return new Response(pem, {
       headers: {
         'content-type': 'application/x-x509-ca-cert',
         'content-disposition': 'attachment; filename="opentruffle-ca.crt"',
+        ...(sha256 ? { 'x-ot-ca-sha256': sha256 } : {}),
+        'cache-control': 'no-store',
       },
     });
   });

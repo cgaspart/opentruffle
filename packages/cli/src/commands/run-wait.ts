@@ -17,9 +17,9 @@ import type { ApiClient } from '../http/client.js';
  * Last-Event-ID; if the route is missing the wait falls back to polling the thread's nodes.
  *
  * A run whose engine was lost ends `fence_lost` and core retries it once under a new run id
- * (§4.1). The contract has no field linking the two (contract gap: `Run.retried_by`), so the wait
- * discovers the retry from the thread: the first run with nodes after the lost run's, while the
- * thread reports `running`.
+ * (§4.1). `GET /runs/:id` reports the link (`retried_by`); against an older core without it the
+ * wait discovers the retry from the thread: the first run with nodes after the lost run's, while
+ * the thread reports `running`.
  */
 
 export type WaitStatus = RunStatus | 'cli_timeout' | 'cli_interrupted';
@@ -193,9 +193,9 @@ async function waitOne(client: ApiClient, o: WaitOptions, runId: string, ctl: Ct
     for (const a of ctl.approvals.values()) {
       if (a.run_id === runId && a.state === 'pending' && !expected.has(a.id)) return true;
     }
-    // A park whose approval we did not see (the snapshot, or a reconnect): ask the nodes.
+    // A park whose approval we did not see (the snapshot, or a reconnect): ask core.
     try {
-      const ids = await pendingApprovalIds(client, o, runId, signal);
+      const ids = await pendingApprovalIds(client, o, runId, signal, ctl.approvals);
       return ids.some((id) => !expected.has(id));
     } catch (err) {
       if (signal.aborted) throw err;
@@ -252,14 +252,64 @@ async function waitOne(client: ApiClient, o: WaitOptions, runId: string, ctl: Ct
   }
 }
 
+/**
+ * `GET /approvals?run_id=`: the run's approvals with their full args, reason and state, newest
+ * first. Null from an older core without the route (callers then rebuild them from the run's
+ * events and nodes).
+ */
+export async function fetchRunApprovals(
+  client: ApiClient,
+  runId: string,
+  o: { state?: Approval['state']; signal?: AbortSignal } = {},
+): Promise<Approval[] | null> {
+  try {
+    const r = await client.call('GET /approvals', {
+      query: { run_id: runId, limit: 500, ...(o.state ? { state: o.state } : {}) },
+      ...(o.signal ? { signal: o.signal } : {}),
+    });
+    return r.approvals;
+  } catch (err) {
+    if (o.signal?.aborted) throw err;
+    if (err instanceof ApiCallError && [404, 405, 501].includes(err.status)) return null;
+    throw err;
+  }
+}
+
+/** Pending approvals of a run: from `GET /approvals`, else (older cores) from its nodes. */
 async function pendingApprovalIds(
   client: ApiClient,
   o: WaitOptions,
   runId: string,
   signal: AbortSignal,
+  into?: Map<string, Approval>,
 ): Promise<string[]> {
+  const listed = await fetchRunApprovals(client, runId, { state: 'pending', signal });
+  if (listed) {
+    for (const a of listed) into?.set(a.id, a);
+    return listed.map((a) => a.id);
+  }
   const nodes = await fetchRunNodes(client, o.threadId, runId, o.sinceNodeId, signal);
   return nodes.filter(isPendingApprovalNode).flatMap((n) => approvalIdOf(n) ?? []);
+}
+
+/**
+ * Before summarizing: approvals the run's nodes show as pending but the stream did not deliver
+ * (a reconnect, a poll, a run decided elsewhere) are fetched with `GET /approvals?run_id=`, so
+ * their args and reason are complete. Older cores keep what the events and nodes said.
+ */
+export async function completeRunApprovals(
+  client: ApiClient,
+  runId: string,
+  nodes: Node[],
+  approvals: Map<string, Approval>,
+): Promise<void> {
+  const missing = nodes
+    .filter(isPendingApprovalNode)
+    .map(approvalIdOf)
+    .some((id) => id !== null && !approvals.has(id));
+  if (!missing) return;
+  const listed = await fetchRunApprovals(client, runId);
+  for (const a of listed ?? []) approvals.set(a.id, a);
 }
 
 /**
@@ -274,6 +324,14 @@ async function findRetryRun(
   skip: Set<string>,
   signal: AbortSignal,
 ): Promise<string | null> {
+  // Core links the retry before it marks the run lost, so the link is final once the run is.
+  try {
+    const r = await client.call('GET /runs/:id', { params: { id: lost }, signal });
+    if (r.retried_by !== undefined) return r.retried_by !== null && !skip.has(r.retried_by) ? r.retried_by : null;
+  } catch (err) {
+    if (signal.aborted || !(err instanceof ApiCallError || isTransient(err))) throw err;
+    // An older core (no route or no link field): scan the thread below.
+  }
   let floor: number | undefined;
   let idle = 0;
   let unknown = 0;

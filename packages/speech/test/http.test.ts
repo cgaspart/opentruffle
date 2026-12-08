@@ -197,6 +197,41 @@ describe('speech routes', () => {
     expect((await post(app, '/meetings/nope/end', {})).status).toBe(404);
   });
 
+  it('lists meetings, serves one and its transcript, and emits meeting events', async () => {
+    const { app, h } = setup({ recognize: () => 'We agreed on the plan.' });
+    const types: string[] = [];
+    const transcripts: { seq: number; segments: unknown[]; final: boolean }[] = [];
+    h.bus.on('*', (e) => {
+      types.push(e.type);
+      if (e.type === 'meeting.transcript') transcripts.push(e.payload as (typeof transcripts)[number]);
+    });
+    const meeting = MeetingSchema.parse(
+      await (await post(app, '/meetings', json({ title: 'Planning', mode: 'in_person' }))).json(),
+    );
+    const wav = { body: encodeWav(SPEECH, 16000), headers: { 'content-type': 'audio/wav' } };
+    expect((await post(app, `/meetings/${meeting.id}/audio?seq=0`, wav)).status).toBe(200);
+    await post(app, `/meetings/${meeting.id}/end`, {});
+
+    const list = await app.request('/meetings?limit=5');
+    expect(list.status).toBe(200);
+    const body = (await list.json()) as { meetings: { id: string }[] };
+    expect(body.meetings.map((m) => m.id)).toEqual([meeting.id]);
+    expect(((await (await app.request('/meetings?q=nothing-like-this')).json()) as { meetings: [] }).meetings).toEqual(
+      [],
+    );
+    const one = await app.request(`/meetings/${meeting.id}`);
+    expect(MeetingSchema.parse(await one.json()).ended_at).not.toBeNull();
+    expect((await app.request('/meetings/nope')).status).toBe(404);
+    const t = Transcript.parse(await (await app.request(`/meetings/${meeting.id}/transcript?from_ms=0`)).json());
+    expect(t.text).toContain('We agreed on the plan.');
+
+    expect(types.filter((x) => x === 'meeting.updated').length).toBeGreaterThanOrEqual(2);
+    expect(transcripts.length).toBeGreaterThan(0);
+    expect(transcripts[0]).toMatchObject({ seq: 0, final: true });
+    // Live transcript is ephemeral: never replayed.
+    expect(h.bus.replay(0).some((e) => e.type === 'meeting.transcript')).toBe(false);
+  });
+
   it('refuses to start a meeting without speech-to-text', async () => {
     const { app } = setup({ available: { stt: false } });
     const res = await post(app, '/meetings', json({ mode: 'in_person' }));

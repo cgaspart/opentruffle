@@ -1,4 +1,4 @@
-import { type ApiError, routes } from '@opentruffle/shared';
+import { type ApiError, type MemoryWritePort, routes } from '@opentruffle/shared';
 import { type Context, Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { z } from 'zod';
@@ -14,6 +14,7 @@ import {
   TrustBlockedError,
 } from './repo.js';
 import type { Writer } from './writer.js';
+import { createMemoryWrites, MemoryWriteError } from './writes.js';
 
 /**
  * Memory routes (§3.4 Memory, Settings → Memory): profile, memory items with tag search and
@@ -29,6 +30,8 @@ export interface MemoryHttpDeps {
   insights: Insights;
   entities: Entities;
   writer: Writer;
+  /** The shared MemoryWritePort; the create routes go through it (built from the deps when absent). */
+  writes?: MemoryWritePort;
 }
 
 const apiError = (code: string, message: string, details?: unknown): ApiError => ({
@@ -67,9 +70,11 @@ function readQuery<S extends z.ZodType>(
 
 export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   const { ctx, repo, insights, entities, writer } = d;
+  const writes = d.writes ?? createMemoryWrites(ctx, writer, entities);
   const app = new Hono();
 
   app.onError((err) => {
+    if (err instanceof MemoryWriteError) return fail(err.code === 'trust_blocked' ? 409 : 400, err.code, err.message);
     if (err instanceof MemoryNotFoundError) return fail(404, 'not_found', err.message);
     if (err instanceof TrustBlockedError) return fail(409, 'trust_blocked', err.message);
     if (err instanceof MemoryRetiredError) return fail(409, 'not_current', err.message);
@@ -90,12 +95,9 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.post(createProfile.path, async (c) => {
     const b = await readBody(c, createProfile.body);
     if (!b.ok) return b.res;
-    if (!b.data.key.trim() || !b.data.value.trim()) {
-      return fail(400, 'validation_error', 'key and value must be non-empty');
-    }
-    const r = await writer.setProfile(b.data.key, b.data.value, { trust: 'user', cause: 'user_edit' });
-    if (!r.entry) return fail(409, 'trust_blocked', 'profile entry not written');
-    return c.json(r.entry, 201);
+    const entry = await writes.setProfile(b.data.key, b.data.value);
+    if (!entry) return fail(409, 'trust_blocked', 'profile entry not written');
+    return c.json(entry, 201);
   });
 
   const patchProfile = routes['PATCH /memory/profile/:id'];
@@ -143,16 +145,16 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.get(listItems.path, (c) => {
     const q = readQuery(c, listItems.query);
     if (!q.ok) return q.res;
-    return c.json(
-      repo.listMemories({
-        q: q.data.q,
-        tag: q.data.tag,
-        includeRetired: q.data.include_retired,
-        cursor: q.data.cursor,
-        limit: q.data.limit,
-      }),
-      200,
-    );
+    const asOf = q.data.as_of;
+    const page = repo.listMemories({
+      q: q.data.q,
+      tag: q.data.tag,
+      includeRetired: q.data.include_retired,
+      asOf,
+      cursor: q.data.cursor,
+      limit: q.data.limit,
+    });
+    return c.json(asOf === undefined ? page : { ...page, as_of: asOf }, 200);
   });
 
   app.get(routes['GET /memory/items/:id'].path, (c) => {
@@ -164,29 +166,7 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.post(createItem.path, async (c) => {
     const b = await readBody(c, createItem.body);
     if (!b.ok) return b.res;
-    if (!b.data.text.trim()) return fail(400, 'validation_error', 'text must be non-empty');
-    if (b.data.valid_from !== undefined && b.data.valid_to !== undefined && b.data.valid_from > b.data.valid_to) {
-      return fail(400, 'validation_error', 'valid_from must be <= valid_to');
-    }
-    const unknown = b.data.entity_ids.filter((id) => !entities.get(id));
-    if (unknown.length) return fail(400, 'validation_error', `unknown entity ids: ${unknown.join(', ')}`);
-    const r = await writer.write(
-      {
-        text: b.data.text,
-        ...(b.data.kind ? { kind: b.data.kind } : {}),
-        tags: b.data.tags,
-        entity_ids: b.data.entity_ids,
-        ...(b.data.importance !== undefined ? { importance: b.data.importance } : {}),
-        ...(b.data.confidence !== undefined ? { confidence: b.data.confidence } : {}),
-        valid_from: b.data.valid_from ?? null,
-        valid_to: b.data.valid_to ?? null,
-        created_by: 'user',
-        trust: 'user',
-      },
-      { cause: 'user_edit' },
-    );
-    if (!r.memory) return fail(400, 'not_saved', r.reason ?? 'memory not saved');
-    return c.json(r.memory, 201);
+    return c.json(await writes.writeMemory(b.data), 201);
   });
 
   const patchItem = routes['PATCH /memory/items/:id'];
@@ -339,10 +319,7 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.put(putCi.path, async (c) => {
     const b = await readBody(c, putCi.body);
     if (!b.ok) return b.res;
-    if (b.data.text !== ctx.settings.get('custom_instructions')) {
-      ctx.settings.set('custom_instructions', b.data.text);
-      emitChanged(ctx, { entity: 'custom_instructions', op: 'update', id: null, cause: 'user_edit' });
-    }
+    writes.setCustomInstructions(b.data.text);
     return c.json({ text: ctx.settings.get('custom_instructions') }, 200);
   });
 

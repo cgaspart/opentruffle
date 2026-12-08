@@ -219,4 +219,39 @@ describe('insightsAsOf', () => {
     expect(rest.map((c) => c.id)).toEqual([all[1]!.id]);
     expect(h.memory.insightChanges({ since: h.clock.now() }).map((c) => c.op)).toEqual(['update']);
   });
+
+  it('GET /memory/items?as_of lists the versions that held then and echoes the instant', async () => {
+    const h = harness();
+    const { repo } = h.memory;
+    const app = h.memory.routes();
+    const t0 = h.clock.now();
+    const a = repo.createMemory({ text: 'Lives in Leeds', created_by: 'agent', trust: 'user' });
+    const wrong = repo.createMemory({ text: 'Has a cat', created_by: 'agent', trust: 'user' });
+    h.clock.advance(10 * DAY);
+    const b = repo.supersedeMemory(
+      a.id,
+      { text: 'Lives in Bristol', created_by: 'agent', trust: 'user' },
+      { eventTs: t0 + 5 * DAY },
+    );
+    // A correction: the old row never held, at any time.
+    const fixed = repo.supersedeMemory(
+      wrong.id,
+      { text: 'Has a dog', created_by: 'agent', trust: 'user' },
+      { reason: 'corrected' },
+    );
+    const list = async (qs: string) =>
+      (await (await app.request(`/memory/items?${qs}`)).json()) as { items: { id: string }[]; as_of?: number };
+
+    const early = await list(`as_of=${t0 + 2 * DAY}`);
+    expect(early.as_of).toBe(t0 + 2 * DAY);
+    expect(early.items.map((m) => m.id).sort()).toEqual([a.id, fixed.id].sort());
+    const late = await list(`as_of=${t0 + 7 * DAY}`);
+    expect(late.items.map((m) => m.id).sort()).toEqual([b.id, fixed.id].sort());
+    expect((await list(`as_of=${t0 - DAY}`)).items).toEqual([]);
+    // Without as_of: no echo, the usual current list.
+    const current = await list('');
+    expect(current.as_of).toBeUndefined();
+    expect(current.items.map((m) => m.id).sort()).toEqual([b.id, fixed.id].sort());
+    expect((await app.request('/memory/items?as_of=-5')).status).toBe(400);
+  });
 });

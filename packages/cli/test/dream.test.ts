@@ -7,7 +7,7 @@ import { createSettings, systemClock } from '@opentruffle/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DreamDoctorResult } from '../src/commands/dream.js';
 import { EXIT } from '../src/exit.js';
-import { ot, type TestEnv, testEnv } from './helpers.js';
+import { ot, startFakeCore, type TestEnv, testEnv } from './helpers.js';
 
 let t: TestEnv | undefined;
 afterEach(() => {
@@ -73,6 +73,34 @@ describe('ot dream doctor', () => {
     expect(r.code).toBe(0);
     expect(r.json()).toMatchObject({ core_restarted: false });
     expect(systemctl.some((a) => a.includes('try-restart'))).toBe(false);
+  });
+
+  it('runs in core through POST /dreams/doctor when core is reachable and logged in', async () => {
+    const core = await startFakeCore({
+      apiKey: 'k',
+      handlers: {
+        'GET /auth/status': () => ({ json: { setup_complete: true, authenticated: true, device_id: null } }),
+        'POST /dreams/doctor': () => ({
+          json: {
+            ok: false,
+            mode: 'insights_only',
+            reason: 'targets check failed',
+            previous_mode: 'weights',
+            report: null,
+            serve_check: null,
+          },
+        }),
+      },
+    });
+    try {
+      t = testEnv({ env: { OT_URL: core.url, OT_API_KEY: 'k' } });
+      const r = await ot(t, 'dream', 'doctor', '--steps', '3', '--json');
+      expect(r.code).toBe(EXIT.error);
+      expect(r.json()).toMatchObject({ ok: false, via: 'core', reason: 'targets check failed' });
+      expect(core.callsTo('POST /dreams/doctor')[0]!.body).toEqual({ steps: 3 });
+    } finally {
+      await core.close();
+    }
   });
 
   it('skips Gufo profiles and refuses to run as root', async () => {

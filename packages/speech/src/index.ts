@@ -165,6 +165,8 @@ export function createSpeech(deps: SpeechModuleDeps): SpeechModule {
     engine,
     transcriber,
     blobsDir,
+    bus: deps.bus,
+    ...(deps.attachments ? { attachments: deps.attachments } : {}),
     ...(deps.meetings ? { options: deps.meetings } : {}),
   });
   deps.jobs.register(

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Id, Sha256, ThreadId, TimeOfDay, Timestamp, Urgency } from './common.js';
+import { Id, QueryBool, Sha256, ThreadId, TimeOfDay, Timestamp, Urgency } from './common.js';
 import { EngineProfile } from './config.js';
 import { RunTrigger } from './convo.js';
 import { DreamMode } from './dream.js';
@@ -36,8 +36,26 @@ export const SetupResponse = z.object({
 });
 export type SetupResponse = z.infer<typeof SetupResponse>;
 
-export const LoginRequest = z.object({ passphrase: z.string().min(1), device_name: z.string().max(100).optional() });
+export const LoginRequest = z.object({
+  passphrase: z.string().min(1),
+  device_name: z.string().max(100).optional(),
+  /**
+   * Non-browser clients (`ot login`) set this to get the session token in the body instead of
+   * depending on the `Set-Cookie` header. The cookie is still set; browsers never ask for it.
+   */
+  return_token: z.boolean().optional(),
+});
 export type LoginRequest = z.infer<typeof LoginRequest>;
+
+/**
+ * `POST /auth/login`. `token` is present only when the request set `return_token`: it is the
+ * session token, presented as the `ot_session` cookie (SESSION_COOKIE_NAME). The CLI uses it once
+ * to mint an API key and then logs the session out.
+ */
+export const LoginResponse = z.object({ session: SessionInfo, token: z.string().optional() });
+export type LoginResponse = z.infer<typeof LoginResponse>;
+/** Name of the session cookie the server sets (and accepts a returned token in). */
+export const SESSION_COOKIE_NAME = 'ot_session';
 
 export const RecoveryRequest = z.object({
   code: z.string().min(1),
@@ -271,6 +289,25 @@ export type MeetingAudioAck = z.infer<typeof MeetingAudioAck>;
 export const MeetingEndResponse = z.object({ meeting: Meeting, summary_run_id: Id.nullable() });
 export type MeetingEndResponse = z.infer<typeof MeetingEndResponse>;
 
+/** `GET /meetings` (newest first). */
+export const MeetingsQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+  /** Started at or after (Unix ms). */
+  since: z.coerce.number().int().optional(),
+  /** Case-insensitive match on the title or summary. */
+  q: z.string().optional(),
+  /** Include meetings still recording (default true). */
+  include_open: QueryBool.optional(),
+});
+export type MeetingsQuery = z.input<typeof MeetingsQuery>;
+
+/** `GET /meetings/:id/transcript?from_ms=&to_ms=`: the stored segments of a span. */
+export const MeetingTranscriptQuery = z.object({
+  from_ms: z.coerce.number().int().nonnegative().optional(),
+  to_ms: z.coerce.number().int().nonnegative().optional(),
+});
+export type MeetingTranscriptQuery = z.input<typeof MeetingTranscriptQuery>;
+
 // ---------------------------------------------------------------------------
 // System (§3.4 System, §6)
 // ---------------------------------------------------------------------------
@@ -329,8 +366,30 @@ export const RemoteStatus = z.object({
   url: z.string().nullable(),
   login_url: z.string().nullable(),
   lan_url: z.string().nullable(),
+  /**
+   * SHA-256 fingerprint of the LAN CA certificate (DER, lowercase hex), null without one. Shown in
+   * Settings → Remote and by `ot remote status` (`ot status` on the box prints it from the CA file
+   * without a login) so a new client can confirm the certificate it fetched from the
+   * unauthenticated `GET /system/lan/ca.crt` (trust on first use, like an SSH host key).
+   */
+  lan_ca_sha256: z.string().nullable().optional(),
 });
 export type RemoteStatus = z.infer<typeof RemoteStatus>;
+
+/**
+ * `<data>/updates/last-result.json`, written by the installer's update flow (deploy/lib/update.sh)
+ * when an update finished or rolled back; core reads it for Settings → System → Updates.
+ */
+export const UpdateLastResult = z.object({
+  ok: z.boolean(),
+  from: z.string(),
+  to: z.string(),
+  error: z.string().nullable(),
+  /** Outcome of the post-update `ot dream doctor`; null when it did not run. */
+  dream_doctor: z.enum(['passed', 'failed', 'skipped']).nullable(),
+  finished_at: Timestamp,
+});
+export type UpdateLastResult = z.infer<typeof UpdateLastResult>;
 
 export const UpdateInfo = z.object({
   current: z.string(),
@@ -340,11 +399,151 @@ export const UpdateInfo = z.object({
   notes: z.string().nullable(),
   checked_at: Timestamp.nullable(),
   enabled: z.boolean(),
+  /** The last update attempt (UpdateLastResult), null when none was recorded. */
+  last_result: UpdateLastResult.nullable().optional(),
 });
 export type UpdateInfo = z.infer<typeof UpdateInfo>;
 
 export const BackupResult = z.object({ path: z.string(), bytes: z.number().int(), created_at: Timestamp });
 export type BackupResult = z.infer<typeof BackupResult>;
+
+/** A backup in `<data>/backups/` (`GET /system/backups`, `ot restore --list`). */
+export const BackupFile = z.object({
+  /** File name inside backups/ (what `POST /system/restore` takes). */
+  name: z.string(),
+  bytes: z.number().int().nonnegative(),
+  created_at: Timestamp,
+  /** Name of the matching `.extras.tar.zst` (adapters and vault), if any. */
+  extras: z.string().nullable(),
+});
+export type BackupFile = z.infer<typeof BackupFile>;
+
+/**
+ * `POST /system/restore` (§6.4): put a backup back. Core cannot replace its own open database, so
+ * it stages the snapshot, answers 202 and restarts; the swap happens at the next start before
+ * the database is opened (the current database is kept as `opentruffle.sqlite.pre-restore-<ts>`).
+ */
+export const RestoreRequest = z.object({
+  /** A name from `GET /system/backups`, or `latest`. Never a path. */
+  backup: z.string().min(1).max(255),
+  /** Also restore adapters/ and vault/ from the matching extras archive. */
+  extras: z.boolean().default(false),
+  confirm: z.literal('RESTORE'),
+});
+export type RestoreRequest = z.input<typeof RestoreRequest>;
+export const RestoreResult = z.object({
+  backup: BackupFile,
+  extras: z.boolean(),
+  /**
+   * Core restarts right after answering. To know the restore was applied, poll
+   * `GET /system/backups` until `last_restore.staged_at` equals `staged_at` (connection errors in
+   * between are the restart) and read its `ok`; `GET /auth/status` answering only says some core
+   * is up, possibly still the old one.
+   */
+  restarting: z.boolean(),
+  /** When this restore was staged; matches `RestoreOutcome.staged_at` once applied. Absent from older cores. */
+  staged_at: Timestamp.optional(),
+});
+export type RestoreResult = z.infer<typeof RestoreResult>;
+
+/**
+ * `<data>/restore/last.json`: what the last start did with a staged restore (written by
+ * `applyStagedRestore` whether it swapped the database in or kept the old one), served as
+ * `GET /system/backups` `last_restore`.
+ */
+export const RestoreOutcome = z.object({
+  /** The staged backup's name (null when the marker naming it was unreadable). */
+  backup: z.string().nullable(),
+  /** `RestoreResult.staged_at` of the restore this outcome belongs to (null: unknown). */
+  staged_at: Timestamp.nullable(),
+  /** True when the database was replaced. */
+  ok: z.boolean(),
+  error: z.string().nullable(),
+  applied_at: Timestamp,
+  /** Where the replaced database was kept (`db/opentruffle.sqlite.pre-restore-<ts>`). */
+  previous_database: z.string().nullable(),
+  /** With `extras`: whether adapters/ and vault/ were unpacked (null when not asked for). */
+  extras_ok: z.boolean().nullable(),
+});
+export type RestoreOutcome = z.infer<typeof RestoreOutcome>;
+
+// ---------------------------------------------------------------------------
+// Vault-backed secrets Settings stores for other packages (`GET|PUT|DELETE /secrets[/:key]`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Every secret the Settings UI and `ot` may write. Each names one field of one vault record, where
+ * its consumer reads it: frontier API keys (inference), web search keys (connectors/web), notify
+ * channel credentials (notify) and the Home Assistant URL and token (ambient).
+ */
+export const SecretKey = z.enum([
+  'frontier.anthropic.api_key',
+  'frontier.openai.api_key',
+  'brave_api_key',
+  'exa_api_key',
+  'notify.telegram.bot_token',
+  'notify.ntfy.token',
+  'notify.ntfy.username',
+  'notify.ntfy.password',
+  'ambient.homeassistant.url',
+  'ambient.homeassistant.token',
+]);
+export type SecretKey = z.infer<typeof SecretKey>;
+/** Whether a secret holds a value; values are never returned. */
+export const SecretStatus = z.object({ key: SecretKey, set: z.boolean() });
+export type SecretStatus = z.infer<typeof SecretStatus>;
+export const SecretValue = z.object({ value: z.string().min(1).max(4096) });
+export type SecretValue = z.infer<typeof SecretValue>;
+
+// ---------------------------------------------------------------------------
+// Files written by `ot doctor` (§6.1 step 12) and read by the installer and core
+// ---------------------------------------------------------------------------
+
+/** `<data>/engines/benchmark.json`: engine speed baseline and the measured KV/compute footprint. */
+export const BenchmarkFile = z.object({
+  version: z.literal(1),
+  measured_at: Timestamp,
+  profile: EngineProfile,
+  engine_unit: z.string(),
+  engine_url: z.string(),
+  model: z.string().nullable(),
+  prefill_tok_s: z.number().nullable(),
+  decode_tok_s: z.number().nullable(),
+  ttft_ms: z.number().nullable(),
+  prompt_tokens: z.number().int().nullable(),
+  completion_tokens: z.number().int().nullable(),
+  speed_method: z.enum(['engine', 'wall_clock']).nullable(),
+  /** KV cache + compute buffers of the core engine; null when not measurable (Gufo profiles). */
+  kv_compute_bytes: z.number().int().nonnegative().nullable(),
+  kv_compute_method: z.enum(['engine_log', 'gtt_estimate']).nullable(),
+  kv_budget_bytes: z.number().int().nonnegative(),
+  ctx_total: z.number().int().nonnegative(),
+});
+export type BenchmarkFile = z.infer<typeof BenchmarkFile>;
+
+export const HostCheckStatus = z.enum(['pass', 'warn', 'fail', 'skip']);
+export type HostCheckStatus = z.infer<typeof HostCheckStatus>;
+export const HostDoctorCheck = z.object({
+  name: z.string(),
+  status: HostCheckStatus,
+  detail: z.string(),
+  data: z.unknown().optional(),
+});
+export type HostDoctorCheck = z.infer<typeof HostDoctorCheck>;
+
+/** `<data>/doctor.json`: every `ot doctor` check (the Dream trainer's report is DreamDoctorReport). */
+export const HostDoctorReport = z.object({
+  version: z.literal(1),
+  ok: z.boolean(),
+  generated_at: Timestamp,
+  host: z.string(),
+  profile: EngineProfile.nullable(),
+  data_dir: z.string().nullable(),
+  checks: z.array(HostDoctorCheck),
+  benchmark: BenchmarkFile.nullable(),
+  files: z.object({ doctor: z.string().nullable(), benchmark: z.string().nullable() }),
+});
+export type HostDoctorReport = z.infer<typeof HostDoctorReport>;
 
 /** `POST /system/export` (Settings → Privacy → data export): a tarball of the user's data. */
 export const ExportResult = z.object({

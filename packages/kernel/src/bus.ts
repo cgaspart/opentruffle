@@ -1,11 +1,11 @@
 import {
   type BusEvent,
   type Clock,
-  EPHEMERAL_EVENTS,
   EVENT_PAYLOADS,
   type EventBus,
   type EventPayloadInput,
   type EventType,
+  isPersistedEmit,
   type Logger,
   type SqlDb,
 } from '@opentruffle/shared';
@@ -39,8 +39,9 @@ type Listener = (e: BusEvent) => void;
 /**
  * In-process event bus. Persisted events get a strictly increasing seq and go to
  * `events(seq, ts, type, payload)` so SSE clients can replay with Last-Event-ID (§3.4).
- * Ephemeral events (`node.delta`, or `persist:false`) are never persisted and do not advance
- * the seq: they carry the seq of the latest persisted event. That keeps the counter derivable
+ * Ephemeral events (EPHEMERAL_EVENTS, or `persist:false`) are never persisted and do not advance
+ * the seq: they carry the seq of the latest persisted event and `ephemeral: true` (the seq
+ * semantics in shared/events.ts). That keeps the counter derivable
  * from MAX(events.seq) after a restart, so an SSE `id:` taken from any event never runs ahead
  * of what replay() can serve.
  */
@@ -76,8 +77,12 @@ export function createEventBus(o: EventBusOptions = {}): EventBusControl {
       const schema = EVENT_PAYLOADS[type];
       if (!schema) throw new Error(`unknown event type: ${type}`);
       const value = validate ? schema.parse(payload) : payload;
-      const persist = opts?.persist ?? !EPHEMERAL_EVENTS.has(type);
-      const e = { seq: persist ? seq + 1 : seq, ts: clock.now(), type, payload: value } as BusEvent;
+      const persist = isPersistedEmit(type, opts);
+      const e = (
+        persist
+          ? { seq: seq + 1, ts: clock.now(), type, payload: value }
+          : { seq, ts: clock.now(), type, payload: value, ephemeral: true }
+      ) as BusEvent;
       if (persist) {
         if (insert) insert.run(e.seq, e.ts, e.type, JSON.stringify(e.payload));
         else {

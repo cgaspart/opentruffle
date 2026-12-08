@@ -11,7 +11,7 @@ import { useMemo } from 'react';
 import { api } from '../../lib/api';
 import { useEvent } from '../../lib/events';
 import type { Recency } from './graph';
-import { buildIndex } from './model';
+import { buildIndex, type MapIndex } from './model';
 
 /** Query keys of the Map (all under `['map']`, so a rebuild invalidates them together). */
 export const mapKeys = {
@@ -52,20 +52,22 @@ export function useMapIndex(view: MapView) {
 }
 
 /**
- * What the client can learn about recency to size points (§5.3 "sized by recency"). Contract
- * gap: the compact `MapPoint` tuple carries no `occurred_at`, so this takes the Now view (its
- * ids are the last 7 days; shared with the Now map's own query, so free there) and then the
- * `occurred_at` of up to `RECENCY_MAX` of those ids from `GET /map/items`. Older items share
- * the smallest size. Failures only lose the grading.
+ * Recency for an older core (§5.3 "sized by recency"). A current core sends `occurred_at` with
+ * `GET /map` (the index's `occurredAt`), and then this fetches nothing. Otherwise it takes the
+ * Now view (its ids are the last 7 days; shared with the Now map's own query, so free there) and
+ * then the `occurred_at` of up to `RECENCY_MAX` of those ids from `GET /map/items`. Older items
+ * share the smallest size. Failures only lose the grading.
  */
-export function useRecency(): Recency {
+export function useRecency(index: MapIndex | undefined): Recency {
+  const fallback = index !== undefined && index.occurredAt === null;
   const nowQ = useQuery({
     queryKey: mapKeys.view('now'),
     queryFn: ({ signal }) => api.call('GET /map', { query: { view: 'now' }, signal }),
+    enabled: fallback,
     staleTime: 5 * 60_000,
     retry: false,
   });
-  const now = nowQ.data;
+  const now = fallback ? nowQ.data : undefined;
   const recentIds = useMemo(() => (now ? new Set(now.items.map((p) => p[0])) : undefined), [now]);
   const ids = useMemo(() => (now ? now.items.slice(0, RECENCY_MAX).map((p) => p[0]) : []), [now]);
   const timesQ = useQuery({

@@ -199,6 +199,7 @@ export function fakeAgent(db: SqlDb, clock: FakeClock): FakeAgent {
     registerProvider: notUsed('registerProvider'),
     createThread: notUsed('createThread'),
     findThread: notUsed('findThread'),
+    getThread: notUsed('getThread'),
     callTool: notUsed('callTool'),
     waitRun: notUsed('waitRun'),
     notePresence: notUsed('notePresence'),

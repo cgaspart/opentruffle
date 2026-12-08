@@ -169,6 +169,8 @@ export interface Repo {
   /** Ancestors then the cluster itself, top level first. */
   breadcrumb(id: string): StoredCluster[];
   points(view: MapView): MapPoint[];
+  /** `points` plus each point's `occurred_at` (index-aligned), for `GET /map`. */
+  compact(view: MapView): { points: MapPoint[]; occurredAt: (number | null)[] };
   items(ids: readonly string[], view?: MapView): MapItem[];
   /** Items of a cluster (any depth), most representative (closest to the centroid) first. */
   clusterItems(c: StoredCluster, offset: number, limit: number): { items: MapItem[]; total: number };
@@ -277,18 +279,31 @@ export function createRepo(db: SqlDb): Repo {
     },
 
     points(view) {
+      return repo.compact(view).points;
+    },
+
+    compact(view) {
       const col = pathCol(view);
-      const out: MapPoint[] = [];
+      const points: MapPoint[] = [];
+      const occurredAt: (number | null)[] = [];
       for (const r of db
-        .prepare<{ id: string; x: number; y: number; path: string | null; item_type: MapItemType }>(
-          `SELECT id, x, y, ${col} AS path, item_type FROM map_items
+        .prepare<{
+          id: string;
+          x: number;
+          y: number;
+          path: string | null;
+          item_type: MapItemType;
+          occurred_at: number | null;
+        }>(
+          `SELECT id, x, y, ${col} AS path, item_type, occurred_at FROM map_items
            WHERE x IS NOT NULL AND y IS NOT NULL ${viewFilter(view)} ORDER BY id`,
         )
         .iterate()) {
         const leaf = r.path ? (r.path.split('/').pop() ?? null) : null;
-        out.push([r.id, r.x, r.y, leaf, r.item_type]);
+        points.push([r.id, r.x, r.y, leaf, r.item_type]);
+        occurredAt.push(typeof r.occurred_at === 'number' && Number.isFinite(r.occurred_at) ? r.occurred_at : null);
       }
-      return out;
+      return { points, occurredAt };
     },
 
     items(ids, view = 'all') {

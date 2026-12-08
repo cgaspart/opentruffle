@@ -16,10 +16,9 @@ export interface PointAttrs {
 export type MapGraph = Graph<PointAttrs>;
 
 /**
- * What the client knows about recency. The compact `GET /map` points carry no timestamp
- * (contract gap: `MapPoint` has no `occurred_at`), so this is assembled from the Now view (which
- * items are from the last 7 days) and, for as many of those as `useRecency` fetches, their
- * `occurred_at` from `GET /map/items`.
+ * Recency from an older core, whose `GET /map` sends no `occurred_at`: assembled from the Now
+ * view (which items are from the last 7 days) and, for as many of those as `useRecency` fetches,
+ * their `occurred_at` from `GET /map/items`. Unused when the index has its own `occurredAt`.
  */
 export interface Recency {
   /** Ids in the Now view (the last 7 days). */
@@ -37,13 +36,19 @@ export function createMapGraph(): MapGraph {
 }
 
 /**
- * Recency weight of one point: graded by `occurred_at` when known; otherwise, in the All view,
- * two steps by Now-view membership. In the Now view membership says nothing (everything is
- * recent), so points without a timestamp get the neutral weight.
+ * Recency weight of one point: graded by `occurred_at` when known (from the map itself, else
+ * from the fallback lookups); points the map gives no timestamp get the neutral weight. With
+ * an older core and no timestamp, the All view grades two steps by Now-view membership; in the
+ * Now view membership says nothing (everything is recent), so those get the neutral weight.
  */
 export function pointWeight(index: MapIndex, id: string, o: GraphOptions): number {
+  const now = o.now ?? Date.now();
+  if (index.occurredAt) {
+    const own = index.occurredAt.get(id);
+    return own === undefined ? 0 : recencyWeight({ occurredAt: own, now });
+  }
   const at = o.occurredAt?.get(id);
-  if (at !== undefined) return recencyWeight({ occurredAt: at, now: o.now ?? Date.now() });
+  if (at !== undefined) return recencyWeight({ occurredAt: at, now });
   if (index.view === 'now') return 0;
   return recencyWeight({ recent: o.recentIds?.has(id) ?? false });
 }

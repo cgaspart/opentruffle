@@ -41,11 +41,11 @@ export function replayCursor(lastEventId: string | undefined, since: number | un
 /**
  * A live event stream with replay. The subscription starts first and buffers, then persisted
  * events after the cursor are replayed page by page, then the buffer is flushed and the stream
- * goes live. Only the replay/buffer overlap is deduplicated, and only by exact event (seq, type
- * and payload): unpersisted events (`node.delta`, or anything emitted with `persist: false`, such
- * as `ambient.state`) reuse the latest persisted seq and may even arrive ahead of the persisted
- * event that carries the same seq (a listener emitting re-entrantly), so a seq alone never
- * identifies a duplicate. Live events are never duplicated and are always forwarded, until the
+ * goes live. Only the replay/buffer overlap is deduplicated, by seq and only for persisted events
+ * (the seq semantics in shared/events.ts): ephemeral events (`BusEvent.ephemeral`: `node.delta`,
+ * `ambient.state`, anything emitted with `persist: false`) reuse the latest persisted seq but are
+ * never replayed, so they are never duplicates. Live events are never duplicated and are always
+ * forwarded, until the
  * client falls `maxQueuedBytes` behind: then the stream closes and the client resumes from its
  * Last-Event-ID (persisted events replay; ephemeral deltas are superseded by their final node).
  */
@@ -68,9 +68,8 @@ export function eventStream(
          */
         let replayBacklog = 0;
         const buffer: BusEvent[] = [];
-        /** Exact keys of replayed events that a buffered live event could duplicate. */
-        const replayed = new Set<string>();
-        const key = (e: BusEvent) => `${e.seq}\u0000${e.type}\u0000${JSON.stringify(e.payload)}`;
+        /** Seqs of replayed (persisted) events that a buffered live event could duplicate. */
+        const replayed = new Set<number>();
         const write = (s: string) => {
           if (closed) return;
           try {
@@ -130,7 +129,7 @@ export function eventStream(
             for (const e of batch) {
               // A persisted event lands in the buffer when it is emitted, before it can be read
               // back here, so only events replayed while the buffer is non-empty can be duplicates.
-              if (buffer.length > 0) replayed.add(key(e));
+              if (buffer.length > 0) replayed.add(e.seq);
               send(e);
             }
             const next = batch[batch.length - 1]?.seq ?? cursor;
@@ -142,7 +141,7 @@ export function eventStream(
         replaying = false;
         replayBacklog = Math.max(0, QUEUE_HIGH_WATER - (controller.desiredSize ?? QUEUE_HIGH_WATER));
         for (const e of buffer.splice(0)) {
-          if (replayed.size > 0 && replayed.has(key(e))) continue;
+          if (!e.ephemeral && replayed.has(e.seq)) continue;
           send(e);
         }
         replayed.clear();

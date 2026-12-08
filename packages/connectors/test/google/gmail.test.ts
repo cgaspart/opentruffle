@@ -90,6 +90,7 @@ describe('Gmail tools', () => {
     expect(names).toEqual([
       'search',
       'read_message',
+      'download_attachment',
       'read_thread',
       'send_email',
       'create_draft',
@@ -103,6 +104,46 @@ describe('Gmail tools', () => {
     expect(send.inputSchema.type).toBe('object');
     expect(Object.keys(send.inputSchema.properties as object)).toContain('reply_to_message_id');
     expect(tools.find((t) => t.name === 'search')!.annotations.readOnlyHint).toBe(true);
+  });
+
+  it('downloads an attachment into the attachment store', async () => {
+    const { pool, conn } = setup();
+    const stored: { bytes: Uint8Array; o: unknown }[] = [];
+    const withStore = {
+      ...conn,
+      attachments: {
+        async put(bytes: Uint8Array, o?: { mime?: string; filename?: string; caption?: string }) {
+          stored.push({ bytes, o });
+          return {
+            id: 'a'.repeat(64),
+            mime: o?.mime ?? 'application/octet-stream',
+            bytes: bytes.byteLength,
+            filename: o?.filename ?? null,
+            caption: o?.caption ?? null,
+            thumb_id: null,
+            created_at: 1,
+          };
+        },
+        putFile: async () => {
+          throw new Error('unused');
+        },
+        get: () => undefined,
+      },
+    };
+    const tools = createGmailApp({ retryBaseMs: 1 }).foreground!(withStore);
+    pool
+      .intercept({ path: starts(`${BASE}/messages/m1`), method: 'GET' })
+      .reply(200, JSON.stringify(message('m1', { text: 'see attached' })), JSON_HDR);
+    pool
+      .intercept({ path: starts(`${BASE}/messages/m1/attachments/att-1`), method: 'GET' })
+      .reply(200, JSON.stringify({ size: 7, data: b64('%PDF-1.') }), JSON_HDR);
+    const r = await call(tools, 'download_attachment', { id: 'm1', filename: 'invoice.pdf' });
+    expect(r.isError).toBeFalsy();
+    expect(Buffer.from(stored[0]!.bytes).toString()).toBe('%PDF-1.');
+    expect(stored[0]!.o).toMatchObject({ mime: 'application/pdf', filename: 'invoice.pdf' });
+    expect(r.data).toMatchObject({ attachment_id: 'a'.repeat(64), filename: 'invoice.pdf', bytes: 7 });
+    const missing = await call(tools, 'download_attachment', { id: 'm1' });
+    expect(missing.isError).toBe(true);
   });
 
   it('searches with Gmail syntax and returns senders, subjects and snippets', async () => {

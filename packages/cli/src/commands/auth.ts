@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash, X509Certificate } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { ApiKeyScope, PORTS } from '@opentruffle/shared';
+import { ApiKeyScope, PORTS, type RouteResponse } from '@opentruffle/shared';
 import { type Args, bool, type Command, list, str } from '../command.js';
 import type { Ctx } from '../context.js';
 import { readCredentials, removeCredentials, writeCredentials } from '../credentials.js';
@@ -61,7 +62,33 @@ export function isLanHost(host: string): boolean {
   return false;
 }
 
-/** On the box itself, the LAN CA next to the configured certificate (`/etc/opentruffle/tls/ca.crt`). */
+/**
+ * The LAN CA when the CLI runs on the box itself: next to the configured certificate, else
+ * `/etc/opentruffle/tls/ca.crt` (the file core's `lan_ca_sha256` is computed from).
+ */
+export function boxCaFile(ctx: Ctx): string | undefined {
+  const c = ctx.configLenient();
+  const candidates = [
+    c.lan.cert_file ? join(dirname(c.lan.cert_file), 'ca.crt') : undefined,
+    '/etc/opentruffle/tls/ca.crt',
+  ]
+    .filter((f): f is string => Boolean(f))
+    .map((f) => join(ctx.deps.sysRoot, f));
+  return candidates.find((f) => existsSync(f));
+}
+
+/** SHA-256 of the box's LAN CA read from disk (on the box, no login needed); null elsewhere. */
+export function localCaSha256(ctx: Ctx): string | null {
+  const file = boxCaFile(ctx);
+  if (!file) return null;
+  try {
+    return caFingerprint(readFileSync(file));
+  } catch {
+    return null;
+  }
+}
+
+/** On the box itself, the LAN CA for a LAN https URL (see boxCaFile). */
 function localCaFile(ctx: Ctx, url: string): string | undefined {
   if (!url.startsWith('https://')) return undefined;
   let host: string;
@@ -71,14 +98,7 @@ function localCaFile(ctx: Ctx, url: string): string | undefined {
     return undefined;
   }
   if (!isLanHost(host)) return undefined;
-  const c = ctx.configLenient();
-  const candidates = [
-    c.lan.cert_file ? join(dirname(c.lan.cert_file), 'ca.crt') : undefined,
-    '/etc/opentruffle/tls/ca.crt',
-  ]
-    .filter((f): f is string => Boolean(f))
-    .map((f) => join(ctx.deps.sysRoot, f));
-  return candidates.find((f) => existsSync(f));
+  return boxCaFile(ctx);
 }
 
 function readCa(file: string): string {
@@ -106,20 +126,122 @@ function anonClient(ctx: Ctx, t: Target): ApiClient {
   return ctx.client({ auth: false, baseUrl: t.url, ...(t.caFile ? { ca: readCa(t.caFile) } : {}) });
 }
 
-async function probe(ctx: Ctx, t: Target) {
+/** SHA-256 of a certificate's DER encoding, lowercase hex (RemoteStatus.lan_ca_sha256). */
+export function caFingerprint(pem: string | Buffer): string {
+  return createHash('sha256').update(new X509Certificate(pem).raw).digest('hex');
+}
+
+/** `AB:CD:…`, `ab cd …` or plain hex → lowercase hex. */
+export function normalizeFingerprint(s: string): string {
+  return s
+    .replace(/^sha256[:=]/i, '')
+    .replace(/[\s:]/g, '')
+    .toLowerCase();
+}
+
+/** Lowercase hex → `AB:CD:…`, the way Settings → Remote and `ot status` show it. */
+export const prettyFingerprint = (hex: string) => (hex.match(/.{2}/g) ?? []).join(':').toUpperCase();
+
+const PEM_BLOCK = /-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----/g;
+
+/**
+ * Check what `GET /system/lan/ca.crt` sent before it can be pinned: exactly one PEM block, a
+ * certificate, marked as a CA. Anything more is refused: a CA file (and the https agent's `ca`
+ * option) trusts every certificate in it, while the fingerprint covers only the first, so a
+ * response with the box's CA followed by another would otherwise pin both. Returns the
+ * certificate re-encoded from its DER (what gets saved) and its SHA-256.
+ */
+export function parseFetchedCa(pem: string, from = 'the box'): { cert: string; fp: string } {
+  const blocks = [...pem.matchAll(PEM_BLOCK)];
+  const rest = pem.replace(PEM_BLOCK, '').trim();
+  if (blocks.length === 0) throw new CliError(`${from} did not send a valid CA certificate`, EXIT.auth);
+  if (blocks.length > 1 || rest !== '' || pem.split('-----BEGIN ').length - 1 !== 1) {
+    throw new CliError(
+      `${from} sent more than one certificate (or other data) where one CA certificate was expected: not trusting it`,
+      EXIT.auth,
+    );
+  }
+  if (blocks[0]![1] !== 'CERTIFICATE') {
+    throw new CliError(`${from} did not send a valid CA certificate`, EXIT.auth);
+  }
+  let x509: X509Certificate;
   try {
-    return await anonClient(ctx, t).call('GET /auth/status', { timeoutMs: 15_000 });
+    x509 = new X509Certificate(blocks[0]![0]);
+  } catch {
+    throw new CliError(`${from} did not send a valid CA certificate`, EXIT.auth);
+  }
+  if (!x509.ca) throw new CliError(`${from} sent a certificate that is not a certificate authority`, EXIT.auth);
+  return { cert: x509.toString(), fp: createHash('sha256').update(x509.raw).digest('hex') };
+}
+
+/**
+ * Trust on first use for the LAN CA: fetch the box's public `GET /system/lan/ca.crt` over an
+ * unverified connection (it is only a certificate), then pin it only when its SHA-256 matches
+ * `--ca-fingerprint` (Settings → Remote and `ot status` on the box show it) or, with `--fetch-ca`
+ * on a terminal, the person confirms the fingerprint shown. Only that one certificate is kept,
+ * next to the credentials file (see parseFetchedCa).
+ */
+async function bootstrapCa(ctx: Ctx, a: Args, t: Target): Promise<Target> {
+  const expected = str(a, 'ca-fingerprint');
+  let pem: string;
+  try {
+    const raw = (await ctx
+      .client({ auth: false, baseUrl: t.url, insecure: true })
+      .call('GET /system/lan/ca.crt', { timeoutMs: 15_000 })) as unknown as Buffer;
+    pem = Buffer.from(raw).toString('utf8');
+  } catch (err) {
+    throw new CliError(`cannot fetch the box's certificate authority: ${errorMessage(err)}`, EXIT.auth);
+  }
+  const { cert, fp } = parseFetchedCa(pem, t.url);
+  if (expected) {
+    if (normalizeFingerprint(expected) !== fp) {
+      throw new CliError(
+        `the box's certificate authority has fingerprint ${prettyFingerprint(fp)}, not the one given: not trusting it`,
+        EXIT.auth,
+      );
+    }
+  } else {
+    const answer = await ctx.io.prompt(
+      `The box's certificate authority has the SHA-256 fingerprint\n  ${prettyFingerprint(fp)}\n` +
+        'Compare it with Settings → Remote → Home network on a device that is already signed in, or with ' +
+        '`ot status` run on the box. Trust it? [y/N] ',
+    );
+    if (answer === null) throw new UsageError('no terminal to confirm the certificate: pass --ca-fingerprint <sha256>');
+    if (!/^y(es)?$/i.test(answer.trim())) throw new CliError('certificate not trusted', EXIT.auth);
+  }
+  const host = new URL(t.url).hostname.replace(/[^\w.-]/g, '_');
+  const file = join(dirname(ctx.credentialsFile()), `ca-${host}.crt`);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  // Only the certificate that was fingerprinted: never anything else the response carried.
+  writeFileSync(file, cert, { mode: 0o600 });
+  if (!ctx.json) ctx.err(`trusting the box's certificate authority (saved to ${file})`);
+  return { url: t.url, caFile: file };
+}
+
+async function probe(ctx: Ctx, t: Target, a?: Args): Promise<{ status: AuthStatusOut; target: Target }> {
+  try {
+    return { status: await anonClient(ctx, t).call('GET /auth/status', { timeoutMs: 15_000 }), target: t };
   } catch (err) {
     if (err instanceof CliError && err.exitCode === EXIT.auth && !t.caFile && t.url.startsWith('https://')) {
+      if (a && (str(a, 'ca-fingerprint') || bool(a, 'fetch-ca'))) {
+        const trusted = await bootstrapCa(ctx, a, t);
+        return {
+          status: await anonClient(ctx, trusted).call('GET /auth/status', { timeoutMs: 15_000 }),
+          target: trusted,
+        };
+      }
       throw new CliError(
-        `${errorMessage(err)}\nThe box uses its own certificate authority on the LAN. Copy /etc/opentruffle/tls/ca.crt ` +
-          'from the box (or download it in Settings → Remote) and pass it with --ca <file>.',
+        `${errorMessage(err)}\nThe box uses its own certificate authority on the LAN. Pass --ca-fingerprint <sha256> ` +
+          '(shown in Settings → Remote, and by `ot status` on the box) or --fetch-ca to fetch and confirm it, or copy /etc/opentruffle/tls/ca.crt ' +
+          'from the box and pass it with --ca <file>.',
         EXIT.auth,
       );
     }
     throw err;
   }
 }
+
+type AuthStatusOut = RouteResponse<'GET /auth/status'>;
 
 async function passphrase(ctx: Ctx, a: Args): Promise<string> {
   if (bool(a, 'passphrase-stdin')) {
@@ -139,8 +261,10 @@ async function passphrase(ctx: Ctx, a: Args): Promise<string> {
 }
 
 /** Sign in, mint a key and store it. Shared by `ot login` and `ot connect`. */
-async function login(ctx: Ctx, a: Args, t: Target): Promise<number> {
-  const status = await probe(ctx, t);
+async function login(ctx: Ctx, a: Args, target: Target): Promise<number> {
+  const probed = await probe(ctx, target, a);
+  const status = probed.status;
+  const t = probed.target;
   const file = ctx.credentialsFile();
   const scopesRaw = list(a, 'scope');
   const scopes = scopesRaw.length
@@ -175,12 +299,17 @@ async function login(ctx: Ctx, a: Args, t: Target): Promise<number> {
   const client = anonClient(ctx, t);
   const deviceName = str(a, 'device-name') ?? `ot CLI on ${ctx.deps.hostname}`;
   try {
-    await client.call('POST /auth/login', { body: { passphrase: secret, device_name: deviceName.slice(0, 100) } });
+    // `return_token`: the session token in the body, so the CLI needs no cookie jar (an older core
+    // ignores the flag and only sets the cookie, which is still read).
+    const r = await client.call('POST /auth/login', {
+      body: { passphrase: secret, device_name: deviceName.slice(0, 100), return_token: true },
+    });
+    if (r.token) client.useSessionToken(r.token);
   } catch (err) {
     if (err instanceof ApiCallError && err.status === 401) throw new CliError('wrong passphrase', EXIT.auth);
     throw err;
   }
-  if (!client.sessionCookie) throw new CliError(`${t.url} accepted the passphrase but set no session cookie`);
+  if (!client.sessionCookie) throw new CliError(`${t.url} accepted the passphrase but returned no session`);
   let created: Awaited<ReturnType<typeof client.call<'POST /api-keys'>>>;
   try {
     created = await client.call('POST /api-keys', {
@@ -215,6 +344,16 @@ async function login(ctx: Ctx, a: Args, t: Target): Promise<number> {
 }
 
 const loginOptions = {
+  'ca-fingerprint': {
+    type: 'string',
+    value: '<sha256>',
+    description:
+      "trust the box's LAN certificate authority when its SHA-256 matches (Settings → Remote, or `ot status` on the box)",
+  },
+  'fetch-ca': {
+    type: 'boolean',
+    description: "fetch the box's LAN certificate authority and confirm its fingerprint on the terminal",
+  },
   'api-key-stdin': { type: 'boolean', description: 'read an existing API key from stdin instead of signing in' },
   'passphrase-stdin': { type: 'boolean', description: 'read the passphrase from stdin (or set OT_PASSPHRASE)' },
   'device-name': { type: 'string', value: '<name>', description: 'name for the sign-in in Settings → Devices' },

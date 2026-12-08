@@ -1,11 +1,9 @@
 import type { Approval, ApprovalNodeData, Node } from '@opentruffle/shared';
 import { Check, ShieldCheck, X } from '@phosphor-icons/react';
-import { skipToken, useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Button } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
-import { useDecideApproval } from '../../lib/convo';
-import { qk } from '../../lib/query';
+import { useApproval, useDecideApproval } from '../../lib/convo';
 import { errorMessage, toast } from '../../lib/toast';
 import { argPairs, humanizeTool, toolApp } from './format';
 
@@ -13,20 +11,23 @@ type Shown = 'pending' | 'approved' | 'rejected' | 'expired' | 'decided';
 
 export function approvalState(node: Node, approval: Approval | undefined): Shown {
   if (approval) return approval.state;
+  // The approval node mirrors the decision (ApprovalNodeData.state) once it is made.
+  const mirrored = (node.data as Partial<ApprovalNodeData> | null)?.state;
+  if (mirrored) return mirrored;
   if (node.pending_user_response || node.status === 'pending') return 'pending';
   return 'decided';
 }
 
 /**
  * Inline approval (§1.2 C15, §4.3). The approval itself (tool, arguments, reason, reviewer
- * verdict) arrives only with `approval.created` / `approval.decided`: the contract has no
- * `GET /approvals/:id`. A cold start replays those events from the saved stream cursor, but when
- * the details are still unknown the card never offers Approve. Approving something whose
- * arguments the person cannot see would defeat the point of asking; rejecting is always safe.
+ * verdict) comes from `approval.created` / `approval.decided` events, or from
+ * `GET /approvals/:id` on a cold load. While the details are unknown (loading, or the request
+ * failed) the card never offers Approve: approving something whose arguments the person cannot
+ * see would defeat the point of asking; rejecting is always safe.
  */
 export function ApprovalInline({ node }: { node: Node }) {
   const id = (node.data as Partial<ApprovalNodeData> | null)?.approval_id ?? '';
-  const { data: approval } = useQuery<Approval>({ queryKey: qk.approval(id), queryFn: skipToken });
+  const { data: approval } = useApproval(id);
   const decide = useDecideApproval();
   const [rejecting, setRejecting] = useState(false);
   const [note, setNote] = useState('');

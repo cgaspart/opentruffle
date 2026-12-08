@@ -11,7 +11,7 @@ import { type Context, Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
-import { ApprovalError } from './approvals.js';
+import { ApprovalError, type ApprovalStore } from './approvals.js';
 import { type AttachmentStore, hasPdfMagic, MAX_ATTACHMENT_BYTES, VISION_IMAGE_MIMES } from './attachments.js';
 import type { NodeStore } from './nodes.js';
 import type { RunManager } from './run-manager.js';
@@ -29,6 +29,7 @@ export interface AgentHttpDeps {
   manager: RunManager;
   attachments: AttachmentStore;
   search: Search;
+  approvals: ApprovalStore;
   createSide(input: { parent_node_id?: number; title?: string }): Thread;
 }
 
@@ -318,6 +319,32 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
 
   // ---- approvals and search ------------------------------------------------------------
   {
+    const r = routes['GET /approvals'];
+    app.get(r.path, (c) =>
+      handle(() => {
+        const q = parse(r.query, c.req.query(), 'query');
+        const approvals = d.approvals.list({
+          ...(q.state ? { state: q.state } : {}),
+          ...(q.thread_id !== undefined ? { threadId: q.thread_id } : {}),
+          ...(q.run_id ? { runId: q.run_id } : {}),
+          ...(q.limit !== undefined ? { limit: q.limit } : {}),
+        });
+        return c.json({ approvals });
+      }),
+    );
+  }
+  {
+    const r = routes['GET /approvals/:id'];
+    app.get(r.path, (c) =>
+      handle(() => {
+        const p = parse(r.params, c.req.param(), 'params');
+        const approval = d.approvals.get(p.id);
+        if (!approval) throw new HttpError(404, 'not_found', `approval ${p.id} not found`);
+        return c.json({ approval });
+      }),
+    );
+  }
+  {
     const r = routes['POST /approvals/:id'];
     app.post(r.path, (c) =>
       handle(async () => {
@@ -443,7 +470,22 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
     );
   }
 
-  // ---- run event stream ----------------------------------------------------------------
+  // ---- runs ----------------------------------------------------------------------------
+  {
+    const r = routes['GET /runs/:id'];
+    app.get(r.path, (c) =>
+      handle(() => {
+        const p = parse(r.params, c.req.param(), 'params');
+        const run = d.runs.get(p.id);
+        if (!run) throw new HttpError(404, 'not_found', `run ${p.id} not found`);
+        return c.json({
+          run,
+          retry_of: d.runs.retryOf(run.id) ?? null,
+          retried_by: d.runs.retriedBy(run.id) ?? null,
+        });
+      }),
+    );
+  }
   {
     const r = routes['GET /runs/:id/events'];
     app.get(r.path, (c) =>

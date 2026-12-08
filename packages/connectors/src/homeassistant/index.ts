@@ -246,4 +246,5 @@ export const homeassistant: BuiltinApp = {
     requires_internet: false,
   },
   foreground: (conn) => [...homeAssistantProxy.tools(conn), ...restTools(conn)],
+  discover: async (conn, signal) => [...(await homeAssistantProxy.discover(conn, signal)), ...restTools(conn)],
 };

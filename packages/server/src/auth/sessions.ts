@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { newId } from '@opentruffle/kernel';
-import type { Clock, Device, SessionInfo, SqlDb } from '@opentruffle/shared';
+import { type Clock, type Device, SESSION_COOKIE_NAME, type SessionInfo, type SqlDb } from '@opentruffle/shared';
 
-export const SESSION_COOKIE = 'ot_session';
+export const SESSION_COOKIE = SESSION_COOKIE_NAME;
 /** Sessions live 30 days and slide forward with use (refreshed once less than half remains). */
 export const SESSION_TTL_MS = 30 * 24 * 3600_000;
 /** `devices.last_seen_at` / `sessions.last_seen_at` are written at most this often per session. */

@@ -66,7 +66,7 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
       'set-cookie',
       sessionCookie(token, { expiresAt: info.expires_at, now: d.now(), secure: isSecureRequest(c) }),
     );
-    return info;
+    return { info, token };
   };
 
   app.get(R['GET /auth/status'].path, (c) => {
@@ -96,7 +96,7 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
     }
     if (Object.keys(patch).length) d.settings.patch(patch);
     const recovery_codes = auth.recovery.regenerate();
-    const session = signIn(c, { deviceName: body.device_name });
+    const session = signIn(c, { deviceName: body.device_name }).info;
     audit(d.db, { now: d.now }, 'user', 'auth.setup', session.device_id);
     return c.json({ session, recovery_codes }, 201);
   });
@@ -107,9 +107,11 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
       audit(d.db, { now: d.now }, 'anonymous', 'auth.login_failed', null);
       throw new HttpError(401, 'invalid_credentials', 'wrong passphrase');
     }
-    const session = signIn(c, { deviceName: body.device_name });
+    const { info: session, token } = signIn(c, { deviceName: body.device_name });
     audit(d.db, { now: d.now }, 'user', 'auth.login', session.device_id);
-    return c.json({ session });
+    // `return_token` (the CLI, which has no cookie jar): the same session token as the cookie, sent
+    // back as `Cookie: ot_session=<token>`. Browsers never ask for it, so it is not exposed to page JS.
+    return c.json({ session, ...(body.return_token === true ? { token } : {}) });
   });
 
   app.post(R['POST /auth/passkey/register/options'].path, async (c) => {
@@ -157,7 +159,7 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
       audit(d.db, { now: d.now }, 'anonymous', 'auth.passkey_failed', null);
       throw new HttpError(401, 'passkey_invalid', 'passkey not recognised');
     }
-    const session = signIn(c, { deviceId: r.deviceId ?? null, deviceName: body.device_name });
+    const session = signIn(c, { deviceId: r.deviceId ?? null, deviceName: body.device_name }).info;
     audit(d.db, { now: d.now }, 'user', 'auth.passkey_login', r.credentialId);
     return c.json({ verified: true, session, ...(r.credentialId ? { credential_id: r.credentialId } : {}) });
   });
@@ -172,7 +174,7 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
     // Whoever lost the passphrase may have lost a device too: sign everything else out.
     auth.sessions.revokeAllExcept(null);
     const recovery_codes = auth.recovery.regenerate();
-    const session = signIn(c, { deviceName: body.device_name });
+    const session = signIn(c, { deviceName: body.device_name }).info;
     audit(d.db, { now: d.now }, 'user', 'auth.recovered', session.device_id);
     return c.json({ session, recovery_codes });
   });

@@ -1,9 +1,10 @@
-import { type ApiError, type DreamSettings, routes } from '@opentruffle/shared';
+import { type ApiError, type DreamDoctorResult, type DreamSettings, routes } from '@opentruffle/shared';
 import { type Context, Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { z } from 'zod';
 import { DreamConflictError, DreamNotFoundError } from './adapters.js';
 import type { DreamContext } from './context.js';
+import type { DoctorOutcome } from './doctor.js';
 import type { Orchestrator } from './orchestrator.js';
 import { publicDream, publicLesson } from './store.js';
 import { errorMessage } from './util.js';
@@ -35,7 +36,14 @@ async function readBody<S extends z.ZodType>(
   return { ok: true, data: r.data };
 }
 
-export function createDreamHttp(d: { ctx: DreamContext; orchestrator: Orchestrator }): Hono {
+export interface DreamHttpDeps {
+  ctx: DreamContext;
+  orchestrator: Orchestrator;
+  /** The smoke test (DreamModule.doctor); absent: `POST /dreams/doctor` answers 501. */
+  doctor?: (o: { steps?: number; maxSeqLen?: number }) => Promise<DoctorOutcome>;
+}
+
+export function createDreamHttp(d: DreamHttpDeps): Hono {
   const { ctx, orchestrator } = d;
   const { store } = ctx;
   const app = new Hono();
@@ -113,6 +121,45 @@ export function createDreamHttp(d: { ctx: DreamContext; orchestrator: Orchestrat
   app.post(routes['POST /dreams/wake'].path, (c) => {
     background('wake', orchestrator.wake());
     return c.json(orchestrator.status(), 202);
+  });
+
+  // `ot dream doctor` through core (§4.7.3): core already owns the database, the supervisor and
+  // the trainer, so the smoke test runs here and its mode change needs no core restart. It runs
+  // for minutes and is not cancelled when the client goes away (it restores the engines itself).
+  const doctorRoute = routes['POST /dreams/doctor'];
+  app.post(doctorRoute.path, async (c) => {
+    const b = await readBody(c, doctorRoute.body);
+    if (!b.ok) return b.res;
+    if (!d.doctor) return fail(501, 'not_supported', 'the smoke test is not available here');
+    const previous = ctx.settings.get('dream').mode;
+    const profile = ctx.profile();
+    if (profile !== 'standard' && profile !== 'lean') {
+      const skipped: DreamDoctorResult = {
+        ok: true,
+        mode: previous === 'weights' ? 'weights' : 'insights_only',
+        reason: `Dream weight updates need the standard or lean profile (active: ${profile}); nothing to test`,
+        previous_mode: previous,
+        report: null,
+        serve_check: null,
+        skipped: true,
+      };
+      return c.json(skipped, 200);
+    }
+    const busy = orchestrator.busyReason();
+    if (busy) return fail(409, 'conflict', `cannot run the smoke test now: ${busy}`);
+    const out = await d.doctor({
+      ...(b.data.steps ? { steps: b.data.steps } : {}),
+      ...(b.data.max_seq_len ? { maxSeqLen: b.data.max_seq_len } : {}),
+    });
+    const result: DreamDoctorResult = {
+      ok: out.ok,
+      mode: out.mode,
+      reason: out.reason,
+      previous_mode: previous,
+      report: out.report,
+      serve_check: out.serveCheck,
+    };
+    return c.json(result, 200);
   });
 
   app.get(routes['GET /dreams/settings'].path, (c) => c.json(settingsOf(), 200));

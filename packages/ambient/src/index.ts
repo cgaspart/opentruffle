@@ -44,14 +44,14 @@ export * from './wled.js';
 
 /**
  * Vault record for the Home Assistant light: `{url: string, token: string}`, where `url` is the
- * REST base (e.g. `http://homeassistant.local:8123`) and `token` a long-lived access token.
+ * REST base (e.g. `http://homeassistant.local:8123`) and `token` a long-lived access token. It is
+ * written through the shared SecretKeys `ambient.homeassistant.url` and
+ * `ambient.homeassistant.token` (`PUT /secrets/:key`, Settings → Ambient).
  *
- * Contract gap: no shared route, tool or settings key writes it yet (`SettingsSchema.ambient` has
- * only `ha_entity_id`). Until one does, the module also reads the vault record of the first
- * healthy `connections` row whose `app_id` is `homeassistant` (or `home_assistant` / `ha`), taking
- * the URL from `url` | `base_url` | `ha_url` and the token from `token` | `access_token` |
- * `ha_token`. The Home Assistant connector (chunks 6b/6c) must store those keys for the light to
- * work through it; otherwise a missing-credentials warning names this record.
+ * Without it, the module also reads the vault record of the first healthy `connections` row whose
+ * `app_id` is `homeassistant` (or `home_assistant` / `ha`), taking the URL from `url` |
+ * `base_url` | `ha_url` and the token from `token` | `access_token` | `ha_token`; otherwise a
+ * missing-credentials warning names this record.
  */
 export const HA_VAULT_REF = 'ambient.homeassistant';
 /** Retry delay after the light could not be reached. */
@@ -233,7 +233,7 @@ export function createAmbient(deps: AmbientModuleDeps): AmbientModule {
       const conn = await haConn();
       if (!conn) {
         throw new Error(
-          `Home Assistant is not connected: no URL and token found (store {url, token} in vault record "${HA_VAULT_REF}" or connect the Home Assistant connector)`,
+          `Home Assistant is not connected: no URL and token found (set them in Settings → Ambient, vault record "${HA_VAULT_REF}", or connect the Home Assistant connector)`,
         );
       }
       if (airgap && !isLanUrl(conn.url)) throw new Error('Home Assistant remote URL blocked in air-gap mode');

@@ -1,4 +1,10 @@
-import { type ContextItem, EventCardData, THREAD_IDS } from '@opentruffle/shared';
+import {
+  CALENDAR_LIST_EVENTS_TOOL,
+  type CalendarListEventsArgs,
+  type ContextItem,
+  EventCardData,
+  THREAD_IDS,
+} from '@opentruffle/shared';
 import type { z } from 'zod';
 import { type ProactiveContext, userTimeZone } from './context.js';
 import { rowToItem } from './ingest.js';
@@ -8,19 +14,18 @@ import { DAY, errorMessage, isRecord, truncate, zonedTime } from './util.js';
 /**
  * Calendar events for the morning briefing and meeting prep (§4.8).
  *
- * Contract gap: the shared contracts define no calendar feed between connectors and proactive
- * (ContextItemDraft has no structured data; the calendar connectors submit readable change text
- * such as "Event updated (…): …" with per-change external ids). So the default source asks the
- * calendars themselves: every connected, read-only `list_events` tool in the tool index (the
- * CalDAV and Google Calendar connectors) is called through AgentApi.callTool (trigger
- * 'proactive') for the window, and its structured result (`data.events[]` with ISO
- * `start`/`end`, `title`, `location`, `conference_url`, `attendees[{name?, email, status?}]`,
- * `status`, `your_response`) is read.
+ * The calendar events API is the shared calendar tool contract (shared/apps.ts): every connected,
+ * read-only `CALENDAR_LIST_EVENTS_TOOL` in the tool index (the CalDAV and Google Calendar
+ * connectors) is called through AgentApi.callTool (trigger 'proactive') with
+ * `CalendarListEventsArgs` for the window, and its `CalendarListEventsResult` (`data.events[]` of
+ * `CalendarEventRecord`) is read. The reader stays lenient (one malformed event is skipped, not the
+ * whole listing), since third-party apps can expose a tool with the same name.
  *
  * Context items that carry an event as JSON (content that is, or contains in a ```json fence,
  * `{title, starts_at, ends_at?, location?, url?, attendees?}`, optionally under an `event` key) are
- * merged in as a fallback for apps without such a tool (container apps, fixtures). A different
- * source can be injected (ProactiveOptions.events).
+ * merged in as a fallback for apps without such a tool (container apps, fixtures): those apps only
+ * submit ContextItemDrafts, which carry text, not structured data. A different source can be
+ * injected (ProactiveOptions.events).
  *
  * Event URLs come from untrusted data and end up as card links: only http(s) URLs are kept.
  */
@@ -162,7 +167,7 @@ export function contextItemEvents(ctx: Pick<ProactiveContext, 'db' | 'clock'>): 
 // ---------------------------------------------------------------------------
 
 /** Bare name of the calendar connectors' read-only event listing tool. */
-export const LIST_EVENTS_TOOL = 'list_events';
+export const LIST_EVENTS_TOOL = CALENDAR_LIST_EVENTS_TOOL;
 const LIST_EVENTS_MAX = 250;
 
 /** `2026-12-08` (all-day) or an ISO date-time → Unix ms (all-day dates at local midnight of `tz`). */
@@ -235,11 +240,12 @@ export function calendarToolEvents(
       const lists = await Promise.all(
         tools.map(async (t) => {
           try {
-            const res = await ctx.agent.callTool(
-              t.qualified_name,
-              { start: isoUtc(from), end: isoUtc(to), max_results: LIST_EVENTS_MAX },
-              { runId: `calendar:${ctx.clock.now()}`, threadId: THREAD_IDS.system, trigger: 'proactive' },
-            );
+            const args: CalendarListEventsArgs = { start: isoUtc(from), end: isoUtc(to), max_results: LIST_EVENTS_MAX };
+            const res = await ctx.agent.callTool(t.qualified_name, args, {
+              runId: `calendar:${ctx.clock.now()}`,
+              threadId: THREAD_IDS.system,
+              trigger: 'proactive',
+            });
             if ('approval' in res) return [];
             if (res.isError) {
               ctx.log.warn('calendar listing failed', { tool: t.qualified_name, err: truncate(res.content, 300) });

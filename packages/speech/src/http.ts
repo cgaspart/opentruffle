@@ -164,6 +164,51 @@ export function createSpeechHttp(target: SpeechHttpTarget, o: SpeechHttpOptions 
     }
   });
 
+  const list = routes['GET /meetings'];
+  app.get(list.path, (c) => {
+    const q = list.query.safeParse(c.req.query());
+    if (!q.success) return fail(400, 'validation_error', 'invalid query', q.error.issues);
+    return c.json(
+      {
+        meetings: target.meetings.list({
+          ...(q.data.limit !== undefined ? { limit: q.data.limit } : {}),
+          ...(q.data.since !== undefined ? { since: q.data.since } : {}),
+          ...(q.data.q !== undefined ? { query: q.data.q } : {}),
+          ...(q.data.include_open !== undefined ? { includeOpen: q.data.include_open } : {}),
+        }),
+      },
+      200,
+    );
+  });
+
+  const one = routes['GET /meetings/:id'];
+  app.get(one.path, (c) => {
+    const params = one.params.safeParse(c.req.param());
+    if (!params.success) return fail(400, 'invalid_params', 'invalid meeting id', params.error.issues);
+    const m = target.meetings.get(params.data.id);
+    return m ? c.json(m, 200) : fail(404, 'not_found', 'meeting not found');
+  });
+
+  const transcriptRoute = routes['GET /meetings/:id/transcript'];
+  app.get(transcriptRoute.path, (c) => {
+    const params = transcriptRoute.params.safeParse(c.req.param());
+    if (!params.success) return fail(400, 'invalid_params', 'invalid meeting id', params.error.issues);
+    const q = transcriptRoute.query.safeParse(c.req.query());
+    if (!q.success) return fail(400, 'validation_error', 'invalid query', q.error.issues);
+    if (!target.meetings.get(params.data.id)) return fail(404, 'not_found', 'meeting not found');
+    try {
+      return c.json(
+        target.meetings.transcript(params.data.id, {
+          ...(q.data.from_ms !== undefined ? { fromMs: q.data.from_ms } : {}),
+          ...(q.data.to_ms !== undefined ? { toMs: q.data.to_ms } : {}),
+        }),
+        200,
+      );
+    } catch (err) {
+      return handleError(err);
+    }
+  });
+
   const create = routes['POST /meetings'];
   app.post(create.path, async (c) => {
     const body = await readJson(c);

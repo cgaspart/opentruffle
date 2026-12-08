@@ -34,6 +34,7 @@ import { createSweeper, type Sweeper } from './sweeper.js';
 import { memoryToolProvider } from './tools.js';
 import { createWeeklyReview, type WeeklyReview } from './weekly-review.js';
 import { createWriter, type Writer } from './writer.js';
+import { createMemoryWrites } from './writes.js';
 
 export * from './captions.js';
 export * from './chunker.js';
@@ -57,6 +58,7 @@ export * from './tools.js';
 export * from './trust.js';
 export * from './weekly-review.js';
 export * from './writer.js';
+export * from './writes.js';
 
 // ---------------------------------------------------------------------------
 // Migrations (range 0200–0299, §8.1)
@@ -154,6 +156,7 @@ function buildModule(deps: MemoryModuleDeps): MemoryModuleFull {
   const captioner = createCaptioner(ctx, indexer, deps.readBlob);
   const toolProvider = memoryToolProvider({ repo, insights, retrieval, writer });
   entities.ensureAliases();
+  const writes = createMemoryWrites(ctx, writer, entities);
 
   return {
     // MemoryApi
@@ -164,6 +167,7 @@ function buildModule(deps: MemoryModuleDeps): MemoryModuleFull {
     insightChanges: (o) => insights.changes(o),
     markDreamed: (ids, dreamId) => insights.markDreamed(ids, dreamId),
     retriever: retrieval,
+    writes,
     // internals
     ctx,
     repo,
@@ -176,7 +180,7 @@ function buildModule(deps: MemoryModuleDeps): MemoryModuleFull {
     weeklyReview,
     captioner,
     toolProvider,
-    routes: () => createMemoryHttp({ ctx, repo, insights, entities, writer }),
+    routes: () => createMemoryHttp({ ctx, repo, insights, entities, writer, writes }),
   };
 }
 

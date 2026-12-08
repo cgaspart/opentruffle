@@ -240,6 +240,7 @@ export class MapMockBackend extends MockBackend {
         built_at: this.map.builtAt,
         clusters: this.map.clusters[view],
         items: items.map((it) => [it.id, it.x!, it.y!, this.map.leaf[view].get(it.id) ?? null, it.item_type]),
+        occurred_at: items.map((it) => it.occurred_at),
       };
       return this.json(res, 200, out);
     }

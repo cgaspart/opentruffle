@@ -318,26 +318,7 @@ async function buildTemplates(): Promise<SeedReport> {
     agent: core.agent,
     attachments: core.agent.attachments,
     settings: core.settings,
-    memory: {
-      write: (m) =>
-        core.memory.writer.write(
-          {
-            text: m.text,
-            ...(m.kind ? { kind: m.kind } : {}),
-            tags: m.tags ?? [],
-            entity_ids: m.entity_ids ?? [],
-            ...(m.importance !== undefined ? { importance: m.importance } : {}),
-            ...(m.confidence !== undefined ? { confidence: m.confidence } : {}),
-            valid_from: m.valid_from ?? null,
-            valid_to: m.valid_to ?? null,
-            created_by: 'user',
-            trust: 'user',
-          },
-          { cause: 'user_edit' },
-        ),
-      setProfile: (key, value) => core.memory.writer.setProfile(key, value, { trust: 'user', cause: 'user_edit' }),
-      setCustomInstructions: (text) => core.settings.set('custom_instructions', text),
-    },
+    memory: core.memory.writes,
     map: core.map,
     dream: core.dream,
     travel: (at) => clock.travel(at),

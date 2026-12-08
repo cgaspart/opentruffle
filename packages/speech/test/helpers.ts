@@ -182,6 +182,10 @@ export class FakeAgent implements AgentApi {
     return { run, finalText: o.finalText, nodes: [] };
   }
 
+  getThread(id: number): Thread | undefined {
+    return this.threads.find((t) => t.id === id);
+  }
+
   findThread(q: { card_id?: string; kind?: Thread['kind'] }): Thread | undefined {
     return this.threads.find((t) => (!q.kind || t.kind === q.kind) && (!q.card_id || t.card_id === q.card_id));
   }

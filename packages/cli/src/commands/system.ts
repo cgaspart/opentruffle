@@ -13,6 +13,7 @@ import type { Ctx } from '../context.js';
 import { CliError, EXIT, UsageError } from '../exit.js';
 import type { ApiClient } from '../http/client.js';
 import { formatBytes, formatDuration, formatTime, rate, table } from '../output.js';
+import { localCaSha256, prettyFingerprint } from './auth.js';
 
 /**
  * Operations over core's local control channel: the HTTP API on 127.0.0.1:7300 (or a
@@ -119,11 +120,27 @@ function printAirgap(ctx: Ctx, v: AirgapVerify): void {
 /** Air-gap holds when it is off, or when on with the rules loaded and the test connect blocked. */
 const airgapHolds = (v: AirgapVerify) => !v.on || (v.nft_loaded && v.test_connect.blocked);
 
+/**
+ * RemoteStatus with `lan_ca_sha256` filled from the CA on disk when core did not send it (an
+ * older core) and the CLI runs on the box.
+ */
+function withLocalCa(ctx: Ctx, r: RemoteStatus): RemoteStatus {
+  if (r.lan_ca_sha256) return r;
+  const local = localCaSha256(ctx);
+  return local ? { ...r, lan_ca_sha256: local } : r;
+}
+
 function printRemote(ctx: Ctx, r: RemoteStatus): void {
   ctx.out(`remote       ${r.on ? 'on' : 'off'} (tailscale ${r.tailscale})`);
   if (r.url) ctx.out(`url          ${r.url}`);
   if (r.login_url) ctx.out(`sign in      ${r.login_url}`);
   if (r.lan_url) ctx.out(`lan          ${r.lan_url}`);
+  if (r.lan_ca_sha256) ctx.out(`lan ca       SHA-256 ${prettyFingerprint(r.lan_ca_sha256)}`);
+}
+
+/** The LAN CA fingerprint line of `ot status` (for `ot login --ca-fingerprint` on a new client). */
+function printLocalCa(ctx: Ctx, fp: string | null): void {
+  if (fp) ctx.out(`lan ca       SHA-256 ${prettyFingerprint(fp)} (for: ot login --ca-fingerprint)`);
 }
 
 const PROFILE_NOTES: Record<EngineProfileT, string> = {
@@ -136,21 +153,33 @@ const PROFILE_NOTES: Record<EngineProfileT, string> = {
 export const statusCommand: Command = {
   name: 'status',
   summary: 'engines, profile, memory, Dream, air-gap and remote state',
+  description: `On the box it also prints the LAN certificate authority's SHA-256 fingerprint (read from
+/etc/opentruffle/tls/ca.crt, no login needed), to pass to \`ot login --ca-fingerprint\` on a new client.`,
   maxPositionals: 0,
   async run(ctx) {
     const client = ctx.client({ auth: false });
+    // Read from disk, so it works before anyone has logged in (only on the box itself).
+    const lanCa = localCaSha256(ctx);
     if (!client.authenticated) {
       const auth = await client.call('GET /auth/status');
-      if (ctx.json) ctx.printJson({ reachable: true, url: client.origin, auth, status: null });
-      else
+      if (ctx.json) ctx.printJson({ reachable: true, url: client.origin, auth, status: null, lan_ca_sha256: lanCa });
+      else {
         ctx.out(
           `core is up at ${client.origin} (setup ${auth.setup_complete ? 'complete' : 'not done'}); run \`ot login\` for details`,
         );
+        printLocalCa(ctx, lanCa);
+      }
       return EXIT.ok;
     }
     const s = await client.call('GET /system/status');
-    if (ctx.json) ctx.printJson({ reachable: true, url: client.origin, status: s });
-    else printStatus(ctx, s, client.origin);
+    if (ctx.json) ctx.printJson({ reachable: true, url: client.origin, status: s, lan_ca_sha256: lanCa });
+    else {
+      printStatus(ctx, s, client.origin);
+      if (lanCa) {
+        ctx.out('');
+        printLocalCa(ctx, lanCa);
+      }
+    }
     return EXIT.ok;
   },
 };
@@ -301,10 +330,10 @@ export const remoteCommand: Command = {
     },
     {
       name: 'status',
-      summary: 'Tailscale and LAN addresses',
+      summary: 'Tailscale and LAN addresses, and the LAN CA fingerprint',
       maxPositionals: 0,
       async run(ctx) {
-        const r = await ctx.client().call('GET /system/remote');
+        const r = withLocalCa(ctx, await ctx.client().call('GET /system/remote'));
         if (ctx.json) ctx.printJson(r);
         else printRemote(ctx, r);
         return EXIT.ok;

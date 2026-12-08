@@ -37,6 +37,11 @@ export interface MapIndex {
   children: ReadonlyMap<string | null, readonly MapCluster[]>;
   roots: readonly MapCluster[];
   points: readonly MapPoint[];
+  /**
+   * `occurred_at` of the points that have one, from `MapResponse.occurred_at`; null when the core
+   * did not send it (older cores), and recency then comes from `useRecency`.
+   */
+  occurredAt: ReadonlyMap<string, number> | null;
   /** Top-level ancestor of every cluster. */
   topOf: ReadonlyMap<string, string>;
   /** Palette colour of every top-level cluster. */
@@ -112,6 +117,15 @@ export function buildIndex(map: MapResponse): MapIndex {
     for (const c of pathIn(clusters, leaf)) pointCount.set(c.id, (pointCount.get(c.id) ?? 0) + n);
   }
 
+  let occurredAt: Map<string, number> | null = null;
+  if (map.occurred_at && map.occurred_at.length === map.items.length) {
+    occurredAt = new Map();
+    map.items.forEach((p, i) => {
+      const at = map.occurred_at![i];
+      if (typeof at === 'number' && Number.isFinite(at)) occurredAt!.set(p[0], at);
+    });
+  }
+
   return {
     view: map.view,
     epoch: map.epoch,
@@ -120,6 +134,7 @@ export function buildIndex(map: MapResponse): MapIndex {
     children,
     roots,
     points: map.items,
+    occurredAt,
     topOf,
     colorOf: assignColors(roots.map((r) => r.id)),
     pointCount,
@@ -308,7 +323,7 @@ export function basePointSize(count: number): number {
 /**
  * Recency weight in [0, 1]: 1 for something from just now, decaying over the Now window and
  * levelling off for older items. `recent` is the fallback when only Now-view membership is known
- * (the compact `GET /map` points carry no timestamp).
+ * (an older core whose `GET /map` sends no `occurred_at`).
  */
 export function recencyWeight(o: { occurredAt?: number | null; recent?: boolean; now?: number }): number {
   if (o.occurredAt !== undefined && o.occurredAt !== null) {
