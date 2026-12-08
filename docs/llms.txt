@@ -1,0 +1,43 @@
+# opentruffle
+
+> opentruffle is an open, self-installable personal AI appliance for AMD Strix Halo boxes. It is a local assistant with long-term memory, apps (MCP tools), proactive home cards and nightly learning ("Dream"), served as a PWA. Coding agents drive a box with the `ot` CLI (JSON output, stable exit codes), the OpenAI-compatible `/v1` API, or the MCP server at `/mcp`.
+
+Key facts for agents:
+
+- Connect with `ot login` (passphrase → stored API key), or set `OT_URL` and `OT_API_KEY` (and `OT_CA_FILE` for the LAN CA). Core listens on `http://127.0.0.1:7300` on the box. The LAN address is `https://opentruffle.local:7443` (local CA), and remote access goes through Tailscale (`https://<name>.ts.net`).
+- Pass `--json` to every `ot` command you parse: it prints exactly one JSON document on stdout. A failure prints `{"ok": false, "exit_code": N, "error": {...}}`.
+- Exit codes: 0 ok · 1 failure · 2 usage · 3 not connected (no or rejected key, untrusted TLS) · 75 temporary (unreachable, engines loading, 429/503, or a run waiting for an approval) · 124 timeout · 130 interrupted.
+- `ot convo --json "<message>"` runs a full agent turn and returns `{ok, status, exit_code, run_id, text, tool_calls, citations, approvals, error}`. Exit 75 with `status: "interaction_required"` means a tool call waits for the user's approval. Never approve without the user.
+- Never approve tool calls, hard-reset threads, factory reset, restore backups or disable air-gap unless the user asked for exactly that.
+- API key scopes: `infer` (/v1), `mcp` (/mcp), `shortcuts`, `api` (/api), `admin` (system routes).
+
+## Agent skills
+
+- [Agent skills overview](agent-skills/README.md): connecting, environment variables, the JSON and exit-code contract, safety rules
+- [opentruffle-convo](agent-skills/opentruffle-convo/SKILL.md): talk to the assistant with `ot convo --json`, approvals, threads, timeouts
+- [opentruffle-apps](agent-skills/opentruffle-apps/SKILL.md): `ot apps create`, `validate`, `deploy --dry-run`, deploying with install-step answers, connections
+- [opentruffle-ops](agent-skills/opentruffle-ops/SKILL.md): `ot status`, `ot doctor` (doctor.json, benchmark.json), models, profiles, air-gap, backups and restore, updates, keys, devices, Dream
+- [opentruffle-api](agent-skills/opentruffle-api/SKILL.md): `/v1` OpenAI-compatible API, `ot infer`, the MCP server at `/mcp` (Claude Code and Codex setup), the `/api` HTTP API and SSE
+
+## Reference
+
+- [Installing and operating](install.md): requirements, install.sh, profiles, remote access, air-gap, updates, backups, factory reset, troubleshooting
+- [App SDK](app-sdk.md): the `opentruffle.app.yaml` manifest, MCP foreground servers, background cycles, install steps, permissions
+- [HTTP route table](../packages/shared/src/api.ts): every `/api` route with its auth and zod request/response schemas (the source of truth)
+- [Design spec](superpowers/specs/2026-12-08-opentruffle-design.md): architecture, data model, agent design, deployment
+
+## CLI commands
+
+- `ot scan` / `ot connect <host>` / `ot login [url]` / `ot logout` / `ot whoami`: find and connect to a box
+- `ot convo [--thread id] [--json] [--timeout s] <message>`; `ot convo wait|threads|history|new|reset [--hard]|interrupt|search`; `ot approvals approve|reject <id>`
+- `ot infer [--mcp] [--json] [prompt]`: direct model calls over /v1, or a REPL with `/mcp`
+- `ot apps list|catalog|create|validate|deploy [--dry-run]|remove`; `ot connections list|add|set|reconnect|remove`
+- `ot status`, `ot doctor [--no-benchmark] [--out-dir d]`, `ot models pull|list|verify`, `ot profile [name] [--wait]`, `ot airgap on|off|status`, `ot remote on|off|status`
+- `ot backup`, `ot restore <file|date|latest> [--extras]`, `ot reset [--all]`, `ot update check|apply`, `ot logs`, `ot settings get|set`, `ot keys list|create|revoke`, `ot devices list|remove|clear-other` (alias `ot users`)
+- `ot dream status|run-now|wake|activate <id|base>|doctor`
+- `ot help <command>`, `ot help exit-codes`
+
+## Optional
+
+- [App template](../templates/app-python/README.md): the Python app template that `ot apps create` copies
+- [Mock LLM](../packages/mock-llm/src/index.ts): the scripted llama-server stand-in used for tests and development
