@@ -416,8 +416,8 @@ troubleshooting entry; this is the short version.
    Tailscale for HTTPS from anywhere, and installs the PWA.
 
 After the install, `ot status`, `ot doctor` and `sudo install.sh status` show the state of the box.
-On a fork, update from the shell with `sudo OT_GITHUB_REPO=<you>/opentruffle install.sh update`:
-the in-app update check always looks at `opentruffle/opentruffle`.
+On a fork, the installer records `OT_GITHUB_REPO` as `[updates] repo` in `opentruffle.toml`, so
+both `sudo install.sh update` and the in-app update check follow your fork's releases.
 The [user guide](docs/user-guide.md) covers day-to-day use.
 
 ## Repository layout

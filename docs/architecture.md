@@ -426,8 +426,11 @@ payloads, which also work on iOS without a service worker.
   from the PWA's own origin. Requests are rate limited per client, with a tight budget on the
   sign-in routes. Being on the tailnet is not enough: every request is authenticated.
 - **Loopback only.** Engines, SearXNG and the browser listen on `127.0.0.1` only. App containers
-  run on the `ot-apps` Podman network, and their MCP port is published on a random loopback port
-  that core reaches with the connection's app token. Core is the only way in from outside.
+  run on the `ot-apps` Podman network. On Linux their MCP port is not published: core relays it
+  from the rootless network namespace through a Unix socket, fronted by a 127.0.0.1 proxy that
+  only forwards requests carrying the connection's app token. Where no rootless namespace exists
+  (a remote Podman client) the port is published on a random loopback port instead, still guarded
+  by the app token. Core is the only way in from outside.
 - **Secrets** live in the age-encrypted vault, whose key is sealed with `systemd-creds`. App
   containers get their secrets as environment variables at start, and self-authored tools never
   get them.
