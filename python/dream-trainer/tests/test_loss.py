@@ -20,6 +20,7 @@ from ot_dream.loss import (
     js_div,
     kl_div,
     log1mexp,
+    masked_disagreement,
     select_tokens,
     student_support,
     topk_with_other,
@@ -119,6 +120,33 @@ def test_tau_is_median_of_step_zero_then_frozen() -> None:
     tau.freeze()
     assert tau.observe(torch.tensor([100.0])) == pytest.approx(2.5)
     assert TauState(0.7).observe(torch.tensor([5.0])) == pytest.approx(0.7)
+
+
+def test_tau_calibration_freezes_on_finite_values() -> None:
+    tau = TauState()
+    assert tau.calibrate([torch.tensor([1.0, float("nan")]), torch.tensor([3.0, 2.0, float("inf")])]) == 2.0
+    assert tau.frozen and tau.observe(torch.tensor([50.0])) == 2.0
+    with pytest.raises(ValueError, match="no finite"):
+        TauState().calibrate([torch.tensor([float("nan")])])
+    with pytest.raises(ValueError, match="no finite"):
+        TauState().calibrate([])
+    with pytest.raises(ValueError, match="before any disagreement"):
+        TauState().freeze()  # an anchor-only step 0 must not freeze τ at a placeholder
+
+
+def test_masked_disagreement_matches_the_loss() -> None:
+    gen = torch.Generator().manual_seed(4)
+    t, v, k = 12, 40, 6
+    student = torch.randn(t, v, generator=gen)
+    t_idx, t_logp, t_other = topk_with_other(torch.randn(t, v, generator=gen), k)
+    d = masked_disagreement(student, t_idx, t_logp, t_other, edge=2)
+    assert d.shape == (t - 4,) and torch.all(d >= 0) and torch.all(d <= LN2 + 1e-6)
+    tau = TauState()
+    tau.calibrate([d])
+    out = distill_loss(student, t_idx, t_logp, t_other, tau, LossParams(edge_mask=2), gen)
+    assert tau.tau == pytest.approx(float(torch.quantile(d, 0.5)))
+    torch.testing.assert_close(out.d[out.mask], d)  # the same d the loss uses
+    assert torch.isfinite(out.loss)
 
 
 def test_topk_with_other_is_a_distribution() -> None:

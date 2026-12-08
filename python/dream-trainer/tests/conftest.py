@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ import pytest
 os.environ.setdefault("OT_DREAM_DEVICE", "cpu")
 os.environ.setdefault("OT_DREAM_QUANTIZE", "0")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+# Remote-code models (test_modeling.py) are copied into the modules cache; keep it out of ~/.cache.
+os.environ.setdefault("HF_MODULES_CACHE", tempfile.mkdtemp(prefix="ot-dream-hf-modules-"))
 
 TESTS = Path(__file__).resolve().parent
 REPO_ROOT = TESTS.parents[2]
@@ -210,6 +213,77 @@ def eval_pack(tmp_path_factory: pytest.TempPathFactory) -> Path:
     from pack_fixture import build_fixture_pack
 
     return build_fixture_pack(tmp_path_factory.mktemp("evals-pack"))
+
+
+#: The llama.cpp tag the trainer image pins (deploy/containers/dream-trainer.Containerfile) and its commit.
+LLAMA_CPP_TAG = "b12969"
+LLAMA_CPP_COMMIT = "74e7f44650e264c311e777cd894e24f9847dc050"
+LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp.git"
+#: Only what the converter needs (the same files the image copies to /opt/llama.cpp).
+LLAMA_CPP_PATHS = ("/convert_lora_to_gguf.py", "/convert_hf_to_gguf.py", "/conversion/", "/gguf-py/", "/LICENSE")
+
+
+def _git(*args: str, cwd: Path | None = None) -> str:
+    import subprocess
+
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def fetch_llama_cpp(dest: Path) -> Path:
+    """A sparse, shallow checkout of llama.cpp at :data:`LLAMA_CPP_TAG` with only the converter files."""
+    import shutil
+    import tempfile
+
+    if (dest / "convert_lora_to_gguf.py").is_file():
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=dest.name + ".", dir=dest.parent))
+    try:
+        _git("clone", "--quiet", "--depth", "1", "--branch", LLAMA_CPP_TAG, "--filter=blob:none", "--sparse",
+             LLAMA_CPP_REPO, str(tmp / "src"))  # fmt: skip
+        src = tmp / "src"
+        _git("sparse-checkout", "set", "--no-cone", *LLAMA_CPP_PATHS, cwd=src)
+        commit = _git("rev-parse", "HEAD", cwd=src)
+        if commit != LLAMA_CPP_COMMIT:
+            raise RuntimeError(f"llama.cpp {LLAMA_CPP_TAG} resolved to {commit}, expected {LLAMA_CPP_COMMIT}")
+        try:
+            src.rename(dest)
+        except OSError:
+            if not (dest / "convert_lora_to_gguf.py").is_file():  # not a concurrent fetch that won the race
+                raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return dest
+
+
+@pytest.fixture(scope="session")
+def real_llama_cpp() -> Path:
+    """llama.cpp's real converter for ``llamacpp`` tests.
+
+    ``OT_LLAMA_CPP_DIR`` wins (the image's ``/opt/llama.cpp`` or any b12969 checkout). Otherwise a
+    sparse checkout of the pinned tag is fetched once into ``$XDG_CACHE_HOME/ot-dream`` (set
+    ``OT_LLAMA_CPP_FETCH=0`` to forbid the network). If no converter is available the tests skip
+    locally and fail in CI, so they can never silently stop running there.
+    """
+    explicit = os.environ.get("OT_LLAMA_CPP_DIR")
+    if explicit and (Path(explicit) / "convert_lora_to_gguf.py").is_file():
+        return Path(explicit)
+    problem = f"OT_LLAMA_CPP_DIR={explicit} has no convert_lora_to_gguf.py" if explicit else None
+    if problem is None:
+        if os.environ.get("OT_LLAMA_CPP_FETCH", "1") == "0":
+            problem = "OT_LLAMA_CPP_FETCH=0 and OT_LLAMA_CPP_DIR is not set"
+        else:
+            cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ot-dream"
+            try:
+                return fetch_llama_cpp(cache / f"llama.cpp-{LLAMA_CPP_TAG}")
+            except (OSError, RuntimeError) as e:
+                problem = f"cannot fetch llama.cpp {LLAMA_CPP_TAG}: {e}"
+    if os.environ.get("CI"):
+        pytest.fail(f"the real llama.cpp converter is required in CI: {problem}")
+    pytest.skip(problem)
 
 
 @pytest.fixture

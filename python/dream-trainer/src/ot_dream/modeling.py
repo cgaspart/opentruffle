@@ -1,12 +1,14 @@
 """Model, tokenizer and adapter plumbing shared by the teacher pass, training, evals and the doctor.
 
-Spec §4.7.3 "Model load": the base model is loaded in bf16 with linear layers quantised to NF4
-(double quant, bf16 compute), eager attention and gradient checkpointing. NF4 needs bitsandbytes on
-a GPU (ROCm in the trainer image); on CPU (tests, dev machines) the model loads unquantised.
+Spec §4.7.3 "Model load": the base model is loaded in bf16 with linear layers *and the fused routed
+experts* quantised to NF4 (double quant, bf16 compute; see :mod:`ot_dream.quant`), eager attention and
+gradient checkpointing. NF4 needs bitsandbytes (ROCm in the trainer image); by default it is used on a
+GPU only, and CPU runs (tests, dev machines) load unquantised.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from collections.abc import Iterator
@@ -17,6 +19,7 @@ from typing import Any
 import torch
 
 from .data import TokenSeq
+from .quant import SKIP_PATTERNS
 
 log = logging.getLogger("ot_dream.model")
 
@@ -25,18 +28,12 @@ TEACHER = "teacher"
 BEST = "best"
 
 #: Modules kept in bf16 when quantising: embeddings (incl. Qwen4 n-gram tables), the LM head, MoE
-#: routers and the vision tower.
-QUANT_SKIP_MODULES = [
-    "lm_head",
-    "embed_tokens",
-    "ngram",
-    "engram",
-    "per_layer",
-    "mlp.gate",
-    "shared_expert_gate",
-    "visual",
-    "mtp",
-]
+#: routers, the vision tower and the MTP head (anchored regexes, see :data:`ot_dream.quant.SKIP_PATTERNS`).
+QUANT_SKIP_MODULES = SKIP_PATTERNS
+
+
+class UnsupportedArchitectureError(RuntimeError):
+    """The base model's architecture cannot be loaded by the pinned transformers."""
 
 
 def select_device() -> torch.device:
@@ -65,16 +62,75 @@ def quantization_wanted(device: torch.device) -> bool:
     except ImportError:
         have_bnb = False
     if mode in ("1", "true", "yes", "on"):
-        if not have_bnb or device.type != "cuda":
-            raise RuntimeError("OT_DREAM_QUANTIZE=1 needs bitsandbytes and a GPU")
+        if not have_bnb:
+            raise RuntimeError("OT_DREAM_QUANTIZE=1 needs bitsandbytes")
         return True
     return have_bnb and device.type == "cuda"
+
+
+def _trust_mode() -> str:
+    mode = os.environ.get("OT_DREAM_TRUST_REMOTE_CODE", "auto").strip().lower()
+    if mode in ("1", "true", "yes", "on"):
+        return "always"
+    if mode in ("0", "false", "no", "off"):
+        return "never"
+    return "auto"
+
+
+def _auto_map_files(auto_map: dict[str, Any]) -> set[str]:
+    files: set[str] = set()
+    for ref in auto_map.values():
+        for r in ref if isinstance(ref, list) else [ref]:
+            if not isinstance(r, str) or not r:
+                continue
+            module = r.split("--", 1)[-1].rsplit(".", 1)[0]
+            files.add(module.replace(".", "/") + ".py")
+    return files
+
+
+def resolve_trust_remote_code(base_dir: str | Path) -> bool:
+    """Whether loading ``base_dir`` needs (and may use) the modeling code shipped next to its weights.
+
+    Architectures known to the pinned transformers load without remote code. A newer one (Qwen4 is not
+    in transformers 5.4) loads only when its ``config.json`` has an ``auto_map`` whose modules exist in
+    ``base_dir`` and ``OT_DREAM_TRUST_REMOTE_CODE`` is ``auto`` (the default) or ``1``; nothing is fetched
+    from the Hub (the image sets ``HF_HUB_OFFLINE=1``). Anything else raises
+    :class:`UnsupportedArchitectureError` with an explanation instead of a raw ``from_pretrained`` traceback.
+    """
+    import transformers
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    mode = _trust_mode()
+    cfg_path = Path(base_dir) / "config.json"
+    try:
+        cfg = json.loads(cfg_path.read_text())
+    except (OSError, ValueError) as e:
+        raise UnsupportedArchitectureError(f"{cfg_path}: cannot read the base model config: {e}") from e
+    model_type = cfg.get("model_type")
+    if model_type in CONFIG_MAPPING:
+        return mode == "always"
+    auto_map = cfg.get("auto_map") or {}
+    files = _auto_map_files(auto_map) if isinstance(auto_map, dict) else set()
+    missing = sorted(f for f in files if not (Path(base_dir) / f).is_file())
+    if not files or missing:
+        what = f"its modeling code ({', '.join(missing)}) is missing" if missing else "it ships no modeling code"
+        raise UnsupportedArchitectureError(
+            f"unsupported architecture: model_type {model_type!r} is not in transformers "
+            f"{transformers.__version__} and {what} in {base_dir} (config.json auto_map)"
+        )
+    if mode == "never":
+        raise UnsupportedArchitectureError(
+            f"unsupported architecture: model_type {model_type!r} needs the modeling code shipped in {base_dir}; "
+            "set OT_DREAM_TRUST_REMOTE_CODE=auto or 1 to allow it"
+        )
+    log.info("model_type %s is not built into transformers; using the modeling code in %s", model_type, base_dir)
+    return True
 
 
 def load_tokenizer(base_dir: str | Path) -> Any:
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(str(base_dir))
+    tok = AutoTokenizer.from_pretrained(str(base_dir), trust_remote_code=resolve_trust_remote_code(base_dir))
     if not getattr(tok, "is_fast", False):
         raise RuntimeError(f"{base_dir}: a fast tokenizer (tokenizer.json) is required")
     if not getattr(tok, "chat_template", None):
@@ -83,25 +139,24 @@ def load_tokenizer(base_dir: str | Path) -> Any:
 
 
 def load_base_model(base_dir: str | Path, device: torch.device, quantize: bool) -> Any:
+    """Load the frozen base; with ``quantize`` every linear layer and the fused routed experts are NF4."""
     from transformers import AutoModelForCausalLM
 
     dtype = select_dtype(device)
     kwargs: dict[str, Any] = {"dtype": dtype, "attn_implementation": "eager"}
-    if os.environ.get("OT_DREAM_TRUST_REMOTE_CODE") == "1":
+    if resolve_trust_remote_code(base_dir):
         kwargs["trust_remote_code"] = True
     if quantize:
-        from transformers import BitsAndBytesConfig
+        from .quant import nf4_config
 
-        kwargs["quantization_config"] = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
-            llm_int8_skip_modules=QUANT_SKIP_MODULES,
-        )
-        kwargs["device_map"] = {"": device.index or 0}
+        kwargs["quantization_config"] = nf4_config(torch.bfloat16 if dtype == torch.float32 else dtype)
+        kwargs["device_map"] = {"": (device.index or 0) if device.type == "cuda" else str(device)}
     model = AutoModelForCausalLM.from_pretrained(str(base_dir), **kwargs)
-    if not quantize:
+    if quantize:
+        from .quant import assert_quantized
+
+        assert_quantized(model)
+    else:
         model.to(device)
     model.config.use_cache = False
     for p in model.parameters():
@@ -109,13 +164,25 @@ def load_base_model(base_dir: str | Path, device: torch.device, quantize: bool) 
     return model
 
 
-def enable_checkpointing(model: Any, quantized: bool) -> Any:
-    if quantized:
-        from peft import prepare_model_for_kbit_training
+def build_meta_model(base_dir: str | Path) -> Any:
+    """The model skeleton on the meta device: module names and shapes, no weights and no memory."""
+    from transformers import AutoConfig, AutoModelForCausalLM
 
-        return prepare_model_for_kbit_training(
-            model, use_gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False}
-        )
+    trust = resolve_trust_remote_code(base_dir)
+    config = AutoConfig.from_pretrained(str(base_dir), trust_remote_code=trust)
+    with torch.device("meta"):
+        return AutoModelForCausalLM.from_config(config, trust_remote_code=trust)
+
+
+def enable_checkpointing(model: Any, quantized: bool) -> Any:
+    """Non-reentrant gradient checkpointing, with input grads enabled for the LoRA path.
+
+    ``peft.prepare_model_for_kbit_training`` is deliberately not used: it casts every parameter that
+    is not 4-bit (embeddings, LM head, Qwen4's n-gram tables, norms) to fp32, which roughly doubles the
+    bf16 share of the resident model on unified memory. Frozen weights keep their load dtype in both
+    the quantised and the unquantised case.
+    """
+    del quantized
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
     return model

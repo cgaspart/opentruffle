@@ -16,6 +16,7 @@ Conventions that keep the mirror exact:
 from __future__ import annotations
 
 import json
+import math
 import types
 import typing
 from pathlib import Path
@@ -42,13 +43,31 @@ def _allows_none(annotation: Any) -> bool:
     return False
 
 
+class NonFiniteValueError(ValueError):
+    """A contract value is NaN or infinite (JSON has no such number; zod's ``z.number()`` rejects null)."""
+
+
+def _check_finite(model: str, name: str, value: Any) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise NonFiniteValueError(f"{model}.{name} is {value}; contract numbers must be finite")
+    if isinstance(value, list):
+        for i, v in enumerate(value):
+            _check_finite(model, f"{name}[{i}]", v)
+
+
 class ContractModel(BaseModel):
-    """Base for contract models: ignores unknown keys and never serialises ``null`` for optional fields."""
+    """Base for contract models: ignores unknown keys, never serialises ``null`` for optional fields
+    and refuses to serialise non-finite numbers (which would come out as ``null`` and break the
+    orchestrator's parse instead of surfacing as a trainer error)."""
 
     model_config = ConfigDict(extra="ignore")
 
     @model_serializer(mode="wrap")
     def _drop_absent_optionals(self, handler: Any) -> Any:
+        # An unset optional nested model reaches here as None (its field default).
+        if isinstance(self, BaseModel):
+            for name in type(self).model_fields:
+                _check_finite(type(self).__name__, name, getattr(self, name, None))
         data = handler(self)
         if isinstance(data, dict):
             for name, field in type(self).model_fields.items():

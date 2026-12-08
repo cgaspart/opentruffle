@@ -240,5 +240,13 @@
         "files": ["harmless-base/test.jsonl.gz"]
       }
     }
+  },
+  "anchors": {
+    "file": "anchors.jsonl",
+    "description": "Bundled anchor-replay data (spec §4.7.4 step 8): AnchorRecord lines with source='bundled'. Each set is a fixed-seed sample of its metric's pinned source, excluding the items that metric scores.",
+    "sets": {
+      "chat": { "from_metric": "multiturn_chat_ppl", "n": 400 },
+      "tools": { "from_metric": "hermes_fc_traj_ppl", "n": 200 }
+    }
   }
 }

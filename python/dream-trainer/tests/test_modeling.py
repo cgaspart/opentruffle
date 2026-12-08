@@ -1,0 +1,96 @@
+"""Base model loading: architectures the pinned transformers lacks (Qwen4) and remote-code policy."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import torch
+
+from ot_dream.modeling import (
+    UnsupportedArchitectureError,
+    build_meta_model,
+    load_base_model,
+    load_tokenizer,
+    resolve_trust_remote_code,
+)
+
+CONFIG_PY = """
+from transformers import Qwen3_5MoeTextConfig
+
+
+class OtNextConfig(Qwen3_5MoeTextConfig):
+    model_type = "ot_next_moe"
+"""
+
+MODELING_PY = """
+from transformers import Qwen3_5MoeForCausalLM
+
+from .configuration_ot_next import OtNextConfig
+
+
+class OtNextForCausalLM(Qwen3_5MoeForCausalLM):
+    config_class = OtNextConfig
+"""
+
+
+def _next_arch(tiny_base: Path, dest: Path, *, with_code: bool = True) -> Path:
+    """The tiny model relabelled as an architecture transformers does not know, like Qwen4 on 5.4."""
+    shutil.copytree(tiny_base, dest)
+    cfg = json.loads((dest / "config.json").read_text())
+    cfg["model_type"] = "ot_next_moe"
+    cfg["architectures"] = ["OtNextForCausalLM"]
+    cfg["auto_map"] = {
+        "AutoConfig": "configuration_ot_next.OtNextConfig",
+        "AutoModelForCausalLM": "modeling_ot_next.OtNextForCausalLM",
+    }
+    (dest / "config.json").write_text(json.dumps(cfg))
+    if with_code:
+        (dest / "configuration_ot_next.py").write_text(CONFIG_PY)
+        (dest / "modeling_ot_next.py").write_text(MODELING_PY)
+    return dest
+
+
+def test_known_architecture_never_needs_remote_code(tiny_base: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OT_DREAM_TRUST_REMOTE_CODE", raising=False)
+    assert resolve_trust_remote_code(tiny_base) is False
+    monkeypatch.setenv("OT_DREAM_TRUST_REMOTE_CODE", "never")
+    assert resolve_trust_remote_code(tiny_base) is False
+    monkeypatch.setenv("OT_DREAM_TRUST_REMOTE_CODE", "1")
+    assert resolve_trust_remote_code(tiny_base) is True
+
+
+def test_unknown_architecture_without_code_is_explained(tiny_base: Path, tmp_path: Path) -> None:
+    base = _next_arch(tiny_base, tmp_path / "base", with_code=False)
+    with pytest.raises(UnsupportedArchitectureError, match=r"model_type 'ot_next_moe' is not in transformers 5\.4"):
+        resolve_trust_remote_code(base)
+    with pytest.raises(UnsupportedArchitectureError, match=r"modeling code \(configuration_ot_next\.py, modeling"):
+        load_base_model(str(base), torch.device("cpu"), quantize=False)
+    cfg = json.loads((base / "config.json").read_text())
+    del cfg["auto_map"]
+    (base / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(UnsupportedArchitectureError, match="ships no modeling code"):
+        resolve_trust_remote_code(base)
+    (base / "config.json").write_text("{")
+    with pytest.raises(UnsupportedArchitectureError, match="cannot read the base model config"):
+        resolve_trust_remote_code(base)
+
+
+def test_unknown_architecture_loads_with_its_shipped_code(
+    tiny_base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = _next_arch(tiny_base, tmp_path / "base")
+    monkeypatch.delenv("OT_DREAM_TRUST_REMOTE_CODE", raising=False)
+    assert resolve_trust_remote_code(base) is True
+    model = load_base_model(str(base), torch.device("cpu"), quantize=False)
+    assert type(model).__name__ == "OtNextForCausalLM"
+    assert not any(p.requires_grad for p in model.parameters())
+    meta = build_meta_model(base)
+    assert next(meta.parameters()).device.type == "meta"
+    assert {n for n, _ in meta.named_modules()} == {n for n, _ in model.named_modules()}
+    assert load_tokenizer(base).chat_template
+    monkeypatch.setenv("OT_DREAM_TRUST_REMOTE_CODE", "0")
+    with pytest.raises(UnsupportedArchitectureError, match="set OT_DREAM_TRUST_REMOTE_CODE=auto or 1"):
+        resolve_trust_remote_code(base)

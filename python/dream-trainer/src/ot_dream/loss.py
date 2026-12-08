@@ -148,7 +148,13 @@ def select_tokens(
 
 
 class TauState:
-    """``τ`` = median of ``d`` at step 0: accumulated over step 0's micro-batches, then frozen."""
+    """``τ`` = median of ``d`` at step 0.
+
+    The trainer fixes it before the first optimizer step with :meth:`calibrate` (a no-grad pass of the
+    untrained candidate over step 0's lesson sequences), so every token of step 0 already uses the
+    same ``τ`` and an anchor-replay first step cannot leave it unset. Without calibration
+    :meth:`observe` keeps a running median until :meth:`freeze`.
+    """
 
     def __init__(self, tau: float | None = None) -> None:
         self._values: list[torch.Tensor] = []
@@ -167,11 +173,34 @@ class TauState:
             self.tau = 0.0
         return self.tau
 
-    def freeze(self) -> None:
-        if self.tau is None:
-            self.tau = 0.0
+    def calibrate(self, d_values: list[torch.Tensor]) -> float:
+        """Set ``τ`` to the median of the masked disagreements ``d_values`` and freeze it."""
+        flat = torch.cat([v.detach().float().cpu().flatten() for v in d_values]) if d_values else torch.empty(0)
+        flat = flat[torch.isfinite(flat)]
+        if flat.numel() == 0:
+            raise ValueError("cannot calibrate τ: no finite disagreement values")
+        self.tau = float(torch.quantile(flat, 0.5).item())
         self.frozen = True
         self._values.clear()
+        return self.tau
+
+    def freeze(self) -> None:
+        if self.tau is None:
+            raise ValueError("cannot freeze τ before any disagreement was observed")
+        self.frozen = True
+        self._values.clear()
+
+
+def masked_disagreement(
+    student_logits: torch.Tensor, topk_idx: torch.Tensor, topk_logp: torch.Tensor, other_logp: torch.Tensor, edge: int
+) -> torch.Tensor:
+    """``d_t = JS(p_s, p_t)`` on the edge-masked completion tokens (no grad), as :func:`distill_loss` computes it."""
+    with torch.no_grad():
+        device = student_logits.device
+        log_ps = student_support(student_logits.detach(), topk_idx.to(device))
+        log_pt = teacher_support(topk_logp.to(device).float(), other_logp.to(device).float())
+        d = js_div(log_ps, log_pt)
+        return d[edge_mask(d.shape[0], edge, device)]
 
 
 def distill_loss(

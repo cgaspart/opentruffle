@@ -13,7 +13,14 @@ from ot_dream.config import DATASET_RECORD
 from ot_dream.data import prepare
 from ot_dream.modeling import CANDIDATE, attach_candidate, load_base_model
 from ot_dream.targets import resolve_for_model
-from ot_dream.teacher import Interrupted, TeacherCache, TeacherEntry, fingerprint, teacher_prepass
+from ot_dream.teacher import (
+    Interrupted,
+    TeacherCache,
+    TeacherEntry,
+    base_signature,
+    fingerprint,
+    teacher_prepass,
+)
 
 K = 8
 
@@ -112,6 +119,54 @@ def test_fingerprint_tracks_inputs_and_adapter(setup: dict[str, Any], tmp_path: 
     assert base != fingerprint(ex, K, None, setup["base"])
     (adapter / "adapter_model.safetensors").write_bytes(b"xy")
     assert base != fingerprint(ex, K, str(adapter), setup["base"])
+
+
+def test_fingerprint_tracks_the_base_weights(setup: dict[str, Any], tmp_path: Path) -> None:
+    import os
+    import shutil
+
+    base = tmp_path / "base"
+    shutil.copytree(setup["base"], base)
+    ex = setup["examples"]
+    before = fingerprint(ex, K, None, str(base))
+    assert before == fingerprint(ex, K, None, str(base))
+    assert base_signature(base) == base_signature(base)
+    # Same path, same config and tokenizer, new weights (a model update): the cache must not match.
+    shard = next(base.glob("*.safetensors"))
+    st = shard.stat()
+    os.utime(shard, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert fingerprint(ex, K, None, str(base)) != before
+    after_touch = fingerprint(ex, K, None, str(base))
+    (base / "config.json").write_text((base / "config.json").read_text().replace("}", ' , "x": 1}', 1))
+    assert fingerprint(ex, K, None, str(base)) != after_touch
+
+
+def test_interrupted_pass_saves_a_partial_cache_and_resumes(setup: dict[str, Any], tmp_path: Path) -> None:
+    path = tmp_path / "teacher_topk.safetensors"
+    examples = setup["examples"]
+    calls = {"n": 0}
+
+    def stop_after_two() -> bool:
+        calls["n"] += 1
+        return calls["n"] > 2
+
+    with pytest.raises(Interrupted) as info:
+        teacher_prepass(setup["model"], examples, K, CANDIDATE, "fp", path, should_stop=stop_after_two)
+    assert info.value.describe() == "stop requested during the teacher pre-pass; teacher cache with 2/3 examples saved"
+    partial = TeacherCache.load(path)
+    assert not partial.complete and len(partial) == 2
+
+    computed: list[int] = []
+    done = teacher_prepass(setup["model"], examples, K, CANDIDATE, "fp", path, progress=lambda d, t: computed.append(d))
+    assert computed == [3]  # only the missing example ran through the model
+    assert len(done) == 3 and TeacherCache.load(path).complete
+    for ex_id, entry in partial.entries.items():
+        assert torch.equal(done.get(ex_id).idx, entry.idx)
+    # A different fingerprint reuses nothing: stopped before the first example, nothing is saved.
+    with pytest.raises(Interrupted) as info:
+        teacher_prepass(setup["model"], examples, K, CANDIDATE, "other", path, should_stop=lambda: True)
+    assert info.value.saved is None and info.value.describe().endswith("nothing was saved")
+    assert TeacherCache.load(path).fingerprint == "fp"  # the matching cache on disk is left alone
 
 
 def test_stop_request_interrupts_and_restores_mode(setup: dict[str, Any]) -> None:

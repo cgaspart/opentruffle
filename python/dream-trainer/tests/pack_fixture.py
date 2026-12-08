@@ -134,7 +134,7 @@ def source_rows() -> dict[tuple[str, str], list[dict[str, Any]]]:
                 },
             ],
         }
-        for i in range(4)
+        for i in range(8)
     ] + [{"id": "broken", "conversations": [{"from": "human", "value": "hi"}]}]
     bfcl_q = [
         {
@@ -176,7 +176,7 @@ def source_rows() -> dict[tuple[str, str], list[dict[str, Any]]]:
                 {"role": "user", "content": "Thanks"},
             ],
         }
-        for i in range(4)
+        for i in range(8)
     ]
     flores = [{"text": f"Sentence number {k} in this language."} for k in range(16)]
     hh = [
@@ -229,6 +229,8 @@ def fixture_manifest() -> dict[str, Any]:
             spec["source"]["max_chars"] = 600
         if spec["source"]["builder"] == "wikitext_articles":
             spec["source"]["max_chars"] = 600
+    for s in manifest["anchors"]["sets"].values():
+        s["n"] = SMALL_N
     return manifest
 
 

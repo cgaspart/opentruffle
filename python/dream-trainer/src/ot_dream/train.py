@@ -4,16 +4,22 @@
   padding; sequences are up to 8K tokens).
 * 25% of steps are anchor-replay steps (``KL(p_s‖p_base)``, base = adapter disabled, no grad);
   the rest are lesson steps (distillation against the cached teacher top-k).
-* AdamW, lr 1e-4, 3% warmup then cosine, grad clip 1.0.
+* ``τ`` (the JS median at step 0) is calibrated before the first optimizer step with a no-grad pass
+  over the lesson sequences step 0 would see, so it is set even when step 0 is an anchor step.
+* AdamW, lr 1e-4, 3% warmup then cosine, grad clip 1.0. A step whose loss or gradient norm is not
+  finite is skipped (no optimizer update); several in a row abort the run.
 * The run gets a wall-clock deadline. The first 5 steps are timed; the remaining step budget is then
   sized to finish training before ``deadline - reserve`` where the reserve covers the likelihood
   evals (estimated from the measured throughput) and the GGUF export.
 * SIGTERM (the user woke the box) or a memory-watchdog trip stops within one micro-batch, saves a
   checkpoint and raises :class:`Interrupted`. A later run with the same output adapter resumes it.
+  When training finishes, the checkpoint is marked ``trained``: a run stopped later (evals, export)
+  resumes straight at the evals.
 """
 
 from __future__ import annotations
 
+import _thread
 import json
 import logging
 import math
@@ -21,15 +27,16 @@ import os
 import random
 import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import torch
 
 from .data import AnchorExample, LessonExample
-from .loss import LossParams, TauState, anchor_loss, distill_loss
+from .loss import LossParams, TauState, anchor_loss, distill_loss, masked_disagreement
 from .modeling import CANDIDATE, active_adapter, span_logits, trainable_parameters
 from .teacher import Interrupted, TeacherCache
 
@@ -45,20 +52,61 @@ CHECKPOINT_EVERY_S = 15 * 60
 #: (forward + recomputed forward + backward ≈ 4 forwards).
 EVAL_COST_RATIO = 0.25
 EVAL_SAFETY = 1.25
+#: Consecutive optimizer steps with a non-finite loss or gradient norm before the run is aborted.
+MAX_NONFINITE_STEPS = 3
+
+
+class NonFiniteError(RuntimeError):
+    """Training diverged: repeated non-finite losses or gradients."""
+
+
+class AbortPhase(BaseException):
+    """Raised by a stop request inside :meth:`StopFlags.abortable`; converted to :class:`Interrupted` there.
+
+    A ``BaseException`` (like ``KeyboardInterrupt``) on purpose: transformers wraps every weight
+    conversion and quantisation op of ``from_pretrained`` in ``except Exception`` (it logs the error,
+    skips the parameter and keeps loading), which would swallow an ordinary exception and let the
+    whole ~100 GB load run to the end.
+    """
+
+    def __init__(self, where: str) -> None:
+        super().__init__(where)
+        self.where = where
 
 
 class StopFlags:
-    """Cooperative stop: SIGTERM handler, memory watchdog and tests set it."""
+    """Cooperative stop: SIGTERM handler, memory watchdog and tests set it.
+
+    Most phases poll it between units of work. Inside :meth:`abortable` (model loading, where there is
+    nothing to save and no safe point to poll) a request made on the main thread, which is where
+    signal handlers run, raises at once instead. A request from another thread (the memory watchdog)
+    during an abortable phase wakes the main thread through ``wake_signal``: the CLI sets it to the
+    signal its handler is installed for, and :func:`_thread.interrupt_main` then runs that handler on
+    the main thread, which re-enters :meth:`request` there and aborts the phase.
+    """
 
     def __init__(self) -> None:
         self._event = threading.Event()
         self.reason: str | None = None
         self.extra: list[Callable[[], str | None]] = []
+        self._abortable: str | None = None
+        #: Signal whose Python handler calls :meth:`request` (set by ``cli.install_sigterm``).
+        self.wake_signal: int | None = None
 
     def request(self, reason: str) -> None:
         if not self._event.is_set():
             self.reason = reason
             self._event.set()
+        where = self._abortable
+        if where is None:
+            return
+        if threading.current_thread() is threading.main_thread():
+            self._abortable = None
+            raise AbortPhase(where)
+        if self.wake_signal is not None:
+            # Simulates the signal on the main thread (no real signal is sent): its handler runs at the
+            # next bytecode boundary and raises there. A no-op when the handler is not a Python one.
+            _thread.interrupt_main(self.wake_signal)
 
     def __call__(self) -> bool:
         if self._event.is_set():
@@ -69,6 +117,38 @@ class StopFlags:
                 self.request(reason)
                 return True
         return False
+
+    def interrupted(self, where: str, saved: str | None = None) -> Interrupted:
+        return Interrupted(f"{self.reason or 'stop requested'} {where}", saved)
+
+    def check(self, where: str, saved: str | None = None) -> None:
+        """Raise :class:`Interrupted` if a stop was requested."""
+        if self():
+            raise self.interrupted(where, saved)
+
+    @contextmanager
+    def abortable(self, where: str) -> Iterator[None]:
+        """A phase that a stop request aborts at once (nothing to save).
+
+        Whatever escapes the phase once a stop was requested becomes :class:`Interrupted`: a library
+        may turn the abort into an error of its own (transformers reports skipped parameters as a
+        ``RuntimeError`` at the end of the load), and that is still the stop, not a failure.
+        """
+        self.check(where)
+        try:
+            self._abortable = where
+            yield
+        except Interrupted:
+            raise
+        except AbortPhase as e:
+            raise self.interrupted(e.where) from None
+        except (Exception, KeyboardInterrupt) as e:
+            if self._event.is_set():
+                raise self.interrupted(where) from e
+            raise
+        finally:
+            self._abortable = None
+        self.check(where)
 
 
 class Schedule:
@@ -110,7 +190,20 @@ class TrainResult:
     stop_reason: str
     lesson_steps: int = 0
     anchor_steps: int = 0
+    nonfinite_steps: int = 0
     losses: list[float] = field(default_factory=list)
+
+    def summary(self) -> dict[str, Any]:
+        """What the ``trained`` checkpoint keeps (everything but the per-step losses)."""
+        out = asdict(self)
+        out.pop("losses")
+        return out
+
+    @classmethod
+    def from_summary(cls, data: dict[str, Any]) -> TrainResult:
+        fields = {k: data[k] for k in ("steps", "train_loss", "wall_s", "stop_reason") if k in data}
+        extra = {k: int(data.get(k, 0)) for k in ("lesson_steps", "anchor_steps", "nonfinite_steps")}
+        return cls(**fields, **extra)
 
 
 def data_cap_steps(n_lessons: int, n_anchors: int, effective_batch: int, anchor_frac: float) -> int:
@@ -139,11 +232,19 @@ class _Cycler:
         self.rng = rng
         self.order: list[int] = []
 
-    def next(self) -> Any:
+    def _refill(self) -> None:
         if not self.order:
             self.order = list(range(len(self.items)))
             self.rng.shuffle(self.order)
+
+    def next(self) -> Any:
+        self._refill()
         return self.items[self.order.pop()]
+
+    def peek(self, n: int) -> list[Any]:
+        """Up to ``n`` of the next items in the order :meth:`next` returns them, without consuming any."""
+        self._refill()
+        return [self.items[i] for i in reversed(self.order[-n:])]
 
 
 def _rng_state(rng: random.Random) -> list[Any]:
@@ -166,7 +267,7 @@ class Checkpointer:
     def state_path(self) -> Path:
         return self.dir / "state.json"
 
-    def save(self, model: Any, optimizer: torch.optim.Optimizer, state: dict[str, Any]) -> None:
+    def save(self, model: Any, optimizer: torch.optim.Optimizer | None, state: dict[str, Any]) -> None:
         from peft import get_peft_model_state_dict
         from safetensors.torch import save_file
 
@@ -176,15 +277,18 @@ class Checkpointer:
             for k, v in get_peft_model_state_dict(model, adapter_name=CANDIDATE).items()
         }
         save_file(weights, str(self.dir / "adapter.safetensors.tmp"))
-        torch.save(optimizer.state_dict(), self.dir / "optimizer.pt.tmp")
+        if optimizer is not None:
+            torch.save(optimizer.state_dict(), self.dir / "optimizer.pt.tmp")
         os.replace(self.dir / "adapter.safetensors.tmp", self.dir / "adapter.safetensors")
-        os.replace(self.dir / "optimizer.pt.tmp", self.dir / "optimizer.pt")
+        if optimizer is not None:
+            os.replace(self.dir / "optimizer.pt.tmp", self.dir / "optimizer.pt")
         tmp = self.dir / "state.json.tmp"
         tmp.write_text(json.dumps({"run_key": self.run_key, **state}))
         os.replace(tmp, self.state_path)
-        log.info("checkpoint saved at step %s", state.get("step"))
+        log.info("checkpoint saved at step %s%s", state.get("step"), " (trained)" if state.get("trained") else "")
 
-    def load(self, model: Any, optimizer: torch.optim.Optimizer) -> dict[str, Any] | None:
+    def peek(self) -> dict[str, Any] | None:
+        """The saved loop state if it belongs to this run, without touching the model."""
         if not self.state_path.exists():
             return None
         try:
@@ -192,16 +296,36 @@ class Checkpointer:
         except (OSError, json.JSONDecodeError) as e:
             log.warning("ignoring unreadable checkpoint: %s", e)
             return None
-        if state.get("run_key") != self.run_key:
+        if not isinstance(state, dict) or state.get("run_key") != self.run_key:
             log.info("checkpoint belongs to another run; starting fresh")
             return None
+        if not (self.dir / "adapter.safetensors").is_file():
+            log.warning("checkpoint state without adapter weights; starting fresh")
+            return None
+        return state
+
+    def load_weights(self, model: Any) -> None:
         from peft import set_peft_model_state_dict
         from safetensors.torch import load_file
 
         set_peft_model_state_dict(model, load_file(str(self.dir / "adapter.safetensors")), adapter_name=CANDIDATE)
-        optimizer.load_state_dict(torch.load(self.dir / "optimizer.pt", weights_only=True))
+
+    def load(self, model: Any, optimizer: torch.optim.Optimizer) -> dict[str, Any] | None:
+        state = self.peek()
+        if state is None:
+            return None
+        self.load_weights(model)
+        if not state.get("trained"):
+            optimizer.load_state_dict(torch.load(self.dir / "optimizer.pt", weights_only=True))
         log.info("resumed from checkpoint at step %s", state.get("step"))
         return state
+
+    def save_trained(self, model: Any, result: TrainResult) -> None:
+        """Mark training finished: a rerun skips training and resumes at the evals."""
+        self.save(model, None, {"step": result.steps, "trained": True, "result": result.summary()})
+        stale = self.dir / "optimizer.pt"
+        if stale.exists():
+            stale.unlink()
 
     def clear(self) -> None:
         for name in ("adapter.safetensors", "optimizer.pt", "state.json"):
@@ -263,21 +387,54 @@ class Trainer:
         self.anchor_cycle = _Cycler(self.anchors, random.Random(seed + 2)) if self.anchors else None
         self.step = 0
 
+    # -- τ -------------------------------------------------------------------------------------
+
+    def calibrate_tau(self) -> float:
+        """``τ`` = median masked ``d`` of the untrained candidate over the next ``effective_batch`` lessons.
+
+        These are exactly the sequences of the first lesson step (the lesson order is drawn from its own
+        RNG and only advanced by lesson micro-batches), whether or not step 0 is an anchor step.
+        """
+        was_training = self.model.training
+        self.model.eval()
+        d_values: list[torch.Tensor] = []
+        try:
+            with torch.no_grad():
+                for ex in self.lesson_cycle.peek(self.effective_batch):
+                    self.stop.check("while calibrating τ")
+                    entry = self.teacher.get(ex.id)
+                    logits = span_logits(self.model, ex.student)
+                    d_values.append(
+                        masked_disagreement(logits, entry.idx, entry.logp, entry.other, self.params.edge_mask)
+                    )
+        finally:
+            self.model.train(was_training)
+        try:
+            tau = self.tau.calibrate(d_values)
+        except ValueError as e:
+            raise NonFiniteError(f"the untrained candidate produced no finite disagreement: {e}") from e
+        log.info("τ calibrated at %.5f from %d lesson sequences", tau, len(d_values))
+        return tau
+
     # -- micro-batches -----------------------------------------------------------------------
 
-    def _lesson_micro(self, ex: LessonExample, scale: float) -> tuple[float, int, float]:
+    def _lesson_micro(self, ex: LessonExample, scale: float) -> tuple[float, int, float] | None:
         entry = self.teacher.get(ex.id)
         logits = span_logits(self.model, ex.student)
         out = distill_loss(logits, entry.idx, entry.logp, entry.other, self.tau, self.params, self.torch_gen)
+        if not torch.isfinite(out.loss.detach()):
+            return None
         (out.loss * scale).backward()
         d_masked = out.d[out.mask]
         return float(out.loss.detach()), out.n_selected, float(d_masked.mean()) if d_masked.numel() else 0.0
 
-    def _anchor_micro(self, ex: AnchorExample, scale: float) -> tuple[float, int]:
+    def _anchor_micro(self, ex: AnchorExample, scale: float) -> tuple[float, int] | None:
         with torch.no_grad(), active_adapter(self.model, None):
             base_logits = span_logits(self.model, ex.seq).detach()
         logits = span_logits(self.model, ex.seq)
         loss = anchor_loss(logits, base_logits, self.params.edge_mask)
+        if not torch.isfinite(loss.detach()):
+            return None
         (loss * scale).backward()
         return float(loss.detach()), ex.seq.span_len
 
@@ -288,6 +445,7 @@ class Trainer:
             "step": self.step,
             "planned": planned,
             "tau": self.tau.tau,
+            "tau_frozen": self.tau.frozen,
             "py_rng": _rng_state(self.py_rng),
             "lesson_rng": _rng_state(self.lesson_cycle.rng),
             "lesson_order": self.lesson_cycle.order,
@@ -298,7 +456,7 @@ class Trainer:
 
     def _restore(self, state: dict[str, Any]) -> int:
         self.step = int(state["step"])
-        if state.get("tau") is not None and self.step > 0:
+        if state.get("tau") is not None and (state.get("tau_frozen") or self.step > 0):
             self.tau = TauState(float(state["tau"]))
         _set_rng_state(self.py_rng, state["py_rng"])
         _set_rng_state(self.lesson_cycle.rng, state["lesson_rng"])
@@ -309,9 +467,16 @@ class Trainer:
         self.torch_gen.set_state(torch.tensor(state["torch_gen"], dtype=torch.uint8))
         return int(state.get("planned") or 0)
 
-    def _checkpoint(self, planned: int) -> None:
-        if self.checkpointer is not None:
-            self.checkpointer.save(self.model, self.optimizer, self._state(planned))
+    def _checkpoint(self, planned: int) -> str | None:
+        if self.checkpointer is None:
+            return None
+        self.checkpointer.save(self.model, self.optimizer, self._state(planned))
+        return f"checkpoint at step {self.step} saved"
+
+    def _interrupt(self, planned: int) -> Interrupted:
+        self.optimizer.zero_grad(set_to_none=True)
+        saved = self._checkpoint(planned)
+        return self.stop.interrupted("during training", saved)
 
     # -- loop --------------------------------------------------------------------------------
 
@@ -323,16 +488,23 @@ class Trainer:
         planned = cap
         if self.checkpointer is not None:
             resumed = self.checkpointer.load(self.model, self.optimizer)
+            if resumed is not None and resumed.get("trained"):
+                log.info("training already finished in an earlier run; reusing its adapter")
+                self.model.eval()
+                return TrainResult.from_summary(resumed.get("result") or {"steps": resumed.get("step", 0)})
             if resumed is not None:
                 previous_plan = self._restore(resumed)
                 planned = min(cap, max(previous_plan, self.step)) if previous_plan else cap
         self.schedule.set_total(planned)
+        if not self.tau.frozen:
+            self.calibrate_tau()
+        self.on_metric("tau", float(self.tau.tau or 0.0), self.step)
         self.model.train()
 
         step_times: list[float] = []
         tokens_per_step: list[int] = []
         losses: list[float] = []
-        lesson_steps = anchor_steps = 0
+        lesson_steps = anchor_steps = nonfinite_steps = nonfinite_streak = 0
         last_ckpt = self.clock()
         stop_reason = "completed"
         # Re-measured after a resume too: the pace may differ from the interrupted run.
@@ -340,8 +512,7 @@ class Trainer:
 
         while self.step < planned:
             if self.stop():
-                self._checkpoint(planned)
-                raise Interrupted(self.stop.reason or "stop requested")
+                raise self._interrupt(planned)
             if plan.deadline_s is not None and step_times:
                 avg = sum(step_times) / len(step_times)
                 tok_s = sum(tokens_per_step) / max(1e-9, sum(step_times))
@@ -358,27 +529,47 @@ class Trainer:
             step_loss = 0.0
             step_tokens = 0
             d_means: list[float] = []
+            finite = True
             for _ in range(self.effective_batch):
                 if self.stop():
-                    self.optimizer.zero_grad(set_to_none=True)
-                    self._checkpoint(planned)
-                    raise Interrupted(self.stop.reason or "stop requested")
+                    raise self._interrupt(planned)
                 if is_anchor:
                     assert self.anchor_cycle is not None
                     ex_a: AnchorExample = self.anchor_cycle.next()
-                    loss, _ = self._anchor_micro(ex_a, scale)
+                    res_a = self._anchor_micro(ex_a, scale)
+                    if res_a is None:
+                        finite = False
+                        break
+                    loss = res_a[0]
                     step_tokens += ex_a.seq.span_len + ex_a.seq.span_start
                 else:
                     ex_l: LessonExample = self.lesson_cycle.next()
-                    loss, _n_sel, d_mean = self._lesson_micro(ex_l, scale)
+                    res_l = self._lesson_micro(ex_l, scale)
+                    if res_l is None:
+                        finite = False
+                        break
+                    loss, _n_sel, d_mean = res_l
                     d_means.append(d_mean)
                     step_tokens += len(ex_l.student.input_ids)
                 step_loss += loss * scale
-            grad_norm = torch.nn.utils.clip_grad_norm_(self.params_list, self.grad_clip)
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.params_list, self.grad_clip) if finite else None
+            if grad_norm is None or not torch.isfinite(grad_norm):
+                # A NaN/inf here would poison every LoRA weight through AdamW: drop the step instead.
+                self.optimizer.zero_grad(set_to_none=True)
+                nonfinite_steps += 1
+                nonfinite_streak += 1
+                what = "loss" if grad_norm is None else "gradient norm"
+                log.warning("step %d: non-finite %s; update skipped (%d in a row)", self.step, what, nonfinite_streak)
+                self.on_metric("nonfinite_steps", nonfinite_steps, self.step)
+                if nonfinite_streak >= MAX_NONFINITE_STEPS:
+                    raise NonFiniteError(
+                        f"training diverged: {nonfinite_streak} consecutive steps with a non-finite {what} "
+                        f"at step {self.step}"
+                    )
+                continue
+            nonfinite_streak = 0
             self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
-            if self.step == 0:
-                self.tau.freeze()
             self.step += 1
             dt = max(1e-6, self.clock() - ts)
             losses.append(step_loss)
@@ -401,8 +592,6 @@ class Trainer:
             self.on_metric("step_s", dt, self.step)
             if d_means:
                 self.on_metric("js_mean", sum(d_means) / len(d_means), self.step)
-            if self.step == 1 and self.tau.tau is not None:
-                self.on_metric("tau", self.tau.tau, self.step)
 
             if not budget_fixed and len(step_times) >= MEASURE_STEPS and plan.deadline_s is not None:
                 avg = sum(step_times) / len(step_times)
@@ -428,7 +617,10 @@ class Trainer:
             stop_reason=stop_reason,
             lesson_steps=lesson_steps,
             anchor_steps=anchor_steps,
+            nonfinite_steps=nonfinite_steps,
             losses=losses,
         )
+        if self.checkpointer is not None:
+            self.checkpointer.save_trained(self.model, result)
         self.model.eval()
         return result
