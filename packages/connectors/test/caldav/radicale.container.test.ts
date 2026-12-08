@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CALDAV_APP_ID, createCaldavApp } from '../../src/caldav/index.js';
 import { type Container, startContainer, waitForHttp } from '../container.js';
-import { call, containerTests, fakeConn, memorySink } from '../helpers.js';
+import { call, containerTests, fakeConn, memorySink } from '../mail-helpers.js';
 
 const IMAGE = 'tomsquest/docker-radicale:3.9.2.0';
 const TZ = 'Europe/Berlin';

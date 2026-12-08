@@ -1,0 +1,30 @@
+{
+  "device": {
+    "id": "dev-kitchen",
+    "is_active": true,
+    "name": "Kitchen speaker",
+    "type": "Speaker",
+    "volume_percent": 35
+  },
+  "shuffle_state": false,
+  "repeat_state": "off",
+  "progress_ms": 61000,
+  "is_playing": true,
+  "currently_playing_type": "track",
+  "context": { "uri": "spotify:album:1weenld61qoidwYuZ1GESA", "type": "album" },
+  "item": {
+    "id": "4u7EnebtmKWzUH433cf5Qv",
+    "name": "Bohemian Rhapsody",
+    "uri": "spotify:track:4u7EnebtmKWzUH433cf5Qv",
+    "duration_ms": 354320,
+    "type": "track",
+    "artists": [{ "id": "1dfeR4HaWDbWqFHLkxsg1d", "name": "Queen", "uri": "spotify:artist:1dfeR4HaWDbWqFHLkxsg1d" }],
+    "album": {
+      "id": "1weenld61qoidwYuZ1GESA",
+      "name": "A Night At The Opera",
+      "uri": "spotify:album:1weenld61qoidwYuZ1GESA",
+      "images": [{ "url": "https://i.scdn.co/image/large.jpg", "width": 640, "height": 640 }]
+    },
+    "external_urls": { "spotify": "https://open.spotify.com/track/4u7EnebtmKWzUH433cf5Qv" }
+  }
+}

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createGoogleCalendarApp, GCAL_APP_ID } from '../../src/google/index.js';
-import { call, fakeConn, memorySink, mockHttp } from '../helpers.js';
+import { call, fakeConn, memorySink, mockHttp } from '../mail-helpers.js';
 
 const ORIGIN = 'https://www.googleapis.com';
 const BASE = '/calendar/v3';

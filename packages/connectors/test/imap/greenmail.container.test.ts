@@ -2,7 +2,7 @@ import { ImapFlow } from 'imapflow';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createImapApp, IMAP_APP_ID } from '../../src/imap/index.js';
 import { type Container, startContainer, waitForBanner } from '../container.js';
-import { call, containerTests, fakeConn, memorySink } from '../helpers.js';
+import { call, containerTests, fakeConn, memorySink } from '../mail-helpers.js';
 
 const IMAGE = 'greenmail/standalone:2.1.16';
 

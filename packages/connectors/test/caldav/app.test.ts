@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { CALDAV_APP_ID, createCaldavApp, loadDavConfig, openDav } from '../../src/caldav/index.js';
 import { AuthError } from '../../src/imap/kit.js';
-import { call, fakeConn, memorySink, mockHttp } from '../helpers.js';
+import { call, fakeConn, memorySink, mockHttp } from '../mail-helpers.js';
 import { fakeDavStore, ics, vevent } from './fake-store.js';
 
 const HOME = 'https://dav.example/cal/me/home/';

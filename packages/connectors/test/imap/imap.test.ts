@@ -9,7 +9,7 @@ import {
   smtpOptions,
 } from '../../src/imap/index.js';
 import { AuthError } from '../../src/imap/kit.js';
-import { call, fakeConn, memorySink } from '../helpers.js';
+import { call, fakeConn, memorySink } from '../mail-helpers.js';
 import { fakeImap } from './fake-session.js';
 
 const SECRETS = {

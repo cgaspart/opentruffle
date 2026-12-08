@@ -1,0 +1,43 @@
+# opentruffle web search: SearXNG metasearch (spec §1.5 A18, §2.1). Rootless
+# Podman Quadlet for the `opentruffle` user. Port 7304 is published on loopback
+# only; core's web_search tool queries http://127.0.0.1:7304/search?format=json
+# (packages/connectors/src/web/search.ts, engines.searxng_url in the toml).
+#
+# The image is pulled by digest from release-manifest.json and tagged
+# localhost/opentruffle/searxng:current (deploy/lib/images.sh), hence Pull=never.
+# SearXNG only serves the JSON API when settings.yml lists json under
+# search.formats, so ExecStartPre writes a minimal settings.yml the first time
+# (on top of the image defaults: json enabled, bot limiter off since only core
+# talks to it, a random secret). Edits to that file survive restarts and
+# updates. In air-gap mode the nftables policy blocks its egress (§6.3) and core
+# hides web_search.
+
+[Unit]
+Description=opentruffle web search (SearXNG)
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=ot-searxng
+Image=localhost/opentruffle/searxng:current
+Pull=never
+PublishPort=127.0.0.1:7304:8080
+Volume=%h/.config/opentruffle/searxng/settings.yml:/etc/searxng/settings.yml:ro
+Environment=SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml
+Environment=SEARXNG_BASE_URL=http://127.0.0.1:7304/
+Environment=SEARXNG_LIMITER=false
+Environment=SEARXNG_PUBLIC_INSTANCE=false
+NoNewPrivileges=true
+PodmanArgs=--memory=512m --pids-limit=256
+Label=io.opentruffle.unit=ot-searxng
+
+[Service]
+ExecStartPre=/bin/sh -c 'd=%h/.config/opentruffle/searxng; [ -s "$$d/settings.yml" ] && exit 0; mkdir -p "$$d" && s=$$(od -An -N32 -tx1 /dev/urandom | tr -dc 0-9a-f) && { echo "use_default_settings: true"; echo "server:"; echo "  secret_key: ot-$$s"; echo "  limiter: false"; echo "  image_proxy: false"; echo "  public_instance: false"; echo "search:"; echo "  safe_search: 1"; echo "  formats: [html, json]"; } >"$$d/settings.yml.tmp" && chmod 0644 "$$d/settings.yml.tmp" && mv "$$d/settings.yml.tmp" "$$d/settings.yml"'
+Restart=always
+RestartSec=5
+TimeoutStartSec=5min
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

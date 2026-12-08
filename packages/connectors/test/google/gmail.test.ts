@@ -2,7 +2,7 @@ import type { ContextSink } from '@opentruffle/shared';
 import PostalMime from 'postal-mime';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createGmailApp, GMAIL_APP_ID } from '../../src/google/index.js';
-import { call, fakeConn, memorySink, mockHttp } from '../helpers.js';
+import { call, fakeConn, memorySink, mockHttp } from '../mail-helpers.js';
 
 const ORIGIN = 'https://gmail.googleapis.com';
 const BASE = '/gmail/v1/users/me';
