@@ -16,11 +16,28 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "migrations",
+    "prompts"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@opentruffle/kernel": "workspace:*",
+    "@opentruffle/shared": "workspace:*",
+    "hono": "4.13.23",
+    "mammoth": "1.13.1",
+    "pdfjs-dist": "6.5.438",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@opentruffle/db": "workspace:*",
+    "@opentruffle/inference": "workspace:*",
+    "@opentruffle/mock-llm": "workspace:*"
   }
 }
