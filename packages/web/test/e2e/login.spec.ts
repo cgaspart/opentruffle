@@ -32,7 +32,9 @@ test.describe('login', () => {
     await expect(codes.getByText(/^NW01-/)).toBeVisible();
     await codes.getByRole('checkbox').check();
     await codes.getByRole('button', { name: 'Continue' }).click();
-    await expect(page.getByTestId('convo')).toBeVisible();
+    // No redirect target: the person lands on Home, which owns `/`.
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByTestId('home')).toBeVisible();
   });
 
   test('a recovery code needs matching passphrases', async ({ page, mock }) => {

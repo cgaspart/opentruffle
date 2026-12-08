@@ -6,7 +6,7 @@ import { defineConfig, devices } from '@playwright/test';
  * (dream-mock.ts). Run with `pnpm --filter @opentruffle/web exec playwright test -c test/dream/playwright.config.ts`;
  * set E2E_SKIP_BUILD=1 to reuse an existing `dist/app`.
  */
-const PORT = Number(process.env.E2E_PORT ?? 7392);
+const PORT = Number(process.env.E2E_DREAM_PORT ?? 7393);
 const pkgDir = fileURLToPath(new URL('../..', import.meta.url));
 
 export default defineConfig({

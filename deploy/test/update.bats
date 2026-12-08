@@ -104,7 +104,7 @@ stage_update() {
   ls "$OT_DATA/backups"/pre-update-1.0.0-to-1.1.0-*.sqlite.zst
   grep -qx "systemctl --user -M $OT_USER@ stop opentruffle-core.service" "$STUB_LOG"
   # Engines whose image changed are restarted only if they run (try-restart).
-  grep -qx "systemctl --user -M $OT_USER@ try-restart --no-block ot-gufo.service ot-llm-core.service ot-llm-rerank.service ot-llm-embed.service" "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ try-restart --no-block ot-gufo.service ot-llm-core.service ot-llm-rerank.service ot-llm-embed.service ot-searxng.service ot-browser.service" "$STUB_LOG"
   run ! grep -E "(^| )(restart|start) [^ ]*ot-(llm|gufo)" "$STUB_LOG"
   grep -qx "systemctl --user -M $OT_USER@ restart opentruffle-core.service" "$STUB_LOG"
   [ "$(db_value)" = migrated ]

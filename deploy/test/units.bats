@@ -63,11 +63,14 @@ setup() {
 @test "quadlets shipped by other chunks are installed too" {
   src="$BATS_TEST_TMPDIR/deploy"
   cp -R "$DEPLOY_DIR" "$src"
-  printf '[Container]\nContainerName=ot-searxng\nImage=docker.io/searxng/searxng:1\n' >"$src/quadlets/ot-searxng.container"
+  printf '[Container]\nContainerName=ot-extra\nImage=docker.io/library/alpine:3\n' >"$src/quadlets/ot-extra.container"
   ot_units_install "$src"
-  [ -f "$OT_HOME/.config/containers/systemd/ot-searxng.container" ]
+  [ -f "$OT_HOME/.config/containers/systemd/ot-extra.container" ]
+  ot_unit_has_quadlet ot-extra
+  # ot-searxng (connectors/web) and ot-browser (browser) ship in this tree.
   ot_unit_has_quadlet ot-searxng
-  run ! ot_unit_has_quadlet ot-browser
+  ot_unit_has_quadlet ot-browser
+  run ! ot_unit_has_quadlet ot-missing
 }
 
 @test "profiles: standard and lean run llama.cpp, turbo and max run Gufo" {
@@ -198,13 +201,14 @@ setup() {
     "systemctl --user -M $OT_USER@ stop ot-llm-rerank.service"
     "systemctl --user -M $OT_USER@ start --no-block ot-llm-core.service"
     "systemctl --user -M $OT_USER@ start --no-block ot-llm-embed.service"
+    "systemctl --user -M $OT_USER@ start --no-block ot-searxng.service"
+    "systemctl --user -M $OT_USER@ start --no-block ot-browser.service"
     "systemctl --user -M $OT_USER@ restart opentruffle-core.service"
   )
   [ "${#lines[@]}" -eq "${#expected[@]}" ]
   for i in "${!expected[@]}"; do
     [ "${lines[$i]}" = "${expected[$i]}" ]
   done
-  [[ "$output" != *ot-searxng* ]] # not shipped in this tree: skipped with a warning
 }
 
 @test "start: air-gap rules are reloaded when the marker exists; --no-lan disables mDNS" {
