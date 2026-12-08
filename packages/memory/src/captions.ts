@@ -65,6 +65,14 @@ interface AttachmentRow {
   thumb_id: string | null;
 }
 
+/**
+ * A caption written by the video analysis below ("Video (1:02): …", "Video: …", "Video with
+ * speech."); the PWA recognises videos by the same shape. Anything else on a video is a caption
+ * supplied by whoever stored it (an app's "Email attachment from …") and is merged, not trusted
+ * as the analysis.
+ */
+export const ANALYSED_VIDEO_CAPTION = /^Video(?: \((?:\d+:)?\d+:\d\d\))?(?:[:\n]| with speech|$)/;
+
 /** "1:02" / "1:02:03". */
 export function formatDuration(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -165,8 +173,20 @@ export function createCaptioner(
   }
 
   async function captionVideo(row: AttachmentRow, signal?: AbortSignal): Promise<string | null> {
+    // A caption supplied with the video (e.g. by an app) is kept alongside the analysis.
+    const supplied = row.caption?.trim() || null;
+    const keepSupplied = () => {
+      if (supplied && !indexer.isIndexed({ type: 'caption', id: row.id })) {
+        indexer.index(
+          { type: 'caption', id: row.id },
+          [row.filename, supplied].filter(Boolean).join('\n\n'),
+          row.created_at,
+        );
+      }
+      return supplied;
+    };
     const analyzer = video.analyzer;
-    if (!analyzer) return null;
+    if (!analyzer) return keepSupplied();
     const a = await analyzer.analyze(blobFile(row.id), {
       frames: VIDEO_KEYFRAMES,
       maxAudioSeconds: video.transcribe ? VIDEO_MAX_AUDIO_SECONDS : 0,
@@ -182,21 +202,29 @@ export function createCaptioner(
       }
     }
     await storePoster(row, a.frames[0], description);
-    if (!description && !transcript) return null;
+    if (!description && !transcript) return keepSupplied();
     const length = a.durationMs !== null ? ` (${formatDuration(a.durationMs)})` : '';
-    const caption = truncate(
-      [
-        description ? `Video${length}: ${description}` : `Video${length} with speech.`,
-        transcript ? `Speech: “${truncate(transcript, 360)}”` : null,
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      1200,
-    );
+    // The analysis leads (so the caption keeps its "Video (m:ss): …" shape); the supplied
+    // caption follows on its own line.
+    const caption = [
+      truncate(
+        [
+          description ? `Video${length}: ${description}` : `Video${length} with speech.`,
+          transcript ? `Speech: “${truncate(transcript, 360)}”` : null,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        supplied ? 880 : 1200,
+      ),
+      supplied ? truncate(supplied, 300) : null,
+    ]
+      .filter(Boolean)
+      .join('\n');
     ctx.db.prepare('UPDATE attachments SET caption = ? WHERE id = ?').run(caption, row.id);
     const indexed = [
       row.filename,
       description ? `Video${length}: ${description}` : `Video${length}`,
+      supplied,
       transcript ? `Transcript:\n${truncate(transcript, MAX_TRANSCRIPT_INDEX_CHARS)}` : null,
     ]
       .filter(Boolean)
@@ -215,13 +243,15 @@ export function createCaptioner(
       if (!row) throw new NonRetryableError(`attachment ${attachmentId} not found`);
       const isVideo = row.mime.startsWith('video/');
       if (!row.mime.startsWith('image/') && !isVideo) return null;
+      // Videos stored with a caption of their own (apps, mail) are still analysed once.
+      if (isVideo && !(row.caption && ANALYSED_VIDEO_CAPTION.test(row.caption))) return captionVideo(row, signal);
       if (row.caption) {
         if (!indexer.isIndexed({ type: 'caption', id: row.id })) {
           indexer.index({ type: 'caption', id: row.id }, row.caption, row.created_at);
         }
         return row.caption;
       }
-      return isVideo ? captionVideo(row, signal) : captionImage(row, signal);
+      return captionImage(row, signal);
     },
     async job(payload, jctx) {
       const p = CaptionJobPayload.parse(payload);

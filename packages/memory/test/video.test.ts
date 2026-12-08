@@ -6,6 +6,7 @@ import { NonRetryableError } from '@opentruffle/kernel';
 import { type AttachmentMeta, type AttachmentPut, JOB_TYPES } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
 import {
+  ANALYSED_VIDEO_CAPTION,
   ffmpegVideoAnalyzer,
   formatDuration,
   frameTimes,
@@ -42,10 +43,12 @@ function fakeWriter() {
   };
 }
 
-function insertVideo(h: ReturnType<typeof harness>, filename = 'IMG_0042.MOV') {
+function insertVideo(h: ReturnType<typeof harness>, filename = 'IMG_0042.MOV', caption: string | null = null) {
   h.db
-    .prepare("INSERT INTO attachments(id, mime, bytes, filename, created_at) VALUES (?, 'video/quicktime', 9, ?, ?)")
-    .run(VIDEO, filename, h.clock.now());
+    .prepare(
+      "INSERT INTO attachments(id, mime, bytes, filename, caption, created_at) VALUES (?, 'video/quicktime', 9, ?, ?, ?)",
+    )
+    .run(VIDEO, filename, caption, h.clock.now());
 }
 
 describe('video captions', () => {
@@ -138,6 +141,58 @@ describe('video captions', () => {
     insertVideo(h2);
     expect(await h2.memory.captioner.caption(VIDEO)).toBe('Video with speech.\nSpeech: “remember to buy oat milk”');
     expect(h2.chat.calls).toHaveLength(0);
+  });
+
+  it('analyses a video stored with a caption of its own and merges that caption in, once', async () => {
+    let analyses = 0;
+    const writer = fakeWriter();
+    const h = harness({
+      video: {
+        analyzer: {
+          analyze: async () => {
+            analyses++;
+            return { frames: [jpeg('a')], audio: Buffer.from('wav'), durationMs: 12_000 };
+          },
+        },
+        transcribe: async () => 'here is the new box, recycled cardboard',
+        attachments: () => writer,
+        blobFile: (sha) => sha,
+      },
+    });
+    insertVideo(h, 'packaging.mp4', 'Email attachment from Evino: new packaging');
+    h.chat.on(
+      (c) => c.system.includes('caption videos'),
+      () => 'Hands unboxing a green wine carton.',
+    );
+    const caption = await h.memory.captioner.caption(VIDEO);
+    expect(caption).toBe(
+      'Video (0:12): Hands unboxing a green wine carton.\n' +
+        'Speech: “here is the new box, recycled cardboard”\n' +
+        'Email attachment from Evino: new packaging',
+    );
+    expect(ANALYSED_VIDEO_CAPTION.test(caption!)).toBe(true);
+    expect(writer.puts).toHaveLength(1);
+    const text = (
+      h.db.prepare("SELECT text FROM chunks WHERE owner_type = 'caption' AND owner_id = ?").all(VIDEO) as {
+        text: string;
+      }[]
+    )
+      .map((c) => c.text)
+      .join('\n');
+    expect(text).toContain('Evino');
+    expect(text).toContain('green wine carton');
+    expect(text).toContain('recycled cardboard');
+    // Already analysed: a second run (a re-queued job) does not analyse again.
+    expect(await h.memory.captioner.caption(VIDEO)).toBe(caption);
+    expect(analyses).toBe(1);
+
+    // Without an analyser the supplied caption is kept and indexed.
+    const off = harness({ video: { analyzer: null } });
+    insertVideo(off, 'packaging.mp4', 'Email attachment from Evino: new packaging');
+    expect(await off.memory.captioner.caption(VIDEO)).toBe('Email attachment from Evino: new packaging');
+    expect(
+      off.db.prepare("SELECT COUNT(*) AS n FROM chunks WHERE owner_type = 'caption' AND owner_id = ?").get(VIDEO),
+    ).toEqual({ n: 1 });
   });
 
   it('keeps the frames caption when transcription fails, and skips videos when turned off', async () => {

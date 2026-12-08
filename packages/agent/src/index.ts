@@ -54,7 +54,7 @@ export {
   toolCallArguments,
 } from './context.js';
 export { DynamicTools, inlinedFunctionName, jsonSchemaOf, ToolCallError } from './dynamic-tools.js';
-export { blobServePolicy, parseByteRange } from './http.js';
+export { blobServePolicy, MAX_OPEN_RANGE_BYTES, parseByteRange } from './http.js';
 export { extractUrls, LinkUnfurler, previewFromFetch } from './link-previews.js';
 export { byRenderKey, NodeStore, renderKey } from './nodes.js';
 export { actionLabel, type RecallSource, RunManager, untilAborted, usedRecallCitations } from './run-manager.js';

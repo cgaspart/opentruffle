@@ -677,6 +677,9 @@ export function moodboardPreview(images: number, query: string | null): string {
 /** Map item id of a mood board. */
 export const moodboardItemId = (boardId: string): string => `mb:${safeId(boardId)}`;
 
+/** Whether a Map item id is a mood board (a whole collage of images, never filed as one item). */
+export const isMoodboardItemId = (id: string): boolean => id.startsWith('mb:');
+
 function summaryLevel(data: string | null): number {
   if (!data) return 1;
   try {

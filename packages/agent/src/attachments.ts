@@ -439,8 +439,9 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
     }
     const meta = this.register(id, st.size, o);
     if (st.size <= MAX_ATTACHMENT_BYTES) await this.afterStore(meta, readFileSync(p));
-    else if (VIDEO_MIMES.has(meta.mime.split(';')[0]!.trim().toLowerCase()) && !meta.caption) {
-      // Long videos are captioned from the file on disk (keyframes and audio), never buffered.
+    else if (VIDEO_MIMES.has(meta.mime.split(';')[0]!.trim().toLowerCase())) {
+      // Long videos are captioned from the file on disk (keyframes and audio), never buffered;
+      // like short ones, also when stored with a caption of their own (see afterStore).
       this.queueCaption(meta.id);
     }
     return this.get(id)!;
@@ -495,8 +496,10 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
     if (VISION_IMAGE_MIMES.has(baseMime) && detectRasterImageMime(bytes) !== null && !meta.caption) {
       this.queueCaption(meta.id);
     }
-    // Videos are captioned from keyframes and their transcript (memory's caption job, ffmpeg).
-    if (VIDEO_MIMES.has(baseMime) && !meta.caption) this.queueCaption(meta.id);
+    // Videos are captioned from keyframes and their transcript (memory's caption job, ffmpeg),
+    // also when stored with a caption (an app's "Email attachment from …"): the captioner merges
+    // that caption into the analysis and skips videos it has already analysed.
+    if (VIDEO_MIMES.has(baseMime)) this.queueCaption(meta.id);
   }
 
   /** Chunk and index extracted text as a `document` owner (recall, history search, Map). */

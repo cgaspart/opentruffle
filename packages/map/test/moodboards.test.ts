@@ -282,6 +282,23 @@ describe('mood boards', () => {
     const viaTool = await tool.execute({ project: 'wedding' }, toolCtx());
     expect((viaTool.data as { moodboard: { id: string } }).moodboard.id).toBe(projectBoard.id);
     expect(moodboardTitle('autumn shoot mood board')).toBe('Autumn shoot mood board');
+
+    // A later project never files the board itself (which would file all of its images unseen).
+    await h.map.rebuildNow({ full: false });
+    const boardItem = h.map.moodboards.get(projectBoard.id)!.item_id;
+    expect(h.map.repo.items([boardItem], 'all')).toHaveLength(1);
+    const bridal = await pc.execute({ name: 'Bridal shoot', query: 'Wedding mood board bouquet florist' }, toolCtx());
+    expect((bridal.data as { candidate_item_ids: string[] }).candidate_item_ids).not.toContain(boardItem);
+    expect((bridal.data as { candidate_item_ids: string[] }).candidate_item_ids.length).toBeGreaterThan(0);
+    const explicit = await pc.execute(
+      { name: 'Bridal shoot', query: 'Wedding mood board', item_ids: [boardItem] },
+      toolCtx(),
+    );
+    expect((explicit.data as { filed: number }).filed).toBe(0);
+    const bridalId = (explicit.data as { entity_id: string }).entity_id;
+    expect(
+      h.db.prepare("SELECT COUNT(*) AS n FROM entity_links WHERE entity_id = ? AND rel = 'project_item'").get(bridalId),
+    ).toEqual({ n: 0 });
   });
 
   it('serves mood boards over HTTP', async () => {

@@ -18,7 +18,7 @@
  */
 import type { CardStore, MapItem, SqlDb } from '@opentruffle/shared';
 import { errorMessage, type MapContext, type MapTuning, truncate } from './context.js';
-import { moodboardItemId } from './items.js';
+import { isMoodboardItemId, moodboardItemId } from './items.js';
 import { enqueueRebuild } from './job.js';
 import { attachmentRefs, isSha256 } from './refs.js';
 import type { Repo } from './repo.js';
@@ -264,7 +264,7 @@ export function createMoodboards(ctx: MapContext, repo: Repo, tuning: MapTuning)
     const images = ranked.filter((r) => isImageItem(r.item));
     const imageFloor = Math.max(tuning.queryMinCosine, (images[0]?.sim ?? 0) * tuning.projectRelative);
     const direct = images.filter((r) => r.sim >= imageFloor).map((r) => r.item.item_id);
-    const others = ranked.filter((r) => !isImageItem(r.item) && !r.item.id.startsWith('mb:'));
+    const others = ranked.filter((r) => !isImageItem(r.item) && !isMoodboardItemId(r.item.id));
     const otherFloor = Math.max(tuning.queryMinCosine, (others[0]?.sim ?? 0) * tuning.queryRelative);
     const related = others
       .filter((r) => r.sim >= otherFloor)

@@ -16,6 +16,7 @@
  */
 import type { CardStore, MapItem, MapProjectResult } from '@opentruffle/shared';
 import { errorMessage, type MapContext, type MapTuning, truncate } from './context.js';
+import { isMoodboardItemId } from './items.js';
 import { enqueueRebuild } from './job.js';
 import { findProjectEntity, hasTable, type Moodboards, normalizeAlias } from './moodboards.js';
 import type { Repo } from './repo.js';
@@ -104,7 +105,10 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning, b
     } else {
       ids = repo.lexical(query.split(/\s+/), 'all', 120).filter((id) => id !== self);
     }
+    // Mood boards are collages of other items (their images are candidates on their own): filing
+    // one would file every image on it without the user seeing them.
     const fresh = ids.filter((id) => {
+      if (isMoodboardItemId(id)) return false;
       const owners = repo.ownersOf(id);
       return owners.length > 0 && !owners.every((o) => linked.has(`${o.type}:${o.id}`));
     });
@@ -121,6 +125,8 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning, b
     let filed = 0;
     db.transaction(() => {
       for (const it of items) {
+        // Never a whole mood board as one item (an explicit `item_ids` list may name one).
+        if (isMoodboardItemId(it.id)) continue;
         let linked = false;
         for (const o of repo.ownersOf(it.id)) {
           if (o.type === 'entity' && o.id === entityId) continue;
@@ -200,7 +206,10 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning, b
 
       // Confirmation step (or an explicit list): create the project if needed and file exactly these items.
       if (req.item_ids) {
-        const items = repo.items(req.item_ids, 'all');
+        const items = repo.items(
+          req.item_ids.filter((id) => !isMoodboardItemId(id)),
+          'all',
+        );
         const p = ensure();
         const filed = file(p.id, items);
         try {

@@ -1,3 +1,5 @@
+import { closeSync, createReadStream, openSync, readSync, statSync } from 'node:fs';
+import { Readable } from 'node:stream';
 import {
   type ApiError,
   type BusEvent,
@@ -198,11 +200,22 @@ export function blobServePolicy(mime: string): { contentType: string; inline: bo
 }
 
 /**
+ * Longest span answered for an open-ended range (`bytes=N-`): media players ask for the rest of
+ * the file and page through it, so a large video is never streamed in one response.
+ */
+export const MAX_OPEN_RANGE_BYTES = 8 * 1024 * 1024;
+
+/**
  * A single `Range: bytes=…` request against a body of `size` bytes (RFC 9110 §14): the inclusive
  * byte span, `'unsatisfiable'` (416), or null to answer with the whole body (absent, malformed or
- * multi-range headers).
+ * multi-range headers). An open-ended range is cut to `maxOpen` bytes when given (the
+ * Content-Range of the 206 tells the client what it got).
  */
-export function parseByteRange(header: string, size: number): { start: number; end: number } | 'unsatisfiable' | null {
+export function parseByteRange(
+  header: string,
+  size: number,
+  maxOpen?: number,
+): { start: number; end: number } | 'unsatisfiable' | null {
   const m = /^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/i.exec(header);
   if (!m || (m[1] === '' && m[2] === '')) return null;
   if (size === 0) return 'unsatisfiable';
@@ -213,10 +226,27 @@ export function parseByteRange(header: string, size: number): { start: number; e
     return { start: Math.max(0, size - n), end: size - 1 };
   }
   const start = Number(m[1]);
-  const end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+  const openEnd = maxOpen !== undefined && maxOpen > 0 ? Math.min(size - 1, start + maxOpen - 1) : size - 1;
+  const end = m[2] === '' ? openEnd : Math.min(Number(m[2]), size - 1);
   if (start >= size) return 'unsatisfiable';
   if (end < start) return null;
   return { start, end };
+}
+
+/** The first `n` bytes of a file (fewer when it is shorter). */
+function readHead(path: string, n: number): Uint8Array {
+  const buf = Buffer.alloc(n);
+  const fd = openSync(path, 'r');
+  try {
+    return buf.subarray(0, readSync(fd, buf, 0, n, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The inclusive byte span `[start, end]` of a file as a web stream (closed when cancelled). */
+function fileBody(path: string, start: number, end: number): ReadableStream<Uint8Array> {
+  return Readable.toWeb(createReadStream(path, { start, end })) as ReadableStream<Uint8Array>;
 }
 
 /** The agent's routes (`shared/api.ts`, owner 'agent'), mounted by the server under `/api`. */
@@ -440,16 +470,33 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
       }),
     );
   }
-  const serveBlob = (id: string, mime: string, filename: string | null, rangeHeader?: string): Response => {
-    const bytes = d.attachments.read(id);
-    if (!bytes) throw new HttpError(404, 'not_found', `attachment ${id} has no stored content`);
+  /**
+   * Serve a stored blob from disk: only its size is looked up, and only the requested span is
+   * read (streamed), so big videos and Safari's many small range requests never buffer the
+   * file or block the event loop. HEAD answers with the headers alone.
+   */
+  const serveBlob = (
+    id: string,
+    mime: string,
+    filename: string | null,
+    req: { method: string; range?: string | undefined },
+  ): Response => {
+    const path = d.attachments.path(id);
+    let size: number;
+    try {
+      const st = statSync(path);
+      if (!st.isFile()) throw new Error('not a file');
+      size = st.size;
+    } catch {
+      throw new HttpError(404, 'not_found', `attachment ${id} has no stored content`);
+    }
     let policy = blobServePolicy(mime);
-    if (policy.contentType === 'application/pdf' && !hasPdfMagic(bytes)) {
+    if (policy.contentType === 'application/pdf' && !hasPdfMagic(readHead(path, 5))) {
       policy = { contentType: 'application/octet-stream', inline: false, csp: BLOB_CSP };
     }
     const headers: Record<string, string> = {
       'content-type': policy.contentType,
-      'content-length': String(bytes.byteLength),
+      'content-length': String(size),
       'cache-control': 'private, max-age=31536000, immutable',
       'x-content-type-options': 'nosniff',
       'cross-origin-resource-policy': 'same-origin',
@@ -463,28 +510,28 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
     } else {
       headers['content-disposition'] = `attachment${name}`;
     }
+    const head = req.method === 'HEAD';
     // Byte ranges (Safari only plays <video>/<audio> that can be fetched in ranges).
-    if (rangeHeader) {
-      const range = parseByteRange(rangeHeader, bytes.byteLength);
+    if (req.range) {
+      const range = parseByteRange(req.range, size, MAX_OPEN_RANGE_BYTES);
       if (range === 'unsatisfiable') {
         return new Response(null, {
           status: 416,
-          headers: { ...headers, 'content-length': '0', 'content-range': `bytes */${bytes.byteLength}` },
+          headers: { ...headers, 'content-length': '0', 'content-range': `bytes */${size}` },
         });
       }
       if (range) {
-        const part = bytes.subarray(range.start, range.end + 1);
-        return new Response(new Uint8Array(part), {
+        return new Response(head ? null : fileBody(path, range.start, range.end), {
           status: 206,
           headers: {
             ...headers,
-            'content-length': String(part.byteLength),
-            'content-range': `bytes ${range.start}-${range.end}/${bytes.byteLength}`,
+            'content-length': String(range.end - range.start + 1),
+            'content-range': `bytes ${range.start}-${range.end}/${size}`,
           },
         });
       }
     }
-    return new Response(new Uint8Array(bytes), { status: 200, headers });
+    return new Response(head || size === 0 ? null : fileBody(path, 0, size - 1), { status: 200, headers });
   };
   {
     const r = routes['GET /attachments/:id'];
@@ -493,7 +540,7 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
         const p = parse(r.params, c.req.param(), 'params');
         const meta = d.attachments.get(p.id);
         if (!meta) throw new HttpError(404, 'not_found', `attachment ${p.id} not found`);
-        return serveBlob(meta.id, meta.mime, meta.filename, c.req.header('range'));
+        return serveBlob(meta.id, meta.mime, meta.filename, { method: c.req.method, range: c.req.header('range') });
       }),
     );
   }
@@ -506,10 +553,10 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
         if (!meta) throw new HttpError(404, 'not_found', `attachment ${p.id} not found`);
         if (meta.thumb_id) {
           const thumb = d.attachments.get(meta.thumb_id);
-          if (thumb) return serveBlob(thumb.id, thumb.mime, null);
+          if (thumb) return serveBlob(thumb.id, thumb.mime, null, { method: c.req.method });
         }
         const baseMime = meta.mime.split(';')[0]!.trim().toLowerCase();
-        if (VISION_IMAGE_MIMES.has(baseMime)) return serveBlob(meta.id, meta.mime, null);
+        if (VISION_IMAGE_MIMES.has(baseMime)) return serveBlob(meta.id, meta.mime, null, { method: c.req.method });
         throw new HttpError(404, 'no_thumbnail', `attachment ${p.id} has no thumbnail`);
       }),
     );
