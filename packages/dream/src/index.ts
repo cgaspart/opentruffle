@@ -1,4 +1,242 @@
-// TODO(Chunk 10a (Dream orchestrator)): implement @opentruffle/dream.
-// See docs/superpowers/specs/2026-12-08-opentruffle-design.md §3.1, §3.2 and §8.2.
-// The factory signature this package must export is fixed in @opentruffle/shared (interfaces.ts).
-export {};
+/**
+ * @opentruffle/dream — Layer 3 (§4.7): the nightly Dream orchestrator. It mines moments from the
+ * day, writes and lints lessons, exports the self-distillation dataset, runs the trainer container,
+ * runs the generation evals, gates promotion on a paired bootstrap, keeps every adapter (rollback
+ * and reset) and writes the night's summary and orb palette.
+ *
+ * Factories (shared/interfaces.ts): `createDream(deps): DreamApi`, `http(deps): Hono`,
+ * `tools(deps): ToolProvider`. Migrations (range 0600–0699): `dreamMigrationSource()`.
+ */
+import { fileURLToPath } from 'node:url';
+import { createIdGenerator } from '@opentruffle/kernel';
+import {
+  type CreateDream,
+  type DreamApi,
+  type DreamDeps,
+  type EngineProfile,
+  JOB_TYPES,
+  type ToolProvider,
+} from '@opentruffle/shared';
+import type { Hono } from 'hono';
+import type { AdapterRegistry } from './adapters.js';
+import {
+  DEFAULT_TUNING,
+  type DreamContext,
+  type DreamTuning,
+  dreamPaths,
+  loadPrompts,
+  type Prompts,
+} from './context.js';
+import { type DoctorOutcome, type DoctorRunner, runDoctor } from './doctor.js';
+import { createDreamHttp } from './http.js';
+import { createOrchestrator, type Orchestrator } from './orchestrator.js';
+import { createStore, type Store } from './store.js';
+import { dreamToolProvider } from './tools.js';
+import { createContainerTrainer } from './trainer-client.js';
+
+export * from './adapters.js';
+export * from './context.js';
+export * from './datagen.js';
+export * from './doctor.js';
+export * from './evalgen.js';
+export * from './export.js';
+export * from './fake-trainer.js';
+export * from './gate.js';
+export * from './http.js';
+export * from './idle.js';
+export * from './lint.js';
+export * from './moments.js';
+export * from './orchestrator.js';
+export * from './palette.js';
+export * from './store.js';
+export * from './summary.js';
+export * from './tools.js';
+export * from './trainer-client.js';
+
+// ---------------------------------------------------------------------------
+// Migrations (range 0600–0699, §8.1)
+// ---------------------------------------------------------------------------
+
+/** This package's migrations directory (works from both src/ and dist/). */
+export const DREAM_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
+/** Migration source for `@opentruffle/db`'s `migrate(db, {sources})`. */
+export const dreamMigrationSource = (): { owner: 'dream'; dir: string } => ({
+  owner: 'dream',
+  dir: DREAM_MIGRATIONS_DIR,
+});
+
+// ---------------------------------------------------------------------------
+// Factory
+// ---------------------------------------------------------------------------
+
+export interface DreamOptions {
+  /** Data directory (default `config.data_dir`). */
+  dataDir?: string;
+  /** Host directory of the HF bf16 base checkpoint (default `<data>/models/core-hf/Qwen4-35B-A3B`). */
+  baseModelDir?: string;
+  /** Base model name recorded on adapters. */
+  baseModel?: string;
+  prompts?: Partial<Prompts>;
+  tuning?: Partial<DreamTuning>;
+  /**
+   * The engine profile the engines run now. Default: the supervisor's live `profile()` when it has
+   * one (the inference SupervisorControl does; profiles change at runtime via PUT /system/profile),
+   * else `config.profile`.
+   */
+  profile?: () => EngineProfile;
+  /** Smoke-test runner (default: the trainer when it has `doctor`, else the trainer container). */
+  doctorRunner?: DoctorRunner;
+  /** Container CLI for the default trainer (default `podman`). */
+  containerBin?: string;
+  /** Start the tick loop and boot recovery (default true). */
+  autoStart?: boolean;
+  /** Register the `dream.tick` job handler (default true). */
+  registerJobs?: boolean;
+}
+
+export type DreamModuleDeps = DreamDeps & DreamOptions;
+
+/** The full Dream module: DreamApi plus what the server, `ot` and tests use. */
+export interface DreamModule extends DreamApi {
+  ctx: DreamContext;
+  store: Store;
+  orchestrator: Orchestrator;
+  registry: AdapterRegistry;
+  toolProvider: ToolProvider;
+  routes(): Hono;
+  /** The install/post-update smoke test (`ot dream doctor`). */
+  doctor(o?: { steps?: number; maxSeqLen?: number; signal?: AbortSignal }): Promise<DoctorOutcome>;
+  start(): void;
+  stop(): Promise<void>;
+  whenIdle(): Promise<void>;
+}
+
+/**
+ * Contract gap: `Supervisor` (shared/interfaces.ts) has no profile accessor, though the inference
+ * package's SupervisorControl does. Use it when present so a runtime profile switch is seen at
+ * night start; fall back to the static config.
+ */
+function liveProfile(deps: DreamModuleDeps): () => EngineProfile {
+  const sup = deps.supervisor as Partial<{ profile(): EngineProfile }>;
+  return () => {
+    if (typeof sup.profile === 'function') {
+      try {
+        return sup.profile();
+      } catch {
+        // fall through to the configured profile
+      }
+    }
+    return deps.config.profile;
+  };
+}
+
+function buildModule(deps: DreamModuleDeps): DreamModule {
+  const log = deps.log.child({ pkg: 'dream' });
+  const dataDir = deps.dataDir ?? deps.config.data_dir;
+  const paths = dreamPaths(dataDir, deps.baseModelDir);
+  const store = createStore(deps.db);
+  const ctx: DreamContext = {
+    db: deps.db,
+    bus: deps.bus,
+    jobs: deps.jobs,
+    clock: deps.clock,
+    log,
+    settings: deps.settings,
+    config: deps.config,
+    chat: deps.chat,
+    supervisor: deps.supervisor,
+    agent: deps.agent,
+    memory: deps.memory,
+    retriever: deps.retriever,
+    notifier: deps.notifier,
+    store,
+    newId: createIdGenerator(deps.clock),
+    prompts: loadPrompts(deps.prompts),
+    paths,
+    tuning: { ...DEFAULT_TUNING, ...deps.tuning },
+    profile: deps.profile ?? liveProfile(deps),
+    baseModel: deps.baseModel ?? 'Qwen/Qwen4-35B-A3B',
+  };
+  const container =
+    deps.trainer && deps.doctorRunner
+      ? null
+      : createContainerTrainer({
+          image: deps.config.dream.trainer_image,
+          paths,
+          log,
+          ...(deps.containerBin ? { bin: deps.containerBin } : {}),
+        });
+  const trainer = deps.trainer ?? (container as NonNullable<typeof container>);
+  const doctorRunner: DoctorRunner =
+    deps.doctorRunner ??
+    (typeof (trainer as Partial<DoctorRunner>).doctor === 'function'
+      ? (trainer as unknown as DoctorRunner)
+      : (container as NonNullable<typeof container>));
+  const orchestrator = createOrchestrator(ctx, trainer);
+  const toolProvider = dreamToolProvider({ store, orchestrator });
+
+  return {
+    status: () => orchestrator.status(),
+    runNow: () => orchestrator.runNow(),
+    wake: () => orchestrator.wake(),
+    activate: (id) => orchestrator.activate(id),
+    noteActivity: (source, at) => orchestrator.noteActivity(source, at),
+    ctx,
+    store,
+    orchestrator,
+    registry: orchestrator.registry,
+    toolProvider,
+    routes: () => createDreamHttp({ ctx, orchestrator }),
+    doctor(o = {}) {
+      return orchestrator.exclusive('the smoke test', () => runDoctor(ctx, orchestrator.registry, doctorRunner, o));
+    },
+    start: () => orchestrator.start(),
+    stop: () => orchestrator.stop(),
+    whenIdle: () => orchestrator.whenIdle(),
+  };
+}
+
+/**
+ * One Dream module per database: the orchestrator holds the night in flight, so createDream, http
+ * and tools must share it (a second orchestrator could start a concurrent night).
+ */
+const modules = new WeakMap<object, { module: DreamModule; claimed: boolean }>();
+
+/** The module for these deps (built once per database). */
+function moduleFor(deps: DreamModuleDeps): DreamModule {
+  const hit = modules.get(deps.db);
+  if (hit) return hit.module;
+  const module = buildModule(deps);
+  modules.set(deps.db, { module, claimed: false });
+  return module;
+}
+
+/** Build the Dream module, register `dream.tick` and start the nightly loop. */
+export const createDream = ((deps: DreamModuleDeps): DreamModule => {
+  // Reuse a module http()/tools() built first; a second createDream on the same database (a
+  // restart) gets a fresh one.
+  const hit = modules.get(deps.db);
+  let m: DreamModule;
+  if (hit && !hit.claimed) {
+    hit.claimed = true;
+    m = hit.module;
+  } else {
+    m = buildModule(deps);
+    modules.set(deps.db, { module: m, claimed: true });
+  }
+  if (deps.registerJobs !== false) {
+    deps.jobs.register(JOB_TYPES.dreamTick, () => m.orchestrator.tick(), { concurrency: 1 });
+  }
+  if (deps.autoStart !== false) m.start();
+  return m;
+}) satisfies CreateDream;
+
+/** Dream routes (§3.4); shares the module createDream built for the same database. */
+export function http(deps: DreamModuleDeps & { dream?: DreamModule }): Hono {
+  return (deps.dream ?? moduleFor(deps)).routes();
+}
+
+/** Dream tools; shares the module createDream built for the same database. */
+export function tools(deps: DreamModuleDeps & { dream?: DreamModule }): ToolProvider {
+  return (deps.dream ?? moduleFor(deps)).toolProvider;
+}

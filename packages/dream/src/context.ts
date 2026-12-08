@@ -1,0 +1,138 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  type AgentApi,
+  type ChatEngine,
+  type Clock,
+  DATA_SUBDIRS,
+  type DreamDeps,
+  type EngineProfile,
+  type EventBus,
+  type JobQueue,
+  type Logger,
+  type MemoryApi,
+  type Notifier,
+  type OtConfig,
+  type Retriever,
+  type SettingsRepo,
+  type SqlDb,
+  type Supervisor,
+} from '@opentruffle/shared';
+import type { Store } from './store.js';
+
+/** This package's prompts directory (works from both src/ and dist/). */
+export const DREAM_PROMPTS_DIR = fileURLToPath(new URL('../prompts/', import.meta.url));
+
+export const PROMPT_NAMES = ['datagen', 'summary', 'rewrite'] as const;
+export type PromptName = (typeof PROMPT_NAMES)[number];
+export type Prompts = Record<PromptName, string>;
+
+/** Load every prompt (`prompts/<name>.md`); `overrides` replace individual prompts. */
+export function loadPrompts(overrides: Partial<Prompts> = {}, dir: string = DREAM_PROMPTS_DIR): Prompts {
+  const out = {} as Prompts;
+  for (const name of PROMPT_NAMES) {
+    const o = overrides[name];
+    if (o !== undefined) {
+      out[name] = o;
+      continue;
+    }
+    const file = `${dir}${name}.md`;
+    if (!existsSync(file)) throw new Error(`dream prompt missing: ${file}`);
+    out[name] = readFileSync(file, 'utf8').trim();
+  }
+  return out;
+}
+
+/** Host paths Dream reads and writes (§2.3). */
+export interface DreamPaths {
+  dataDir: string;
+  /** `<data>/adapters` (mounted at /adapters in the trainer and the core engine). */
+  adapters: string;
+  /** `<data>/dream` (one `<night>/` work dir per night, mounted at /work). */
+  dream: string;
+  /** `<data>/evals` (the eval pack, mounted read-only at /evals). */
+  evals: string;
+  /** HF bf16 checkpoint of the core model (mounted read-only at /base). */
+  baseModel: string;
+}
+
+export function dreamPaths(dataDir: string, baseModelDir?: string): DreamPaths {
+  return {
+    dataDir,
+    adapters: join(dataDir, DATA_SUBDIRS.adapters),
+    dream: join(dataDir, DATA_SUBDIRS.dream),
+    evals: join(dataDir, DATA_SUBDIRS.evals),
+    baseModel: baseModelDir ?? join(dataDir, DATA_SUBDIRS.models, 'core-hf', 'Qwen4-35B-A3B'),
+  };
+}
+
+/** Container paths of the trainer's mounts (TrainerConfig defaults). */
+export const CONTAINER = { base: '/base', work: '/work', adapters: '/adapters', evals: '/evals' } as const;
+
+export type TrainerRunner = NonNullable<DreamDeps['trainer']>;
+
+/** Tunables; defaults follow the spec (§4.7, shared DREAM constants). */
+export interface DreamTuning {
+  minLessons: number;
+  minScoredTokens: number;
+  /** Time kept after the trainer's deadline for core restart, generation evals, gate and summary. */
+  postTrainerReserveMs: number;
+  /** Below this much training time the night is skipped instead of started. */
+  minTrainingMs: number;
+  /** How long a woken trainer gets to checkpoint before it is killed. */
+  wakeStopTimeoutMs: number;
+  /** Moments per datagen request. */
+  datagenBatch: number;
+  /** Moments sent to the datagen model per night (oldest first; the rest wait for the next night). */
+  maxMomentsPerNight: number;
+  /** Personalization items per kind (gold, authored). */
+  maxPersonalization: number;
+  /** User-unchanged anchors: at least this many, else a quarter of the lesson records. */
+  minUserAnchors: number;
+  maxUserAnchors: number;
+  /** Days of history the anchor sampler looks back over. */
+  anchorLookbackDays: number;
+  /** Orchestrator tick period. */
+  tickMs: number;
+}
+
+export const DEFAULT_TUNING: DreamTuning = {
+  minLessons: 40,
+  minScoredTokens: 50_000,
+  postTrainerReserveMs: 35 * 60_000,
+  minTrainingMs: 20 * 60_000,
+  wakeStopTimeoutMs: 45_000,
+  datagenBatch: 6,
+  maxMomentsPerNight: 400,
+  maxPersonalization: 32,
+  minUserAnchors: 16,
+  maxUserAnchors: 200,
+  anchorLookbackDays: 30,
+  tickMs: 60_000,
+};
+
+/** Everything the Dream internals share. */
+export interface DreamContext {
+  db: SqlDb;
+  bus: EventBus;
+  jobs: JobQueue;
+  clock: Clock;
+  log: Logger;
+  settings: SettingsRepo;
+  config: OtConfig;
+  chat: ChatEngine;
+  supervisor: Supervisor;
+  agent: AgentApi;
+  memory: MemoryApi;
+  retriever: Retriever;
+  notifier: Notifier;
+  store: Store;
+  newId: () => string;
+  prompts: Prompts;
+  paths: DreamPaths;
+  tuning: DreamTuning;
+  /** The engine profile in use (dream weights need `standard` or `lean`). */
+  profile: () => EngineProfile;
+  baseModel: string;
+}
