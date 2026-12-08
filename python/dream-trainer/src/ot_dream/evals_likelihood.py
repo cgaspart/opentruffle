@@ -289,7 +289,10 @@ def aggregate(measure: Measure, num: np.ndarray, den: np.ndarray) -> float:
         return float("nan")
     ratio = float(num.sum()) / total_den
     if measure == "ppl":
-        return math.exp(-ratio)
+        try:
+            return math.exp(-ratio)
+        except OverflowError:
+            return math.inf
     if measure == "accuracy":
         return 100.0 * ratio
     return ratio

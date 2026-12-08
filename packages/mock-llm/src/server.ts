@@ -586,6 +586,42 @@ export function createMockLlm(o: MockLlmOptions = {}): MockLlm {
   app.post('/v1/embeddings', embeddings);
   app.post('/embeddings', embeddings);
 
+  // --- reranking (§4.6, llama-server --reranking) ------------------------------
+  const rerank = async (c: Context) => {
+    const pre = preflight(c);
+    if ('error' in pre) return pre.error;
+    let body: { query?: unknown; documents?: unknown; model?: string; top_n?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return jsonError(c, 400, 'request body must be JSON');
+    }
+    if (typeof body.query !== 'string' || !Array.isArray(body.documents)) {
+      return jsonError(c, 400, "'query' (string) and 'documents' (string[]) are required");
+    }
+    const docs = body.documents;
+    if (!docs.every((d) => typeof d === 'string')) {
+      return jsonError(c, 400, "'documents' must be an array of strings");
+    }
+    if (pre.plan.slowMs > 0) await sleepMs(pre.plan.slowMs);
+    const qv = embedText(body.query, dim);
+    const scored = (docs as string[]).map((doc, index) => {
+      const dv = embedText(doc, dim);
+      let dot = 0;
+      for (let i = 0; i < dim; i++) dot += (qv[i] ?? 0) * (dv[i] ?? 0);
+      return { index, relevance_score: (dot + 1) / 2 };
+    });
+    scored.sort((a, b) => b.relevance_score - a.relevance_score || a.index - b.index);
+    const topN =
+      typeof body.top_n === 'number' && Number.isInteger(body.top_n) && body.top_n >= 0 ? body.top_n : scored.length;
+    return c.json({
+      model: body.model ?? 'rerank',
+      results: scored.slice(0, topN),
+    });
+  };
+  app.post('/v1/rerank', rerank);
+  app.post('/rerank', rerank);
+
   // --- slots -------------------------------------------------------------------
   app.get('/slots', (c) => {
     if (c.req.query('fail_on_no_slot') && slots.every((s) => s.processing)) {

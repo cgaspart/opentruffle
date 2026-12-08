@@ -11,6 +11,7 @@ import { SubscriptionError, savePushSubscription, toDevice } from './webpush.js'
 export interface NotifyHttpDeps {
   db: SqlDb;
   vapidPublicKey(): Promise<string>;
+  allowLocalHttp?: boolean;
 }
 
 const apiError = (code: string, message: string, details?: unknown): ApiError => ({
@@ -38,7 +39,9 @@ export function createNotifyHttp(deps: NotifyHttpDeps): Hono {
     const body = subscribe.body.safeParse(raw);
     if (!body.success) return fail(400, 'validation_error', 'invalid push subscription', body.error.issues);
     try {
-      const row = savePushSubscription(deps.db, params.data.id, body.data);
+      const row = savePushSubscription(deps.db, params.data.id, body.data, {
+        allowLocalHttp: deps.allowLocalHttp === true,
+      });
       if (!row) return fail(404, 'not_found', `device ${params.data.id} not found`);
       return c.json(toDevice(row), 200);
     } catch (err) {

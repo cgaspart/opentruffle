@@ -288,7 +288,33 @@ def test_anchor_loss_is_kl_student_to_base() -> None:
     expected = 0.5 * math.log(0.5 / 0.75) + 0.5 * math.log(0.5 / 0.25)
     assert anchor_loss(s, b, edge=4).item() == pytest.approx(expected, rel=1e-6)
     assert anchor_loss(s, s, edge=4).item() == pytest.approx(0.0, abs=1e-7)
+    # Chunked anchor_loss matches unchunked exactly across chunk boundaries.
+    assert anchor_loss(s, b, edge=4, chunk_size=1).item() == pytest.approx(expected, rel=1e-6)
     assert anchor_loss(s[:8], b[:8], edge=4).item() == 0.0
+
+
+def test_confident_tokens_never_produce_nan_gradients() -> None:
+    """CR-3 regression: near-1.0 top-k probability must never yield NaN in log1mexp/student_support autograd."""
+    torch.manual_seed(0)
+    # Extreme peak logits where sum(exp(topk_logp)) rounds to 1.0 in fp32.
+    student = torch.zeros(30, 64, requires_grad=True)
+    with torch.no_grad():
+        student[:, 0] = 25.0
+        student[10:20, 1] = 20.0
+    teacher = torch.zeros(30, 64)
+    teacher[:, 1] = 15.0
+    t_idx, t_logp, t_other = topk_with_other(teacher, 8)
+    out = distill_loss(student, t_idx, t_logp, t_other, TauState(), LossParams())
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+    assert student.grad is not None
+    assert torch.isfinite(student.grad).all()
+
+    x = torch.tensor([-1e-12, -1e-9, -1e-7, -0.5, -1.0, -50.0], requires_grad=True)
+    y = log1mexp(x).sum()
+    assert torch.isfinite(y)
+    y.backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
 
 
 def test_with_other_matches_teacher_support() -> None:

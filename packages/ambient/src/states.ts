@@ -107,7 +107,7 @@ export const OFF_SPEC: LightSpec = {
 /** The light for a state under a theme (unknown themes fall back to `default`). */
 export function lightFor(state: AmbientState, themeName: string, o: { dimmed?: boolean } = {}): LightSpec {
   if (state === 'off') return OFF_SPEC;
-  const theme = THEMES[themeName] ?? THEMES.default!;
+  const theme = isTheme(themeName) ? THEMES[themeName]! : THEMES.default!;
   const s = theme.states[state];
   const brightness = o.dimmed ? Math.max(1, Math.round(s.brightness * DIM_FACTOR)) : s.brightness;
   return {
@@ -281,5 +281,6 @@ export function nextDimBoundary(ts: number, dim: DimSchedule, timeZone: string):
       return Math.max(hi, ts + 1);
     }
   }
-  return null;
+  // Narrow windows skipped by a spring-forward DST jump still resume checking the next day.
+  return ts + 24 * 60 * 60_000;
 }

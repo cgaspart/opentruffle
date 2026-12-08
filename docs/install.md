@@ -77,7 +77,8 @@ The installer runs these steps in order. Progress is recorded in
 ### Exit code 10: reboot, then run again
 
 The first run writes the kernel parameters and exits with code **10**. Reboot
-the machine, then run `sudo bash /opt/opentruffle/current/deploy/install.sh`.
+the machine, then run `sudo bash install.sh` again (or your release's
+`deploy/install.sh`).
 It continues from step 4 and confirms the parameters are active. You do not
 need to repeat the options: `--profile`, `--keep-iommu`, `--no-dream` and
 `--no-lan` are remembered in the state file. Give an option again, or its

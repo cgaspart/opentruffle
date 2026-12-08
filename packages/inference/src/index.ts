@@ -87,6 +87,8 @@ export {
   llamaCppFlavor,
   loraArgs,
   parsePrometheus,
+  type RerankArgsInput,
+  rerankEngineArgs,
   shellJoin,
   shellSplit,
   slotFilename,
@@ -125,6 +127,12 @@ export {
   type RegistryOptions,
   tarExtract,
 } from './registry.js';
+export {
+  createRerankEngine,
+  createRerankEngineClient,
+  type RerankEngineClient,
+  type RerankEngineOptions,
+} from './rerank.js';
 export {
   AdmissionError,
   type CommandRunner,

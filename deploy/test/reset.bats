@@ -9,7 +9,7 @@ setup() {
   ot_load_all
   export OT_ASSUME_YES=1
   ot_stub systemctl tailscale podman systemd-creds
-  STUB_BODY_systemd_creds='cat >/dev/null; printf "sealed-%s" "$RANDOM" >"${@: -1}"'
+  STUB_BODY_systemd_creds='cat >/dev/null; printf "sealed-%s" "$RANDOM"'
   export STUB_BODY_systemd_creds
   ot_dirs_ensure
   ot_units_install "$DEPLOY_DIR"

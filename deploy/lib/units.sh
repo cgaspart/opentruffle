@@ -115,11 +115,25 @@ ot_units_install() {
 
 # Remove files a previous release installed that the new one no longer ships.
 ot_units_remove_stale() {
-  local list old keep f
+  local list old keep f ok prefix
   list=$(ot_installed_list)
   [[ -r "$list" && ! -L "$list" ]] || return 0
+  local allowed=(
+    "$(ot_quadlet_dir)/"
+    "$(ot_engine_env_dir)/"
+    "$(ot_user_unit_dir)/"
+    "$OT_SYSTEMD_SYSTEM_DIR/"
+    "$OT_POLKIT_DIR/"
+    "$OT_AVAHI_SERVICES_DIR/"
+    "$OT_BIN_DIR/"
+  )
   while IFS= read -r old; do
-    [[ "$old" == /* ]] || continue
+    [[ "$old" == /* && "$old" != *..* ]] || continue
+    ok=0
+    for prefix in "${allowed[@]}"; do
+      [[ "$old" == "$prefix"* ]] && ok=1 && break
+    done
+    [[ $ok == 1 && ! -L "$old" ]] || continue
     keep=0
     for f in "$@"; do
       [[ "$f" == "$old" ]] && keep=1 && break

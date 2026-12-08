@@ -269,9 +269,12 @@ export function onUnauthorized(fn: UnauthorizedListener): () => void {
   return () => unauthorizedListeners.delete(fn);
 }
 
+/** Notify listeners of a 401 from an auxiliary channel (e.g. the SSE stream). */
+export function notifyUnauthorized(key: string): void {
+  for (const fn of [...unauthorizedListeners]) fn(key);
+}
+
 /** The app-wide client (same origin). */
 export const api: ApiClient = createApiClient({
-  onUnauthorized: (key) => {
-    for (const fn of unauthorizedListeners) fn(key);
-  },
+  onUnauthorized: notifyUnauthorized,
 });
