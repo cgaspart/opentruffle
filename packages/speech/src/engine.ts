@@ -65,6 +65,8 @@ function workerUrl(): URL {
 }
 
 interface Pending {
+  /** The worker the request was posted to. */
+  worker: Worker;
   resolve(v: unknown): void;
   reject(e: unknown): void;
   cancelTimer(): void;
@@ -87,13 +89,25 @@ export class SherpaWorker {
     private readonly init: WorkerInit,
     private readonly log: Logger,
     private readonly requestTimeoutMs: number,
+    /** Starts the worker thread (tests substitute a scripted worker). */
+    private readonly spawn: () => Worker = () => new Worker(workerUrl()),
   ) {}
+
+  /** Reject every request still waiting on `worker` (it stopped, or was replaced after a timeout). */
+  private rejectPending(worker: Worker, why: string): void {
+    for (const [id, p] of this.pending) {
+      if (p.worker !== worker) continue;
+      this.pending.delete(id);
+      p.cancelTimer();
+      p.reject(new WorkerCrashedError(`speech ${this.init.role} worker stopped: ${why}`));
+    }
+  }
 
   /** Start the worker and load the model (shared by concurrent callers). */
   start(): Promise<void> {
     if (this.closed) return Promise.reject(new Error('speech engine closed'));
     if (this.ready) return this.ready;
-    const worker = new Worker(workerUrl());
+    const worker = this.spawn();
     worker.unref();
     this.worker = worker;
     this.generation++;
@@ -111,15 +125,12 @@ export class SherpaWorker {
       }
     });
     const onDeath = (why: string) => {
+      // Requests on this worker fail even if it was already replaced (e.g. after a timeout).
+      this.rejectPending(worker, why);
       if (this.generation !== gen || this.worker !== worker) return;
       this.log.warn('speech worker stopped', { role: this.init.role, why });
       this.worker = null;
       this.ready = null;
-      for (const [id, p] of this.pending) {
-        this.pending.delete(id);
-        p.cancelTimer();
-        p.reject(new WorkerCrashedError(`speech ${this.init.role} worker stopped: ${why}`));
-      }
     };
     worker.on('error', (err) => onDeath(err instanceof Error ? err.message : String(err)));
     worker.on('exit', (code) => onDeath(`exit code ${code}`));
@@ -166,16 +177,19 @@ export class SherpaWorker {
         if (!this.pending.has(id)) return;
         this.pending.delete(id);
         reject(new WorkerCrashedError(`speech ${this.init.role} request ${op} timed out after ${timeoutMs} ms`));
-        // The worker is stuck in native code: replace it.
+        // The worker is stuck in native code: replace it. Requests queued behind the stuck one
+        // would never be answered, so they fail now rather than each waiting for its own timer.
         if (this.worker === worker) {
           this.log.warn('speech worker timed out; restarting', { role: this.init.role, op });
           this.worker = null;
           this.ready = null;
-          void worker.terminate();
         }
+        this.rejectPending(worker, `request ${op} timed out`);
+        void worker.terminate();
       }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, {
+        worker,
         resolve: resolve as (v: unknown) => void,
         reject,
         cancelTimer: () => clearTimeout(timer),

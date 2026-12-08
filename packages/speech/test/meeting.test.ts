@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { flushPromises } from '@opentruffle/kernel';
-import { THREAD_IDS } from '@opentruffle/shared';
+import { type RunStatus, THREAD_IDS } from '@opentruffle/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { OggOpusEncoder } from '../src/audio/opus.js';
 import { encodeWav } from '../src/audio/wav.js';
@@ -11,6 +11,8 @@ import {
   createSpeech,
   createStreamDecoder,
   type FakeSpeechEngineOptions,
+  FFMPEG_MISSING,
+  MEETING_SUMMARY_JOB,
   MeetingNotFoundError,
   MeetingStateError,
   type SpeechModule,
@@ -198,7 +200,6 @@ describe('meetings', () => {
     const m = c.speech.meetings.create({ mode: 'in_person' });
     const ogg = oggOf(MEETING_PCM);
     await expect(c.speech.meetings.appendAudio('nope', 0, ogg, 'audio/ogg')).rejects.toThrow(MeetingNotFoundError);
-    await expect(c.speech.meetings.appendAudio(m.id, 33, ogg, 'audio/ogg')).rejects.toMatchObject({ code: 'seq_gap' });
     const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 0x20]), Buffer.from('ftypM4A '), Buffer.alloc(16)]);
     await expect(c.speech.meetings.appendAudio(m.id, 0, mp4, 'audio/mp4')).rejects.toThrow(UnsupportedAudioError);
     await expect(c.speech.meetings.appendAudio(m.id, 0, new Uint8Array(0), 'audio/ogg')).rejects.toThrow(
@@ -223,6 +224,178 @@ describe('meetings', () => {
     expect(ack.partial?.duration_ms).toBeGreaterThan(5000);
     await c.speech.meetings.end(m.id);
     expect(texts(c, m.id).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('gives up on a chunk that never arrives instead of stalling the meeting (Ogg)', async () => {
+    const c = setup({ deps: { meetings: { transcriptNodeSeconds: 4, gapTimeoutMs: 20_000 } } });
+    const m = c.speech.meetings.create({ mode: 'online' });
+    const chunks = slices(oggOf(MEETING_PCM), 10);
+    for (const seq of [0, 1, 2, 4, 5]) await c.speech.meetings.appendAudio(m.id, seq, chunks[seq]!, 'audio/ogg');
+    // seq 3 was lost by the client: nothing past it is processed yet.
+    const stalled = texts(c, m.id).length;
+    await c.h.clock.advanceAsync(21_000);
+    const ack = await c.speech.meetings.appendAudio(m.id, 6, chunks[6]!, 'audio/ogg');
+    expect(ack.partial).toBeDefined(); // 4, 5 and 6 processed after the gap timed out
+    expect(c.h.logs.some((r) => r.msg === 'meeting audio chunks never arrived; skipping them')).toBe(true);
+    // A very late upload of the lost chunk is acknowledged and ignored.
+    expect(await c.speech.meetings.appendAudio(m.id, 3, chunks[3]!, 'audio/ogg')).toEqual({ seq: 3 });
+    for (const seq of [7, 8, 9]) await c.speech.meetings.appendAudio(m.id, seq, chunks[seq]!, 'audio/ogg');
+    await c.speech.meetings.end(m.id);
+    const t = texts(c, m.id);
+    expect(t.length).toBeGreaterThan(stalled);
+    // The lost audio is gone (the speech around it may merge), but everything after it is there.
+    expect(t.at(-1)).toBe('tone 880 hertz.');
+  });
+
+  it('skips a lost chunk once the out-of-order window overflows, resyncing WebM at the next cluster', async () => {
+    const c = setup({ deps: { meetings: { transcriptNodeSeconds: 4, maxOutOfOrder: 3 } } });
+    const m = c.speech.meetings.create({ mode: 'online' });
+    const file = fixture('meeting.webm');
+    const chunks = slices(file, 10);
+    const whole = createStreamDecoder('webm');
+    const full = whole.push(file).length;
+    whole.close();
+    let duration = 0;
+    for (const [seq, chunk] of chunks.entries()) {
+      if (seq === 2) continue; // lost
+      const ack = await c.speech.meetings.appendAudio(m.id, seq, chunk, 'audio/webm;codecs=opus');
+      if (ack.partial) duration = ack.partial.duration_ms ?? 0;
+    }
+    // No 409: seq 6 overflowed the window, so seq 2 was given up on and 3.. were decoded.
+    expect(duration / 1000).toBeGreaterThan(((full / 16000) * 6) / 10);
+    expect(duration / 1000).toBeLessThan(full / 16000);
+    await c.speech.meetings.end(m.id);
+    expect(texts(c, m.id).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('follows a recorder restart mid-meeting: a new Ogg stream after a truncated chunk', async () => {
+    const c = setup();
+    const m = c.speech.meetings.create({ mode: 'in_person' });
+    const first = oggOf(concat(silence(0.5), tone(1.5, 440), silence(3)));
+    // The tab reloaded: the first recorder's last chunk is cut mid-page, and the new recorder
+    // (a new logical stream with a new serial) continues the same seq numbering.
+    const cut = first.subarray(0, Math.floor(first.length * 0.9));
+    await c.speech.meetings.appendAudio(m.id, 0, cut.subarray(0, 2000), 'audio/ogg');
+    await c.speech.meetings.appendAudio(m.id, 1, cut.subarray(2000), 'audio/ogg');
+    await c.speech.meetings.appendAudio(m.id, 2, oggOf(concat(silence(1), tone(1, 880), silence(1))), 'audio/ogg');
+    const r = await c.speech.meetings.end(m.id);
+    expect(texts(c, m.id)).toEqual(['tone 440 hertz.', 'tone 880 hertz.']);
+    // The recording holds both streams.
+    const blob = readFileSync(
+      join(
+        c.h.tmp,
+        'blobs',
+        r.meeting.audio_attachment_id!.slice(0, 2),
+        r.meeting.audio_attachment_id!.slice(2, 4),
+        r.meeting.audio_attachment_id!,
+      ),
+    );
+    const dec = createStreamDecoder('ogg');
+    expect(dec.push(blob).length / 16000).toBeGreaterThan(4.5);
+    dec.close();
+  });
+
+  it('follows a recorder restart mid-meeting: a new WebM stream after a truncated chunk', async () => {
+    const c = setup();
+    const m = c.speech.meetings.create({ mode: 'online' });
+    const file = fixture('meeting.webm');
+    const cut = file.subarray(0, Math.floor(file.length * 0.6)); // ends inside a cluster
+    const d = createStreamDecoder('webm');
+    const partLen = d.push(cut).length;
+    d.close();
+    const d2 = createStreamDecoder('webm');
+    const fullLen = d2.push(file).length;
+    d2.close();
+    await c.speech.meetings.appendAudio(m.id, 0, cut, 'audio/webm');
+    const ack = await c.speech.meetings.appendAudio(m.id, 1, file, 'audio/webm');
+    // Every frame of both streams is decoded: nothing of the new stream is swallowed by the cut one.
+    expect(ack.partial!.duration_ms).toBe(Math.round(((partLen + fullLen) * 1000) / 16000));
+  });
+
+  it('still transcribes the final utterance when the trailing chunk is missing or undecodable', async () => {
+    const c = setup();
+    const m = c.speech.meetings.create({ mode: 'online' });
+    // Speech runs to the very end, so the last segment is still open in the VAD at end time.
+    const pcm = concat(silence(0.5), tone(1.5, 440), silence(1.5), tone(1, 880));
+    const step = 16000;
+    let seq = 0;
+    for (let off = 0; off < pcm.length; off += step) {
+      await c.speech.meetings.appendAudio(m.id, seq++, encodeWav(pcm.subarray(off, off + step), 16000), 'audio/wav');
+    }
+    // seq is skipped (never arrives) and the chunk after it is garbage.
+    await c.speech.meetings.appendAudio(m.id, seq + 1, Buffer.from('not audio at all'), 'audio/wav');
+    await c.speech.meetings.end(m.id);
+    expect(texts(c, m.id)).toEqual(['tone 440 hertz.', 'tone 880 hertz.']);
+  });
+
+  it('keeps a chunk whose processing failed for a transient reason, so the retried upload is processed', async () => {
+    let fail = false;
+    const c = setup({
+      engine: { failTranscribe: () => (fail ? new SpeechUnavailableError('could not load the stt model') : null) },
+    });
+    const m = c.speech.meetings.create({ mode: 'online' });
+    const chunks = slices(oggOf(MEETING_PCM), 8);
+    for (let seq = 0; seq < 5; seq++) await c.speech.meetings.appendAudio(m.id, seq, chunks[seq]!, 'audio/ogg');
+    const before = texts(c, m.id);
+    fail = true;
+    let failedSeq = -1;
+    for (let seq = 5; seq < 8 && failedSeq < 0; seq++) {
+      try {
+        await c.speech.meetings.appendAudio(m.id, seq, chunks[seq]!, 'audio/ogg');
+      } catch (err) {
+        expect(err).toMatchObject({ status: 503 });
+        failedSeq = seq;
+      }
+    }
+    expect(failedSeq).toBeGreaterThanOrEqual(5);
+    fail = false;
+    // The client retries the same seq: processed (not acknowledged as a duplicate).
+    const retry = await c.speech.meetings.appendAudio(m.id, failedSeq, chunks[failedSeq]!, 'audio/ogg');
+    expect(retry.partial).toBeDefined();
+    for (let seq = failedSeq + 1; seq < 8; seq++) {
+      await c.speech.meetings.appendAudio(m.id, seq, chunks[seq]!, 'audio/ogg');
+    }
+    await c.speech.meetings.end(m.id);
+    expect(texts(c, m.id)).toEqual(['tone 440 hertz.', 'tone 660 hertz.', 'tone 880 hertz.']);
+    expect(before.length).toBeLessThan(3);
+    const segs = c.speech.meetings.transcript(m.id).segments;
+    expect(segs[2]!.start_ms).toBeGreaterThan(6600);
+  });
+
+  it('does not keep a half-replayed session after a restart when the replay fails', async () => {
+    const h = harness();
+    const agent = new FakeAgent(h.clock);
+    const chunks = slices(oggOf(MEETING_PCM), 8);
+    const a = setup({ h, agent });
+    const m = a.speech.meetings.create({ mode: 'in_person' });
+    for (let seq = 0; seq < 5; seq++) await a.speech.meetings.appendAudio(m.id, seq, chunks[seq]!, 'audio/ogg');
+    await a.speech.close();
+
+    // After the restart the VAD cannot be created once (e.g. the model failed to load).
+    const b = setup({
+      h: restarted(h),
+      agent,
+      engine: { failCreateVad: (i) => (i === 0 ? new Error('vad init failed') : null) },
+    });
+    try {
+      await expect(b.speech.meetings.appendAudio(m.id, 5, chunks[5]!, 'audio/ogg')).rejects.toMatchObject({
+        status: 503,
+      });
+      for (let seq = 5; seq < 8; seq++) await b.speech.meetings.appendAudio(m.id, seq, chunks[seq]!, 'audio/ogg');
+      const r = await b.speech.meetings.end(m.id);
+      expect(texts(b, m.id)).toEqual(['tone 440 hertz.', 'tone 660 hertz.', 'tone 880 hertz.']);
+      const segs = b.speech.meetings.transcript(m.id).segments;
+      // Timestamps after the restart are not shifted (the whole stream was replayed).
+      expect(segs[2]!.start_ms).toBeGreaterThan(6600);
+      const sha = r.meeting.audio_attachment_id!;
+      const dec = createStreamDecoder('ogg');
+      const recorded = dec.push(readFileSync(join(h.tmp, 'blobs', sha.slice(0, 2), sha.slice(2, 4), sha)));
+      dec.close();
+      expect(Math.abs(recorded.length - MEETING_PCM.length)).toBeLessThan(16000 * 0.1);
+    } finally {
+      await b.speech.close();
+      h.cleanup();
+    }
   });
 
   it('retries a failed segment once and skips it if it keeps failing', async () => {
@@ -309,27 +482,124 @@ describe('meetings', () => {
     }
   });
 
-  it('stores no summary when the notes run fails, and retries while it waits for an approval', async () => {
+  it('replaces a notes run that ends without notes, and tells the user after the last attempt', async () => {
+    const c = setup();
+    const m = c.speech.meetings.create({ title: 'Ops review', mode: 'online' });
+    await c.speech.meetings.appendAudio(m.id, 0, oggOf(MEETING_PCM), 'audio/ogg');
+    // The worker run on slot3 is preempted by a Main chat, then lost to an engine restart, then
+    // answers nothing: each is replaced; the fourth outcome would be ok but the limit is 3 runs.
+    const outcomes: { status: RunStatus; finalText: string | null }[] = [
+      { status: 'interrupted', finalText: null },
+      { status: 'fence_lost', finalText: null },
+      { status: 'ok', finalText: '  ' },
+      { status: 'ok', finalText: 'too late' },
+    ];
+    c.agent.outcome = (run) => outcomes[c.agent.runs.indexOf(run)]!;
+    const ended = await c.speech.meetings.end(m.id);
+    expect(ended.summary_run_id).toBe(c.agent.runs[0]!.runId);
+    await c.h.jobs.drain();
+    expect(c.agent.runs.length).toBe(3);
+    expect(c.agent.runs.every((r) => r.trigger === 'worker' && r.threadId === m.thread_id)).toBe(true);
+    expect(c.speech.meetings.get(m.id)?.summary).toBeNull();
+    const failedNodes = c.agent.nodes.filter((n) => n.data?.summary_failed === true);
+    expect(failedNodes.map((n) => n.thread_id).sort()).toEqual([THREAD_IDS.main, m.thread_id].sort());
+    expect(failedNodes[0]!.content).toMatch(/notes for "Ops review" .* could not be generated: .*ask me to summarize/);
+    expect(c.h.jobs.list({ type: MEETING_SUMMARY_JOB, state: 'failed' })).toEqual([]);
+
+    // The startup sweep leaves a meeting that was given up on alone.
+    await c.speech.meetings.sweep();
+    await c.h.jobs.drain();
+    expect(c.agent.runs.length).toBe(3);
+
+    // A preempted run followed by a good one: the notes arrive, announced once in Main.
+    const m2 = c.speech.meetings.create({ title: 'Retro', mode: 'online' });
+    await c.speech.meetings.appendAudio(m2.id, 0, oggOf(MEETING_PCM), 'audio/ogg');
+    c.agent.runs = [];
+    outcomes.splice(
+      0,
+      outcomes.length,
+      { status: 'interrupted', finalText: null },
+      { status: 'ok', finalText: 'Notes.' },
+    );
+    await c.speech.meetings.end(m2.id);
+    await c.h.jobs.drain();
+    expect(c.agent.runs.length).toBe(2);
+    expect(c.speech.meetings.get(m2.id)?.summary).toBe('Notes.');
+    const main = c.agent.nodesIn(THREAD_IDS.main).filter((n) => n.data?.meeting_id === m2.id);
+    expect(main.map((n) => n.content)).toEqual([expect.stringContaining('Notes from "Retro"')]);
+  });
+
+  it('waits for an approval or a long run in fresh jobs, so attempts are not used up', async () => {
+    const c = setup({ deps: { meetings: { transcriptNodeSeconds: 4, maxSummaryWaits: 3 } } });
+    const m = c.speech.meetings.create({ mode: 'online' });
+    await c.speech.meetings.appendAudio(m.id, 0, oggOf(MEETING_PCM), 'audio/ogg');
+    c.agent.outcome = () => ({ status: 'interaction_required', finalText: null });
+    await c.speech.meetings.end(m.id);
+    // An approval left pending overnight: far more checks than any job's maxAttempts.
+    for (let i = 0; i < 20; i++) {
+      await c.h.jobs.drain();
+      await c.h.clock.advanceAsync(10 * 60_000);
+    }
+    expect(c.speech.meetings.get(m.id)?.summary).toBeNull();
+    expect(c.h.jobs.list({ type: MEETING_SUMMARY_JOB, state: 'failed' })).toEqual([]);
+    // Approved; the run then takes longer than one wait, twice.
+    let waits = 0;
+    c.agent.outcome = () => {
+      if (waits++ < 2) throw new Error('waitRun timed out');
+      return { status: 'ok', finalText: 'Approved notes.' };
+    };
+    for (let i = 0; i < 5 && !c.speech.meetings.get(m.id)?.summary; i++) {
+      await c.h.jobs.drain();
+      await c.h.clock.advanceAsync(10 * 60_000);
+    }
+    expect(c.speech.meetings.get(m.id)?.summary).toBe('Approved notes.');
+    expect(c.agent.runs.length).toBe(1);
+
+    // A run that never finishes: given up after maxSummaryWaits, and the user is told.
+    const m2 = c.speech.meetings.create({ mode: 'online' });
+    await c.speech.meetings.appendAudio(m2.id, 0, oggOf(MEETING_PCM), 'audio/ogg');
+    c.agent.outcome = () => {
+      throw new Error('waitRun timed out');
+    };
+    await c.speech.meetings.end(m2.id);
+    for (let i = 0; i < 5; i++) {
+      await c.h.jobs.drain();
+      await c.h.clock.advanceAsync(60_000);
+    }
+    expect(c.agent.nodesIn(THREAD_IDS.main).filter((n) => n.data?.meeting_id === m2.id)).toEqual([
+      expect.objectContaining({ data: { meeting_id: m2.id, summary_failed: true } }),
+    ]);
+  });
+
+  it('re-enqueues the notes job at startup for ended meetings still waiting for notes', async () => {
     const c = setup();
     const m = c.speech.meetings.create({ mode: 'online' });
     await c.speech.meetings.appendAudio(m.id, 0, oggOf(MEETING_PCM), 'audio/ogg');
-    const { summary_run_id } = await c.speech.meetings.end(m.id);
-    c.agent.outcome = () => ({ status: 'interaction_required', finalText: null });
-    await expect(
-      c.speech.meetings.handleSummaryJob(
-        { meeting_id: m.id, run_id: summary_run_id! },
-        { signal: new AbortController().signal },
-      ),
-    ).rejects.toMatchObject({ name: 'RetryAfterError' });
-    c.agent.outcome = () => ({ status: 'error', finalText: null });
-    expect(
-      await c.speech.meetings.handleSummaryJob(
-        { meeting_id: m.id, run_id: summary_run_id! },
-        { signal: new AbortController().signal },
-      ),
-    ).toEqual({ summary: false });
+    await c.speech.meetings.end(m.id);
+    // The job is lost (e.g. exhausted before this fix, or the queue was cleared).
+    for (const j of c.h.jobs.list({ type: MEETING_SUMMARY_JOB, state: 'queued' })) c.h.jobs.cancel(j.id);
+    await c.h.jobs.drain();
     expect(c.speech.meetings.get(m.id)?.summary).toBeNull();
-    expect(c.agent.nodesIn(THREAD_IDS.main)).toEqual([]);
+    await c.speech.meetings.sweep();
+    await c.speech.meetings.sweep(); // idempotent: one job
+    expect(c.h.jobs.list({ type: MEETING_SUMMARY_JOB, state: 'queued' }).length).toBe(1);
+    await c.h.jobs.drain();
+    expect(c.speech.meetings.get(m.id)?.summary).toBe('**Summary**: The launch moves to Friday.');
+    expect(c.agent.runs.length).toBe(1); // the job waited for the existing run
+    expect(
+      await c.speech.meetings.handleSummaryJob({ meeting_id: m.id }, { signal: new AbortController().signal }),
+    ).toEqual({ summary: true, status: 'done' });
+    expect(c.agent.nodesIn(THREAD_IDS.main).length).toBe(1);
+  });
+
+  it('reports in status() whether MP4/AAC uploads can be decoded (ffmpeg)', () => {
+    const none = setup({ deps: { ffmpegPath: '/nonexistent/ffmpeg' } });
+    expect(none.speech.status()).toMatchObject({ mp4: false, missing: [FFMPEG_MISSING] });
+    expect(none.h.logs.some((r) => r.msg === FFMPEG_MISSING)).toBe(true);
+    const custom = setup({ deps: { fallbackDecoder: async () => new Float32Array(0) } });
+    expect(custom.speech.status()).toMatchObject({ mp4: true, missing: [] });
+    const disabled = setup({ deps: { fallbackDecoder: null } });
+    expect(disabled.speech.status()).toMatchObject({ mp4: false, missing: [] });
   });
 
   it('refuses to start a meeting without a speech-to-text model', () => {

@@ -24,11 +24,11 @@ export const isWav = (b: Uint8Array): boolean =>
   b.length >= 12 && ascii(b, 0, 4) === 'RIFF' && ascii(b, 8, 4) === 'WAVE';
 
 /**
- * Decode a RIFF/WAVE file to mono float32 (channels averaged). Supports integer PCM (8/16/24/32-bit),
+ * Read a RIFF/WAVE header: the format and the sample data. Supports integer PCM (8/16/24/32-bit),
  * IEEE float (32/64-bit) and WAVE_FORMAT_EXTENSIBLE with either sub-format. A `data` chunk whose
  * size is 0 or 0xFFFFFFFF (streaming writers) extends to the end of the buffer.
  */
-export function decodeWav(buf: Uint8Array): PcmAudio & { format: WavFormat } {
+export function parseWav(buf: Uint8Array): { format: WavFormat; data: Uint8Array; frames: number } {
   if (!isWav(buf)) throw new AudioDecodeError('not a RIFF/WAVE file');
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let format: WavFormat | null = null;
@@ -67,10 +67,15 @@ export function decodeWav(buf: Uint8Array): PcmAudio & { format: WavFormat } {
   }
   if (!format) throw new AudioDecodeError('WAV file has no fmt chunk');
   if (!data) throw new AudioDecodeError('WAV file has no data chunk');
+  const frames = Math.floor(data.length / ((format.bitsPerSample / 8) * format.channels));
+  return { format, data, frames };
+}
 
+/** Decode a RIFF/WAVE file (see parseWav) to mono float32, channels averaged. */
+export function decodeWav(buf: Uint8Array): PcmAudio & { format: WavFormat } {
+  const { format, data, frames } = parseWav(buf);
   const bytesPerSample = format.bitsPerSample / 8;
   const frameBytes = bytesPerSample * format.channels;
-  const frames = Math.floor(data.length / frameBytes);
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const out = new Float32Array(frames);
   const read = sampleReader(format, dv);

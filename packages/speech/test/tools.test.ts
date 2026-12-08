@@ -82,10 +82,10 @@ describe('meeting tools', () => {
     expect(first.content).toContain('Meeting');
     expect(first.content).toContain('Notes:\n**Summary**');
     expect(first.content).toContain('[0:00] Point number 1 was discussed');
-    const data = first.data as { segments: unknown[]; next_from_ms: number | null };
+    const data = first.data as { segments: unknown[]; next_from_segment: number | null };
     expect(data.segments.length).toBeLessThan(12);
-    expect(data.next_from_ms).not.toBeNull();
-    expect(first.content).toContain(`from_ms=${data.next_from_ms}`);
+    expect(data.next_from_segment).toBe(data.segments.length);
+    expect(first.content).toContain(`from_segment=${data.next_from_segment}`);
     expect(first.citations).toEqual([
       { owner_type: 'meeting', owner_id: m.id, thread_id: m.thread_id, title: 'Planning', occurred_at: m.started_at },
     ]);
@@ -94,16 +94,51 @@ describe('meeting tools', () => {
     const seen: string[] = [];
     let from: number | null = 0;
     for (let i = 0; i < 20 && from !== null; i++) {
-      const page = await c.read.execute({ meeting_id: m.id, from_ms: from, max_chars: 400 }, toolCtx);
-      const d = page.data as { segments: { text: string }[]; next_from_ms: number | null };
+      const page = await c.read.execute({ meeting_id: m.id, from_segment: from, max_chars: 400 }, toolCtx);
+      const d = page.data as { segments: { text: string }[]; next_from_segment: number | null };
       seen.push(...d.segments.map((s) => s.text));
-      from = d.next_from_ms;
+      from = d.next_from_segment;
     }
     expect(seen.length).toBe(12);
     expect(new Set(seen).size).toBe(12);
 
+    // from_ms reads from a point in time: the segments overlapping it onwards, without the notes.
+    const segs = c.speech.meetings.transcript(m.id).segments;
+    const late = await c.read.execute({ meeting_id: m.id, from_ms: segs[10]!.start_ms + 1 }, toolCtx);
+    expect((late.data as { segments: { text: string }[] }).segments.map((s) => s.text)).toEqual(
+      segs.slice(10).map((s) => s.text),
+    );
+    expect(late.content).not.toContain('Notes:');
+
     const missing = await c.read.execute({ meeting_id: 'nope' }, toolCtx);
     expect(missing.isError).toBe(true);
     expect((await c.read.execute({}, toolCtx)).isError).toBe(true);
+  });
+
+  it('meeting_read pages through segments that touch end to start, one long segment per page', async () => {
+    const c = setup();
+    const m = c.speech.meetings.create({ title: 'Touching', mode: 'in_person' });
+    // Padded VAD segments and TDT tokens touch: each segment ends exactly where the next starts.
+    const insert = c.h.db.prepare(
+      'INSERT INTO meeting_segments(meeting_id, idx, start_ms, end_ms, text, speaker, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    const texts: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const text = `Segment ${i}: ${'a long stretch of uninterrupted speech '.repeat(8).trim()}.`;
+      texts.push(text);
+      insert.run(m.id, i, i * 30_000, (i + 1) * 30_000, text, null, c.h.clock.now());
+    }
+    const seen: string[] = [];
+    let from: number | null = 0;
+    let calls = 0;
+    for (; calls < 20 && from !== null; calls++) {
+      const page = await c.read.execute({ meeting_id: m.id, from_segment: from, max_chars: 200 }, toolCtx);
+      const d = page.data as { segments: { text: string }[]; next_from_segment: number | null };
+      expect(d.segments.length).toBe(1);
+      seen.push(...d.segments.map((s) => s.text));
+      from = d.next_from_segment;
+    }
+    expect(calls).toBe(6);
+    expect(seen).toEqual(texts);
   });
 });

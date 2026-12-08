@@ -179,14 +179,59 @@ function blockFrames(block: Uint8Array, track: number): Uint8Array[] {
   return frames;
 }
 
+/** A demuxed audio frame and the track header it belongs to. */
+export interface WebmFrame {
+  track: WebmAudioTrack;
+  data: Uint8Array;
+}
+
+/** Index of the next Cluster or EBML header ID at or after `from` (-1 when none). */
+function findResyncPoint(b: Uint8Array, from: number): number {
+  for (let i = from; i + 3 < b.length; i++) {
+    const b0 = b[i]!;
+    if (b0 === 0x1f && b[i + 1] === 0x43 && b[i + 2] === 0xb6 && b[i + 3] === 0x75) return i; // Cluster
+    if (b0 === 0x1a && b[i + 1] === 0x45 && b[i + 2] === 0xdf && b[i + 3] === 0xa3) return i; // EBML
+  }
+  return -1;
+}
+
 export class WebmDemuxer {
   private buf = new Uint8Array(0);
   /** Bytes of the current element still to skip. */
   private skip = 0;
+  /** After a discontinuity: discard bytes until the next Cluster or EBML header. */
+  private seeking = false;
+  /** The current stream's audio track (null until its Tracks element, and after a new EBML header). */
   track: WebmAudioTrack | null = null;
+  /** Blocks dropped because no track header had been seen for them. */
+  orphanBlocks = 0;
+
+  /**
+   * The next bytes start a new stream (a restarted recorder): drop any partly read element. The
+   * stream's own EBML header and Tracks then replace the track.
+   */
+  restart(): void {
+    this.buf = new Uint8Array(0);
+    this.skip = 0;
+    this.seeking = false;
+  }
+
+  /**
+   * The next bytes are not contiguous with the previous ones (a lost or corrupt chunk): drop any
+   * partly read element and resume at the next Cluster (or new stream header). The track is kept.
+   */
+  resync(): void {
+    this.restart();
+    this.seeking = true;
+  }
 
   /** Push bytes; returns the audio frames completed so far (copies, in stream order). */
   push(bytes: Uint8Array): Uint8Array[] {
+    return this.pushFrames(bytes).map((f) => f.data);
+  }
+
+  /** Like push, with each frame's track (it changes when a new stream starts mid-way). */
+  pushFrames(bytes: Uint8Array): WebmFrame[] {
     let input = bytes;
     if (this.skip > 0) {
       const n = Math.min(this.skip, input.length);
@@ -199,7 +244,17 @@ export class WebmDemuxer {
       merged.set(input, this.buf.length);
       this.buf = merged;
     }
-    const frames: Uint8Array[] = [];
+    const frames: WebmFrame[] = [];
+    if (this.seeking) {
+      const at = findResyncPoint(this.buf, 0);
+      if (at < 0) {
+        // Keep the last 3 bytes: they may start an ID.
+        this.buf = this.buf.slice(Math.max(0, this.buf.length - 3));
+        return frames;
+      }
+      this.buf = this.buf.slice(at);
+      this.seeking = false;
+    }
     let off = 0;
     while (off < this.buf.length) {
       const id = readVint(this.buf, off, true);
@@ -212,6 +267,7 @@ export class WebmDemuxer {
         continue;
       }
       if (size.unknown) throw new AudioDecodeError(`unsupported unknown-size WebM element 0x${id.value.toString(16)}`);
+      if (id.value === ID.EBML) this.track = null; // a new stream follows (concatenated or restarted recording)
       if (READ.has(id.value)) {
         if (size.value > MAX_ELEMENT) throw new AudioDecodeError('WebM element too large');
         if (off + headerLen + size.value > this.buf.length) break;
@@ -220,7 +276,10 @@ export class WebmDemuxer {
           const t = parseTracks(body);
           if (t && !this.track) this.track = t;
         } else if (this.track) {
-          for (const f of blockFrames(body, this.track.number)) frames.push(f.slice());
+          const track = this.track;
+          for (const f of blockFrames(body, track.number)) frames.push({ track, data: f.slice() });
+        } else {
+          this.orphanBlocks++;
         }
         off += headerLen + size.value;
         continue;

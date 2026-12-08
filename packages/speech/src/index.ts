@@ -11,7 +11,13 @@ import {
   type TtsRequest,
 } from '@opentruffle/shared';
 import type { Hono } from 'hono';
-import { DEFAULT_MAX_DECODE_SECONDS, decodeAudio, type FallbackDecoder, ffmpegDecoder } from './audio/decode.js';
+import {
+  DEFAULT_MAX_DECODE_SECONDS,
+  decodeAudio,
+  type FallbackDecoder,
+  ffmpegDecoder,
+  findFfmpeg,
+} from './audio/decode.js';
 import { SpeechUnavailableError } from './audio/errors.js';
 import { createWorkerEngine, type SpeechEngine } from './engine.js';
 import { createSpeechHttp } from './http.js';
@@ -84,9 +90,18 @@ export interface SpeechStatus {
   /** `ten-vad` when the model is installed, else the energy fallback. */
   vad: 'ten-vad' | 'energy';
   tts: boolean;
-  /** Missing model files, for `ot doctor` / system status. */
+  /**
+   * MP4/AAC uploads (Safari and iOS record dictation only as `audio/mp4`) can be decoded: they go
+   * through ffmpeg, which must be on PATH (or `ffmpegPath`).
+   */
+  mp4: boolean;
+  /** Missing model files and tools, for `ot doctor` / system status. */
   missing: string[];
 }
+
+/** status().missing entry when the default ffmpeg fallback has no binary. */
+export const FFMPEG_MISSING =
+  'ffmpeg not found: MP4/AAC audio (Safari/iOS dictation and voice input) cannot be decoded; install the ffmpeg package';
 
 export interface SpeechModule extends SpeechApi {
   status(): SpeechStatus;
@@ -134,6 +149,11 @@ export function createSpeech(deps: SpeechModuleDeps): SpeechModule {
     deps.fallbackDecoder === undefined
       ? ffmpegDecoder(deps.ffmpegPath ? { path: deps.ffmpegPath } : {})
       : deps.fallbackDecoder;
+  /** Whether MP4/AAC can be decoded (probed on each call, so installing ffmpeg needs no restart). */
+  const mp4Decodable = (): boolean =>
+    deps.fallbackDecoder === undefined ? findFfmpeg(deps.ffmpegPath ?? 'ffmpeg') !== null : fallback !== null;
+  const usesFfmpeg = deps.fallbackDecoder === undefined;
+  if (usesFfmpeg && !mp4Decodable()) log.warn(FFMPEG_MISSING);
   const blobsDir = deps.blobsDir === undefined ? join(deps.config.data_dir, DATA_SUBDIRS.blobs) : deps.blobsDir;
   const meetings = new MeetingManager({
     db: deps.db,
@@ -178,7 +198,14 @@ export function createSpeech(deps: SpeechModuleDeps): SpeechModule {
   const mod: SpeechModule = {
     status() {
       const a = engine.available();
-      return { stt: a.stt, vad: a.vad ? 'ten-vad' : 'energy', tts: a.tts, missing: deps.engine ? [] : models.missing };
+      const mp4 = mp4Decodable();
+      return {
+        stt: a.stt,
+        vad: a.vad ? 'ten-vad' : 'energy',
+        tts: a.tts,
+        mp4,
+        missing: [...(deps.engine ? [] : models.missing), ...(usesFfmpeg && !mp4 ? [FFMPEG_MISSING] : [])],
+      };
     },
     transcribe: (audio, mime) => transcribeUpload(audio, mime),
     transcribeUpload,

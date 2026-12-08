@@ -171,9 +171,11 @@ describe('speech routes', () => {
 
     expect((await post(app, `/meetings/${meeting.id}/audio`, wav(SPEECH))).status).toBe(400);
     expect((await post(app, `/meetings/${meeting.id}/audio?seq=-1`, wav(SPEECH))).status).toBe(400);
-    const gap = await post(app, `/meetings/${meeting.id}/audio?seq=99`, wav(SPEECH));
-    expect(gap.status).toBe(409);
-    expect(await gap.json()).toMatchObject({ error: { code: 'seq_gap' } });
+    // Far ahead of the out-of-order window: accepted, and the chunks in between are given up on
+    // instead of stalling the meeting with 409s.
+    const ahead = await post(app, `/meetings/${meeting.id}/audio?seq=40`, wav(SPEECH));
+    expect(ahead.status).toBe(200);
+    expect(MeetingAudioAck.parse(await ahead.json()).seq).toBe(40);
     const mp4 = await post(app, `/meetings/${meeting.id}/audio?seq=2`, {
       body: new Uint8Array(10),
       headers: { 'content-type': 'audio/mp4' },

@@ -3,15 +3,18 @@ import { describe, expect, it } from 'vitest';
 import { dominantFrequency } from '../src/fake.js';
 import {
   AudioDecodeError,
+  type AudioStreamDecoder,
   AudioTooLongError,
   buildOpusHead,
   concatFloat,
   createStreamDecoder,
   decodeAudio,
+  decodeBounded,
   decodeWav,
   detectContainer,
   encodeWav,
   ffmpegDecoder,
+  findFfmpeg,
   OggDemuxer,
   OggMuxer,
   OggOpusEncoder,
@@ -263,6 +266,57 @@ describe('Opus', () => {
   });
 });
 
+describe('Ogg Opus streams over time', () => {
+  const oggOf = (pcm: Float32Array) => {
+    // Short pages, as a recorder streaming in timeslices writes them.
+    const enc = new OggOpusEncoder({ sampleRate: 16000, bitrate: 24000, packetsPerPage: 10 });
+    enc.push(pcm);
+    return enc.finish();
+  };
+
+  it('follows chained streams (a restarted recorder appends a new logical stream)', () => {
+    const a = oggOf(tone(1, 440));
+    const b = oggOf(tone(2, 880));
+    const d = createStreamDecoder('ogg');
+    const out = concatFloat(slices(Buffer.concat([a, b]), 11).map((x) => d.push(x)));
+    d.close();
+    expect(Math.abs(out.length - 3 * 16000)).toBeLessThan(16000 * 0.05);
+    expect(Math.round(dominantFrequency(out.subarray(2 * 16000)) / 10) * 10).toBe(880);
+  });
+
+  it('starts over at a chunk that begins a new stream after a truncated one', () => {
+    const a = oggOf(tone(2, 440));
+    const b = oggOf(tone(1, 880));
+    const d = createStreamDecoder('ogg');
+    const first = d.push(a.subarray(0, a.length - 700)); // cut mid-page
+    const second = d.push(b, { boundary: true });
+    d.close();
+    expect(first.length).toBeGreaterThan(16000);
+    expect(Math.abs(second.length - 16000)).toBeLessThan(16000 * 0.05);
+  });
+
+  it('resyncs at the next page after a lost chunk, keeping the stream header', () => {
+    const bytes = oggOf(concat(tone(1, 440), tone(1, 660), tone(1, 880)));
+    const parts = slices(bytes, 6);
+    const d = createStreamDecoder('ogg');
+    const before = concatFloat(parts.slice(0, 2).map((p) => d.push(p)));
+    d.resync(); // part 2 never arrived
+    const after = concatFloat(parts.slice(3).map((p) => d.push(p)));
+    d.close();
+    expect(before.length).toBeGreaterThan(0);
+    expect(after.length / 16000).toBeGreaterThan(1);
+    expect(Math.round(dominantFrequency(after.subarray(after.length - 8000)) / 10) * 10).toBe(880);
+  });
+
+  it('reports audio that arrives before any stream header as undecodable', () => {
+    const bytes = oggOf(tone(1, 440));
+    const pages = new OggDemuxer().push(bytes);
+    expect(pages.length).toBeGreaterThan(2);
+    const d = createStreamDecoder('ogg');
+    expect(() => d.push(bytes.subarray(bytes.length - 2000))).toThrow(AudioDecodeError);
+  });
+});
+
 /** Minimal EBML writer for hand-built WebM files. */
 function el(id: number, body: Uint8Array | number[], unknownSize = false): Buffer {
   const idBytes: number[] = [];
@@ -364,6 +418,53 @@ describe('WebM', () => {
     expect(pcm.length).toBeGreaterThan(0);
   });
 
+  it('starts a new track at a new EBML header (concatenated or restarted recordings)', () => {
+    const file = fixture('meeting.webm');
+    const one = createStreamDecoder('webm');
+    const n = one.push(file).length;
+    one.close();
+    const d = createStreamDecoder('webm');
+    const both = concatFloat(slices(Buffer.concat([file, file]), 9).map((x) => d.push(x)));
+    d.close();
+    expect(both.length).toBe(2 * n);
+    // After a cut mid-element, a chunk starting a new stream is not swallowed by the old element.
+    const cut = file.subarray(0, Math.floor(file.length * 0.6));
+    const part = createStreamDecoder('webm');
+    const partLen = part.push(cut).length;
+    part.close();
+    const r = createStreamDecoder('webm');
+    const total = r.push(cut).length + r.push(file, { boundary: true }).length;
+    r.close();
+    expect(total).toBe(partLen + n);
+  });
+
+  it('resyncs at the next Cluster after a lost chunk, keeping the track', () => {
+    const file = fixture('meeting.webm');
+    const whole = createStreamDecoder('webm');
+    const n = whole.push(file).length;
+    whole.close();
+    const parts = slices(file, 8);
+    const d = createStreamDecoder('webm');
+    let out = 0;
+    for (const [i, p] of parts.entries()) {
+      if (i === 3) {
+        d.resync(); // part 3 lost
+        continue;
+      }
+      out += d.push(p).length;
+    }
+    d.close();
+    expect(out).toBeLessThan(n);
+    expect(out).toBeGreaterThan(n * 0.6);
+  });
+
+  it('reports blocks without a track header instead of dropping them silently', () => {
+    const file = fixture('meeting.webm');
+    const cluster = file.indexOf(Buffer.from([0x1f, 0x43, 0xb6, 0x75]), 1000);
+    expect(cluster).toBeGreaterThan(0);
+    expect(() => createStreamDecoder('webm').push(file.subarray(cluster))).toThrow(AudioDecodeError);
+  });
+
   it('rejects non-Opus WebM natively', () => {
     const tracks = el(
       0x1654ae6b,
@@ -409,6 +510,47 @@ describe('decodeAudio', () => {
     const wav = encodeWav(tone(3, 200), 16000);
     await expect(decodeAudio(wav, 'audio/wav', { maxSeconds: 2 })).rejects.toThrow(AudioTooLongError);
     await expect(decodeAudio(new Uint8Array(0), 'audio/wav')).rejects.toThrow(AudioDecodeError);
+  });
+
+  it('stops decoding compressed audio as soon as it exceeds the limit (no unbounded expansion)', async () => {
+    // 2 min of near-silence at a low bitrate: a few KB that expand to ~7.7 MB of float samples.
+    const enc = new OggOpusEncoder({ sampleRate: 16000, bitrate: 6000 });
+    enc.push(silence(120));
+    const ogg = enc.finish();
+    const counted = (d: AudioStreamDecoder) => {
+      let produced = 0;
+      const push = d.push.bind(d);
+      d.push = (b, o) => {
+        const pcm = push(b, o);
+        produced += pcm.length;
+        return pcm;
+      };
+      return { d, produced: () => produced };
+    };
+    const c = counted(createStreamDecoder('ogg'));
+    expect(() => decodeBounded(c.d, ogg, 5 * 16000)).toThrow(AudioTooLongError);
+    expect(c.produced()).toBeLessThan(60 * 16000);
+    c.d.close();
+    await expect(decodeAudio(ogg, 'audio/ogg', { maxSeconds: 5 })).rejects.toThrow(/longer than 5 s/);
+    expect((await decodeAudio(ogg, 'audio/ogg', { maxSeconds: 200 })).length).toBeGreaterThan(119 * 16000);
+
+    // WAV: the header's duration is checked before any sample is decoded.
+    const lowRate = encodeWav(tone(10, 200, 0.3, 8000), 8000);
+    const w = counted(createStreamDecoder('wav'));
+    let pushed = false;
+    const push = w.d.push;
+    w.d.push = (b, o) => {
+      pushed = true;
+      return push(b, o);
+    };
+    expect(() => decodeBounded(w.d, lowRate, 5 * 16000)).toThrow(AudioTooLongError);
+    expect(pushed).toBe(false);
+  });
+
+  it('finds ffmpeg on PATH or at an explicit path', () => {
+    expect(findFfmpeg('/nonexistent/ffmpeg-binary')).toBeNull();
+    expect(findFfmpeg('ffmpeg', '/nonexistent-dir')).toBeNull();
+    if (hasFfmpeg) expect(findFfmpeg()).toMatch(/ffmpeg$/);
   });
 
   it.skipIf(!hasFfmpeg)('decodes through a real ffmpeg (MP4/AAC)', async () => {

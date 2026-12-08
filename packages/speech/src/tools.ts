@@ -22,7 +22,13 @@ export const SPEECH_TOOL_ARGS = {
       .int()
       .nonnegative()
       .optional()
-      .describe('Start of the transcript window, in ms from the start of the meeting'),
+      .describe('Read from this time on (ms from the start of the meeting): segments ending at or after it'),
+    from_segment: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe("Continue a long transcript: the previous result's next_from_segment"),
     max_chars: z.number().int().min(200).max(60_000).optional(),
   }),
 } as const;
@@ -65,8 +71,8 @@ export function meetingReadTool(meetings: MeetingManager): Tool {
   return {
     name: 'meeting_read',
     description:
-      "Read a meeting's notes and timestamped transcript. Long transcripts are paged: pass from_ms from the " +
-      "previous result's `next_from_ms` to continue.",
+      "Read a meeting's notes and timestamped transcript. Long transcripts are paged: pass from_segment from " +
+      "the previous result's `next_from_segment` to continue. from_ms starts the transcript at a point in time.",
     inputSchema: z.toJSONSchema(Args, { io: 'input' }) as Record<string, unknown>,
     annotations: { readOnlyHint: true, destructiveHint: false },
     async execute(args) {
@@ -75,12 +81,18 @@ export function meetingReadTool(meetings: MeetingManager): Tool {
       const a = parsed.data;
       const m = meetings.get(a.meeting_id);
       if (!m) return { content: `No meeting with id ${a.meeting_id}.`, isError: true };
-      const all = meetings.transcript(m.id, { fromMs: a.from_ms ?? 0 }).segments;
+      // Pages continue by segment index: adjacent segments often touch, so a time cursor would
+      // return the last segment of the previous page again (and never advance past a long one).
+      const all = meetings.segments(m.id, {
+        ...(a.from_segment !== undefined ? { fromIdx: a.from_segment } : {}),
+        ...(a.from_ms !== undefined ? { fromMs: a.from_ms } : {}),
+      });
+      const continuing = !!a.from_ms || !!a.from_segment;
       const budget = a.max_chars ?? DEFAULT_READ_CHARS;
       const header = [
         `Meeting ${m.id}: ${m.title ?? 'Untitled meeting'} (${m.mode.replace('_', '-')})`,
         `Started ${iso(m.started_at)}; ${m.ended_at !== null ? `ended ${iso(m.ended_at)}` : 'still in progress'}.`,
-        m.summary && !a.from_ms ? `\nNotes:\n${m.summary}` : '',
+        m.summary && !continuing ? `\nNotes:\n${m.summary}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -92,14 +104,15 @@ export function meetingReadTool(meetings: MeetingManager): Tool {
         shown.push(s);
         used += len;
       }
-      const more = shown.length < all.length ? all[shown.length]!.start_ms : null;
+      const more = shown.length < all.length ? all[shown.length]!.idx : null;
+      const from = continuing && shown.length ? shown[0]!.start_ms : 0;
       const body = shown.length
-        ? `\nTranscript${a.from_ms ? ` from ${clockTime(a.from_ms)}` : ''}:\n${formatTranscript(shown)}`
+        ? `\nTranscript${from ? ` from ${clockTime(from)}` : ''}:\n${formatTranscript(shown)}`
         : '\nNo transcript.';
-      const tail = more !== null ? `\n[transcript continues; call again with from_ms=${more}]` : '';
+      const tail = more !== null ? `\n[transcript continues; call again with from_segment=${more}]` : '';
       return {
         content: `${header}${body}${tail}`,
-        data: { meeting: m, segments: shown, next_from_ms: more },
+        data: { meeting: m, segments: shown.map(({ idx: _idx, ...seg }) => seg), next_from_segment: more },
         citations: [
           {
             owner_type: 'meeting',

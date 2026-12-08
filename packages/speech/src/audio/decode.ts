@@ -1,13 +1,14 @@
 import { execFile } from 'node:child_process';
+import { accessSync, constants, statSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { AudioDecodeError, AudioTooLongError, UnsupportedAudioError } from './errors.js';
 import { isOgg, OggDemuxer } from './ogg.js';
 import { isOpusHead, isOpusTags, OpusStreamDecoder, opusHeadFromTrack, parseOpusHead } from './opus.js';
 import { concatFloat, StreamResampler } from './resample.js';
-import { decodeWav, isWav } from './wav.js';
-import { isWebm, WebmDemuxer } from './webm.js';
+import { decodeWav, isWav, parseWav } from './wav.js';
+import { isWebm, type WebmAudioTrack, WebmDemuxer } from './webm.js';
 
 /** Every decoder in this module produces mono float32 at this rate. */
 export const DECODE_RATE = 16_000;
@@ -67,17 +68,36 @@ export function detectContainer(b: Uint8Array, mime?: string | null): Container 
   return sniffContainer(b) ?? containerFromMime(mime);
 }
 
+/** Options for one push into an AudioStreamDecoder. */
+export interface PushOptions {
+  /**
+   * The bytes start an upload chunk. A chunk that begins with a new stream header (the client
+   * restarted its recorder) then starts a new stream even if the previous one was cut mid-element.
+   */
+  boundary?: boolean;
+}
+
 /** Incremental decoder for one continuous upload (a meeting's chunks). Output: 16 kHz mono. */
 export interface AudioStreamDecoder {
   readonly container: StreamContainer;
   /** Decode the next bytes of the stream. */
-  push(bytes: Uint8Array): Float32Array;
+  push(bytes: Uint8Array, o?: PushOptions): Float32Array;
+  /**
+   * The next bytes do not follow the previous ones (a lost or undecodable chunk): drop partly read
+   * data and resume at the next point the container allows (Ogg page, WebM Cluster). Stream
+   * headers already seen are kept.
+   */
+  resync(): void;
   /** Drain buffered samples at the end of the stream. */
   finish(): Float32Array;
   close(): void;
 }
 
-/** An Ogg Opus stream (one logical Opus stream; others are ignored). */
+/**
+ * An Ogg Opus stream. Chained streams (RFC 7845 §3: a new logical stream starting with its own
+ * OpusHead after the previous one, as a restarted recorder produces) are followed; pages of other,
+ * non-Opus logical streams are ignored.
+ */
 class OggOpusStreamDecoder implements AudioStreamDecoder {
   readonly container = 'ogg' as const;
   private readonly demux = new OggDemuxer();
@@ -87,22 +107,21 @@ class OggOpusStreamDecoder implements AudioStreamDecoder {
   /** Saw a non-Opus logical stream. */
   private foreign = false;
 
-  push(bytes: Uint8Array): Float32Array {
+  push(bytes: Uint8Array, o: PushOptions = {}): Float32Array {
+    // A chunk that starts with a beginning-of-stream page: whatever was buffered was cut short.
+    if (o.boundary && this.serial !== null && isOgg(bytes) && bytes.length > 5 && bytes[5]! & 0x02) {
+      this.demux.reset();
+    }
     const out: Float32Array[] = [];
     for (const p of this.demux.push(bytes)) {
-      if (this.serial === null) {
-        if (!isOpusHead(p.data)) {
-          // Another stream's header (all BOS pages come first); data before any Opus header means none.
-          if (p.bos) {
-            this.foreign = true;
-            continue;
-          }
-          throw new UnsupportedAudioError(NOT_OPUS);
-        }
-        this.serial = p.serial;
-        this.decoder = new OpusStreamDecoder(parseOpusHead(p.data), DECODE_RATE);
-        this.headersSeen = 1;
+      if (p.bos) {
+        if (isOpusHead(p.data)) this.startStream(p.serial, p.data);
+        else if (this.serial === null) this.foreign = true; // another stream's header: ignored
         continue;
+      }
+      if (this.serial === null) {
+        if (this.foreign) throw new UnsupportedAudioError(NOT_OPUS);
+        throw new AudioDecodeError('Ogg audio arrived before its Opus header');
       }
       if (p.serial !== this.serial) continue;
       if (this.headersSeen === 1 && isOpusTags(p.data)) {
@@ -112,6 +131,18 @@ class OggOpusStreamDecoder implements AudioStreamDecoder {
       out.push(this.decoder!.decode(p.data));
     }
     return concatFloat(out);
+  }
+
+  private startStream(serial: number, head: Uint8Array): void {
+    const decoder = new OpusStreamDecoder(parseOpusHead(head), DECODE_RATE);
+    this.decoder?.close();
+    this.decoder = decoder;
+    this.serial = serial;
+    this.headersSeen = 1;
+  }
+
+  resync(): void {
+    this.demux.reset();
   }
 
   finish(): Float32Array {
@@ -127,28 +158,52 @@ class OggOpusStreamDecoder implements AudioStreamDecoder {
 
 const NOT_OPUS = 'Ogg stream is not Opus (only Ogg Opus is decoded natively)';
 
-/** A WebM stream with an Opus audio track (MediaRecorder `audio/webm;codecs=opus`). */
+/**
+ * A WebM stream with an Opus audio track (MediaRecorder `audio/webm;codecs=opus`). A new EBML
+ * header (a restarted recorder) starts a new stream with its own track and decoder.
+ */
 class WebmOpusStreamDecoder implements AudioStreamDecoder {
   readonly container = 'webm' as const;
   private readonly demux = new WebmDemuxer();
   private decoder: OpusStreamDecoder | null = null;
+  /** The track `decoder` was created for. */
+  private decoderTrack: WebmAudioTrack | null = null;
 
-  push(bytes: Uint8Array): Float32Array {
-    const frames = this.demux.push(bytes);
-    const track = this.demux.track;
-    if (track && !this.decoder) {
-      if (track.codecId !== 'A_OPUS') {
-        throw new UnsupportedAudioError(`WebM codec ${track.codecId || 'unknown'} is not decoded natively (only Opus)`);
-      }
-      const head =
-        track.codecPrivate && isOpusHead(track.codecPrivate)
-          ? parseOpusHead(track.codecPrivate)
-          : opusHeadFromTrack(track.channels, track.codecDelayNs);
-      this.decoder = new OpusStreamDecoder(head, DECODE_RATE);
+  push(bytes: Uint8Array, o: PushOptions = {}): Float32Array {
+    if (o.boundary && isWebm(bytes)) this.demux.restart();
+    const out: Float32Array[] = [];
+    for (const f of this.demux.pushFrames(bytes)) {
+      if (f.track !== this.decoderTrack) this.openTrack(f.track);
+      out.push(this.decoder!.decode(f.data));
     }
-    if (!frames.length) return new Float32Array(0);
-    if (!this.decoder) throw new AudioDecodeError('WebM audio arrived before its track header');
-    return concatFloat(frames.map((f) => this.decoder!.decode(f)));
+    // Validate a new track's codec as soon as its header is read.
+    const track = this.demux.track;
+    if (track && track !== this.decoderTrack) this.openTrack(track);
+    if (this.demux.orphanBlocks) {
+      this.demux.orphanBlocks = 0;
+      if (!out.length) {
+        throw new AudioDecodeError('WebM audio arrived without its track header (the recorder must be restarted)');
+      }
+    }
+    return concatFloat(out);
+  }
+
+  private openTrack(track: WebmAudioTrack): void {
+    if (track.codecId !== 'A_OPUS') {
+      throw new UnsupportedAudioError(`WebM codec ${track.codecId || 'unknown'} is not decoded natively (only Opus)`);
+    }
+    const head =
+      track.codecPrivate && isOpusHead(track.codecPrivate)
+        ? parseOpusHead(track.codecPrivate)
+        : opusHeadFromTrack(track.channels, track.codecDelayNs);
+    const decoder = new OpusStreamDecoder(head, DECODE_RATE);
+    this.decoder?.close();
+    this.decoder = decoder;
+    this.decoderTrack = track;
+  }
+
+  resync(): void {
+    this.demux.resync();
   }
 
   finish(): Float32Array {
@@ -184,6 +239,10 @@ class WavChunkStreamDecoder implements AudioStreamDecoder {
     return concatFloat(parts);
   }
 
+  resync(): void {
+    // Every chunk is a complete file: nothing carries over.
+  }
+
   finish(): Float32Array {
     const tail = this.resampler?.flush() ?? new Float32Array(0);
     this.resampler = null;
@@ -204,6 +263,42 @@ export function createStreamDecoder(container: StreamContainer): AudioStreamDeco
     case 'wav':
       return new WavChunkStreamDecoder();
   }
+}
+
+/** Bytes per push in decodeBounded: small enough that one slice cannot decode to much audio. */
+const BOUNDED_SLICE = 16 * 1024;
+
+const describeLimit = (seconds: number): string =>
+  seconds >= 120 ? `${Math.round(seconds / 60)} min` : `${Math.round(seconds)} s`;
+
+/**
+ * Push `bytes` into `d`, throwing AudioTooLongError as soon as the decoded audio exceeds
+ * `maxSamples` (16 kHz), so a small, highly compressed upload cannot expand into gigabytes. WAV
+ * duration is checked from the header before decoding; compressed streams are pushed in slices.
+ */
+export function decodeBounded(
+  d: AudioStreamDecoder,
+  bytes: Uint8Array,
+  maxSamples: number,
+  o: PushOptions = {},
+): Float32Array {
+  const tooLong = () => new AudioTooLongError(`audio is longer than ${describeLimit(maxSamples / DECODE_RATE)}`);
+  if (d.container === 'wav') {
+    if (bytes.length) {
+      const { format, frames } = parseWav(bytes);
+      if ((frames * DECODE_RATE) / format.sampleRate > maxSamples + 1) throw tooLong();
+    }
+    return d.push(bytes, o);
+  }
+  const parts: Float32Array[] = [];
+  let n = 0;
+  for (let off = 0; off < bytes.length; off += BOUNDED_SLICE) {
+    const pcm = d.push(bytes.subarray(off, off + BOUNDED_SLICE), off === 0 ? o : {});
+    n += pcm.length;
+    if (n > maxSamples) throw tooLong();
+    parts.push(pcm);
+  }
+  return concatFloat(parts);
 }
 
 /** Decodes audio the native decoders cannot (AAC in MP4, MP3, FLAC, Vorbis, ...) to 16 kHz mono. */
@@ -229,6 +324,7 @@ export async function decodeAudio(
 ): Promise<Float32Array> {
   if (!bytes.length) throw new AudioDecodeError('empty audio body');
   const maxSeconds = o.maxSeconds ?? DEFAULT_MAX_DECODE_SECONDS;
+  const maxSamples = maxSeconds * DECODE_RATE;
   const container = detectContainer(bytes, mime);
   const fallback = async (why: string): Promise<Float32Array> => {
     if (!o.fallback) throw new UnsupportedAudioError(`${why}; install ffmpeg to decode it`);
@@ -238,7 +334,7 @@ export async function decodeAudio(
   if (container === 'wav' || container === 'ogg' || container === 'webm') {
     const d = createStreamDecoder(container);
     try {
-      samples = concatFloat([d.push(bytes), d.finish()]);
+      samples = concatFloat([decodeBounded(d, bytes, maxSamples), d.finish()]);
     } catch (err) {
       if (err instanceof UnsupportedAudioError) samples = await fallback(err.message);
       else throw err;
@@ -250,10 +346,29 @@ export async function decodeAudio(
   } else {
     samples = await fallback(`${baseMime(mime) || container} is not decoded natively`);
   }
-  if (samples.length > maxSeconds * DECODE_RATE) {
-    throw new AudioTooLongError(`audio is longer than ${Math.round(maxSeconds / 60)} min`);
+  if (samples.length > maxSamples) {
+    throw new AudioTooLongError(`audio is longer than ${describeLimit(maxSeconds)}`);
   }
   return samples;
+}
+
+/** The ffmpeg binary that `ffmpegDecoder` would run (an absolute path, or the first match on PATH); null when absent. */
+export function findFfmpeg(bin = 'ffmpeg', path = process.env.PATH ?? ''): string | null {
+  const executable = (file: string): boolean => {
+    try {
+      accessSync(file, constants.X_OK);
+      return statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (bin.includes('/')) return executable(bin) ? bin : null;
+  for (const dir of path.split(delimiter)) {
+    if (!dir) continue;
+    const file = join(dir, bin);
+    if (executable(file)) return file;
+  }
+  return null;
 }
 
 export interface FfmpegOptions {

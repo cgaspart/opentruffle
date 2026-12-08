@@ -17,6 +17,8 @@ export interface FakeSpeechEngineOptions {
   voiceMap?: Record<string, number> | null;
   /** Make a transcribe call fail (return an Error to throw). */
   failTranscribe?: (index: number) => Error | null;
+  /** Make a createVad call fail (`index` counts createVad calls from 0). */
+  failCreateVad?: (index: number) => Error | null;
   /** RMS threshold of the energy VAD (default 0.01). */
   vadRms?: number;
 }
@@ -86,7 +88,9 @@ export function createFakeSpeechEngine(o: FakeSpeechEngineOptions = {}): FakeSpe
     },
     async createVad(params?: Partial<SherpaVadParams>) {
       live();
+      const err = o.failCreateVad?.(calls.vads);
       calls.vads++;
+      if (err) throw err;
       return new EnergyVad({ ...params, ...(o.vadRms !== undefined ? { rms: o.vadRms } : {}) });
     },
     async synthesize(text, sid, speed): Promise<RawTtsAudio> {

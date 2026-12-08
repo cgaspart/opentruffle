@@ -44,6 +44,15 @@ export class OggDemuxer {
   /** Pages skipped for a bad checksum. */
   badPages = 0;
 
+  /**
+   * Forget buffered bytes and unfinished packets: the next bytes are not contiguous with the
+   * previous ones (a lost chunk, or a restarted recorder). Reading resumes at the next page.
+   */
+  reset(): void {
+    this.buf = new Uint8Array(0);
+    this.partial.clear();
+  }
+
   push(bytes: Uint8Array): OggPacket[] {
     if (bytes.length) {
       const merged = new Uint8Array(this.buf.length + bytes.length);
