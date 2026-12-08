@@ -10,6 +10,7 @@ import {
   type RestoreRequest,
   type RestoreResult,
   routes,
+  type SettingsRepo,
   type SqlDb,
 } from '@opentruffle/shared';
 import { Hono } from 'hono';
@@ -23,6 +24,7 @@ import { UpdateError, type Updates } from '../updates.js';
 
 export interface SystemRoutesDeps {
   db: SqlDb;
+  settings: SettingsRepo;
   system: SystemService;
   updates: Updates;
   backup: () => Promise<BackupResult>;
@@ -39,10 +41,30 @@ export interface SystemRoutesDeps {
 
 const R = routes;
 
+/**
+ * Server extras beside the contract's routes (contract gaps; session auth like every `/api`
+ * route not in the table): a forced release check, an on-demand download and the disk figure.
+ */
+export const SYSTEM_EXTRA_ROUTES = {
+  updatesCheck: { method: 'POST', path: '/system/updates/check' },
+  updatesDownload: { method: 'POST', path: '/system/updates/download' },
+  storage: { method: 'GET', path: '/system/storage' },
+} as const;
+
+const UPDATE_ERROR_STATUS: Record<UpdateError['code'], 409 | 501 | 502> = {
+  not_staged: 409,
+  no_update: 409,
+  no_assets: 409,
+  airgap: 409,
+  download_unsupported: 501,
+  check_failed: 502,
+  apply_failed: 502,
+};
+
 function rethrow(err: unknown): never {
   if (err instanceof SystemError) throw new HttpError(err.status, err.code, err.message);
   if (err instanceof RestoreError) throw new HttpError(err.status, err.code, err.message);
-  if (err instanceof UpdateError) throw new HttpError(err.code === 'not_staged' ? 409 : 502, err.code, err.message);
+  if (err instanceof UpdateError) throw new HttpError(UPDATE_ERROR_STATUS[err.code], err.code, err.message);
   throw err;
 }
 
@@ -95,13 +117,42 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
     }
   });
 
-  app.get(R['GET /system/updates'].path, (c) => c.json(d.updates.info()));
+  app.get(R['GET /system/updates'].path, (c) => c.json(d.updates.status()));
 
   app.post(R['POST /system/updates/apply'].path, async (c) => {
     try {
-      const info = await d.updates.apply();
-      log('system.update_apply', info.latest ?? undefined);
+      const info = await d.updates.requestApply();
+      log('system.update_apply', info.latest ?? undefined, { downloading: info.downloading });
       return c.json(info, 202);
+    } catch (err) {
+      rethrow(err);
+    }
+  });
+
+  // "Check now" (Settings → System, `ot update check`): asks GitHub even when the daily check is
+  // off, since the owner asked; never in air-gap.
+  // A newer release then downloads in the background (the answer says `downloading`).
+  app.post(SYSTEM_EXTRA_ROUTES.updatesCheck.path, async (c) => {
+    try {
+      return c.json(await d.updates.checkNow());
+    } catch (err) {
+      rethrow(err);
+    }
+  });
+
+  app.post(SYSTEM_EXTRA_ROUTES.updatesDownload.path, async (c) => {
+    try {
+      const info = await d.updates.startDownload();
+      log('system.update_download', info.latest ?? undefined);
+      return c.json(info, 202);
+    } catch (err) {
+      rethrow(err);
+    }
+  });
+
+  app.get(SYSTEM_EXTRA_ROUTES.storage.path, (c) => {
+    try {
+      return c.json(system.storage());
     } catch (err) {
       rethrow(err);
     }

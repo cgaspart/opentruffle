@@ -60,6 +60,11 @@ import {
  * Extra control endpoints (beside the base `/__mock/*`):
  * - `POST /__fake/reset {fresh?}`: reset everything; `fresh` makes it a brand-new box.
  * - `POST /__fake/remote-login`: finish the pending Tailscale sign-in.
+ * - `POST /__fake/updates {…}`: patch the release-update state (e.g. a `last_result`, `can_download`).
+ *
+ * Server extras beside the contract (lib/extras.ts) are faked too: `POST /system/updates/check`,
+ * `POST /system/updates/download`, `GET /system/storage`, `GET /apps/data`,
+ * `DELETE /connections/:id/data` and `DELETE /apps/:id/data`.
  * - `GET  /__fake/oauth/:session`: the "provider" page an OAuth install opens; visiting it signs in.
  * - `GET  /__fake/state`: the fake's state, for assertions.
  */
@@ -111,10 +116,35 @@ interface State {
   profileName: SystemStatus['profile'];
   remote: RemoteStatus;
   remotePolls: number;
-  updates: UpdateInfo;
+  updates: FakeUpdates;
+  /** GETs of /system/updates left before a running download finishes. */
+  downloadPolls: number;
+  /** What each source brought in (context items), removed sources included. */
+  context: FakeContextSource[];
   exports: Map<string, Buffer>;
   seq: number;
 }
+
+type FakeUpdates = UpdateInfo & {
+  downloading: boolean;
+  downloading_version: string | null;
+  download_error: string | null;
+  can_download: boolean;
+  apply_after_download: boolean;
+  /** The update unit was started (what "Install" does on the box). */
+  applied: boolean;
+};
+
+interface FakeContextSource {
+  app_id: string;
+  app_name: string;
+  connection_id: string | null;
+  items: number;
+  last_at: number;
+}
+
+/** SHA-256 the fake reports for its CA (what Settings → Remote shows next to the download). */
+export const FAKE_CA_SHA256 = '3f8a0c5e9d1b7a2c4e6f8091a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3e5f7a9b1';
 
 const DAY = 86_400_000;
 const SILENT_WAV = Buffer.from('UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=', 'base64');
@@ -155,6 +185,7 @@ function freshState(fresh: boolean): State {
       url: null,
       login_url: null,
       lan_url: 'https://opentruffle.local:7443',
+      lan_ca_sha256: FAKE_CA_SHA256,
     },
     remotePolls: 0,
     updates: {
@@ -165,7 +196,42 @@ function freshState(fresh: boolean): State {
       notes: '- Faster prompt reading\n- Calendar app fixes',
       checked_at: now - 3_600_000,
       enabled: !fresh,
+      last_result: null,
+      downloading: false,
+      downloading_version: null,
+      download_error: null,
+      can_download: true,
+      apply_after_download: false,
+      applied: false,
     },
+    downloadPolls: 0,
+    context: fresh
+      ? []
+      : [
+          {
+            app_id: 'com.google.calendar',
+            app_name: 'Google Calendar',
+            connection_id: 'con_cal',
+            items: 34,
+            last_at: now - 3_600_000,
+          },
+          {
+            app_id: 'com.slack',
+            app_name: 'Slack',
+            connection_id: 'con_slack_work',
+            items: 128,
+            last_at: now - 600_000,
+          },
+          { app_id: 'com.slack', app_name: 'Slack', connection_id: 'con_slack_club', items: 9, last_at: now - 9 * DAY },
+          // Left behind by a Gmail account removed without deleting its data.
+          {
+            app_id: 'com.google.gmail',
+            app_name: 'Gmail',
+            connection_id: 'con_gmail_old',
+            items: 52,
+            last_at: now - 20 * DAY,
+          },
+        ],
     exports: new Map(),
     seq: 0,
   };
@@ -608,11 +674,31 @@ export class SettingsBackend extends MockBackend {
         this.st.apps = this.st.apps.map((a) => (a.id === app.id ? updated : a));
         this.json(res, 200, { ...result, applied: true, tools: 4, app: updated });
       }),
-      r('DELETE', '/apps/:id', ({ res, m }) => {
+      r('GET', '/apps/data', ({ res }) => this.json(res, 200, { sources: this.dataSources() })),
+      r('DELETE', '/apps/:id/data', ({ res, m }) => {
+        const id = decodeURIComponent(m[1]!);
+        const gone = this.st.context.filter((x) => x.app_id === id);
+        if (!gone.length && !this.st.apps.some((a) => a.id === id))
+          return this.err(res, 404, 'not_found', 'no app with data on this box');
+        this.st.context = this.st.context.filter((x) => x.app_id !== id);
+        this.json(res, 200, { ok: true, deleted: gone.reduce((n, x) => n + x.items, 0) });
+      }),
+      r('DELETE', '/connections/:id/data', ({ res, m }) => {
+        const id = decodeURIComponent(m[1]!);
+        const gone = this.st.context.filter((x) => x.connection_id === id);
+        if (!gone.length && !this.st.connections.some((c) => c.id === id))
+          return this.err(res, 404, 'not_found', 'no connection with data on this box');
+        this.st.context = this.st.context.filter((x) => x.connection_id !== id);
+        this.json(res, 200, { ok: true, deleted: gone.reduce((n, x) => n + x.items, 0) });
+      }),
+      r('DELETE', '/apps/:id', ({ res, m, url }) => {
         const id = decodeURIComponent(m[1]!);
         if (!this.st.apps.some((a) => a.id === id)) return this.err(res, 404, 'not_found', 'No such app.');
         this.st.apps = this.st.apps.filter((a) => a.id !== id);
         this.st.connections = this.st.connections.filter((c) => c.app_id !== id);
+        // Revoking access does not erase data unless asked (O10).
+        if (url.searchParams.get('purge_data') === 'true')
+          this.st.context = this.st.context.filter((x) => x.app_id !== id);
         this.json(res, 200, { ok: true });
       }),
       r('GET', '/apps/:id/connections', ({ res, m }) => {
@@ -646,8 +732,10 @@ export class SettingsBackend extends MockBackend {
         s.session = { ...s.session, connection_id: c.id };
         this.json(res, 200, s.session);
       }),
-      r('DELETE', '/connections/:id', ({ res, m }) => {
+      r('DELETE', '/connections/:id', ({ res, m, url }) => {
         this.st.connections = this.st.connections.filter((c) => c.id !== m[1]);
+        if (url.searchParams.get('purge_data') === 'true')
+          this.st.context = this.st.context.filter((x) => x.connection_id !== m[1]);
         this.json(res, 200, { ok: true });
       }),
       // ---- routes outside the api.ts contract (src/lib/extra-api.ts) ----
@@ -864,18 +952,48 @@ export class SettingsBackend extends MockBackend {
         this.json(res, 200, this.st.remote);
       }),
       r('GET', '/system/updates', ({ res }) => {
+        if (this.st.updates.downloading && --this.st.downloadPolls <= 0) this.finishDownload();
+        this.json(res, 200, this.updatesView());
+      }),
+      // "Check now": asks for the latest release even with automatic checks off, and answers at
+      // once; where the box downloads releases, a newer one starts downloading in the background.
+      r('POST', '/system/updates/check', ({ res }) => {
+        if (this.st.settings.airgap) return this.err(res, 409, 'airgap', 'update checks are off in air-gap mode');
         this.st.updates = { ...this.st.updates, checked_at: Date.now() };
-        this.json(res, 200, this.st.updates);
+        const u = this.st.updates;
+        if (u.available && u.can_download && !u.downloaded && !u.downloading) this.startDownload(false);
+        this.json(res, 200, this.updatesView());
+      }),
+      r('POST', '/system/updates/download', ({ res }) => {
+        const u = this.st.updates;
+        if (!u.can_download)
+          return this.err(res, 501, 'download_unsupported', 'this box does not download releases itself');
+        if (!u.available) return this.err(res, 409, 'no_update', 'there is no newer release to download');
+        if (!u.downloaded) this.startDownload(false);
+        this.json(res, 202, this.updatesView());
       }),
       r('POST', '/system/updates/apply', ({ res }) => {
-        this.st.updates = { ...this.st.updates, downloaded: true };
-        this.json(res, 202, this.st.updates);
+        const u = this.st.updates;
+        if (!u.available) return this.err(res, 409, 'not_staged', 'no downloaded update to apply');
+        if (u.downloaded) this.st.updates = { ...u, applied: true };
+        else if (u.can_download) this.startDownload(true);
+        else return this.err(res, 409, 'not_staged', 'no downloaded update to apply');
+        this.json(res, 202, this.updatesView());
       }),
       // Long-context jobs (§1.4 L4; agent-local contract, see src/lib/long-jobs.ts).
       r('GET', '/long-jobs', ({ res }) =>
         this.json(res, 200, {
           jobs: [],
           engine: { available: true, reason: null, active: false, max_tokens: 1_048_576, slot_tokens: 131_072 },
+        }),
+      ),
+      r('GET', '/system/storage', ({ res }) =>
+        this.json(res, 200, {
+          path: '/var/lib/opentruffle',
+          total_bytes: 1863 * 1024 ** 3,
+          free_bytes: 1240 * 1024 ** 3,
+          used_bytes: 623 * 1024 ** 3,
+          level: 'ok',
         }),
       ),
       r('POST', '/system/backup', ({ res }) => {
@@ -923,6 +1041,7 @@ export class SettingsBackend extends MockBackend {
         res.writeHead(200, {
           'content-type': 'application/x-x509-ca-cert',
           'content-disposition': 'attachment; filename="opentruffle-ca.crt"',
+          'x-ot-ca-sha256': FAKE_CA_SHA256,
         });
         res.end(CA_PEM);
       }),
@@ -1399,6 +1518,53 @@ export class SettingsBackend extends MockBackend {
     };
   }
 
+  private updatesView(): Omit<FakeUpdates, 'applied'> {
+    const { applied: _applied, ...view } = this.st.updates;
+    return view;
+  }
+
+  private startDownload(thenApply: boolean): void {
+    const u = this.st.updates;
+    this.st.downloadPolls = 2;
+    this.st.updates = {
+      ...u,
+      downloading: true,
+      downloading_version: u.latest,
+      download_error: null,
+      apply_after_download: u.apply_after_download || thenApply,
+    };
+  }
+
+  private finishDownload(): void {
+    const u = this.st.updates;
+    this.st.updates = {
+      ...u,
+      downloading: false,
+      downloading_version: null,
+      downloaded: true,
+      applied: u.applied || u.apply_after_download,
+      apply_after_download: false,
+    };
+  }
+
+  private dataSources() {
+    return this.st.context.map((x) => {
+      const conn = x.connection_id ? this.st.connections.find((c) => c.id === x.connection_id) : undefined;
+      const app = this.st.apps.find((a) => a.id === x.app_id);
+      const live = x.connection_id ? conn !== undefined : app !== undefined;
+      return {
+        app_id: x.app_id,
+        app_name: app?.name ?? x.app_name,
+        connection_id: x.connection_id,
+        label: conn?.label ?? null,
+        items: x.items,
+        first_at: x.last_at - 30 * DAY,
+        last_at: x.last_at,
+        status: live ? ('connected' as const) : ('removed' as const),
+      };
+    });
+  }
+
   finishRemoteLogin(): void {
     const r = this.st.remote;
     if (!r.on) return;
@@ -1422,6 +1588,10 @@ export class SettingsBackend extends MockBackend {
       this.finishRemoteLogin();
       return this.json(res, 200, { ok: true });
     }
+    if (path === '/__fake/updates') {
+      this.st.updates = { ...this.st.updates, ...(b as Partial<FakeUpdates>) };
+      return this.json(res, 200, this.st.updates);
+    }
     if (path === '/__fake/state') {
       return this.json(res, 200, {
         setupComplete: this.setupComplete,
@@ -1437,6 +1607,8 @@ export class SettingsBackend extends MockBackend {
         passkeys: this.st.passkeys,
         devices: this.st.devices,
         remote: this.st.remote,
+        updates: this.st.updates,
+        context: this.st.context,
       });
     }
     const oauth = /^\/__fake\/oauth\/([^/]+)$/.exec(path);

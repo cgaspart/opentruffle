@@ -218,16 +218,20 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 ### 1.7 Device, privacy, ops
 | # | Truffle claim | opentruffle equivalent | Rel. | Notes |
 |---|---|---|---|---|
-| O1 | Same-Wi-Fi local connection | LAN `https://opentruffle.local:7443` (mDNS, local CA) | v1 | |
-| O2 | Opt-in remote access via relay (pass-through, no logs) | Tailscale (WireGuard, end-to-end) or self-hosted Headscale; toggle in Settings | v1 | |
+| O1 | Same-Wi-Fi local connection | LAN `https://opentruffle.local:7443` (mDNS, local CA) | v1 | Settings → Remote shows the address, the CA download and its SHA-256. The mDNS unit reissues the certificate when the addresses change; core reloads it in place (file watch, control socket `POST /tls/reload`) |
+| O2 | Opt-in remote access via relay (pass-through, no logs) | Tailscale (WireGuard, end-to-end) or self-hosted Headscale; toggle in Settings | v1 | `RemoteStatus.on` is the owner's switch; `url` is set only once `tailscale serve` proxies to core. A first sign-in that finishes after the toggle answered is picked up by the status poll and a 30 s reconcile (also at boot), which runs `serve` (§6.2) |
 | O3 | Verifiably air-gapped | Air-gap mode: nftables per-UID egress drop, Tailscale down, cloud features disabled; a verify panel shows drop counters | v1 | |
 | O4 | All data stored locally; credentials and browser sessions local | `/var/lib/opentruffle`; vault sealed with systemd-creds | v1 | |
 | O5 | No analytics or crash reports (device telemetry exists) | **Zero telemetry.** The only optional outbound call is the update check. | v1 | Stricter than Truffle |
-| O6 | Automatic updates; notified while downloading; weekly releases; apps auto-update | Daily signed-release check, background download, Home card, one-click apply with rollback | v1 | |
+| O6 | Automatic updates; notified while downloading; weekly releases; apps auto-update | Daily signed-release check, background download, Home card, one-click apply with rollback | v1 | "Check now" forces a check (even with daily checks off, never in air-gap); a "Downloading" card and push when a download starts, "ready" when staged; "Download and install" downloads first when nothing is staged; the last outcome, a rollback included, shows in Settings → System and `ot update status`. Apps update on their own (§6.4) |
 | O7 | LEDs show agent state; themes; scheduled dimming | `ambient` module: WLED or Home Assistant light; states idle, thinking, attention, dreaming; tool `ambient_set` | v1 | OpenRGB for on-chassis RGB is v1.x |
 | O8 | Up to 180B on device, "full context" | `max` profile (Flash-Next on Gufo) | v1 | Dream is off under `max` |
-| O9 | "Useful speed" (time to finish a task) | System page shows task-completion latency percentiles per run trigger | v1 | |
-| O10 | Revoking access does not erase data; app removal and reset are separate | Same semantics; "Delete data from this connection" is a separate action | v1 | |
+| O9 | "Useful speed" (time to finish a task) | System page shows task-completion latency percentiles per run trigger | v1 | p50/p90/p99 and count of the finished (`ok`) runs of the last 7 days, in Settings → System and `ot status` |
+| O10 | Revoking access does not erase data; app removal and reset are separate | Same semantics; "Delete data from this connection" is a separate action | v1 | "Delete data" on a connection (it stays connected) and "Data from removed apps" in Settings → Apps; `ot connections forget`, `ot apps forget`, `ot apps data`. Truffle's press says disconnecting an app removes its content, its site says revoking access keeps it; we follow the site and make deletion explicit |
+| O13 | Device status in the app | System page: engines, memory, free disk space under the data directory (`GET /system/storage`; low under 50 GiB, critical under 5 GiB, as `ot doctor`), task speed (O9) | v1 | |
+| O14 | Client app updates separate from device updates | The PWA updates itself through its service worker ("A new version is ready" toast, checked hourly), independently of release updates (O6) | v1 | |
+| O15 | Delete the account | N/A: one owner per box. Factory reset (D8) erases the account with everything; `ot users clear-other` (D9) removes other sign-ins | N/A | |
+| O16 | Vendor-pushed troubleshooting updates | N/A: no vendor access to the box. Releases are the only way code changes (O6) | N/A | |
 | O11 | Hardware (T1 NPUs, sealed shell, USB-C, 60 W) | Strix Halo box; reference power is 85 W | N/A | |
 | O12 | Pricing, batches, financing, returns, recycling | Free OSS | N/A | |
 
@@ -645,11 +649,11 @@ Every request and response body is a zod schema in `packages/shared/src/api.ts`.
 
 **Dream** (`dream/http.ts`): `GET /dreams`, `GET /dreams/:id`, `GET /dreams/pending-lessons`, `POST /lessons/:id/{reject,restore}`, `POST /adapters/:id/activate`, `POST /adapters/reset` (base model), `POST /dreams/run-now`, `POST /dreams/wake` (abort), `GET|PUT /dreams/settings` `{window:['01:00','07:00'], duration:'light'|'regular'|'deep', review_before:bool, enabled:bool}`.
 
-**Apps** (`apps/http.ts`): `GET /apps/catalog?q=`, `GET /apps`, `POST /apps/install` `{source}` returns an install session, `POST /apps/install/:session/step` `{answers}`, `DELETE /apps/:id`, `GET|POST /apps/:id/connections`, `PATCH /connections/:id` `{label, permission, review_notes, allow_proactive_writes}`, `POST /connections/:id/reconnect`, `DELETE /connections/:id?purge_data=`, `GET /oauth/callback`, `POST /apps/context` (app token; `submit_text` equivalent), `GET /permissions/global`, `PUT /permissions/global`.
+**Apps** (`apps/http.ts`): `GET /apps/catalog?q=`, `GET /apps`, `POST /apps/install` `{source}` returns an install session, `POST /apps/install/:session/step` `{answers}`, `DELETE /apps/:id`, `GET|POST /apps/:id/connections`, `PATCH /connections/:id` `{label, permission, review_notes, allow_proactive_writes}`, `POST /connections/:id/reconnect`, `DELETE /connections/:id?purge_data=`, `GET /apps/data` (what each source brought in, removed ones included), `DELETE /connections/:id/data` and `DELETE /apps/:id/data` ("Delete data from this connection", O10; apps extras not yet in the shared route table), `GET /oauth/callback`, `POST /apps/context` (app token; `submit_text` equivalent), `GET /permissions/global`, `PUT /permissions/global`.
 
 **Speech** (`speech/http.ts`): `POST /speech/transcribe` (audio/webm|ogg|wav) returns `{text, segments}`, `POST /speech/tts` `{text, voice}` returns audio/ogg, `POST /meetings`, `POST /meetings/:id/audio` (chunk upload, ordered `seq`), `POST /meetings/:id/end`.
 
-**System** (`server/routes/system.ts`): `GET /system/status` (engines, slots, tok/s, memory, Dream mode, air-gap), `GET|PUT /system/profile`, `POST /system/airgap` `{on}`, `GET /system/airgap/verify`, `POST /system/remote` `{on}`, `GET /system/updates`, `POST /system/updates/apply`, `POST /system/backup`, `POST /system/factory-reset` `{keep_models}`, `GET /settings`, `PUT /settings`.
+**System** (`server/routes/system.ts`): `GET /system/status` (engines, slots, tok/s, memory, Dream mode, air-gap), `GET|PUT /system/profile`, `POST /system/airgap` `{on}`, `GET /system/airgap/verify`, `POST /system/remote` `{on}`, `GET /system/updates`, `POST /system/updates/apply`, `POST /system/backup`, `POST /system/factory-reset` `{keep_models}`, `GET /settings`, `PUT /settings`. Server extras not yet in the shared route table (session auth): `POST /system/updates/check` (forced check), `POST /system/updates/download` (202, background), `GET /system/storage`; `GET /system/updates` also carries `downloading`, `downloading_version`, `download_error`, `can_download` and `apply_after_download`.
 
 **Shortcuts** (iOS Shortcuts recipes): `POST /shortcuts/ask` `{text}` waits up to 60 s and returns `{text}`; `GET /shortcuts/summary` returns the top 3 cards as text.
 
@@ -1081,7 +1085,8 @@ WantedBy=default.target
 ```
 
 ### 6.2 Remote access
-- `POST /system/remote {on:true}` runs `tailscale serve --bg --https=443 http://127.0.0.1:7300` (as operator). Off runs `tailscale serve reset`.
+- `POST /system/remote {on:true}` runs `tailscale up` when the node is not signed in (returning the login URL), then `tailscale serve --bg --https=443 http://127.0.0.1:7300` (as operator) once the node runs. Off runs `tailscale serve reset`.
+- The switch is saved before the sign-in finishes. `GET /system/remote`, a reconcile at boot and every 30 s while the address is not served check `tailscale serve status --json` and run `serve` when it is missing, so a sign-in finished on another device (or a reboot) ends with a served address without toggling again.
 - Headscale: Settings takes a custom `--login-server` URL.
 - Auth is still required on the tailnet; tailnet membership alone is not trusted.
 - **No Funnel by default.** OAuth callbacks are reached through the user's own browser on the tailnet, so no public ingress is needed.
@@ -1104,7 +1109,8 @@ WantedBy=default.target
 ### 6.4 Updates, backups, reset
 - **Updates:**
   - A daily check of GitHub Releases (opt-in during onboarding; off in air-gap).
-  - Download and verify with minisign; show a "Update ready" Home card and push.
+  - Download and verify with minisign; show a "Downloading" Home card and low-urgency push when the download starts, then "Update ready". "Check now" (`POST /system/updates/check`, `ot update check`) forces a check; `POST /system/updates/download` downloads on demand; "apply" downloads first when nothing is staged and installs when it is.
+  - The outcome of the last update (`<data>/updates/last-result.json`, a rollback included) shows in Settings → System and `ot update status`.
   - Apply: online SQLite backup, extract, run migrations, pull new image digests, swap `current`, restart units, health check. If the health check fails, the previous `current` is restored automatically.
   - Model and engine-flag changes ship only in releases (pinned and tested together). `ot models pull` updates models explicitly.
 - **App updates:** daily digest check, then pull, then restart the container.

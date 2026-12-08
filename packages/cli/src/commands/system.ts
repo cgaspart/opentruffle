@@ -1,17 +1,20 @@
 import {
   type AirgapVerify,
+  API_PREFIX,
   ApiKeyScope,
   EngineProfile,
   type EngineProfile as EngineProfileT,
   type RemoteStatus,
+  routes,
   SETTINGS_KEYS,
   type SettingsKey,
   type SystemStatus,
 } from '@opentruffle/shared';
 import { bool, type Command, intOption, list, requirePositional, str } from '../command.js';
 import type { Ctx } from '../context.js';
-import { CliError, EXIT, UsageError } from '../exit.js';
-import type { ApiClient } from '../http/client.js';
+import { ApiCallError, CliError, EXIT, UsageError } from '../exit.js';
+import { EXTRA, StorageStatus, UpdateStatus } from '../extras.js';
+import { type ApiClient, apiError } from '../http/client.js';
 import { formatBytes, formatDuration, formatTime, rate, table } from '../output.js';
 import { localCaSha256, prettyFingerprint } from './auth.js';
 
@@ -29,7 +32,7 @@ async function confirm(ctx: Ctx, question: string, yes: boolean, word?: string):
   return word ? answer.trim() === word : /^y(es)?$/i.test(answer.trim());
 }
 
-function printStatus(ctx: Ctx, s: SystemStatus, origin: string): void {
+function printStatus(ctx: Ctx, s: SystemStatus, origin: string, storage: StorageStatus | null = null): void {
   ctx.out(`opentruffle ${s.version} at ${origin}, up ${formatDuration(s.uptime_s * 1000)}`);
   ctx.out(`profile      ${s.profile}`);
   ctx.out(`dream        ${s.dream_mode}`);
@@ -40,6 +43,10 @@ function printStatus(ctx: Ctx, s: SystemStatus, origin: string): void {
     ? `, GTT ${formatBytes(s.memory.gtt_used_bytes)} / ${formatBytes(s.memory.gtt_total_bytes)}`
     : '';
   ctx.out(`memory       ${formatBytes(s.memory.used_bytes)} / ${formatBytes(s.memory.total_bytes)}${gtt}`);
+  if (storage) {
+    const level = storage.level === 'ok' ? '' : storage.level === 'low' ? ' (low)' : ' (critically low)';
+    ctx.out(`disk         ${formatBytes(storage.free_bytes)} free of ${formatBytes(storage.total_bytes)}${level}`);
+  }
   ctx.out(`jobs         ${s.jobs.queued} queued, ${s.jobs.running} running, ${s.jobs.failed_24h} failed (24 h)`);
   ctx.out('');
   ctx.out(
@@ -172,9 +179,11 @@ export const statusCommand: Command = {
       return EXIT.ok;
     }
     const s = await client.call('GET /system/status');
-    if (ctx.json) ctx.printJson({ reachable: true, url: client.origin, status: s, lan_ca_sha256: lanCa });
+    // Device health: free disk space (a server extra; an older core has none).
+    const storage = await client.extra(EXTRA.storage, StorageStatus).catch(() => null);
+    if (ctx.json) ctx.printJson({ reachable: true, url: client.origin, status: s, storage, lan_ca_sha256: lanCa });
     else {
-      printStatus(ctx, s, client.origin);
+      printStatus(ctx, s, client.origin, storage);
       if (lanCa) {
         ctx.out('');
         printLocalCa(ctx, lanCa);
@@ -383,43 +392,104 @@ export const resetCommand: Command = {
   },
 };
 
+/** The update state for people: versions, download, the last update's outcome. */
+function printUpdate(ctx: Ctx, u: UpdateStatus): void {
+  ctx.out(`current ${u.current}${u.latest ? `, latest ${u.latest}` : ''}${u.available ? ' (update available)' : ''}`);
+  if (u.checked_at) ctx.out(`checked ${formatTime(u.checked_at)}`);
+  if (u.downloading)
+    ctx.out(
+      `downloading ${u.downloading_version ?? u.latest ?? 'the release'}${u.apply_after_download ? '; it installs when verified' : ''}`,
+    );
+  else if (u.available)
+    ctx.out(u.downloaded ? 'downloaded: run `ot update apply` to install it' : 'not downloaded yet');
+  if (u.download_error) ctx.out(`last download: ${u.download_error}`);
+  if (!u.enabled) ctx.out('automatic checks are off (Settings → Privacy); `ot update check` still asks');
+  const last = u.last_result;
+  if (last) {
+    const when = formatTime(last.finished_at);
+    if (last.ok) ctx.out(`last update: ${last.from} → ${last.to}, done ${when}`);
+    else
+      ctx.out(
+        `last update: ${last.from} → ${last.to} failed ${when} and was rolled back to ${last.from}${last.error ? `: ${last.error}` : ''}`,
+      );
+    if (last.dream_doctor === 'failed') ctx.out('  Dream check after the update failed: run `ot dream doctor`');
+  }
+  if (u.available && u.notes) ctx.out(`\n${u.notes}`);
+}
+
 export const updateCommand: Command = {
   name: 'update',
-  summary: 'check for and apply a signed release update',
+  summary: 'check for, download and apply a signed release update',
   subcommands: [
     {
       name: 'check',
-      summary: 'is an update available?',
+      summary: 'ask for the latest release now (even with automatic checks off)',
+      maxPositionals: 0,
+      description:
+        'Contacts GitHub Releases through core (never in air-gap mode). Use `ot update status` to read the last result without asking.',
+      async run(ctx) {
+        const client = ctx.client();
+        let u: UpdateStatus;
+        try {
+          u = await client.extra(EXTRA.updatesCheck, UpdateStatus, { timeoutMs: 120_000 });
+        } catch (err) {
+          // An older core has no forced check: show what it knows.
+          if (!(err instanceof ApiCallError && err.status === 404)) throw err;
+          u = await client.call('GET /system/updates');
+        }
+        if (ctx.json) ctx.printJson(u);
+        else printUpdate(ctx, u);
+        return EXIT.ok;
+      },
+    },
+    {
+      name: 'status',
+      summary: 'what the last check found, the download and the last update’s outcome',
       maxPositionals: 0,
       async run(ctx) {
-        const u = await ctx.client().call('GET /system/updates');
+        const u = await ctx.client().extra({ method: 'GET', path: '/system/updates' }, UpdateStatus);
         if (ctx.json) ctx.printJson(u);
-        else {
+        else printUpdate(ctx, u);
+        return EXIT.ok;
+      },
+    },
+    {
+      name: 'download',
+      summary: 'download and stage the latest release in the background',
+      maxPositionals: 0,
+      async run(ctx) {
+        const u = await ctx.client().extra(EXTRA.updatesDownload, UpdateStatus);
+        if (ctx.json) ctx.printJson(u);
+        else
           ctx.out(
-            `current ${u.current}${u.latest ? `, latest ${u.latest}` : ''}${u.available ? ' (update available)' : ''}`,
+            u.downloaded
+              ? `${u.latest} is already downloaded: run \`ot update apply\``
+              : `downloading ${u.downloading_version ?? u.latest}; see \`ot update status\``,
           );
-          if (!u.enabled) ctx.out('update checks are off (Settings → System)');
-          if (u.notes) ctx.out(`\n${u.notes}`);
-        }
         return EXIT.ok;
       },
     },
     {
       name: 'apply',
-      summary: 'download, verify and install the latest release (rolls back on failure)',
+      summary: 'install the latest release (downloads it first if needed; rolls back on failure)',
       maxPositionals: 0,
       options: { yes: { type: 'boolean', short: 'y', description: 'do not ask for confirmation' } },
       async run(ctx, a) {
         if (!(await confirm(ctx, 'Apply the update now? Core restarts. [y/N] ', bool(a, 'yes')))) return EXIT.error;
-        const u = await ctx.client().call('POST /system/updates/apply');
+        const res = await ctx.client().raw('POST', `${API_PREFIX}${routes['POST /system/updates/apply'].path}`);
+        if (res.status < 200 || res.status >= 300) throw apiError(res, 'POST /system/updates/apply');
+        const u = UpdateStatus.parse(JSON.parse(res.body.toString('utf8')));
         if (ctx.json) ctx.printJson(u);
+        else if (u.downloading)
+          ctx.out(`downloading ${u.downloading_version ?? u.latest}; it installs when verified and core restarts`);
         else ctx.out(`updating to ${u.latest ?? 'the latest release'}; core restarts when done`);
         return EXIT.ok;
       },
     },
   ],
   async run(ctx, a) {
-    if (a.positionals.length) throw new UsageError(`unknown update command "${a.positionals[0]}" (check or apply)`);
+    if (a.positionals.length)
+      throw new UsageError(`unknown update command "${a.positionals[0]}" (check, status, download or apply)`);
     return updateCommand.subcommands![0]!.run!(ctx, a);
   },
 };

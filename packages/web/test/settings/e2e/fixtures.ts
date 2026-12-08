@@ -15,6 +15,8 @@ export interface FakeControl {
   reset(o?: { fresh?: boolean }): Promise<void>;
   /** Finish the pending Tailscale sign-in. */
   remoteLogin(): Promise<void>;
+  /** Patch the release-update state (`last_result`, `can_download`, …). */
+  updates(patch: Record<string, unknown>): Promise<void>;
   state(): Promise<FakeState>;
   requests(): Promise<RecordedRequest[]>;
   sse(): Promise<number>;
@@ -41,6 +43,8 @@ export interface FakeState {
   passkeys: unknown[];
   devices: { id: string; name: string }[];
   remote: { on: boolean; tailscale: string; url: string | null };
+  updates: { downloaded: boolean; downloading: boolean; applied: boolean; checked_at: number | null };
+  context: { app_id: string; connection_id: string | null; items: number }[];
 }
 
 export const test = base.extend<{ fake: FakeControl; settings: (path?: string) => Promise<void> }>({
@@ -53,6 +57,7 @@ export const test = base.extend<{ fake: FakeControl; settings: (path?: string) =
     const control: FakeControl = {
       reset: async (o = {}) => void (await post('/__fake/reset', o)),
       remoteLogin: async () => void (await post('/__fake/remote-login')),
+      updates: async (patch) => void (await post('/__fake/updates', patch)),
       state: async () => (await (await page.request.get('/__fake/state')).json()) as FakeState,
       requests: async () => (await post('/__mock/requests')).requests as RecordedRequest[],
       sse: async () => ((await post('/__mock/state')) as { sse: number }).sse,

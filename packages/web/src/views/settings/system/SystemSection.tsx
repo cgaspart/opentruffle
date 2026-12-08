@@ -1,14 +1,16 @@
-import type { AuthStatus, BackupResult, UpdateInfo } from '@opentruffle/shared';
-import { Archive, ArrowClockwise, ArrowsClockwise, Warning, X } from '@phosphor-icons/react';
+import type { AuthStatus, BackupResult, UpdateInfo, UpdateLastResult } from '@opentruffle/shared';
+import { Archive, ArrowClockwise, ArrowsClockwise, DownloadSimple, Warning, X } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
+import { Spinner } from '../../../components/ui/Spinner';
 import { api } from '../../../lib/api';
 import { clearAllDrafts } from '../../../lib/drafts';
 import { forgetEventCursor } from '../../../lib/events';
+import { EXTRA, UpdateStatus } from '../../../lib/extras';
 import {
   type LongJobList,
   longJobDetail,
@@ -25,7 +27,8 @@ import { errorMessage, toast } from '../../../lib/toast';
 import { useConvoUi } from '../../convo/store';
 import { sk } from '../data';
 import { formatWhen } from '../schedules/spec';
-import { Loaded, Panel, Row, SCROLL_DIALOG, SectionHeader, Select } from '../ui';
+import { Badge, Loaded, Panel, Row, SCROLL_DIALOG, SectionHeader, Select, type Tone } from '../ui';
+import { LatencyPanel, StoragePanel } from './DevicePanels';
 import { formatBytesShort } from './format';
 
 export const LOG_UNITS: readonly { value: string; label: string }[] = [
@@ -45,21 +48,61 @@ const TAILS = [
 
 export const RESET_WORD = 'RESET';
 
+/** While a download runs, poll so the panel moves on by itself. */
+export function updatesPollInterval(u: UpdateStatus | undefined): number | false {
+  return u?.downloading ? 2000 : false;
+}
+
+/** The last update's outcome for people, or null when there was none. */
+export function lastUpdateLine(r: UpdateLastResult | null | undefined): { tone: Tone; text: string } | null {
+  if (!r) return null;
+  const when = formatWhen(r.finished_at);
+  if (r.ok) {
+    return {
+      tone: r.dream_doctor === 'failed' ? 'warn' : 'go',
+      text: `Updated from ${r.from} to ${r.to} ${when}.${r.dream_doctor === 'failed' ? ' The Dream check afterwards failed.' : ''}`,
+    };
+  }
+  return {
+    tone: 'stop',
+    text: `The update to ${r.to} ${when} failed and the box went back to ${r.from}.${r.error ? ` ${r.error}` : ''}`,
+  };
+}
+
 function UpdatesPanel() {
   const qc = useQueryClient();
   const query = useQuery({
     queryKey: sk.updates,
-    queryFn: ({ signal }) => api.call('GET /system/updates', { signal }),
+    queryFn: ({ signal }) => api.extra(EXTRA.updates, UpdateStatus, { signal }),
+    refetchInterval: (q) => updatesPollInterval(q.state.data),
   });
-  const apply = useMutation({
-    mutationFn: () => api.call('POST /system/updates/apply'),
+  const check = useMutation({
+    mutationFn: () => api.extra(EXTRA.updatesCheck, UpdateStatus),
     onSuccess: (u) => {
       qc.setQueryData(sk.updates, u);
-      toast.success('Updating', {
-        body: 'The box restarts when the update is installed. This page reconnects by itself.',
-      });
+      if (!u.available) toast.success('Up to date', { body: `You have the latest release (${u.current}).` });
+    },
+    onError: (e) => toast.error('Could not check for updates', { body: errorMessage(e) }),
+  });
+  const apply = useMutation({
+    mutationFn: () => api.extra(EXTRA.updatesApply, UpdateStatus),
+    onSuccess: (u) => {
+      qc.setQueryData(sk.updates, u);
+      if (u.downloading)
+        toast.success('Downloading the update', {
+          body: 'It installs when the download is verified, then the box restarts.',
+        });
+      else
+        toast.success('Updating', {
+          body: 'The box restarts when the update is installed. This page reconnects by itself.',
+        });
     },
     onError: (e) => toast.error('Update not started', { body: errorMessage(e) }),
+  });
+  const download = useMutation({
+    mutationFn: () => api.extra(EXTRA.updatesDownload, UpdateStatus),
+    onSuccess: (u) => qc.setQueryData(sk.updates, u),
+    onError: (e) => toast.error('Download not started', { body: errorMessage(e) }),
   });
   return (
     <Panel
@@ -69,8 +112,8 @@ function UpdatesPanel() {
           size="sm"
           variant="ghost"
           icon={<ArrowClockwise size={14} />}
-          loading={query.isFetching}
-          onClick={() => void query.refetch()}
+          loading={check.isPending}
+          onClick={() => check.mutate()}
         >
           Check now
         </Button>
@@ -78,41 +121,85 @@ function UpdatesPanel() {
       testId="updates"
     >
       <Loaded query={query} label="Checking">
-        {(u: UpdateInfo) => (
-          <div className="flex flex-col gap-3">
-            <Row
-              label={u.available && u.latest ? `Version ${u.latest} is available` : `Up to date · ${u.current}`}
-              hint={
-                u.checked_at
-                  ? `Checked ${formatWhen(u.checked_at)}${u.enabled ? '' : ' · automatic checks are off (Privacy)'}`
-                  : u.enabled
-                    ? 'Not checked yet.'
-                    : 'Automatic checks are off. Turn them on under Privacy.'
-              }
-            >
-              {u.available ? (
-                <Button
-                  variant="primary"
-                  icon={<ArrowsClockwise size={16} />}
-                  loading={apply.isPending}
-                  onClick={() => apply.mutate()}
-                >
-                  {u.downloaded ? 'Install and restart' : 'Download and install'}
-                </Button>
+        {(u: UpdateStatus) => {
+          const last = lastUpdateLine(u.last_result);
+          const canDownload = u.can_download !== false;
+          return (
+            <div className="flex flex-col gap-3">
+              <Row
+                label={u.available && u.latest ? `Version ${u.latest} is available` : `Up to date · ${u.current}`}
+                hint={
+                  u.checked_at
+                    ? `Checked ${formatWhen(u.checked_at)}${u.enabled ? '' : ' · automatic checks are off (Privacy)'}`
+                    : u.enabled
+                      ? 'Not checked yet.'
+                      : 'Automatic checks are off. Turn them on under Privacy, or check now.'
+                }
+              >
+                {u.available && u.downloading ? (
+                  <p
+                    className="flex items-center gap-2 text-[14px] text-ink-2"
+                    role="status"
+                    data-testid="update-downloading"
+                  >
+                    <Spinner size={14} />
+                    {u.apply_after_download ? 'Downloading, then installing…' : 'Downloading…'}
+                  </p>
+                ) : u.available && (u.downloaded || canDownload) ? (
+                  <div className="flex flex-wrap justify-end gap-2">
+                    {!u.downloaded ? (
+                      <Button
+                        variant="ghost"
+                        icon={<DownloadSimple size={16} />}
+                        loading={download.isPending}
+                        onClick={() => download.mutate()}
+                      >
+                        Download
+                      </Button>
+                    ) : null}
+                    <Button
+                      variant="primary"
+                      icon={<ArrowsClockwise size={16} />}
+                      loading={apply.isPending}
+                      onClick={() => apply.mutate()}
+                    >
+                      {u.downloaded ? 'Install and restart' : 'Download and install'}
+                    </Button>
+                  </div>
+                ) : null}
+              </Row>
+              {u.available && !u.downloaded && !canDownload ? (
+                <p className="text-[13.5px] text-ink-3" data-testid="update-manual">
+                  This box does not download releases by itself. Update it from a terminal on the box:{' '}
+                  <code className="font-mono text-[12.5px]">
+                    sudo /opt/opentruffle/current/deploy/install.sh update
+                  </code>
+                </p>
               ) : null}
-            </Row>
-            {u.available && u.notes ? (
-              <details className="text-[14px]">
-                <summary className="cursor-pointer text-ink-2">What’s new</summary>
-                <div
-                  className="prose-ot mt-2 text-[14.5px]"
-                  // biome-ignore lint/security/noDangerouslySetInnerHtml: renderMarkdown sanitizes with DOMPurify
-                  dangerouslySetInnerHTML={{ __html: renderMarkdown(u.notes) }}
-                />
-              </details>
-            ) : null}
-          </div>
-        )}
+              {u.download_error && !u.downloading ? (
+                <p className="text-[13.5px] text-stop" role="alert" data-testid="update-error">
+                  {u.download_error}
+                </p>
+              ) : null}
+              {u.available && u.notes ? (
+                <details className="text-[14px]">
+                  <summary className="cursor-pointer text-ink-2">What’s new</summary>
+                  <div
+                    className="prose-ot mt-2 text-[14.5px]"
+                    // biome-ignore lint/security/noDangerouslySetInnerHtml: renderMarkdown sanitizes with DOMPurify
+                    dangerouslySetInnerHTML={{ __html: renderMarkdown(u.notes) }}
+                  />
+                </details>
+              ) : null}
+              {last ? (
+                <div className="flex items-start gap-2 text-[13.5px]" data-testid="update-last-result">
+                  <Badge tone={last.tone}>{u.last_result?.ok ? 'Last update' : 'Rolled back'}</Badge>
+                  <span className="text-ink-2">{last.text}</span>
+                </div>
+              ) : null}
+            </div>
+          );
+        }}
       </Loaded>
     </Panel>
   );
@@ -359,13 +446,15 @@ function FactoryResetPanel() {
   );
 }
 
-/** Settings → System (§6, §5.3): updates, long-context jobs, backups, logs and factory reset. */
+/** Settings → System (§6, §5.3, §1.7): updates, long-context jobs, device health, task speed, backups, logs and factory reset. */
 export function SystemSection() {
   return (
     <div>
       <SectionHeader title="System" description="Keep the box current, back it up, and look under the hood." />
       <UpdatesPanel />
       <LongJobsPanel />
+      <StoragePanel />
+      <LatencyPanel />
       <BackupPanel />
       <LogsPanel />
       <FactoryResetPanel />

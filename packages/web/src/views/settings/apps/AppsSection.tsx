@@ -1,17 +1,19 @@
 import type { App, CatalogEntry, Connection, GlobalPermission } from '@opentruffle/shared';
-import { ArrowsClockwise, ArrowUp, MagnifyingGlass, PencilSimple, Plus, Trash } from '@phosphor-icons/react';
+import { ArrowsClockwise, ArrowUp, Eraser, MagnifyingGlass, PencilSimple, Plus, Trash } from '@phosphor-icons/react';
 import { type UseQueryResult, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
-import { api } from '../../../lib/api';
+import { api, isApiError } from '../../../lib/api';
 import { useEvent } from '../../../lib/events';
+import { type DataSource, DataSources, EXTRA, PurgeResult } from '../../../lib/extras';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk, useAirgap } from '../data';
 import { reconnectRequest, withoutReconnect } from '../deep-link';
 import { useDebounced } from '../memory/TagInput';
+import { formatWhen } from '../schedules/spec';
 import {
   AirgapNote,
   Badge,
@@ -43,6 +45,21 @@ export function useConnections(appId: string) {
     queryKey: sk.connections(appId),
     queryFn: ({ signal }) =>
       api.call('GET /apps/:id/connections', { params: { id: appId }, signal }).then((r) => r.connections),
+  });
+}
+
+/** What each app and connection brought in (removed ones too). Null on a box without the route. */
+export function useDataSources() {
+  return useQuery({
+    queryKey: sk.dataSources,
+    queryFn: ({ signal }) =>
+      api
+        .extra(EXTRA.dataSources, DataSources, { signal })
+        .then((r) => r.sources)
+        .catch((e: unknown) => {
+          if (isApiError(e, 404)) return null;
+          throw e;
+        }),
   });
 }
 
@@ -87,19 +104,34 @@ type Removal =
   | { kind: 'connection'; connection: Connection; appName: string }
   | { kind: 'app'; app: App; connections: number };
 
+/** "Delete data from this connection" (O10): forget what a source brought in, without removing it. */
+export type Forget =
+  | { kind: 'connection'; id: string; name: string; items: number; live: boolean }
+  | { kind: 'app'; id: string; name: string; items: number };
+
+export const itemsLabel = (n: number) => `${n} ${n === 1 ? 'item' : 'items'}`;
+
+/** Facts reflected straight from an item cannot be traced back to it, so deleting data keeps them. */
+export const MEMORY_STAYS = 'Facts already learned from it stay in Memory, where you can remove them.';
+
 function ConnectionRow({
   c,
   global,
+  items,
   onEdit,
   onReconnect,
   onRemove,
+  onForget,
   reconnecting,
 }: {
   c: Connection;
   global: GlobalPermission;
+  /** Context items this connection brought in (undefined: unknown). */
+  items: number | undefined;
   onEdit: () => void;
   onReconnect: () => void;
   onRemove: () => void;
+  onForget: () => void;
   reconnecting: boolean;
 }) {
   const broken = c.status === 'needs_auth' || c.status === 'error';
@@ -117,6 +149,7 @@ function ConnectionRow({
         <div className="mt-0.5 text-[13px] text-ink-3">
           {c.account_hint ? `${c.account_hint} · ` : ''}
           {permissionSummary(c.permission, global)}
+          {items ? ` · ${itemsLabel(items)} learned` : ''}
         </div>
       </div>
       <div className="flex shrink-0 flex-wrap gap-1.5">
@@ -134,6 +167,17 @@ function ConnectionRow({
         <Button size="sm" icon={<PencilSimple size={14} />} onClick={onEdit} aria-label={`Edit ${c.label}`}>
           Edit
         </Button>
+        {items ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Eraser size={14} />}
+            onClick={onForget}
+            aria-label={`Delete data from ${c.label}`}
+          >
+            Delete data
+          </Button>
+        ) : null}
         <Button
           size="sm"
           variant="ghost"
@@ -152,18 +196,22 @@ function InstalledApp({
   app,
   global,
   starter,
+  sources,
   onEdit,
   onRemove,
   focused,
   onUpdate,
+  onForget,
 }: {
   app: App;
   focused: boolean;
   global: GlobalPermission;
   starter: ReturnType<typeof useInstallStarter>;
+  sources: DataSource[] | null | undefined;
   onEdit: (c: Connection, appName: string) => void;
   onRemove: (r: Removal) => void;
   onUpdate: (app: App) => void;
+  onForget: (f: Forget) => void;
 }) {
   const airgap = useAirgap();
   const connections = useConnections(app.id);
@@ -242,8 +290,18 @@ function InstalledApp({
                   key={c.id}
                   c={c}
                   global={global}
+                  items={sources?.find((x) => x.connection_id === c.id)?.items}
                   onEdit={() => onEdit(c, app.name)}
                   onRemove={() => onRemove({ kind: 'connection', connection: c, appName: app.name })}
+                  onForget={() =>
+                    onForget({
+                      kind: 'connection',
+                      id: c.id,
+                      name: `${app.name} · ${c.label}`,
+                      items: sources?.find((x) => x.connection_id === c.id)?.items ?? 0,
+                      live: true,
+                    })
+                  }
                   reconnecting={pending?.type === 'reconnect' && pending.connectionId === c.id}
                   onReconnect={() => starter.start.mutate({ type: 'reconnect', connectionId: c.id, title: app.name })}
                 />
@@ -461,7 +519,9 @@ function RemoveDialog({ removal, onClose }: { removal: Removal | null; onClose: 
       }
     },
     onSuccess: (_r, r) => {
-      toast.success(r.kind === 'connection' ? `${r.connection.label} removed` : `${r.app.name} uninstalled`);
+      toast.success(r.kind === 'connection' ? `${r.connection.label} removed` : `${r.app.name} uninstalled`, {
+        body: purge ? undefined : 'What it brought in stays until you delete it.',
+      });
       void qc.invalidateQueries({ queryKey: ['apps'] });
       onClose();
     },
@@ -495,13 +555,95 @@ function RemoveDialog({ removal, onClose }: { removal: Removal | null; onClose: 
           className="mt-1 size-4 accent-[var(--accent)]"
         />
         <span>
-          Also forget what it learned from it
+          Also delete what it brought in
           <span className="block text-[13px] text-ink-3">
-            Deletes memories and context that came only from this source.
+            Otherwise it stays on the box, and you can delete it later under “Data from removed apps”.
           </span>
         </span>
       </label>
     </ConfirmDialog>
+  );
+}
+
+function ForgetDialog({ target, onClose }: { target: Forget | null; onClose: () => void }) {
+  const qc = useQueryClient();
+  const forget = useMutation({
+    mutationFn: (t: Forget) =>
+      api.extra(t.kind === 'connection' ? EXTRA.connectionData(t.id) : EXTRA.appData(t.id), PurgeResult),
+    onSuccess: (r, t) => {
+      toast.success(r.deleted ? `Deleted ${itemsLabel(r.deleted)}` : 'Deleted', {
+        body: `What ${t.name} brought in is gone from the box, with its Bulletin posts and Home cards. ${MEMORY_STAYS}`,
+      });
+      void qc.invalidateQueries({ queryKey: sk.dataSources });
+      onClose();
+    },
+    onError: (e) => toast.error('Data not deleted', { body: errorMessage(e) }),
+  });
+  const live = target?.kind === 'connection' && target.live;
+  return (
+    <ConfirmDialog
+      open={target !== null}
+      onClose={onClose}
+      title={target ? `Delete what ${target.name} brought in?` : ''}
+      body={
+        target
+          ? `${target.items ? `${itemsLabel(target.items)} it shared with the box are deleted, with their Bulletin posts and Home cards.` : 'Its leftover settings and files are deleted.'} ${MEMORY_STAYS} This cannot be undone.${live ? ' The account stays connected and keeps bringing in new things.' : ''}`
+          : ''
+      }
+      confirmLabel="Delete data"
+      busy={forget.isPending}
+      onConfirm={() => target && forget.mutate(target)}
+    />
+  );
+}
+
+/** What removed apps and accounts left behind: revoking access does not erase data (O10). */
+function LeftoverData({ sources, onForget }: { sources: DataSource[]; onForget: (f: Forget) => void }) {
+  const removed = sources.filter((x) => x.status === 'removed');
+  if (!removed.length) return null;
+  return (
+    <Panel
+      title="Data from removed apps"
+      description="Removing an app or account keeps what it brought in. Delete it here when you no longer want it."
+      testId="leftover-data"
+    >
+      <ul>
+        {removed.map((x) => {
+          const app = x.app_name ?? x.app_id;
+          const name = x.connection_id ? `${app} · removed account` : `${app} (uninstalled)`;
+          return (
+            <li
+              key={`${x.app_id}/${x.connection_id ?? ''}`}
+              className="flex flex-wrap items-center justify-between gap-2 border-line py-2.5 first:pt-0 last:pb-0 [&+&]:border-t"
+              data-testid="leftover-source"
+            >
+              <div className="min-w-0">
+                <div className="text-[14.5px] font-medium text-ink">{name}</div>
+                <div className="text-[13px] text-ink-3">
+                  {x.items ? itemsLabel(x.items) : 'Settings and files only'}
+                  {x.last_at ? ` · last ${formatWhen(x.last_at)}` : ''}
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<Eraser size={14} />}
+                onClick={() =>
+                  onForget(
+                    x.connection_id
+                      ? { kind: 'connection', id: x.connection_id, name, items: x.items, live: false }
+                      : { kind: 'app', id: x.app_id, name, items: x.items },
+                  )
+                }
+                aria-label={`Delete data from ${name}`}
+              >
+                Delete data
+              </Button>
+            </li>
+          );
+        })}
+      </ul>
+    </Panel>
   );
 }
 
@@ -517,6 +659,8 @@ export function AppsSection() {
   const [editing, setEditing] = useState<{ connection: Connection; appName: string } | null>(null);
   const [removal, showRemoval, hideRemoval] = useDialogState<Removal>();
   const [updating, showUpdate, hideUpdate] = useDialogState<App>();
+  const [forgetting, showForget, hideForget] = useDialogState<Forget>();
+  const sources = useDataSources();
 
   useEffect(() => {
     if (search.new !== undefined) {
@@ -579,15 +723,18 @@ export function AppsSection() {
                     focused={app.id === focusId}
                     global={g}
                     starter={starter}
+                    sources={sources.data}
                     onEdit={(connection, appName) => setEditing({ connection, appName })}
                     onRemove={showRemoval}
                     onUpdate={showUpdate}
+                    onForget={showForget}
                   />
                 ))
             )
           }
         </Loaded>
       </section>
+      {sources.data ? <LeftoverData sources={sources.data} onForget={showForget} /> : null}
       <Catalog starter={starter} />
       <AddSourceDialog open={adding} onClose={() => setAdding(false)} starter={starter} />
       <InstallFlow session={starter.session?.session ?? null} title={starter.session?.title} onClose={starter.close} />
@@ -599,6 +746,7 @@ export function AppsSection() {
       />
       <RemoveDialog removal={removal} onClose={hideRemoval} />
       <UpdateDialog app={updating} onClose={hideUpdate} starter={starter} />
+      <ForgetDialog target={forgetting} onClose={hideForget} />
     </div>
   );
 }

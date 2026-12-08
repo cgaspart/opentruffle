@@ -48,6 +48,10 @@ export interface AppsHttpDeps {
   updateConnection(id: string, u: ConnectionUpdate): Promise<Connection | undefined>;
   reconnect(id: string): Promise<InstallSession>;
   removeConnection(id: string, o: { purgeData: boolean }): Promise<boolean>;
+  /** `GET /apps/data` (absent: 501). */
+  dataSources?(): DataSource[];
+  /** `DELETE /connections/:id/data`, `DELETE /apps/:id/data` (absent: 501). */
+  purgeData?(target: { connectionId: string } | { appId: string }): { deleted: number; found: boolean };
   oauthCallback(q: OAuthCallbackQuery): Promise<{ ok: boolean; message: string; session: InstallSession | null }>;
   submitContext(
     token: string,
@@ -72,6 +76,32 @@ export interface AppsHttpDeps {
 export const APP_UPDATE_ROUTES = {
   update: { method: 'POST', path: '/apps/update' },
   info: { method: 'GET', path: '/apps/:id/update' },
+} as const;
+
+/**
+ * One source of context items (O10, "Delete data from this connection"): an app connection, or
+ * an app's items without one, with what it contributed. `removed` sources are what is left of
+ * an app or connection removed without deleting its data. Contract gap: no shared schema or
+ * route covers this, so the routes are apps extras (session auth, like every `/api` extra).
+ */
+export interface DataSource {
+  app_id: string;
+  /** Null when the app is no longer installed. */
+  app_name: string | null;
+  connection_id: string | null;
+  /** The connection's label; null when removed or for app-level items. */
+  label: string | null;
+  items: number;
+  first_at: number | null;
+  last_at: number | null;
+  status: 'connected' | 'removed';
+}
+
+/** Apps extras beside the contract's routes (see DataSource). */
+export const APPS_EXTRA_ROUTES = {
+  dataSources: { method: 'GET', path: '/apps/data' },
+  connectionData: { method: 'DELETE', path: '/connections/:id/data' },
+  appData: { method: 'DELETE', path: '/apps/:id/data' },
 } as const;
 
 const apiError = (code: string, message: string, details?: unknown): ApiError => ({
@@ -521,6 +551,30 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
     const ok = await d.removeConnection(c.req.param('id'), { purgeData: q.data.purge_data ?? false });
     return ok ? c.json({ ok: true as const }, 200) : fail(404, 'not_found', 'unknown connection');
   });
+
+  // ---- "Delete data from this connection" (O10): separate from removing it -------------------
+  app.get(APPS_EXTRA_ROUTES.dataSources.path, (c) =>
+    d.dataSources
+      ? c.json({ sources: d.dataSources() }, 200)
+      : fail(501, 'not_supported', 'data sources are not available here'),
+  );
+
+  const purge = (target: { connectionId: string } | { appId: string }, what: string) => {
+    if (!d.purgeData) return fail(501, 'not_supported', 'deleting data is not available here');
+    try {
+      const r = d.purgeData(target);
+      return r.found
+        ? new Response(JSON.stringify({ ok: true, deleted: r.deleted }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        : fail(404, 'not_found', `no ${what} with data on this box`);
+    } catch (err) {
+      return fail(500, 'purge_failed', `could not delete the data: ${(err as Error).message}`);
+    }
+  };
+  app.delete(APPS_EXTRA_ROUTES.connectionData.path, (c) => purge({ connectionId: c.req.param('id') }, 'connection'));
+  app.delete(APPS_EXTRA_ROUTES.appData.path, (c) => purge({ appId: c.req.param('id') }, 'app'));
 
   const oauthHeaders = { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' };
   app.get(R['GET /oauth/callback'].path, async (c) => {

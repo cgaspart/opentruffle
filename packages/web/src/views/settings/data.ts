@@ -31,6 +31,8 @@ export const sk = {
   systemProfile: ['system', 'profile'] as const,
   airgap: ['system', 'airgap'] as const,
   updates: ['system', 'updates'] as const,
+  storage: ['system', 'storage'] as const,
+  dataSources: ['apps', 'data'] as const,
   logs: (unit: string) => ['system', 'logs', unit] as const,
   dreams: ['dreams'] as const,
   dreamSettings: ['dreams', 'settings'] as const,

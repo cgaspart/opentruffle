@@ -299,8 +299,12 @@ describe('system, remote and dream', () => {
     expect(dl.ok).toBe(true);
     expect(await dl.json()).toHaveProperty('settings');
     expect((await api.call('GET /system/logs', { query: { unit: 'ot-llm-core', tail: 10 } })).lines).toHaveLength(10);
+    // Not downloaded yet: apply downloads first (in the background), then installs.
     const u = await api.call('POST /system/updates/apply');
-    expect(u.downloaded).toBe(true);
+    expect(u.downloaded).toBe(false);
+    let after = await api.call('GET /system/updates');
+    for (let i = 0; i < 5 && !after.downloaded; i++) after = await api.call('GET /system/updates');
+    expect(after.downloaded).toBe(true);
   });
 
   it('remote access asks for a Tailscale sign-in, then reports the address', async () => {

@@ -264,7 +264,7 @@ describe('system, remote, privacy, models', () => {
     expect(formatBytesShort(96_310)).toBe('94 KB');
   });
 
-  it('polls Tailscale only while signing in or bringing the address up', () => {
+  it('polls Tailscale only while signing in, starting or bringing the address up', () => {
     const r = (p: Partial<RemoteStatus>): RemoteStatus => ({
       on: true,
       tailscale: 'running',
@@ -275,6 +275,8 @@ describe('system, remote, privacy, models', () => {
     });
     expect(remotePollInterval(r({ tailscale: 'needs_login' }))).toBe(2500);
     expect(remotePollInterval(r({ url: null }))).toBe(2500);
+    expect(remotePollInterval(r({ tailscale: 'stopped', url: null }))).toBe(5000);
+    expect(remotePollInterval(r({ on: false, tailscale: 'stopped', url: null }))).toBe(false);
     expect(remotePollInterval(r({}))).toBe(false);
     expect(remotePollInterval(r({ on: false, tailscale: 'needs_login' }))).toBe(false);
     expect(isLoginServer('')).toBe(true);

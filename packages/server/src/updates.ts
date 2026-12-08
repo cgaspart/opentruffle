@@ -89,6 +89,29 @@ export const updateCheckSeed = (c: Pick<OtConfig, 'updates'>): { update_check?: 
 
 /** server_state key: the `<version>:<downloaded>` the owner was last told about. */
 const ANNOUNCED_KEY = 'updates.announced';
+/** server_state key: the version whose download the owner was last told had started. */
+const ANNOUNCED_DOWNLOAD_KEY = 'updates.announced_download';
+
+/** How the owner applies an update on a box where core cannot download releases itself. */
+export const MANUAL_UPDATE_HINT = 'sudo /opt/opentruffle/current/deploy/install.sh update';
+
+/**
+ * `GET /system/updates` and the other update routes: the contract's UpdateInfo plus the state of
+ * the background download (contract gap: UpdateInfo has `downloaded` but no in-progress state;
+ * the extra keys are additive, so clients that parse UpdateInfo strictly just drop them).
+ */
+export type UpdateStatus = UpdateInfo & {
+  /** A release download is running (from the daily check, "Download" or "Download and install"). */
+  downloading: boolean;
+  /** The version being downloaded, while `downloading`. */
+  downloading_version: string | null;
+  /** The last download failure since core started (cleared by the next successful one). */
+  download_error: string | null;
+  /** Core downloads releases itself here (an installed box under systemd). */
+  can_download: boolean;
+  /** "Download and install": the update unit starts as soon as the download is verified and staged. */
+  apply_after_download: boolean;
+};
 
 /** The asset name of a release tarball (deploy/lib/release.sh ot_release_asset_name). */
 export const releaseAssetName = (v: string) => `opentruffle-${v}-linux-x64.tar.zst`;
@@ -138,6 +161,10 @@ export interface UpdatesDeps {
 export class Updates {
   private readonly fetch: typeof fetch;
   private readonly dir: string;
+  /** The download in flight (one at a time, shared by the daily check and the owner's buttons). */
+  private inflight: { version: string; done: Promise<void> } | null = null;
+  private downloadError: string | null = null;
+  private applyAfterDownload = false;
   /** The GitHub repository releases come from (`owner/name`). */
   readonly repo: string;
   constructor(private readonly d: UpdatesDeps) {
@@ -181,6 +208,28 @@ export class Updates {
     };
   }
 
+  /** Core downloads and stages releases itself (default: on Linux under systemd). */
+  canDownload(): boolean {
+    return this.d.download ?? (process.platform === 'linux' && this.d.config.engines.supervisor === 'systemd');
+  }
+
+  /** info() plus the download state (UpdateStatus). */
+  status(): UpdateStatus {
+    return {
+      ...this.info(),
+      downloading: this.inflight !== null,
+      downloading_version: this.inflight?.version ?? null,
+      download_error: this.downloadError,
+      can_download: this.canDownload(),
+      apply_after_download: this.inflight !== null && this.applyAfterDownload,
+    };
+  }
+
+  /** Resolves when the download in flight (if any) has finished, successfully or not (tests, CLI wait). */
+  async settled(): Promise<void> {
+    while (this.inflight) await this.inflight.done.catch(() => {});
+  }
+
   /** `<data>/updates/last-result.json` from the installer's update flow (deploy/lib/update.sh). */
   private lastResult(): UpdateLastResult | null {
     try {
@@ -219,48 +268,238 @@ export class Updates {
     }
   }
 
-  /** The daily check (JOB_TYPES.updateCheck). Downloads and stages a newer release. */
-  async check(o: { force?: boolean } = {}): Promise<UpdateInfo> {
-    if (!o.force && !this.enabled()) return this.info();
-    if (this.d.settings.get('airgap')) return this.info();
+  /** Fetch the latest release and record it (`updates` in server_state). */
+  private async refresh(): Promise<{ rel: GithubRelease | null; latest: string | null }> {
     const rel = await this.latestRelease();
-    const now = this.d.clock.now();
     const tag = rel?.tag_name?.replace(/^v/, '') ?? null;
     const latest = tag && VERSION_RE.test(tag) ? tag : null;
     this.d.state.set('updates', {
       latest,
       notes: rel?.body ? rel.body.slice(0, MAX_NOTES) : null,
-      checked_at: now,
+      checked_at: this.d.clock.now(),
     } satisfies Stored);
-    const info = this.info();
-    if (!info.available || !latest || !rel) return info;
-    const shouldDownload =
-      this.d.download ?? (process.platform === 'linux' && this.d.config.engines.supervisor === 'systemd');
-    if (shouldDownload && this.staged() !== latest) {
+    return { rel, latest };
+  }
+
+  /**
+   * Download the release's tarball and signature into `<data>/updates/<v>/` and mark it staged.
+   * The owner is told when it starts (Truffle's "notified while downloading") and when it is
+   * ready. Throws when the release has no linux-x64 assets or a download fails.
+   */
+  private stage(rel: GithubRelease, latest: string): Promise<void> {
+    if (this.inflight) {
+      if (this.inflight.version === latest) return this.inflight.done;
+      return this.inflight.done.catch(() => {}).then(() => this.stage(rel, latest));
+    }
+    const done = (async () => {
       const asset = rel.assets?.find((a) => a.name === releaseAssetName(latest));
       const sig = rel.assets?.find((a) => a.name === `${releaseAssetName(latest)}.minisig`);
-      if (!asset || !sig) {
-        this.d.log.warn('release has no linux-x64 tarball and signature', { version: latest });
-      } else {
-        const vdir = join(this.dir, latest);
-        mkdirSync(vdir, { recursive: true, mode: 0o755 });
-        // A failed download throws before anything is announced: the next check retries it and
-        // announces then.
-        await this.download(sig.browser_download_url, join(vdir, `${releaseAssetName(latest)}.minisig`));
-        await this.download(asset.browser_download_url, join(vdir, releaseAssetName(latest)));
-        writeFileSync(join(this.dir, 'staged.tmp'), `${latest}\n`, { mode: 0o644 });
-        renameSync(join(this.dir, 'staged.tmp'), join(this.dir, 'staged'));
-        this.d.log.info('update downloaded and staged', { version: latest });
+      if (!asset || !sig)
+        throw new UpdateError('no_assets', `release ${latest} has no linux-x64 tarball and signature`);
+      if (this.d.state.get<string>(ANNOUNCED_DOWNLOAD_KEY) !== latest) {
+        this.d.state.set(ANNOUNCED_DOWNLOAD_KEY, latest);
+        this.announceDownloading(latest).catch((err) => this.d.log.warn('update announcement failed', { err }));
+      }
+      const vdir = join(this.dir, latest);
+      mkdirSync(vdir, { recursive: true, mode: 0o755 });
+      await this.download(sig.browser_download_url, join(vdir, `${releaseAssetName(latest)}.minisig`));
+      await this.download(asset.browser_download_url, join(vdir, releaseAssetName(latest)));
+      writeFileSync(join(this.dir, 'staged.tmp'), `${latest}\n`, { mode: 0o644 });
+      renameSync(join(this.dir, 'staged.tmp'), join(this.dir, 'staged'));
+      this.d.log.info('update downloaded and staged', { version: latest });
+    })();
+    const entry = {
+      version: latest,
+      done: done.then(
+        () => {
+          this.downloadError = null;
+        },
+        (err: Error) => {
+          this.downloadError = err.message;
+          this.applyAfterDownload = false;
+          this.d.log.warn('update download failed', { version: latest, err: err.message });
+          // A release without assets never said it was downloading; a failed download did: replace
+          // that Home card, and let the next attempt announce again.
+          if (!(err instanceof UpdateError && err.code === 'no_assets')) {
+            this.d.state.delete(ANNOUNCED_DOWNLOAD_KEY);
+            this.announceDownloadFailed(latest, err.message);
+          }
+          throw err;
+        },
+      ),
+    };
+    this.inflight = entry;
+    entry.done
+      .finally(() => {
+        if (this.inflight === entry) this.inflight = null;
+      })
+      .catch(() => {});
+    return entry.done;
+  }
+
+  /** Tell the owner about a (version, downloaded) state once, whatever earlier checks did. */
+  private announceOnce(info: UpdateInfo) {
+    if (!info.latest || !info.available) return;
+    const key = `${info.latest}:${info.downloaded}`;
+    if (this.d.state.get<string>(ANNOUNCED_KEY) === key) return;
+    this.d.state.set(ANNOUNCED_KEY, key);
+    this.announce(info).catch((err) => this.d.log.warn('update announcement failed', { err }));
+  }
+
+  /**
+   * The daily check (JOB_TYPES.updateCheck) and "Check now" (`POST /system/updates/check`,
+   * `force`: runs even with automatic checks off, never in air-gap). Downloads and stages a newer
+   * release where core can.
+   */
+  async check(o: { force?: boolean } = {}): Promise<UpdateInfo> {
+    if (!o.force && !this.enabled()) return this.info();
+    if (this.d.settings.get('airgap')) return this.info();
+    const { rel, latest } = await this.refresh();
+    const info = this.info();
+    if (!info.available || !latest || !rel) return info;
+    if (this.canDownload() && this.staged() !== latest) {
+      try {
+        await this.stage(rel, latest);
+      } catch (err) {
+        // A release without assets is announced as available (applied with the installer); a
+        // failed download throws before anything is announced: the next check retries it.
+        if (!(err instanceof UpdateError && err.code === 'no_assets')) throw err;
       }
     }
     const after = this.info();
-    // Announce each (version, downloaded) state once, whatever happened on earlier checks.
-    const key = `${latest}:${after.downloaded}`;
-    if (this.d.state.get<string>(ANNOUNCED_KEY) !== key) {
-      this.d.state.set(ANNOUNCED_KEY, key);
-      this.announce(after).catch((err) => this.d.log.warn('update announcement failed', { err }));
-    }
+    this.announceOnce(after);
     return after;
+  }
+
+  /**
+   * "Check now" (`POST /system/updates/check`, `ot update check`): ask GitHub even with the daily
+   * check off (never in air-gap) and answer as soon as the release is recorded. A newer release is
+   * downloaded in the background, as "Download" does, so status() shows `downloading` and a
+   * failed download lands in `download_error` instead of failing the check.
+   */
+  async checkNow(): Promise<UpdateStatus> {
+    if (this.d.settings.get('airgap')) throw new UpdateError('airgap', 'update checks are off in air-gap mode');
+    let found: Awaited<ReturnType<Updates['refresh']>>;
+    try {
+      found = await this.refresh();
+    } catch (err) {
+      throw new UpdateError('check_failed', `the release check failed: ${(err as Error).message}`);
+    }
+    const { rel, latest } = found;
+    const info = this.info();
+    if (info.available && rel && latest && this.canDownload() && this.staged() !== latest) {
+      if (this.inflight?.version !== latest) this.downloadError = null;
+      this.followDownload(this.stage(rel, latest));
+    } else {
+      this.announceOnce(info);
+    }
+    return this.status();
+  }
+
+  /**
+   * `POST /system/updates/download` ("Download"), and the first half of "Download and install":
+   * start downloading the latest release in the background and answer at once (status() shows
+   * the progress). `thenApply` starts the update unit when the download is verified and staged.
+   */
+  async startDownload(o: { thenApply?: boolean } = {}): Promise<UpdateStatus> {
+    if (this.d.settings.get('airgap')) throw new UpdateError('airgap', 'updates are off in air-gap mode');
+    if (!this.canDownload())
+      throw new UpdateError(
+        'download_unsupported',
+        `this box does not download releases itself; update it with: ${MANUAL_UPDATE_HINT}`,
+      );
+    const info = this.info();
+    if (!info.available || !info.latest) throw new UpdateError('no_update', 'there is no newer release to download');
+    if (info.downloaded) {
+      if (o.thenApply) await this.apply();
+      return this.status();
+    }
+    if (o.thenApply) this.applyAfterDownload = true;
+    if (this.inflight) {
+      this.followDownload(this.inflight.done);
+      return this.status();
+    }
+    // The stored release has no asset URLs: look it up again (a newer one may have appeared).
+    let found: Awaited<ReturnType<Updates['refresh']>>;
+    try {
+      found = await this.refresh();
+    } catch (err) {
+      this.applyAfterDownload = false;
+      throw new UpdateError('check_failed', (err as Error).message);
+    }
+    const { rel, latest } = found;
+    if (!rel || !latest || compareVersions(latest, this.d.version) <= 0) {
+      this.applyAfterDownload = false;
+      throw new UpdateError('no_update', 'there is no newer release to download');
+    }
+    this.downloadError = null;
+    this.followDownload(this.stage(rel, latest));
+    return this.status();
+  }
+
+  /** After a download: announce it, then start the update unit when "Download and install" asked. */
+  private followDownload(done: Promise<void>) {
+    done
+      .then(async () => {
+        this.announceOnce(this.info());
+        if (!this.applyAfterDownload) return;
+        this.applyAfterDownload = false;
+        try {
+          await this.apply();
+        } catch (err) {
+          this.downloadError = `the update was downloaded but did not start: ${(err as Error).message}`;
+          this.d.log.warn('update apply after download failed', { err: (err as Error).message });
+        }
+      })
+      .catch((err: unknown) => {
+        // Recorded by stage() as download_error. A release without assets is still announced as
+        // available: it is applied with the installer.
+        if (err instanceof UpdateError && err.code === 'no_assets') this.announceOnce(this.info());
+      });
+  }
+
+  /** Replace the "Downloading" Home card: the download stopped, and the owner can retry it. */
+  private announceDownloadFailed(version: string, error: string) {
+    const title = `Could not download opentruffle ${version}`;
+    const body = 'Retry the download from Settings → System.';
+    try {
+      this.d.cards?.()?.upsert({
+        kind: 'text',
+        title,
+        body,
+        data: { markdown: `**${title}**\n\n${body}\n\n\`${error.slice(0, 300)}\`` },
+        actions: [
+          { type: 'navigate', id: 'open', label: 'Open Settings', href: '/settings/system#updates', style: 'primary' },
+        ],
+        priority: 30,
+        dedupe_key: 'system-update',
+        source_context_ids: [],
+      });
+    } catch (err) {
+      this.d.log.warn('update announcement failed', { err });
+    }
+  }
+
+  private async announceDownloading(version: string) {
+    const title = `Downloading opentruffle ${version}`;
+    const body = 'It downloads in the background. You can install it from Settings → System when it is ready.';
+    this.d.cards?.()?.upsert({
+      kind: 'text',
+      title,
+      body,
+      data: { markdown: `**${title}**\n\n${body}` },
+      actions: [],
+      priority: 30,
+      dedupe_key: 'system-update',
+      source_context_ids: [],
+    });
+    await this.d.notifier?.notify({
+      title,
+      body,
+      urgency: 'low',
+      link: '/settings/system',
+      tag: 'system-update-download',
+    });
   }
 
   private async announce(info: UpdateInfo) {
@@ -280,10 +519,30 @@ export class Updates {
     await this.d.notifier?.notify({ title, body, urgency: 'low', link: '/settings/system', tag: 'system-update' });
   }
 
-  /** `POST /system/updates/apply`: hand the staged release to opentruffle-update.service. */
+  /**
+   * `POST /system/updates/apply` ("Install and restart" / "Download and install"): hand the
+   * staged release to opentruffle-update.service, which verifies it as root, swaps it in and
+   * rolls back when the health check fails. A release that is not downloaded yet is downloaded
+   * first, in the background (status() shows it), and installed when it is staged.
+   */
+  async requestApply(): Promise<UpdateStatus> {
+    const info = this.info();
+    if (info.available && !info.downloaded && this.canDownload() && !this.d.settings.get('airgap'))
+      return this.startDownload({ thenApply: true });
+    await this.apply();
+    return this.status();
+  }
+
+  /** Start the update unit for the staged release. */
   async apply(): Promise<UpdateInfo> {
     const info = this.info();
-    if (!info.available || !info.downloaded) throw new UpdateError('not_staged', 'no downloaded update to apply');
+    if (!info.available || !info.downloaded)
+      throw new UpdateError(
+        'not_staged',
+        info.available && !this.canDownload()
+          ? `no downloaded update to apply; this box does not download releases itself, update it with: ${MANUAL_UPDATE_HINT}`
+          : 'no downloaded update to apply',
+      );
     const cmd = this.d.systemctl ?? 'systemctl';
     const args = ['start', '--no-block', 'opentruffle-update.service'];
     const r = await this.d.run(cmd, args, { timeoutMs: 30_000 });
@@ -296,7 +555,14 @@ export class Updates {
 export class UpdateError extends Error {
   override name = 'UpdateError';
   constructor(
-    readonly code: 'not_staged' | 'apply_failed',
+    readonly code:
+      | 'not_staged'
+      | 'apply_failed'
+      | 'check_failed'
+      | 'no_assets'
+      | 'no_update'
+      | 'download_unsupported'
+      | 'airgap',
     message: string,
   ) {
     super(message);

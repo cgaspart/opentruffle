@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { migrate, openDb } from '@opentruffle/db';
@@ -112,32 +112,79 @@ describe('Updates', () => {
     expect(existsSync(join(vdir, `${releaseAssetName('1.1.0')}.minisig`))).toBe(true);
     expect(readFileSync(join(dataDir, 'updates', 'staged'), 'utf8')).toBe('1.1.0\n');
     await new Promise((r) => setTimeout(r, 0));
-    expect(cards).toHaveLength(1);
-    expect(cards[0]).toMatchObject({ dedupe_key: 'system-update', title: 'opentruffle 1.1.0 is ready' });
-    expect(notes).toHaveLength(1);
+    // Told when the download starts (one Home card, replaced in place), then when it is ready.
+    expect(cards.map((c) => [c.dedupe_key, c.title])).toEqual([
+      ['system-update', 'Downloading opentruffle 1.1.0'],
+      ['system-update', 'opentruffle 1.1.0 is ready'],
+    ]);
+    expect(notes.map((n) => [n.tag, n.title])).toEqual([
+      ['system-update-download', 'Downloading opentruffle 1.1.0'],
+      ['system-update', 'opentruffle 1.1.0 is ready'],
+    ]);
 
     fetched = [];
     await u.check();
     expect(fetched.filter((f) => f.startsWith('https://dl.example/'))).toEqual([]);
-    expect(cards).toHaveLength(1);
+    expect(cards).toHaveLength(2);
   });
 
-  it('announces once when the first download fails and a later check stages it', async () => {
+  it('replaces the downloading card when the download fails, and a later check stages it', async () => {
     const u = updates();
     failDownloads = 1;
     await expect(u.check()).rejects.toThrow(/HTTP 504/);
     await new Promise((r) => setTimeout(r, 0));
-    expect(notes).toEqual([]);
+    // Only the "downloading" notice: nothing says it is ready.
+    expect(notes.map((n) => n.title)).toEqual(['Downloading opentruffle 1.1.0']);
     expect(u.info()).toMatchObject({ latest: '1.1.0', available: true, downloaded: false });
+    expect(u.status()).toMatchObject({ downloading: false, download_error: expect.stringMatching(/HTTP 504/) });
+
+    // The "Downloading" card is replaced: the download failed and can be retried.
+    expect(cards.map((c) => [c.dedupe_key, c.title])).toEqual([
+      ['system-update', 'Downloading opentruffle 1.1.0'],
+      ['system-update', 'Could not download opentruffle 1.1.0'],
+    ]);
+    expect(cards[1]?.actions).toEqual([
+      expect.objectContaining({ type: 'navigate', href: '/settings/system#updates' }),
+    ]);
 
     const info = await u.check();
     expect(info).toMatchObject({ latest: '1.1.0', downloaded: true });
+    expect(u.status().download_error).toBeNull();
     await new Promise((r) => setTimeout(r, 0));
-    expect(notes).toHaveLength(1);
-    expect(notes[0]).toMatchObject({ title: 'opentruffle 1.1.0 is ready', body: 'Apply it from Settings → System.' });
+    // The retry announces the download again, then that it is ready.
+    expect(notes.map((n) => n.title)).toEqual([
+      'Downloading opentruffle 1.1.0',
+      'Downloading opentruffle 1.1.0',
+      'opentruffle 1.1.0 is ready',
+    ]);
+    expect(notes[2]).toMatchObject({ body: 'Apply it from Settings → System.' });
+    expect(cards.at(-1)?.title).toBe('opentruffle 1.1.0 is ready');
     await u.check();
     await new Promise((r) => setTimeout(r, 0));
-    expect(notes).toHaveLength(1);
+    expect(notes).toHaveLength(3);
+  });
+
+  it('"Check now" answers once the release is recorded and downloads in the background', async () => {
+    const u = updates({ check: false });
+    const r = await u.checkNow();
+    expect(r).toMatchObject({ latest: '1.1.0', available: true, downloading: true, downloading_version: '1.1.0' });
+    await u.settled();
+    await new Promise((res) => setTimeout(res, 0));
+    expect(u.status()).toMatchObject({ downloaded: true, downloading: false });
+    expect(notes.map((n) => n.title)).toEqual(['Downloading opentruffle 1.1.0', 'opentruffle 1.1.0 is ready']);
+    // Already staged: nothing to download.
+    expect(await u.checkNow()).toMatchObject({ downloaded: true, downloading: false });
+
+    // A release without assets is announced as available (applied with the installer).
+    release = { tag_name: 'v1.2.0', body: 'Even faster.' };
+    expect(await u.checkNow()).toMatchObject({ latest: '1.2.0', downloading: true });
+    await u.settled();
+    await new Promise((res) => setTimeout(res, 0));
+    expect(u.status()).toMatchObject({ downloaded: false, download_error: expect.stringMatching(/no linux-x64/) });
+    expect(notes.at(-1)?.title).toBe('opentruffle 1.2.0 is ready');
+    expect(cards.at(-1)?.title).toBe('opentruffle 1.2.0 is ready');
+    settings.set('airgap', true);
+    await expect(u.checkNow()).rejects.toMatchObject({ code: 'airgap' });
   });
 
   it('lets the owner turn the check off even when the toml turned it on', async () => {
@@ -179,5 +226,105 @@ describe('Updates', () => {
     expect(info).toMatchObject({ latest: '1.1.0', available: true, downloaded: false });
     release = { tag_name: 'v0.9.0' };
     expect(await u.check()).toMatchObject({ latest: '0.9.0', available: false });
+  });
+
+  it('downloads on demand when the daily download did not run, and shows the progress', async () => {
+    const u = updates({ download: true });
+    // Recorded by a check that could not download (e.g. no assets at the time).
+    const bare = release;
+    release = { tag_name: 'v1.1.0', body: 'Faster Dream.' };
+    expect(await u.check()).toMatchObject({ available: true, downloaded: false });
+    expect(u.status()).toMatchObject({
+      downloading: false,
+      can_download: true,
+      download_error: 'release 1.1.0 has no linux-x64 tarball and signature',
+    });
+    await expect(u.apply()).rejects.toMatchObject({ code: 'not_staged' });
+
+    release = bare;
+    const started = await u.startDownload();
+    expect(started).toMatchObject({ downloading: true, downloading_version: '1.1.0', apply_after_download: false });
+    await u.settled();
+    expect(u.status()).toMatchObject({ downloaded: true, downloading: false, download_error: null });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(notes.map((n) => n.title)).toEqual([
+      'opentruffle 1.1.0 is ready',
+      'Downloading opentruffle 1.1.0',
+      'opentruffle 1.1.0 is ready',
+    ]);
+    expect(notes.at(-1)?.body).toBe('Apply it from Settings → System.');
+  });
+
+  it('"Download and install" downloads first, then starts the update unit', async () => {
+    const u = updates({ download: true, check: false });
+    release = { ...release, tag_name: 'v1.1.0' };
+    await u.check({ force: true }).catch(() => {});
+    // Force a fresh state: nothing staged yet.
+    rmSync(join(dataDir, 'updates'), { recursive: true, force: true });
+    run.on((cmd) => cmd === 'systemctl', {});
+    const r = await u.requestApply();
+    expect(r).toMatchObject({ downloading: true, apply_after_download: true });
+    expect(run.calls.filter((c) => c.cmd === 'systemctl')).toEqual([]);
+    await u.settled();
+    await new Promise((res) => setTimeout(res, 0));
+    expect(run.calls.filter((c) => c.cmd === 'systemctl').map((c) => c.args)).toEqual([
+      ['start', '--no-block', 'opentruffle-update.service'],
+    ]);
+    expect(u.status()).toMatchObject({ downloaded: true, downloading: false, apply_after_download: false });
+  });
+
+  it('records a failed on-demand download and a refused install', async () => {
+    const u = updates({ download: true, check: false });
+    await u.check({ force: true });
+    rmSync(join(dataDir, 'updates'), { recursive: true, force: true });
+    failDownloads = 1;
+    await u.startDownload();
+    await u.settled();
+    expect(u.status()).toMatchObject({ downloaded: false, downloading: false });
+    expect(u.status().download_error).toMatch(/HTTP 504/);
+
+    run.on((cmd) => cmd === 'systemctl', { code: 1, stderr: 'Access denied' });
+    await u.requestApply();
+    await u.settled();
+    await new Promise((res) => setTimeout(res, 0));
+    expect(u.status()).toMatchObject({ downloaded: true });
+    expect(u.status().download_error).toMatch(/downloaded but did not start: .*Access denied/);
+  });
+
+  it('refuses an on-demand download where core cannot download, and points at the installer', async () => {
+    const u = updates({ download: false });
+    await u.check();
+    expect(u.status()).toMatchObject({ available: true, downloaded: false, can_download: false });
+    await expect(u.startDownload()).rejects.toMatchObject({ code: 'download_unsupported' });
+    await expect(u.requestApply()).rejects.toMatchObject({
+      code: 'not_staged',
+      message: expect.stringContaining('install.sh update'),
+    });
+    release = { tag_name: 'v0.9.0' };
+    await u.check();
+    const v = updates({ download: true });
+    await expect(v.startDownload()).rejects.toMatchObject({ code: 'no_update' });
+    settings.set('airgap', true);
+    await expect(v.startDownload()).rejects.toMatchObject({ code: 'airgap' });
+  });
+
+  it('reports the last update outcome, including a rollback', async () => {
+    const u = updates();
+    expect(u.info().last_result).toBeNull();
+    mkdirSync(join(dataDir, 'updates'), { recursive: true });
+    writeFileSync(
+      join(dataDir, 'updates', 'last-result.json'),
+      JSON.stringify({
+        ok: false,
+        from: '1.0.0',
+        to: '1.1.0',
+        error: 'health check failed; rolled back',
+        dream_doctor: null,
+        finished_at: 1_700_000_000_000,
+      }),
+    );
+    expect(u.info().last_result).toMatchObject({ ok: false, from: '1.0.0', to: '1.1.0' });
+    writeFileSync(join(dataDir, 'updates', 'last-result.json'), '{"ok":"maybe"}');
+    expect(u.info().last_result).toBeNull();
   });
 });

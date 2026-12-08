@@ -3,8 +3,9 @@ import type { AppManifestParsed, InstallRequest, PermissionLevel, ScheduleSpec }
 import { type Args, bool, type Command, intOption, list, requirePositional, str } from '../command.js';
 import type { Ctx } from '../context.js';
 import { ApiCallError, CliError, EXIT, UsageError } from '../exit.js';
+import { DataSources, EXTRA, PurgeResult } from '../extras.js';
 import type { ApiClient } from '../http/client.js';
-import { formatBytes, table, truncate } from '../output.js';
+import { formatBytes, formatTime, table, truncate } from '../output.js';
 import { packAppDir } from '../tar-pack.js';
 import { checkAppDir, findTemplate, installRequestFor, planSteps, scaffoldApp } from './apps-local.js';
 import {
@@ -48,6 +49,32 @@ function coreIsLocal(baseUrl: string): boolean {
     return false;
   }
 }
+
+async function confirmed(ctx: Ctx, a: Args, question: string): Promise<boolean> {
+  if (bool(a, 'yes')) return true;
+  const answer = await ctx.io.prompt(question);
+  if (answer === null) throw new UsageError('confirm with --yes');
+  return /^y(es)?$/i.test(answer.trim());
+}
+
+/** "Delete data from this connection" (O10): separate from removing it. */
+async function forget(ctx: Ctx, a: Args, kind: 'connection' | 'app'): Promise<number> {
+  const id = requirePositional(a, 0, kind === 'app' ? 'app id' : 'connection id');
+  const what = kind === 'app' ? `everything ${id} brought in` : `everything connection ${id} brought in`;
+  const question = `Delete ${what}, with its Bulletin posts and Home cards? It stays connected (if it still is); facts already learned from it stay in memory. [y/N] `;
+  if (!(await confirmed(ctx, a, question))) return EXIT.error;
+  const r = await ctx.client().extra(kind === 'app' ? EXTRA.appData(id) : EXTRA.connectionData(id), PurgeResult);
+  if (ctx.json) ctx.printJson(r);
+  else {
+    ctx.out(`deleted ${r.deleted} item${r.deleted === 1 ? '' : 's'} from ${id}`);
+    ctx.out('facts already learned from it stay in memory (remove them in Settings → Memory)');
+  }
+  return EXIT.ok;
+}
+
+const FORGET_OPTIONS = {
+  yes: { type: 'boolean', short: 'y', description: 'do not ask for confirmation' },
+} as const satisfies Command['options'];
 
 async function runValidate(ctx: Ctx, a: Args): Promise<number> {
   const dir = resolve(ctx.deps.cwd, a.positionals[0] ?? '.');
@@ -482,9 +509,45 @@ Examples:
         }
         await ctx.client().call('DELETE /apps/:id', { params: { id }, query: { purge_data: bool(a, 'purge-data') } });
         if (ctx.json) ctx.printJson({ ok: true });
-        else ctx.out(`removed ${id}`);
+        else
+          ctx.out(
+            `removed ${id}${bool(a, 'purge-data') ? '' : `; what it brought in stays (delete it with: ot apps forget ${id})`}`,
+          );
         return EXIT.ok;
       },
+    },
+    {
+      name: 'data',
+      summary: 'what each app and connection brought in, removed ones included',
+      maxPositionals: 0,
+      async run(ctx) {
+        const { sources } = await ctx.client().extra(EXTRA.dataSources, DataSources);
+        if (ctx.json) ctx.printJson({ sources });
+        else if (!sources.length) ctx.out('no app has brought anything in');
+        else
+          ctx.out(
+            table(
+              sources.map((x) => [
+                x.app_name ?? x.app_id,
+                x.connection_id ?? '-',
+                x.label ?? (x.status === 'removed' ? '(removed)' : '-'),
+                x.items,
+                x.last_at ? formatTime(x.last_at) : '-',
+                x.status,
+              ]),
+              ['APP', 'CONNECTION', 'LABEL', 'ITEMS', 'LAST', 'STATUS'],
+            ),
+          );
+        return EXIT.ok;
+      },
+    },
+    {
+      name: 'forget',
+      summary: 'delete everything an app brought in, without uninstalling it (also after removal)',
+      usage: '<app-id>',
+      maxPositionals: 1,
+      options: FORGET_OPTIONS,
+      run: (ctx, a) => forget(ctx, a, 'app'),
     },
   ],
 };
@@ -607,9 +670,20 @@ export const connectionsCommand: Command = {
           .client()
           .call('DELETE /connections/:id', { params: { id }, query: { purge_data: bool(a, 'purge-data') } });
         if (ctx.json) ctx.printJson({ ok: true });
-        else ctx.out(`removed ${id}`);
+        else
+          ctx.out(
+            `removed ${id}${bool(a, 'purge-data') ? '' : `; what it brought in stays (delete it with: ot connections forget ${id})`}`,
+          );
         return EXIT.ok;
       },
+    },
+    {
+      name: 'forget',
+      summary: 'delete everything a connection brought in, keeping it connected (also after removal)',
+      usage: '<connection-id>',
+      maxPositionals: 1,
+      options: FORGET_OPTIONS,
+      run: (ctx, a) => forget(ctx, a, 'connection'),
     },
   ],
 };

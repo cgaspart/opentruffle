@@ -42,7 +42,7 @@ export interface FakeCoreOptions {
   handlers?: Partial<Record<RouteKey, Handler>>;
   /** Bearer key accepted for authenticated routes (default `test-key`). */
   apiKey?: string;
-  /** Requests outside /api (e.g. /v1, /mcp): return true when handled. */
+  /** Requests outside the route table (/v1, /mcp, server extras under /api): return true when handled. */
   extra?: (req: IncomingMessage, res: ServerResponse, body: Buffer) => boolean | Promise<boolean>;
   /** Listen on a unix socket instead of TCP. */
   socketPath?: string;
