@@ -1,0 +1,553 @@
+import { mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as agentPkg from '@opentruffle/agent';
+import * as ambientPkg from '@opentruffle/ambient';
+import * as appsPkg from '@opentruffle/apps';
+import * as browserPkg from '@opentruffle/browser';
+import * as connectorsPkg from '@opentruffle/connectors';
+import { dbMigrationSource, migrate, openDb } from '@opentruffle/db';
+import * as dreamPkg from '@opentruffle/dream';
+import * as inference from '@opentruffle/inference';
+import { createEventBus, createJobQueue, createSettings, type EventBusControl, systemClock } from '@opentruffle/kernel';
+import * as mapPkg from '@opentruffle/map';
+import * as memoryPkg from '@opentruffle/memory';
+import * as notifyPkg from '@opentruffle/notify';
+import * as proactivePkg from '@opentruffle/proactive';
+import * as sandboxPkg from '@opentruffle/sandbox';
+import {
+  type ChatEngine,
+  type Clock,
+  DATA_SUBDIRS,
+  type DreamDeps,
+  type EmbedEngine,
+  JOB_TYPES,
+  type JobQueueControl,
+  type KernelDeps,
+  type Logger,
+  type OtConfig,
+  type SettingsRepo,
+  type SqlDb,
+  settingsSeedFromConfig,
+  type Vault,
+} from '@opentruffle/shared';
+import * as speechPkg from '@opentruffle/speech';
+import { type Argon2Params, type AuthServices, createAuthServices } from './auth/index.js';
+import { ExportDownloads, runBackup, runExport } from './backup.js';
+import { type CommandRunner, execCommand } from './commands.js';
+import { missingJobHandlers, registerSystemJobs, trackedJobs } from './jobs.js';
+import { createSecrets, type Secrets } from './secrets.js';
+import { createServerState, type ServerState } from './state.js';
+import {
+  readProfileRecord,
+  type ServerSupervisor,
+  type SystemDeps,
+  SystemService,
+  writeProfileRecord,
+} from './system.js';
+import { Updates, type UpdatesDeps, updateCheckSeed } from './updates.js';
+
+/** Directory of this package's migrations (range 0700–0799). */
+export const SERVER_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
+export const serverMigrationSource = (): { owner: 'server'; dir: string } => ({
+  owner: 'server',
+  dir: SERVER_MIGRATIONS_DIR,
+});
+
+/** Every package's migrations, in the order the composition root applies them. */
+export const migrationSources = () => [
+  dbMigrationSource(),
+  agentPkg.agentMigrationSource(),
+  memoryPkg.memoryMigrationSource(),
+  proactivePkg.proactiveMigrationSource(),
+  appsPkg.appsMigrationSource(),
+  mapPkg.mapMigrationSource(),
+  dreamPkg.dreamMigrationSource(),
+  serverMigrationSource(),
+  notifyPkg.notifyMigrationSource(),
+  speechPkg.speechMigrationSource(),
+];
+
+/** The release version: `<release>/VERSION`, else this package's version. */
+export function readVersion(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const f of [join(here, '../../../VERSION'), join(here, '../../VERSION')]) {
+    try {
+      const v = readFileSync(f, 'utf8').trim();
+      if (/^\d+\.\d+\.\d+/.test(v)) return v;
+    } catch {
+      // not a release layout
+    }
+  }
+  try {
+    return (JSON.parse(readFileSync(join(here, '../package.json'), 'utf8')) as { version: string }).version;
+  } catch {
+    return '0.0.0';
+  }
+}
+
+/** Callers that arrive while `fn` runs share its promise; the next call after it settles starts anew. */
+export function singleFlight<T>(fn: () => Promise<T>): () => Promise<T> {
+  let inflight: Promise<T> | null = null;
+  return () => {
+    inflight ??= fn().finally(() => {
+      inflight = null;
+    });
+    return inflight;
+  };
+}
+
+/** Seams for tests and dev; production leaves them unset. */
+export interface CoreOptions {
+  config: OtConfig;
+  log: Logger;
+  clock?: Clock;
+  version?: string;
+  /** An open database (default `<data>/db/opentruffle.sqlite`); migrations are applied either way. */
+  db?: SqlDb;
+  fetch?: typeof fetch;
+  /** External commands (systemctl, tailscale, journalctl). */
+  run?: CommandRunner;
+  chat?: ChatEngine;
+  embed?: EmbedEngine;
+  supervisor?: ServerSupervisor;
+  vault?: Vault;
+  trainer?: DreamDeps['trainer'];
+  dreamTuning?: dreamPkg.DreamOptions['tuning'];
+  dreamAutoStart?: boolean;
+  speechEngine?: speechPkg.SpeechEngine;
+  sandboxRunner?: sandboxPkg.SandboxRunner;
+  browserDriver?: browserPkg.BrowserDriver;
+  appsProcessRunner?: appsPkg.AppRunner;
+  /** `false` disables Podman for apps even when a socket is configured. */
+  podman?: boolean;
+  mapRunner?: mapPkg.MapOptions['runner'];
+  agentLimits?: agentPkg.AgentOptions['limits'];
+  argon2?: Argon2Params;
+  system?: Partial<Pick<SystemDeps, 'connector' | 'statusFile' | 'testTarget' | 'sysfs' | 'systemd' | 'recentLogs'>>;
+  updates?: Partial<Pick<UpdatesDeps, 'apiBase' | 'download' | 'repo'>>;
+}
+
+/** Every module, wired. The HTTP app is built from this (app.ts); main.ts starts and stops it. */
+export interface Core {
+  readonly config: OtConfig;
+  readonly version: string;
+  readonly startedAt: number;
+  readonly db: SqlDb;
+  readonly bus: EventBusControl;
+  readonly jobs: JobQueueControl;
+  readonly clock: Clock;
+  readonly log: Logger;
+  readonly settings: SettingsRepo;
+  readonly state: ServerState;
+  readonly kernel: KernelDeps;
+  readonly chat: ChatEngine;
+  readonly embed: EmbedEngine;
+  readonly supervisor: ServerSupervisor;
+  readonly vault: Vault;
+  readonly secrets: Secrets;
+  readonly frontier: ReturnType<typeof inference.createFrontierClient>;
+  readonly memory: memoryPkg.MemoryModuleFull;
+  readonly notifier: notifyPkg.NotifierModule;
+  readonly agent: agentPkg.Agent;
+  readonly agentDeps: agentPkg.AgentFactoryDeps;
+  readonly proactive: proactivePkg.ProactiveModule;
+  readonly apps: appsPkg.AppsModule;
+  readonly appsDeps: appsPkg.AppsModuleDeps;
+  readonly browser: browserPkg.BrowserModule;
+  readonly browserDeps: browserPkg.BrowserModuleDeps;
+  readonly sandbox: sandboxPkg.SandboxModule;
+  readonly sandboxDeps: sandboxPkg.SandboxModuleDeps;
+  readonly speech: speechPkg.SpeechModule;
+  readonly speechDeps: speechPkg.SpeechModuleDeps;
+  readonly map: mapPkg.MapModuleFull;
+  readonly dream: dreamPkg.DreamModule;
+  readonly ambient: ambientPkg.AmbientModule;
+  readonly ambientDeps: ambientPkg.AmbientModuleDeps;
+  readonly notifyDeps: notifyPkg.NotifyModuleDeps;
+  readonly auth: AuthServices;
+  readonly system: SystemService;
+  readonly updates: Updates;
+  readonly downloads: ExportDownloads;
+  backup(): ReturnType<typeof runBackup>;
+  exportData(): ReturnType<typeof runExport>;
+  /** Job types with a registered handler. */
+  registeredJobs(): string[];
+  /** Re-read the installer's files (air-gap marker; profile record when it changed underneath). */
+  resync(): { airgap: boolean; profile: string };
+  /** Start the job queue, proactive scheduler and timers. */
+  start(): void;
+  /** Stop everything and close the database. */
+  stop(): Promise<void>;
+}
+
+/**
+ * The composition root (§3.1): the only place that knows every package. Builds the kernel, the
+ * engines, then each domain package with its real `create*`, registers every ToolProvider on the
+ * agent and every job handler, and syncs the installer's state (air-gap marker, engine profile).
+ */
+export function createCore(o: CoreOptions): Core {
+  const { config } = o;
+  const clock = o.clock ?? systemClock;
+  const log = o.log;
+  const version = o.version ?? readVersion();
+  const startedAt = clock.now();
+  const dataDir = config.data_dir;
+  const run = o.run ?? execCommand;
+  const fetchFn = o.fetch ?? globalThis.fetch.bind(globalThis);
+
+  // ---- kernel ---------------------------------------------------------------------------------
+  const db = o.db ?? openDb(join(dataDir, DATA_SUBDIRS.db));
+  migrate(db, { sources: migrationSources(), now: () => clock.now() });
+  const bus = createEventBus({ db, clock, log: log.child({ mod: 'bus' }) });
+  const tracked = trackedJobs(createJobQueue({ db, clock, log: log.child({ mod: 'jobs' }) }));
+  const jobs = tracked.jobs;
+  // `[updates] check` seeds the setting at first boot only (insert-if-absent): from then on
+  // Settings → System is the authority, and the toml cannot override the owner's choice.
+  const settings = createSettings({
+    db,
+    clock,
+    log,
+    seed: { ...settingsSeedFromConfig(config), ...updateCheckSeed(config) },
+  });
+  const state = createServerState(db, clock);
+  const kernel: KernelDeps = { db, bus, jobs, clock, log, settings, config };
+  for (const sub of [DATA_SUBDIRS.blobs, DATA_SUBDIRS.models, 'run'])
+    mkdirSync(join(dataDir, sub), { recursive: true });
+
+  // ---- installer state: engine profile record (the air-gap marker is synced below) -------------
+  const recorded = readProfileRecord(dataDir);
+
+  // ---- engines --------------------------------------------------------------------------------
+  const supervisor: ServerSupervisor =
+    o.supervisor ??
+    inference.createSupervisor({
+      clock,
+      log,
+      config,
+      fetch: fetchFn,
+      ...(recorded ? { initialProfile: recorded } : {}),
+      onProfileChange: (p) => writeProfileRecord(dataDir, p),
+    });
+  const chat =
+    o.chat ??
+    inference.createChatEngine({
+      clock,
+      log,
+      config,
+      fetch: fetchFn,
+      baseUrl: inference.chatEngineUrl(config),
+      profile: () => supervisor.profile(),
+    });
+  const embed =
+    o.embed ?? inference.createEmbedEngine({ clock, log, config, fetch: fetchFn, baseUrl: config.engines.embed_url });
+
+  // ---- vault and secrets ----------------------------------------------------------------------
+  const vault =
+    o.vault ??
+    appsPkg.createFileVault({
+      path: join(dataDir, DATA_SUBDIRS.vault),
+      keys: [
+        appsPkg.systemdCredsKeySource({}),
+        ...(config.dev ? [appsPkg.fileKeySource(join(dataDir, 'vault', 'vault.key'))] : []),
+      ],
+      log: log.child({ mod: 'vault' }),
+    });
+  const secrets = createSecrets(() => vault);
+  const frontier = inference.createFrontierClient({
+    clock,
+    log,
+    config,
+    fetch: fetchFn,
+    settings,
+    secret: (k) => secrets.get(k),
+  });
+
+  // ---- domain packages ------------------------------------------------------------------------
+  let proactive: proactivePkg.ProactiveModule | undefined;
+  let dream: dreamPkg.DreamModule | undefined;
+  const memory = memoryPkg.createMemory({ ...kernel, chat, embed, cards: () => requireProactive().cards });
+  const notifyDeps: notifyPkg.NotifyModuleDeps = { ...kernel, vault, fetch: fetchFn };
+  const notifier = notifyPkg.createNotifier(notifyDeps);
+  const agentDeps: agentPkg.AgentFactoryDeps = {
+    ...kernel,
+    chat,
+    memory,
+    retriever: memory.retriever,
+    notifier,
+    dream: () => requireDream(),
+    blobsDir: join(dataDir, DATA_SUBDIRS.blobs),
+    ...(o.agentLimits ? { limits: o.agentLimits } : {}),
+  };
+  const agent = agentPkg.createAgent(agentDeps);
+  proactive = proactivePkg.createProactive({ ...kernel, agent, retriever: memory.retriever, memory, notifier, chat });
+  const requireProactive = () => {
+    if (!proactive) throw new Error('proactive is not ready');
+    return proactive;
+  };
+  const podmanSocket = config.podman.socket ?? process.env.CONTAINER_HOST?.replace(/^unix:\/\//, '');
+  const appsDeps: appsPkg.AppsModuleDeps = {
+    ...kernel,
+    sink: proactive,
+    notifier,
+    scheduler: proactive.scheduler,
+    cards: proactive.cards,
+    embed,
+    builtinApps: connectorsPkg.builtinApps,
+    vault,
+    fetch: fetchFn,
+    ...(podmanSocket && o.podman !== false ? { podmanSocket } : {}),
+    ...(o.podman === false ? { podmanRunner: null } : {}),
+    ...(o.appsProcessRunner ? { processRunner: o.appsProcessRunner } : {}),
+  };
+  const apps = appsPkg.createApps(appsDeps);
+  // The agent reads `apps` lazily (dynamic app tools, app_call): late-bind it on the same deps object.
+  agentDeps.apps = apps;
+
+  const browserDeps: browserPkg.BrowserModuleDeps = {
+    ...kernel,
+    vault,
+    fetch: fetchFn,
+    ...(o.browserDriver ? { driver: o.browserDriver } : {}),
+  };
+  const browser = browserPkg.createBrowser(browserDeps);
+  try {
+    // The ot-browser container reads the control token from the profiles volume at start.
+    browser.vncToken();
+  } catch (err) {
+    log.warn('could not create the browser control token', { err });
+  }
+
+  const sandboxDeps: sandboxPkg.SandboxModuleDeps = {
+    ...kernel,
+    agent,
+    gate: agent.gate,
+    apps,
+    notifier,
+    sink: proactive,
+    ...(o.sandboxRunner
+      ? { runner: o.sandboxRunner }
+      : config.dev
+        ? { runner: sandboxPkg.createProcessRunner({ log }) }
+        : {}),
+  };
+  const sandbox = sandboxPkg.createSandbox(sandboxDeps);
+
+  const speechDeps: speechPkg.SpeechModuleDeps = {
+    ...kernel,
+    modelsDir: join(dataDir, DATA_SUBDIRS.models),
+    agent,
+    ...(o.speechEngine ? { engine: o.speechEngine } : {}),
+  };
+  const speech = speechPkg.createSpeech(speechDeps);
+
+  const map = mapPkg.createMap({
+    ...kernel,
+    chat,
+    embed,
+    retriever: memory.retriever,
+    agent,
+    cards: () => requireProactive().cards,
+    ...(o.mapRunner ? { runner: o.mapRunner } : {}),
+  });
+
+  dream = dreamPkg.createDream({
+    ...kernel,
+    chat,
+    supervisor,
+    agent,
+    memory,
+    retriever: memory.retriever,
+    notifier,
+    profile: () => supervisor.profile(),
+    ...(o.trainer ? { trainer: o.trainer } : {}),
+    ...(o.dreamTuning ? { tuning: o.dreamTuning } : {}),
+    autoStart: false,
+  });
+  const requireDream = () => {
+    if (!dream) throw new Error('dream is not ready');
+    return dream;
+  };
+
+  const ambientDeps: ambientPkg.AmbientModuleDeps = { ...kernel, vault, fetch: fetchFn };
+  const ambient = ambientPkg.createAmbient(ambientDeps);
+
+  // ---- tools: every package's ToolProvider on the agent (proactive registers its own) ----------
+  const providers = [
+    memory.toolProvider,
+    appsPkg.tools({ ...appsDeps, apps }),
+    connectorsPkg.tools({
+      settings,
+      config,
+      log: log.child({ pkg: 'connectors' }),
+      fetch: fetchFn,
+      secret: (k) => secrets.get(k),
+    }),
+    notifyPkg.tools({ ...notifyDeps, notifier }),
+    browser.provider,
+    sandbox.provider,
+    speechPkg.tools({ ...speechDeps, speech }),
+    map.toolProvider,
+    dream.toolProvider,
+    ambientPkg.tools({ ...ambientDeps, ambient }),
+    inference.frontierTools({ db, settings, log, frontier }),
+  ];
+  for (const p of providers) agent.registerProvider(p);
+
+  // ---- server services --------------------------------------------------------------------------
+  const auth = createAuthServices(db, clock, state, {
+    rpName: () => settings.get('assistant_name') || 'opentruffle',
+    ...(o.argon2 ? { argon2: o.argon2 } : {}),
+  });
+  const system = new SystemService({
+    db,
+    config,
+    settings,
+    clock,
+    log: log.child({ mod: 'system' }),
+    run,
+    supervisor,
+    dream: () => dream,
+    version,
+    startedAt,
+    ...o.system,
+  });
+  const updates = new Updates({
+    dataDir,
+    version,
+    config,
+    settings,
+    state,
+    clock,
+    log: log.child({ mod: 'updates' }),
+    run,
+    fetch: fetchFn,
+    notifier,
+    cards: () => proactive?.cards,
+    ...o.updates,
+  });
+  const downloads = new ExportDownloads(clock);
+  const backupDeps = { db, dataDir, clock, log: log.child({ mod: 'backup' }) };
+  // One run of each at a time: the nightly job, "Back up now" and a double click share the run in
+  // flight instead of writing the same day's files concurrently.
+  const backup = singleFlight(() => runBackup(backupDeps));
+  const exportData = singleFlight(() => runExport({ ...backupDeps, downloads }));
+  registerSystemJobs({ jobs, backup, updates, airgap: () => settings.get('airgap') });
+
+  const missing = missingJobHandlers(tracked.registered());
+  if (missing.length) throw new Error(`no handler registered for job types: ${missing.join(', ')}`);
+
+  // ---- installer sync ---------------------------------------------------------------------------
+  system.syncAirgapFromMarker();
+  if (!recorded && !o.supervisor) {
+    try {
+      writeProfileRecord(dataDir, supervisor.profile());
+    } catch (err) {
+      log.warn('could not record the engine profile', { err });
+    }
+  }
+
+  let started = false;
+  const ensureUpdateSchedule = () => {
+    const exists = db
+      .prepare(
+        "SELECT 1 FROM schedules WHERE owner = 'system' AND json_extract(action, '$.type') = 'job' AND json_extract(action, '$.job') = ? LIMIT 1",
+      )
+      .get(JOB_TYPES.updateCheck);
+    if (exists) return;
+    proactive?.scheduler.create({
+      name: 'Release update check',
+      spec: { kind: 'times', run_times: ['05:15'] },
+      action: { type: 'job', job: JOB_TYPES.updateCheck },
+      owner: 'system',
+    });
+  };
+
+  const core: Core = {
+    config,
+    version,
+    startedAt,
+    db,
+    bus,
+    jobs,
+    clock,
+    log,
+    settings,
+    state,
+    kernel,
+    chat,
+    embed,
+    supervisor,
+    vault,
+    secrets,
+    frontier,
+    memory,
+    notifier,
+    agent,
+    agentDeps,
+    proactive,
+    apps,
+    appsDeps,
+    browser,
+    browserDeps,
+    sandbox,
+    sandboxDeps,
+    speech,
+    speechDeps,
+    map,
+    dream,
+    ambient,
+    ambientDeps,
+    notifyDeps,
+    auth,
+    system,
+    updates,
+    downloads,
+    backup,
+    exportData,
+    registeredJobs: () => tracked.registered(),
+    resync() {
+      const airgap = system.syncAirgapFromMarker();
+      const rec = readProfileRecord(dataDir);
+      if (rec && rec !== supervisor.profile()) {
+        log.warn('the recorded engine profile differs from the running one; switch it with the control channel', {
+          recorded: rec,
+          running: supervisor.profile(),
+        });
+      }
+      return { airgap, profile: supervisor.profile() };
+    },
+    start() {
+      if (started) return;
+      started = true;
+      try {
+        ensureUpdateSchedule();
+      } catch (err) {
+        log.warn('could not create the update-check schedule', { err });
+      }
+      jobs.start();
+      requireProactive().start();
+      if (o.dreamAutoStart !== false) requireDream().start();
+      auth.sessions.prune();
+      log.info('core started', { version, profile: supervisor.profile(), airgap: settings.get('airgap') });
+    },
+    async stop() {
+      const step = async (what: string, fn: () => unknown) => {
+        try {
+          await fn();
+        } catch (err) {
+          log.warn(`shutdown: ${what} failed`, { err });
+        }
+      };
+      await step('proactive', () => proactive?.stop());
+      await step('dream', () => dream?.stop());
+      await step('agent', () => agent.stop());
+      await step('jobs', () => jobs.stop());
+      await step('ambient', () => ambient.stop());
+      await step('speech', () => speech.close());
+      await step('apps', () => apps.close());
+      if (!o.db) await step('db', () => db.close());
+    },
+  };
+  return core;
+}

@@ -1,0 +1,146 @@
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { basename } from 'node:path';
+import { Readable } from 'node:stream';
+import { type BackupResult, type ExportResult, LogsQuery, routes, type SqlDb } from '@opentruffle/shared';
+import { Hono } from 'hono';
+import type { AuthEnv } from '../auth/index.js';
+import { EXPORT_DOWNLOAD_PREFIX, type ExportDownloads } from '../backup.js';
+import { HttpError, readJson, readQuery } from '../http-util.js';
+import { audit } from '../state.js';
+import { SystemError, type SystemService } from '../system.js';
+import { UpdateError, type Updates } from '../updates.js';
+
+export interface SystemRoutesDeps {
+  db: SqlDb;
+  system: SystemService;
+  updates: Updates;
+  backup: () => Promise<BackupResult>;
+  exportData: () => Promise<ExportResult>;
+  downloads: ExportDownloads;
+  now: () => number;
+}
+
+const R = routes;
+
+function rethrow(err: unknown): never {
+  if (err instanceof SystemError) throw new HttpError(err.status, err.code, err.message);
+  if (err instanceof UpdateError) throw new HttpError(err.code === 'not_staged' ? 409 : 502, err.code, err.message);
+  throw err;
+}
+
+/** `/system/*` (§3.4 System). */
+export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
+  const app = new Hono<AuthEnv>();
+  const { system } = d;
+  const log = (action: string, target?: string, details?: unknown) =>
+    audit(d.db, { now: d.now }, 'user', action, target, details);
+
+  app.get(R['GET /system/status'].path, async (c) => c.json(await system.status()));
+
+  app.get(R['GET /system/profile'].path, (c) => c.json({ profile: system.profile() }));
+
+  app.put(R['PUT /system/profile'].path, async (c) => {
+    const body = await readJson(c, R['PUT /system/profile'].body);
+    try {
+      const r = system.setProfile(body.profile);
+      r.done.catch(() => {});
+      log('system.profile', body.profile);
+    } catch (err) {
+      rethrow(err);
+    }
+    return c.json({ profile: body.profile }, 202);
+  });
+
+  app.post(R['POST /system/airgap'].path, async (c) => {
+    const body = await readJson(c, R['POST /system/airgap'].body);
+    try {
+      const out = await system.setAirgap(body.on);
+      log('system.airgap', body.on ? 'on' : 'off');
+      return c.json(out);
+    } catch (err) {
+      rethrow(err);
+    }
+  });
+
+  app.get(R['GET /system/airgap/verify'].path, async (c) => c.json(await system.verifyAirgap()));
+
+  app.get(R['GET /system/remote'].path, async (c) => c.json(await system.remoteStatus()));
+
+  app.post(R['POST /system/remote'].path, async (c) => {
+    const body = await readJson(c, R['POST /system/remote'].body);
+    try {
+      const out = await system.setRemote(body.on, body.login_server);
+      log('system.remote', body.on ? 'on' : 'off');
+      return c.json(out);
+    } catch (err) {
+      rethrow(err);
+    }
+  });
+
+  app.get(R['GET /system/updates'].path, (c) => c.json(d.updates.info()));
+
+  app.post(R['POST /system/updates/apply'].path, async (c) => {
+    try {
+      const info = await d.updates.apply();
+      log('system.update_apply', info.latest ?? undefined);
+      return c.json(info, 202);
+    } catch (err) {
+      rethrow(err);
+    }
+  });
+
+  app.post(R['POST /system/backup'].path, async (c) => c.json(await d.backup()));
+
+  app.post(R['POST /system/export'].path, async (c) => {
+    const out = await d.exportData();
+    log('system.export', basename(out.path));
+    return c.json(out);
+  });
+
+  app.get(`${EXPORT_DOWNLOAD_PREFIX}:token`, (c) => {
+    const path = d.downloads.take(c.req.param('token'));
+    if (!path) throw new HttpError(404, 'not_found', 'this download link has expired');
+    const size = statSync(path).size;
+    return new Response(Readable.toWeb(createReadStream(path)) as ReadableStream, {
+      headers: {
+        'content-type': 'application/zstd',
+        'content-length': String(size),
+        'content-disposition': `attachment; filename="${basename(path)}"`,
+        'cache-control': 'no-store',
+      },
+    });
+  });
+
+  app.get(R['GET /system/logs'].path, async (c) => {
+    const q = readQuery(c, LogsQuery);
+    try {
+      return c.json(await system.logs(q.tail, q.unit));
+    } catch (err) {
+      rethrow(err);
+    }
+  });
+
+  app.get(R['GET /system/lan/ca.crt'].path, () => {
+    const path = system.lanCaPath();
+    if (!existsSync(path)) throw new HttpError(404, 'not_found', 'no LAN certificate authority on this box');
+    return new Response(readFileSync(path), {
+      headers: {
+        'content-type': 'application/x-x509-ca-cert',
+        'content-disposition': 'attachment; filename="opentruffle-ca.crt"',
+      },
+    });
+  });
+
+  app.post(R['POST /system/factory-reset'].path, async (c) => {
+    const body = await readJson(c, R['POST /system/factory-reset'].body);
+    log('system.factory_reset', body.keep_models ? 'keep-models' : 'all');
+    try {
+      await system.factoryReset(body.keep_models);
+    } catch (err) {
+      rethrow(err);
+    }
+    return c.json({ ok: true as const }, 202);
+  });
+
+  return app;
+}

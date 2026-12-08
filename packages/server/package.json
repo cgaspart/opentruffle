@@ -8,19 +8,60 @@
   "engines": {
     "node": ">=22.12.0"
   },
+  "main": "./dist/main.js",
+  "bin": {
+    "opentruffle-server": "./dist/main.js"
+  },
   "exports": {
     ".": {
       "@opentruffle/source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./main": {
+      "@opentruffle/source": "./src/main.ts",
+      "types": "./dist/main.d.ts",
+      "default": "./dist/main.js"
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "migrations"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "start": "node dist/main.js",
+    "dev": "node scripts/dev.mjs",
+    "test": "vitest run --root ../.. --project server",
+    "test:int": "vitest run --root ../.. --project server test/integration.test.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@node-rs/argon2": "2.2.2",
+    "@opentruffle/agent": "workspace:*",
+    "@opentruffle/ambient": "workspace:*",
+    "@opentruffle/apps": "workspace:*",
+    "@opentruffle/browser": "workspace:*",
+    "@opentruffle/connectors": "workspace:*",
+    "@opentruffle/db": "workspace:*",
+    "@opentruffle/dream": "workspace:*",
+    "@opentruffle/inference": "workspace:*",
+    "@opentruffle/kernel": "workspace:*",
+    "@opentruffle/map": "workspace:*",
+    "@opentruffle/memory": "workspace:*",
+    "@opentruffle/notify": "workspace:*",
+    "@opentruffle/proactive": "workspace:*",
+    "@opentruffle/sandbox": "workspace:*",
+    "@opentruffle/shared": "workspace:*",
+    "@opentruffle/speech": "workspace:*",
+    "@simplewebauthn/server": "14.1.0",
+    "hono": "4.13.23",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@opentruffle/mock-llm": "workspace:*"
   }
 }

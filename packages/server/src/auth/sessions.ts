@@ -1,0 +1,175 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { newId } from '@opentruffle/kernel';
+import type { Clock, Device, SessionInfo, SqlDb } from '@opentruffle/shared';
+
+export const SESSION_COOKIE = 'ot_session';
+/** Sessions live 30 days and slide forward with use (refreshed once less than half remains). */
+export const SESSION_TTL_MS = 30 * 24 * 3600_000;
+/** `devices.last_seen_at` / `sessions.last_seen_at` are written at most this often per session. */
+const TOUCH_EVERY_MS = 60_000;
+/**
+ * Actions that mint account-recovery credentials (recovery codes, a new passkey) need a session
+ * signed in this recently: a stolen or unlocked device holding an old cookie cannot use them to
+ * take the account over. The PWA re-authenticates (passphrase or passkey) to get a fresh session.
+ */
+export const RECENT_SIGN_IN_MS = 10 * 60_000;
+
+export interface DeviceRow {
+  id: string;
+  name: string;
+  user_agent: string | null;
+  push_endpoint: string | null;
+  push_p256dh: string | null;
+  push_auth: string | null;
+  notify: number;
+  created_at: number;
+  last_seen_at: number | null;
+}
+
+export function toDevice(row: DeviceRow, currentId?: string | null): Device {
+  return {
+    id: row.id,
+    name: row.name,
+    user_agent: row.user_agent,
+    has_push: row.push_endpoint !== null && row.push_p256dh !== null && row.push_auth !== null,
+    notify: row.notify === 1,
+    ...(currentId !== undefined ? { current: row.id === currentId } : {}),
+    created_at: row.created_at,
+    last_seen_at: row.last_seen_at,
+  };
+}
+
+export interface ResolvedSession {
+  id: string;
+  deviceId: string;
+  expiresAt: number;
+  /** When the owner signed in (passphrase, passkey or recovery code); never slides. */
+  createdAt: number;
+  /** Set when the session was extended and the cookie must be re-issued. */
+  refreshed: boolean;
+}
+
+const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
+
+/** Cookie sessions bound to a device (§3.3 sessions, devices). Only the token's sha256 is stored. */
+export class SessionStore {
+  private readonly lastTouch = new Map<string, number>();
+
+  constructor(
+    private readonly db: SqlDb,
+    private readonly clock: Clock,
+    private readonly ttlMs: number = SESSION_TTL_MS,
+  ) {}
+
+  createDevice(name: string, userAgent: string | null): DeviceRow {
+    const now = this.clock.now();
+    const id = newId();
+    this.db
+      .prepare('INSERT INTO devices(id, name, user_agent, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)')
+      .run(id, name.slice(0, 100), userAgent?.slice(0, 500) ?? null, now, now);
+    return this.device(id)!;
+  }
+
+  device(id: string): DeviceRow | undefined {
+    return this.db.prepare<DeviceRow>('SELECT * FROM devices WHERE id = ?').get(id);
+  }
+
+  devices(): DeviceRow[] {
+    return this.db.prepare<DeviceRow>('SELECT * FROM devices ORDER BY created_at').all();
+  }
+
+  updateDevice(id: string, u: { name?: string; notify?: boolean }): DeviceRow | undefined {
+    if (u.name !== undefined) this.db.prepare('UPDATE devices SET name = ? WHERE id = ?').run(u.name.slice(0, 100), id);
+    if (u.notify !== undefined) this.db.prepare('UPDATE devices SET notify = ? WHERE id = ?').run(u.notify ? 1 : 0, id);
+    return this.device(id);
+  }
+
+  /** Deleting a device signs it out (sessions cascade) and drops its passkeys' device link. */
+  deleteDevice(id: string): boolean {
+    return this.db.transaction(() => {
+      this.db.prepare('DELETE FROM sessions WHERE device_id = ?').run(id);
+      this.db.prepare('UPDATE credentials SET device_id = NULL WHERE device_id = ?').run(id);
+      return this.db.prepare('DELETE FROM devices WHERE id = ?').run(id).changes > 0;
+    })();
+  }
+
+  /** Start a session for a device; returns the cookie token (shown only here) and its info. */
+  create(deviceId: string): { token: string; info: SessionInfo } {
+    const token = randomBytes(32).toString('base64url');
+    const now = this.clock.now();
+    const expires = now + this.ttlMs;
+    this.db
+      .prepare('INSERT INTO sessions(id, device_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)')
+      .run(hashToken(token), deviceId, now, expires, now);
+    return { token, info: { device_id: deviceId, expires_at: expires } };
+  }
+
+  /** Look up a live session by its cookie token, sliding its expiry when half of it is used up. */
+  resolve(token: string): ResolvedSession | null {
+    if (!token || token.length > 200) return null;
+    const id = hashToken(token);
+    const row = this.db
+      .prepare<{ id: string; device_id: string | null; expires_at: number; created_at: number }>(
+        'SELECT id, device_id, expires_at, created_at FROM sessions WHERE id = ?',
+      )
+      .get(id);
+    const now = this.clock.now();
+    if (!row?.device_id) return null;
+    if (row.expires_at <= now) {
+      this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+      return null;
+    }
+    let expiresAt = row.expires_at;
+    let refreshed = false;
+    if (row.expires_at - now < this.ttlMs / 2) {
+      expiresAt = now + this.ttlMs;
+      refreshed = true;
+      this.db.prepare('UPDATE sessions SET expires_at = ? WHERE id = ?').run(expiresAt, id);
+    }
+    const last = this.lastTouch.get(id) ?? 0;
+    if (now - last >= TOUCH_EVERY_MS) {
+      this.lastTouch.set(id, now);
+      this.db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(now, id);
+      this.db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?').run(now, row.device_id);
+    }
+    return { id, deviceId: row.device_id, expiresAt, createdAt: row.created_at, refreshed };
+  }
+
+  revoke(token: string): void {
+    const id = hashToken(token);
+    this.lastTouch.delete(id);
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+  }
+
+  revokeById(sessionId: string): void {
+    this.lastTouch.delete(sessionId);
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+  }
+
+  /** Sign out every session except `keepSessionId` (after a passphrase change or recovery). */
+  revokeAllExcept(keepSessionId: string | null): number {
+    this.lastTouch.clear();
+    return this.db.prepare('DELETE FROM sessions WHERE id IS NOT ?').run(keepSessionId).changes;
+  }
+
+  prune(): number {
+    return this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(this.clock.now()).changes;
+  }
+}
+
+/** Serialise the session cookie. `secure` follows the request (Tailscale/LAN TLS vs loopback HTTP). */
+export function sessionCookie(token: string, o: { expiresAt: number; now: number; secure: boolean }): string {
+  const maxAge = Math.max(0, Math.floor((o.expiresAt - o.now) / 1000));
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${o.secure ? '; Secure' : ''}`;
+}
+
+export function clearSessionCookie(secure: boolean): string {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
+}
+
+/** The session token from a Cookie header. */
+export function readSessionCookie(header: string | undefined): string | null {
+  if (!header) return null;
+  const m = new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`).exec(header);
+  return m?.[1] ? decodeURIComponent(m[1]) : null;
+}

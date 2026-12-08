@@ -1,0 +1,26 @@
+# Integration-test app (packages/server/test/integration.test.ts): run by the ProcessRunner with
+# the Python SDK from sdk/python, it pushes context to core over HTTP (`POST /api/apps/context`
+# with its app token), the way every app does when Podman is off.
+manifest_version: 1
+bundle_id: dev.opentruffle.test.push
+name: Push
+version: 0.1.0
+description: Pushes context items to core with submit_text.
+phosphor_icon: paper-plane-tilt
+connections: single
+
+foreground:
+  mcp:
+    port: 8080
+    path: /mcp
+  command: ["python3", "-m", "push_app", "serve"]
+
+background:
+  command: ["python3", "-m", "push_app", "cycle"]
+  default_schedule:
+    kind: interval
+    every: 1h
+
+permissions_default: read_write
+requires_internet: false
+categories: [tests]
