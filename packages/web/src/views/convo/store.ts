@@ -9,6 +9,7 @@ interface ConvoUi {
   setReplyTo(threadId: number, nodeId: number | undefined): void;
   jumpTo(threadId: number, nodeId: number): void;
   clearJump(): void;
+  reset(): void;
 }
 
 let seq = 0;
@@ -19,4 +20,5 @@ export const useConvoUi = create<ConvoUi>((set) => ({
   setReplyTo: (threadId, nodeId) => set((s) => ({ replyTo: { ...s.replyTo, [threadId]: nodeId } })),
   jumpTo: (threadId, nodeId) => set({ jump: { threadId, nodeId, seq: ++seq } }),
   clearJump: () => set({ jump: null }),
+  reset: () => set({ replyTo: {}, jump: null }),
 }));

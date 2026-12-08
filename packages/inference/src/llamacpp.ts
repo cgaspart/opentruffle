@@ -3,6 +3,7 @@
  * launch arguments for the core and embedding servers. The deploy scripts (Chunk 15) and the
  * supervisor share these generators so the flags never drift from §2.4.
  */
+import { posix as posixPath } from 'node:path';
 import {
   type ChatEngine,
   type ChatRequest,
@@ -10,6 +11,7 @@ import {
   EMBED_ENGINE_DEFAULTS,
   type InferenceDeps,
   PORTS,
+  RERANK_ENGINE_DEFAULTS,
   type SlotId,
   type SlotState,
 } from '@opentruffle/shared';
@@ -143,6 +145,11 @@ export function createLlamaCppEngine(o: LlamaCppEngineOptions): LlamaCppEngine {
     },
 
     async setAdapterScales(scales) {
+      for (const s of scales) {
+        if (!Number.isInteger(s.id) || s.id < 0 || !Number.isFinite(s.scale)) {
+          throw new RangeError(`invalid LoRA adapter scale entry: ${JSON.stringify(s)}`);
+        }
+      }
       const res = await client.request('/lora-adapters', {
         method: 'POST',
         body: JSON.stringify(scales.map((s) => ({ id: s.id, scale: s.scale }))),
@@ -252,6 +259,25 @@ export function embedEngineArgs(i: EmbedArgsInput = {}): string[] {
   ];
 }
 
+export interface RerankArgsInput {
+  /** Container path of the reranker GGUF (default /models/rerank/<RERANK_ENGINE_DEFAULTS.filename>). */
+  modelPath?: string;
+  port?: number;
+  host?: string;
+}
+
+/** The exact `llama-server` argv for `ot-llm-rerank` (§2.4, §4.6). */
+export function rerankEngineArgs(i: RerankArgsInput = {}): string[] {
+  const d = RERANK_ENGINE_DEFAULTS;
+  // biome-ignore format: keep one line per §2.4 line
+  return [
+    '--host', i.host ?? '0.0.0.0', '--port', String(i.port ?? PORTS.llmRerank), '--alias', d.alias,
+    '-m', i.modelPath ?? `${CONTAINER_PATHS.models}/rerank/${d.filename}`,
+    '--reranking', '--pooling', d.pooling, '-ngl', '999', '-fa', 'on',
+    '-c', String(d.ctx), '-np', String(d.parallel), '-b', String(d.batch), '-ub', String(d.batch),
+  ];
+}
+
 export interface AdapterPaths {
   activePath?: string;
   previousPath?: string;
@@ -263,13 +289,31 @@ export const ADAPTER_ORDER = ['activePath', 'previousPath', 'candidatePath'] as 
 
 /**
  * Map a host adapter path (`<dataDir>/adapters/<id>/adapter.gguf`) to its container path
- * (`/adapters/<id>/adapter.gguf`). Paths already under /adapters pass through.
+ * (`/adapters/<id>/adapter.gguf`). Rejects traversal (`..`), control/newline/backslash characters
+ * and non-GGUF paths so `$OT_ENGINE_ARGS` (quoted via `shellJoin` and expanded by systemd) cannot
+ * escape `/adapters` or inject lines/escapes into the EnvironmentFile.
  */
 export function toContainerAdapterPath(path: string, dataDir: string): string {
-  if (path.startsWith(`${CONTAINER_PATHS.adapters}/`)) return path;
-  const hostRoot = `${dataDir.replace(/\/+$/, '')}/adapters/`;
-  if (path.startsWith(hostRoot)) return `${CONTAINER_PATHS.adapters}/${path.slice(hostRoot.length)}`;
-  throw new RangeError(`adapter ${path} is not under ${hostRoot} and is not mounted into the engine container`);
+  if (/[\0\r\n\\]/.test(path) || path.split('/').includes('..')) {
+    throw new RangeError(`adapter path ${JSON.stringify(path)} contains unsafe characters or traversal`);
+  }
+  const norm = posixPath.normalize(path);
+  let candidate: string;
+  if (norm.startsWith(`${CONTAINER_PATHS.adapters}/`)) {
+    candidate = norm;
+  } else {
+    const hostRoot = `${posixPath.normalize(dataDir).replace(/\/+$/, '')}/adapters/`;
+    if (norm.startsWith(hostRoot)) {
+      candidate = posixPath.normalize(`${CONTAINER_PATHS.adapters}/${norm.slice(hostRoot.length)}`);
+    } else {
+      throw new RangeError(`adapter ${path} is not under ${hostRoot} and is not mounted into the engine container`);
+    }
+  }
+  const rel = posixPath.relative(CONTAINER_PATHS.adapters, candidate);
+  if (!rel || rel === '..' || rel.startsWith('../') || !candidate.endsWith('.gguf')) {
+    throw new RangeError(`adapter path ${path} is invalid or escapes ${CONTAINER_PATHS.adapters}`);
+  }
+  return candidate;
 }
 
 /**

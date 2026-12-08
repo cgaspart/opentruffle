@@ -79,21 +79,57 @@ export function Composer({
   const fileRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
   const loadedFor = useRef<number | null>(null);
+  const dirtyDraft = useRef<{ threadId: number; text: string; replyTo?: number } | null>(null);
+  const previewUrls = useRef(new Set<string>());
+  const uploadControllers = useRef(new Map<string, AbortController>());
 
-  // Load the draft when the thread changes.
+  const revokePreview = useCallback((url: string | undefined) => {
+    if (!url) return;
+    if (previewUrls.current.delete(url)) URL.revokeObjectURL(url);
+  }, []);
+
+  const clearUploads = useCallback(() => {
+    for (const ac of uploadControllers.current.values()) ac.abort();
+    uploadControllers.current.clear();
+    for (const u of previewUrls.current) URL.revokeObjectURL(u);
+    previewUrls.current.clear();
+    setUploads([]);
+  }, []);
+
+  // Load the draft when the thread changes (and flush/abort previous thread state on exit).
   useEffect(() => {
     const d = loadDraft(threadId);
     loadedFor.current = threadId;
+    dirtyDraft.current = null;
     setText(d?.text ?? '');
     setViaVoice(false);
-    setUploads([]);
+    clearUploads();
     if (d?.replyTo !== undefined) setReplyTo(threadId, d.replyTo);
-  }, [threadId, setReplyTo]);
+    return () => {
+      if (dirtyDraft.current) {
+        const pending = dirtyDraft.current;
+        dirtyDraft.current = null;
+        saveDraft(pending.threadId, {
+          text: pending.text,
+          ...(pending.replyTo !== undefined ? { replyTo: pending.replyTo } : {}),
+        });
+      }
+      for (const ac of uploadControllers.current.values()) ac.abort();
+      uploadControllers.current.clear();
+      for (const u of previewUrls.current) URL.revokeObjectURL(u);
+      previewUrls.current.clear();
+    };
+  }, [threadId, setReplyTo, clearUploads]);
 
   // Persist (debounced).
   useEffect(() => {
     if (loadedFor.current !== threadId) return;
-    const t = setTimeout(() => saveDraft(threadId, { text, ...(replyTo ? { replyTo } : {}) }), 250);
+    const draft = { threadId, text, ...(replyTo ? { replyTo } : {}) };
+    dirtyDraft.current = draft;
+    const t = setTimeout(() => {
+      saveDraft(threadId, { text, ...(replyTo ? { replyTo } : {}) });
+      if (dirtyDraft.current === draft) dirtyDraft.current = null;
+    }, 250);
     return () => clearTimeout(t);
   }, [threadId, text, replyTo]);
 
@@ -110,14 +146,6 @@ export function Composer({
     if (replyTo) areaRef.current?.focus();
   }, [replyTo]);
 
-  const previewUrls = useRef(new Set<string>());
-  useEffect(() => {
-    const urls = previewUrls.current;
-    return () => {
-      for (const u of urls) URL.revokeObjectURL(u);
-    };
-  }, []);
-
   const addFiles = useCallback((files: File[]) => {
     const accepted = files.filter((f) => {
       if (f.size > MAX_FILE_BYTES) {
@@ -130,19 +158,27 @@ export function Composer({
       const key = `${f.name}-${f.size}-${Math.random().toString(36).slice(2)}`;
       const previewUrl = f.type.startsWith('image/') ? URL.createObjectURL(f) : undefined;
       if (previewUrl) previewUrls.current.add(previewUrl);
+      const ac = new AbortController();
+      uploadControllers.current.set(key, ac);
       setUploads((u) => [
         ...u,
         { key, name: f.name || 'Pasted image', size: f.size, progress: 0, ...(previewUrl ? { previewUrl } : {}) },
       ]);
       api
         .upload([f], {
+          signal: ac.signal,
           onProgress: (p) =>
             setUploads((u) => u.map((x) => (x.key === key ? { ...x, progress: p.total ? p.loaded / p.total : 0 } : x))),
         })
-        .then(([meta]) =>
-          setUploads((u) => u.map((x) => (x.key === key ? { ...x, progress: 1, ...(meta ? { meta } : {}) } : x))),
-        )
-        .catch((e) => setUploads((u) => u.map((x) => (x.key === key ? { ...x, error: errorMessage(e) } : x))));
+        .then(([meta]) => {
+          uploadControllers.current.delete(key);
+          setUploads((u) => u.map((x) => (x.key === key ? { ...x, progress: 1, ...(meta ? { meta } : {}) } : x)));
+        })
+        .catch((e) => {
+          uploadControllers.current.delete(key);
+          if ((e as Error)?.name === 'AbortError') return;
+          setUploads((u) => u.map((x) => (x.key === key ? { ...x, error: errorMessage(e) } : x)));
+        });
     }
   }, []);
 
@@ -162,9 +198,10 @@ export function Composer({
       { text: body, attachmentIds: ready, mode, voice, ...(replyTo ? { replyTo } : {}) },
       {
         onSuccess: () => {
+          dirtyDraft.current = null;
           if (!override) setText('');
           setViaVoice(false);
-          setUploads([]);
+          clearUploads();
           setReplyTo(threadId, undefined);
           clearDraft(threadId);
         },
@@ -281,7 +318,12 @@ export function Composer({
               <IconButton
                 label={`Remove ${u.name}`}
                 size="sm"
-                onClick={() => setUploads((list) => list.filter((x) => x.key !== u.key))}
+                onClick={() => {
+                  uploadControllers.current.get(u.key)?.abort();
+                  uploadControllers.current.delete(u.key);
+                  revokePreview(u.previewUrl);
+                  setUploads((list) => list.filter((x) => x.key !== u.key));
+                }}
               >
                 <X size={13} />
               </IconButton>
@@ -328,6 +370,7 @@ export function Composer({
             className="no-scrollbar max-h-[38vh] min-h-10 min-w-0 flex-1 resize-none bg-transparent px-1 py-[9px] text-[16px] leading-[22px] text-ink outline-none placeholder:text-ink-3"
           />
           <VoiceInput
+            key={threadId}
             onTranscript={(t, how) => {
               if (how === 'hold') {
                 submit({ text: t, voice: true });

@@ -28,8 +28,9 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
   const pressAt = useRef(0);
   const mode = useRef<'tap' | 'hold'>('tap');
   const releasedEarly = useRef(false);
-  /** Bumped by cancel and unmount; a start that resolves under an old generation is discarded. */
+  /** Bumped by cancel and unmount; a start or transcription under an old generation is discarded. */
   const generation = useRef(0);
+  const transcribeCtrl = useRef<AbortController | null>(null);
   const setListening = useUiStore((s) => s.setListening);
   const { data: settings } = useSettings();
   const deviceId = settings?.audio.mic_device_id ?? null;
@@ -38,6 +39,8 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
   useEffect(
     () => () => {
       generation.current += 1;
+      transcribeCtrl.current?.abort();
+      transcribeCtrl.current = null;
       rec.current?.cancel();
       rec.current = null;
       setListening(false);
@@ -54,24 +57,35 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
     const r = rec.current;
     if (!r) return;
     rec.current = null;
+    const gen = generation.current;
+    const ac = new AbortController();
+    transcribeCtrl.current = ac;
     setPhase('transcribing');
     try {
       const blob = await r.stop();
+      if (gen !== generation.current) return;
       if (blob.size === 0) throw new MicError('failed', 'No audio was captured.');
-      const { text } = await api.transcribe(blob);
+      const { text } = await api.transcribe(blob, { signal: ac.signal });
+      if (gen !== generation.current) return;
       const clean = text.trim();
       if (clean) onTranscript(clean, mode.current);
       else toast.info('Nothing was heard', { body: 'Try again a little closer to the mic.' });
     } catch (e) {
+      if (gen !== generation.current || (e as Error)?.name === 'AbortError') return;
       toast.error('Dictation failed', { body: errorMessage(e) });
     } finally {
-      setPhase('idle');
-      setElapsed(0);
+      if (transcribeCtrl.current === ac) transcribeCtrl.current = null;
+      if (gen === generation.current) {
+        setPhase('idle');
+        setElapsed(0);
+      }
     }
   }, [onTranscript]);
 
   const cancel = useCallback(() => {
     generation.current += 1;
+    transcribeCtrl.current?.abort();
+    transcribeCtrl.current = null;
     rec.current?.cancel();
     rec.current = null;
     setPhase('idle');
@@ -148,6 +162,12 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
         label={phase === 'idle' ? 'Dictate (tap, or hold to talk)' : 'Listening'}
         onPointerDown={onPointerDown}
         onPointerUp={onPointerUp}
+        onPointerCancel={() => {
+          if (pressAt.current !== 0) {
+            pressAt.current = 0;
+            cancel();
+          }
+        }}
         onPointerLeave={() => pressAt.current !== 0 && onPointerUp()}
         onKeyDown={onKeyDown}
         onContextMenu={(e) => e.preventDefault()}
@@ -169,7 +189,7 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
             role="status"
             aria-label={phase === 'transcribing' ? 'Transcribing' : 'Listening'}
           >
-            <IconButton label="Cancel dictation" size="sm" onClick={cancel} disabled={phase === 'transcribing'}>
+            <IconButton label="Cancel dictation" size="sm" onClick={cancel}>
               <X size={16} />
             </IconButton>
             {phase === 'transcribing' ? (

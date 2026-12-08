@@ -314,6 +314,12 @@ setup() {
   [ "$status" -ne 0 ]
   json=$(ot_airgap_status_json)
   [ "$(jq -r .loaded <<<"$json")" = true ]
-  [ "$(jq -r .packets <<<"$json")" -ge 1 ]
+  before=$(jq -r .packets <<<"$json")
+  [ "$before" -ge 1 ]
+  # Local DNS (127.0.0.53:53) is also dropped and counted (blocks DNS exfiltration).
+  run timeout 3 runuser -u opentruffle -- bash -c 'exec 3<>/dev/tcp/127.0.0.53/53'
+  [ "$status" -ne 0 ]
+  after=$(ot_airgap_status_json | jq -r .packets)
+  [ "$after" -gt "$before" ]
   nft delete table inet opentruffle_airgap
 }

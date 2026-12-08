@@ -60,13 +60,18 @@ jobs:
   shellcheck:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
       - name: Install shellcheck 0.11.0
         run: |
-          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz \
-            | sudo tar -xJ -C /usr/local/bin --strip-components=1 shellcheck-v0.11.0/shellcheck
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 -o "$tmp/sc.tar.xz" \
+            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $tmp/sc.tar.xz" | sha256sum -c -
+          sudo tar -xJf "$tmp/sc.tar.xz" -C /usr/local/bin --strip-components=1 shellcheck-v0.11.0/shellcheck
           shellcheck --version
       - run: deploy/test/run.sh lint
 
@@ -77,10 +82,12 @@ jobs:
       matrix:
         distro: [ubuntu, fedora]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
-      - run: deploy/test/run.sh bats ${{ matrix.distro }}
+      - env:
+          DISTRO: ${{ matrix.distro }}
+        run: deploy/test/run.sh bats "$DISTRO"
 
   dry-run:
     runs-on: ubuntu-24.04
@@ -89,19 +96,21 @@ jobs:
       matrix:
         distro: [ubuntu, fedora]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
-      - run: deploy/test/run.sh dry-run ${{ matrix.distro }}
+      - env:
+          DISTRO: ${{ matrix.distro }}
+        run: deploy/test/run.sh dry-run "$DISTRO"
 
   flags:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -113,22 +122,25 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
       - id: plan
         name: One build per Containerfile, tagged from deploy/engines/versions.env
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
           . deploy/engines/versions.env
-          version='${{ inputs.version }}'
+          version="$INPUT_VERSION"
           # The commit actually checked out (inputs.ref when the release
           # workflow passes its tag), not necessarily the triggering one.
           short=$(git rev-parse --short=12 HEAD)
           entries=()
           for f in deploy/containers/*.Containerfile; do
             name=$(basename "$f" .Containerfile)
+            [[ "$name" =~ ^[a-z0-9-]+$ ]] || { echo "::error::invalid Containerfile name '$name'"; exit 1; }
             case "$name" in
               llama-vulkan) tag=$OT_LLAMA_CPP_TAG ;;
               gufo) tag=$OT_GUFO_VERSION ;;
@@ -141,7 +153,7 @@ jobs:
           echo "$matrix" | jq .
 
   build:
-    needs: [plan, shellcheck]
+    needs: [plan, shellcheck, bats, flags]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -152,29 +164,36 @@ jobs:
     env:
       PUSH: ${{ github.event_name != 'pull_request' && (github.event_name == 'push' || inputs.push) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
       - name: Build arguments
         id: args
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_TAG: ${{ matrix.tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          VAR_GUFO_SHA256: ${{ vars.GUFO_SHA256 }}
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
           . deploy/engines/versions.env
+          [[ "$MATRIX_NAME" =~ ^[a-z0-9-]+$ ]] || { echo "::error::invalid image name '$MATRIX_NAME'"; exit 1; }
           owner=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
-          image="$REGISTRY/$owner/${{ matrix.name }}"
+          image="$REGISTRY/$owner/$MATRIX_NAME"
           {
             echo "image=$image"
             echo "build_args<<EOF"
-            echo "BASE_IMAGE=$OT_ENGINE_BASE_IMAGE"
-            case "${{ matrix.name }}" in
+            case "$MATRIX_NAME" in
               llama-vulkan)
+                echo "BASE_IMAGE=$OT_ENGINE_BASE_IMAGE"
                 echo "LLAMA_CPP_TAG=$OT_LLAMA_CPP_TAG"
                 echo "MESA_MIN=$OT_MESA_MIN"
                 ;;
               gufo)
+                echo "BASE_IMAGE=$OT_ENGINE_BASE_IMAGE"
                 asset="gufo-$OT_GUFO_VERSION-linux-x86_64.tar.zst"
-                sha='${{ vars.GUFO_SHA256 }}'
+                sha="$VAR_GUFO_SHA256"
                 if [[ -z "$sha" ]]; then
                   # The upstream checksum list for the pinned release; the
                   # Containerfile re-verifies the asset against it.
@@ -188,20 +207,20 @@ jobs:
             esac
             echo "EOF"
             echo "tags<<EOF"
-            echo "$image:${{ matrix.tag }}"
-            [[ -n "${{ inputs.version }}" && "${{ matrix.tag }}" != "${{ inputs.version }}" ]] && echo "$image:${{ inputs.version }}"
+            echo "$image:$MATRIX_TAG"
+            [[ -n "$INPUT_VERSION" && "$MATRIX_TAG" != "$INPUT_VERSION" ]] && echo "$image:$INPUT_VERSION"
             echo "EOF"
           } >>"$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - if: env.PUSH == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build ${{ matrix.name }}
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ${{ matrix.file }}
@@ -214,15 +233,20 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
       - name: Record digest
         if: env.PUSH == 'true'
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_TAG: ${{ matrix.tag }}
+          IMAGE_REF: ${{ steps.args.outputs.image }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
           mkdir -p digests
-          jq -n --arg name "${{ matrix.name }}" --arg ref "${{ steps.args.outputs.image }}:${{ matrix.tag }}" \
-            --arg digest "${{ steps.build.outputs.digest }}" '{name: $name, ref: $ref, digest: $digest}' \
-            | tee "digests/${{ matrix.name }}.json"
-          [[ "$(jq -r .digest "digests/${{ matrix.name }}.json")" =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n --arg name "$MATRIX_NAME" --arg ref "$IMAGE_REF:$MATRIX_TAG" \
+            --arg digest "$IMAGE_DIGEST" '{name: $name, ref: $ref, digest: $digest}' \
+            | tee "digests/$MATRIX_NAME.json"
+          [[ "$(jq -r .digest "digests/$MATRIX_NAME.json")" =~ ^sha256:[0-9a-f]{64}$ ]]
       - if: env.PUSH == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: digest-${{ matrix.name }}
           path: digests/${{ matrix.name }}.json

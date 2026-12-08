@@ -12,6 +12,8 @@ export interface EmbedEngineOptions extends InferenceDeps {
   model?: string;
   /** Texts per request (default 64). */
   batchSize?: number;
+  /** Per-batch request timeout in ms (default 30_000). */
+  requestTimeoutMs?: number;
   /** Prefix for `kind: 'query'` (default: the Harrier instruction). */
   queryInstruction?: string;
   retries?: number;
@@ -41,9 +43,13 @@ function normalize(v: Float32Array): Float32Array {
 export function createEmbedEngineClient(o: EmbedEngineOptions): EmbedEngineClient {
   const dim = o.dim ?? EMBED_ENGINE_DEFAULTS.dim;
   const batchSize = o.batchSize ?? EMBED_ENGINE_DEFAULTS.batchSize;
+  if (!Number.isInteger(batchSize) || batchSize < 1) {
+    throw new RangeError(`embed batchSize must be a positive integer (got ${batchSize})`);
+  }
   const instruction = o.queryInstruction ?? EMBED_ENGINE_DEFAULTS.queryInstruction;
   const client = createOpenAICompatClient({
     ...o,
+    requestTimeoutMs: o.requestTimeoutMs ?? 30_000,
     ...(o.retries !== undefined ? { retries: o.retries } : {}),
   });
 
@@ -81,7 +87,12 @@ export function createEmbedEngineClient(o: EmbedEngineOptions): EmbedEngineClien
       if (v.length !== dim) {
         throw new EngineError('bad_response', `embedding dimension ${v.length} does not match expected ${dim}`);
       }
-      if (idx < 0 || idx >= texts.length || out[idx]) {
+      for (let j = 0; j < v.length; j++) {
+        if (!Number.isFinite(v[j])) {
+          throw new EngineError('bad_response', `embedding at index ${idx} contains non-finite value`);
+        }
+      }
+      if (!Number.isInteger(idx) || idx < 0 || idx >= texts.length || out[idx]) {
         throw new EngineError('bad_response', `embeddings response has an invalid index ${idx}`);
       }
       out[idx] = normalize(v);

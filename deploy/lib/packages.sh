@@ -10,12 +10,12 @@ ot_packages_list() {
   case "$1" in
     apt)
       printf '%s\n' podman passt slirp4netns uidmap dbus-user-session systemd-container polkitd \
-        avahi-daemon avahi-utils nftables curl jq zstd xz-utils minisign mesa-vulkan-drivers \
+        avahi-daemon avahi-utils nftables curl jq zstd xz-utils bzip2 tar minisign mesa-vulkan-drivers \
         openssl sqlite3 ca-certificates qrencode iproute2 gzip
       ;;
     dnf)
       printf '%s\n' podman passt shadow-utils systemd-container polkit \
-        avahi avahi-tools nftables curl jq zstd xz minisign mesa-vulkan-drivers \
+        avahi avahi-tools nftables curl jq zstd xz bzip2 tar minisign mesa-vulkan-drivers \
         openssl sqlite ca-certificates qrencode iproute gzip grubby util-linux
       ;;
     *) return 1 ;;
@@ -54,14 +54,16 @@ ot_tailscale_installed_version() {
 ot_packages_install() {
   local pkgs
   mapfile -t pkgs < <(ot_packages_list "$OT_PKG") || ot_die "unsupported package manager '$OT_PKG'"
-  ot_tailscale_repo_setup
   case "$OT_PKG" in
     apt)
       ot_run env DEBIAN_FRONTEND=noninteractive apt-get update -q
       ot_run env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "${pkgs[@]}"
+      ot_tailscale_repo_setup
+      ot_run env DEBIAN_FRONTEND=noninteractive apt-get update -q
       ;;
     dnf)
       ot_run dnf install -y -q "${pkgs[@]}"
+      ot_tailscale_repo_setup
       ;;
   esac
   ot_tailscale_install

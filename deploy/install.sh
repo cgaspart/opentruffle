@@ -358,7 +358,10 @@ ot_cmd_airgap() {
       ot_airgap_off
       ;;
     status) ot_airgap_status_json ;;
-    verify) ot_airgap_verify ;;
+    verify)
+      ot_require_root
+      ot_airgap_verify
+      ;;
     *) ot_usage_error "airgap expects on, off, status or verify" ;;
   esac
 }

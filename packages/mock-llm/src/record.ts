@@ -4,7 +4,7 @@
  * converted into a scenario appended to a YAML file, so real tool-call formats can be captured
  * and replayed by the mock.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { type ChatRequestBody, inspectRequest, type ScenarioInput, type ScenarioStep } from './scenarios.js';
@@ -127,6 +127,10 @@ export function scenarioFromExchange(body: ChatRequestBody, captured: Captured, 
 
 export function createRecorder(o: RecorderOptions): Recorder {
   const doFetch = o.fetch ?? fetch;
+  const parsedUpstream = new URL(o.upstream);
+  if (parsedUpstream.protocol !== 'http:' && parsedUpstream.protocol !== 'https:') {
+    throw new RangeError(`mock-llm recorder upstream must be http(s): ${o.upstream}`);
+  }
   const upstream = o.upstream.replace(/\/+$/, '');
   let chain: Promise<void> = Promise.resolve();
   let seq = 0;
@@ -139,10 +143,17 @@ export function createRecorder(o: RecorderOptions): Recorder {
     let list: unknown[] = [];
     if (existsSync(o.outFile)) {
       const doc = parseYaml(readFileSync(o.outFile, 'utf8')) as unknown;
-      list = Array.isArray(doc) ? doc : doc ? [doc] : [];
+      if (Array.isArray(doc)) list = doc;
+      else if (doc && typeof doc === 'object' && Array.isArray((doc as { scenarios?: unknown[] }).scenarios)) {
+        list = (doc as { scenarios: unknown[] }).scenarios;
+      } else if (doc) {
+        list = [doc];
+      }
     }
     list.push(s);
-    writeFileSync(o.outFile, stringifyYaml(list, { lineWidth: 0 }));
+    const tmp = `${o.outFile}.tmp-${process.pid}-${seq}`;
+    writeFileSync(tmp, stringifyYaml(list, { lineWidth: 0 }), { mode: 0o600 });
+    renameSync(tmp, o.outFile);
     o.onRecorded?.(s);
   };
 
@@ -167,14 +178,27 @@ export function createRecorder(o: RecorderOptions): Recorder {
       : new AggregateError(errs, `${errs.length} recorded scenarios could not be written to ${o.outFile}`);
   };
 
+  const STRIP_HEADERS = [
+    'host',
+    'content-length',
+    'connection',
+    'keep-alive',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'transfer-encoding',
+    'upgrade',
+    'cookie',
+  ];
+
   const handle = async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
     const target = `${upstream}${url.pathname}${url.search}`;
     const isChat = req.method === 'POST' && /\/chat\/completions$/.test(url.pathname);
     const bodyText = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.text();
     const headers = new Headers(req.headers);
-    headers.delete('host');
-    headers.delete('content-length');
+    for (const h of STRIP_HEADERS) headers.delete(h);
     const res = await doFetch(target, {
       method: req.method,
       headers,

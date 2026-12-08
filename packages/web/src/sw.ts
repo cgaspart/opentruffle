@@ -3,7 +3,7 @@ import { clientsClaim } from 'workbox-core';
 import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute } from 'workbox-precaching';
 import { NavigationRoute, registerRoute } from 'workbox-routing';
 import { NetworkOnly } from 'workbox-strategies';
-import { parsePushPayload } from './lib/push-payload';
+import { parsePushPayload, resolveNavigate } from './lib/push-payload';
 
 /**
  * Service worker (§5.4): precaches the app shell, never caches the API, shows Declarative Web
@@ -81,16 +81,28 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const target = (event.notification.data as { navigate?: string } | null)?.navigate ?? `${self.location.origin}/`;
+  const raw = (event.notification.data as { navigate?: unknown } | null)?.navigate;
+  const target = resolveNavigate(typeof raw === 'string' ? raw : undefined, self.location.origin);
   event.waitUntil(
     (async () => {
-      const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      const same = windows.find((c) => new URL(c.url).origin === self.location.origin) as WindowClient | undefined;
-      if (same) {
-        await same.focus();
-        // The page routes client-side (keeps state); fall back to a full navigation.
-        same.postMessage({ type: 'navigate', url: target });
+      const controlled = await self.clients.matchAll({ type: 'window', includeUncontrolled: false });
+      const sameControlled = controlled.find((c) => new URL(c.url).origin === self.location.origin) as
+        | WindowClient
+        | undefined;
+      if (sameControlled) {
+        await sameControlled.focus();
+        // The page routes client-side (keeps state).
+        sameControlled.postMessage({ type: 'navigate', url: target });
         return;
+      }
+      const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const sameAny = all.find((c) => new URL(c.url).origin === self.location.origin) as WindowClient | undefined;
+      if (sameAny) {
+        await sameAny.focus();
+        if (typeof sameAny.navigate === 'function') {
+          await sameAny.navigate(target).catch(() => self.clients.openWindow(target));
+          return;
+        }
       }
       await self.clients.openWindow(target);
     })(),

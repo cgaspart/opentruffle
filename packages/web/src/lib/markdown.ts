@@ -128,7 +128,7 @@ function purifier(): Purifier {
   p.addHook('afterSanitizeAttributes', (node) => {
     if (node.tagName === 'A') {
       const href = node.getAttribute('href') ?? '';
-      if (/^https?:/i.test(href) || href.startsWith('mailto:')) {
+      if (/^(https?|mailto):/i.test(href)) {
         node.setAttribute('target', '_blank');
         node.setAttribute('rel', 'noopener noreferrer');
       }
@@ -162,5 +162,10 @@ export function closeOpenFence(src: string): string {
 
 /** FTS snippets: only `<mark>` survives (§1.2 C13: "everything else is escaped"). */
 export function sanitizeSnippet(snippet: string): string {
-  return DOMPurify.sanitize(snippet, { ALLOWED_TAGS: ['mark'], ALLOWED_ATTR: [] }) as unknown as string;
+  return DOMPurify.sanitize(snippet, {
+    ALLOWED_TAGS: ['mark'],
+    ALLOWED_ATTR: [],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  }) as unknown as string;
 }

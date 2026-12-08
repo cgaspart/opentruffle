@@ -125,27 +125,113 @@ export class SubscriptionError extends Error {
 }
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const MAX_HTTP_ERROR_BYTES = 16 * 1024;
+
+function isPrivateOrLocalHost(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host.endsWith('.local') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home.arpa') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    );
+  }
+  return /^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) || /^::ffff:/i.test(host);
+}
+
+/** Read at most `maxBytes` UTF-8 text from a Response body, cancelling the remainder. */
+export async function readBoundedText(res: Response, maxBytes = MAX_HTTP_ERROR_BYTES): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const take = Math.min(value.byteLength, maxBytes - total);
+      if (take > 0) {
+        chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+        total += take;
+      }
+      if (total >= maxBytes) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } catch {
+    // ignore stream errors during error-body read
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 const b64urlBytes = (s: string): Buffer | null => {
   if (!/^[A-Za-z0-9_-]+={0,2}$/.test(s)) return null;
   return Buffer.from(s.replace(/=+$/, ''), 'base64url');
 };
 
-/**
- * Validate a browser PushSubscription: an https endpoint (http only on loopback, for local
- * test push services), a 65-byte uncompressed P-256 `p256dh` and a 16-byte `auth` secret.
- * Standard base64 (`+/`) is normalised to base64url.
- */
-export function normaliseSubscription(sub: PushSubscriptionJSON): PushTarget & { deviceId: '' } {
+export interface PushEndpointPolicy {
+  /** Allow `http://127.0.0.1` / `localhost` push services (only in dev/test mode). */
+  allowLocalHttp?: boolean;
+}
+
+/** Validate a push endpoint URL against SSRF rules. Throws `SubscriptionError` on rejection. */
+export function validatePushEndpoint(endpoint: string, policy: PushEndpointPolicy = {}): URL {
   let url: URL;
   try {
-    url = new URL(sub.endpoint);
+    url = new URL(endpoint);
   } catch {
     throw new SubscriptionError('endpoint is not a URL');
   }
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK.has(url.hostname))) {
+  if (url.username || url.password) {
+    throw new SubscriptionError('endpoint must not include credentials');
+  }
+  const allowLocal = policy.allowLocalHttp === true;
+  if (url.protocol === 'http:') {
+    if (!allowLocal || !LOOPBACK.has(url.hostname.toLowerCase())) {
+      throw new SubscriptionError('endpoint must use https');
+    }
+  } else if (url.protocol === 'https:') {
+    if (!allowLocal && isPrivateOrLocalHost(url.hostname)) {
+      throw new SubscriptionError('endpoint host must be a public push service');
+    }
+  } else {
     throw new SubscriptionError('endpoint must use https');
   }
+  return url;
+}
+
+/**
+ * Validate a browser PushSubscription: a public https endpoint (http loopback only when
+ * `allowLocalHttp` is explicitly enabled in dev/test), a 65-byte uncompressed P-256 `p256dh`
+ * and a 16-byte `auth` secret. Standard base64 (`+/`) is normalised to base64url.
+ */
+export function normaliseSubscription(
+  sub: PushSubscriptionJSON,
+  policy: PushEndpointPolicy = {},
+): PushTarget & { deviceId: '' } {
+  const url = validatePushEndpoint(sub.endpoint, policy);
   const toUrlSafe = (s: string) => s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const p256dh = toUrlSafe(sub.keys.p256dh);
   const auth = toUrlSafe(sub.keys.auth);
@@ -163,8 +249,13 @@ export function getDevice(db: SqlDb, id: string): DeviceRow | undefined {
 }
 
 /** Store a device's subscription. The same endpoint on another device row is cleared (re-registration). */
-export function savePushSubscription(db: SqlDb, deviceId: string, sub: PushSubscriptionJSON): DeviceRow | undefined {
-  const t = normaliseSubscription(sub);
+export function savePushSubscription(
+  db: SqlDb,
+  deviceId: string,
+  sub: PushSubscriptionJSON,
+  policy: PushEndpointPolicy = {},
+): DeviceRow | undefined {
+  const t = normaliseSubscription(sub, policy);
   return db.transaction(() => {
     if (!getDevice(db, deviceId)) return undefined;
     db.prepare(
@@ -226,16 +317,12 @@ export function toDevice(row: DeviceRow): Device {
  */
 export const MAX_PUSH_PLAINTEXT = 3800;
 
-/** Absolute URL for a notification link (`/convo?node=1` → `https://box.ts.net/convo?node=1`). */
+/** Same-origin absolute URL for a notification link (`/convo?node=1` → `https://box.ts.net/convo?node=1`). */
 export function resolveLink(link: string | undefined, baseUrl: string): string {
-  const base = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-  if (!link) return new URL('/', base).toString();
-  try {
-    const u = new URL(link, base);
-    return u.protocol === 'http:' || u.protocol === 'https:' ? u.toString() : new URL('/', base).toString();
-  } catch {
-    return new URL('/', base).toString();
-  }
+  const base = new URL('/', baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
+  if (!link) return base.toString();
+  const safePath = appPath(link, base.toString());
+  return safePath ? new URL(safePath, base).toString() : base.toString();
 }
 
 /**
@@ -276,8 +363,10 @@ const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
 
 /** Truncate to at most `max` UTF-8 bytes on a code point boundary, ending with an ellipsis. */
 export function truncateUtf8(s: string, max: number): string {
+  if (max <= 0) return '';
   const buf = Buffer.from(s, 'utf8');
   if (buf.length <= max) return s;
+  if (max < 3) return '';
   const ellipsis = '…'; // 3 bytes
   let cut = Math.max(0, max - 3);
   // Back off to the start of a code point (continuation bytes are 0b10xxxxxx).
@@ -287,13 +376,14 @@ export function truncateUtf8(s: string, max: number): string {
 
 /** The Declarative Web Push message (§3.5), shrunk to fit one push record. */
 export function buildDeclarativePayload(n: PayloadInput, baseUrl: string): DeclarativePushPayload {
+  const safeTag = n.tag ? truncateUtf8(n.tag, 128) : undefined;
   const payload: DeclarativePushPayload = {
     web_push: 8030,
     notification: {
       title: n.title,
       ...(n.body ? { body: n.body } : {}),
       navigate: resolveLink(n.link, baseUrl),
-      ...(n.tag ? { tag: n.tag } : {}),
+      ...(safeTag ? { tag: safeTag } : {}),
       ...(n.silent ? { silent: true } : {}),
     },
     ...(n.badge !== undefined ? { app_badge: String(n.badge) } : {}),
@@ -310,6 +400,7 @@ export function buildDeclarativePayload(n: PayloadInput, baseUrl: string): Decla
     titleBudget = Math.max(32, titleBudget - (size() - MAX_PUSH_PLAINTEXT) - 8);
     payload.notification.title = truncateUtf8(n.title, titleBudget);
   }
+  if (size() > MAX_PUSH_PLAINTEXT && payload.notification.tag) delete payload.notification.tag;
   if (size() > MAX_PUSH_PLAINTEXT) payload.notification.navigate = resolveLink(undefined, baseUrl);
   return payload;
 }
@@ -365,6 +456,7 @@ export interface SendPushOptions {
   fetch: typeof fetch;
   timeoutMs?: number;
   now?: () => number;
+  allowLocalHttp?: boolean;
 }
 
 /** Encrypt and POST one message to a push service. Never throws. */
@@ -373,6 +465,11 @@ export async function sendWebPush(
   payload: DeclarativePushPayload,
   o: SendPushOptions,
 ): Promise<ChannelResult> {
+  try {
+    validatePushEndpoint(target.endpoint, { allowLocalHttp: o.allowLocalHttp === true });
+  } catch (err) {
+    return { ok: false, transient: false, error: `rejected push endpoint: ${(err as Error).message}` };
+  }
   const u = mapUrgency(o.urgency);
   let details: ReturnType<typeof generateRequestDetails>;
   try {
@@ -399,15 +496,19 @@ export async function sendWebPush(
     res = await o.fetch(details.endpoint, {
       method: details.method,
       headers,
+      redirect: 'error',
       ...(details.body ? { body: new Uint8Array(details.body) } : {}),
       signal: AbortSignal.timeout(o.timeoutMs ?? 15_000),
     });
   } catch (err) {
     return { ok: false, transient: true, error: `push request failed: ${(err as Error).message}` };
   }
-  const text = await res.text().catch(() => '');
   const kind = classifyHttpStatus(res.status);
-  if (kind === 'ok') return { ok: true, status: res.status };
+  if (kind === 'ok') {
+    await res.body?.cancel().catch(() => {});
+    return { ok: true, status: res.status };
+  }
+  const text = await readBoundedText(res);
   const error = `push service answered ${res.status}${text ? `: ${text.slice(0, 200)}` : ''}`;
   if (kind === 'gone') return { ok: false, transient: false, gone: true, error, status: res.status };
   const retryAfterMs = parseRetryAfter(res.headers.get('retry-after'), (o.now ?? Date.now)());
