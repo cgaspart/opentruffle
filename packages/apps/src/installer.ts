@@ -29,6 +29,7 @@ import {
   type RunnerKind,
   type StoredSecrets,
 } from './connections.js';
+import { notifyConvo } from './convo.js';
 import {
   imageRepository,
   isValidOciRef,
@@ -118,6 +119,7 @@ interface Resolved extends LoadedManifest {
 }
 
 const SESSION_TTL_MS = 24 * 3600_000;
+const TERMINAL: ReadonlySet<InstallSession['status']> = new Set(['done', 'error', 'cancelled']);
 /** Vault record holding a pending session's credentials. */
 export const sessionVaultRef = (sessionId: string) => `install:${sessionId}`;
 const StepList = z.array(InstallStep);
@@ -248,6 +250,10 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       now(),
       id,
     );
+    if (terminal && !TERMINAL.has(cur.status)) {
+      const ended = row(id);
+      if (ended) notifyConvo(rt, (c) => c.installEnded(toSession(ended)));
+    }
   };
 
   /** The full working state of a session: the row's public part plus its vault record. */
@@ -260,10 +266,16 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
   /** Sessions untouched for a day are dropped, with their vault record and git checkout. */
   const sweep = async () => {
     const stale = db
-      .prepare<{ id: string; state: string }>('SELECT id, state FROM app_install_sessions WHERE updated_at < ?')
+      .prepare<SessionRow>('SELECT * FROM app_install_sessions WHERE updated_at < ?')
       .all(now() - SESSION_TTL_MS);
     for (const s of stale) {
       if (work.has(s.id)) continue;
+      if (!TERMINAL.has(s.status)) {
+        // Nobody finished it in a day: the Convo prompt waiting on it stops waiting.
+        notifyConvo(rt, (c) =>
+          c.installEnded({ ...toSession(s), status: 'cancelled', error: 'The setup expired before it was finished.' }),
+        );
+      }
       clearWake(s.id);
       try {
         removeStaging(JSON.parse(s.state) as Partial<SessionState>);

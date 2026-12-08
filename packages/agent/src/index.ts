@@ -35,6 +35,7 @@ import { threadTools } from './tools/builtin/threads.js';
 import { type AgentGate, createPermissionGate } from './tools/gate.js';
 import { Registry } from './tools/registry.js';
 import { createReviewer } from './tools/reviewer.js';
+import { UserActions } from './user-actions.js';
 import { type AgentLimitValues, truncate } from './util.js';
 
 export { ApprovalError, ApprovalStore } from './approvals.js';
@@ -63,10 +64,23 @@ export { createPiRuntime, validateArgs } from './runtime/pi.js';
 export type * from './runtime/types.js';
 export { ftsQuery, highlight, Search } from './search.js';
 export { PREEMPTIBLE_TRIGGERS, SlotManager, slotForThread, TRIGGER_PRIORITY } from './slots.js';
-export { isBuiltinThread, ThreadError, ThreadStore } from './threads.js';
+export { isBuiltinThread, THREAD_KIND_NODE, ThreadError, type ThreadJson, ThreadStore } from './threads.js';
 export { type AgentGate, audit, bareToolName, evaluateGate, isWriteCall, paymentAmountUsd } from './tools/gate.js';
 export { Registry, toToolSpec } from './tools/registry.js';
 export { createReviewer, threadExcerpt } from './tools/reviewer.js';
+export {
+  USER_ACTION_KEY,
+  UserActionData,
+  type UserActionMatch,
+  type UserActionOutcome,
+  UserActionRequest,
+  type UserActionRequestParsed,
+  UserActionState,
+  UserActions,
+  UserActionType,
+  userActionOf,
+  waitingText,
+} from './user-actions.js';
 export { AgentError, type AgentLimitValues, canonicalJson, estimateTokens, isFenceLost } from './util.js';
 
 /** Directory of the agent's migrations (range 0100–0199). */
@@ -108,6 +122,11 @@ export interface Agent extends AgentModule {
   readonly compactor: Compactor;
   readonly manager: RunManager;
   readonly dynamic: DynamicTools;
+  /**
+   * Pending sign-in/setup prompts in Convo (C5). Also the AppsConvoPort the composition root hands
+   * to apps (`installEnded`, `needsSignIn`, `signedIn`, `removed`).
+   */
+  readonly userActions: UserActions;
   /** The 'agent' tool provider (tools_find, app_call, history_*, context_message, threads_list, attachment_read, doc_extract). */
   readonly provider: ToolProvider;
   decideApproval(id: string, decision: 'approve' | 'reject', note?: string): Approval;
@@ -212,6 +231,22 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     ...(deps.limits ? { limits: deps.limits } : {}),
   });
   const unfurler = new LinkUnfurler({ nodes, registry, settings, log });
+  const userActions = new UserActions({ db, nodes, threads, clock, log });
+  // A connection added through any path (Settings, onboarding, the inline prompt) settles the
+  // prompts waiting for it; failures and cancellations come through AppsConvoPort.installEnded.
+  const offInstalled = bus.on('app.installed', (e) => {
+    try {
+      // Only prompts that wait on no install session: one whose own session still waits for the
+      // user (another account being added) settles when that session ends.
+      const done = { state: 'done' } as const;
+      if (e.payload.connection_id) {
+        userActions.resolve({ connectionId: e.payload.connection_id, sessionless: true }, done);
+      }
+      userActions.resolve({ appId: e.payload.app_id, type: 'setup', sessionless: true }, done);
+    } catch (err) {
+      log.warn('could not resolve user actions after an install', { app: e.payload.app_id, err: String(err) });
+    }
+  });
   // The request limit follows the engine's real per-slot context (ctx_total / parallel, §2.4).
   const engines = deps.config?.engines;
   const slotCtx =
@@ -246,6 +281,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     ...(deps.notifier ? { notifier: deps.notifier } : {}),
     ...(deps.dream ? { dream: deps.dream } : {}),
     unfurler,
+    userActions,
     newId,
     limits: runLimits,
     ...(deps.dreamPollMs !== undefined ? { dreamPollMs: deps.dreamPollMs } : {}),
@@ -340,6 +376,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     compactor,
     manager: mgr,
     dynamic,
+    userActions,
     provider,
     send: (threadId, msg) => mgr.send(threadId, msg),
     startRun: (threadId, trigger, seed) => mgr.startRun(threadId, trigger, seed),
@@ -364,6 +401,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     decideApproval: (id, decision, note) => mgr.decide(id, decision, note),
     createSide,
     async stop() {
+      offInstalled();
       await mgr.stop();
       await unfurler.stop();
     },

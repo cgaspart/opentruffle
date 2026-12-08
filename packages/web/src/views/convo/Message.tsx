@@ -25,6 +25,8 @@ import type { Row } from './grouping';
 import { AttachmentRow, LinkCard, QuotedSource, SourcesChip } from './Parts';
 import { useConvoUi } from './store';
 import { Trace } from './Trace';
+import { UserActionInline } from './UserActionInline';
+import { userActionOf } from './user-action';
 
 const msgData = (n: Node) => (n.data ?? {}) as Partial<MessageNodeData>;
 
@@ -182,12 +184,14 @@ export const AssistantTurn = memo(function AssistantTurn({
         switch (n.kind) {
           case 'message':
             return <AssistantMessage key={n.id} node={n} active={active} />;
-          case 'action':
+          case 'action': {
+            const prompt = userActionOf(n);
             return (
               <div key={n.id} data-node-id={n.id}>
-                <ActionChip node={n} />
+                {prompt ? <UserActionInline node={n} prompt={prompt} /> : <ActionChip node={n} />}
               </div>
             );
+          }
           case 'approval':
             return (
               <div key={n.id} data-node-id={n.id}>
@@ -234,6 +238,15 @@ export function SummaryRow({ node }: { node: Node }) {
 }
 
 export function EventRow({ node }: { node: Node }) {
+  // A prompt no run owns (an app that needs sign-in, an approved call that needs setup).
+  const prompt = userActionOf(node);
+  if (prompt) {
+    return (
+      <div className="flex justify-center" data-node-id={node.id}>
+        <UserActionInline node={node} prompt={prompt} />
+      </div>
+    );
+  }
   return (
     <p className="text-center text-[12.5px] text-ink-3" data-node-id={node.id}>
       {node.content}

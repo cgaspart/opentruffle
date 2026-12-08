@@ -41,6 +41,7 @@ import {
   freshTokens,
   loadSecrets,
 } from './connections.js';
+import { type AppsConvoPort, notifyConvo } from './convo.js';
 import { type ContextSocketServer, createAppsHttp, createContextSocketServer } from './http.js';
 import { createInstaller, InstallError, type Installer } from './installer.js';
 import { createMcpPool, type McpPool } from './mcp-manager.js';
@@ -65,6 +66,7 @@ export * from './age.js';
 export * from './background.js';
 export * from './catalog.js';
 export * from './connections.js';
+export * from './convo.js';
 export * from './http.js';
 export * from './installer.js';
 export * from './manifest.js';
@@ -119,6 +121,8 @@ export interface AppsOptions {
   keepAliveMs?: number;
   /** Install routes wait this long for quick steps (default 1500 ms). */
   httpWaitMs?: number;
+  /** Keeps Convo's inline setup and sign-in prompts current (the agent's UserActions). */
+  convo?: AppsConvoPort;
 }
 
 export type AppsModuleDeps = AppsDeps & AppsOptions;
@@ -325,6 +329,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     supervisor,
     refreshing: new Map(),
     builtins: new Map(deps.builtinApps.map((b) => [b.manifest.bundle_id, b])),
+    ...(deps.convo ? { convo: deps.convo } : {}),
     authFailed: (id: string, detail?: string) => recordAuthFailure(rt, id, detail),
     authOk: (id: string) => recordAuthOk(rt, id),
   } satisfies AppsRuntime);
@@ -382,6 +387,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
       rmSync(join(rt.appsDir, conn.app_id, 'data', 'connections', id), { recursive: true, force: true });
     }
     repo.audit('user', 'app.connection_remove', id, { app_id: conn.app_id, purge_data: !!o.purgeData });
+    notifyConvo(rt, (c) => c.removed({ appId: conn.app_id, connectionId: id }));
     return true;
   };
 
@@ -404,6 +410,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
       rmSync(join(rt.appsDir, appId, 'src'), { recursive: true, force: true });
     }
     repo.audit('user', 'app.uninstall', appId, { purge_data: !!o.purgeData });
+    notifyConvo(rt, (c) => c.removed({ appId }));
     log.info('app uninstalled', { app: appId, purge_data: !!o.purgeData });
     return true;
   };
@@ -540,6 +547,8 @@ export function tools(deps: AppsModuleDeps & { apps?: AppsModule }): ToolProvide
       return {
         status: settled.status,
         app_id: settled.app_id,
+        app_name: settled.manifest?.name ?? settled.app_id,
+        connection_id: settled.connection_id,
         error: settled.error,
         session_id: settled.id,
         prompt_type: settled.prompt?.type ?? null,
