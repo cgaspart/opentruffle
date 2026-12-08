@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:f
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BrowserError,
   checkUrl,
@@ -234,14 +234,15 @@ describe('cancellation and deadlines', () => {
   it('kills the running step and runs no further steps once the caller gives up', async () => {
     const { cli, driver } = make();
     await driver.open('p', 'https://shop.example.com/');
-    cli.setDelay(300);
+    // A step that would outlast the test: the click can only settle if the step is killed.
+    cli.setDelay(60_000);
     const ac = new AbortController();
-    const t0 = Date.now();
     const click = driver.click('p', 'e5', { signal: ac.signal });
-    setTimeout(() => ac.abort(), 50);
+    await vi.waitFor(() => expect(cli.calls.map((c) => c.cmd[0])).toEqual(['open', 'click']));
+    ac.abort();
     await expect(click).rejects.toMatchObject({ code: 'cancelled' });
-    expect(Date.now() - t0).toBeLessThan(250);
-    await new Promise((r) => setTimeout(r, 400));
+    cli.setDelay(0);
+    await new Promise((r) => setTimeout(r, 100));
     expect(cli.calls.map((c) => c.cmd[0])).toEqual(['open', 'click']);
   });
 

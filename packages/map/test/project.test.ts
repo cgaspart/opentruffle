@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import {
   type ComputeInput,
@@ -8,6 +9,7 @@ import {
   NeighborIndex,
   normalizeInPlace,
   ProjectionStartError,
+  type ProjectionWorker,
   workerRunner,
 } from '../src/index.js';
 import { rng } from './helpers.js';
@@ -196,4 +198,47 @@ describe('projection runners', () => {
       expect((err as Error).message).toMatch(msg);
     }
   }, 30_000);
+
+  it('judges an error only at exit, after the messages the worker posted before it', async () => {
+    const input: ComputeInput = {
+      data: blobs(1, 2),
+      n: 2,
+      dim: MAP_DIM,
+      prev: null,
+      mode: 'full',
+      views: [{ name: 'all', rows: Int32Array.from([0, 1]), cluster: {} }],
+    };
+    // Node delivers an uncaught error on the worker's internal port, which can overtake the
+    // `ready` the worker posted first on its public port (a busy main thread picks both up in one
+    // turn); 'exit' comes after every pending message.
+    const outcome = (events: (w: EventEmitter) => void) => {
+      const w = new EventEmitter();
+      const worker = Object.assign(w, { postMessage: () => {}, terminate: async () => 0 });
+      const p = workerRunner({ spawn: () => worker as unknown as ProjectionWorker })
+        .run(input)
+        .then(
+          () => null,
+          (e: Error) => e,
+        );
+      events(w);
+      return p;
+    };
+    const crashedAfterReady = await outcome((w) => {
+      w.emit('error', new Error('crashed'));
+      w.emit('message', { ready: true });
+      w.emit('exit', 1);
+    });
+    expect(crashedAfterReady).not.toBeInstanceOf(ProjectionStartError);
+    expect(crashedAfterReady?.message).toBe('crashed');
+
+    const failedToLoad = await outcome((w) => {
+      w.emit('error', new Error('Cannot find module'));
+      w.emit('exit', 1);
+    });
+    expect(failedToLoad).toBeInstanceOf(ProjectionStartError);
+    expect(failedToLoad?.message).toMatch(/could not start: Cannot find module/);
+
+    const exitedBeforeReady = await outcome((w) => w.emit('exit', 0));
+    expect(exitedBeforeReady).toBeInstanceOf(ProjectionStartError);
+  });
 });

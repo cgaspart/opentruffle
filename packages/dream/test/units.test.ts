@@ -508,9 +508,15 @@ describe('trainer client', () => {
   it('stops the container on abort so the trainer can checkpoint', async () => {
     const { log } = createMemoryLogger('warn');
     let runChild: FakeChild | null = null;
+    let running!: () => void;
+    const started = new Promise<void>((r) => {
+      running = r;
+    });
     const { calls, spawn } = fakeSpawn((args, child) => {
-      if (args[0] === 'run') runChild = child;
-      else if (args[0] === 'stop') {
+      if (args[0] === 'run') {
+        runChild = child;
+        running();
+      } else if (args[0] === 'stop') {
         child.exit(0);
         runChild?.exit(143);
       } else child.exit(0);
@@ -518,7 +524,8 @@ describe('trainer client', () => {
     const t = createContainerTrainer({ image: 'img', paths, log, spawn, stopTimeoutS: 30 });
     const ac = new AbortController();
     const p = t.run('/data/dream/n/config.json', ac.signal, () => {});
-    await new Promise((r) => setTimeout(r, 10));
+    // Abort once the container runs (an abort during the stale-container removal never starts it).
+    await started;
     ac.abort();
     expect((await p).code).toBe(143);
     expect(calls.find((c) => c[1] === 'stop')).toEqual(['podman', 'stop', '-t', '30', 'ot-dream-trainer-n']);
