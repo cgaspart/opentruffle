@@ -16,7 +16,7 @@ ot_packages_list() {
     dnf)
       printf '%s\n' podman passt shadow-utils systemd-container polkit \
         avahi avahi-tools nftables curl jq zstd xz minisign mesa-vulkan-drivers \
-        openssl sqlite ca-certificates qrencode iproute gzip
+        openssl sqlite ca-certificates qrencode iproute gzip grubby util-linux
       ;;
     *) return 1 ;;
   esac

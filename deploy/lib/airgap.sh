@@ -38,16 +38,32 @@ ot_airgap_write_status() {
   mv -f "$tmp" "$out"
 }
 
+# The marker file is the authority for air-gap mode: the root unit loads the
+# rules at boot from it, and core reads it at startup to reconcile its
+# settings (Settings → Privacy shows the marker's state). Core toggles it
+# through polkit; the shell commands below do the same and then restart core,
+# when it runs, so it picks up the change instead of keeping a stale setting.
+ot_airgap_core_resync() {
+  if ot_core_running; then
+    ot_info "restarting core so it picks up the air-gap change"
+    ot_user_systemctl restart opentruffle-core.service || ot_warn "could not restart core; restart it to update Settings"
+  fi
+}
+
 ot_airgap_on() {
-  : | ot_write_file "$(ot_airgap_marker)" 0644 "$OT_USER" "$OT_USER"
+  : | ot_write_file "$(ot_airgap_marker)" 0644 "$OT_USER" "$OT_USER" || ot_die "cannot write $(ot_airgap_marker)"
   ot_run systemctl start opentruffle-airgap.service
-  ot_run tailscale down || ot_warn "tailscale down failed (is tailscaled running?)"
+  if ot_have tailscale; then
+    ot_run tailscale down || ot_warn "tailscale down failed (is tailscaled running?)"
+  fi
+  ot_airgap_core_resync
   ot_ok "air-gap mode on: egress from uid $OT_USER is dropped except loopback and private ranges"
 }
 
 ot_airgap_off() {
-  [[ -e "$(ot_airgap_marker)" ]] && ot_run rm -f "$(ot_airgap_marker)"
+  ot_rm_file "$(ot_airgap_marker)"
   ot_run systemctl stop opentruffle-airgap.service
+  ot_airgap_core_resync
   ot_ok "air-gap mode off (re-enable remote access from Settings if you use it)"
 }
 

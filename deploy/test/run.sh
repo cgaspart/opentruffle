@@ -50,14 +50,19 @@ scripts() {
 }
 
 cmd_lint() {
-  local files=()
+  local files=() sh_files=()
   mapfile -t files < <(scripts)
+  # POSIX sh scripts that run inside the engine images.
+  sh_files=("$repo"/deploy/engines/*.sh)
   if command -v shellcheck >/dev/null; then
     (cd "$repo" && shellcheck -x -P SCRIPTDIR -s bash "${files[@]/#$repo\//}")
+    (cd "$repo" && shellcheck -s sh "${sh_files[@]/#$repo\//}")
     (cd "$repo/deploy/test" && shellcheck -s bash -e SC2030,SC2031,SC2034,SC2154,SC2317,SC1091,SC2016,SC2089,SC2090,SC2329 ./*.bats helpers.bash)
   else
     "$engine" run --rm -v "$repo:/src:ro" -w /src docker.io/koalaman/shellcheck:v0.11.0 \
       -x -P SCRIPTDIR -s bash "${files[@]/#$repo\//}"
+    "$engine" run --rm -v "$repo:/src:ro" -w /src docker.io/koalaman/shellcheck:v0.11.0 \
+      -s sh "${sh_files[@]/#$repo\//}"
   fi
   echo "shellcheck: clean"
 }

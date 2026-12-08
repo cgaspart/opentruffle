@@ -8,6 +8,7 @@ setup() {
   ot_test_root
   ot_load common preflight kernel
   OT_SYSROOT="$TEST_ROOT/sys"
+  OT_GRUB_DEFAULT="$TEST_ROOT/etc/default/grub"
   mkdir -p "$OT_SYSROOT/proc"
   ot_stub update-grub grubby grub2-mkconfig
 }
@@ -72,6 +73,38 @@ setup() {
   run ot_kernel_configure 1
   [ "$status" -eq "$OT_EXIT_REBOOT" ]
   grep -q 'iommu=pt ttm.pages_limit=29360128' "$OT_GRUB_DROPIN"
+}
+
+@test "Ubuntu: a conflicting token in /etc/default/grub stops instead of looping on reboots" {
+  OT_PKG=apt
+  echo "ro quiet" >"$OT_SYSROOT/proc/cmdline"
+  mkdir -p "$(dirname "$OT_GRUB_DEFAULT")"
+  printf 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash iommu=pt"\n' >"$OT_GRUB_DEFAULT"
+  run ot_kernel_configure 0
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"$OT_GRUB_DEFAULT"*"sets 'iommu=pt'"* ]]
+  [ ! -e "$OT_GRUB_DROPIN" ]
+  [ -z "$(stub_calls)" ]
+  # amd_iommu=pt is a different parameter and does not count.
+  printf 'GRUB_CMDLINE_LINUX_DEFAULT="quiet amd_iommu=pt"\n' >"$OT_GRUB_DEFAULT"
+  run ot_kernel_configure 0
+  [ "$status" -eq "$OT_EXIT_REBOOT" ]
+  # A deprecated gttsize elsewhere is refused too.
+  printf 'GRUB_CMDLINE_LINUX="amdgpu.gttsize=65536"\n' >"$OT_GRUB_DEFAULT"
+  run ot_kernel_configure 0
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"amdgpu.gttsize"* ]]
+}
+
+@test "Fedora: without grubby the installer stops (grub2-mkconfig ignores drop-ins)" {
+  OT_PKG=dnf
+  echo "ro rhgb quiet" >"$OT_SYSROOT/proc/cmdline"
+  ot_have() { [[ "$1" != grubby ]] && command -v "$1" >/dev/null; }
+  run ot_kernel_configure 0
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"grubby is not installed"* ]]
+  [ -z "$(stub_calls)" ]
+  [ ! -e "$OT_GRUB_DROPIN" ]
 }
 
 @test "GTT size is read from the amdgpu sysfs files" {

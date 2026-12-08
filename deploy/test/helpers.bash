@@ -33,6 +33,23 @@ ot_test_root() {
   mkdir -p "$OT_HOME" "$OT_OPT/releases" "$OT_ETC" "$OT_DATA"
 }
 
+# Use a real, unprivileged service user (container tier, as root): the code
+# paths that drop to the user only run when OT_USER is not the caller. Makes
+# the test root traversable for it; $OT_DATA stays root's until the test (or
+# ot_dirs_ensure) hands it over.
+ot_test_service_user() {
+  [ "${OT_TEST_SYSTEM:-0}" = 1 ] || skip "set OT_TEST_SYSTEM=1 (container tier) to run"
+  [ "$(id -u)" = 0 ] || skip "needs root"
+  id -u ottest >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ottest
+  local d=$OT_DATA
+  while [[ "$d" != / ]]; do
+    chmod a+x "$d"
+    d=$(dirname "$d")
+  done
+  chmod a+x "$(dirname "$OT_HOME")"
+  OT_USER=ottest
+}
+
 # Source library files: ot_load common preflight ...
 ot_load() {
   local f
@@ -43,7 +60,7 @@ ot_load() {
 }
 
 ot_load_all() {
-  ot_load common preflight packages user kernel release config images models units airgap backup update reset steps
+  ot_load common preflight packages user kernel release config engines images models units airgap backup update reset steps
   ot_env_load "$DEPLOY_DIR/engines/versions.env"
   OT_SRC_DEPLOY=$DEPLOY_DIR
   OT_SELF="$DEPLOY_DIR/install.sh"
@@ -76,6 +93,41 @@ EOF
 
 stub_calls() { cat "$STUB_LOG" 2>/dev/null || true; }
 
+# Value following FLAG in OT_ENGINE_ARGS of the launch env file FILE.
+engine_flag() {
+  local file=$1 flag=$2 args=() i
+  mapfile -d '' -t args < <(ot_shell_split "$(ot_env_text_get "$(cat "$file")" OT_ENGINE_ARGS)")
+  for ((i = 0; i + 1 < ${#args[@]}; i++)); do
+    if [[ "${args[i]}" == "$flag" ]]; then
+      printf '%s' "${args[i + 1]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Value of KEY in the env file FILE (quotes and escapes resolved).
+env_value() { ot_env_text_get "$(cat "$1")" "$2"; }
+
+# A model manifest as `ot models pull` writes it, for every profile's files
+# (shards listed out of order; local paths relative to $OT_DATA/models).
+write_test_manifest() {
+  mkdir -p "$OT_DATA/models"
+  jq -n '{version: 1, profile: "standard", updated_at: 0, files: [
+    {role: "core", local_path: "core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"},
+    {role: "core", local_path: "core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"},
+    {role: "core", local_path: "core/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"},
+    {role: "core", local_path: "core/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"},
+    {role: "mmproj", local_path: "core/Qwen4-35B-A3B/mmproj-BF16.gguf"},
+    {role: "embed", local_path: "embed/harrier-oss-v1-0.6b.Q8_0.gguf"},
+    {role: "max", local_path: "max/Qwen3.8-Flash-Next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf"},
+    {role: "max", local_path: "max/Qwen3.8-Flash-Next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"},
+    {role: "max", local_path: "max/Qwen3.8-Flash-Next/mmproj-BF16.gguf"},
+    {role: "max", local_path: "max/Qwen3.8-Flash-Next/draft/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf"},
+    {role: "stt", local_path: "speech/parakeet/model.onnx"}
+  ]}' >"$OT_DATA/models/manifest.json"
+}
+
 # Generate a minisign key pair (no password) into $BATS_TEST_TMPDIR/keys.
 ot_test_keys() {
   KEY_DIR="$BATS_TEST_TMPDIR/keys"
@@ -95,21 +147,27 @@ ot_test_release() {
   printf '%s\n' "$version" >"$stage/VERSION"
   printf 'console.log("server %s")\n' "$version" >"$stage/server/main.js"
   printf 'console.log("cli %s")\n' "$version" >"$stage/cli/ot.js"
-  local d1 d2 d3 d4
+  local d1 d2 d3 d4 d5
   d1="sha256:$(printf 'llama-%s' "$version" | sha256sum | cut -c1-64)"
   d2="sha256:$(printf 'searxng-%s' "$version" | sha256sum | cut -c1-64)"
   d3="sha256:$(printf 'browser-%s' "$version" | sha256sum | cut -c1-64)"
   d4="sha256:$(printf 'sandbox-%s' "$version" | sha256sum | cut -c1-64)"
-  jq -n --arg v "$version" --arg d1 "$d1" --arg d2 "$d2" --arg d3 "$d3" --arg d4 "$d4" '{
+  d5="sha256:$(printf 'gufo-%s' "$version" | sha256sum | cut -c1-64)"
+  jq -n --arg v "$version" --arg d1 "$d1" --arg d2 "$d2" --arg d3 "$d3" --arg d4 "$d4" --arg d5 "$d5" '{
     version: $v,
     node: { version: "26.14.0", sha256: ("0" * 64) },
     images: {
       "llama-vulkan": { ref: "ghcr.io/opentruffle/llama-vulkan:b9658", digest: $d1 },
+      "gufo": { ref: "ghcr.io/opentruffle/gufo:0.40.0", digest: $d5 },
       "searxng": { ref: "docker.io/searxng/searxng:2026.12.1", digest: $d2 },
       "browser": { ref: "ghcr.io/opentruffle/browser:1", digest: $d3 },
       "sandbox": { ref: "ghcr.io/opentruffle/sandbox:1", digest: $d4 }
     }
   }' | jq "$manifest_filter" >"$stage/release-manifest.json"
+  # Optional: change the staged release tree (run in it) before it is packed.
+  if [[ -n "${OT_TEST_RELEASE_HOOK:-}" ]]; then
+    (cd "$stage" && eval "$OT_TEST_RELEASE_HOOK")
+  fi
   local asset="$dir/v$version/opentruffle-$version-linux-x64.tar.zst"
   tar -C "$stage" -cf - . | zstd -q -o "$asset" -f
   minisign -S -s "$KEY_DIR/sec" -m "$asset" >/dev/null 2>&1

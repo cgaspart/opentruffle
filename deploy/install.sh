@@ -152,6 +152,8 @@ source "$_ot_lib/kernel.sh"
 source "$_ot_lib/release.sh"
 # shellcheck source=deploy/lib/config.sh
 source "$_ot_lib/config.sh"
+# shellcheck source=deploy/lib/engines.sh
+source "$_ot_lib/engines.sh"
 # shellcheck source=deploy/lib/images.sh
 source "$_ot_lib/images.sh"
 # shellcheck source=deploy/lib/models.sh
@@ -185,24 +187,35 @@ Commands:
   backup                  Snapshot the database, adapters and vault (keeps 7)
   reset --mode M          Factory reset; M is keep-models or all
   airgap on|off|status|verify
-                          Air-gap mode: nftables per-UID egress drop (spec §6.3)
-  profile NAME            Switch the engine profile: standard, lean, turbo or max
+                          Air-gap mode: nftables per-UID egress drop (spec §6.3);
+                          restarts core (when running) so Settings follows
+  profile NAME            Switch the engine profile: standard, lean, turbo or max.
+                          While core runs, switch in Settings → Engines instead
+                          (or add --force to stop core, switch, and start it again)
   lan-cert                Create or renew the LAN CA and server certificate
 
 Options:
   -n, --dry-run           Print every change instead of making it
   -y, --yes               Answer yes to prompts
-      --force             Continue despite failed preflight checks (unsupported)
+      --force             Continue despite failed preflight checks (unsupported);
+                          with `profile`: switch while core is running
   -v, --verbose           Debug output
       --profile NAME      Engine profile for a new install (default: standard)
       --keep-iommu        Keep the IOMMU (iommu=pt) instead of amd_iommu=off
+      --no-keep-iommu     Undo a remembered --keep-iommu
       --no-dream          Skip the Dream checkpoint and smoke test
+      --dream             Undo a remembered --no-dream
       --no-lan            Disable the LAN fallback (opentruffle.local:7443)
+      --lan               Undo a remembered --no-lan
       --version V         Install or update to release V (default: latest)
       --release-tarball F Use a local release tarball (F.minisig must exist)
       --pubkey KEY|FILE   minisign public key for release verification
       --redo STEP[,STEP]  Rerun completed steps (packages, models, doctor, all)
   -h, --help              Show this help
+
+Install options (--profile, --keep-iommu, --no-dream, --no-lan) are remembered
+in /var/lib/opentruffle/.install-state, so the run after the reboot (and later
+reruns) keeps them; give an option or its negation again to change it.
 
 Exit codes: 0 success, 1 failure, 2 usage error, 10 reboot required.
 EOF
@@ -221,10 +234,27 @@ OT_RESET_MODE=''
 OT_PUBKEY_ARG=''
 
 ot_parse_args() {
-  local arg command=''
+  local arg command='' inline value
   while (($#)); do
     arg=$1
     shift
+    inline=0
+    # --opt=value is --opt value (an option that takes no value rejects it below).
+    if [[ "$arg" == --*=* ]]; then
+      set -- "${arg#*=}" "$@"
+      arg=${arg%%=*}
+      inline=1
+    fi
+    case "$arg" in
+      --profile | --version | --release-tarball | --tarball | --pubkey | --redo | --mode)
+        if (($# == 0)) || [[ $inline == 0 && ("$1" == -* || -z "$1") ]]; then
+          ot_usage_error "$arg needs a value"
+        fi
+        value=$1
+        shift
+        inline=0
+        ;;
+    esac
     case "$arg" in
       -n | --dry-run) OT_DRY_RUN=1 ;;
       -y | --yes) OT_ASSUME_YES=1 ;;
@@ -234,55 +264,53 @@ ot_parse_args() {
         ot_usage
         exit 0
         ;;
-      --profile | --profile=*)
-        if [[ "$arg" == *=* ]]; then OT_PROFILE=${arg#*=}; else OT_PROFILE=${1:-} && shift; fi
+      --profile)
+        OT_PROFILE=$value
         ot_valid_profile "$OT_PROFILE" || ot_usage_error "invalid profile '$OT_PROFILE'"
         OT_PROFILE_EXPLICIT=1
         ;;
-      --keep-iommu) OT_KEEP_IOMMU=1 ;;
-      --no-dream) OT_NO_DREAM=1 ;;
-      --no-lan) OT_NO_LAN=1 ;;
-      --version | --version=*)
-        if [[ "$arg" == *=* ]]; then OT_VERSION_ARG=${arg#*=}; else OT_VERSION_ARG=${1:-} && shift; fi
-        OT_VERSION_ARG=${OT_VERSION_ARG#v}
+      --keep-iommu) OT_KEEP_IOMMU=1 OT_KEEP_IOMMU_SET=1 ;;
+      --no-keep-iommu) OT_KEEP_IOMMU=0 OT_KEEP_IOMMU_SET=1 ;;
+      --no-dream) OT_NO_DREAM=1 OT_NO_DREAM_SET=1 ;;
+      --dream) OT_NO_DREAM=0 OT_NO_DREAM_SET=1 ;;
+      --no-lan) OT_NO_LAN=1 OT_NO_LAN_SET=1 ;;
+      --lan) OT_NO_LAN=0 OT_NO_LAN_SET=1 ;;
+      --version)
+        OT_VERSION_ARG=${value#v}
         ot_valid_release_version "$OT_VERSION_ARG" || ot_usage_error "invalid version '$OT_VERSION_ARG'"
         ;;
-      --release-tarball | --release-tarball=* | --tarball | --tarball=*)
-        if [[ "$arg" == *=* ]]; then OT_RELEASE_TARBALL=${arg#*=}; else OT_RELEASE_TARBALL=${1:-} && shift; fi
+      --release-tarball | --tarball)
+        OT_RELEASE_TARBALL=$value
         [[ -f "$OT_RELEASE_TARBALL" ]] || ot_usage_error "no such file: $OT_RELEASE_TARBALL"
         ;;
-      --pubkey | --pubkey=*)
-        if [[ "$arg" == *=* ]]; then OT_PUBKEY_ARG=${arg#*=}; else OT_PUBKEY_ARG=${1:-} && shift; fi
-        ;;
-      --redo | --redo=*)
-        local redo
-        if [[ "$arg" == *=* ]]; then redo=${arg#*=}; else redo=${1:-} && shift; fi
-        OT_REDO+=" ${redo//,/ }"
-        ;;
+      --pubkey) OT_PUBKEY_ARG=$value ;;
+      --redo) OT_REDO+=" ${value//,/ }" ;;
       --check) OT_UPDATE_MODE=check ;;
       --apply-staged) OT_UPDATE_MODE=staged ;;
-      --mode | --mode=*)
-        if [[ "$arg" == *=* ]]; then OT_RESET_MODE=${arg#*=}; else OT_RESET_MODE=${1:-} && shift; fi
-        ;;
+      --mode) OT_RESET_MODE=$value ;;
       -*) ot_usage_error "unknown option '$arg'" ;;
       *)
         # The first word is the command (options may come before it).
         if [[ -z "$command" ]]; then command=$arg; else OT_SUBARGS+=("$arg"); fi
         ;;
     esac
+    [[ $inline == 0 ]] || ot_usage_error "$arg does not take a value"
   done
   OT_COMMAND=${command:-install}
   export OT_DRY_RUN OT_ASSUME_YES OT_FORCE OT_VERBOSE OT_PUBKEY_ARG OT_PROFILE OT_PROFILE_EXPLICIT \
-    OT_KEEP_IOMMU OT_NO_DREAM OT_NO_LAN
+    OT_KEEP_IOMMU OT_NO_DREAM OT_NO_LAN OT_KEEP_IOMMU_SET OT_NO_DREAM_SET OT_NO_LAN_SET
 }
 
 ot_cmd_status() {
   ot_info "release: $(ot_current_version || echo 'not installed')"
   ot_info "node:    $(ot_node_installed_version || echo 'not installed')"
-  ot_info "profile: $(ot_config_profile)"
+  ot_info "profile: $(ot_active_profile 2>/dev/null || ot_config_profile)"
   ot_info "install state ($OT_STATE_FILE):"
-  if [[ -r "$OT_STATE_FILE" ]]; then
-    sed 's/^/  /' "$OT_STATE_FILE" >&2
+  local state line
+  if ! state=$(ot__state_text 2>/dev/null); then
+    ot_info "  (not readable; run as root)"
+  elif [[ -n "$state" ]]; then
+    while IFS= read -r line; do printf '  %s\n' "$line" >&2; done <<<"$state"
   else
     ot_info "  (none)"
   fi
@@ -335,33 +363,48 @@ ot_cmd_airgap() {
   esac
 }
 
+# Switch the engine profile from the shell. Core owns the switch while it runs
+# (Settings → Engines: its supervisor checks the model files and the memory
+# budget, swaps the engines, persists the profile and rolls back on failure),
+# and there is no authenticated local channel to ask it from here. So with
+# core running this refuses unless --force, which stops core for the switch.
+# The profile is recorded in /var/lib/opentruffle/engines/profile and
+# opentruffle.toml; core is started again only if it ran before.
 ot_cmd_profile() {
   ot_require_root
   local profile=${OT_SUBARGS[0]:-}
   ot_valid_profile "$profile" || ot_usage_error "profile expects standard, lean, turbo or max"
+  local running=0
+  ot_core_running && running=1
+  if [[ $running == 1 && "$OT_FORCE" != 1 ]]; then
+    ot_die "core is running: switch the profile in Settings → Engines, or rerun with --force to stop core and switch from the shell"
+  fi
   local dream=1
   ot_dream_enabled || dream=0
-  ot_config_write "$profile" "$(ot_lan_enabled)" '' 1
-  ot_images_ensure "$OT_OPT/current/release-manifest.json" "$profile"
+  # Downloads first, while everything keeps running.
+  ot_images_ensure "$OT_OPT/current/release-manifest.json"
   ot_models_pull "$profile" "$dream"
-  ot_models_apply_manifest
+
+  if [[ $running == 1 ]]; then
+    ot_info "stopping core for the profile switch"
+    ot_user_systemctl stop opentruffle-core.service
+  fi
   ot_profile_apply "$profile"
-  local u keep
-  for u in ot-llm-core ot-llm-embed ot-gufo; do
-    keep=0
-    while read -r k; do [[ "$k" == "$u" ]] && keep=1; done < <(ot_engine_units_for_profile "$profile")
-    if [[ $keep == 1 ]]; then
-      ot_user_systemctl restart --no-block "$u.service"
-    else
-      ot_user_systemctl stop "$u.service" || true
-    fi
-  done
-  ot_user_systemctl restart opentruffle-core.service
+  ot_rerank_config_sync
+  # The old profile's engines are stopped (and waited for) before the new
+  # chat engine starts: never two chat engines in memory at once.
+  ot_engines_switch "$profile"
+  if [[ $running == 1 ]]; then
+    ot_user_systemctl start opentruffle-core.service
+  fi
   ot_ok "profile $profile active"
 }
 
 ot_main() {
   ot_parse_args "$@"
+  # install records the options it is given; every other command only reads
+  # the remembered ones (for example --no-dream for `profile`).
+  [[ "$OT_COMMAND" == install ]] || ot_options_resolve 0
   case "$OT_COMMAND" in
     install) ot_install_main ;;
     preflight) ot_preflight ;;
@@ -382,14 +425,14 @@ ot_main() {
       ot_require_root
       ot_lan_cert_ensure
       ;;
+    # Internal: run by the update flow (see deploy/lib/update.sh).
     __update-install)
       ot_require_root
       ot_update_install_phase "${OT_SUBARGS[@]}"
       ;;
     __units-install)
       ot_require_root
-      ot_units_install "$OT_OPT/current/deploy"
-      ot_profile_apply "${OT_SUBARGS[0]:?profile}"
+      ot_units_reinstall "${OT_SUBARGS[0]:?profile}"
       ;;
     help) ot_usage ;;
     *) ot_usage_error "unknown command '$OT_COMMAND'" ;;

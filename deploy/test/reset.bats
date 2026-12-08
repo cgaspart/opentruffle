@@ -21,16 +21,9 @@ setup() {
   echo db >"$OT_DATA/db/opentruffle.sqlite"
   echo adapter >"$OT_DATA/adapters/a.gguf"
   echo hidden >"$OT_DATA/.cache-marker"
+  write_test_manifest
   mkdir -p "$OT_DATA/models/core"
   echo weights >"$OT_DATA/models/core/core-00001-of-00002.gguf"
-  echo weights >"$OT_DATA/models/core/core-00002-of-00002.gguf"
-  mkdir -p "$OT_DATA/models/embed"
-  echo weights >"$OT_DATA/models/embed/e.gguf"
-  jq -n --arg r "$OT_DATA/models" '{files: [
-    {role: "core", local_path: ($r + "/core/core-00002-of-00002.gguf")},
-    {role: "core", local_path: ($r + "/core/core-00001-of-00002.gguf")},
-    {role: "embed", local_path: ($r + "/embed/e.gguf")}
-  ]}' >"$OT_DATA/models/manifest.json"
   : >"$STUB_LOG"
 }
 
@@ -46,8 +39,10 @@ setup() {
   [ "$(ot_state_get preflight)" = "done" ]
   [ "$(ot_state_get models)" = "done" ]
   [ "$(cat "$OT_VAULT_CRED")" != "$vault_before" ] # new vault key
-  [ "$(ot_env_get "$OT_DATA/engines/ot-llm-core.env" OT_CORE_MODEL)" = /models/core/core-00001-of-00002.gguf ]
-  [ "$(ot_env_get "$OT_DATA/engines/ot-llm-embed.env" OT_EMBED_MODEL)" = /models/embed/e.gguf ]
+  # engines/ was wiped: launch environment and boot chat engine are rewritten.
+  [ "$(engine_flag "$OT_DATA/engines/ot-llm-core.env" -m)" = /models/core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf ]
+  [ "$(engine_flag "$OT_DATA/engines/ot-llm-embed.env" -m)" = /models/embed/harrier-oss-v1-0.6b.Q8_0.gguf ]
+  [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-llm-core ]
   grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-llm-core.service" "$STUB_LOG"
   grep -qx "systemctl --user -M $OT_USER@ start opentruffle-core.service" "$STUB_LOG"
   grep -qx 'systemctl stop opentruffle-airgap.service' "$STUB_LOG"
@@ -65,15 +60,42 @@ setup() {
   [[ "$output" == *"engines stay stopped"* ]]
   run ! grep -q 'start --no-block ot-llm-core.service' "$STUB_LOG"
   grep -qx "systemctl --user -M $OT_USER@ start opentruffle-core.service" "$STUB_LOG"
+  # No chat engine starts at boot until the installer has the models again.
+  [ ! -e "$OT_DATA/engines/chat-engine" ]
+  [ -f "$OT_DATA/engines/ot-llm-core.env" ]
 }
 
-@test "the profile's engine markers survive a reset" {
+@test "the profile's chat engine and launch environment survive a reset" {
   ot_config_write max true "" 1
   run ot_factory_reset keep-models
   [ "$status" -eq 0 ] || { echo "$output"; false; }
-  [ -e "$OT_DATA/engines/ot-llm-core.disabled" ]
-  [ -e "$OT_DATA/engines/ot-gufo.enabled" ]
+  [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-gufo ]
+  [ "$(env_value "$OT_DATA/engines/ot-gufo.env" OT_GUFO_MODEL)" = qwen3.8-flash-next ]
+  [ ! -e "$OT_DATA/engines/ot-llm-core.disabled" ]
+  [ ! -e "$OT_DATA/engines/ot-gufo.enabled" ]
   grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-gufo.service" "$STUB_LOG"
+}
+
+@test "a reset keeps the profile switched in Settings, not the toml's" {
+  ot_engines_write_launch_env turbo >/dev/null 2>&1
+  ot_chat_engine_set ot-gufo
+  mkdir -p "$OT_DATA/models/rerank"
+  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  run ot_factory_reset keep-models
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-gufo ]
+  [ "$(cat "$OT_DATA/engines/profile")" = turbo ]
+  grep -qx 'profile = "turbo"' "$OT_CONFIG_FILE"
+  grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-gufo.service" "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-llm-rerank.service" "$STUB_LOG"
+  run ! grep -q 'start --no-block ot-llm-core.service' "$STUB_LOG"
+  [ "$(ot_toml_get engines rerank_url)" = http://127.0.0.1:7307 ]
+  # --mode all deletes the reranker model too: core stops expecting it.
+  run ot_factory_reset all
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  run ot_toml_get engines rerank_url
+  [ "$status" -eq 1 ]
+  [ "$(cat "$OT_DATA/engines/profile")" = turbo ]
 }
 
 @test "unknown modes and unexpected data directories are refused" {

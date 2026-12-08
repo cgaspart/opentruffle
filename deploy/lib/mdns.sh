@@ -2,7 +2,12 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # globals here are read by the files that source this library
 # Publishes NAME (opentruffle.local) as an mDNS address record for every LAN
-# IPv4 address and follows address changes (opentruffle-lan-mdns.service).
+# IPv4 address and follows address changes (opentruffle-lan-mdns.service, as
+# root). When the address set changes, the LAN server certificate is reissued
+# for the new addresses (its SANs list them; ot_lan_cert_ensure does nothing
+# when they are unchanged). Core loads the certificate when it starts, so the
+# new one is served after core's next restart; https://NAME keeps working with
+# the current one meanwhile, since NAME is always in the SANs.
 #   mdns.sh publish NAME
 
 : "${OT_MDNS_POLL_SECONDS:=30}"
@@ -28,26 +33,40 @@ ot_mdns_all_alive() {
   return 0
 }
 
+# Reissue the LAN certificate for the current addresses. Never fatal: the
+# name keeps being published even when openssl fails.
+ot_mdns_cert_refresh() {
+  local ips=$1
+  [[ -n "${ips// /}" ]] || return 0
+  if ! (ot_lan_cert_ensure) >&2; then
+    ot_warn "could not reissue the LAN certificate for ${ips% }; rerun: sudo install.sh lan-cert"
+  fi
+}
+
 ot_mdns_publish_loop() {
-  local name=$1 host current='' ips ip
+  local name=$1 host current='' ips ip publish=1
   host=$(ot_short_hostname || true)
   if [[ -n "$host" && "$host.local" == "$name" ]]; then
+    # Avahi publishes the host name itself; only the certificate follows the addresses.
     ot_info "hostname is already $name; Avahi publishes it"
-    exec sleep infinity
+    publish=0
   fi
   trap 'ot_mdns_stop_all; exit 0' TERM INT
   trap 'ot_mdns_stop_all' EXIT
   while true; do
     ips=$(ot_lan_ips | tr '\n' ' ')
-    if [[ "$ips" != "$current" ]] || ! ot_mdns_all_alive; then
+    if [[ "$ips" != "$current" ]]; then
+      ot_mdns_cert_refresh "$ips"
+    fi
+    if [[ $publish == 1 ]] && { [[ "$ips" != "$current" ]] || ! ot_mdns_all_alive; }; then
       ot_mdns_stop_all
       for ip in $ips; do
         avahi-publish --address --no-reverse "$name" "$ip" &
         OT_MDNS_PIDS+=("$!")
       done
-      current=$ips
       ot_info "publishing $name -> ${ips:-<no LAN address>}"
     fi
+    current=$ips
     sleep "$OT_MDNS_POLL_SECONDS" &
     wait "$!" || true
   done

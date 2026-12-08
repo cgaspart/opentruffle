@@ -7,7 +7,8 @@ OT_SUBID_COUNT=65536
 OT_SUBID_MIN=100000
 
 # Data directory layout (§2.3; DATA_SUBDIRS in packages/shared/src/config.ts),
-# plus engines/ (runtime engine env overrides and profile markers) and updates/.
+# plus engines/ (engine launch environment, boot chat engine and active profile)
+# and updates/.
 OT_DATA_SUBDIRS=(db blobs blobs/sha256 models adapters dream evals cache cache/slots cache/gufo
   apps tools skills browser-profiles vault backups engines updates)
 
@@ -72,6 +73,8 @@ ot_user_ensure() {
 
 ot_dirs_ensure() {
   local d
+  # Before $OT_DATA changes hands: the state root wrote until now goes with it.
+  ot_state_handover
   ot_mkdir "$OT_DATA" 0700 "$OT_USER" "$OT_USER"
   for d in "${OT_DATA_SUBDIRS[@]}"; do
     ot_mkdir "$OT_DATA/$d" 0700 "$OT_USER" "$OT_USER"

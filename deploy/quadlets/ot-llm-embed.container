@@ -1,12 +1,16 @@
 # opentruffle embeddings: llama-server --embedding serving harrier-oss-v1-0.6b
 # (spec §2.4). Rootless Podman Quadlet for the `opentruffle` user. Port 7302 is
-# published on loopback only. deploy/test/engine-flags.test.ts checks every flag
+# published on loopback only. Runs in every profile and starts at boot.
+#
+# The command line is OT_ENGINE_ARGS from the launch environment the inference
+# supervisor (and the installer, deploy/lib/engines.sh) writes to
+# /var/lib/opentruffle/engines/ot-llm-embed.env; the packaged llama-embed.env
+# holds the same §2.4 defaults. deploy/test/engine-flags.test.ts checks both
 # against EMBED_ENGINE_DEFAULTS in packages/shared/src/config.ts.
 
 [Unit]
 Description=opentruffle embedding server (llama-server, Vulkan)
 Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
-ConditionPathExists=!/var/lib/opentruffle/engines/ot-llm-embed.disabled
 
 [Container]
 ContainerName=ot-llm-embed
@@ -24,12 +28,8 @@ HealthTimeout=10s
 HealthRetries=3
 HealthStartPeriod=5m
 Notify=healthy
-Exec=--host 0.0.0.0 --port 7302 --alias embed \
-  -m ${OT_EMBED_MODEL} \
-  --embedding --pooling ${OT_EMBED_POOLING} \
-  -ngl 999 -fa on \
-  -c ${OT_EMBED_CTX} -np ${OT_EMBED_PARALLEL} \
-  -b ${OT_EMBED_BATCH} -ub ${OT_EMBED_UBATCH}
+# systemd splits a bare $VAR into words, removing the quotes shellJoin added.
+Exec=$OT_ENGINE_ARGS
 
 [Service]
 EnvironmentFile=%h/.config/opentruffle/engines/llama-embed.env

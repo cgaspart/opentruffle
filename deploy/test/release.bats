@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# Signed releases, Node runtime, image references and model paths
+# Signed releases, Node runtime, image references and model downloads
 # (§6.1 steps 6, 8, 9).
 
 load helpers
@@ -172,9 +172,8 @@ fake_node_mirror() {
   [ "$(ot_local_image gufo previous)" = localhost/opentruffle/gufo:previous ]
 }
 
-@test "images: profile decides gufo; dream-trainer stays lazy" {
-  [ "$(ot_images_for_profile standard | tr '\n' ' ')" = "llama-vulkan searxng browser sandbox " ]
-  [ "$(ot_images_for_profile max | tr '\n' ' ')" = "llama-vulkan searxng browser sandbox gufo " ]
+@test "images: every engine image whatever the profile (a switch in Settings needs gufo); dream-trainer stays lazy" {
+  [ "$(ot_release_images | tr '\n' ' ')" = "llama-vulkan gufo searxng browser sandbox " ]
 }
 
 @test "images: pulled by digest and tagged for the Quadlets" {
@@ -183,13 +182,15 @@ fake_node_mirror() {
   ot_stub podman
   STUB_BODY_podman='[ "$1 $2" = "image inspect" ] && exit 1'
   export STUB_BODY_podman
-  ot_images_ensure "$BATS_TEST_TMPDIR/x/release-manifest.json" standard
+  ot_images_ensure "$BATS_TEST_TMPDIR/x/release-manifest.json"
   digest=$(jq -r '.images["llama-vulkan"].digest' "$BATS_TEST_TMPDIR/x/release-manifest.json")
   grep -qx "podman pull --quiet ghcr.io/opentruffle/llama-vulkan@$digest" "$STUB_LOG"
   grep -qx "podman tag ghcr.io/opentruffle/llama-vulkan@$digest localhost/opentruffle/llama-vulkan:current" "$STUB_LOG"
   grep -qx "podman tag ghcr.io/opentruffle/llama-vulkan@$digest ghcr.io/opentruffle/llama-vulkan:b9658" "$STUB_LOG"
+  gufo=$(jq -r '.images.gufo.digest' "$BATS_TEST_TMPDIR/x/release-manifest.json")
+  grep -qx "podman tag ghcr.io/opentruffle/gufo@$gufo localhost/opentruffle/gufo:current" "$STUB_LOG"
   run grep -c '^podman pull' "$STUB_LOG"
-  [ "$output" -eq 4 ]
+  [ "$output" -eq 5 ]
 }
 
 @test "images: an image already at the pinned digest is not pulled again" {
@@ -200,7 +201,7 @@ fake_node_mirror() {
   export STUB_MANIFEST=$manifest
   STUB_BODY_podman='if [ "$1 $2" = "image inspect" ]; then n=${5#localhost/opentruffle/}; n=${n%:current}; jq -r --arg n "$n" ".images[\$n].digest" "$STUB_MANIFEST"; fi'
   export STUB_BODY_podman
-  run ot_images_ensure "$manifest" standard
+  run ot_images_ensure "$manifest"
   [ "$status" -eq 0 ]
   run grep -c '^podman pull' "$STUB_LOG"
   [ "$output" -eq 0 ]
@@ -212,10 +213,11 @@ fake_node_mirror() {
   ot_stub podman
   STUB_BODY_podman='[ "$1 $2" = "image inspect" ] && exit 1'
   export STUB_BODY_podman
-  run ot_images_ensure "$BATS_TEST_TMPDIR/x/release-manifest.json" standard
+  run ot_images_ensure "$BATS_TEST_TMPDIR/x/release-manifest.json"
   [ "$status" -eq 0 ]
   [[ "$output" == *"no 'browser' image"* ]]
-  run ot_images_ensure "$BATS_TEST_TMPDIR/x/release-manifest.json" turbo
+  jq 'del(.images.gufo)' "$BATS_TEST_TMPDIR/x/release-manifest.json" >"$BATS_TEST_TMPDIR/nogufo.json"
+  run ot_images_ensure "$BATS_TEST_TMPDIR/nogufo.json"
   [ "$status" -eq 1 ]
   [[ "$output" == *"no 'gufo' image"* ]]
 }
@@ -227,49 +229,99 @@ fake_node_mirror() {
   [ "$status" -eq 1 ]
 }
 
-@test "models: manifest paths map into the engine containers" {
-  [ "$(ot_models_container_path "$OT_DATA/models/core/x.gguf")" = /models/core/x.gguf ]
-  [ "$(ot_models_container_path core/x.gguf)" = /models/core/x.gguf ]
-  [ "$(ot_models_container_path /models/embed/e.gguf)" = /models/embed/e.gguf ]
-  run ot_models_container_path /etc/passwd
-  [ "$status" -eq 1 ]
-}
-
-@test "models: the first split shard and the vision projector are written to the overrides" {
-  mkdir -p "$OT_DATA/models" "$OT_DATA/engines"
-  jq -n --arg m "$OT_DATA/models" '{version: 1, profile: "standard", updated_at: 0, files: [
-    {role: "core", local_path: ($m + "/core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00003.gguf")},
-    {role: "core", local_path: ($m + "/core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00003.gguf")},
-    {role: "mmproj", local_path: ($m + "/core/Qwen4-35B-A3B/mmproj-BF16.gguf")},
-    {role: "embed", local_path: "embed/harrier-oss-v1-0.6b.Q8_0.gguf"},
-    {role: "stt", local_path: "speech/parakeet/model.onnx"}
-  ]}' >"$OT_DATA/models/manifest.json"
-  ot_models_apply_manifest
-  [ "$(ot_env_get "$OT_DATA/engines/ot-llm-core.env" OT_CORE_MODEL)" = /models/core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00003.gguf ]
-  [ "$(ot_env_get "$OT_DATA/engines/ot-llm-core.env" OT_CORE_MMPROJ)" = /models/core/Qwen4-35B-A3B/mmproj-BF16.gguf ]
-  [ "$(ot_env_get "$OT_DATA/engines/ot-llm-embed.env" OT_EMBED_MODEL)" = /models/embed/harrier-oss-v1-0.6b.Q8_0.gguf ]
-}
-
-@test "models: a manifest without a core model is an error" {
-  mkdir -p "$OT_DATA/models"
-  echo '{"version":1,"profile":"standard","updated_at":0,"files":[]}' >"$OT_DATA/models/manifest.json"
-  run ot_models_apply_manifest
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"no 'core' GGUF"* ]]
-}
-
 @test "models: Dream checkpoint is pulled only when Dream is on and confirmed" {
   ot_cli() { echo "ot $*" >>"$BATS_TEST_TMPDIR/ot.log"; }
+  ot_rerank_model_pull() { echo "rerank" >>"$BATS_TEST_TMPDIR/ot.log"; }
   OT_ASSUME_YES=1 ot_models_pull standard 1
-  grep -qx 'ot models pull --profile standard --role core_hf' "$BATS_TEST_TMPDIR/ot.log"
+  # ModelRegistry.pull({profile, includeDreamBase}): no role selector.
+  [ "$(cat "$BATS_TEST_TMPDIR/ot.log")" = "$(printf '%s\n' 'ot models pull --profile standard' \
+    'ot models pull --profile standard --include-dream-base' rerank)" ]
   : >"$BATS_TEST_TMPDIR/ot.log"
   ot_models_pull standard 0
-  [ "$(cat "$BATS_TEST_TMPDIR/ot.log")" = "ot models pull --profile standard" ]
+  [ "$(cat "$BATS_TEST_TMPDIR/ot.log")" = "$(printf '%s\n' 'ot models pull --profile standard' rerank)" ]
   : >"$BATS_TEST_TMPDIR/ot.log"
   ot_models_pull turbo 1
-  [ "$(cat "$BATS_TEST_TMPDIR/ot.log")" = "ot models pull --profile turbo" ]
+  [ "$(cat "$BATS_TEST_TMPDIR/ot.log")" = "$(printf '%s\n' 'ot models pull --profile turbo' rerank)" ]
   : >"$BATS_TEST_TMPDIR/ot.log"
   OT_ASSUME_YES=0 run ot_models_pull standard 1 </dev/null
   [[ "$output" == *"bf16 checkpoint"* ]]
-  grep -q -- "--role core_hf" "$BATS_TEST_TMPDIR/ot.log"
+  grep -q -- "--include-dream-base" "$BATS_TEST_TMPDIR/ot.log"
+}
+
+# A Hugging Face Hub mirror (file://) serving the reranker GGUF with CONTENT.
+hub_mirror() {
+  local content=$1 lfs=${2:-} commit
+  commit=$(printf 'c%.0s' {1..40})
+  HUB="$BATS_TEST_TMPDIR/hub"
+  local repo="$HUB/api/models/$OT_RERANK_HF_REPO"
+  mkdir -p "$repo/revision" "$repo/tree" "$HUB/$OT_RERANK_HF_REPO/resolve/$commit"
+  printf '{"id":"%s","sha":"%s"}' "$OT_RERANK_HF_REPO" "$commit" >"$repo/revision/main"
+  printf '%s' "$content" >"$HUB/$OT_RERANK_HF_REPO/resolve/$commit/$OT_RERANK_FILE"
+  [[ -n "$lfs" ]] || lfs=$(printf '%s' "$content" | sha256sum | cut -c1-64)
+  jq -n --arg f "$OT_RERANK_FILE" --arg oid "$lfs" \
+    '[{type: "file", path: "README.md"}, {type: "file", path: $f, size: 7, lfs: {oid: $oid, size: 7}}]' >"$repo/tree/$commit"
+  export OT_HF_ENDPOINT="file://$HUB"
+}
+
+@test "reranker model: resolved to a commit, verified against the Hub's sha256, then moved into place" {
+  hub_mirror 'weights'
+  ot_dirs_ensure
+  run ot_rerank_model_pull
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf")" = weights ]
+  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf.part" ]
+  # Present: nothing is downloaded again.
+  rm -rf "$HUB"
+  run ot_rerank_model_pull
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"reranker model present"* ]]
+}
+
+@test "reranker model: a download that does not match the Hub's sha256 is discarded" {
+  hub_mirror 'tampered' "$(printf 'f%.0s' {1..64})"
+  ot_dirs_ensure
+  run ot_rerank_model_pull
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"sha256 mismatch"* ]]
+  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf" ]
+  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf.part" ]
+  # ot_models_pull goes on without it (the reranker is optional).
+  ot_cli() { :; }
+  run ot_models_pull lean 0
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"falls back to RRF + MMR"* ]]
+}
+
+@test "reranker model: not downloaded in air-gap mode or without a resolvable revision" {
+  hub_mirror 'weights'
+  ot_dirs_ensure
+  touch "$OT_DATA/airgap.on"
+  run ot_rerank_model_pull
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"air-gap"* ]]
+  rm "$OT_DATA/airgap.on"
+  OT_RERANK_HF_REVISION=nope
+  run ot_rerank_model_pull
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot resolve"* ]]
+  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf" ]
+}
+
+@test "reranker URL in opentruffle.toml follows the model" {
+  ot_dirs_ensure
+  ot_config_write standard true "" 0
+  ot_rerank_config_sync
+  run ot_toml_get engines rerank_url
+  [ "$status" -eq 1 ]
+  mkdir -p "$OT_DATA/models/rerank"
+  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  ot_rerank_config_sync
+  [ "$(ot_toml_get engines rerank_url)" = http://127.0.0.1:7307 ]
+  [ "$(ot_toml_get engines supervisor)" = systemd ]
+  ot_rerank_config_sync
+  [ "$(grep -c rerank_url "$OT_CONFIG_FILE")" -eq 1 ]
+  rm "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  ot_rerank_config_sync
+  run ! grep -q rerank_url "$OT_CONFIG_FILE"
+  [ "$(ot_toml_get engines supervisor)" = systemd ]
 }

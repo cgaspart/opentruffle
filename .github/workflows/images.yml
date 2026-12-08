@@ -27,12 +27,20 @@ on:
         description: Push the built images to ghcr.io
         type: boolean
         default: false
+      ref:
+        description: "Git ref to build (default: the ref the workflow runs on)"
+        type: string
+        default: ""
   workflow_call:
     inputs:
       push:
         description: Push the built images to ghcr.io
         type: boolean
         default: true
+      ref:
+        description: "Git ref to check out and build (the release tag); default: the caller's ref"
+        type: string
+        default: ""
       version:
         description: Release version (adds a <name>:<version> tag to images without an upstream version)
         type: string
@@ -53,6 +61,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - name: Install shellcheck 0.11.0
         run: |
           curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz \
@@ -68,6 +78,8 @@ jobs:
         distro: [ubuntu, fedora]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - run: deploy/test/run.sh bats ${{ matrix.distro }}
 
   dry-run:
@@ -78,12 +90,16 @@ jobs:
         distro: [ubuntu, fedora]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - run: deploy/test/run.sh dry-run ${{ matrix.distro }}
 
   flags:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -98,6 +114,8 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - id: plan
         name: One build per Containerfile, tagged from deploy/engines/versions.env
         run: |
@@ -105,7 +123,9 @@ jobs:
           # shellcheck source=/dev/null
           . deploy/engines/versions.env
           version='${{ inputs.version }}'
-          short=${GITHUB_SHA::12}
+          # The commit actually checked out (inputs.ref when the release
+          # workflow passes its tag), not necessarily the triggering one.
+          short=$(git rev-parse --short=12 HEAD)
           entries=()
           for f in deploy/containers/*.Containerfile; do
             name=$(basename "$f" .Containerfile)
@@ -133,6 +153,8 @@ jobs:
       PUSH: ${{ github.event_name != 'pull_request' && (github.event_name == 'push' || inputs.push) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - name: Build arguments
         id: args
         run: |

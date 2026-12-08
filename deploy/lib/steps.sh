@@ -14,6 +14,10 @@ OT_SKIP_WHEN_DONE=" packages models doctor "
 : "${OT_KEEP_IOMMU:=0}"
 : "${OT_NO_DREAM:=0}"
 : "${OT_NO_LAN:=0}"
+# Set to 1 when the option (or its negation) was given on this command line.
+: "${OT_KEEP_IOMMU_SET:=0}"
+: "${OT_NO_DREAM_SET:=0}"
+: "${OT_NO_LAN_SET:=0}"
 : "${OT_VERSION_ARG:=}"
 : "${OT_RELEASE_TARBALL:=}"
 : "${OT_REDO:=}"
@@ -24,11 +28,41 @@ OT_INSTALL_VERSION=''
 ot_lan_enabled() { if [[ "$OT_NO_LAN" == 1 ]]; then echo false; else echo true; fi; }
 ot_dream_enabled() { [[ "$OT_NO_DREAM" != 1 ]]; }
 
+# Install options are remembered in the state file: the first run usually
+# stops for the reboot (exit 10), and the run after it must not silently drop
+# --keep-iommu, --no-dream, --no-lan or --profile. An option given again (or
+# its negation: --no-keep-iommu, --dream, --lan) replaces the remembered one.
+# With SAVE=1 (install) the options given now are recorded.
+ot_options_resolve() {
+  local save=${1:-0} v name var
+  for name in keep_iommu no_dream no_lan; do
+    var="OT_${name^^}"
+    local set_var="${var}_SET"
+    if [[ "${!set_var}" == 1 ]]; then
+      [[ "$save" == 1 ]] && ot_state_set "opt_$name" "${!var}"
+    else
+      v=$(ot_state_get "opt_$name")
+      [[ "$v" == 0 || "$v" == 1 ]] && printf -v "$var" '%s' "$v"
+    fi
+  done
+  # The remembered profile only matters until opentruffle.toml exists; after
+  # that the active profile (what the engines run; see ot_active_profile) is.
+  if [[ "$OT_PROFILE_EXPLICIT" == 1 ]]; then
+    [[ "$save" == 1 ]] && ot_state_set opt_profile "$OT_PROFILE"
+  elif [[ ! -f "$OT_CONFIG_FILE" ]]; then
+    v=$(ot_state_get opt_profile)
+    if ot_valid_profile "$v"; then OT_PROFILE=$v; fi
+  fi
+  return 0
+}
+
+# --profile (given or remembered for a new install), else the profile the
+# engines run now: a rerun after a switch in Settings → Engines keeps it.
 ot_effective_profile() {
   if [[ -n "$OT_PROFILE" ]]; then
     printf '%s' "$OT_PROFILE"
   else
-    ot_config_profile
+    ot_active_profile
   fi
 }
 
@@ -66,9 +100,12 @@ ot_step_user() {
 }
 
 ot_step_kernel() {
-  local rc=0
+  local rc=0 boot pending
+  boot=$(ot_boot_id)
+  pending=$(ot_state_get kernel_reboot_boot_id)
   ot_kernel_configure "$OT_KEEP_IOMMU" || rc=$?
   if [[ $rc == 0 ]]; then
+    ot_state_clear kernel_reboot_boot_id
     local gtt
     gtt=$(ot_gtt_total_bytes)
     if [[ -n "$gtt" ]]; then
@@ -77,7 +114,18 @@ ot_step_kernel() {
     return 0
   fi
   [[ $rc == "$OT_EXIT_REBOOT" ]] || return "$rc"
+  if [[ -n "$pending" && -n "$boot" && "$pending" != "$boot" ]] && ! ot_is_dry_run; then
+    # The parameters were written, the machine rebooted, and they are still
+    # not on the command line: asking for another reboot would loop forever.
+    ot_state_clear kernel_reboot_boot_id
+    ot_err "the kernel parameters '$(ot_kernel_params "$OT_KEEP_IOMMU")' are still not active after the reboot"
+    ot_info "  running kernel command line: $(ot_proc_cmdline)"
+    ot_info "  Another boot loader setting overrides them, or the machine booted an entry this installer did not update."
+    ot_info "  Check $OT_GRUB_DEFAULT and /etc/default/grub.d/ (Ubuntu) or 'grubby --info=DEFAULT' (Fedora), then rerun install.sh."
+    exit 1
+  fi
   ot_state_set kernel reboot-pending
+  [[ -z "$boot" ]] || ot_state_set kernel_reboot_boot_id "$boot"
   ot_heading "reboot required"
   ot_info "Kernel parameters were written: $(ot_kernel_params "$OT_KEEP_IOMMU")"
   ot_info "Reboot, then run this installer again; it resumes where it stopped."
@@ -151,19 +199,21 @@ ot_step_config() {
 
 ot_step_images() {
   ot_podman_check
-  ot_images_ensure "$(ot_release_manifest)" "$(ot_effective_profile)"
+  ot_images_ensure "$(ot_release_manifest)"
 }
 
 ot_step_models() {
   local dream=1
   ot_dream_enabled || dream=0
   ot_models_pull "$(ot_effective_profile)" "$dream"
-  ot_models_apply_manifest
 }
 
 ot_step_units() {
   ot_units_install "$(ot_units_source)"
+  # Boot chat engine, launch environment (model paths from the manifest) and
+  # the recorded profile; the reranker URL when its model is there.
   ot_profile_apply "$(ot_effective_profile)"
+  ot_rerank_config_sync
 }
 
 ot_step_start() {
@@ -175,9 +225,53 @@ ot_step_doctor() {
   ot_cli doctor || ot_die "ot doctor reported problems; fix them and rerun install.sh (it resumes here)"
   local profile
   profile=$(ot_effective_profile)
+  ot_benchmark_apply "$profile"
   if ot_dream_enabled && [[ "$profile" == standard || "$profile" == lean ]]; then
     # On failure the doctor itself switches Dream to insights-only mode (§4.7.3).
     ot_cli dream doctor || ot_warn "Dream smoke test failed; Dream runs in insights-only mode (see Settings → Dream)"
+  fi
+}
+
+# §2.4 / §6.1 step 12: when the install benchmark measured more KV + compute
+# memory than CORE_ENGINE_DEFAULTS.kvBudgetBytes, lower the core context to
+# ctxTotalReduced. `ot doctor` (running as the service user) cannot edit the
+# root-owned opentruffle.toml, so it reports its measurement in
+# /var/lib/opentruffle/engines/benchmark.json ({"kv_compute_bytes": N}) and
+# the installer sets [engines] ctx_total, which the supervisor and the launch
+# environment use for -c. That file and its schema are not in packages/shared
+# yet (a contract gap, see docs/install.md), so a missing or unreadable result
+# is reported, not silently skipped.
+ot_benchmark_apply() {
+  local profile=$1 json kv ctx file
+  file="$(ot_engines_dir)/benchmark.json"
+  if ot_is_dry_run; then
+    printf '+ read %s and lower [engines] ctx_total to %s above %s bytes of KV + compute\n' \
+      "$file" "$OT_CORE_CTX_TOTAL_REDUCED" "$OT_CORE_KV_BUDGET_BYTES"
+    return 0
+  fi
+  json=$(ot_user_read_small "$file") || {
+    ot_warn "ot doctor left no KV + compute measurement in $file; the core context stays at $(ot__engines_int ctx_total "$OT_CORE_CTX_TOTAL") (check: ot doctor)"
+    return 0
+  }
+  kv=$(jq -r '.kv_compute_bytes // empty | floor' <<<"$json" 2>/dev/null || true)
+  [[ "$kv" =~ ^[0-9]+$ ]] || {
+    ot_warn "$file has no valid kv_compute_bytes; the core context is unchanged"
+    return 0
+  }
+  ctx=$(ot__engines_int ctx_total "$OT_CORE_CTX_TOTAL")
+  if ((kv <= OT_CORE_KV_BUDGET_BYTES)); then
+    ot_ok "core KV + compute: $((kv / 1024 / 1024)) MiB (within the $((OT_CORE_KV_BUDGET_BYTES / 1024 / 1024 / 1024)) GiB budget)"
+    return 0
+  fi
+  if ((ctx <= OT_CORE_CTX_TOTAL_REDUCED)); then
+    ot_ok "core context already reduced to $ctx"
+    return 0
+  fi
+  ot_warn "core KV + compute is $((kv / 1024 / 1024)) MiB, above the $((OT_CORE_KV_BUDGET_BYTES / 1024 / 1024 / 1024)) GiB budget: lowering the context to $OT_CORE_CTX_TOTAL_REDUCED"
+  ot_config_update engines ctx_total "$OT_CORE_CTX_TOTAL_REDUCED"
+  ot_engines_write_launch_env "$profile"
+  if [[ "$(ot_profile_chat_unit "$profile")" == ot-llm-core ]]; then
+    ot_user_systemctl try-restart --no-block ot-llm-core.service
   fi
 }
 
@@ -204,6 +298,7 @@ ot_install_main() {
   local mode=''
   ot_is_dry_run && mode=' (dry-run: nothing is changed)'
   ot_info "opentruffle installer on ${OT_OS_PRETTY:-an unknown OS}$mode"
+  ot_options_resolve 1
 
   local i=0 n=${#OT_STEPS[@]} step status
   for step in "${OT_STEPS[@]}"; do

@@ -8,9 +8,11 @@
 #     -t ghcr.io/opentruffle/gufo:0.40.0 .
 #
 # GUFO_SHA256 is mandatory: the asset is verified before it is unpacked. The
-# build also checks that `gufo serve --help` knows every flag in
-# deploy/engines/gufo.env, which is how the flag names stay checked against
-# Gufo's docs/server.md at the pinned release.
+# entrypoint is deploy/engines/gufo-serve.sh (as /opt/gufo/bin/ot-gufo-serve),
+# which builds the `gufo serve` command line from the OT_GUFO_* launch
+# environment. The build checks that `gufo serve --help` knows every flag that
+# wrapper and deploy/engines/gufo.env can pass, which is how the flag names
+# stay checked against Gufo's docs/server.md at the pinned release.
 
 ARG BASE_IMAGE=registry.fedoraproject.org/fedora:44
 
@@ -45,14 +47,17 @@ RUN dnf install -y --setopt=install_weak_deps=False \
     && dnf clean all
 COPY --from=fetch /opt/gufo /opt/gufo
 COPY deploy/engines/gufo.env /opt/gufo/opentruffle-gufo.env
+COPY --chmod=0755 deploy/engines/gufo-serve.sh /opt/gufo/bin/ot-gufo-serve
 ENV PATH=/opt/gufo/bin:$PATH
-# Every flag deploy/engines/gufo.env passes must be known to this Gufo release.
+# Every flag ot-gufo-serve and deploy/engines/gufo.env pass must be known to this Gufo release.
 RUN help=$(gufo serve --help 2>&1) \
-    && args=$(sed -n 's/^OT_GUFO_ARGS=//p' /opt/gufo/opentruffle-gufo.env) \
-    && for flag in --model $(printf '%s\n' $args | grep -- '^--'); do \
+    && args=$(sed -n 's/^OT_GUFO_ARGS=//p' /opt/gufo/opentruffle-gufo.env | tr -d '"') \
+    && flags=$(OT_GUFO_ARGS="$args" ot-gufo-serve --flags) \
+    && test -n "$flags" \
+    && for flag in $flags; do \
          printf '%s\n' "$help" | grep -q -- "$flag" || { echo "gufo ${GUFO_VERSION} lacks $flag" >&2; exit 1; }; \
        done
 EXPOSE 7303
 HEALTHCHECK NONE
-ENTRYPOINT ["/opt/gufo/bin/gufo"]
-CMD ["serve", "--help"]
+# Configured through OT_GUFO_* variables (see deploy/quadlets/ot-gufo.container).
+ENTRYPOINT ["/opt/gufo/bin/ot-gufo-serve"]

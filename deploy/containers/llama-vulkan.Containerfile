@@ -9,7 +9,7 @@
 #
 # The tag is pinned per release in deploy/engines/versions.env and its digest
 # is recorded in release-manifest.json. The build fails when the pinned
-# llama-server lacks any flag the Quadlets pass (for example the draft-mtp
+# llama-server lacks any flag the engines are launched with (for example the draft-mtp
 # speculative decoder from PR #33626), so a bad pin never ships.
 
 ARG BASE_IMAGE=registry.fedoraproject.org/fedora:44
@@ -61,16 +61,19 @@ COPY --from=build /opt/llama /opt/llama
 ENV PATH=/opt/llama/bin:$PATH \
     LD_LIBRARY_PATH=/opt/llama/lib:/opt/llama/lib64 \
     LLAMA_ARG_HOST=0.0.0.0
-# Every flag deploy/quadlets/ot-llm-{core,embed}.container passes must exist.
+# Every flag of the engine launch environment (coreEngineArgs/embedEngineArgs
+# in packages/inference/src/llamacpp.ts, mirrored by deploy/lib/engines.sh and
+# deploy/engines/llama-*.env, which ot-llm-{core,embed,rerank}.container run)
+# must exist.
 RUN help=$(llama-server --help 2>&1) \
     && for flag in --host --port --alias --model --mmproj --override-tensor --n-gpu-layers --flash-attn \
          --no-mmap --jinja --ctx-size --parallel --batch-size --ubatch-size --spec-type --spec-draft-n-max \
          --cache-reuse --slot-save-path --reasoning-format --metrics --slots --lora --lora-init-without-apply \
-         --embedding --pooling; do \
+         --embedding --pooling --reranking; do \
          printf '%s\n' "$help" | grep -q -- "$flag" || { echo "llama-server ${LLAMA_CPP_TAG} lacks $flag" >&2; exit 1; }; \
        done \
     && printf '%s\n' "$help" | grep -q 'draft-mtp' || { echo "llama-server ${LLAMA_CPP_TAG} lacks --spec-type draft-mtp" >&2; exit 1; }
-EXPOSE 7301 7302
+EXPOSE 7301 7302 7307
 HEALTHCHECK NONE
 ENTRYPOINT ["/opt/llama/bin/llama-server"]
 CMD ["--help"]

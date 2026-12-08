@@ -64,3 +64,59 @@ setup() {
   run ot_tailscale_apt_list resolute
   [ "$output" = "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu resolute main" ]
 }
+
+@test "the install state written before the user step survives it (real service user)" {
+  ot_test_service_user
+  # Before the user step $OT_DATA is root's, and so is the state file.
+  ot_state_set opt_keep_iommu 1
+  ot_state_set preflight "done"
+  ot_state_set packages "done"
+  [ "$(stat -c '%U %a' "$OT_STATE_FILE")" = "root 600" ]
+  ot_dirs_ensure
+  [ "$(stat -c '%U %a' "$OT_DATA")" = "ottest 700" ]
+  [ "$(stat -c '%U %a' "$OT_STATE_FILE")" = "ottest 600" ]
+  # Read and written as the user from now on; nothing recorded is lost.
+  [ "$(ot_state_get opt_keep_iommu)" = 1 ]
+  ot_state_set user "done"
+  [ "$(sort "$OT_STATE_FILE" | tr '\n' ' ')" = "opt_keep_iommu=1 packages=done preflight=done user=done " ]
+  # The run after the reboot still knows --keep-iommu.
+  ot_load steps
+  OT_KEEP_IOMMU=0 OT_KEEP_IOMMU_SET=0
+  ot_options_resolve 1
+  [ "$OT_KEEP_IOMMU" = 1 ]
+}
+
+@test "a root-owned state file in an already handed-over data dir is handed over too" {
+  ot_test_service_user
+  ot_dirs_ensure
+  printf 'preflight=done\nmodels=done\n' >"$OT_STATE_FILE"
+  chown root:root "$OT_STATE_FILE"
+  chmod 0600 "$OT_STATE_FILE"
+  ot_dirs_ensure
+  [ "$(stat -c %U "$OT_STATE_FILE")" = ottest ]
+  [ "$(ot_state_get models)" = "done" ]
+}
+
+@test "an unreadable state file fails loudly and is never rewritten from nothing" {
+  ot_test_service_user
+  ot_dirs_ensure
+  printf 'preflight=done\nmodels=done\n' >"$OT_STATE_FILE"
+  chown root:root "$OT_STATE_FILE"
+  chmod 0600 "$OT_STATE_FILE"
+  run ot_state_set user "done"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot read the install state"* ]]
+  run ot_state_get models
+  [ "$status" -eq 1 ]
+  [ "$(cat "$OT_STATE_FILE")" = "$(printf 'preflight=done\nmodels=done')" ]
+}
+
+@test "a state file with other hard links is not handed over" {
+  ot_test_service_user
+  ot_state_set preflight "done"
+  ln "$OT_STATE_FILE" "$BATS_TEST_TMPDIR/other-link"
+  run ot_dirs_ensure
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"other hard links"* ]]
+  [ "$(stat -c %U "$OT_STATE_FILE")" = root ]
+}

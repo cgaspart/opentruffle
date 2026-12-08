@@ -1,0 +1,46 @@
+# opentruffle reranker: llama-server --reranking serving mxbai-rerank-large-v2
+# Q8_0 (spec §2.1, §2.4). Optional: runs in the `standard` and `turbo`
+# profiles, not in `lean` (nor `max`). Rootless Podman Quadlet for the
+# `opentruffle` user. Port 7307 is published on loopback only; core is the only
+# client ([engines] rerank_url in opentruffle.toml, written by install.sh once
+# the model is downloaded). Without it, memory retrieval falls back to
+# RRF + MMR (§4.6).
+#
+# The command line is OT_ENGINE_ARGS from the packaged llama-rerank.env
+# (RERANK_ENGINE_DEFAULTS in packages/shared/src/config.ts; asserted by
+# deploy/test/engine-flags.test.ts). Core's inference supervisor does not
+# manage this unit: install.sh starts and stops it with the profile, and at
+# boot opentruffle-engines.service starts it when the active profile uses it.
+# The model is downloaded by install.sh (deploy/lib/models.sh); the unit is
+# skipped cleanly until it is there.
+
+[Unit]
+Description=opentruffle reranker (llama-server --reranking, Vulkan)
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+ConditionPathExists=/var/lib/opentruffle/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf
+
+[Container]
+ContainerName=ot-llm-rerank
+Image=localhost/opentruffle/llama-vulkan:current
+Pull=never
+AddDevice=/dev/dri
+GroupAdd=keep-groups
+SecurityLabelDisable=true
+PublishPort=127.0.0.1:7307:7307
+Volume=/var/lib/opentruffle/models:/models:ro
+Label=io.opentruffle.unit=ot-llm-rerank
+HealthCmd=curl -fsS -o /dev/null http://127.0.0.1:7307/health
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=5m
+Notify=healthy
+# systemd splits a bare $VAR into words, removing the quotes.
+Exec=$OT_ENGINE_ARGS
+
+[Service]
+EnvironmentFile=%h/.config/opentruffle/engines/llama-rerank.env
+Restart=always
+RestartSec=5
+TimeoutStartSec=10min
+TimeoutStopSec=30
