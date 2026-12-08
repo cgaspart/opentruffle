@@ -34,6 +34,7 @@ export const sk = {
   logs: (unit: string) => ['system', 'logs', unit] as const,
   dreams: ['dreams'] as const,
   dreamSettings: ['dreams', 'settings'] as const,
+  longJobs: ['long-jobs'] as const,
   threads: qk.threads,
   remote: qk.remote,
 };

@@ -102,6 +102,8 @@ export async function boot(o: BootOptions = {}): Promise<Booted> {
   const mockHandle = await mock.listen({ port: 0 });
   const dataDir = mkdtempSync(join(tmpdir(), 'ot-server-'));
   const closed = 'http://127.0.0.1:9';
+  // Engine overrides merge into the mock-llm URLs below instead of replacing them.
+  const { engines: engineOverrides, ...configOverrides } = o.config ?? {};
   const config = OtConfig.parse({
     data_dir: dataDir,
     dev: true,
@@ -116,8 +118,9 @@ export async function boot(o: BootOptions = {}): Promise<Booted> {
       browser_url: closed,
       novnc_url: closed,
       supervisor: 'none',
+      ...engineOverrides,
     },
-    ...o.config,
+    ...configOverrides,
   });
   const { log, records } = createMemoryLogger('warn');
   const run = fakeRunner();

@@ -123,7 +123,11 @@ def source_rows() -> dict[tuple[str, str], list[dict[str, Any]]]:
             "conversations": [
                 {
                     "from": "system",
-                    "value": f"You are a function calling AI model.\n<tools>\n{json.dumps([tool])}\n</tools>",
+                    # As in the real data: the prompt names "<tools> </tools> XML tags" before the block.
+                    "value": (
+                        "You are a function calling AI model. You are provided with function signatures within "
+                        f"<tools> </tools> XML tags.\n<tools>\n{json.dumps([tool])}\n</tools>"
+                    ),
                 },
                 {"from": "human", "value": f"What's the weather in city {i}?"},
                 {
@@ -134,8 +138,31 @@ def source_rows() -> dict[tuple[str, str], list[dict[str, Any]]]:
                 },
             ],
         }
-        for i in range(8)
+        for i in range(12)
     ] + [{"id": "broken", "conversations": [{"from": "human", "value": "hi"}]}]
+    ifeval = [
+        {
+            "key": 1000 + i,
+            "prompt": f"Write about topic {i} in lowercase and without commas.",
+            "instruction_id_list": ["change_case:english_lowercase", "punctuation:no_comma"],
+            "kwargs": [{}, {}],
+        }
+        for i in range(4)
+    ] + [
+        {
+            "key": 2000,
+            "prompt": "Answer in fewer than 50 words and end with 'Done.'",
+            "instruction_id_list": ["length_constraints:number_words", "startend:end_checker"],
+            "kwargs": [{"relation": "less than", "num_words": 50}, {"end_phrase": "Done."}],
+        },
+        {
+            # An instruction no deterministic checker covers: left out.
+            "key": 3000,
+            "prompt": "Answer in French.",
+            "instruction_id_list": ["language:response_language"],
+            "kwargs": [{"language": "fr"}],
+        },
+    ]
     bfcl_q = [
         {
             "id": f"simple_{i}",
@@ -203,6 +230,11 @@ def source_rows() -> dict[tuple[str, str], list[dict[str, Any]]]:
         "hh_rlhf": [hh],
         "needle": [fineweb],
     }
+    for spec in manifest["generation"]["suites"].values():
+        src = spec["source"]
+        data = [ifeval] if src["builder"] == "ifeval" else [hermes]
+        for f, r in zip(src["files"], data, strict=True):
+            rows[(src["repo"], f)] = r
     for name, spec in manifest["metrics"].items():
         src = spec["source"]
         b = src["builder"]
@@ -231,6 +263,8 @@ def fixture_manifest() -> dict[str, Any]:
             spec["source"]["max_chars"] = 600
     for s in manifest["anchors"]["sets"].values():
         s["n"] = SMALL_N
+    for g in manifest["generation"]["suites"].values():
+        g["n"] = SMALL_N
     return manifest
 
 

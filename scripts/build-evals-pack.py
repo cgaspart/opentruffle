@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyarrow==24.0.0"]
 # ///
-"""Build the Dream likelihood eval pack (spec §4.7.5) from ``evals/manifest.json``.
+"""Build the Dream eval pack (spec §4.7.5) from ``evals/manifest.json``.
 
     uv run scripts/build-evals-pack.py --out /var/lib/opentruffle/evals [--cache ~/.cache/ot-evals]
                                       [--only mmlu_pro,arc_challenge] [--manifest evals/manifest.json]
@@ -12,9 +12,14 @@ For each metric the source files are downloaded from the Hugging Face Hub at the
 converted to the trainer's item format (see ``python/dream-trainer/src/ot_dream/evals_likelihood.py``)
 and reduced to a fixed-seed subset of ``n`` items, so every night scores exactly the same items. The
 pack is ``<out>/<metric>.jsonl`` plus ``<out>/manifest.json`` (the source manifest with ``count`` and
-``sha256`` per metric). The manifest's ``anchors`` section adds ``<out>/anchors.jsonl``: bundled
-generic chat and tool-trajectory ``AnchorRecord`` lines for anchor replay (spec §4.7.4 step 8), drawn
-from the chat metrics' pinned sources minus the items those metrics score. Gated datasets (FLORES+)
+``sha256`` per metric). The manifest's ``generation`` section adds the generation evals the
+orchestrator runs on llama.cpp: ``<out>/generation/ifeval.jsonl`` (IFEval prompts whose instructions
+the deterministic checkers in ``packages/dream/src/evalgen.ts`` verify) and
+``<out>/generation/hermes_fc.jsonl`` (Hermes function-calling prompts with one expected call, AST
+matched), each a fixed-seed subset recorded with ``count`` and ``sha256``, leaving out the prompts the
+anchors train on. The manifest's ``anchors`` section adds ``<out>/anchors.jsonl``: bundled generic
+chat and tool-trajectory ``AnchorRecord`` lines for anchor replay (spec §4.7.4 step 8), drawn from
+the chat metrics' pinned sources minus the items those metrics score. Gated datasets (FLORES+)
 need ``HF_TOKEN`` from an account that accepted their terms. The release workflow runs this once and
 ships the ~50 MB result; the box never downloads eval data at night. The trainer reads the pack from
 ``/evals`` (mounted read-only) and refuses to train without it.
@@ -282,7 +287,8 @@ def _tool_spec(fn: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-_TOOLS_RE = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.DOTALL)
+# The block that holds the signatures: Hermes system prompts first mention "<tools> </tools> XML tags".
+_TOOLS_RE = re.compile(r"<tools>\s*([\[{].*?)\s*</tools>", re.DOTALL)
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 
 
@@ -295,37 +301,47 @@ def _parse_jsonish(text: str) -> Any:
         return ast.literal_eval(text)
 
 
+def parse_hermes_row(row: Row) -> tuple[list[dict[str, Any]], str, list[tuple[str, Any]]] | None:
+    """A Hermes FC conversation -> (tools, user prompt, [(function name, arguments)]), or None."""
+    conv = row.get("conversations") or []
+    try:
+        system = next(c["value"] for c in conv if c["from"] == "system")
+        tools_m = _TOOLS_RE.search(system)
+        if not tools_m:
+            return None
+        raw_tools = _parse_jsonish(tools_m.group(1))
+        tools = [_tool_spec(t) for t in (raw_tools if isinstance(raw_tools, list) else [raw_tools])]
+        user = next(c["value"] for c in conv if c["from"] == "human")
+        gpt = next(c["value"] for c in conv if c["from"] == "gpt")
+        calls = []
+        for m in _TOOL_CALL_RE.finditer(gpt):
+            call = _parse_jsonish(m.group(1))
+            calls.append((str(call["name"]), call.get("arguments", {})))
+    except (StopIteration, KeyError, ValueError, SyntaxError, TypeError, AttributeError):
+        return None
+    if not calls:
+        return None
+    return tools, user, calls
+
+
 def build_hermes_fc(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     out = []
     for row in files[0]:
-        conv = row.get("conversations") or []
-        try:
-            system = next(c["value"] for c in conv if c["from"] == "system")
-            tools_m = _TOOLS_RE.search(system)
-            if not tools_m:
-                continue
-            raw_tools = _parse_jsonish(tools_m.group(1))
-            tools = [_tool_spec(t) for t in (raw_tools if isinstance(raw_tools, list) else [raw_tools])]
-            user = next(c["value"] for c in conv if c["from"] == "human")
-            gpt = next(c["value"] for c in conv if c["from"] == "gpt")
-            calls = []
-            for j, m in enumerate(_TOOL_CALL_RE.finditer(gpt)):
-                call = _parse_jsonish(m.group(1))
-                args = call.get("arguments", {})
-                calls.append(
-                    {
-                        "id": f"call_{j}",
-                        "type": "function",
-                        "function": {
-                            "name": str(call["name"]),
-                            "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
-                        },
-                    }
-                )
-        except (StopIteration, KeyError, ValueError, SyntaxError, TypeError):
+        parsed = parse_hermes_row(row)
+        if parsed is None:
             continue
-        if not calls:
-            continue
+        tools, user, raw_calls = parsed
+        calls = [
+            {
+                "id": f"call_{j}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+                },
+            }
+            for j, (name, args) in enumerate(raw_calls)
+        ]
         out.append(
             {
                 "id": f"{metric}-{row.get('id', len(out))}",
@@ -497,6 +513,143 @@ def build_hh_rlhf(files: list[list[Row]], _src: dict[str, Any], metric: str, _rn
     return out
 
 
+# ---------------------------------------------------------------------------
+# Generation evals (spec §4.7.5): IFEval and Hermes function calling
+# ---------------------------------------------------------------------------
+
+
+def _pos_int(v: Any) -> int | None:
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _words(v: Any) -> list[str] | None:
+    if not isinstance(v, list):
+        return None
+    words = [str(w).strip() for w in v if str(w).strip()]
+    return words or None
+
+
+def ifeval_checks(instruction_id: str, kwargs: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """One IFEval instruction -> the evalgen.ts ``IfevalCheck`` list that verifies it (None: unsupported)."""
+    kw = {k: v for k, v in (kwargs or {}).items() if v is not None}
+    match instruction_id:
+        case "change_case:english_lowercase":
+            return [{"type": "lowercase"}]
+        case "change_case:english_capital":
+            return [{"type": "uppercase"}]
+        case "punctuation:no_comma":
+            return [{"type": "no_commas"}]
+        case "detectable_format:json_format":
+            return [{"type": "json"}]
+        case "detectable_format:title":
+            return [{"type": "title"}]
+        case "startend:quotation":
+            return [{"type": "quoted"}]
+        case "length_constraints:number_words":
+            n = _pos_int(kw.get("num_words"))
+            if n is None:
+                return None
+            if kw.get("relation") == "at least":
+                return [{"type": "min_words", "n": n}]
+            if kw.get("relation") == "less than" and n > 1:
+                return [{"type": "max_words", "n": n - 1}]
+            return None
+        case "detectable_format:number_bullet_lists":
+            n = _pos_int(kw.get("num_bullets"))
+            return [{"type": "bullets", "n": n}] if n else None
+        case "length_constraints:number_paragraphs":
+            n = _pos_int(kw.get("num_paragraphs"))
+            return [{"type": "paragraphs", "n": n}] if n else None
+        case "detectable_content:number_placeholders":
+            n = _pos_int(kw.get("num_placeholders"))
+            return [{"type": "placeholders", "n": n}] if n else None
+        case "detectable_format:number_highlighted_sections":
+            n = _pos_int(kw.get("num_highlights"))
+            return [{"type": "highlights", "n": n}] if n else None
+        case "keywords:existence":
+            words = _words(kw.get("keywords"))
+            return [{"type": "include", "word": w} for w in words] if words else None
+        case "keywords:forbidden_words":
+            words = _words(kw.get("forbidden_words"))
+            return [{"type": "exclude", "word": w} for w in words] if words else None
+        case "startend:end_checker":
+            phrase = str(kw.get("end_phrase") or "").strip()
+            return [{"type": "end_with", "phrase": phrase}] if phrase else None
+        case "detectable_content:postscript":
+            marker = str(kw.get("postscript_marker") or "").strip()
+            return [{"type": "postscript", "marker": marker}] if marker else None
+    return None
+
+
+def build_ifeval(files: list[list[Row]], _src: dict[str, Any], suite: str, _rng: random.Random) -> list[Item]:
+    """IFEval prompts whose every instruction a deterministic checker of evalgen.ts verifies."""
+    out = []
+    for row in files[0]:
+        ids = list(row.get("instruction_id_list") or [])
+        kwargs = list(row.get("kwargs") or [])
+        if not ids or len(kwargs) != len(ids) or not str(row.get("prompt") or "").strip():
+            continue
+        checks: list[dict[str, Any]] = []
+        for iid, kw in zip(ids, kwargs, strict=True):
+            c = ifeval_checks(str(iid), kw if isinstance(kw, dict) else {})
+            if c is None:
+                break
+            checks += c
+        else:
+            out.append({"kind": "ifeval", "id": f"{suite}-{row['key']}", "prompt": row["prompt"], "checks": checks})
+    return out
+
+
+FC_SYSTEM = (
+    "You are a function calling AI model. Call one of the provided functions when it fits the request. "
+    "Don't make assumptions about what values to plug into functions."
+)
+
+
+def build_hermes_fc_calls(files: list[list[Row]], _src: dict[str, Any], suite: str, _rng: random.Random) -> list[Item]:
+    """Hermes FC prompts answered by exactly one call whose arguments the tool's schema declares."""
+    out = []
+    for i, row in enumerate(files[0]):
+        parsed = parse_hermes_row(row)
+        if parsed is None:
+            continue
+        tools, user, calls = parsed
+        if len(calls) != 1:
+            continue
+        name, args = calls[0]
+        if isinstance(args, str):
+            try:
+                args = _parse_jsonish(args)
+            except (ValueError, SyntaxError):
+                continue
+        if not isinstance(args, dict):
+            continue
+        spec = next((t for t in tools if t["function"]["name"] == name), None)
+        props = (spec or {}).get("function", {}).get("parameters", {}).get("properties")
+        if spec is None or not isinstance(props, dict) or any(k not in props for k in args):
+            continue
+        out.append(
+            {
+                "kind": "hermes_fc",
+                "id": f"{suite}-{row.get('id', i)}",
+                "messages": [{"role": "system", "content": FC_SYSTEM}, {"role": "user", "content": user}],
+                "tools": tools,
+                "expect": {"name": name, "args": args},
+            }
+        )
+    return out
+
+
+GENERATION_BUILDERS: dict[str, Callable[..., list[Item]]] = {
+    "ifeval": build_ifeval,
+    "hermes_fc_calls": build_hermes_fc_calls,
+}
+
+
 BUILDERS: dict[str, Callable[..., list[Item]]] = {
     "text_rows": build_text_rows,
     "wikitext_articles": build_wikitext_articles,
@@ -556,18 +709,23 @@ def chat_item_to_anchor(item: Item, anchor_id: str) -> Item:
     return rec
 
 
-def build_anchors(manifest: dict[str, Any], fetch: Fetch) -> list[Item]:
-    """Bundled anchor-replay data (spec §4.7.4 step 8): generic chat and tool trajectories.
+def select_anchor_items(
+    manifest: dict[str, Any], fetch: Fetch, from_metric: str | None = None
+) -> list[tuple[str, str, Item]]:
+    """The chat items each anchor set selects, as ``(set name, metric, item)``.
 
     Each anchor set draws from the pinned source of one chat metric (``from_metric``) and excludes
     exactly the items that metric's eval subset selected, so the model is never trained on what the
-    gate scores. The selection is a fixed-seed sample, like the metrics.
+    gate scores. The selection is a fixed-seed sample, like the metrics. ``from_metric`` limits it
+    to the sets drawing from that metric.
     """
     spec = manifest["anchors"]
     seed = int(manifest["seed"])
-    out: list[Item] = []
+    out: list[tuple[str, str, Item]] = []
     for set_name, s in spec["sets"].items():
         metric = s["from_metric"]
+        if from_metric is not None and metric != from_metric:
+            continue
         mspec = manifest["metrics"].get(metric)
         if mspec is None:
             raise BuildError(f"anchors.{set_name}: unknown from_metric {metric!r}")
@@ -580,8 +738,51 @@ def build_anchors(manifest: dict[str, Any], fetch: Fetch) -> list[Item]:
         if not pool:
             raise BuildError(f"anchors.{set_name}: no items left after excluding the {metric} eval subset")
         rng = random.Random(stable_seed(seed, f"anchors.{set_name}"))
-        for it in sample(pool, int(s["n"]), rng):
-            out.append(chat_item_to_anchor(it, f"bundled-{set_name}-{it['id'].removeprefix(metric + '-')}"))
+        out += [(set_name, metric, it) for it in sample(pool, int(s["n"]), rng)]
+    return out
+
+
+def build_anchors(manifest: dict[str, Any], fetch: Fetch) -> list[Item]:
+    """Bundled anchor-replay data (spec §4.7.4 step 8): generic chat and tool trajectories."""
+    return [
+        chat_item_to_anchor(it, f"bundled-{set_name}-{it['id'].removeprefix(metric + '-')}")
+        for set_name, metric, it in select_anchor_items(manifest, fetch)
+    ]
+
+
+def _first_user(item: Item) -> str | None:
+    return next((m["content"] for m in item.get("messages", []) if m.get("role") == "user"), None)
+
+
+def build_generation(manifest: dict[str, Any], fetch: Fetch) -> dict[str, list[Item]]:
+    """The generation eval suites (``manifest.generation.suites``), each a fixed-seed subset.
+
+    A suite may name ``exclude_metric``: prompts that metric's likelihood subset scores or that an
+    anchor set trains on (anchors replay that metric's source) are left out, so a candidate is never
+    judged on a prompt it was trained on.
+    """
+    seed = int(manifest["seed"])
+    out: dict[str, list[Item]] = {}
+    for name, spec in manifest[GENERATION]["suites"].items():
+        src = spec["source"]
+        builder = GENERATION_BUILDERS.get(src["builder"])
+        if builder is None:
+            raise BuildError(f"generation.{name}: unknown builder {src['builder']!r}")
+        files = [read_rows(fetch(src["repo"], src["revision"], f)) for f in src["files"]]
+        items = builder(files, src, name, random.Random(0))
+        excluded = src.get("exclude_metric")
+        if excluded:
+            mspec = manifest["metrics"].get(excluded)
+            if mspec is None:
+                raise BuildError(f"generation.{name}: unknown exclude_metric {excluded!r}")
+            used = build_metric(excluded, mspec, seed, fetch)
+            if ANCHORS in manifest:
+                used += [it for _, _, it in select_anchor_items(manifest, fetch, excluded)]
+            prompts = {p for p in map(_first_user, used) if p is not None}
+            items = [it for it in items if _first_user(it) not in prompts]
+        if not items:
+            raise BuildError(f"generation.{name}: the source produced no items")
+        out[name] = sample(items, int(spec["n"]), random.Random(stable_seed(seed, f"generation.{name}")))
     return out
 
 
@@ -594,6 +795,16 @@ def _write_jsonl(path: Path, items: list[Item]) -> None:
 
 
 ANCHORS = "anchors"
+GENERATION = "generation"
+
+
+def _pack_path(out: Path, file: str) -> Path:
+    rel = Path(file)
+    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) > 2:
+        raise BuildError(f"invalid pack file name {file!r}")
+    path = out / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def build_pack(
@@ -607,7 +818,7 @@ def build_pack(
         raise BuildError("unsupported eval manifest schema_version")
     out.mkdir(parents=True, exist_ok=True)
     selected = set(only) if only else None
-    known = set(manifest["metrics"]) | ({ANCHORS} if ANCHORS in manifest else set())
+    known = set(manifest["metrics"]) | {k for k in (ANCHORS, GENERATION) if k in manifest}
     unknown = (selected or set()) - known
     if unknown:
         raise BuildError(f"unknown metrics: {sorted(unknown)}")
@@ -627,7 +838,7 @@ def build_pack(
         _write_jsonl(path, items)
         built[name] = {**spec, "count": len(items), "sha256": _sha256(path)}
         log(f"{name}: {len(items)} items -> {path.name}")
-    pack = {k: v for k, v in manifest.items() if k not in ("metrics", ANCHORS)}
+    pack = {k: v for k, v in manifest.items() if k not in ("metrics", ANCHORS, GENERATION)}
     pack["metrics"] = built
     if ANCHORS in manifest:
         if selected is not None and ANCHORS not in selected:
@@ -639,6 +850,19 @@ def build_pack(
             _write_jsonl(path, anchors)
             pack[ANCHORS] = {**manifest[ANCHORS], "count": len(anchors), "sha256": _sha256(path)}
             log(f"{ANCHORS}: {len(anchors)} records -> {path.name}")
+    if GENERATION in manifest:
+        if selected is not None and GENERATION not in selected:
+            if GENERATION in previous:
+                pack[GENERATION] = previous[GENERATION]
+        else:
+            suites = build_generation(manifest, fetch)
+            built_suites = {}
+            for name, spec in manifest[GENERATION]["suites"].items():
+                path = _pack_path(out, spec["file"])
+                _write_jsonl(path, suites[name])
+                built_suites[name] = {**spec, "count": len(suites[name]), "sha256": _sha256(path)}
+                log(f"{GENERATION}.{name}: {len(suites[name])} items -> {spec['file']}")
+            pack[GENERATION] = {**manifest[GENERATION], "suites": built_suites}
     (out / "manifest.json").write_text(json.dumps(pack, indent=2, ensure_ascii=False) + "\n")
     return pack
 
@@ -651,7 +875,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--cache", type=Path, default=Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ot-evals"
     )
-    p.add_argument("--only", help='comma-separated metric names (or "anchors") to (re)build')
+    p.add_argument("--only", help='comma-separated metric names (or "anchors", "generation") to (re)build')
     args = p.parse_args(argv)
     manifest = json.loads(args.manifest.read_text())
     only = [m.strip() for m in args.only.split(",")] if args.only else None

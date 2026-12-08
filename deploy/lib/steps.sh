@@ -5,7 +5,7 @@
 # and already done (packages, models, doctor) are skipped unless --redo names
 # them.
 
-OT_STEPS=(preflight packages user kernel power runtime config images models units start doctor finish)
+OT_STEPS=(preflight packages user kernel power runtime config images models evals units start doctor finish)
 OT_SKIP_WHEN_DONE=" packages models doctor "
 
 # Options (set by install.sh).
@@ -206,6 +206,16 @@ ot_step_models() {
   local dream=1
   ot_dream_enabled || dream=0
   ot_models_pull "$(ot_effective_profile)" "$dream"
+}
+
+# The Dream likelihood eval pack the release ships (§4.7.5): cheap to check,
+# so it runs every time. A new pack means the smoke test runs again (the
+# doctor step fails it while the pack is missing).
+ot_step_evals() {
+  ot_evals_install
+  if [[ "$OT_EVALS_CHANGED" == 1 && "$(ot_state_get doctor)" == "done" ]]; then
+    ot_state_clear doctor
+  fi
 }
 
 ot_step_units() {

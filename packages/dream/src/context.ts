@@ -19,6 +19,7 @@ import {
   type SqlDb,
   type Supervisor,
 } from '@opentruffle/shared';
+import type { EvalPackStatus } from './evalpack.js';
 import type { Store } from './store.js';
 
 /** This package's prompts directory (works from both src/ and dist/). */
@@ -135,4 +136,9 @@ export interface DreamContext {
   /** The engine profile in use (dream weights need `standard` or `lean`). */
   profile: () => EngineProfile;
   baseModel: string;
+  /**
+   * Quick check of the likelihood eval pack the trainer needs (§4.7.5); null when the trainer in
+   * use brings its own evals (FakeTrainer in tests and dev), so no pack is required.
+   */
+  evalPack: (() => EvalPackStatus) | null;
 }

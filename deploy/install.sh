@@ -172,6 +172,8 @@ source "$_ot_lib/engines.sh"
 source "$_ot_lib/images.sh"
 # shellcheck source=deploy/lib/models.sh
 source "$_ot_lib/models.sh"
+# shellcheck source=deploy/lib/evals.sh
+source "$_ot_lib/evals.sh"
 # shellcheck source=deploy/lib/units.sh
 source "$_ot_lib/units.sh"
 # shellcheck source=deploy/lib/control.sh
@@ -229,7 +231,7 @@ Options:
       --version V         Install or update to release V (default: latest)
       --release-tarball F Use a local release tarball (F.minisig must exist)
       --pubkey KEY|FILE   minisign public key for release verification
-      --redo STEP[,STEP]  Rerun completed steps (packages, models, doctor, all)
+      --redo STEP[,STEP]  Rerun completed steps (packages, models, evals, doctor, all)
   -h, --help              Show this help
 
 Install options (--profile, --keep-iommu, --no-dream, --no-lan) are remembered

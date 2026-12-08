@@ -60,6 +60,98 @@ def test_manifest_anchor_sets_reuse_pinned_chat_sources() -> None:
         assert manifest["metrics"][s["from_metric"]]["task"] == "chat" and s["n"] > 0
 
 
+def test_manifest_pins_the_generation_evals() -> None:
+    manifest = json.loads(MANIFEST.read_text())
+    suites = manifest["generation"]["suites"]
+    # Spec §4.7.5: IFEval (150 prompts) and Hermes Function Calling (100 prompts).
+    assert {k: v["n"] for k, v in suites.items()} == {"ifeval": 150, "hermes_fc": 100}
+    for name, s in suites.items():
+        assert s["file"] == f"generation/{name}.jsonl"
+        assert re.fullmatch(r"[0-9a-f]{40}", s["source"]["revision"]), name
+        assert s["source"]["builder"] in B.GENERATION_BUILDERS
+    assert suites["hermes_fc"]["source"]["exclude_metric"] in manifest["metrics"]
+
+
+def test_built_generation_suites(tmp_path: Path) -> None:
+    pack = build_fixture_pack(tmp_path / "pack")
+    raw = json.loads((pack / "manifest.json").read_text())
+    suites = raw["generation"]["suites"]
+    for s in suites.values():
+        path = pack / s["file"]
+        assert s["count"] == len(path.read_text().splitlines()) > 0
+        assert s["sha256"] == B._sha256(path)
+    ifeval = [json.loads(line) for line in (pack / "generation" / "ifeval.jsonl").read_text().splitlines()]
+    assert len(ifeval) == 3 and all(i["kind"] == "ifeval" for i in ifeval)
+    assert "ifeval-3000" not in {i["id"] for i in ifeval}
+    fc = [json.loads(line) for line in (pack / "generation" / "hermes_fc.jsonl").read_text().splitlines()]
+    assert len(fc) == 3
+    for item in fc:
+        assert item["kind"] == "hermes_fc" and item["messages"][-1]["role"] == "user"
+        assert item["expect"]["name"] == "get_weather" and set(item["expect"]["args"]) == {"city"}
+    # Never judged on a prompt the anchors train on or the likelihood metric scores.
+    traj = map(json.loads, (pack / "hermes_fc_traj_ppl.jsonl").read_text().splitlines())
+    used = {m["messages"][0]["content"] for m in traj}
+    for line in (pack / "anchors.jsonl").read_text().splitlines():
+        rec = json.loads(line)
+        if rec["id"].startswith("bundled-tools-"):
+            used.add(rec["prompt"][0]["content"])
+    assert len(used) == 6
+    assert not {i["messages"][-1]["content"] for i in fc} & used
+    again = build_fixture_pack(tmp_path / "again")
+    fc_file = Path("generation") / "hermes_fc.jsonl"
+    assert (again / fc_file).read_bytes() == (pack / fc_file).read_bytes()
+
+
+def test_ifeval_instruction_mapping() -> None:
+    assert B.ifeval_checks("length_constraints:number_words", {"relation": "less than", "num_words": 50}) == [
+        {"type": "max_words", "n": 49}
+    ]
+    assert B.ifeval_checks("length_constraints:number_words", {"relation": "at least", "num_words": 300}) == [
+        {"type": "min_words", "n": 300}
+    ]
+    assert B.ifeval_checks("keywords:existence", {"keywords": ["mom", " ", "mother"]}) == [
+        {"type": "include", "word": "mom"},
+        {"type": "include", "word": "mother"},
+    ]
+    assert B.ifeval_checks("detectable_content:postscript", {"postscript_marker": "P.P.S", "x": None}) == [
+        {"type": "postscript", "marker": "P.P.S"}
+    ]
+    assert B.ifeval_checks("detectable_format:number_bullet_lists", {"num_bullets": 0}) is None
+    assert B.ifeval_checks("language:response_language", {"language": "fr"}) is None
+
+
+def test_hermes_calls_keep_only_single_schema_conforming_calls() -> None:
+    tool = {
+        "type": "function",
+        "function": {"name": "f", "description": "", "parameters": {"type": "object", "properties": {"a": {}}}},
+    }
+    system = f"Signatures within <tools> </tools> XML tags.\n<tools>\n{json.dumps([tool])}\n</tools>"
+
+    def row(i: int, gpt: str) -> dict[str, Any]:
+        convo = [
+            {"from": "system", "value": system},
+            {"from": "human", "value": f"q{i}"},
+            {"from": "gpt", "value": gpt},
+        ]
+        return {"id": f"r{i}", "conversations": convo}
+
+    call = '<tool_call>\n{"name": "f", "arguments": %s}\n</tool_call>'
+    rows = [
+        row(0, call % '{"a": 1}'),
+        row(1, call % '{"a": 1}' + call % '{"a": 2}'),  # two calls
+        row(2, call % '{"b": 1}'),  # an argument the schema does not declare
+        row(3, '<tool_call>\n{"name": "g", "arguments": {}}\n</tool_call>'),  # unknown function
+        row(4, "<tool_call>\n{'name': 'f', 'arguments': {'a': 'x'}}\n</tool_call>"),  # Python literal
+    ]
+    items = B.build_hermes_fc_calls([rows], {}, "hermes_fc", random.Random(0))
+    assert [(i["id"], i["expect"]) for i in items] == [
+        ("hermes_fc-r0", {"name": "f", "args": {"a": 1}}),
+        ("hermes_fc-r4", {"name": "f", "args": {"a": "x"}}),
+    ]
+    # The trajectories metric reads the same rows (the tools block after the "<tools> </tools>" mention).
+    assert len(B.build_hermes_fc([rows], {}, "m", random.Random(0))) == 5
+
+
 def test_built_anchors_are_dataset_records_disjoint_from_the_evals(tmp_path: Path) -> None:
     from ot_dream.config import AnchorRecord
 

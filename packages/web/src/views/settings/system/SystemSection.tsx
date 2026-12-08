@@ -1,5 +1,5 @@
 import type { AuthStatus, BackupResult, UpdateInfo } from '@opentruffle/shared';
-import { Archive, ArrowClockwise, ArrowsClockwise, Warning } from '@phosphor-icons/react';
+import { Archive, ArrowClockwise, ArrowsClockwise, Warning, X } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useEffect, useId, useRef, useState } from 'react';
@@ -9,6 +9,14 @@ import { Dialog } from '../../../components/ui/Overlay';
 import { api } from '../../../lib/api';
 import { clearAllDrafts } from '../../../lib/drafts';
 import { forgetEventCursor } from '../../../lib/events';
+import {
+  type LongJobList,
+  longJobDetail,
+  longJobEngineText,
+  longJobOpen,
+  longJobStatusText,
+  longJobsApi,
+} from '../../../lib/long-jobs';
 import { renderMarkdown } from '../../../lib/markdown';
 import { useMeetingStore } from '../../../lib/meeting';
 import { qk } from '../../../lib/query';
@@ -103,6 +111,67 @@ function UpdatesPanel() {
                 />
               </details>
             ) : null}
+          </div>
+        )}
+      </Loaded>
+    </Panel>
+  );
+}
+
+/** Long-context jobs (§1.4 L4): what the 1M-token mode can do, and the recent jobs. */
+function LongJobsPanel() {
+  const qc = useQueryClient();
+  const query = useQuery({
+    queryKey: sk.longJobs,
+    queryFn: ({ signal }) => longJobsApi.list({ limit: 10, signal }),
+    // Follow a job while it is queued or running.
+    refetchInterval: (q) => (q.state.data?.jobs.some(longJobOpen) || q.state.data?.engine.active ? 3000 : false),
+  });
+  const cancel = useMutation({
+    mutationFn: (id: string) => longJobsApi.cancel(id),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: sk.longJobs }),
+    onError: (e) => toast.error('Could not cancel the job', { body: errorMessage(e) }),
+  });
+  return (
+    <Panel
+      title="Long-context jobs"
+      description="Ask in any conversation to read a whole book, a contract bundle or months of a chat in one pass. The answer is posted back into that conversation."
+      testId="long-jobs"
+    >
+      <Loaded query={query} label="Loading">
+        {(d: LongJobList) => (
+          <div className="flex flex-col gap-3">
+            <p className="text-[14px] text-ink-2" data-testid="long-jobs-engine">
+              {longJobEngineText(d.engine)}
+            </p>
+            {d.jobs.length === 0 ? (
+              <p className="text-[14px] text-ink-3">No long jobs yet.</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {d.jobs.map((j) => (
+                  <li key={j.id}>
+                    <Row
+                      label={j.title}
+                      hint={[longJobStatusText(j), formatWhen(j.created_at), longJobDetail(j)]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    >
+                      {longJobOpen(j) ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={<X size={14} />}
+                          loading={cancel.isPending && cancel.variables === j.id}
+                          onClick={() => cancel.mutate(j.id)}
+                        >
+                          Cancel
+                        </Button>
+                      ) : null}
+                    </Row>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
       </Loaded>
@@ -290,12 +359,13 @@ function FactoryResetPanel() {
   );
 }
 
-/** Settings → System (§6, §5.3): updates, backups, logs and factory reset. */
+/** Settings → System (§6, §5.3): updates, long-context jobs, backups, logs and factory reset. */
 export function SystemSection() {
   return (
     <div>
       <SectionHeader title="System" description="Keep the box current, back it up, and look under the hood." />
       <UpdatesPanel />
+      <LongJobsPanel />
       <BackupPanel />
       <LogsPanel />
       <FactoryResetPanel />

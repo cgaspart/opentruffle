@@ -13,7 +13,10 @@ import { errorMessage, parseJson } from './util.js';
  * the evals are never served by the candidate. Passing these also proves the GGUF adapter serves.
  *
  * Items come from the eval pack (`<evals>/generation/{ifeval,hermes_fc}.jsonl`, same format as
- * below) when present, otherwise from the deterministic built-in suites (150 + 100 items).
+ * below): fixed-seed subsets of IFEval (150 prompts) and Hermes Function Calling (100 prompts)
+ * that scripts/build-evals-pack.py builds from pinned revisions, and that the pack checks
+ * (`checkEvalPack`, deploy/lib/evals.sh) require. The deterministic built-in suites (150 + 100
+ * synthetic items) are a development fallback for boxes without a pack (FakeTrainer, dev).
  */
 
 // ---------------------------------------------------------------------------

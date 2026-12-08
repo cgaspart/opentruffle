@@ -44,6 +44,7 @@ import {
 } from './llamacpp.js';
 import {
   coreModelFiles,
+  extraKvBytes,
   GTT_BUDGET_BYTES,
   GUFO_MAX_PACKAGE,
   type GufoPackage,
@@ -389,9 +390,14 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     return Math.max(0, ...Object.values(PROFILES).map((p) => p.memoryBytes[unit] ?? 0));
   }
 
-  async function admit(unit: EngineUnit): Promise<void> {
+  async function admit(unit: EngineUnit, args?: EngineArgs): Promise<void> {
     const profile = profileOf();
-    const need = memoryOf(unit, profile);
+    // A larger core context (the one-off long-context mode, §1.4 L4) needs more KV cache.
+    const need =
+      memoryOf(unit, profile) +
+      (unit === 'ot-llm-core' && args?.ctx_total !== undefined
+        ? extraKvBytes(args.ctx_total, o.config.engines.ctx_total)
+        : 0);
     if (need === 0) return;
     let active = 0;
     for (const u of INFERENCE_UNITS) {
@@ -528,7 +534,7 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
       await waitHealthy(unit);
       return;
     }
-    await admit(unit);
+    await admit(unit, args);
     if (!opts.preserveEnv) writeLaunchEnv(unit, args);
     const r = await systemctlCmd([verb, svc(unit)], unit);
     if (r.code !== 0) {

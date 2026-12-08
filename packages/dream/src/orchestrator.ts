@@ -28,6 +28,7 @@ import {
 import type { DreamContext, TrainerRunner } from './context.js';
 import { generateLessons } from './datagen.js';
 import { loadGenerationSuite, runGenerationEvals } from './evalgen.js';
+import { type EvalPackStatus, evalPackReason } from './evalpack.js';
 import { exportExtras, exportLessons, writeDataset } from './export.js';
 import { decide, expectedMetrics, MIN_JUDGE_ITEMS } from './gate.js';
 import { createIdleTracker, dreamWindow, type IdleTracker, localDate } from './idle.js';
@@ -144,7 +145,25 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     if (s.mode === 'insights_only') {
       return { mode: 'insights_only', reason: s.mode_reason ?? 'The Dream smoke test failed on this box.' };
     }
+    const pack = evalPackProblem();
+    if (pack) return { mode: 'insights_only', reason: pack };
     return { mode: 'weights', reason: null };
+  }
+
+  /**
+   * The trainer refuses to train without the likelihood eval pack (§4.7.5): a night that started
+   * anyway would stop the engines and fail hours later. A missing or damaged pack is insights-only
+   * mode with the reason (L12), until the installer puts the pack back.
+   */
+  function evalPackProblem(): string | null {
+    if (!ctx.evalPack) return null;
+    let st: EvalPackStatus;
+    try {
+      st = ctx.evalPack();
+    } catch (e) {
+      return `The Dream eval pack could not be checked: ${errorMessage(e)}`;
+    }
+    return st.ok ? null : evalPackReason(st);
   }
 
   /** Whether tonight can update weights (run-now works even with the nightly schedule off). */
@@ -155,6 +174,8 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     if (!WEIGHT_PROFILES.has(ctx.profile()))
       return { mode: 'disabled_profile', reason: 'Weight updates require the standard profile.' };
     if (s.mode === 'insights_only') return { mode: 'insights_only', reason: s.mode_reason };
+    const pack = evalPackProblem();
+    if (pack) return { mode: 'insights_only', reason: pack };
     return { mode: 'weights', reason: null };
   }
 

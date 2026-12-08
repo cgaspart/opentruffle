@@ -41,7 +41,9 @@ sudo bash install.sh preflight
 ## Install
 
 > **No release has been published yet.** Until the first official release, cut
-> one from your fork: set the repository secret `MINISIGN_SECRET_KEY` and the
+> one from your fork: set the repository secrets `MINISIGN_SECRET_KEY` and
+> `HF_TOKEN` (a Hugging Face read token from an account that accepted the
+> FLORES+ terms; the release builds the Dream eval pack with it) and the
 > variable `MINISIGN_PUBLIC_KEY`, push a `v<semver>` tag, and let
 > `.github/workflows/release.yml` build the images and the signed tarball. GHCR
 > creates the image packages as private and the installer pulls them without
@@ -85,10 +87,11 @@ The installer runs these steps in order. Progress is recorded in
 | 7 | config | Writes `/etc/opentruffle/opentruffle.toml`, creates the vault and VAPID keys with `systemd-creds`, and sets up the LAN CA and certificate |
 | 8 | images | Pulls every image of the release by digest into the service user's rootless Podman: `llama-vulkan` and `gufo` (whatever the profile, so a later switch in Settings finds both), `searxng`, `browser` and `sandbox`. `dream-trainer` is pulled by core on the first Dream night. |
 | 9 | models | Runs `ot models pull --profile P` (plus `--include-dream-base` for the Dream checkpoint). It resumes and verifies sha256. Then downloads the optional reranker model (see below). |
-| 10 | units | Installs the Quadlets, the systemd user and root units, the polkit rule and the Avahi service, writes the engine launch environment for the profile and records the profile |
-| 11 | start | Stops the engines the profile does not use, then starts its engines and core, enables Tailscale with `opentruffle` as operator, and enables mDNS |
-| 12 | doctor | Runs `ot doctor` (lowering the core context to 393216 when the benchmark measures more than 16 GB of KV cache and compute; a missing measurement is reported as a warning), plus `ot dream doctor` (the Dream smoke test) |
-| 13 | finish | Prints the onboarding URLs and a QR code for the LAN address |
+| 10 | evals | Verifies the Dream eval pack the release ships (`evals/`: the 15 likelihood metrics of the promotion gate and the bundled anchors, each file checked against its sha256) and copies it into `/var/lib/opentruffle/evals`. It runs every time and repairs a damaged copy; a new pack makes the doctor step run the smoke test again. Without a pack Dream runs insights-only and Settings → Dream says why. |
+| 11 | units | Installs the Quadlets, the systemd user and root units, the polkit rule and the Avahi service, writes the engine launch environment for the profile and records the profile |
+| 12 | start | Stops the engines the profile does not use, then starts its engines and core, enables Tailscale with `opentruffle` as operator, and enables mDNS |
+| 13 | doctor | Runs `ot doctor` (lowering the core context to 393216 when the benchmark measures more than 16 GB of KV cache and compute; a missing measurement is reported as a warning), plus `ot dream doctor` (the Dream smoke test, which fails before stopping any engine when the eval pack is missing or damaged) |
+| 14 | finish | Prints the onboarding URLs and a QR code for the LAN address |
 
 ### Exit code 10: reboot, then run again
 
@@ -218,6 +221,7 @@ it. After a switch in Settings it follows the new profile at the next boot.
 | `/etc/opentruffle/vault.cred`, `vapid.cred` | Keys sealed with `systemd-creds` (TPM2 when available) |
 | `/etc/opentruffle/tls/` | LAN CA and server certificate |
 | `/var/lib/opentruffle/` | Data: database, models, adapters, backups and so on. Mode 0700, owned by `opentruffle`. |
+| `/var/lib/opentruffle/evals/` | The Dream eval pack from the active release (about 50 MB); the trainer mounts it read-only. Updates and rollbacks install the pack of the release they switch to. |
 | `/var/lib/opentruffle/run/control.sock` | Core's local control socket (mode 0600): `install.sh profile` and `install.sh airgap` talk to a running core through it |
 | `~opentruffle/.config/containers/systemd/` | Quadlets: `ot-llm-core`, `ot-llm-embed`, `ot-llm-rerank`, `ot-gufo` and the `ot-apps` network |
 | `~opentruffle/.config/systemd/user/opentruffle-core.service` | Core, as a systemd user unit |
@@ -444,6 +448,7 @@ models again.
 | `preflight`: UMA carve-out too large | Lower the BIOS UMA frame buffer to 512 MB. |
 | Engines do not start | `sudo systemctl --user -M opentruffle@ status ot-llm-core` and `journalctl --user -M opentruffle@ -u ot-llm-core`. The command line is in `/var/lib/opentruffle/engines/ot-llm-core.env`. |
 | Wrong chat engine after a reboot | `cat /var/lib/opentruffle/engines/chat-engine` and `sudo install.sh status` (shows the active profile). Switch the profile in Settings, or rerun `install.sh` (it keeps the active profile). |
+| Dream says "eval pack is missing or damaged" | The trainer cannot score a candidate without it. `sudo install.sh --redo evals` reinstalls the pack of the active release (and the next run of the doctor step repeats the smoke test). |
 | No reranker | `ls /var/lib/opentruffle/models/rerank/`, `grep rerank_url /etc/opentruffle/opentruffle.toml`; download it with `sudo install.sh --redo models`. It does not run in `lean` and `max`. |
 | `ot doctor` left no KV + compute measurement | The core context stays at 524288. Run `ot doctor` and check `/var/lib/opentruffle/engines/benchmark.json`. |
 | Quadlet errors | `sudo -u opentruffle /usr/libexec/podman/quadlet -dryrun -user` |

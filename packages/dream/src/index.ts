@@ -28,6 +28,7 @@ import {
   type Prompts,
 } from './context.js';
 import { type DoctorOutcome, type DoctorRunner, runDoctor } from './doctor.js';
+import { checkEvalPack } from './evalpack.js';
 import { createDreamHttp } from './http.js';
 import { createOrchestrator, type Orchestrator } from './orchestrator.js';
 import { createStore, type Store } from './store.js';
@@ -39,6 +40,7 @@ export * from './context.js';
 export * from './datagen.js';
 export * from './doctor.js';
 export * from './evalgen.js';
+export * from './evalpack.js';
 export * from './export.js';
 export * from './fake-trainer.js';
 export * from './gate.js';
@@ -86,6 +88,12 @@ export interface DreamOptions {
   profile?: () => EngineProfile;
   /** Smoke-test runner (default: the trainer when it has `doctor`, else the trainer container). */
   doctorRunner?: DoctorRunner;
+  /**
+   * Whether nights and the smoke test require the likelihood eval pack in `<data>/evals`
+   * (§4.7.5). Default: true with the container trainer (it mounts the pack and fails closed
+   * without it), false with an injected trainer (FakeTrainer writes its own evals).
+   */
+  requireEvalPack?: boolean;
   /** Container CLI for the default trainer (default `podman`). */
   containerBin?: string;
   /** Start the tick loop and boot recovery (default true). */
@@ -156,6 +164,7 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
     tuning: { ...DEFAULT_TUNING, ...deps.tuning },
     profile: deps.profile ?? liveProfile(deps),
     baseModel: deps.baseModel ?? 'Qwen/Qwen4-35B-A3B',
+    evalPack: (deps.requireEvalPack ?? !deps.trainer) ? () => checkEvalPack(paths.evals) : null,
   };
   const container =
     deps.trainer && deps.doctorRunner

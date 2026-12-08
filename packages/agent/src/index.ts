@@ -21,6 +21,7 @@ import { ContextAssembler, chatTemplateKwargs } from './context.js';
 import { DynamicTools } from './dynamic-tools.js';
 import { createAgentHttp } from './http.js';
 import { LinkUnfurler } from './link-previews.js';
+import { LONG_JOB_THREAD_KINDS, type LongContextRunner, LongJobs, longJobTool } from './long-jobs.js';
 import { NodeStore } from './nodes.js';
 import { ANSWER_RESERVE_TOKENS, COMPACTION_JOB_PRIORITY, type RunLimits, RunManager } from './run-manager.js';
 import { RunStore } from './runs.js';
@@ -57,6 +58,30 @@ export {
 export { DynamicTools, inlinedFunctionName, jsonSchemaOf, ToolCallError } from './dynamic-tools.js';
 export { blobServePolicy, MAX_OPEN_RANGE_BYTES, parseByteRange } from './http.js';
 export { extractUrls, LinkUnfurler, previewFromFetch } from './link-previews.js';
+export {
+  conservativeTokens,
+  isContextOverflow,
+  isTransientEngineError,
+  LONG_JOB_ACTIVE,
+  LONG_JOB_ANSWER_TOKENS,
+  LONG_JOB_ENGINE_RETRIES,
+  LONG_JOB_THREAD_KINDS,
+  LongContextBusyError,
+  LongContextJobArgs,
+  type LongContextPhase,
+  type LongContextRestart,
+  type LongContextRunner,
+  LongJob,
+  LongJobCreate,
+  LongJobEngineState,
+  LongJobHistory,
+  LongJobList,
+  LongJobSources,
+  LongJobStatus,
+  LongJobs,
+  type LongJobsDeps,
+  longJobTool,
+} from './long-jobs.js';
 export { byRenderKey, NodeStore, renderKey } from './nodes.js';
 export { actionLabel, type RecallSource, RunManager, untilAborted, usedRecallCitations } from './run-manager.js';
 export { ACTIVE_RUN_STATUSES, type AgentStepManifest, RunStore } from './runs.js';
@@ -104,6 +129,12 @@ export interface AgentOptions {
   recover?: boolean;
   /** How often a run held back by Dream training re-checks (default 15 s). */
   dreamPollMs?: number;
+  /**
+   * The core engine's one-off long-context mode for long jobs (§1.4 L4). Read lazily: the
+   * composition root sets it on the deps object once Dream (whose engine lock it shares) exists.
+   * Without it only jobs that fit a normal slot run.
+   */
+  longContext?: LongContextRunner;
 }
 
 export type AgentFactoryDeps = AgentDeps & AgentOptions;
@@ -129,6 +160,8 @@ export interface Agent extends AgentModule {
   readonly userActions: UserActions;
   /** The 'agent' tool provider (tools_find, app_call, history_*, context_message, threads_list, attachment_read, doc_extract). */
   readonly provider: ToolProvider;
+  /** One-off long-context jobs (§1.4 L4) and their `long_context_job` tool. */
+  readonly longJobs: LongJobs;
   decideApproval(id: string, decision: 'approve' | 'reject', note?: string): Approval;
   /** POST /threads (side thread). */
   createSide(input: { parent_node_id?: number; title?: string }): Thread;
@@ -179,6 +212,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   const { db, bus, clock, settings } = deps;
   const newId = deps.newId ?? (() => kernelNewId());
   let manager: RunManager | undefined;
+  let longJobsRef: LongJobs | undefined;
 
   const nodes = new NodeStore(db, clock, bus);
   const threads = new ThreadStore(db, clock, bus, (id) => manager?.isRunning(id) ?? false);
@@ -285,6 +319,11 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     newId,
     limits: runLimits,
     ...(deps.dreamPollMs !== undefined ? { dreamPollMs: deps.dreamPollMs } : {}),
+    // Core is down while a long job restarts it (§1.4 L4): new runs wait instead of failing.
+    engineHold: () => {
+      const r = longJobsRef?.engineRestart();
+      return r ? { label: 'Restarting for a long job — back in ~1 min', since: r.since } : null;
+    },
   });
   manager = mgr;
 
@@ -298,6 +337,36 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     ],
   };
   registry.registerProvider(provider);
+
+  const longJobs: LongJobs = new LongJobs({
+    db,
+    clock,
+    log,
+    chat: deps.chat,
+    nodes,
+    threads,
+    attachments,
+    appendNode: (t, n) => mgr.appendNode(t, n),
+    ...(deps.notifier ? { notifier: deps.notifier } : {}),
+    engine: () => deps.longContext,
+    enginesHeld: () => {
+      if (!deps.dream) return null;
+      try {
+        return deps.dream().status().current?.status === 'training' ? 'Dream is training the core model' : null;
+      } catch {
+        return null;
+      }
+    },
+    whenAgentIdle: () => mgr.whenIdle(),
+    slotTokens: slotCtx,
+    newId,
+  });
+  longJobsRef = longJobs;
+  const longJobProvider: ToolProvider = {
+    id: 'long-jobs',
+    tools: ({ threadKind }) => (LONG_JOB_THREAD_KINDS.includes(threadKind) ? [longJobTool(longJobs)] : []),
+  };
+  registry.registerProvider(longJobProvider);
 
   deps.jobs.register(
     JOB_TYPES.compaction,
@@ -378,6 +447,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     dynamic,
     userActions,
     provider,
+    longJobs,
     send: (threadId, msg) => mgr.send(threadId, msg),
     startRun: (threadId, trigger, seed) => mgr.startRun(threadId, trigger, seed),
     interrupt: (threadId) => mgr.interrupt(threadId),
@@ -402,13 +472,18 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     createSide,
     async stop() {
       offInstalled();
+      longJobs.stop();
       await mgr.stop();
       await unfurler.stop();
+      await longJobs.whenIdle();
     },
     whenIdle: () => mgr.whenIdle(),
   };
   instances.set(bus, agent);
-  if (deps.recover !== false) mgr.recover();
+  if (deps.recover !== false) {
+    mgr.recover();
+    longJobs.recover();
+  }
   return agent;
 }) satisfies CreateAgent;
 
@@ -426,6 +501,7 @@ export function http(deps: AgentFactoryDeps): Hono {
     search: agent.search,
     approvals: agent.approvals,
     createSide: agent.createSide,
+    longJobs: agent.longJobs,
   });
 }
 

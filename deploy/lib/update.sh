@@ -306,7 +306,7 @@ ot_update_install_phase() {
 }
 
 # Install the active release's units and re-pin what the release pins: its
-# Quadlets and helpers, the Dream trainer image, and the engine launch
+# Quadlets and helpers, the Dream trainer image and eval pack, and the engine launch
 # environment for PROFILE (new engine flags ship with releases, §6.4). Used
 # by updates and, from the previous release, by rollbacks. Which chat engine
 # starts at boot is not touched: the engines record that themselves.
@@ -315,6 +315,9 @@ ot_units_reinstall() {
   ot_valid_profile "$profile" || ot_die "invalid profile '$profile'"
   ot_units_install "$OT_OPT/current/deploy"
   ot_config_pin_trainer_image "$OT_OPT/current/release-manifest.json"
+  # The eval pack is pinned by the release too: the gate compares nights
+  # scored on exactly the same items (§4.7.5).
+  ot_evals_install "$OT_OPT/current/evals"
   ot_profile_markers_remove
   ot_engines_write_launch_env "$profile"
 }
