@@ -23,6 +23,7 @@ import type {
   Settings,
   SystemStatus,
   UpdateInfo,
+  UserTool,
 } from '@opentruffle/shared';
 import { MockBackend, type MockOptions } from '../mock/server.ts';
 import {
@@ -30,10 +31,12 @@ import {
   connectionOf,
   defaultSettings,
   dreamSettingsOf,
+  type FakeProfileAccess,
   freshSettings,
   seedAdapters,
   seedApiKeys,
   seedApps,
+  seedBrowserProfiles,
   seedCatalog,
   seedDevices,
   seedEntities,
@@ -42,6 +45,10 @@ import {
   seedPasskeys,
   seedProfile,
   seedSchedules,
+  seedSkills,
+  seedUnofficialEntry,
+  seedUserTools,
+  USER_TOOL_CODE,
 } from './fake-data.ts';
 
 /**
@@ -93,6 +100,9 @@ interface State {
   catalog: CatalogEntry[];
   installs: Map<string, ScriptedSession>;
   schedules: Schedule[];
+  userTools: UserTool[];
+  skills: ReturnType<typeof seedSkills>;
+  browserProfiles: FakeProfileAccess[];
   devices: Device[];
   passkeys: Passkey[];
   apiKeys: ApiKey[];
@@ -127,9 +137,12 @@ function freshState(fresh: boolean): State {
     links: fresh ? [] : ents.links,
     apps: fresh ? [] : apps.apps,
     connections: fresh ? [] : apps.connections,
-    catalog: seedCatalog(),
+    catalog: fresh ? seedCatalog() : [...seedCatalog(), seedUnofficialEntry()],
     installs: new Map(),
     schedules: fresh ? [] : seedSchedules(now),
+    userTools: fresh ? [] : seedUserTools(now),
+    skills: seedSkills(),
+    browserProfiles: fresh ? [] : seedBrowserProfiles(now),
     devices: fresh ? [] : seedDevices(now),
     passkeys: fresh ? [] : seedPasskeys(now),
     apiKeys: fresh ? [] : seedApiKeys(now),
@@ -570,6 +583,67 @@ export class SettingsBackend extends MockBackend {
       r('DELETE', '/connections/:id', ({ res, m }) => {
         this.st.connections = this.st.connections.filter((c) => c.id !== m[1]);
         this.json(res, 200, { ok: true });
+      }),
+      // ---- routes outside the api.ts contract (src/lib/extra-api.ts) ----
+      r('GET', '/tools/icons', ({ res }) =>
+        this.json(res, 200, {
+          icons: { 'com.slack.work.send_message': 'SlackLogo', com__slack__work__send_message: 'SlackLogo' },
+        }),
+      ),
+      r('GET', '/sandbox/tools', ({ res }) => this.json(res, 200, { tools: this.st.userTools })),
+      r('GET', '/sandbox/tools/:name', ({ res, m }) => {
+        const t = this.st.userTools.find((x) => x.name === m[1]);
+        if (!t) return this.err(res, 404, 'not_found', 'no such tool');
+        this.json(res, 200, { tool: t, code: USER_TOOL_CODE[t.name] ?? '' });
+      }),
+      r('PATCH', '/sandbox/tools/:name', ({ res, m, body }) => {
+        const t = this.st.userTools.find((x) => x.name === m[1]);
+        if (!t) return this.err(res, 404, 'not_found', 'no such tool');
+        if (typeof body.enabled !== 'boolean') return this.err(res, 400, 'validation_error', 'expected {enabled}');
+        t.enabled = body.enabled;
+        this.json(res, 200, { tool: t });
+      }),
+      r('DELETE', '/sandbox/tools/:name', ({ res, m }) => {
+        const before = this.st.userTools.length;
+        this.st.userTools = this.st.userTools.filter((x) => x.name !== m[1]);
+        if (this.st.userTools.length === before) return this.err(res, 404, 'not_found', 'no such tool');
+        this.json(res, 200, { ok: true });
+      }),
+      r('GET', '/sandbox/skills', ({ res }) => this.json(res, 200, { skills: this.st.skills })),
+      r('GET', '/browser/profiles', ({ res }) =>
+        this.json(res, 200, {
+          profiles: this.st.browserProfiles.map((p) => p.profile),
+          access: this.st.browserProfiles,
+        }),
+      ),
+      r('DELETE', '/browser/profiles/:profile', ({ res, m }) => {
+        const before = this.st.browserProfiles.length;
+        this.st.browserProfiles = this.st.browserProfiles.filter((p) => p.profile !== m[1]);
+        if (this.st.browserProfiles.length === before) return this.err(res, 404, 'not_found', 'no such profile');
+        this.json(res, 200, { ok: true });
+      }),
+      r('PUT', '/browser/profiles/:profile/sites', ({ res, m, body }) => {
+        const profile = decodeURIComponent(m[1]!);
+        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile))
+          return this.err(res, 400, 'invalid_profile', 'invalid profile');
+        const site = String(body.site ?? '')
+          .toLowerCase()
+          .replace(/^www\./, '');
+        if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(site)) return this.err(res, 400, 'invalid_site', 'not a site');
+        let p = this.st.browserProfiles.find((x) => x.profile === profile);
+        if (!p) {
+          p = { profile, signed_in: false, signed_in_at: null, sites: [] };
+          this.st.browserProfiles.push(p);
+        }
+        if (!p.sites.some((x) => x.site === site)) p.sites.push({ site, granted_at: Date.now() });
+        this.json(res, 200, { access: p });
+      }),
+      r('DELETE', '/browser/profiles/:profile/sites/:site', ({ res, m }) => {
+        const p = this.st.browserProfiles.find((x) => x.profile === m[1]);
+        const site = decodeURIComponent(m[2]!);
+        if (!p?.sites.some((x) => x.site === site)) return this.err(res, 404, 'not_found', 'not allowed');
+        p.sites = p.sites.filter((x) => x.site !== site);
+        this.json(res, 200, { access: p });
       }),
       r('GET', '/permissions/global', ({ res }) => this.json(res, 200, this.globalPermission())),
       r('PUT', '/permissions/global', ({ res, body }) => {
@@ -1292,6 +1366,8 @@ export class SettingsBackend extends MockBackend {
         apps: this.st.apps,
         connections: this.st.connections,
         schedules: this.st.schedules,
+        userTools: this.st.userTools,
+        browserProfiles: this.st.browserProfiles,
         passkeys: this.st.passkeys,
         devices: this.st.devices,
         remote: this.st.remote,

@@ -5,11 +5,13 @@ import { arxiv } from './arxiv/index.js';
 import { caldavApp } from './caldav/index.js';
 import { discordApp } from './discord/index.js';
 import { feeds } from './feeds/index.js';
+import { ebay } from './ebay/index.js';
 import { files } from './files/index.js';
 import { github } from './github/index.js';
 import { googleApps } from './google/index.js';
 import { homeassistant } from './homeassistant/index.js';
 import { imapApp } from './imap/index.js';
+import { mercury } from './mercury/index.js';
 import { notion } from './notion/index.js';
 import { slackApp } from './slack/index.js';
 import { spotify } from './spotify/index.js';
@@ -41,6 +43,8 @@ export const builtinApps: BuiltinApp[] = [
   arxiv,
   archive,
   feeds,
+  mercury,
+  ebay,
 ];
 
 /** The web_search / web_fetch ToolProvider (§3.1 `tools(deps)`; provider "connectors/web" in §4.2). */
@@ -63,11 +67,13 @@ export {
   feeds,
   parseFeed,
 } from './feeds/index.js';
+export { EBAY_BUNDLE_ID, ebay } from './ebay/index.js';
 export { FILES_BUNDLE_ID, files } from './files/index.js';
 export { GITHUB_BUNDLE_ID, github } from './github/index.js';
 export { createGmailApp, createGoogleCalendarApp, gmailApp, googleApps, googleCalendarApp } from './google/index.js';
 export { HOMEASSISTANT_BUNDLE_ID, homeassistant } from './homeassistant/index.js';
 export { createImapApp, imapApp } from './imap/index.js';
+export { MERCURY_BUNDLE_ID, mercury } from './mercury/index.js';
 export { NOTION_BUNDLE_ID, notion } from './notion/index.js';
 export * as slack from './slack/index.js';
 export { SLACK_APP_ID, slackApp } from './slack/index.js';

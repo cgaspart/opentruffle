@@ -126,6 +126,11 @@ export interface CoreOptions {
   appsProcessRunner?: appsPkg.AppRunner;
   /** `false` disables Podman for apps even when a socket is configured. */
   podman?: boolean;
+  /**
+   * The OAuth client ID metadata document URL (A6). Default: OT_OAUTH_CLIENT_METADATA_URL, else
+   * derived from `server.public_url` when authorization servers can reach it; `null` turns it off.
+   */
+  clientMetadataUrl?: string | null;
   mapRunner?: mapPkg.MapOptions['runner'];
   /** Video caption analyser (default: ffmpeg on PATH; null turns video captions off). */
   videoAnalyzer?: memoryPkg.VideoAnalyzer | null;
@@ -373,6 +378,10 @@ export function createCore(o: CoreOptions): Core {
     attachments: agent.attachments,
     // Inline setup and sign-in prompts in Convo (C5): apps reports, the agent keeps the nodes.
     convo: agent.userActions,
+    clientMetadataUrl:
+      o.clientMetadataUrl !== undefined
+        ? o.clientMetadataUrl
+        : appsPkg.resolveClientMetadataUrl(config.server.public_url, process.env),
     ...(podmanSocket && o.podman !== false ? { podmanSocket } : {}),
     ...(o.podman === false ? { podmanRunner: null } : {}),
     ...(o.appsProcessRunner ? { processRunner: o.appsProcessRunner } : {}),

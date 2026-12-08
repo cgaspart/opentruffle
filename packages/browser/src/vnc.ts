@@ -15,7 +15,9 @@ import { checkUrlResolved, type HostLookup } from './urls.js';
 //   GET  /browser/vnc?profile=&url=       the sign-in page (HTML)
 //   GET  /browser/vnc/novnc/*             noVNC's static client, proxied from websockify --web
 //   GET  /browser/vnc/status?profile=     {profile, open, login, url?, title?}
-//   POST /browser/vnc/done {profile}      end the sign-in session
+//   POST /browser/vnc/done {profile, allow_site?}
+//                                         end the sign-in session; allow_site grants the
+//                                         assistant browsing that site (site-grants.ts)
 //   WS   /browser/vnc/websockify?profile=  the VNC stream (createVncUpgradeHandler, wired by the
 //                                         server on its HTTP 'upgrade' event after auth)
 // ---------------------------------------------------------------------------
@@ -28,6 +30,10 @@ export interface VncRoutesDeps {
   log: Logger;
   fetch?: typeof fetch;
   lookup?: HostLookup;
+  /** The user opened a sign-in for the profile (its cookies may now be signed in). */
+  onSignIn?(profile: string): void;
+  /** The user pressed Done; `allowSite` when they also let the assistant browse that site. */
+  onDone?(profile: string, allowSite?: string): void;
 }
 
 const apiError = (code: string, message: string): ApiError => ({ error: { code, message } });
@@ -67,16 +73,25 @@ export function loginPage(o: { profile: string; base: string; site?: string; err
   button[disabled] { opacity: .6; cursor: default; }
   iframe { flex: 1; width: 100%; border: 0; background: #000; }
   .error { padding: 24px 16px; color: var(--fg); }
+  .allow { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); }
+  @media (max-width: 560px) { header { flex-wrap: wrap; } .allow { order: 3; width: 100%; } }
 </style>
 </head>
 <body>
 <header>
   <h1>${headline}<p>Profile “${esc(o.profile)}”. Your sign-in stays on this box; the assistant never sees your password.</p></h1>
+  ${
+    o.site
+      ? `<label class="allow"><input id="allow" type="checkbox"> Let the assistant browse ${esc(o.site)} with this sign-in</label>`
+      : ''
+  }
   <button id="done" type="button">Done</button>
 </header>
 ${o.error ? `<div class="error" role="alert">${esc(o.error)}</div>` : `<iframe src="${esc(viewer)}" title="Browser" allow="clipboard-read; clipboard-write"></iframe>`}
 <script>
   const profile = ${JSON.stringify(o.profile)};
+  const site = ${JSON.stringify(o.site ?? null).replace(/</g, '\\u003c')};
+  const allow = document.getElementById('allow');
   const button = document.getElementById('done');
   button.addEventListener('click', async () => {
     button.disabled = true;
@@ -86,7 +101,7 @@ ${o.error ? `<div class="error" role="alert">${esc(o.error)}</div>` : `<iframe s
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         credentials: 'same-origin',
-        body: JSON.stringify({ profile }),
+        body: JSON.stringify(allow && allow.checked && site ? { profile, allow_site: site } : { profile }),
       });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const msg = { type: 'opentruffle.browser_login', profile, done: true };
@@ -123,6 +138,7 @@ export function createVncRoutes(d: VncRoutesDeps): Hono {
         ? await checkUrlResolved(raw, { airgap: d.airgap(), ...(d.lookup ? { lookup: d.lookup } : {}) })
         : undefined;
       site = url?.hostname;
+      d.onSignIn?.(profile);
       await d.driver.login(profile, url?.href);
     } catch (err) {
       error =
@@ -160,10 +176,19 @@ export function createVncRoutes(d: VncRoutesDeps): Hono {
     if (typeof profile !== 'string' || !PROFILE_RE.test(profile)) {
       return c.json(apiError('invalid_profile', 'profile is missing or invalid'), 400);
     }
+    const allowSite = (body as { allow_site?: unknown }).allow_site;
+    if (allowSite !== undefined && (typeof allowSite !== 'string' || !allowSite.trim() || allowSite.length > 253)) {
+      return c.json(apiError('invalid_site', 'allow_site must be a host name'), 400);
+    }
     try {
       await d.driver.finishLogin(profile);
     } catch (err) {
       return c.json(apiError('unavailable', (err as Error).message), 502);
+    }
+    try {
+      d.onDone?.(profile, typeof allowSite === 'string' ? allowSite : undefined);
+    } catch (err) {
+      return c.json(apiError('invalid_site', (err as Error).message), 400);
     }
     return c.json({ ok: true as const });
   });

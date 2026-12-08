@@ -17,6 +17,43 @@ import { Marked, type Tokens } from 'marked';
  */
 
 const ATTACHMENT_PREFIX = `${API_PREFIX}/attachments/`;
+/** The box's noVNC sign-in page (A16): the browser tools hand the model a relative link to it. */
+const BROWSER_SIGN_IN = `${API_PREFIX}/browser/vnc`;
+
+/**
+ * Link targets that survive sanitising: http(s), mailto, the attachment store, in-page anchors
+ * and the box's own browser sign-in page (`/api/browser/vnc?profile=…`, same origin).
+ */
+export const ALLOWED_URI = /^(?:https?:|mailto:|\/api\/attachments\/|\/api\/browser\/vnc(?:\?|$)|#)/i;
+
+/** Whether a relative href is the browser sign-in page (opened in a new tab). */
+export function isBrowserSignInHref(href: string): boolean {
+  return href === BROWSER_SIGN_IN || href.startsWith(`${BROWSER_SIGN_IN}?`);
+}
+
+const BARE_SIGN_IN = /(^|[\s(:])(\/api\/browser\/vnc\?[^\s)<>"'`\]]+)/g;
+
+/**
+ * A bare sign-in path in a reply (`… sign in here: /api/browser/vnc?profile=amc`) becomes a
+ * Markdown link, since Markdown only autolinks absolute URLs. Paths already inside a link, inline
+ * code or a fenced code block are left alone.
+ */
+export function linkBrowserSignIn(src: string): string {
+  if (!src.includes(BROWSER_SIGN_IN)) return src;
+  return src
+    .split(/(^ {0,3}(?:```|~~~)[\s\S]*?(?:^ {0,3}(?:```|~~~)|(?![\s\S])))/m)
+    .map((part, i) => {
+      if (i % 2 === 1) return part;
+      return part.replace(BARE_SIGN_IN, (m, pre: string, path: string, offset: number, whole: string) => {
+        // `](/api/…)` is already a link target; `(/api/…)` without `]` is prose in parentheses.
+        if (pre === '(' && whole[offset - 1] === ']') return m;
+        if (pre === ':' && /https?$/i.test(whole.slice(Math.max(0, offset - 5), offset))) return m;
+        const trimmed = path.replace(/[.,;!?]+$/, '');
+        return `${pre}[Open the sign-in page](${trimmed})${path.slice(trimmed.length)}`;
+      });
+    })
+    .join('');
+}
 
 /** Image sources that may load automatically: same-origin attachment URLs only. */
 export function isLocalImageSrc(src: string): boolean {
@@ -110,7 +147,7 @@ const PURIFY = {
   ALLOWED_ATTR: ['href', 'title', 'src', 'alt', 'type', 'checked', 'disabled', 'align', 'start', 'class'],
   ALLOW_DATA_ATTR: false,
   ALLOW_ARIA_ATTR: false,
-  ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|\/api\/attachments\/|#)/i,
+  ALLOWED_URI_REGEXP: ALLOWED_URI,
 };
 
 let instance: Purifier | null = null;
@@ -128,7 +165,7 @@ function purifier(): Purifier {
   p.addHook('afterSanitizeAttributes', (node) => {
     if (node.tagName === 'A') {
       const href = node.getAttribute('href') ?? '';
-      if (/^(https?|mailto):/i.test(href)) {
+      if (/^(https?|mailto):/i.test(href) || isBrowserSignInHref(href)) {
         node.setAttribute('target', '_blank');
         node.setAttribute('rel', 'noopener noreferrer');
       }
@@ -147,7 +184,7 @@ function purifier(): Purifier {
 }
 
 export function renderMarkdown(src: string): string {
-  const html = marked.parse(src) as string;
+  const html = marked.parse(linkBrowserSignIn(src)) as string;
   return purifier().sanitize(html, PURIFY) as unknown as string;
 }
 

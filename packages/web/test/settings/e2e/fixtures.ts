@@ -36,6 +36,8 @@ export interface FakeState {
     spec: Record<string, unknown>;
     action: Record<string, unknown>;
   }[];
+  userTools: { name: string; enabled: boolean }[];
+  browserProfiles: { profile: string; signed_in: boolean; sites: { site: string; granted_at: number }[] }[];
   passkeys: unknown[];
   devices: { id: string; name: string }[];
   remote: { on: boolean; tailscale: string; url: string | null };

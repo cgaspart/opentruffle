@@ -194,6 +194,37 @@ describe.skipIf(!hasPython)('sandbox RPC through the agent and the permission ga
     expect(appCalls.map((c) => c.name)).toEqual(['shop.me.search']);
   });
 
+  it('a self-authored tool works as a schedule gate: called by name with {} (§4.10)', async () => {
+    setup('read_only');
+    const saved = await sandbox.create({
+      name: 'tea_in_stock',
+      description: 'gate: wake when tea is in stock',
+      schema: { type: 'object', properties: {} },
+      code: [
+        'def run(args, ot):',
+        '    found = ot.call_tool("shop.me.search", {"item": "tea"}).json()',
+        '    return {"wake": bool(found), "context": "tea: " + found["name"]}',
+      ].join('\n'),
+    });
+    expect(saved.isError).toBeFalsy();
+    // What the proactive scheduler's runGate does: agent.callTool(gate_tool, {}) under a schedule.
+    const r = await agent.callTool(
+      'tea_in_stock',
+      {},
+      { runId: 'schedule:s1:r1:gate', threadId: THREAD_IDS.system, trigger: 'schedule' },
+    );
+    expect(r).not.toHaveProperty('approval');
+    expect('content' in r && r.isError).toBeFalsy();
+    expect('content' in r && r.data).toEqual({ wake: true, context: 'tea: shop.me.search' });
+    sandbox.setEnabled('tea_in_stock', false);
+    const off = await agent.callTool(
+      'tea_in_stock',
+      {},
+      { runId: 'schedule:s1:r2:gate', threadId: THREAD_IDS.system, trigger: 'schedule' },
+    );
+    expect(off).toMatchObject({ isError: true, content: expect.stringContaining('disabled') });
+  });
+
   it('tool_create always needs approval through the agent', async () => {
     setup('read_write');
     const r = await agent.callTool(

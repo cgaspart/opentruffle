@@ -1,7 +1,9 @@
 import {
   BellRinging,
   Brain,
+  Browser,
   CalendarDots,
+  Code,
   Cpu,
   Desktop,
   GlobeHemisphereWest,
@@ -87,6 +89,22 @@ export const SECTIONS: readonly SectionDef[] = [
     group: 'Assistant',
     icon: CalendarDots,
     component: load(() => import('./schedules/SchedulesSection'), 'SchedulesSection'),
+  },
+  {
+    id: 'tools',
+    title: 'Tools',
+    blurb: 'Tools it wrote for itself and the skills it reads',
+    group: 'Assistant',
+    icon: Code,
+    component: load(() => import('./tools/ToolsSection'), 'ToolsSection'),
+  },
+  {
+    id: 'browser',
+    title: 'Browser',
+    blurb: 'Site sign-ins and which sites it may browse',
+    group: 'Assistant',
+    icon: Browser,
+    component: load(() => import('./browser/BrowserSection'), 'BrowserSection'),
   },
   {
     id: 'dream',

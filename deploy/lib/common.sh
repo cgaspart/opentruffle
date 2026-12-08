@@ -16,6 +16,8 @@
 : "${OT_CONFIG_FILE:=$OT_ETC/opentruffle.toml}"
 : "${OT_VAULT_CRED:=$OT_ETC/vault.cred}"
 : "${OT_VAPID_CRED:=$OT_ETC/vapid.cred}"
+# Extra environment for opentruffle-core.service (EnvironmentFile=-, optional).
+: "${OT_CORE_ENV_FILE:=$OT_ETC/core.env}"
 : "${OT_TLS_DIR:=$OT_ETC/tls}"
 : "${OT_PUBKEY_FILE:=$OT_ETC/minisign.pub}"
 : "${OT_STATE_FILE:=$OT_DATA/.install-state}"

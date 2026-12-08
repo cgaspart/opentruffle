@@ -20,6 +20,7 @@ import type { Context } from 'hono';
 import { Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { z } from 'zod';
+import { appSettingsPath } from './background.js';
 import { BundleError } from './bundle-upload.js';
 import { InstallError } from './installer.js';
 
@@ -79,7 +80,7 @@ const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
 export function oauthResultPage(ok: boolean, message: string, appId?: string): string {
-  const back = appId ? `/settings/apps/${encodeURIComponent(appId)}` : '/settings/apps';
+  const back = appId ? appSettingsPath(appId) : '/settings/apps';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${ok ? 'Signed in' : 'Sign-in failed'}</title>

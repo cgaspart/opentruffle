@@ -121,7 +121,17 @@ describe('bundled site skills', () => {
     const names = readdirSync(BUNDLED_SKILLS_DIR, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => d.name);
-    expect(names).toEqual(expect.arrayContaining(['amc-tickets', 'erewhon-order', 'ubereats-track']));
+    expect(names).toEqual(
+      expect.arrayContaining([
+        'amc-tickets',
+        'erewhon-order',
+        'ubereats-track',
+        'robinhood-portfolio',
+        'kalshi-markets',
+        'booking-search',
+        'uber-ride',
+      ]),
+    );
     for (const name of names) {
       const text = readFileSync(join(BUNDLED_SKILLS_DIR, name, 'SKILL.md'), 'utf8');
       const meta = parseSkillFrontMatter(text);

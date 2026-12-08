@@ -2,7 +2,7 @@ import type { App, CatalogEntry, Connection, GlobalPermission } from '@opentruff
 import { ArrowsClockwise, MagnifyingGlass, PencilSimple, Plus, Trash } from '@phosphor-icons/react';
 import { type UseQueryResult, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
@@ -10,6 +10,7 @@ import { api } from '../../../lib/api';
 import { useEvent } from '../../../lib/events';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk, useAirgap } from '../data';
+import { reconnectRequest, withoutReconnect } from '../deep-link';
 import { useDebounced } from '../memory/TagInput';
 import {
   AirgapNote,
@@ -27,6 +28,7 @@ import { ConnectionEditor } from './ConnectionEditor';
 import { InstallFlow, useInstallStarter } from './InstallFlow';
 import { airgapSourceVerdict, guessSourceKind, SOURCE_KIND_LABEL } from './install-model';
 import { permissionSummary, STATUS_LABEL, sortConnections, statusTone } from './permissions';
+import { isUnofficial, UNOFFICIAL_HINT } from './provenance';
 
 export function useApps() {
   return useQuery({
@@ -64,6 +66,15 @@ export function AppGlyph({ name, icon }: { name: string; icon?: string | undefin
       ) : (
         name.slice(0, 1).toUpperCase()
       )}
+    </span>
+  );
+}
+
+/** The "Unofficial" marker of an integration (see provenance.ts). */
+export function UnofficialBadge() {
+  return (
+    <span title={UNOFFICIAL_HINT} data-testid="unofficial-badge">
+      <Badge tone="warn">Unofficial</Badge>
     </span>
   );
 }
@@ -139,8 +150,10 @@ function InstalledApp({
   starter,
   onEdit,
   onRemove,
+  focused,
 }: {
   app: App;
+  focused: boolean;
   global: GlobalPermission;
   starter: ReturnType<typeof useInstallStarter>;
   onEdit: (c: Connection, appName: string) => void;
@@ -152,7 +165,12 @@ function InstalledApp({
   const multi = app.manifest.connections === 'multi';
   const pending = starter.start.isPending ? starter.start.variables : undefined;
   return (
-    <article className="glass rounded-[22px] px-4 py-4" data-testid="installed-app" data-app-id={app.id}>
+    <article
+      className={`glass scroll-mt-24 rounded-[22px] px-4 py-4 transition-shadow ${focused ? 'ring-2 ring-accent' : ''}`}
+      data-testid="installed-app"
+      data-app-id={app.id}
+      data-focused={focused ? 'true' : undefined}
+    >
       <header className="mb-3 flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
           <AppGlyph name={app.name} icon={app.manifest.icon} />
@@ -169,6 +187,7 @@ function InstalledApp({
                     : 'Container'}
               {app.enabled ? '' : ' · Disabled'}
             </p>
+            {isUnofficial(app.manifest.categories) ? <UnofficialBadge /> : null}
             {airgap && app.source === 'remote_mcp' ? <Badge tone="muted">Off while air-gap is on</Badge> : null}
           </div>
         </div>
@@ -293,7 +312,10 @@ function CatalogList({
                 >
                   <AppGlyph name={entry.name} icon={entry.icon_url} />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[14.5px] font-medium text-ink">{entry.name}</div>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-[14.5px] font-medium text-ink">{entry.name}</span>
+                      {isUnofficial(entry.categories) ? <UnofficialBadge /> : null}
+                    </div>
                     <div className="line-clamp-2 text-[12.5px] text-ink-3">{entry.description}</div>
                   </div>
                   {entry.installed ? (
@@ -471,7 +493,7 @@ function RemoveDialog({ removal, onClose }: { removal: Removal | null; onClose: 
 export function AppsSection() {
   const qc = useQueryClient();
   const navigate = useNavigate();
-  const search = useSearch({ strict: false }) as { new?: unknown };
+  const search = useSearch({ strict: false }) as { new?: unknown; id?: string; reconnect?: string };
   const apps = useApps();
   const global = useGlobalPermission();
   const starter = useInstallStarter();
@@ -485,6 +507,30 @@ export function AppsSection() {
       void navigate({ to: '.', search: (s: Record<string, unknown>) => ({ ...s, new: undefined }), replace: true });
     }
   }, [search.new, navigate]);
+
+  // A5: the sign-in card's Reconnect action and the push open `?id=<app>&reconnect=<connection>`:
+  // start that account's reconnect flow once, then drop `reconnect` so a reload does not repeat it.
+  const handledReconnect = useRef<string | null>(null);
+  useEffect(() => {
+    const req = reconnectRequest({ id: search.id, reconnect: search.reconnect }, apps.data);
+    if (!req) {
+      handledReconnect.current = null;
+      return;
+    }
+    if (apps.data === undefined && !apps.isError) return;
+    if (handledReconnect.current === req.connectionId) return;
+    handledReconnect.current = req.connectionId;
+    starter.start.mutate({ type: 'reconnect', connectionId: req.connectionId, title: req.title });
+    void navigate({ to: '.', search: (s: Record<string, unknown>) => withoutReconnect(s), replace: true });
+  }, [search, apps.data, apps.isError, starter.start, navigate]);
+
+  // `?id=<app>` scrolls to that app and highlights it.
+  const focusId = search.id;
+  useEffect(() => {
+    if (!focusId || !apps.data?.some((a) => a.id === focusId)) return;
+    const el = document.querySelector(`[data-app-id="${CSS.escape(focusId)}"]`);
+    el?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+  }, [focusId, apps.data]);
 
   useEvent('app.installed', () => void qc.invalidateQueries({ queryKey: ['apps'] }));
   useEvent('app.needs_auth', (e) => void qc.invalidateQueries({ queryKey: sk.connections(e.payload.app_id) }));
@@ -513,6 +559,7 @@ export function AppsSection() {
                   <InstalledApp
                     key={app.id}
                     app={app}
+                    focused={app.id === focusId}
                     global={g}
                     starter={starter}
                     onEdit={(connection, appName) => setEditing({ connection, appName })}

@@ -47,6 +47,12 @@ export function findWebDir(env: Record<string, string | undefined> = process.env
   return candidates.find((p) => existsSync(join(p, 'index.html'))) ?? null;
 }
 
+/** A path naming a static file type (`.js`, `.png`…) that is not on disk: answer 404, not the shell. */
+export function isMissingAsset(rel: string): boolean {
+  const ext = extname(rel).toLowerCase();
+  return ext !== '' && ext !== '.html' && ext in TYPES;
+}
+
 /** Paths that never fall back to index.html. */
 const NOT_SPA = /^\/(api|v1|if2|mcp)(\/|$)/;
 
@@ -106,8 +112,9 @@ export function serveStatic(root: string): MiddlewareHandler {
       if (c.req.method === 'HEAD') return new Response(null, { headers });
       return new Response(Readable.toWeb(createReadStream(file)) as ReadableStream, { headers });
     }
-    // A missing file with an extension is a real 404 (a stale asset), not a client route.
-    if (extname(rel) && extname(rel) !== '.html') return c.text('Not found', 404);
+    // A missing file of a static type is a real 404 (a stale asset), not a client route. Other
+    // dotted paths are routes whose last segment is an id, such as `/settings/apps/com.slack`.
+    if (isMissingAsset(rel)) return c.text('Not found', 404);
     const body = shell();
     return new Response(c.req.method === 'HEAD' ? null : new Uint8Array(body), {
       headers: { 'content-type': TYPES['.html'] as string, 'cache-control': 'no-cache', ...SHELL_HEADERS },

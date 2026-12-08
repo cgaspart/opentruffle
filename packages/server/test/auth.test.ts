@@ -178,6 +178,11 @@ describe('auth requirements', () => {
     expect(authRequirement('GET', '/api/system/status')).toBe('session');
     expect(authRequirement('HEAD', '/api/system/status')).toBe('session');
     expect(authRequirement('GET', '/api/browser/profiles/abc')).toBe('session');
+    // The OAuth client ID metadata document is fetched anonymously by authorization servers.
+    expect(authRequirement('GET', '/api/oauth/client-metadata.json')).toBe('none');
+    expect(authRequirement('HEAD', '/api/oauth/client-metadata.json')).toBe('none');
+    expect(authRequirement('POST', '/api/oauth/client-metadata.json')).toBe('session');
+    expect(authRequirement('GET', '/api/oauth/client-metadataXjson')).toBe('session');
     expect(authRequirement('POST', '/v1/chat/completions')).toBe('scope:infer');
     expect(authRequirement('POST', '/if2/v1/chat/completions')).toBe('scope:infer');
     expect(authRequirement('POST', '/mcp')).toBe('scope:mcp');

@@ -14,6 +14,7 @@ import { Hono } from 'hono';
 import { storeAttachment } from './attachments.js';
 import { type BrowserDriver, checkProfile, ensureControlToken, PROFILE_RE, vncToken } from './driver.js';
 import { createHttpDriver } from './http-driver.js';
+import { createSiteGrants, normaliseSite, type ProfileAccess, type SiteGrants } from './site-grants.js';
 import { browserToolProvider } from './tools.js';
 import type { HostLookup } from './urls.js';
 import { createVncRoutes, createVncUpgradeHandler } from './vnc.js';
@@ -23,6 +24,7 @@ export * from './attachments.js';
 export * from './container/server.js';
 export * from './driver.js';
 export * from './http-driver.js';
+export * from './site-grants.js';
 export * from './tools.js';
 export * from './urls.js';
 export * from './vnc.js';
@@ -57,6 +59,10 @@ export interface BrowserModule extends BrowserApi {
   loginUrl(profile: string, url?: string): string;
   /** Profiles with stored browser data. */
   profiles(): string[];
+  /** Per-site navigation grants of signed-in profiles (MISSING-1). */
+  readonly grants: SiteGrants;
+  /** Every profile with data or grants: whether it holds a sign-in and the sites it may browse. */
+  profileAccess(): ProfileAccess[];
   /** Close the profile's browser and delete its data (signs out of every site in it). */
   deleteProfile(profile: string): Promise<boolean>;
   /** The websockify token of the noVNC stream (derived from the control token). */
@@ -96,6 +102,7 @@ export const createBrowser = ((deps: BrowserModuleDeps): BrowserModule => {
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
     });
   const publicBase = deps.config.server.public_url?.replace(/\/+$/, '') ?? '';
+  const grants = createSiteGrants({ profilesDir, now: () => deps.clock.now() });
 
   const vncUrl = (profile: string) => `/api/browser/vnc?${new URLSearchParams({ profile: checkProfile(profile) })}`;
   const loginUrl = (profile: string, url?: string) => {
@@ -126,12 +133,22 @@ export const createBrowser = ((deps: BrowserModuleDeps): BrowserModule => {
         .map((d) => d.name)
         .sort();
     },
+    grants,
+    profileAccess: () => grants.all(module.profiles()),
     async deleteProfile(profile) {
       checkProfile(profile);
       const dir = resolve(profilesDir, profile);
-      if (!dir.startsWith(profilesDir + sep) || !existsSync(dir)) return false;
+      if (!dir.startsWith(profilesDir + sep) || !existsSync(dir)) {
+        // A profile with grants but no browser data yet: forgetting it is the whole delete.
+        if (grants.access(profile).signed_in || grants.access(profile).sites.length) {
+          grants.forget(profile);
+          return true;
+        }
+        return false;
+      }
       await driver.close(profile).catch((err) => log.warn('could not close the browser before deleting', { err }));
       rmSync(dir, { recursive: true, force: true });
+      grants.forget(profile);
       await deps.vault?.delete(browserVaultRef(profile)).catch(() => {});
       log.info('browser profile deleted', { profile });
       return true;
@@ -154,6 +171,7 @@ export const createBrowser = ((deps: BrowserModuleDeps): BrowserModule => {
         return storeAttachment(deps.db, deps.clock, blobsDir, png, o);
       },
       secrets: async (profile) => (deps.vault ? deps.vault.get(browserVaultRef(profile)) : null),
+      access: (profile, url) => grants.check(profile, url),
       ...(deps.lookup ? { lookup: deps.lookup } : {}),
     }),
   };
@@ -165,9 +183,11 @@ const apiError = (code: string, message: string): ApiError => ({ error: { code, 
 
 /**
  * The noVNC sign-in routes (`GET /browser/vnc` is listed under the server in api.ts; the server
- * mounts these) plus profile management:
- *   GET    /browser/profiles             {profiles: string[]}
- *   DELETE /browser/profiles/:profile    {ok: true}
+ * mounts these) plus profile management (Settings → Browser; not in the api.ts contract yet):
+ *   GET    /browser/profiles                     {profiles: string[], access: ProfileAccess[]}
+ *   DELETE /browser/profiles/:profile            {ok: true}
+ *   PUT    /browser/profiles/:profile/sites      {site} → {access: ProfileAccess}
+ *   DELETE /browser/profiles/:profile/sites/:site        → {access: ProfileAccess}
  * The VNC WebSocket is not a Hono route: wire `createVncUpgradeHandler` on the HTTP server.
  */
 export function http(deps: BrowserModuleDeps): Hono {
@@ -182,9 +202,36 @@ export function http(deps: BrowserModuleDeps): Hono {
       log: deps.log.child({ pkg: 'browser' }),
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
       ...(deps.lookup ? { lookup: deps.lookup } : {}),
+      onSignIn: (profile) => void browser.grants.markSignedIn(profile),
+      onDone: (profile, allowSite) => {
+        browser.grants.markSignedIn(profile);
+        if (allowSite) browser.grants.grant(profile, allowSite);
+      },
     }),
   );
-  app.get('/browser/profiles', (c) => c.json({ profiles: browser.profiles() }));
+  app.get('/browser/profiles', (c) => c.json({ profiles: browser.profiles(), access: browser.profileAccess() }));
+  app.put('/browser/profiles/:profile/sites', async (c) => {
+    const profile = c.req.param('profile');
+    if (!PROFILE_RE.test(profile)) return c.json(apiError('invalid_profile', 'invalid profile'), 400);
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(apiError('invalid_json', 'request body must be JSON'), 400);
+    }
+    const raw = (body as { site?: unknown } | null)?.site;
+    const site = typeof raw === 'string' && raw.length <= 2048 ? normaliseSite(raw) : null;
+    if (!site) return c.json(apiError('invalid_site', 'site must be a host name such as amctheatres.com'), 400);
+    return c.json({ access: browser.grants.grant(profile, site) });
+  });
+  app.delete('/browser/profiles/:profile/sites/:site', (c) => {
+    const profile = c.req.param('profile');
+    if (!PROFILE_RE.test(profile)) return c.json(apiError('invalid_profile', 'invalid profile'), 400);
+    if (!browser.grants.revoke(profile, c.req.param('site'))) {
+      return c.json(apiError('not_found', 'that site is not allowed for this profile'), 404);
+    }
+    return c.json({ access: browser.grants.access(profile) });
+  });
   app.delete('/browser/profiles/:profile', async (c) => {
     const profile = c.req.param('profile');
     if (!PROFILE_RE.test(profile)) return c.json(apiError('invalid_profile', 'invalid profile'), 400);

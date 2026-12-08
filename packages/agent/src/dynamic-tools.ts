@@ -129,6 +129,26 @@ export class DynamicTools implements InlinedToolSource {
     return r ? rowToEntry(r) : undefined;
   }
 
+  /**
+   * Icons of indexed app tools (A10: a manifest `phosphor_icon` name or a safe MCP icon URL), keyed
+   * by qualified name and by the engine function name an inlined tool is called with, so a client
+   * can show the icon of any tool call it sees (`app_call` carries the qualified name in its args).
+   */
+  toolIcons(): Record<string, string> {
+    const out: Record<string, string> = {};
+    const rows = this.db
+      .prepare<{ qualified_name: string; icon: string | null }>(
+        "SELECT qualified_name, icon FROM tool_index WHERE icon IS NOT NULL AND icon <> '' ORDER BY qualified_name",
+      )
+      .all();
+    for (const r of rows) {
+      if (!r.icon) continue;
+      out[r.qualified_name] = r.icon;
+      out[inlinedFunctionName(r.qualified_name)] = r.icon;
+    }
+    return out;
+  }
+
   private entries(): ToolIndexEntry[] {
     return this.db.prepare<ToolIndexRow>('SELECT * FROM tool_index ORDER BY qualified_name').all().map(rowToEntry);
   }
@@ -288,8 +308,33 @@ export class DynamicTools implements InlinedToolSource {
       if (e) return this.resolvedApp(callId, e, args);
     }
     const tool = this.registry.resolve(name);
-    if (!tool) throw new ToolCallError(`Unknown tool "${name}".`);
-    return { callId, name, args, annotations: callAnnotations(tool, args), tool };
+    if (tool) return { callId, name, args, annotations: callAnnotations(tool, args), tool };
+    const user = this.resolveUserTool(callId, name, args);
+    if (user) return user;
+    throw new ToolCallError(`Unknown tool "${name}".`);
+  }
+
+  /**
+   * A self-authored tool called by its own name (§4.10 "tools can be scheduled": a schedule's
+   * `gate_tool` or `{type: "tool"}` action, or the model calling it directly) runs as
+   * `tool_run({name, args})`, so it gets the same validation, sandbox and per-call gating of its
+   * `ot.call_tool` calls. Only enabled tools resolve, and only while the sandbox provides tool_run.
+   */
+  private resolveUserTool(callId: string, name: string, args: unknown): ResolvedToolCall | null {
+    if (!/^[a-z][a-z0-9_]*$/.test(name)) return null;
+    const runner = this.registry.resolve('tool_run');
+    if (!runner) return null;
+    let row: { enabled: number } | undefined;
+    try {
+      row = this.db.prepare<{ enabled: number }>('SELECT enabled FROM user_tools WHERE name = ?').get(name);
+    } catch {
+      return null;
+    }
+    if (!row) return null;
+    if (row.enabled !== 1)
+      throw new ToolCallError(`The tool "${name}" is disabled. The user can enable it in Settings → Tools.`);
+    const runArgs = { name, args: args && typeof args === 'object' && !Array.isArray(args) ? args : {} };
+    return { callId, name: 'tool_run', args: runArgs, annotations: callAnnotations(runner, runArgs), tool: runner };
   }
 
   /**

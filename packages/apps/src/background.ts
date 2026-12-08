@@ -61,6 +61,17 @@ export function parseCycleLine(raw: string): ParsedCycleLine | null {
 
 export const signInCardKey = (connectionId: string) => `app-auth:${connectionId}`;
 
+/**
+ * The PWA's Settings → Apps page, focused on one app (`?id=`), optionally starting the reconnect
+ * flow of one of its connections (`?reconnect=`). The PWA routes `/settings/<section>` with search
+ * params; it has no per-app path segment.
+ */
+export function appSettingsPath(appId: string, reconnectConnectionId?: string): string {
+  const q = new URLSearchParams({ id: appId });
+  if (reconnectConnectionId) q.set('reconnect', reconnectConnectionId);
+  return `/settings/apps?${q.toString()}`;
+}
+
 /** The A5 sign-in card. Navigates to the reconnect flow in Settings. */
 export function signInCard(o: { appId: string; appName: string; connection: Connection; detail?: string }): CardDraft {
   return {
@@ -77,7 +88,7 @@ export function signInCard(o: { appId: string; appName: string; connection: Conn
         label: 'Reconnect',
         style: 'primary',
         icon: 'ArrowsClockwise',
-        href: `/settings/apps/${encodeURIComponent(o.appId)}?reconnect=${encodeURIComponent(o.connection.id)}`,
+        href: appSettingsPath(o.appId, o.connection.id),
       },
     ],
     priority: 90,
@@ -119,7 +130,7 @@ export async function recordAuthFailure(rt: AppsRuntime, connectionId: string, d
       title: `${appName} needs you to sign in`,
       body: `${conn.label}: reconnect it in Settings so I can keep using it.`,
       urgency: 'high',
-      link: `/settings/apps/${encodeURIComponent(conn.app_id)}?reconnect=${encodeURIComponent(conn.id)}`,
+      link: appSettingsPath(conn.app_id, conn.id),
       tag: signInCardKey(connectionId),
     })
     .catch((err: unknown) => rt.deps.log.warn('sign-in push failed', { err: String(err) }));
