@@ -58,6 +58,85 @@ export function removeCard(list: readonly Card[] | undefined, id: string): Card[
   return (list ?? []).filter((c) => c.id !== id);
 }
 
+// --- snapshot vs live events --------------------------------------------------------------
+
+/** A `card.*` event (or a confirmed local dismiss) as remembered by {@link CardJournal}. */
+export type JournalEntry =
+  | { seq: number; at: number; kind: 'upsert'; card: Card }
+  | { seq: number; at: number; kind: 'remove'; id: string };
+
+/**
+ * A short memory of the live changes applied to the cards cache, so a `GET /home/cards` snapshot
+ * that was built before them cannot undo them when it lands (a reconnect refetch racing
+ * `card.upserted` / `card.removed`). Entries are numbered: a fetch notes {@link seq} when it
+ * starts and replays everything recorded after that over its result ({@link reconcileSnapshot}).
+ *
+ * `dismissing` holds cards the person dismissed whose request is still in flight: they stay off
+ * Home whatever a snapshot or a stray `card.upserted` says, until the server answers.
+ */
+export class CardJournal {
+  seq = 0;
+  private entries: JournalEntry[] = [];
+  readonly dismissing = new Set<string>();
+
+  constructor(
+    private readonly clock: () => number = Date.now,
+    /** Entries older than this are dropped (no snapshot request takes that long). */
+    private readonly keepMs = 120_000,
+    private readonly maxEntries = 500,
+  ) {}
+
+  upsert(card: Card): void {
+    this.push({ seq: ++this.seq, at: this.clock(), kind: 'upsert', card });
+  }
+
+  remove(id: string): void {
+    this.push({ seq: ++this.seq, at: this.clock(), kind: 'remove', id });
+  }
+
+  /** What was recorded after `seq`, oldest first. */
+  since(seq: number): JournalEntry[] {
+    return this.entries.filter((e) => e.seq > seq);
+  }
+
+  /** True when `id` was removed after `seq`. */
+  removedSince(id: string, seq: number): boolean {
+    return this.entries.some((e) => e.seq > seq && e.kind === 'remove' && e.id === id);
+  }
+
+  /** The newest copy of a card upserted after `seq`, if any. */
+  latestSince(id: string, seq: number): Card | null {
+    let best: Card | null = null;
+    for (const e of this.entries) {
+      if (e.seq <= seq || e.kind !== 'upsert' || e.card.id !== id) continue;
+      if (!best || e.card.updated_at >= best.updated_at) best = e.card;
+    }
+    return best;
+  }
+
+  private push(e: JournalEntry): void {
+    const cutoff = e.at - this.keepMs;
+    this.entries = this.entries.filter((x) => x.at >= cutoff);
+    this.entries.push(e);
+    if (this.entries.length > this.maxEntries) this.entries = this.entries.slice(-this.maxEntries);
+  }
+}
+
+/**
+ * Merge a cards snapshot with the live changes recorded since its request started: removals
+ * win over the snapshot, and of two copies of a card the newer one (`updated_at`) is kept. Cards
+ * being dismissed stay out.
+ */
+export function reconcileSnapshot(
+  snapshot: readonly Card[],
+  entries: readonly JournalEntry[],
+  dismissing: ReadonlySet<string> = new Set(),
+): Card[] {
+  let list: Card[] = [...snapshot];
+  for (const e of entries) list = e.kind === 'upsert' ? upsertCard(list, e.card) : removeCard(list, e.id);
+  return dismissing.size > 0 ? list.filter((c) => !dismissing.has(c.id)) : list;
+}
+
 /** Toast-free words for why a focused card went away. */
 export function removalPhrase(reason: CardRemoveReason): string {
   switch (reason) {

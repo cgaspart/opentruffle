@@ -3,7 +3,6 @@ import { forwardRef, useImperativeHandle, useRef, useState } from 'react';
 import { IconButton } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { useAssistantName } from '../../lib/auth';
-import { errorMessage, toast } from '../../lib/toast';
 import { AskCapsule } from '../../shell/BottomBar';
 import { VoiceInput } from '../convo/VoiceInput';
 import { useCardAsk } from './data';
@@ -34,7 +33,6 @@ export const CardAskBar = forwardRef<
         setText('');
         onAsked(res.thread_id);
       },
-      onError: (e) => toast.error('Question not sent', { body: errorMessage(e) }),
     });
   };
 

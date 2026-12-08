@@ -1,6 +1,6 @@
 import { ArrowSquareOut, CheckCircle, Clock, MapPin, MinusCircle, Question, XCircle } from '@phosphor-icons/react';
 import { cx } from '../../../components/ui/cx';
-import { eventCountdown, formatEventTime, hostOf, hueOf, initials } from '../format';
+import { calendarTile, eventCountdown, formatEventTime, hostOf, hueOf, initials, NO_TIME } from '../format';
 import { useNow } from '../hooks';
 import { classifyHref } from '../links';
 import type { CardRendererProps } from './types';
@@ -35,7 +35,7 @@ function Avatar({ a }: { a: Attendee }) {
 /** Calendar event with time, place, what changed and who is coming (H3 event/attendee rows). */
 export function EventCard({ data, focused }: CardRendererProps<'event'>) {
   const now = useNow(30_000);
-  const start = new Date(data.starts_at);
+  const tile = calendarTile(data.starts_at);
   const countdown = eventCountdown(data.starts_at, data.ends_at, now);
   const attendees = data.attendees ?? [];
   const shown = focused ? attendees : attendees.slice(0, PREVIEW_ATTENDEES);
@@ -50,9 +50,9 @@ export function EventCard({ data, focused }: CardRendererProps<'event'>) {
           aria-hidden="true"
         >
           <span className="w-full bg-[var(--rose)] py-0.5 text-center text-[10.5px] font-semibold tracking-[0.06em] text-white uppercase">
-            {new Intl.DateTimeFormat(undefined, { month: 'short' }).format(start)}
+            {tile?.month ?? NO_TIME}
           </span>
-          <span className="py-1 font-serif text-[24px] leading-none text-ink">{start.getDate()}</span>
+          <span className="py-1 font-serif text-[24px] leading-none text-ink">{tile?.day ?? NO_TIME}</span>
         </div>
         <div className="min-w-0 flex-1">
           <p className="font-medium text-[15.5px] leading-snug text-ink">{data.title}</p>

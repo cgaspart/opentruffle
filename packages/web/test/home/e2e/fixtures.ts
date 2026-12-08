@@ -19,6 +19,8 @@ export interface HomeMock {
   announceApprovals(): Promise<void>;
   tick(): Promise<void>;
   fail(on: boolean): Promise<void>;
+  /** Make tool actions answer after `ms`. */
+  delayActions(ms: number): Promise<void>;
   state(): Promise<HomeState>;
   requests(): Promise<{ method: string; path: string; body: unknown }[]>;
   sse(): Promise<number>;
@@ -50,6 +52,7 @@ export const test = base.extend<{ mock: HomeMock; home: (o?: HomeOptions) => Pro
       announceApprovals: async () => void (await post('home/announce-approvals')),
       tick: async () => void (await post('home/tick')),
       fail: async (on) => void (await post('home/fail', { on })),
+      delayActions: async (ms) => void (await post('home/delay', { actionMs: ms })),
       state: async () => post('home/state'),
       requests: async () => (await post('requests')).requests,
       sse: async () => (await post('state')).sse,

@@ -1,9 +1,29 @@
-import { formatClock, sameDay } from '../../lib/time';
+import { formatClock as clockOf, sameDay } from '../../lib/time';
 
-/** Display formatting for Home cards (tables, tiles, trackers, events). */
+/**
+ * Display formatting for Home cards (tables, tiles, trackers, events).
+ *
+ * Card data comes from proactive runs, and the shared `Timestamp` is any non-negative integer, so
+ * a well-typed value can still be outside what `Date` represents (past ±8.64e15 ms). `Intl` throws
+ * a RangeError on those, which would take the card (and, unguarded, all of Home) down: every
+ * time formatter here returns {@link NO_TIME} for such a value instead.
+ */
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
+
+/** Shown in place of a time that cannot be displayed. */
+export const NO_TIME = '—';
+
+/** True when `ts` is a time `Date` and `Intl` can display. */
+export function isValidTime(ts: unknown): ts is number {
+  return typeof ts === 'number' && Number.isFinite(new Date(ts).getTime());
+}
+
+/** "3:05 PM", or {@link NO_TIME}. */
+export function formatClock(ts: number, locale?: string): string {
+  return isValidTime(ts) ? clockOf(ts, locale) : NO_TIME;
+}
 
 export type ColumnFormat = 'text' | 'number' | 'currency' | 'percent' | 'delta' | 'date';
 export type Tone = 'up' | 'down' | 'flat';
@@ -80,6 +100,7 @@ export function toneClass(t: Tone): string {
 }
 
 export function formatShortDate(ts: number, locale?: string): string {
+  if (!isValidTime(ts)) return NO_TIME;
   return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(ts);
 }
 
@@ -98,10 +119,17 @@ function dayLabel(ts: number, now: number, locale?: string): string {
   }).format(ts);
 }
 
+/** Month and day for a calendar tile ("DEC", 8), or null for a time that cannot be shown. */
+export function calendarTile(ts: number, locale?: string): { month: string; day: number } | null {
+  if (!isValidTime(ts)) return null;
+  return { month: new Intl.DateTimeFormat(locale, { month: 'short' }).format(ts), day: new Date(ts).getDate() };
+}
+
 /** "Today 3:00 – 3:45 PM", "Tomorrow 9:00 AM", "Mon, Dec 14 6:00 PM – Tue, Dec 15 9:00 AM". */
 export function formatEventTime(start: number, end: number | undefined, now: number, locale?: string): string {
+  if (!isValidTime(start) || !isValidTime(now)) return NO_TIME;
   const head = `${dayLabel(start, now, locale)} ${formatClock(start, locale)}`;
-  if (end === undefined || end <= start) return head;
+  if (end === undefined || !isValidTime(end) || end <= start) return head;
   if (sameDay(start, end)) return `${head} – ${formatClock(end, locale)}`;
   return `${head} – ${dayLabel(end, now, locale)} ${formatClock(end, locale)}`;
 }
@@ -135,6 +163,7 @@ export interface EtaText {
 }
 
 export function formatEta(eta: number, now: number, locale?: string): EtaText {
+  if (!isValidTime(eta) || !isValidTime(now)) return { big: NO_TIME, small: 'Arrival time unknown', late: false };
   const diff = eta - now;
   const clock = formatClock(eta, locale);
   if (diff <= MINUTE && diff > -2 * MINUTE) return { big: 'Now', small: `Due ${clock}`, late: false };

@@ -5,7 +5,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
-import { errorMessage, toast } from '../../lib/toast';
+import { toast } from '../../lib/toast';
 import { engageCard, useCardAction } from './data';
 import { namedIcon } from './icons';
 import { classifyHref } from './links';
@@ -57,27 +57,21 @@ export function useActionRunner(card: Card): ActionRunner {
         }
         return;
       }
-      mutation.mutate(action.id, {
-        onSuccess: (res) => {
-          o.onResult?.(res.status === 'done');
-          if (res.status === 'done') {
+      // Toasts come from the mutation's own callbacks (data.ts) so they survive an unmount; these
+      // per-call ones only touch this card's local state.
+      mutation.mutate(
+        { action, ...(o.quiet ? { quiet: true } : {}) },
+        {
+          onSuccess: (res) => {
+            o.onResult?.(res.status === 'done');
+            if (res.status !== 'done') return;
             setDoneId(action.id);
             if (timer.current) clearTimeout(timer.current);
             timer.current = setTimeout(() => setDoneId(null), 1800);
-            if (!o.quiet) toast.success(`${action.label}: done`);
-          } else if (res.status === 'approval_required') {
-            toast.info('Waiting for your approval', {
-              body: `${action.label} needs a yes from you before it runs. It is on Home and in Convo.`,
-            });
-          } else {
-            toast.error(`${action.label} did not work`, { body: res.error ?? 'The app returned an error.' });
-          }
+          },
+          onError: () => o.onResult?.(false),
         },
-        onError: (e) => {
-          o.onResult?.(false);
-          toast.error(`${action.label} did not work`, { body: errorMessage(e) });
-        },
-      });
+      );
     },
     [mutation, router],
   );
@@ -88,7 +82,7 @@ export function useActionRunner(card: Card): ActionRunner {
       if (action.type === 'tool' && action.confirm) setConfirming(action);
       else execute(action, o);
     },
-    pendingId: mutation.isPending ? (mutation.variables ?? null) : null,
+    pendingId: mutation.isPending ? (mutation.variables?.action.id ?? null) : null,
     confirming,
     confirm: () => {
       if (!confirming) return;

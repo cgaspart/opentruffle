@@ -5,8 +5,9 @@ import { IconButton } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { formatRelative, formatSeparator } from '../../lib/time';
 import { CardActions, useActionRunner } from './CardActions';
+import { CardBoundary } from './CardBoundary';
 import { CARD_RENDERERS, type CardRendererProps } from './cards';
-import { appLabel } from './format';
+import { appLabel, isValidTime } from './format';
 import { useNow } from './hooks';
 import { AppBadge, namedIcon } from './icons';
 import { isLive, parseCardData, playerControls } from './model';
@@ -35,6 +36,15 @@ function LiveBadge() {
   );
 }
 
+function CardTime({ ts, now }: { ts: number; now: number }) {
+  if (!isValidTime(ts)) return null;
+  return (
+    <time dateTime={new Date(ts).toISOString()} title={formatSeparator(ts, now)}>
+      {formatRelative(ts, now)}
+    </time>
+  );
+}
+
 function InvalidCard({ kind }: { kind: CardKind }) {
   return (
     <p
@@ -48,10 +58,56 @@ function InvalidCard({ kind }: { kind: CardKind }) {
 }
 
 /**
- * The card shell (§5.3 `Card`): app badge, source and time, a live badge while the server keeps
- * polling it, the dismiss button, title and body, then the kind's renderer and the buttons.
+ * What is left of a card whose shell itself failed to render: its title, the invalid notice and,
+ * so it can still be cleared away, the dismiss button.
  */
-export const CardView = memo(function CardView({ card, focused = false, onOpen, onDismiss }: CardViewProps) {
+function BrokenCard({ card, onDismiss }: Pick<CardViewProps, 'card' | 'onDismiss'>) {
+  return (
+    <article
+      data-testid="home-card"
+      data-card-id={card.id}
+      data-kind={card.kind}
+      data-broken="true"
+      className="glass relative flex flex-col gap-2 overflow-hidden rounded-[26px] px-4 py-3.5 text-left"
+    >
+      <div className="flex items-start gap-2">
+        <h3 className="min-w-0 flex-1 font-serif text-[20px] leading-[1.22] tracking-[-0.01em] text-ink">
+          {typeof card.title === 'string' ? card.title : ''}
+        </h3>
+        {onDismiss ? (
+          <IconButton
+            label="Dismiss"
+            size="sm"
+            onClick={() => onDismiss(card)}
+            className="-mr-1.5 size-7"
+            data-testid="card-dismiss"
+          >
+            <X size={14} weight="bold" />
+          </IconButton>
+        ) : null}
+      </div>
+      <InvalidCard kind={card.kind} />
+    </article>
+  );
+}
+
+/**
+ * The card shell (§5.3 `Card`): app badge, source and time, a live badge while the server keeps
+ * polling it, the dismiss button, title and body, then the kind's renderer and the buttons. A
+ * render error stays inside the card (CardBoundary) instead of blanking Home.
+ */
+export const CardView = memo(function CardView(props: CardViewProps) {
+  return (
+    <CardBoundary
+      resetKey={props.card.updated_at}
+      fallback={<BrokenCard card={props.card} onDismiss={props.onDismiss} />}
+    >
+      <CardShell {...props} />
+    </CardBoundary>
+  );
+});
+
+function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) {
   const titleId = useId();
   const parsed = useMemo(() => parseCardData(card), [card]);
   const runner = useActionRunner(card);
@@ -93,10 +149,8 @@ export const CardView = memo(function CardView({ card, focused = false, onOpen, 
         )}
         <p className="min-w-0 flex-1 truncate text-[12.5px] text-ink-3">
           {source ? <span className="font-medium text-ink-2">{source}</span> : null}
-          {source ? ' · ' : null}
-          <time dateTime={new Date(card.updated_at).toISOString()} title={formatSeparator(card.updated_at, now)}>
-            {formatRelative(card.updated_at, now)}
-          </time>
+          {source && isValidTime(card.updated_at) ? ' · ' : null}
+          <CardTime ts={card.updated_at} now={now} />
         </p>
         {live ? <LiveBadge /> : null}
         {onDismiss ? (
@@ -147,7 +201,9 @@ export const CardView = memo(function CardView({ card, focused = false, onOpen, 
       {/* Lifted above the title button's full-card hit area so controls stay clickable. */}
       <div className="relative z-[1] px-4 pt-3 pb-4 empty:hidden">
         {parsed.ok ? (
-          <Renderer card={card} data={parsed.data} runner={runner} focused={focused} />
+          <CardBoundary resetKey={card.updated_at} fallback={<InvalidCard kind={card.kind} />}>
+            <Renderer card={card} data={parsed.data} runner={runner} focused={focused} />
+          </CardBoundary>
         ) : (
           <InvalidCard kind={card.kind} />
         )}
@@ -158,4 +214,4 @@ export const CardView = memo(function CardView({ card, focused = false, onOpen, 
       </div>
     </article>
   );
-});
+}

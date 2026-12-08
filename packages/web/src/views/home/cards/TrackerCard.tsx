@@ -1,7 +1,6 @@
 import { ArrowSquareOut, Check } from '@phosphor-icons/react';
 import { cx } from '../../../components/ui/cx';
-import { formatClock } from '../../../lib/time';
-import { formatEta } from '../format';
+import { formatClock, formatEta } from '../format';
 import { useNow } from '../hooks';
 import { classifyHref } from '../links';
 import { isLive } from '../model';

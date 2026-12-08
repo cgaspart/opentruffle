@@ -33,7 +33,11 @@ export class HomeMockBackend extends MockBackend {
   /** Fixed clock for fixtures (`/__mock/home/reset {now}`), else wall time. */
   homeNow: number | null = null;
   failCards = false;
+  /** How long a tool action takes to answer (`/__mock/home/delay`). */
+  actionDelayMs = 60;
   liveTimer: ReturnType<typeof setInterval> | null = null;
+  /** Delayed server-side effects (a card retired after its action), cancelled by a reset. */
+  readonly pending = new Set<ReturnType<typeof setTimeout>>();
   readonly liveMs: number | undefined;
 
   constructor(opts: HomeMockOptions = {}) {
@@ -65,6 +69,12 @@ export class HomeMockBackend extends MockBackend {
     this.cards.clear();
     this.homeApprovals.clear();
     this.failCards = false;
+    this.actionDelayMs = 60;
+    for (const t of this.pending) clearTimeout(t);
+    this.pending.clear();
+    // The fixture approval keeps its id across resets: a decision persisted by an earlier test
+    // must not be replayed (approval cards recover details from `GET /events?since=0`).
+    this.events = this.events.filter((e) => !e.type.startsWith('approval.'));
     const images = fixtureImages();
     for (const im of Object.values(images)) this.attachments.set(im.meta.id, { meta: im.meta, bytes: im.bytes });
     if (mode === 'seed') {
@@ -82,6 +92,14 @@ export class HomeMockBackend extends MockBackend {
     }
     if (this.liveTimer) clearInterval(this.liveTimer);
     this.liveTimer = this.liveMs ? setInterval(() => this.tick(), this.liveMs) : null;
+  }
+
+  later(fn: () => void, ms: number): void {
+    const t = setTimeout(() => {
+      this.pending.delete(t);
+      fn();
+    }, ms);
+    this.pending.add(t);
   }
 
   upsert(c: Card): void {
@@ -192,7 +210,7 @@ export class HomeMockBackend extends MockBackend {
     if (!a) return this.err(res, 404, 'not_found', 'No such action on this card.');
     if (a.type !== 'tool') return this.err(res, 400, 'not_a_tool', 'Navigate actions are handled by the app.');
     const tool = (a as Extract<CardAction, { type: 'tool' }>).tool;
-    await sleep(60);
+    await sleep(this.actionDelayMs);
     if (/fail/.test(tool)) return this.json(res, 200, { status: 'error', error: 'The app said no.' });
 
     if (tool.startsWith('spotify.main.')) {
@@ -206,11 +224,11 @@ export class HomeMockBackend extends MockBackend {
         Object.assign(d, PLAYLIST[j], { progress_ms: 0, is_playing: true });
       }
       const next: Card = { ...c, data: d, updated_at: Math.max(c.updated_at + 1, this.now()) };
-      setTimeout(() => this.upsert(next), 120);
+      this.later(() => this.upsert(next), 120);
       return this.json(res, 200, { status: 'done', result: { ok: true } });
     }
     if (tool === 'ubereats.main.reorder') {
-      setTimeout(() => this.removeCard(c.id, 'done'), 400);
+      this.later(() => this.removeCard(c.id, 'done'), 400);
       return this.json(res, 200, { status: 'done', result: { order_id: 'UE-4480' } });
     }
     if (tool === 'meeting_join') {
@@ -277,7 +295,7 @@ export class HomeMockBackend extends MockBackend {
     this.emit('approval.decided', { approval: a });
     if (a.card_id) {
       const cardId = a.card_id;
-      setTimeout(() => this.removeCard(cardId, 'done'), 900);
+      this.later(() => this.removeCard(cardId, 'done'), 900);
     }
     this.json(res, 200, { approval: a });
   }
@@ -305,6 +323,9 @@ export class HomeMockBackend extends MockBackend {
         return this.json(res, 200, { ok: true });
       case '/__mock/home/tick':
         return this.json(res, 200, { ok: true, card: this.tick() });
+      case '/__mock/home/delay':
+        this.actionDelayMs = typeof b.actionMs === 'number' ? b.actionMs : 60;
+        return this.json(res, 200, { ok: true });
       case '/__mock/home/fail':
         this.failCards = b.on !== false;
         return this.json(res, 200, { ok: true });

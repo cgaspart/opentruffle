@@ -1,41 +1,58 @@
-import type { Approval } from '@opentruffle/shared';
-import { Check, X } from '@phosphor-icons/react';
-import { skipToken, useQuery } from '@tanstack/react-query';
+import type { Card } from '@opentruffle/shared';
+import { ArrowClockwise, ArrowsOutSimple, Check, X } from '@phosphor-icons/react';
+import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
-import { Button } from '../../../components/ui/Button';
+import { Button, buttonClass } from '../../../components/ui/Button';
 import { cx } from '../../../components/ui/cx';
-import { useDecideApproval } from '../../../lib/convo';
-import { qk } from '../../../lib/query';
-import { errorMessage, toast } from '../../../lib/toast';
+import { Spinner } from '../../../components/ui/Spinner';
 import { argPairs, humanizeTool, toolApp } from '../../convo/format';
+import { useCardApproval, useDecideCardApproval } from '../data';
+import { classifyHref } from '../links';
 import type { CardRendererProps } from './types';
+
+/**
+ * Where to review a request whose details did not load: the card's own Convo button when it has
+ * one (`/convo?node=<approval node>`, shared/cards.ts), else the card's thread.
+ */
+export function approvalReview(
+  card: Pick<Card, 'actions' | 'thread_id'>,
+): { label: string; threadId: number | null } | null {
+  for (const a of card.actions) {
+    if (a.type !== 'navigate') continue;
+    const t = classifyHref(a.href);
+    if (t.kind === 'route' && (t.path === '/convo' || t.path.startsWith('/convo/')))
+      return { label: a.label, threadId: null };
+  }
+  return card.thread_id !== null ? { label: 'Review in Convo', threadId: card.thread_id } : null;
+}
 
 /**
  * A proactive write waiting for a yes (H8: proactive writes default to an approval card).
  *
  * The approval's details (tool, arguments, reason) arrive only with `approval.created` /
- * `approval.decided` events: the contract has no `GET /approvals/:id`. As in Convo, Approve is
- * offered only when those details are on screen; otherwise the card explains and offers Reject
- * (always safe) plus its own buttons (typically a link to the approval in Convo).
+ * `approval.decided` events: the contract has no `GET /approvals/:id` (a reported contract gap).
+ * When they are not cached the card replays the persisted approval events once to recover them
+ * (approvalReplay.ts). As in Convo, Approve is offered only when the details are on screen;
+ * otherwise the card says so, offers to look again, a way to review it in Convo, and Reject
+ * (always safe).
  */
-export function ApprovalCard({ data }: CardRendererProps<'approval'>) {
+export function ApprovalCard({ card, data }: CardRendererProps<'approval'>) {
   const id = data.approval_id;
-  const { data: approval } = useQuery<Approval>({ queryKey: qk.approval(id), queryFn: skipToken });
-  const decide = useDecideApproval();
+  const { approval, recovering, retry } = useCardApproval(id);
+  const decide = useDecideCardApproval();
   const [rejecting, setRejecting] = useState(false);
   const [note, setNote] = useState('');
   const state = approval?.state ?? 'pending';
   const pairs = approval ? argPairs(approval.args, 6) : [];
   const app = approval ? toolApp(approval.tool) : null;
 
+  const review = approval ? null : approvalReview(card);
+
   const submit = (decision: 'approve' | 'reject') =>
-    decide.mutate(
-      { id, decision, ...(decision === 'reject' && note.trim() ? { note: note.trim() } : {}) },
-      { onError: (e) => toast.error('Decision not saved', { body: errorMessage(e) }) },
-    );
+    decide.mutate({ id, decision, ...(decision === 'reject' && note.trim() ? { note: note.trim() } : {}) });
 
   return (
-    <div data-testid="approval-card" data-state={state} data-blind={!approval}>
+    <div data-testid="approval-card" data-state={state} data-blind={!approval && !recovering}>
       {approval ? (
         <>
           <p className="text-[14px] font-medium text-ink">
@@ -57,14 +74,53 @@ export function ApprovalCard({ data }: CardRendererProps<'approval'>) {
             <p className="mt-1.5 text-[12px] text-ink-3">Reviewer: {approval.reviewer_verdict.reason}</p>
           ) : null}
         </>
-      ) : (
+      ) : recovering ? (
         <p
+          className="flex items-center gap-2 rounded-[16px] bg-accent-soft/60 px-3 py-2.5 text-[13px] text-ink-2"
+          role="status"
+          data-testid="approval-card-loading"
+        >
+          <Spinner size={14} /> Loading the details of this request…
+        </p>
+      ) : (
+        <div
           className="rounded-[16px] bg-accent-soft/60 px-3 py-2.5 text-[13px] text-ink-2"
           data-testid="approval-card-blind"
         >
-          The details of this request (what it would run, and with which arguments) did not load, so it cannot be
-          approved from here. Reject it, or reopen the app while connected to see the full request.
-        </p>
+          <p>
+            The details of this request (what it would run, and with which arguments) did not load, so it cannot be
+            approved from here.{' '}
+            {review && review.threadId === null
+              ? `Use “${review.label}” to see it in context, look again, or reject it.`
+              : 'Look again, or reject it.'}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            <Button
+              size="sm"
+              variant="quiet"
+              className="shadow-none"
+              onClick={(e) => {
+                e.stopPropagation();
+                retry();
+              }}
+              icon={<ArrowClockwise size={13} weight="bold" />}
+              data-testid="approval-card-retry"
+            >
+              Look again
+            </Button>
+            {review && review.threadId !== null ? (
+              <Link
+                to="/convo/$threadId"
+                params={{ threadId: String(review.threadId) }}
+                className={buttonClass('quiet', 'sm', 'shadow-none')}
+                onClick={(e) => e.stopPropagation()}
+                data-testid="approval-card-review"
+              >
+                <ArrowsOutSimple size={13} weight="bold" /> {review.label}
+              </Link>
+            ) : null}
+          </div>
+        </div>
       )}
 
       {state === 'pending' ? (

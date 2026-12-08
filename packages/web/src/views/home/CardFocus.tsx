@@ -17,6 +17,41 @@ const FOCUSABLE =
 const STICK_PX = 140;
 
 /**
+ * Return focus after the focus layer closes. The element that opened it is usually the card's
+ * title button, which the canvas swapped for a placeholder while the card was lifted out, so it
+ * is gone: focus the card's button again by id once the canvas shows the card. Focus the person
+ * moved elsewhere in the meantime is left alone.
+ */
+function restoreFocus(cardId: string, prev: HTMLElement | null, dialogEl: HTMLElement | null): void {
+  const stray = () => {
+    const a = document.activeElement;
+    return !a || a === document.body || (dialogEl?.contains(a) ?? false) || !a.isConnected;
+  };
+  const attempt = (): boolean => {
+    if (!stray()) return true;
+    // `prev` is often <body>: the canvas removed the opener in the same commit that mounted this.
+    if (prev?.isConnected && prev !== document.body && !dialogEl?.contains(prev)) {
+      prev.focus({ preventScroll: true });
+      return true;
+    }
+    const target = document.querySelector<HTMLElement>(
+      `[data-testid="card-canvas"] [data-card-id="${CSS.escape(cardId)}"] [data-testid="card-open"]`,
+    );
+    if (!target) return false;
+    target.focus({ preventScroll: true });
+    return true;
+  };
+  if (attempt()) return;
+  // The canvas may re-render the card a frame later (its exit and layout animations).
+  let tries = 0;
+  const again = () => {
+    if (attempt() || ++tries >= 10) return;
+    requestAnimationFrame(again);
+  };
+  requestAnimationFrame(again);
+}
+
+/**
  * A focused card (§5.3): lifted out of the canvas (a shared-layout animation from its spot),
  * enlarged, with its Ask bar at the bottom and the card's mini-thread streaming below it.
  * Escape, the close button or a click on the veil put it back.
@@ -49,8 +84,10 @@ export function CardFocus({
   }, [card.thread_id]);
 
   // Focus the Ask bar on open, trap Tab inside, Escape closes, focus returns on close.
+  const cardId = card.id;
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null;
+    const dialogEl = dialog.current;
     const t = setTimeout(() => askRef.current?.focus(), 60);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -80,9 +117,9 @@ export function CardFocus({
       clearTimeout(t);
       document.removeEventListener('keydown', onKey);
       document.body.style.overflow = overflow;
-      prev?.focus?.({ preventScroll: true });
+      restoreFocus(cardId, prev, dialogEl);
     };
-  }, []);
+  }, [cardId]);
 
   // Keep the newest streamed text in view while the person has not scrolled away from it.
   useLayoutEffect(() => {
