@@ -1,6 +1,11 @@
 import { JOB_TYPES, THREAD_IDS } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
-import { ContextValidationError, MAX_TRIAGE_ATTEMPTS, TRIAGE_BATCH_SIZE } from '../src/index.js';
+import {
+  CONTENT_DEDUPE_WINDOW_MS,
+  ContextValidationError,
+  MAX_TRIAGE_ATTEMPTS,
+  TRIAGE_BATCH_SIZE,
+} from '../src/index.js';
 import { type ChatCall, type Harness, harness, jobsOf, MIN, T0 } from './helpers.js';
 
 /** Items of a triage user prompt: id + content. */
@@ -76,6 +81,29 @@ describe('ingest', () => {
     expect(h.p.ingest.ingest({ app_id: 'rss', content: 'same', priority: 'high' }).op).toBe('updated');
     expect(() => h.p.ingest.ingest({ app_id: 'rss', content: '   ' })).toThrow(ContextValidationError);
     expect(() => h.p.ingest.ingest({ app_id: 'rss' } as never)).toThrow(ContextValidationError);
+  });
+
+  it('content dedupe without an external id is bounded in time', () => {
+    const h = harness();
+    const door = { app_id: 'homeassistant', connection_id: 'ha', content: 'Front door left open' };
+    const first = h.p.ingest.ingest(door);
+    expect(first.op).toBe('created');
+    // A re-sent cycle shortly after collapses into the same item.
+    h.clock.advance(30 * MIN);
+    expect(h.p.ingest.ingest(door)).toMatchObject({ op: 'unchanged', item: { id: first.item.id } });
+    // The same message the next day is a new occurrence and is triaged again.
+    h.clock.advance(CONTENT_DEDUPE_WINDOW_MS);
+    const later = h.p.ingest.ingest(door);
+    expect(later.op).toBe('created');
+    expect(later.item.id).not.toBe(first.item.id);
+    expect(later.item.triage).toBe('pending');
+
+    // With occurred_at, the same event re-sent is one item and a new occurrence is another.
+    const rent = { app_id: 'bank', content: 'Rent due tomorrow', occurred_at: T0 };
+    const r1 = h.p.ingest.ingest(rent);
+    h.clock.advance(3 * CONTENT_DEDUPE_WINDOW_MS);
+    expect(h.p.ingest.ingest(rent)).toMatchObject({ op: 'unchanged', item: { id: r1.item.id } });
+    expect(h.p.ingest.ingest({ ...rent, occurred_at: T0 + 30 * 24 * 60 * MIN }).op).toBe('created');
   });
 });
 

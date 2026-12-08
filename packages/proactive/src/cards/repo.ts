@@ -11,6 +11,7 @@ import {
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { insightsText, type ProactiveContext } from '../context.js';
+import { indexedTool, isReadOnlyTool } from '../tool-index.js';
 import { DAY, parseJson } from '../util.js';
 import { type EngagementStats, MAX_ACTIVE_CARDS, type ScoreBreakdown, scoreCard } from './score.js';
 
@@ -20,9 +21,14 @@ import { type EngagementStats, MAX_ACTIVE_CARDS, type ScoreBreakdown, scoreCard 
  * `card.removed`.
  *
  * Dedupe semantics: one row per `dedupe_key` forever. Upserting an existing key updates the card
- * in place (source items are merged). A card the user dismissed, or one marked done, stays that
- * way: its content is refreshed silently and it does not come back. An expired card comes back
- * when the new draft is not itself already expired.
+ * in place (source items are merged). A card that was removed (`done`) or expired comes back on a
+ * fresh upsert (a producer that removed `app-auth:<conn>` on reconnect posts it again on the next
+ * auth failure). A card the user dismissed comes back only when its content materially changes
+ * (title, data or expiry differ: a rescheduled meeting, a newer app update); re-sending the same
+ * content refreshes it silently. A draft that is itself already expired never brings a card back.
+ *
+ * Live cards only poll read-only tools: a `live.tool` that the tool index marks as writing is
+ * rejected, so a Bulletin run cannot turn a card into an unattended write loop (§4.3, H8).
  */
 
 export class CardNotFoundError extends Error {
@@ -67,6 +73,22 @@ const COLS =
 
 const ActionsArray = z.array(CardAction);
 const URGENCY_ORDER: Urgency[] = ['low', 'normal', 'high', 'urgent'];
+
+/** Stable JSON (sorted keys) for content comparisons. */
+function stableJson(v: unknown): string {
+  return JSON.stringify(v, (_k, x: unknown) =>
+    x && typeof x === 'object' && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)))
+      : x,
+  );
+}
+
+/** Whether an upsert carries new content compared with the stored card (revives a dismissed card). */
+function materiallyChanged(prev: Card, next: Pick<Card, 'title' | 'data' | 'expires_at'>): boolean {
+  return (
+    prev.title !== next.title || prev.expires_at !== next.expires_at || stableJson(prev.data) !== stableJson(next.data)
+  );
+}
 /** Engagement statistics look back this far (cards created since). */
 export const STATS_WINDOW_MS = 30 * DAY;
 
@@ -258,6 +280,15 @@ export function createCardRepo(ctx: ProactiveContext): CardRepo {
       const r = CardDraft.safeParse(input);
       if (!r.success) throw new CardValidationError(`invalid card: ${z.prettifyError(r.error)}`, r.error.issues);
       const d: CardDraftParsed = r.data;
+      if (d.live) {
+        // Background polls run unattended: only tools known to be read-only may be polled.
+        const t = indexedTool(db, d.live.tool);
+        if (t && !isReadOnlyTool(t)) {
+          throw new CardValidationError(`invalid card: live.tool ${d.live.tool} is not a read-only tool`, [
+            { path: ['live', 'tool'], message: 'live cards can only poll read-only tools' },
+          ]);
+        }
+      }
       const now = clock.now();
       const existing = byDedupeKey(d.dedupe_key);
       const expired = d.expires_at !== null && d.expires_at !== undefined && d.expires_at <= now;
@@ -265,9 +296,18 @@ export function createCardRepo(ctx: ProactiveContext): CardRepo {
       const urgency = o.urgency ?? (existing ? storedUrgency(existing.id) : null);
       let card: Card;
       if (existing) {
+        const expiresAt = d.expires_at === undefined ? existing.expires_at : d.expires_at;
         let state: CardState = existing.state;
-        if (state === 'expired' && !expired) state = 'active';
-        else if (state === 'active' && expired) state = 'expired';
+        if (expiresAt !== null && expiresAt <= now) {
+          if (state === 'active') state = 'expired';
+        } else if (state === 'expired' || state === 'done') {
+          state = 'active';
+        } else if (
+          state === 'dismissed' &&
+          materiallyChanged(existing, { title: d.title, data, expires_at: expiresAt })
+        ) {
+          state = 'active';
+        }
         const sources = [...new Set([...existing.source_context_ids, ...d.source_context_ids])];
         card = {
           ...existing,
@@ -284,7 +324,7 @@ export function createCardRepo(ctx: ProactiveContext): CardRepo {
           source_context_ids: sources,
           state,
           updated_at: now,
-          expires_at: d.expires_at === undefined ? existing.expires_at : d.expires_at,
+          expires_at: expiresAt,
         };
         db.prepare(
           `UPDATE cards SET kind = ?, app_id = ?, connection_id = ?, title = ?, body = ?, data = ?, actions = ?,

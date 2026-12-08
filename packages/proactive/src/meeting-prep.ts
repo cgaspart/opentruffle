@@ -1,6 +1,6 @@
 import type { JobCtx } from '@opentruffle/shared';
 import { z } from 'zod';
-import type { CalendarEvent, EventsSource } from './calendar.js';
+import { type CalendarEvent, type EventsSource, safeHttpUrl } from './calendar.js';
 import type { CardRepo } from './cards/repo.js';
 import { completeJson, type ProactiveContext, stateGet, stateSet, userTimeZone } from './context.js';
 import { errorMessage, HOUR, localHHMM, MINUTE, truncate } from './util.js';
@@ -8,9 +8,8 @@ import { errorMessage, HOUR, localHHMM, MINUTE, truncate } from './util.js';
 /**
  * Meeting prep (§4.8 system automation): every few minutes, calendar events with attendees that
  * start within LEAD_MS get a briefing card (kind `event`) with what memory knows about the
- * attendees and topic, plus a "Join to take notes" action (opens the PWA meeting recorder,
- * `POST /meetings` with the calendar event id). Each event is prepared once (re-prepared if it
- * was rescheduled), and the user gets a push notification.
+ * attendees and topic, plus a "Join to take notes" action (see joinHref). Each event is prepared
+ * once (re-prepared if it was rescheduled), and the user gets a push notification.
  */
 
 /** T−15 min, plus the check interval so an event is never missed between two checks. */
@@ -39,13 +38,23 @@ export interface MeetingPrep {
   prepare(ev: CalendarEvent, o?: { signal?: AbortSignal }): Promise<string>;
 }
 
+/**
+ * The "Join to take notes" link: the Home route (which the PWA serves) with a `meeting=start`
+ * request carrying the MeetingCreate fields (`mode`, `title`, `calendar_event_id`) for the
+ * client to start its recorder with (`POST /meetings`). Contract gap: no shared contract defines
+ * a navigate href that starts a meeting; this convention needs the PWA (chunks 13a/13b) to handle
+ * it, and belongs in the CardAction href conventions of shared/cards.ts.
+ */
+export const MEETING_START_PATH = '/';
+
 export function joinHref(ev: CalendarEvent): string {
   const q = new URLSearchParams({
-    calendar_event_id: ev.key,
+    meeting: 'start',
+    mode: safeHttpUrl(ev.url) ? 'online' : 'in_person',
     title: ev.title,
-    mode: ev.url ? 'online' : 'in_person',
+    calendar_event_id: ev.key,
   });
-  return `/meetings/new?${q.toString()}`;
+  return `${MEETING_START_PATH}?${q.toString()}`;
 }
 
 export function createMeetingPrep(ctx: ProactiveContext, cards: CardRepo, events: EventsSource): MeetingPrep {
@@ -65,6 +74,8 @@ export function createMeetingPrep(ctx: ProactiveContext, cards: CardRepo, events
   };
 
   const prepare = async (ev: CalendarEvent, o: { signal?: AbortSignal } = {}): Promise<string> => {
+    // Event URLs are untrusted (invites from anyone): only http(s) links become card links.
+    const url = safeHttpUrl(ev.url);
     const zone = userTimeZone(ctx);
     const notes = await related(ev, o.signal);
     const when = `${localHHMM(ev.starts_at, zone)}${ev.ends_at ? `–${localHHMM(ev.ends_at, zone)}` : ''}`;
@@ -106,7 +117,7 @@ export function createMeetingPrep(ctx: ProactiveContext, cards: CardRepo, events
           starts_at: ev.starts_at,
           ...(ev.ends_at !== undefined ? { ends_at: ev.ends_at } : {}),
           ...(ev.location ? { location: ev.location } : {}),
-          ...(ev.url ? { url: ev.url } : {}),
+          ...(url ? { url } : {}),
           ...(ev.attendees?.length ? { attendees: ev.attendees } : {}),
         },
         actions: [
@@ -118,7 +129,7 @@ export function createMeetingPrep(ctx: ProactiveContext, cards: CardRepo, events
             icon: 'microphone',
             href: joinHref(ev),
           },
-          ...(ev.url ? [{ type: 'navigate' as const, id: 'open', label: 'Open meeting link', href: ev.url }] : []),
+          ...(url ? [{ type: 'navigate' as const, id: 'open', label: 'Open meeting link', href: url }] : []),
         ],
         priority: 85,
         dedupe_key: meetingCardKey(ev.key),

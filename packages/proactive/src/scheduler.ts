@@ -146,8 +146,11 @@ interface Dispatched {
 
 const automationThreadKey = (id: string) => `schedule_thread:${id}`;
 
-/** Validate a spec beyond its zod shape (cron syntax, interval floor). */
-export function checkSpec(spec: ScheduleSpec): void {
+/**
+ * Validate a spec beyond its zod shape (cron syntax, interval floor, at least one future tick).
+ * Pass `at` (the current instant and user timezone) to check that a recurring spec fires again.
+ */
+export function checkSpec(spec: ScheduleSpec, at?: { now: number; tz: string }): void {
   if (spec.kind === 'interval' && durationMs(spec.every) < MIN_INTERVAL_MS) {
     throw new ScheduleValidationError(`interval must be at least ${MIN_INTERVAL_MS / 1000}s`);
   }
@@ -163,6 +166,9 @@ export function checkSpec(spec: ScheduleSpec): void {
     const allowed = spec.allowed_days ?? ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
     if (allowed.every((d) => spec.forbidden_days?.includes(d))) {
       throw new ScheduleValidationError('the schedule has no allowed day');
+    }
+    if (at && nextTick(spec, at.now, at.tz) === null) {
+      throw new ScheduleValidationError('the schedule never fires');
     }
   }
 }
@@ -233,6 +239,14 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
   const writeNext = (id: string, next: number | null) =>
     db.prepare('UPDATE schedules SET next_run_at = ? WHERE id = ?').run(next, id);
 
+  /** An enabled recurring schedule must always have a next run; say so loudly when it does not. */
+  const warnIfStuck = (s: Schedule, next: number | null) => {
+    if (next !== null || !s.enabled) return;
+    if (s.spec.kind === 'interval' || s.spec.kind === 'times' || s.spec.kind === 'cron') {
+      log.warn('enabled recurring schedule has no next run; it will not fire', { schedule: s.id, spec: s.spec });
+    }
+  };
+
   const disarm = (id: string) => {
     timers.get(id)?.();
     timers.delete(id);
@@ -262,6 +276,7 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
     const now = clock.now();
     const next = computeNext(s, now, anchor);
     backlog.delete(id);
+    warnIfStuck(s, next);
     if (
       anchor === undefined &&
       next !== null &&
@@ -502,6 +517,7 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
     db.prepare('UPDATE schedules SET last_run_at = ? WHERE id = ?').run(now, id);
     const fired: Schedule = { ...s, last_run_at: now };
     const next = computeNext(fired, now, now);
+    warnIfStuck(fired, next);
     writeNext(id, next);
     arm({ ...fired, next_run_at: next });
     if (inFlight.has(id)) {
@@ -537,7 +553,7 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
   const parseCreate = (input: unknown): z.infer<typeof ScheduleCreate> => {
     const r = ScheduleCreate.safeParse(input);
     if (!r.success) throw new ScheduleValidationError(`invalid schedule: ${z.prettifyError(r.error)}`);
-    checkSpec(r.data.spec);
+    checkSpec(r.data.spec, { now: clock.now(), tz: tz() });
     return r.data;
   };
 

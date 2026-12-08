@@ -1,6 +1,7 @@
+import { openDb } from '@opentruffle/db';
 import { BULLETIN_ONLY_TOOLS, OtConfig, type Schedule } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
-import { http, tools } from '../src/index.js';
+import { http, ProactiveNotCreatedError, tools } from '../src/index.js';
 import { type Harness, HOUR, harness, T0 } from './helpers.js';
 
 const depsOf = (h: Harness) => ({
@@ -118,11 +119,37 @@ describe('proactive tools', () => {
     expect(h.p.cards.byDedupeKey('order:1')!.state).toBe('done');
   });
 
-  it('tools() builds a provider without listeners or registrations', () => {
-    const h = harness({ automations: false, registerTools: false });
+  it('tools() and http() share the module createProactive built', async () => {
+    const h = harness({ automations: false, registerTools: false, startScheduler: true });
     expect(h.agent.providers).toHaveLength(0);
-    const p = tools(depsOf(h));
-    expect(p).toBe(h.p.toolProvider);
+    expect(tools(depsOf(h))).toBe(h.p.toolProvider);
+    // Without `proactive`, the module built on the same database is used (its running scheduler).
+    const { proactive: _p, ...bare } = depsOf(h);
+    expect(tools(bare)).toBe(h.p.toolProvider);
+    const app = http(bare);
+    const res = await app.request('/schedules', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Ping',
+        spec: { kind: 'interval', every: '1h' },
+        action: { type: 'job', job: 't.x' },
+      }),
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(res.status).toBe(201);
+    const { id } = (await res.json()) as Schedule;
+    await h.clock.advanceAsync(HOUR);
+    expect(h.jobs.list({ type: 't.x' })).toHaveLength(1);
+    expect(h.p.scheduler.get(id)!.last_run_at).toBe(T0 + HOUR);
+  });
+
+  it('http() and tools() refuse to build a second, unstarted module', () => {
+    const h = harness({ automations: false });
+    const { proactive: _p, ...bare } = depsOf(h);
+    // A database createProactive never saw.
+    const fresh = { ...bare, db: openDb() };
+    expect(() => http(fresh)).toThrow(ProactiveNotCreatedError);
+    expect(() => tools(fresh)).toThrow(/createProactive/);
   });
 });
 

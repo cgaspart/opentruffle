@@ -23,7 +23,7 @@ import type { Hono } from 'hono';
 import { type Automations, createAutomations, PROACTIVE_JOB_TYPES } from './automations.js';
 import { type Briefing, createBriefing } from './briefing.js';
 import { type Bulletin, createBulletin } from './bulletin.js';
-import { contextItemEvents, type EventsSource } from './calendar.js';
+import { defaultEvents, type EventsSource } from './calendar.js';
 import { type Curation, createCuration } from './cards/curate.js';
 import { type CardInteractions, createCardInteractions } from './cards/interact.js';
 import { createLivePoller, type LivePoller } from './cards/live.js';
@@ -56,6 +56,7 @@ export * from './prompts.js';
 export * from './reminders.js';
 export * from './schedule-time.js';
 export * from './scheduler.js';
+export * from './tool-index.js';
 export * from './tools.js';
 export * from './triage.js';
 
@@ -84,7 +85,7 @@ export interface ProactiveOptions {
   registerTools?: boolean;
   /** Create/sync the system automation schedules (default true). */
   automations?: boolean;
-  /** Calendar events for the briefing and meeting prep (default: parsed from context items). */
+  /** Calendar events for the briefing and meeting prep (default: connected calendars' list_events tools, plus JSON events in context items). */
   events?: EventsSource;
   /** Id generator (default: ULIDs on the injected clock). */
   newId?: () => string;
@@ -117,7 +118,7 @@ export interface ProactiveModule extends ProactiveApi {
   stop(): void;
 }
 
-function buildModule(deps: ProactiveModuleDeps, o: { listen: boolean }): ProactiveModule {
+function buildModule(deps: ProactiveModuleDeps): ProactiveModule {
   const log = deps.log.child({ pkg: 'proactive' });
   const ctx: ProactiveContext = {
     db: deps.db,
@@ -142,7 +143,7 @@ function buildModule(deps: ProactiveModuleDeps, o: { listen: boolean }): Proacti
   const interactions = createCardInteractions(ctx, cards);
   const live = createLivePoller(ctx, cards);
   const curation = createCuration(ctx, cards);
-  const events = deps.events ?? contextItemEvents(ctx);
+  const events = deps.events ?? defaultEvents(ctx);
   const briefing = createBriefing(ctx, cards, events);
   const meetingPrep = createMeetingPrep(ctx, cards, events);
   const onboarding = createOnboardingResearch(ctx, cards, ingest);
@@ -155,7 +156,7 @@ function buildModule(deps: ProactiveModuleDeps, o: { listen: boolean }): Proacti
 
   // Listeners live while the module is in use (approval cards, onboarding, settings sync).
   const listen = () => {
-    if (!o.listen || unsubs.length > 0) return;
+    if (unsubs.length > 0) return;
     unsubs.push(interactions.watchApprovals(), onboarding.watch());
     if (deps.automations !== false) {
       automations.ensure();
@@ -211,9 +212,20 @@ function buildModule(deps: ProactiveModuleDeps, o: { listen: boolean }): Proacti
   return module;
 }
 
+/**
+ * The module createProactive built for each database, so `http(deps)` and `tools(deps)` share its
+ * scheduler, card repo and live poller instead of building a second, never-started copy.
+ */
+const modules = new WeakMap<ProactiveModuleDeps['db'], ProactiveModule>();
+
+export class ProactiveNotCreatedError extends Error {
+  override name = 'ProactiveNotCreatedError';
+}
+
 /** Build the proactive module, register its jobs and tools. Call `start()` (or `scheduler.start()`). */
 export const createProactive = ((deps: ProactiveModuleDeps): ProactiveModule => {
-  const m = buildModule(deps, { listen: true });
+  const m = buildModule(deps);
+  modules.set(deps.db, m);
   if (deps.registerJobs !== false) {
     const { jobs } = deps;
     jobs.register(JOB_TYPES.triage, (p, j) => m.triage.job(p, j), { concurrency: 1 });
@@ -227,14 +239,32 @@ export const createProactive = ((deps: ProactiveModuleDeps): ProactiveModule => 
   return m;
 }) satisfies CreateProactive;
 
-/** Home and schedule routes (§3.4). Pass the module built by createProactive to share it. */
-export function http(deps: ProactiveModuleDeps & { proactive?: ProactiveModule }): Hono {
-  return (deps.proactive ?? buildModule({ ...deps, automations: false }, { listen: false })).routes();
+/**
+ * The running module for these deps: `deps.proactive`, else the one createProactive built on the
+ * same database. Throws when there is none: a separate module would have its own scheduler that
+ * nothing starts, so schedules created through it would silently never fire.
+ */
+function moduleFor(
+  deps: { db: ProactiveModuleDeps['db']; proactive?: ProactiveModule },
+  what: string,
+): ProactiveModule {
+  const m = deps.proactive ?? modules.get(deps.db);
+  if (!m) {
+    throw new ProactiveNotCreatedError(
+      `proactive ${what}: call createProactive(deps) first (or pass deps.proactive) so they share its scheduler`,
+    );
+  }
+  return m;
 }
 
-/** Proactive tools (§4.2). Pass the module built by createProactive to share it. */
+/** Home and schedule routes (§3.4), served by the module createProactive built. */
+export function http(deps: ProactiveModuleDeps & { proactive?: ProactiveModule }): Hono {
+  return moduleFor(deps, 'http').routes();
+}
+
+/** Proactive tools (§4.2), from the module createProactive built. */
 export function tools(deps: ProactiveModuleDeps & { proactive?: ProactiveModule }): ToolProvider {
-  return (deps.proactive ?? buildModule({ ...deps, automations: false }, { listen: false })).toolProvider;
+  return moduleFor(deps, 'tools').toolProvider;
 }
 
 export type { Scheduler };

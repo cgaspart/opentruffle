@@ -298,6 +298,9 @@ describe('scheduler (fake clock)', () => {
     const bad = (spec: unknown) => () =>
       h.p.scheduler.create({ name: 'bad', spec: spec as never, action: { type: 'job', job: 'j' } });
     expect(bad({ kind: 'cron', expr: 'nope' })).toThrow(ScheduleValidationError);
+    expect(bad({ kind: 'cron', expr: '* * * * * *' })).toThrow(ScheduleValidationError);
+    // A valid cron that never falls on an allowed day never fires.
+    expect(bad({ kind: 'cron', expr: '0 9 * * 1', allowed_days: ['tue'] })).toThrow(/never fires/);
     expect(bad({ kind: 'interval', every: '5s' })).toThrow(ScheduleValidationError);
     expect(bad({ kind: 'times', run_times: ['25:00'] })).toThrow(ScheduleValidationError);
     expect(bad({ kind: 'times', run_times: ['09:00'], allowed_days: ['mon'], forbidden_days: ['mon'] })).toThrow(

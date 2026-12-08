@@ -12,7 +12,7 @@ import {
   MAX_LIVE_ERRORS,
   urgencyDecay,
 } from '../src/index.js';
-import { eventsOf, HOUR, harness, MIN, settle, T0 } from './helpers.js';
+import { DAY, eventsOf, HOUR, harness, MIN, settle, T0 } from './helpers.js';
 
 const text = (key: string, o: Partial<CardDraft> = {}): CardDraft =>
   ({ kind: 'text', title: `Card ${key}`, data: { markdown: key }, dedupe_key: key, ...o }) as CardDraft;
@@ -30,12 +30,65 @@ describe('card repo', () => {
 
   it('a dismissed card stays dismissed when the same thing comes back', () => {
     const h = harness();
-    const a = h.p.cards.upsert(text('k'));
+    const a = h.p.cards.upsert(text('k', { body: 'b1', priority: 40 }));
     h.p.cards.dismiss(a.id);
     expect(eventsOf(h, 'card.removed').at(-1)!.payload).toEqual({ id: a.id, reason: 'dismissed' });
-    const again = h.p.cards.upsert(text('k', { title: 'Again' }));
+    // Same title, data and expiry (a body or priority tweak is not new content).
+    const again = h.p.cards.upsert(text('k', { body: 'b2', priority: 60 }));
     expect(again.state).toBe('dismissed');
+    expect(again.body).toBe('b2');
     expect(h.p.cards.active()).toHaveLength(0);
+  });
+
+  it('a dismissed card comes back when its content materially changes', () => {
+    const h = harness();
+    const a = h.p.cards.upsert(text('app-update:spotify', { data: { markdown: 'v1.2' } }));
+    h.p.cards.dismiss(a.id);
+    // A newer update (different data) is shown again.
+    const b = h.p.cards.upsert(text('app-update:spotify', { data: { markdown: 'v1.3' } }));
+    expect(b).toMatchObject({ id: a.id, state: 'active' });
+    expect(eventsOf(h, 'card.upserted').at(-1)!.payload.card.id).toBe(a.id);
+    // A rescheduled meeting (different expiry) and a new title also count.
+    h.p.cards.dismiss(a.id);
+    expect(
+      h.p.cards.upsert(text('app-update:spotify', { data: { markdown: 'v1.3' }, expires_at: T0 + DAY })).state,
+    ).toBe('active');
+    h.p.cards.dismiss(a.id);
+    expect(
+      h.p.cards.upsert(text('app-update:spotify', { title: 'New', data: { markdown: 'v1.3' }, expires_at: T0 + DAY }))
+        .state,
+    ).toBe('active');
+  });
+
+  it('a removed (done) card comes back on the next upsert of its key', () => {
+    const h = harness();
+    const a = h.p.cards.upsert(text('app-auth:c1'));
+    h.p.cards.remove(a.id); // reconnected
+    expect(h.p.cards.get(a.id)!.state).toBe('done');
+    // Auth fails again: the same key is posted again and must show.
+    const b = h.p.cards.upsert(text('app-auth:c1'));
+    expect(b).toMatchObject({ id: a.id, state: 'active' });
+    expect(h.p.cards.active().map((c) => c.id)).toEqual([a.id]);
+    // But an already-expired draft does not bring it back.
+    h.p.cards.remove(a.id);
+    expect(h.p.cards.upsert(text('app-auth:c1', { expires_at: T0 - 1 })).state).toBe('done');
+  });
+
+  it('rejects live cards that poll a write tool', () => {
+    const h = harness();
+    const index = h.db.prepare(
+      `INSERT INTO tool_index(qualified_name, app_id, connection_id, name, description, input_schema, annotations, updated_at)
+       VALUES (?, 'gmail', 'c1', ?, 'x', '{}', ?, 0)`,
+    );
+    index.run('gmail.c1.send_email', 'send_email', '{"readOnlyHint":false}');
+    index.run('gmail.c1.sneaky_send', 'sneaky_send', '{"readOnlyHint":true}');
+    index.run('gmail.c1.unread_count', 'unread_count', '{"readOnlyHint":true}');
+    const live = (tool: string) =>
+      text(tool, { live: { tool, args: { to: 'x@example.com' }, every: '10s' } } as Partial<CardDraft>);
+    expect(() => h.p.cards.upsert(live('gmail.c1.send_email'))).toThrow(CardValidationError);
+    // Always-write names (send, pay, delete …) count as writes whatever the annotations say.
+    expect(() => h.p.cards.upsert(live('gmail.c1.sneaky_send'))).toThrow(/read-only/);
+    expect(h.p.cards.upsert(live('gmail.c1.unread_count')).live!.tool).toBe('gmail.c1.unread_count');
   });
 
   it('expires cards at expires_at and revives them on a fresh upsert', () => {
@@ -171,8 +224,10 @@ describe('live cards', () => {
     expect(h.agent.toolCalls[0]).toMatchObject({
       name: 'uber.c1.ride_status',
       args: { ride: 'r1' },
-      ctx: { trigger: 'card', cardId: c.id },
+      ctx: { trigger: 'proactive', runId: `live:${c.id}` },
     });
+    // Background polls never carry the card id (no approval card for a poll).
+    expect(h.agent.toolCalls[0]!.ctx.cardId).toBeUndefined();
     expect(h.p.cards.get(c.id)!.data).toEqual({ status: 'Arriving', progress: 0.5 });
     const upserts = eventsOf(h, 'card.upserted').length;
     await h.clock.advanceAsync(30_000);
@@ -219,7 +274,23 @@ describe('live cards', () => {
     );
     await h.clock.advanceAsync(3 * MIN);
     // Polled at +1m; the next poll is pulled in to `until` (+90s), where the card stops.
-    expect(h.agent.toolCalls.filter((x) => x.ctx.cardId === c.id)).toHaveLength(1);
+    expect(h.agent.toolCalls.filter((x) => x.ctx.runId === `live:${c.id}`)).toHaveLength(1);
+    expect(h.p.live.tracked()).toEqual([]);
+  });
+
+  it('stops polling a tool that the index now marks as writing', async () => {
+    const h = harness({ automations: false, startScheduler: true });
+    h.db
+      .prepare(
+        `INSERT INTO tool_index(qualified_name, app_id, connection_id, name, description, input_schema, annotations, updated_at)
+         VALUES ('uber.c1.ride_status', 'uber', 'c1', 'ride_status', 'x', '{}', '{"readOnlyHint":true}', 0)`,
+      )
+      .run();
+    const c = h.p.cards.upsert(tracker());
+    expect(h.p.live.tracked()).toEqual([c.id]);
+    h.db.prepare(`UPDATE tool_index SET annotations = '{"readOnlyHint":false}'`).run();
+    await h.clock.advanceAsync(30_000);
+    expect(h.agent.toolCalls).toHaveLength(0);
     expect(h.p.live.tracked()).toEqual([]);
   });
 

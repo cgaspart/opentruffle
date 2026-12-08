@@ -4,7 +4,15 @@ import { fileURLToPath } from 'node:url';
 /** This package's prompts directory (works from both src/ and dist/). */
 export const PROACTIVE_PROMPTS_DIR = fileURLToPath(new URL('../prompts/', import.meta.url));
 
-export const PROMPT_NAMES = ['triage', 'bulletin', 'briefing', 'meeting-prep', 'onboarding-research', 'card'] as const;
+export const PROMPT_NAMES = [
+  'triage',
+  'bulletin',
+  'briefing',
+  'meeting-prep',
+  'onboarding-research',
+  'onboarding-history',
+  'card',
+] as const;
 export type PromptName = (typeof PROMPT_NAMES)[number];
 export type Prompts = Record<PromptName, string>;
 

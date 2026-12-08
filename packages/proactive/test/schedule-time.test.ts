@@ -71,6 +71,28 @@ describe('nextTick', () => {
     expect(() => validateCron('not a cron')).toThrow();
   });
 
+  it('cron with day filters skips whole days instead of stepping tick by tick', () => {
+    // Fri 2026-12-11 23:59 UTC, every 2 minutes on weekdays → Mon 00:00.
+    const fri = utc(11, 23, 59);
+    expect(nextTick({ kind: 'cron', expr: '*/2 * * * *', forbidden_days: ['sat', 'sun'] }, fri, 'UTC')).toBe(
+      utc(14, 0),
+    );
+    expect(nextTick({ kind: 'cron', expr: '* * * * *', allowed_days: ['mon'] }, fri, 'Europe/Berlin')).toBe(
+      zonedTime(2026, 12, 14, 0, 0, 'Europe/Berlin'),
+    );
+    // Within an allowed day it is still the next tick.
+    expect(nextTick({ kind: 'cron', expr: '*/2 * * * *', forbidden_days: ['sat', 'sun'] }, T0, 'UTC')).toBe(
+      T0 + 2 * MIN,
+    );
+  });
+
+  it('cron is 5-field only (no per-second schedules)', () => {
+    expect(() => validateCron('* * * * * *')).toThrow();
+    expect(() => validateCron('*/30 * * * * *')).toThrow();
+    expect(() => validateCron('0 9 * * 1-5')).not.toThrow();
+    expect(nextTick({ kind: 'cron', expr: '* * * * * *' }, T0, 'UTC')).toBeNull();
+  });
+
   it('once and always', () => {
     expect(nextTick({ kind: 'once', at: T0 + HOUR }, T0, 'UTC')).toBe(T0 + HOUR);
     expect(nextTick({ kind: 'once', at: T0 - HOUR }, T0, 'UTC')).toBeNull();

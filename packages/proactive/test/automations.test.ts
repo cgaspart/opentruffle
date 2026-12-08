@@ -167,7 +167,119 @@ describe('meeting prep', () => {
         content: '{"title":"X","starts_at":1,"status":"cancelled"}',
       }),
     ).toBeNull();
-    expect(joinHref(ev())).toContain('/meetings/new?calendar_event_id=gcal%3Am1');
+    const join = new URL(joinHref(ev()), 'https://box.example');
+    expect(join.pathname).toBe('/');
+    expect(Object.fromEntries(join.searchParams)).toEqual({
+      meeting: 'start',
+      mode: 'in_person',
+      title: 'Sync with Ana',
+      calendar_event_id: 'gcal:m1',
+    });
+    expect(new URL(joinHref(ev({ url: 'https://meet.example/x' })), 'https://b').searchParams.get('mode')).toBe(
+      'online',
+    );
+    // Only http(s) links survive parsing.
+    expect(
+      parseCalendarItem({
+        id: 'i3',
+        app_id: 'gcal',
+        external_id: 'y',
+        content: '{"title":"X","starts_at":1765195200000,"url":"javascript:alert(1)"}',
+      })!.url,
+    ).toBeUndefined();
+  });
+
+  it('never turns a non-http event URL into a card link', async () => {
+    const h = harness({
+      automations: false,
+      events: {
+        between: async () => [
+          ev({ starts_at: T0 + 10 * MIN, url: 'javascript:alert(document.cookie)' }),
+          ev({ key: 'gcal:m2', starts_at: T0 + 10 * MIN, url: 'data:text/html,<script>x</script>' }),
+          ev({ key: 'gcal:m3', starts_at: T0 + 10 * MIN, url: 'https://meet.example/abc' }),
+        ],
+      },
+    });
+    h.chat.fail = true;
+    await h.p.meetingPrep.run();
+    for (const key of ['gcal:m1', 'gcal:m2']) {
+      const card = h.p.cards.byDedupeKey(meetingCardKey(key))!;
+      expect(card.data.url).toBeUndefined();
+      expect(card.actions.map((a) => a.id)).toEqual(['join']);
+    }
+    const ok = h.p.cards.byDedupeKey(meetingCardKey('gcal:m3'))!;
+    expect(ok.actions.find((a) => a.id === 'open')).toMatchObject({ href: 'https://meet.example/abc' });
+  });
+
+  it("reads events from the connected calendars' list_events tools", async () => {
+    const h = harness({ automations: false });
+    const index = h.db.prepare(
+      `INSERT INTO tool_index(qualified_name, app_id, connection_id, name, description, input_schema, annotations, updated_at)
+       VALUES (?, ?, ?, ?, 'x', '{}', ?, 0)`,
+    );
+    index.run('gcal.c1.list_events', 'gcal', 'c1', 'list_events', '{"readOnlyHint":true}');
+    index.run('caldav.c2.list_events', 'caldav', 'c2', 'list_events', '{"readOnlyHint":true}');
+    index.run('gcal.c1.create_event', 'gcal', 'c1', 'create_event', '{}');
+    h.agent.toolHandler = (name) => {
+      if (name === 'gcal.c1.list_events') {
+        return {
+          content: '2 event(s)',
+          data: {
+            time_zone: 'Europe/Berlin',
+            events: [
+              {
+                id: 'e1',
+                title: 'Sync with Ana',
+                start: '2026-12-08T13:10:00+01:00',
+                end: '2026-12-08T13:40:00+01:00',
+                all_day: false,
+                status: 'confirmed',
+                conference_url: 'https://meet.example/e1',
+                url: 'javascript:alert(1)',
+                attendees: [{ name: 'Ana', email: 'ana@example.com', status: 'accepted' }, { email: 'bo@example.com' }],
+              },
+              { id: 'e2', title: 'Gone', start: '2026-12-08T13:20:00+01:00', status: 'cancelled', attendees: [] },
+              {
+                id: 'e3',
+                title: 'Declined',
+                start: '2026-12-08T13:20:00+01:00',
+                your_response: 'declined',
+                attendees: [{ email: 'x@example.com' }],
+              },
+              { id: 'e4', title: 'Holiday', start: '2026-12-08', end: '2026-12-08', all_day: true, attendees: [] },
+            ],
+          },
+        };
+      }
+      if (name === 'caldav.c2.list_events') return { content: 'calendar down', isError: true };
+      return { content: 'unexpected' };
+    };
+    const events = await h.p.events.between(utc(7, 23), utc(9, 0));
+    expect(h.agent.toolCalls.map((c) => c.name).sort()).toEqual(['caldav.c2.list_events', 'gcal.c1.list_events']);
+    expect(h.agent.toolCalls[0]!.ctx.trigger).toBe('proactive');
+    expect(h.agent.toolCalls.find((c) => c.name === 'gcal.c1.list_events')!.args).toMatchObject({
+      start: new Date(utc(7, 23)).toISOString(),
+      end: new Date(utc(9, 0)).toISOString(),
+    });
+    expect(events.map((e) => e.title)).toEqual(['Holiday', 'Sync with Ana']);
+    expect(events[0]!.starts_at).toBe(utc(7, 23)); // Berlin midnight
+    expect(events[1]).toMatchObject({
+      key: 'gcal:c1:e1',
+      app_id: 'gcal',
+      starts_at: utc(8, 12, 10),
+      ends_at: utc(8, 12, 40),
+      url: 'https://meet.example/e1',
+      attendees: [
+        { name: 'Ana', email: 'ana@example.com', status: 'accepted' },
+        { name: 'bo@example.com', email: 'bo@example.com' },
+      ],
+    });
+
+    // Meeting prep fires from it at T−15 (12:10 UTC start, now 12:00).
+    h.chat.fail = true;
+    const r = await h.p.meetingPrep.run();
+    expect(r.prepared).toHaveLength(1);
+    expect(h.p.cards.byDedupeKey(meetingCardKey('gcal:c1:e1'))!.actions.map((a) => a.id)).toEqual(['join', 'open']);
   });
 
   it('posts an event card with a Join button at T−15, once per start time', async () => {
@@ -242,6 +354,104 @@ describe('onboarding research', () => {
     h.bus.emit('app.installed', { app_id: 'gmail', version: '1.0.1', connection_id: 'c1' });
     await settle();
     expect(h.jobs.list({ type: JOB_TYPES.onboardingResearch, state: 'queued' })).toHaveLength(0);
+  });
+});
+
+describe("onboarding research over the connection's own history", () => {
+  const setup = () => {
+    const h = harness({ automations: false });
+    const index = h.db.prepare(
+      `INSERT INTO tool_index(qualified_name, app_id, connection_id, name, description, input_schema, annotations, updated_at)
+       VALUES (?, 'gmail', 'c1', ?, ?, '{}', ?, 0)`,
+    );
+    index.run(
+      'gmail.c1.search_messages',
+      'search_messages',
+      'Search mail with Gmail query syntax',
+      '{"readOnlyHint":true}',
+    );
+    index.run('gmail.c1.send_email', 'send_email', 'Send an email', '{}');
+    index.run('gmail.c1.archive', 'archive', 'Archive', '{"readOnlyHint":true,"destructiveHint":true}');
+    // Only 3 days were backfilled by the connector.
+    for (let i = 0; i < 2; i++)
+      h.p.ingest.ingest({ app_id: 'gmail', connection_id: 'c1', external_id: `m${i}`, content: `mail ${i}` });
+    return h;
+  };
+
+  it('pages through 90 days with the read-only tools in a proactive run, then reflects the thread', async () => {
+    const h = setup();
+    h.agent.autoFinish = {
+      status: 'ok',
+      finalText: '```json\n{"summary":"You run the Lisbon office.","highlights":["Weekly 1:1 with Ana"]}\n```',
+    };
+    h.p.onboarding.enqueue('c1', 'gmail', { delayMs: 0 });
+    await h.jobs.drain();
+    const job = jobsOf(h, JOB_TYPES.onboardingResearch)[0]!;
+    expect(job.state).toBe('done');
+    expect(h.agent.runs).toHaveLength(1);
+    const run = h.agent.runs[0]!;
+    expect(run.trigger).toBe('proactive');
+    const seed = run.seed[0]!.content;
+    expect(seed).toContain('gmail.c1.search_messages');
+    expect(seed).not.toContain('send_email');
+    expect(seed).not.toContain('gmail.c1.archive');
+    expect(seed).toContain('last 90 days');
+    expect(seed).toContain('2026-09-09'); // 90 days before 2026-12-08
+    const thread = h.db
+      .prepare<{ kind: string; hidden: number }>('SELECT kind, hidden FROM threads WHERE id = ?')
+      .get(run.threadId)!;
+    expect(thread).toEqual({ kind: 'automation', hidden: 1 });
+    const reflect = jobsOf(h, JOB_TYPES.memoryReflect).map((j) => j.payload);
+    expect(reflect).toContainEqual({ thread_id: run.threadId });
+    expect(reflect.flatMap((p) => (p as { context_item_ids?: string[] }).context_item_ids ?? [])).toHaveLength(2);
+    // The run's answer is the summary: no extra completion.
+    expect(h.chat.calls).toHaveLength(0);
+    const card = h.p.cards.active().find((c) => c.title.startsWith("I've been getting to know you"))!;
+    expect(card.body).toBe('You run the Lisbon office.');
+    expect(card.data.markdown).toContain('Weekly 1:1 with Ana');
+  });
+
+  it('a failed summary is retried without a second run or duplicate reflector jobs', async () => {
+    const h = setup();
+    h.agent.autoFinish = { status: 'ok', finalText: 'I read 340 emails: mostly the Q1 budget with Ana.' };
+    h.chat.fail = true;
+    h.p.onboarding.enqueue('c1', 'gmail', { delayMs: 0 });
+    await h.jobs.drain();
+    const job = jobsOf(h, JOB_TYPES.onboardingResearch)[0]!;
+    expect(job.state).toBe('failed');
+    expect(job.attempts).toBeGreaterThan(1);
+    expect(h.agent.runs).toHaveLength(1);
+    expect(jobsOf(h, JOB_TYPES.memoryReflect)).toHaveLength(2); // thread + one item batch, once
+
+    // The engine is back: the next attempt summarises the run notes and the items.
+    h.chat.fail = false;
+    h.chat.on(
+      (c) => c.system.includes('just connected'),
+      () => ({ summary: 'You budget with Ana.', highlights: [] }),
+    );
+    h.p.onboarding.enqueue('c1', 'gmail', { delayMs: 0 });
+    await h.jobs.drain();
+    expect(h.agent.runs).toHaveLength(1);
+    expect(jobsOf(h, JOB_TYPES.memoryReflect)).toHaveLength(2);
+    expect(h.chat.calls.at(-1)!.user).toContain('Notes from reviewing the history');
+    expect(h.chat.calls.at(-1)!.user).toContain('2 items from gmail');
+    expect(h.p.cards.active().find((c) => c.body === 'You budget with Ana.')).toBeDefined();
+  });
+
+  it('a failed history run with nothing ingested is retried with a fresh run', async () => {
+    const h = harness({ automations: false });
+    h.db
+      .prepare(
+        `INSERT INTO tool_index(qualified_name, app_id, connection_id, name, description, input_schema, annotations, updated_at)
+         VALUES ('notion.c3.search', 'notion', 'c3', 'search', 'Search pages', '{}', '{"readOnlyHint":true}', 0)`,
+      )
+      .run();
+    h.agent.autoFinish = { status: 'error', error: 'engine down' };
+    h.p.onboarding.enqueue('c3', 'notion', { delayMs: 0 });
+    await h.jobs.drain();
+    expect(h.agent.runs.length).toBeGreaterThan(1);
+    expect(jobsOf(h, JOB_TYPES.memoryReflect)).toHaveLength(0);
+    expect(jobsOf(h, JOB_TYPES.onboardingResearch)[0]!.state).toBe('failed');
   });
 });
 

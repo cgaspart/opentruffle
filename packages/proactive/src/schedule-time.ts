@@ -77,11 +77,18 @@ export function fitAllowed(spec: ScheduleSpec, ts: number, tz: string): number |
 
 const crons = new Map<string, Cron>();
 
+/**
+ * Classic 5-field cron only (minute precision): croner's default 'auto' mode also accepts 6/7-field
+ * patterns with seconds, which would let a schedule fire every second (§4.8 floors schedules at
+ * MIN_INTERVAL_MS).
+ */
+const CRON_MODE = '5-part' as const;
+
 function cronFor(expr: string, tz: string): Cron {
   const key = `${tz}\u0000${expr}`;
   let c = crons.get(key);
   if (!c) {
-    c = new Cron(expr, { timezone: tz, paused: true });
+    c = new Cron(expr, { timezone: tz, paused: true, mode: CRON_MODE });
     if (crons.size > 500) crons.clear();
     crons.set(key, c);
   }
@@ -90,7 +97,7 @@ function cronFor(expr: string, tz: string): Cron {
 
 /** Throws when `expr` is not a valid cron expression. */
 export function validateCron(expr: string): void {
-  new Cron(expr, { paused: true });
+  new Cron(expr, { paused: true, mode: CRON_MODE });
 }
 
 /** Next local `run_times` occurrence strictly after `after` on an allowed day. */
@@ -110,14 +117,23 @@ function nextTimes(spec: Extract<ScheduleSpec, { kind: 'times' }>, after: number
 }
 
 function nextCron(spec: Extract<ScheduleSpec, { kind: 'cron' }>, after: number, tz: string): number | null {
-  const c = cronFor(spec.expr, tz);
+  let c: Cron;
+  try {
+    c = cronFor(spec.expr, tz);
+  } catch {
+    return null; // invalid (e.g. stored before validation tightened); checkSpec rejects new ones
+  }
   let t = after;
+  // Each step either returns or skips a whole disallowed day, so the loop counts days, not ticks.
   for (let i = 0; i < MAX_STEPS; i++) {
     const next = c.nextRun(new Date(t));
     if (!next) return null;
     const ts = next.getTime();
-    if (dayAllowed(spec, localParts(ts, tz).weekday)) return ts;
-    t = ts;
+    const p = localParts(ts, tz);
+    if (dayAllowed(spec, p.weekday)) return ts;
+    const n = addDays(p.year, p.month, p.day, 1);
+    // nextRun is strictly after its argument: resume just before the next local midnight.
+    t = Math.max(ts, zonedTime(n.year, n.month, n.day, 0, 0, tz) - 1);
   }
   return null;
 }

@@ -16,6 +16,8 @@ CREATE INDEX context_items_triage ON context_items(triage, ingested_at);
 CREATE INDEX context_items_connection ON context_items(connection_id, ingested_at);
 -- Dedupe lookups for items without a connection (UNIQUE treats NULL connection ids as distinct).
 CREATE INDEX context_items_external ON context_items(app_id, external_id);
+-- Time-bounded content dedupe of items without an external id.
+CREATE INDEX context_items_hash ON context_items(app_id, content_hash, ingested_at);
 
 -- Urgency of the card's subject (triage urgency of its source items, or set by the producer);
 -- feeds the curation score's urgency term (§4.8).

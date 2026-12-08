@@ -8,17 +8,24 @@ import {
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import type { ProactiveContext } from './context.js';
-import { MINUTE, parseJson, sha256 } from './util.js';
+import { HOUR, MINUTE, parseJson, sha256 } from './util.js';
 
 /**
  * Ingest (§4.8): every background source (built-in connector cycles, container app JSONL,
  * `POST /apps/context`, IMAP IDLE, webhooks) lands here through ContextSink.submit. Items are
- * upserted into `context_items` (deduped by app, connection and external id; items without one
- * are keyed by a content hash), indexed for retrieval, and scheduled for triage: within
- * TRIAGE_BATCH_DELAY_MS so items batch up, or immediately for high/urgent priority.
+ * upserted into `context_items` (deduped by app, connection and external id), indexed for
+ * retrieval, and scheduled for triage: within TRIAGE_BATCH_DELAY_MS so items batch up, or
+ * immediately for high/urgent priority.
+ *
+ * Items without an external id get a synthetic one from their content hash, bounded in time so
+ * a re-sent cycle collapses but a real repeat ("Front door left open" again tomorrow) is new:
+ * with `occurred_at` the key is hash + occurred_at (the same event re-sent); without it, an
+ * identical item ingested within CONTENT_DEDUPE_WINDOW_MS is the same item, otherwise a new one.
  */
 
 export const TRIAGE_BATCH_DELAY_MS = 2 * MINUTE;
+/** Identical items without external id or occurred_at count as one within this window. */
+export const CONTENT_DEDUPE_WINDOW_MS = 6 * HOUR;
 export const TRIAGE_DEDUPE = JOB_TYPES.triage;
 export const TRIAGE_NOW_DEDUPE = `${JOB_TYPES.triage}:now`;
 
@@ -102,6 +109,27 @@ export function createIngest(ctx: ProactiveContext): Ingest {
     }
   };
 
+  /** The time-bounded content key of an item without external id (see the module comment). */
+  const syntheticId = (
+    appId: string,
+    connectionId: string | null,
+    hash: string,
+    occurredAt: number | null,
+    now: number,
+  ): string => {
+    const h = `sha256:${hash.slice(0, 32)}`;
+    if (occurredAt !== null) return `${h}:${occurredAt}`;
+    const recent = db
+      .prepare<{ external_id: string }>(
+        `SELECT external_id FROM context_items
+         WHERE app_id = ? AND connection_id IS ? AND content_hash = ? AND occurred_at IS NULL
+           AND external_id LIKE 'sha256:%' AND ingested_at >= ?
+         ORDER BY ingested_at DESC LIMIT 1`,
+      )
+      .get(appId, connectionId, hash, now - CONTENT_DEDUPE_WINDOW_MS);
+    return recent?.external_id ?? `${h}:i${now}`;
+  };
+
   const ingest = (input: ContextItemDraft): IngestResult => {
     const r = ContextItemDraft.safeParse(input);
     if (!r.success) throw new ContextValidationError(`invalid context item: ${z.prettifyError(r.error)}`);
@@ -110,11 +138,10 @@ export function createIngest(ctx: ProactiveContext): Ingest {
     if (!content) throw new ContextValidationError('invalid context item: content is empty');
     const hash = sha256(content);
     const connectionId = d.connection_id ?? null;
-    // Items without an external id are deduped by content so a re-sent cycle does not duplicate.
-    const externalId = d.external_id ?? `sha256:${hash.slice(0, 32)}`;
     const now = clock.now();
 
     const result = db.transaction((): IngestResult => {
+      const externalId = d.external_id ?? syntheticId(d.app_id, connectionId, hash, d.occurred_at ?? null, now);
       const existing = db
         .prepare<ItemRow>(
           `SELECT ${COLS} FROM context_items WHERE app_id = ? AND connection_id IS ? AND external_id = ?`,

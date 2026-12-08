@@ -204,7 +204,7 @@ export function proactiveTools(d: ProactiveToolDeps): Tool[] {
       'Create or update a Home card. kind ∈ text|media|player|tracker|table|event|tiles|action|approval|link|moodboard with ' +
       'the matching data shape; dedupe_key identifies the card (same key = update); priority 0–100; ' +
       'expires_at (Unix ms) when it stops being useful; actions are buttons ({type:"tool", id, label, tool, args} or ' +
-      '{type:"navigate", id, label, href}); live {tool, args, every} re-polls a tool to keep the card current.',
+      '{type:"navigate", id, label, href}); live {tool, args, every} re-polls a read-only tool to keep the card current (write tools are rejected).',
     inputSchema: schema(A.home_card_upsert),
     annotations: { readOnlyHint: false, destructiveHint: false },
     async execute(args) {

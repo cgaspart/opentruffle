@@ -1,14 +1,19 @@
 import { CARD_DATA_BY_KIND, type Card, THREAD_IDS } from '@opentruffle/shared';
 import type { z } from 'zod';
 import type { ProactiveContext } from '../context.js';
+import { indexedTool, isReadOnlyTool } from '../tool-index.js';
 import { durationMs, errorMessage, isRecord, MINUTE, truncate } from '../util.js';
 import type { CardRepo } from './repo.js';
 
 /**
  * Live cards (§4.8 `cards/live.ts`, H5): an active card with `live: {tool, args, every, until?}` is
- * polled through AgentApi.callTool (trigger 'card', the permission gate applies) every `every`
- * until `until` or completion, and each change is applied to the card, which emits
- * `card.upserted` (a delivery ETA, now-playing state).
+ * polled through AgentApi.callTool every `every` until `until` or completion, and each change is
+ * applied to the card, which emits `card.upserted` (a delivery ETA, now-playing state).
+ *
+ * Polls are background work nobody clicked: they run with trigger 'proactive' (so the gate treats
+ * any write as a proactive write needing approval, §4.3) and without the card id (so a poll never
+ * posts an approval card). Indexed app tools must be read-only (enforced on upsert and re-checked
+ * before every poll); a tool that still asks for approval stops the polling.
  *
  * The tool's structured result (`ToolResult.data`, or JSON content) updates the card:
  * - `{data: {...}}` merges into the card's data; otherwise top-level keys that belong to the
@@ -147,11 +152,15 @@ export function createLivePoller(ctx: ProactiveContext, cards: CardRepo): LivePo
     t.busy = true;
     let nextDelay = intervalOf(c);
     try {
+      const indexed = indexedTool(ctx.db, c.live.tool);
+      if (indexed && !isReadOnlyTool(indexed)) {
+        finish(c, `tool ${c.live.tool} is not read-only`);
+        return;
+      }
       const res = await agent.callTool(c.live.tool, c.live.args, {
         runId: `live:${c.id}`,
         threadId: c.thread_id ?? THREAD_IDS.bulletin,
-        trigger: 'card',
-        cardId: c.id,
+        trigger: 'proactive',
       });
       if ('approval' in res) {
         finish(c, `tool ${c.live.tool} needs approval`);
