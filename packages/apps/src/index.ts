@@ -1,4 +1,511 @@
-// TODO(Chunk 5 (Apps runtime)): implement @opentruffle/apps.
-// See docs/superpowers/specs/2026-12-08-opentruffle-design.md §3.1, §3.2 and §8.2.
-// The factory signature this package must export is fixed in @opentruffle/shared (interfaces.ts).
-export {};
+import { existsSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { newId } from '@opentruffle/kernel';
+import {
+  APP_LIMITS,
+  type App,
+  type AppContextSubmit,
+  type AppsApi,
+  type AppsDeps,
+  type Connection,
+  type ConnectionUpdate,
+  DATA_SUBDIRS,
+  type GlobalPermissionSetting,
+  type InstallRequest,
+  type InstallSession,
+  type ToolProvider,
+  type Vault,
+} from '@opentruffle/shared';
+import type { Hono } from 'hono';
+import {
+  createSupervisor,
+  recordAuthFailure,
+  recordAuthOk,
+  registerCycleJob,
+  runCycle,
+  scheduleConnection,
+  signInCardKey,
+  unscheduleConnection,
+} from './background.js';
+import { type Catalog, type CatalogOptions, createCatalog } from './catalog.js';
+import {
+  type AppsRepo,
+  type AppsRuntime,
+  appDataDir,
+  createAppsRepo,
+  createForegroundRegistry,
+  type ForegroundRegistry,
+  freshTokens,
+  loadSecrets,
+} from './connections.js';
+import { createAppsHttp } from './http.js';
+import { createInstaller, InstallError, type Installer } from './installer.js';
+import { createMcpPool, type McpPool } from './mcp-manager.js';
+import { OAuthError } from './oauth.js';
+import { type Exec, nodeExec } from './runners/exec.js';
+import { createPodmanRunner, type PodmanRunner } from './runners/podman.js';
+import { createProcessRunner } from './runners/process.js';
+import type { AppRunner } from './runners/types.js';
+import { removeSkills } from './skills.js';
+import {
+  appsToolProvider,
+  callAppTool,
+  discoverTools,
+  findTools,
+  registerToolIndexJob,
+  type ToolSearchHit,
+} from './tools.js';
+import { createUpdater, ensureUpdateSchedule, registerUpdateJob, type Updater } from './updater.js';
+import { createFileVault, fileKeySource, systemdCredsKeySource, type VaultKeySource } from './vault.js';
+
+export * from './age.js';
+export * from './background.js';
+export * from './catalog.js';
+export * from './connections.js';
+export * from './http.js';
+export * from './installer.js';
+export * from './manifest.js';
+export * from './mcp-manager.js';
+export * from './minisign.js';
+export * from './oauth.js';
+export * from './runners/exec.js';
+export * from './runners/podman.js';
+export * from './runners/process.js';
+export * from './runners/types.js';
+export * from './skills.js';
+export * from './steps.js';
+export * from './tools.js';
+export * from './updater.js';
+export * from './vault.js';
+
+// ---------------------------------------------------------------------------
+// Migrations (range 0400–0499, §8.1)
+// ---------------------------------------------------------------------------
+
+export const APPS_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
+export const appsMigrationSource = (): { owner: 'apps'; dir: string } => ({ owner: 'apps', dir: APPS_MIGRATIONS_DIR });
+
+// ---------------------------------------------------------------------------
+// Module
+// ---------------------------------------------------------------------------
+
+/** Extras the composition root (or a test) may pass alongside AppsDeps. */
+export interface AppsOptions {
+  fetch?: typeof fetch;
+  /** Command runner for podman/git/systemd-creds. */
+  exec?: Exec;
+  /** Replace the vault entirely (tests). */
+  vault?: Vault;
+  /** Key sources for the file vault (default: systemd-creds, plus a key file in dev mode). */
+  vaultKeys?: VaultKeySource[];
+  processRunner?: AppRunner;
+  /** `null` disables Podman even when a socket is configured. */
+  podmanRunner?: PodmanRunner | null;
+  catalog?: CatalogOptions;
+  /** OAuth redirect URI (default `<public url>/api/oauth/callback`). */
+  redirectUri?: string;
+  /** Base URLs apps use to reach core. */
+  coreUrl?: { process?: string; container?: string };
+  /** Publish a client ID metadata document at this https URL (only when authorization servers can reach the box). */
+  clientMetadataUrl?: string;
+  keepAliveMs?: number;
+  /** Install routes wait this long for quick steps (default 1500 ms). */
+  httpWaitMs?: number;
+}
+
+export type AppsModuleDeps = AppsDeps & AppsOptions;
+
+export interface AppsModule extends AppsApi {
+  readonly runtime: AppsRuntime;
+  readonly repo: AppsRepo;
+  readonly installer: Installer;
+  readonly catalog: Catalog;
+  readonly updater: Updater;
+  readonly pool: McpPool;
+  readonly foreground: ForegroundRegistry;
+  apps(): App[];
+  install(req: InstallRequest): Promise<InstallSession>;
+  updateConnection(id: string, u: ConnectionUpdate): Promise<Connection | undefined>;
+  removeConnection(id: string, o?: { purgeData?: boolean }): Promise<boolean>;
+  uninstall(appId: string, o?: { purgeData?: boolean }): Promise<boolean>;
+  discoverTools(connectionId: string): ReturnType<typeof discoverTools>;
+  /**
+   * Hybrid search over installed app tools (lexical + the tool embeddings apps stores). Contract
+   * gap: `tools_find` lives in the agent, which cannot reach this through `AppsApi` yet.
+   */
+  findTools(query: string, o?: { app?: string; limit?: number }): Promise<ToolSearchHit[]>;
+  /** `POST /apps/context` with an app token. */
+  submitContext(
+    token: string,
+    item: AppContextSubmit,
+  ): Promise<{ id: string; deduped: boolean } | 'unauthorized' | 'forbidden'>;
+  globalPermission(): GlobalPermissionSetting;
+  setGlobalPermission(p: GlobalPermissionSetting): GlobalPermissionSetting;
+  /** Stop app servers, close MCP clients, finish in-flight installs. */
+  close(): Promise<void>;
+}
+
+/** Default public base: config.server.public_url, else the LAN URL, else loopback. */
+export function publicBaseUrl(config: AppsDeps['config']): string {
+  if (config.server.public_url) return config.server.public_url.replace(/\/+$/, '');
+  if (config.lan.enabled) return `https://${config.lan.hostname}:${config.lan.port}`;
+  return `http://${config.server.host}:${config.server.port}`;
+}
+
+/** One module per job queue: its job handlers can register only once (http()/tools() share it). */
+const instances = new WeakMap<object, AppsModule>();
+
+export function createApps(deps: AppsModuleDeps): AppsModule {
+  const existing = instances.get(deps.jobs);
+  if (existing) return existing;
+
+  const log = deps.log.child({ pkg: 'apps' });
+  const exec = deps.exec ?? nodeExec;
+  const fetchFn = deps.fetch ?? globalThis.fetch.bind(globalThis);
+  const dataDir = deps.config.data_dir;
+  const keepAliveMs = deps.keepAliveMs ?? APP_LIMITS.mcpKeepAliveMs;
+  const vault =
+    deps.vault ??
+    createFileVault({
+      path: join(dataDir, DATA_SUBDIRS.vault),
+      keys: deps.vaultKeys ?? [
+        systemdCredsKeySource({ exec }),
+        ...(deps.config.dev ? [fileKeySource(join(dataDir, 'vault', 'vault.key'))] : []),
+      ],
+      log,
+    });
+  const podman =
+    deps.podmanRunner === null
+      ? undefined
+      : (deps.podmanRunner ??
+        (deps.podmanSocket
+          ? createPodmanRunner({ socket: deps.podmanSocket, network: deps.config.podman.apps_network, exec, log })
+          : undefined));
+  const base = publicBaseUrl(deps.config);
+  const repo = createAppsRepo(deps.db, () => deps.clock.now());
+
+  // The runtime is built in two steps: the pool and registry need a handle to it.
+  const rt = {} as AppsRuntime;
+  const pool = createMcpPool({
+    clock: deps.clock,
+    log,
+    keepAliveMs,
+    fetch: fetchFn,
+    clientInfo: { name: 'opentruffle', version: '1.0.0' },
+    resolve: async (connectionId) => {
+      const conn = repo.connection(connectionId);
+      if (!conn) throw new Error(`unknown connection ${connectionId}`);
+      const manifest = repo.manifest(conn.app_id);
+      if (manifest?.remote_mcp) {
+        if (deps.settings.get('airgap')) throw new Error('remote MCP servers are disabled in air-gap mode');
+        const auth = manifest.remote_mcp.auth;
+        if (auth === 'none') return { url: manifest.remote_mcp.url };
+        if (auth === 'bearer') {
+          const s = await loadSecrets(rt, conn);
+          const token = s.values.token ?? s.values.api_key ?? Object.values(s.values)[0];
+          return { url: manifest.remote_mcp.url, ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}) };
+        }
+        // A refresh the authorization server rejects (invalid_grant, …) must surface as the
+        // server's 401 so it counts towards the A5 auth-failure intervention; network errors
+        // reaching the token endpoint stay transport errors.
+        const rejected = (err: unknown) => err instanceof OAuthError && err.code !== undefined;
+        return {
+          url: manifest.remote_mcp.url,
+          auth: {
+            token: async () => {
+              try {
+                return (await freshTokens(rt, conn))?.access_token;
+              } catch (err) {
+                if (!rejected(err)) throw err;
+                log.warn('OAuth refresh rejected', { connection: conn.id, err: (err as Error).message });
+                return (await loadSecrets(rt, conn)).oauth?.access_token;
+              }
+            },
+            onUnauthorized: async () => {
+              try {
+                await freshTokens(rt, conn, { force: true });
+              } catch (err) {
+                if (!rejected(err)) throw err;
+                log.warn('OAuth refresh rejected', { connection: conn.id, err: (err as Error).message });
+              }
+            },
+          },
+        };
+      }
+      // Local app servers require the connection's app token (OT_APP_TOKEN) as a bearer token,
+      // so other processes on the host or the apps network cannot call its tools.
+      const fg = await rt.foreground.acquire(connectionId);
+      const appToken = (await loadSecrets(rt, conn)).app_token;
+      return {
+        url: fg.url,
+        ...(appToken ? { headers: { authorization: `Bearer ${appToken}` } } : {}),
+        release: () => fg.release(),
+      };
+    },
+  });
+  const foreground = createForegroundRegistry(() => rt, { keepAliveMs });
+  const supervisor = createSupervisor(() => rt);
+  Object.assign(rt, {
+    deps,
+    db: deps.db,
+    repo,
+    vault,
+    fetch: fetchFn,
+    exec,
+    http: { fetch: fetchFn, now: () => deps.clock.now() },
+    appsDir: join(dataDir, DATA_SUBDIRS.apps),
+    redirectUri: deps.redirectUri ?? `${base}/api/oauth/callback`,
+    coreUrl: {
+      process: deps.coreUrl?.process ?? `http://127.0.0.1:${deps.config.server.port}`,
+      container: deps.coreUrl?.container ?? `http://host.containers.internal:${deps.config.server.port}`,
+    },
+    ...(deps.clientMetadataUrl ? { clientMetadataUrl: deps.clientMetadataUrl } : {}),
+    runners: { process: deps.processRunner ?? createProcessRunner({ log }), ...(podman ? { podman } : {}) },
+    pool,
+    foreground,
+    supervisor,
+    builtins: new Map(deps.builtinApps.map((b) => [b.manifest.bundle_id, b])),
+    authFailed: (id: string, detail?: string) => recordAuthFailure(rt, id, detail),
+    authOk: (id: string) => recordAuthOk(rt, id),
+  } satisfies AppsRuntime);
+
+  const catalog = createCatalog(rt, deps.catalog);
+  const installer = createInstaller(rt, catalog);
+  const updater = createUpdater(rt, catalog);
+  registerCycleJob(rt);
+  registerToolIndexJob(rt);
+  registerUpdateJob(rt, updater);
+  ensureUpdateSchedule(rt);
+
+  const purgeContext = (appId: string, connectionId?: string) => {
+    const where = connectionId ? 'app_id = ? AND connection_id = ?' : 'app_id = ?';
+    const args = connectionId ? [appId, connectionId] : [appId];
+    try {
+      deps.db.transaction(() => {
+        const ids = deps.db
+          .prepare<{ id: string }>(`SELECT id FROM context_items WHERE ${where}`)
+          .all(...args)
+          .map((r) => r.id);
+        for (const id of ids) {
+          const chunks = deps.db
+            .prepare<{ id: number }>("SELECT id FROM chunks WHERE owner_type = 'context_item' AND owner_id = ?")
+            .all(id);
+          for (const ch of chunks) {
+            try {
+              deps.db.prepare('DELETE FROM chunks_vec WHERE rowid = ?').run(ch.id);
+            } catch {
+              // sqlite-vec not loaded: nothing was embedded
+            }
+          }
+          deps.db.prepare("DELETE FROM chunks WHERE owner_type = 'context_item' AND owner_id = ?").run(id);
+        }
+        deps.db.prepare(`DELETE FROM context_items WHERE ${where}`).run(...args);
+      })();
+    } catch (err) {
+      log.warn('could not purge context items', { app: appId, connection: connectionId, err: String(err) });
+    }
+  };
+
+  const removeConnection = async (id: string, o: { purgeData?: boolean } = {}) => {
+    const conn = repo.connection(id);
+    if (!conn) return false;
+    await supervisor.stop(id);
+    await foreground.restart(id);
+    unscheduleConnection(rt, id);
+    repo.deleteTools({ connectionId: id });
+    if (conn.vault_ref) await vault.delete(conn.vault_ref);
+    const card = deps.cards.active().find((c) => c.dedupe_key === signInCardKey(id));
+    if (card) deps.cards.remove(card.id);
+    repo.deleteConnection(id);
+    if (o.purgeData) {
+      purgeContext(conn.app_id, id);
+      rmSync(join(rt.appsDir, conn.app_id, 'data', 'connections', id), { recursive: true, force: true });
+    }
+    repo.audit('user', 'app.connection_remove', id, { app_id: conn.app_id, purge_data: !!o.purgeData });
+    return true;
+  };
+
+  const uninstall = async (appId: string, o: { purgeData?: boolean } = {}) => {
+    const app = repo.app(appId);
+    if (!app) return false;
+    for (const c of repo.connections(appId)) await removeConnection(c.id, o);
+    const runtime = repo.runtime(appId);
+    if (runtime?.runner === 'podman' && rt.runners.podman) {
+      await rt.runners.podman.removeAppContainers(appId).catch(() => undefined);
+      if (runtime.image_ref) await rt.runners.podman.removeImage(runtime.image_ref).catch(() => undefined);
+    }
+    repo.deleteTools({ appId });
+    removeSkills(rt, appId);
+    repo.deleteApp(appId);
+    if (o.purgeData) {
+      purgeContext(appId);
+      rmSync(join(rt.appsDir, appId), { recursive: true, force: true });
+    } else {
+      rmSync(join(rt.appsDir, appId, 'src'), { recursive: true, force: true });
+    }
+    repo.audit('user', 'app.uninstall', appId, { purge_data: !!o.purgeData });
+    log.info('app uninstalled', { app: appId, purge_data: !!o.purgeData });
+    return true;
+  };
+
+  const mod: AppsModule = {
+    runtime: rt,
+    repo,
+    installer,
+    catalog,
+    updater,
+    pool,
+    foreground,
+    vault,
+    runCycle: (id, signal) => runCycle(rt, id, signal),
+    callTool: (name, args, ctx) => callAppTool(rt, name, args, ctx),
+    connections: (appId) => repo.connections(appId),
+    apps: () => repo.apps(),
+    install: (req) => installer.start(req),
+    async updateConnection(id, u) {
+      const conn = repo.connection(id);
+      if (!conn) return undefined;
+      if (u.label !== undefined && repo.labelTaken(conn.app_id, u.label, id)) {
+        throw new InstallError(`another ${conn.app_id} connection is already called "${u.label}"`, 'conflict');
+      }
+      repo.updateConnection(id, u);
+      repo.audit('user', 'app.connection_update', id, { ...u });
+      if (u.label !== undefined && u.label !== conn.label) {
+        // Qualified tool names embed the label.
+        const next = repo.connection(id)!;
+        try {
+          await discoverTools(rt, id);
+        } catch (err) {
+          log.warn('re-indexing after rename failed', { connection: id, err: String(err) });
+        }
+        const sched = repo.state(id)?.schedule_id;
+        const name = repo.app(conn.app_id)?.name ?? conn.app_id;
+        if (sched) scheduleConnection(rt, next, name);
+      }
+      return repo.connection(id);
+    },
+    removeConnection,
+    uninstall,
+    discoverTools: (id) => discoverTools(rt, id),
+    findTools: (q, o) => findTools(rt, q, o),
+    async submitContext(token, item) {
+      const conn = repo.connectionByToken(token);
+      if (!conn) return 'unauthorized';
+      if (conn.status === 'disabled' || conn.status === 'needs_auth' || !repo.app(conn.app_id)?.enabled)
+        return 'forbidden';
+      const findId = () =>
+        item.external_id
+          ? deps.db
+              .prepare<{ id: string }>(
+                'SELECT id FROM context_items WHERE app_id = ? AND connection_id = ? AND external_id = ?',
+              )
+              .get(conn.app_id, conn.id, item.external_id)?.id
+          : undefined;
+      const before = findId();
+      await deps.sink.submit({
+        app_id: conn.app_id,
+        connection_id: conn.id,
+        content: item.content,
+        uris: item.uris ?? [],
+        priority: item.priority ?? 'normal',
+        ...(item.external_id ? { external_id: item.external_id } : {}),
+        ...(item.occurred_at !== undefined ? { occurred_at: item.occurred_at } : {}),
+      });
+      const id =
+        findId() ??
+        deps.db
+          .prepare<{ id: string }>(
+            'SELECT id FROM context_items WHERE app_id = ? AND connection_id = ? AND content = ? ORDER BY ingested_at DESC LIMIT 1',
+          )
+          .get(conn.app_id, conn.id, item.content)?.id ??
+        newId();
+      return { id, deduped: before !== undefined };
+    },
+    globalPermission: () => ({
+      permission: deps.settings.get('global_permission'),
+      auto_pay_under_usd: deps.settings.get('auto_pay_under_usd'),
+    }),
+    setGlobalPermission(p) {
+      deps.settings.set('global_permission', p.permission);
+      if (p.auto_pay_under_usd !== undefined) deps.settings.set('auto_pay_under_usd', p.auto_pay_under_usd);
+      repo.audit('user', 'permissions.global', null, { ...p });
+      return mod.globalPermission();
+    },
+    async close() {
+      await installer.idle();
+      await supervisor.stopAll();
+      await pool.closeAll();
+      await foreground.stopAll();
+    },
+  };
+  instances.set(deps.jobs, mod);
+  // Supervised `always` processes resume after a restart.
+  supervisor.syncAll();
+  log.debug('apps ready', {
+    builtins: rt.builtins.size,
+    podman: !!podman,
+    apps_dir: rt.appsDir,
+    data_dir_exists: existsSync(appDataDir(rt, '')),
+  });
+  return mod;
+}
+
+/** Routes (§3.4 Apps). */
+export function http(deps: AppsModuleDeps & { apps?: AppsModule }): Hono {
+  const m = deps.apps ?? createApps(deps);
+  return createAppsHttp({
+    catalog: (q) => m.catalog.list(q),
+    apps: () => m.apps(),
+    install: (req) => m.install(req),
+    session: (id) => m.installer.get(id),
+    answer: (id, a) => m.installer.answer(id, a),
+    cancel: (id) => m.installer.cancel(id),
+    settled: (id) => m.installer.settled(id),
+    uninstall: (id, o) => m.uninstall(id, o),
+    connections: (appId) => (m.repo.app(appId) ? m.repo.connections(appId) : undefined),
+    addConnection: (appId, label) => m.installer.addConnection(appId, label),
+    updateConnection: (id, u) => m.updateConnection(id, u),
+    reconnect: (id) => m.installer.reconnect(id),
+    removeConnection: (id, o) => m.removeConnection(id, o),
+    oauthCallback: (q) => m.installer.oauthCallback(q),
+    submitContext: (token, body) => m.submitContext(token, body),
+    getGlobalPermission: () => m.globalPermission(),
+    setGlobalPermission: (p) => m.setGlobalPermission(p),
+    clientMetadata: () =>
+      m.runtime.clientMetadataUrl
+        ? {
+            client_id: m.runtime.clientMetadataUrl,
+            client_name: 'opentruffle',
+            redirect_uris: [m.runtime.redirectUri],
+            grant_types: ['authorization_code', 'refresh_token'],
+            response_types: ['code'],
+            token_endpoint_auth_method: 'none',
+          }
+        : null,
+    ...(deps.httpWaitMs !== undefined ? { waitMs: deps.httpWaitMs } : {}),
+  });
+}
+
+/** `app_search`, `app_install`, `app_uninstall`, `connection_status` (§4.2). */
+export function tools(deps: AppsModuleDeps & { apps?: AppsModule }): ToolProvider {
+  const m = deps.apps ?? createApps(deps);
+  return appsToolProvider({
+    rt: m.runtime,
+    search: (q) => m.catalog.list(q),
+    async install(source) {
+      const s = await m.installer.start({ source });
+      const settled = (await m.installer.settled(s.id)) ?? s;
+      return {
+        status: settled.status,
+        app_id: settled.app_id,
+        error: settled.error,
+        session_id: settled.id,
+        prompt_type: settled.prompt?.type ?? null,
+      };
+    },
+    uninstall: async (id) => {
+      await m.uninstall(id);
+    },
+  });
+}
