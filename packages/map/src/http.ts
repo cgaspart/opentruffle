@@ -82,17 +82,20 @@ export function createMapHttp(d: MapHttpDeps): Hono {
     const view: MapView = q.data.view;
     const state = repo.state(view);
     const epoch = state?.epoch ?? 0;
-    // Only the current epoch is kept; the ETag lets clients skip refetching an unchanged map.
-    const etag = `W/"map-${view}-${epoch}"`;
+    // Only the current epoch is kept; the ETag lets clients skip refetching an unchanged map
+    // (`map2`: bodies carry `occurred_at`, so a body cached from an older core is not reused).
+    const etag = `W/"map2-${view}-${epoch}"`;
     c.header('ETag', etag);
     c.header('Cache-Control', 'private, no-cache');
     if (c.req.header('if-none-match') === etag) return c.body(null, 304);
+    const compact = repo.compact(view);
     const body: MapResponse = {
       view,
       epoch,
       built_at: state?.built_at ?? null,
       clusters: repo.clusters(view).map(publicCluster),
-      items: repo.points(view),
+      items: compact.points,
+      occurred_at: compact.occurredAt,
     };
     return c.json(body, 200);
   });

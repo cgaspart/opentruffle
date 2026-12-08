@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -18,18 +19,23 @@ import {
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createZstdDecompress } from 'node:zlib';
-import { type BackupFile, DATA_SUBDIRS, type Logger, RestoreRequest } from '@opentruffle/shared';
+import { openDb } from '@opentruffle/db';
+import { type BackupFile, DATA_SUBDIRS, type Logger, RestoreOutcome, RestoreRequest } from '@opentruffle/shared';
 
 /**
  * `GET /system/backups` and `POST /system/restore` (§6.4). Core cannot replace the database it has
  * open, so a restore is staged and applied at the next start:
  *
- * 1. `stageRestore` (the route): the backup is decompressed into `<data>/restore/staged.sqlite`
- *    and checked to be SQLite, then `<data>/restore/pending.json` names it. Nothing live changes.
+ * 1. `stageRestore` (the route): the backup is decompressed into a uniquely named partial file,
+ *    checked to be an intact SQLite database (`PRAGMA quick_check`), moved to
+ *    `<data>/restore/staged.sqlite`, then `<data>/restore/pending.json` names it. Nothing live
+ *    changes. Core lets only one restore stage at a time (core.ts).
  * 2. Core answers 202 and exits; systemd (`Restart=always`) starts it again.
  * 3. `applyStagedRestore` (start.ts, before the database is opened): the current database (with
  *    its WAL) is kept as `opentruffle.sqlite.pre-restore-<ts>`, the staged copy is moved into
- *    place and, with `extras`, adapters/ and vault/ are unpacked from the extras archive.
+ *    place and, with `extras`, adapters/ and vault/ are unpacked from the extras archive. The
+ *    outcome, applied or not, is written to `<data>/restore/last.json` (`RestoreOutcome`), which
+ *    `GET /system/backups` serves so a client can tell a restore that took from one that did not.
  *
  * This is the same swap `ot restore` does on the box with core stopped; that path stays for when
  * core is down.
@@ -53,6 +59,46 @@ interface Pending {
   backup: string;
   extras: string | null;
   staged_at: number;
+}
+
+const LAST_FILE = 'last.json';
+
+/** `GET /system/backups` `last_restore`: what the last start did with a staged restore. */
+export function readLastRestore(dataDir: string): RestoreOutcome | null {
+  try {
+    const r = RestoreOutcome.safeParse(JSON.parse(readFileSync(join(restoreDir(dataDir), LAST_FILE), 'utf8')));
+    return r.success ? r.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastRestore(dataDir: string, outcome: RestoreOutcome, log: Logger): void {
+  try {
+    const dir = restoreDir(dataDir);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = join(dir, `${LAST_FILE}.tmp`);
+    writeFileSync(tmp, JSON.stringify(outcome), { mode: 0o600 });
+    renameSync(tmp, join(dir, LAST_FILE));
+  } catch (err) {
+    log.error('cannot record the restore outcome', { err });
+  }
+}
+
+/** Full integrity check of a staged copy (header check alone passes a torn or mixed file). */
+function quickCheck(path: string): string | null {
+  let db: ReturnType<typeof openDb> | undefined;
+  try {
+    db = openDb(path, { readonly: true, vec: false });
+    const rows = db.prepare('PRAGMA quick_check').all() as Record<string, unknown>[];
+    const msgs = rows.map((r) => String(Object.values(r)[0] ?? ''));
+    return msgs.length === 1 && msgs[0] === 'ok' ? null : msgs.slice(0, 3).join('; ') || 'quick_check failed';
+  } catch (err) {
+    return (err as Error).message;
+  } finally {
+    db?.close();
+    for (const suffix of ['-wal', '-shm']) rmSync(path + suffix, { force: true });
+  }
 }
 
 const backupsDir = (dataDir: string) => join(dataDir, DATA_SUBDIRS.backups);
@@ -91,7 +137,7 @@ function isSqlite(path: string): boolean {
 export async function stageRestore(
   d: { dataDir: string; log: Logger; now: () => number },
   raw: RestoreRequest,
-): Promise<{ backup: BackupFile; extras: boolean }> {
+): Promise<{ backup: BackupFile; extras: boolean; staged_at: number }> {
   const req = RestoreRequest.parse(raw);
   const all = listBackups(d.dataDir);
   // Only names listed by GET /system/backups: never a path.
@@ -106,7 +152,8 @@ export async function stageRestore(
   const dir = restoreDir(d.dataDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const staged = join(dir, 'staged.sqlite');
-  const partial = `${staged}.partial`;
+  // A name of its own: nothing else ever writes into this copy while it is filled and checked.
+  const partial = join(dir, `staged.${randomUUID()}.partial`);
   rmSync(join(dir, 'pending.json'), { force: true });
   try {
     const src = join(backupsDir(d.dataDir), backup.name);
@@ -116,6 +163,8 @@ export async function stageRestore(
       await pipeline(createReadStream(src), createWriteStream(partial, { mode: 0o600 }));
     }
     if (!isSqlite(partial)) throw new RestoreError(400, 'not_sqlite', `${backup.name} is not an SQLite database`);
+    const broken = quickCheck(partial);
+    if (broken) throw new RestoreError(400, 'corrupt', `${backup.name} failed the integrity check: ${broken}`);
     renameSync(partial, staged);
   } catch (err) {
     rmSync(partial, { force: true });
@@ -129,7 +178,7 @@ export async function stageRestore(
   };
   writeFileSync(join(dir, 'pending.json'), JSON.stringify(pending), { mode: 0o600 });
   d.log.warn('restore staged; applied at the next start', { backup: backup.name, extras: req.extras });
-  return { backup, extras: req.extras };
+  return { backup, extras: req.extras, staged_at: pending.staged_at };
 }
 
 /**
@@ -142,18 +191,38 @@ export function applyStagedRestore(dataDir: string, log: Logger, now = Date.now(
   const marker = join(dir, 'pending.json');
   if (!existsSync(marker)) return null;
   const staged = join(dir, 'staged.sqlite');
+  const record = (o: Omit<RestoreOutcome, 'applied_at'>) => writeLastRestore(dataDir, { ...o, applied_at: now }, log);
   let pending: Pending;
   try {
     pending = JSON.parse(readFileSync(marker, 'utf8')) as Pending;
   } catch (err) {
     log.error('restore marker unreadable; skipped', { err });
     rmSync(marker, { force: true });
+    record({
+      backup: null,
+      staged_at: null,
+      ok: false,
+      error: 'the restore marker was unreadable',
+      previous_database: null,
+      extras_ok: null,
+    });
     return null;
   }
   rmSync(marker, { force: true });
+  const stagedAt = typeof pending.staged_at === 'number' ? pending.staged_at : null;
+  const failed = (error: string) =>
+    record({
+      backup: pending.backup ?? null,
+      staged_at: stagedAt,
+      ok: false,
+      error,
+      previous_database: null,
+      extras_ok: null,
+    });
   if (!existsSync(staged) || !isSqlite(staged)) {
     log.error('staged restore missing or not SQLite; skipped', { backup: pending.backup });
     rmSync(staged, { force: true });
+    failed('the staged copy was missing or not an SQLite database; the previous database was kept');
     return null;
   }
   const dbPath = join(dataDir, DATA_SUBDIRS.db);
@@ -173,8 +242,10 @@ export function applyStagedRestore(dataDir: string, log: Logger, now = Date.now(
     for (const [from, to] of moved) if (existsSync(to)) renameSync(to, from);
     rmSync(staged, { force: true });
     log.error('restore failed; the previous database is back', { backup: pending.backup, err });
+    failed(`swapping the database in failed (${(err as Error).message}); the previous database was kept`);
     return null;
   }
+  let extrasOk: boolean | null = null;
   if (pending.extras && /^[\w.-]+\.extras\.tar\.zst$/.test(pending.extras)) {
     const archive = join(backupsDir(dataDir), pending.extras);
     // Our own archive (adapters/ and vault/); GNU tar strips leading `/` and refuses `..` members.
@@ -182,9 +253,18 @@ export function applyStagedRestore(dataDir: string, log: Logger, now = Date.now(
       encoding: 'utf8',
       timeout: 30 * 60_000,
     });
-    if (r.status !== 0) log.error('restoring adapters and vault failed', { archive, err: r.stderr || r.error });
+    extrasOk = r.status === 0;
+    if (!extrasOk) log.error('restoring adapters and vault failed', { archive, err: r.stderr || r.error });
   }
   log.warn('database restored from backup', { backup: pending.backup, previous_database: moved.length ? kept : null });
+  record({
+    backup: pending.backup,
+    staged_at: stagedAt,
+    ok: true,
+    error: extrasOk === false ? 'the database was restored, but unpacking adapters and vault failed' : null,
+    previous_database: moved.length ? kept : null,
+    extras_ok: extrasOk,
+  });
   return pending.backup;
 }
 

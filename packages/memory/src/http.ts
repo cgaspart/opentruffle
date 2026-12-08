@@ -145,16 +145,16 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.get(listItems.path, (c) => {
     const q = readQuery(c, listItems.query);
     if (!q.ok) return q.res;
-    return c.json(
-      repo.listMemories({
-        q: q.data.q,
-        tag: q.data.tag,
-        includeRetired: q.data.include_retired,
-        cursor: q.data.cursor,
-        limit: q.data.limit,
-      }),
-      200,
-    );
+    const asOf = q.data.as_of;
+    const page = repo.listMemories({
+      q: q.data.q,
+      tag: q.data.tag,
+      includeRetired: q.data.include_retired,
+      asOf,
+      cursor: q.data.cursor,
+      limit: q.data.limit,
+    });
+    return c.json(asOf === undefined ? page : { ...page, as_of: asOf }, 200);
   });
 
   app.get(routes['GET /memory/items/:id'].path, (c) => {

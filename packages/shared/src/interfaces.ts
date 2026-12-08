@@ -304,11 +304,23 @@ export type CallToolCtx = Omit<ToolCtx, 'progress' | 'signal'> & { signal?: Abor
 /** AgentApi.callTool outcome: the tool ran (possibly with isError), or it is parked on an approval. */
 export type CallToolResult = ToolResult | { approval: Approval };
 
+/** Permission-relevant annotations of a tool (§4.3). */
+export type ToolCallAnnotations = { readOnlyHint?: boolean; destructiveHint?: boolean; payment?: boolean };
+
 export interface Tool {
   name: string;
   description: string;
   inputSchema: JSONSchema;
-  annotations: { readOnlyHint?: boolean; destructiveHint?: boolean; payment?: boolean };
+  /** Static annotations: what any call of the tool may do (the conservative reading). */
+  annotations: ToolCallAnnotations;
+  /**
+   * Optional per-call classification (§4.3, §4.10). When present, the permission gate uses the
+   * annotations it returns for this call in place of `annotations`, e.g. a browser click on a
+   * link is not destructive while one on "Place order" is a payment. It must be cheap, pure with
+   * respect to the call (no side effects) and must not throw; a gate that does not know the hook
+   * falls back to the static annotations, so those stay the conservative reading.
+   */
+  classify?(args: unknown): ToolCallAnnotations;
   execute(args: unknown, ctx: ToolCtx): Promise<ToolResult>;
 }
 

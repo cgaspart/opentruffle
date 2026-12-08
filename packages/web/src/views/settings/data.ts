@@ -7,7 +7,8 @@ import { errorMessage, toast } from '../../lib/toast';
 
 /** Query keys owned by Settings (other caches use lib/query's `qk`). */
 export const sk = {
-  memoryItems: (q: string, tag: string | null, history: boolean) => ['memory', 'items', q, tag, history] as const,
+  memoryItems: (q: string, tag: string | null, history: boolean, asOf: number | null = null) =>
+    ['memory', 'items', q, tag, history, asOf] as const,
   memoryItemsAll: ['memory', 'items'] as const,
   memoryTags: ['memory', 'tags'] as const,
   profile: ['memory', 'profile'] as const,

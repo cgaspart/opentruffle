@@ -68,6 +68,13 @@ export const MapResponse = z.object({
   built_at: Timestamp.nullable(),
   clusters: z.array(MapCluster),
   items: z.array(MapPoint),
+  /**
+   * `occurred_at` of each point, index-aligned with `items` (null when the item has none), so the
+   * Map can size every point by recency (§5.3) without fetching items. A parallel array rather
+   * than a sixth tuple element keeps older clients, which parse the five-element tuple strictly,
+   * working. Absent from older cores: clients then fall back to Now-view membership.
+   */
+  occurred_at: z.array(Timestamp.nullable()).optional(),
 });
 export type MapResponse = z.infer<typeof MapResponse>;
 

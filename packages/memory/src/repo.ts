@@ -88,6 +88,9 @@ const clamp01 = (x: number): number => Math.min(1, Math.max(0, Number.isFinite(x
 export const RETRACTED_REASONS = ['corrected', 'deleted', 'incorrect'] as const;
 export const isRetracted = (r: { retired_at: number | null; valid_to: number | null; retire_reason: string | null }) =>
   r.retired_at !== null && (r.valid_to === null || RETRACTED_REASONS.some((x) => r.retire_reason === x));
+/** `isRetracted` negated, as SQL over the row alias `a`. */
+export const NOT_RETRACTED_SQL = (a: string) =>
+  `(${a}.retired_at IS NULL OR (${a}.valid_to IS NOT NULL AND (${a}.retire_reason IS NULL OR ${a}.retire_reason NOT IN (${RETRACTED_REASONS.map((r) => `'${r}'`).join(', ')}))))`;
 
 /** Normalized statement text for restatement checks. */
 export const normText = (s: string): string =>
@@ -131,6 +134,8 @@ export interface ListMemoriesOptions {
   q?: string | undefined;
   tag?: string | undefined;
   includeRetired?: boolean | undefined;
+  /** Only versions valid at this instant (bi-temporal `as_of`); retracted rows never. */
+  asOf?: number | undefined;
   cursor?: string | undefined;
   limit?: number | undefined;
 }
@@ -390,7 +395,13 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
       const limit = Math.min(Math.max(o.limit ?? 50, 1), 200);
       const where: string[] = [];
       const args: unknown[] = [];
-      if (!o.includeRetired) {
+      if (o.asOf !== undefined) {
+        // The same validity test as retrieval's temporal leg (retrieve.ts `validUnder`): not
+        // retracted, started by then, and not yet ended (a correction's empty interval never held).
+        where.push(`${NOT_RETRACTED_SQL('m')} AND COALESCE(m.valid_from, m.created_at) <= ?
+          AND (m.valid_to IS NULL OR (m.valid_to > COALESCE(m.valid_from, m.created_at) AND m.valid_to > ?))`);
+        args.push(o.asOf, o.asOf);
+      } else if (!o.includeRetired) {
         where.push('m.retired_at IS NULL AND (m.valid_to IS NULL OR m.valid_to > ?)');
         args.push(ctx.clock.now());
       }

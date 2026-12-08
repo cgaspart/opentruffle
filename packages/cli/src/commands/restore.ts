@@ -19,7 +19,7 @@ import { DATA_SUBDIRS, type RouteResponse } from '@opentruffle/shared';
 import { bool, type Command } from '../command.js';
 import { type Ctx, SERVICE_USER } from '../context.js';
 import { reachableCore } from '../core-route.js';
-import { ApiCallError, CliError, EXIT, errorMessage, UsageError } from '../exit.js';
+import { ApiCallError, CliError, ConnectError, EXIT, errorMessage, UsageError } from '../exit.js';
 import type { ApiClient } from '../http/client.js';
 import { unitActive, userSystemctl } from '../local.js';
 import { formatBytes, formatTime, table } from '../output.js';
@@ -29,7 +29,8 @@ import { formatBytes, formatTime, table } from '../output.js';
  *
  * When core is reachable and the CLI is logged in, it goes through `POST /system/restore`: core
  * stages the snapshot, answers 202 and restarts, and swaps the database in before opening it
- * (works from any machine, no root). Otherwise (core down, `--local`, a backup file path, or
+ * (works from any machine, no root). Success is reported only once the restarted core says it
+ * applied that restore (`GET /system/backups` `last_restore`). Otherwise (core down, `--local`, a backup file path, or
  * `--no-start`) it runs on the box as root or the opentruffle user: core is stopped, the current
  * database is kept as `db/opentruffle.sqlite.pre-restore-<ts>` (with its WAL), the snapshot is
  * decompressed into place, and core is started again. `--extras` also restores the adapters and
@@ -175,38 +176,105 @@ async function restoreViaCore(ctx: Ctx, client: ApiClient, ref: string, extras: 
     }
   }
   const r = await client.call('POST /system/restore', { body: { backup: shown.name, extras, confirm: 'RESTORE' } });
-  let healthy: boolean | null = null;
+  let applied: AppliedCheck = { state: 'pending' };
   if (r.restarting) {
     if (!ctx.json) ctx.err('core is restarting with the restored database…');
-    // Give the old process time to go away before polling for the new one.
-    await ctx.deps.sleep(2000);
-    const deadline = ctx.deps.now() + 120_000;
-    healthy = false;
-    while (ctx.deps.now() < deadline) {
-      try {
-        await client.call('GET /auth/status', { timeoutMs: 5000 });
-        healthy = true;
-        break;
-      } catch {
-        await ctx.deps.sleep(2000);
-      }
-    }
+    applied = await waitForApplied(ctx, client, r.staged_at);
   }
+  const ok = !r.restarting || applied.state === 'applied';
   const result = {
-    ok: !r.restarting || healthy === true,
+    ok,
     restored: r.backup.name,
     extras: r.extras ? r.backup.extras : null,
     via: 'core' as const,
     restarting: r.restarting,
-    core_healthy: healthy,
+    /** Whether the restarted core reports the database replaced (null: core did not restart). */
+    applied: r.restarting ? applied.state === 'applied' : null,
+    core_healthy: r.restarting ? applied.state === 'applied' || applied.state === 'refused' : null,
+    error: applied.state === 'refused' || applied.state === 'timeout' ? applied.error : null,
+    previous_database: applied.state === 'applied' ? applied.previous : null,
   };
   if (ctx.json) ctx.printJson(result);
-  else {
+  else if (!r.restarting) {
+    ctx.out(`staged ${r.backup.name}${r.extras ? ' with adapters and vault' : ''}`);
+    ctx.out('the restore is applied the next time core starts');
+  } else if (applied.state === 'applied') {
     ctx.out(`restored ${r.backup.name}${r.extras ? ' with adapters and vault' : ''}`);
-    if (!r.restarting) ctx.out('the restore is applied the next time core starts');
-    else if (!healthy) ctx.out('! core is not answering yet after the restart (check: ot doctor)');
+    if (applied.previous) ctx.out(`the previous database is at ${applied.previous}`);
+    if (applied.error) ctx.out(`! ${applied.error}`);
+  } else if (applied.state === 'refused') {
+    ctx.out(`! ${r.backup.name} was not restored: ${applied.error}`);
+  } else {
+    const why = applied.state === 'timeout' ? applied.error : 'the restore could not be confirmed';
+    ctx.out(`! ${why} (check: ot restore --list, ot doctor)`);
   }
-  return result.ok ? EXIT.ok : EXIT.error;
+  return ok ? EXIT.ok : EXIT.error;
+}
+
+type AppliedCheck =
+  | { state: 'pending' }
+  | { state: 'applied'; previous: string | null; error: string | null }
+  | { state: 'refused'; error: string }
+  | { state: 'timeout'; error: string };
+
+/** How long the restarted core may take to come back (decompressing extras included). */
+const RESTORE_WAIT_MS = 180_000;
+/** Without an outcome record (older core): how long to wait for the old process to go away. */
+const OLD_CORE_GONE_MS = 60_000;
+
+const isDown = (err: unknown) =>
+  err instanceof ConnectError || (err instanceof ApiCallError && (err.exitCode === EXIT.tempfail || err.status >= 502));
+
+/**
+ * After the 202: confirm that a *new* core started and applied the restore. A current core
+ * records the outcome of each staged restore (`GET /system/backups` `last_restore`, matched by
+ * `staged_at`), so the answer is exact: the old core keeps answering with an older record until
+ * it exits. An older core has no record: wait until the old process has gone away (a connection
+ * error) before taking an answer as the new core, and report what can be known.
+ */
+async function waitForApplied(ctx: Ctx, client: ApiClient, stagedAt: number | undefined): Promise<AppliedCheck> {
+  const deadline = ctx.deps.now() + RESTORE_WAIT_MS;
+  if (stagedAt !== undefined) {
+    while (ctx.deps.now() < deadline) {
+      try {
+        const { last_restore: last } = await client.call('GET /system/backups', { timeoutMs: 5000 });
+        if (last && last.staged_at === stagedAt) {
+          return last.ok
+            ? { state: 'applied', previous: last.previous_database, error: last.error }
+            : { state: 'refused', error: last.error ?? 'the restarted core kept the previous database' };
+        }
+      } catch (err) {
+        if (!isDown(err)) throw err;
+      }
+      await ctx.deps.sleep(2000);
+    }
+    return { state: 'timeout', error: 'core did not report the restore as applied in time' };
+  }
+  // Older core: first see the old process go, then the new one answer.
+  let wentDown = false;
+  const goneBy = Math.min(deadline, ctx.deps.now() + OLD_CORE_GONE_MS);
+  while (ctx.deps.now() < goneBy) {
+    try {
+      await client.call('GET /auth/status', { timeoutMs: 5000 });
+    } catch (err) {
+      if (!isDown(err)) throw err;
+      wentDown = true;
+      break;
+    }
+    await ctx.deps.sleep(500);
+  }
+  if (!wentDown) return { state: 'timeout', error: 'core did not restart, so the restore was not applied yet' };
+  while (ctx.deps.now() < deadline) {
+    try {
+      await client.call('GET /auth/status', { timeoutMs: 5000 });
+      // An older core cannot say whether the swap succeeded; it is back, which is all we know.
+      return { state: 'applied', previous: null, error: null };
+    } catch (err) {
+      if (!isDown(err)) throw err;
+      await ctx.deps.sleep(2000);
+    }
+  }
+  return { state: 'timeout', error: 'core is not answering yet after the restart' };
 }
 
 function listLocal(ctx: Ctx): number {

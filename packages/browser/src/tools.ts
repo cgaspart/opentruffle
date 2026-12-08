@@ -22,15 +22,14 @@ import { checkUrlResolved, type HostLookup } from './urls.js';
 // browser_open / snapshot / click / type / select / screenshot / close (§4.2, provider 'browser').
 //
 // Permissions (§4.3, §4.10 "purchases and submissions are classed as destructive writes"): open,
-// snapshot, screenshot and close are read-only. click, type and select carry the static
-// annotation `destructiveHint: true` because any of them can submit a form or buy something, and
-// the gate only sees static annotations: the Tool contract has no per-call classification, so the
-// gate cannot tell a link click from "Place order" (contract gap, see `classify` below). With the
-// default global permission `read_only` the gate therefore blocks every click, fill and select;
-// browser automation needs the global permission `auto_review` (the reviewer sees each call) or
-// `read_write`. Each tool also exposes `classify(args)`, the per-call annotations a gate can use
-// once the contract offers a hook: link/tab/option clicks and plain fills are not destructive,
-// submits and button clicks are, and buttons named like a purchase are payments.
+// snapshot, screenshot and close are read-only. click, type and select classify each call
+// (`Tool.classify`, which the agent's permission gate uses in place of the static annotations):
+// clicks on links, tabs, options and other navigation or form controls, plain fills and selects
+// are non-destructive writes, so the default global permission `read_only` lets them through;
+// submits (`browser_type` with `submit`) and button clicks are destructive, and buttons named like
+// a purchase are payments (approval). An element the latest snapshot does not describe is treated
+// as a button. The static annotation stays `destructiveHint: true`: it is what a consumer without
+// the per-call hook sees, and the conservative reading of what any call of these tools can do.
 // ---------------------------------------------------------------------------
 
 /** Characters of a snapshot returned to the model. */
@@ -101,7 +100,7 @@ export function classifyBrowserCall(name: string, args: unknown, ref?: RefInfo):
   }
 }
 
-/** A browser tool with its per-call classification (see the note at the top of this file). */
+/** A browser tool; every one classifies its calls (see the note at the top of this file). */
 export type BrowserTool = Tool & { classify(args: unknown): BrowserAnnotations };
 
 /**

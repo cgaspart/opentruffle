@@ -27,6 +27,7 @@ import {
   type KernelDeps,
   type Logger,
   type OtConfig,
+  type RestoreOutcome,
   type RestoreRequest,
   type RestoreResult,
   type SettingsRepo,
@@ -39,7 +40,7 @@ import { type Argon2Params, type AuthServices, createAuthServices } from './auth
 import { ExportDownloads, runBackup, runExport } from './backup.js';
 import { type CommandRunner, execCommand } from './commands.js';
 import { missingJobHandlers, registerSystemJobs, trackedJobs } from './jobs.js';
-import { defaultRestart, listBackups, RestoreError, stageRestore } from './restore.js';
+import { defaultRestart, listBackups, RestoreError, readLastRestore, stageRestore } from './restore.js';
 import { createSecrets, type Secrets } from './secrets.js';
 import { createServerState, type ServerState } from './state.js';
 import {
@@ -182,6 +183,8 @@ export interface Core {
   exportData(): ReturnType<typeof runExport>;
   /** `GET /system/backups`. */
   listBackups(): BackupFile[];
+  /** `GET /system/backups` `last_restore`. */
+  lastRestore(): RestoreOutcome | null;
   /** `POST /system/restore`: stage the backup, then restart (applied by start.ts). */
   restore(req: RestoreRequest): Promise<RestoreResult>;
   /** Job types with a registered handler. */
@@ -450,7 +453,8 @@ export function createCore(o: CoreOptions): Core {
   const exportData = singleFlight(() => runExport({ ...backupDeps, downloads }));
   registerSystemJobs({ jobs, backup, updates, airgap: () => settings.get('airgap') });
   const restart = o.restart === undefined ? defaultRestart() : o.restart;
-  let restoring = false;
+  /** One restore at a time: `staging` from before the first await, `restarting` once staged. */
+  let restoreState: 'idle' | 'staging' | 'restarting' = 'idle';
 
   const missing = missingJobHandlers(tracked.registered());
   if (missing.length) throw new Error(`no handler registered for job types: ${missing.join(', ')}`);
@@ -524,12 +528,30 @@ export function createCore(o: CoreOptions): Core {
     backup,
     exportData,
     listBackups: () => listBackups(dataDir),
+    lastRestore: () => readLastRestore(dataDir),
     async restore(req) {
-      if (restoring) throw new RestoreError(409, 'restore_pending', 'a restore is already staged; core is restarting');
-      const staged = await stageRestore({ dataDir, log: log.child({ mod: 'restore' }), now: () => clock.now() }, req);
-      restoring = restart !== null;
+      // The flag is set before the first await, so a second request cannot pass this check while
+      // the first is still staging (both would fill the restore directory at once).
+      if (restoreState === 'restarting')
+        throw new RestoreError(409, 'restore_pending', 'a restore is already staged; core is restarting');
+      if (restoreState === 'staging')
+        throw new RestoreError(409, 'restore_in_progress', 'another restore is being staged');
+      restoreState = 'staging';
+      let staged: Awaited<ReturnType<typeof stageRestore>>;
+      try {
+        staged = await stageRestore({ dataDir, log: log.child({ mod: 'restore' }), now: () => clock.now() }, req);
+      } catch (err) {
+        restoreState = 'idle';
+        throw err;
+      }
+      restoreState = restart ? 'restarting' : 'idle';
       if (restart) restart();
-      return { backup: staged.backup, extras: staged.extras, restarting: restart !== null };
+      return {
+        backup: staged.backup,
+        extras: staged.extras,
+        restarting: restart !== null,
+        staged_at: staged.staged_at,
+      };
     },
     registeredJobs: () => tracked.registered(),
     resync() {

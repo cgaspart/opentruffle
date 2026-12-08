@@ -1,7 +1,15 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isLanHost, normalizeBoxUrl, normalizeFingerprint } from '../src/commands/auth.js';
+import {
+  caFingerprint,
+  isLanHost,
+  normalizeBoxUrl,
+  normalizeFingerprint,
+  parseFetchedCa,
+  prettyFingerprint,
+} from '../src/commands/auth.js';
 import { EXIT } from '../src/exit.js';
 import { type FakeCore, ot, startFakeCore, type TestEnv, testEnv } from './helpers.js';
 
@@ -186,5 +194,99 @@ describe('ot login / whoami / logout', () => {
     t = testEnv({ answers: ['x'] });
     const r = await ot(t, 'connect', '127.0.0.1:1', '--json');
     expect(r.code).toBe(EXIT.tempfail);
+  });
+});
+
+const tls = (f: string) => readFileSync(join(import.meta.dirname, 'fixtures', 'tls', f), 'utf8');
+
+describe('LAN CA trust on first use (--ca-fingerprint / --fetch-ca)', () => {
+  const boxCa = tls('box-ca.crt');
+  const otherCa = tls('other-ca.crt');
+  const boxFp = caFingerprint(boxCa);
+
+  /** An HTTPS box whose certificate the box CA signed; `caBody` is what GET /system/lan/ca.crt sends. */
+  async function tlsBox(caBody: string) {
+    core = await startFakeCore({
+      apiKey: 'otk_minted_1',
+      tls: { key: tls('server.key'), cert: tls('server.crt') },
+      handlers: {
+        'GET /system/lan/ca.crt': () => ({ raw: caBody, contentType: 'application/x-pem-file' }),
+        'GET /auth/status': () => ({ json: { setup_complete: true, authenticated: false, device_id: null } }),
+        'POST /auth/login': () => ({
+          json: { session: { device_id: 'dev-1', expires_at: 2_000_000_000_000 }, token: 'tok-1' },
+        }),
+        'POST /api-keys': () => ({ status: 201, json: key('key-1', 'otk_minted_1') }),
+        'POST /auth/logout': () => ({ json: { ok: true } }),
+      },
+    });
+    return core;
+  }
+  const savedCa = () => join(t!.dir, 'ca-127.0.0.1.crt');
+
+  it('pins the CA when the fingerprint matches and saves only that certificate', async () => {
+    const c = await tlsBox(boxCa);
+    t = testEnv({ stdin: 'correct horse' });
+    const r = await ot(t, 'login', c.url, '--ca-fingerprint', prettyFingerprint(boxFp), '--passphrase-stdin', '--json');
+    expect(r.code, r.err).toBe(0);
+    expect(readFileSync(savedCa(), 'utf8')).toBe(new X509Certificate(boxCa).toString());
+    expect(JSON.parse(readFileSync(join(t.dir, 'cli.json'), 'utf8'))).toMatchObject({ ca_file: savedCa() });
+    expect(c.callsTo('POST /api-keys')).toHaveLength(1);
+  });
+
+  it('refuses a CA whose fingerprint does not match', async () => {
+    const c = await tlsBox(otherCa);
+    t = testEnv({ stdin: 'correct horse' });
+    const r = await ot(t, 'login', c.url, '--ca-fingerprint', boxFp, '--passphrase-stdin');
+    expect(r.code).toBe(EXIT.auth);
+    expect(r.err).toMatch(/not the one given/);
+    expect(existsSync(savedCa())).toBe(false);
+    expect(c.callsTo('POST /auth/login')).toHaveLength(0);
+  });
+
+  it('refuses a bundle that adds another CA behind the matching one', async () => {
+    const c = await tlsBox(`${boxCa}${otherCa}`);
+    t = testEnv({ stdin: 'correct horse' });
+    const r = await ot(t, 'login', c.url, '--ca-fingerprint', boxFp, '--passphrase-stdin');
+    expect(r.code).toBe(EXIT.auth);
+    expect(r.err).toMatch(/more than one certificate/);
+    expect(existsSync(savedCa())).toBe(false);
+    expect(c.callsTo('POST /auth/login')).toHaveLength(0);
+  });
+
+  it('refuses the bundle with --fetch-ca too, before asking', async () => {
+    const c = await tlsBox(`${boxCa}${otherCa}`);
+    t = testEnv({ answers: ['y'], stdin: 'correct horse' });
+    const r = await ot(t, 'login', c.url, '--fetch-ca', '--passphrase-stdin');
+    expect(r.code).toBe(EXIT.auth);
+    expect(t.io.asked).toEqual([]);
+    expect(existsSync(savedCa())).toBe(false);
+  });
+
+  it('checks what the box sent: one certificate, a CA, nothing else', () => {
+    expect(parseFetchedCa(boxCa).fp).toBe(boxFp);
+    expect(() => parseFetchedCa(`${boxCa}${otherCa}`)).toThrow(/more than one/);
+    expect(() => parseFetchedCa(`${boxCa}\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n`)).toThrow(
+      /more than one/,
+    );
+    expect(() => parseFetchedCa(`junk before\n${boxCa}`)).toThrow(/more than one/);
+    expect(() => parseFetchedCa(tls('server.crt'))).toThrow(/not a certificate authority/);
+    expect(() => parseFetchedCa('not a certificate')).toThrow(/valid CA certificate/);
+  });
+
+  it('`ot status` on the box prints the CA fingerprint from disk without a login', async () => {
+    core = await startFakeCore({
+      handlers: {
+        'GET /auth/status': () => ({ json: { setup_complete: true, authenticated: false, device_id: null } }),
+      },
+    });
+    t = testEnv({ env: { OT_URL: core.url } });
+    const dir = join(t.deps.sysRoot, 'etc', 'opentruffle', 'tls');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'ca.crt'), boxCa);
+    const r = await ot(t, 'status');
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`lan ca       SHA-256 ${prettyFingerprint(boxFp)}`);
+    const j = await ot(t, 'status', '--json');
+    expect(j.json()).toMatchObject({ lan_ca_sha256: boxFp });
   });
 });

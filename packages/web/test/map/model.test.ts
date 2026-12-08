@@ -187,6 +187,28 @@ describe('buildGraph', () => {
     }
   });
 
+  it('grades sizes by the occurred_at the map itself carries, ignoring the fallback', () => {
+    const now = Date.UTC(2026, 11, 8);
+    const map = sampleMap();
+    const ages: Record<string, number> = { i7: 3_600_000, i8: 3 * 86_400_000, i9: 6 * 86_400_000 };
+    const withTimes = { ...map, occurred_at: map.items.map((p) => (p[0] in ages ? now - ages[p[0]]! : null)) };
+    const index = buildIndex(withTimes);
+    expect(index.occurredAt?.get('i7')).toBe(now - 3_600_000);
+    expect(index.occurredAt?.has('i1')).toBe(false);
+    // Fallback recency is not consulted once the map has its own timestamps.
+    const g = buildGraph(index, { recentIds: new Set(['i1']), now });
+    const [a, b, c] = ['i7', 'i8', 'i9'].map((id) => g.getNodeAttribute(id, 'size'));
+    expect(a).toBeGreaterThan(b!);
+    expect(b).toBeGreaterThan(c!);
+    expect(c).toBeGreaterThan(g.getNodeAttribute('i1', 'size'));
+    expect(g.getNodeAttribute('i1', 'size')).toBe(g.getNodeAttribute('i2', 'size'));
+  });
+
+  it('treats a missing or misaligned occurred_at as an older core', () => {
+    expect(buildIndex(sampleMap()).occurredAt).toBeNull();
+    expect(buildIndex({ ...sampleMap(), occurred_at: [1] }).occurredAt).toBeNull();
+  });
+
   it('pins the bounding box to the layout', () => {
     expect(graphBBox(buildIndex(sampleMap()))).toEqual({ x: [-12.5, 11], y: [-3.2, 2.4] });
     expect(graphBBox(buildIndex({ ...sampleMap(), items: [] }))).toBeNull();

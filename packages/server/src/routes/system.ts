@@ -6,6 +6,7 @@ import {
   type BackupResult,
   type ExportResult,
   LogsQuery,
+  type RestoreOutcome,
   type RestoreRequest,
   type RestoreResult,
   routes,
@@ -29,6 +30,8 @@ export interface SystemRoutesDeps {
   downloads: ExportDownloads;
   /** `GET /system/backups` (absent: an empty list). */
   listBackups?: () => BackupFile[];
+  /** `GET /system/backups` `last_restore` (absent: null). */
+  lastRestore?: () => RestoreOutcome | null;
   /** `POST /system/restore` (absent: 501). */
   restore?: (req: RestoreRequest) => Promise<RestoreResult>;
   now: () => number;
@@ -126,7 +129,9 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
     });
   });
 
-  app.get(R['GET /system/backups'].path, (c) => c.json({ backups: d.listBackups?.() ?? [] }));
+  app.get(R['GET /system/backups'].path, (c) =>
+    c.json({ backups: d.listBackups?.() ?? [], last_restore: d.lastRestore?.() ?? null }),
+  );
 
   app.post(R['POST /system/restore'].path, async (c) => {
     const body = await readJson(c, R['POST /system/restore'].body);
@@ -152,7 +157,8 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
   app.get(R['GET /system/lan/ca.crt'].path, () => {
     // Public (auth 'none'): a client bootstraps trust from it before it can sign in. It is only a
     // certificate; clients pin it by the SHA-256 fingerprint the owner confirms (RemoteStatus
-    // `lan_ca_sha256`, shown in Settings and by `ot connect`), never by having downloaded it.
+    // `lan_ca_sha256`, shown in Settings → Remote and by `ot status` / `ot remote status`), never
+    // by having downloaded it; `ot login --ca-fingerprint` pins only the one certificate checked.
     const path = system.lanCaPath();
     if (!existsSync(path)) throw new HttpError(404, 'not_found', 'no LAN certificate authority on this box');
     const pem = readFileSync(path);

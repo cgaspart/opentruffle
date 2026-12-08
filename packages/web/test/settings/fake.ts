@@ -877,8 +877,20 @@ export class SettingsBackend extends MockBackend {
     const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') ?? 50)));
     const offset = Number(url.searchParams.get('cursor') ?? 0) || 0;
     const matches = (x: Memory) => (!q || x.text.toLowerCase().includes(q)) && (!tag || x.tags.includes(tag));
+    const asOfRaw = url.searchParams.get('as_of');
+    const asOf = asOfRaw !== null && /^\d+$/.test(asOfRaw) ? Number(asOfRaw) : null;
     let rows: Memory[];
-    if (history) {
+    if (asOf !== null) {
+      // Core's point-in-time filter: not retracted, started by then and not yet ended.
+      const retracted = (x: Memory) =>
+        x.retired_at !== null &&
+        (x.valid_to == null || ['corrected', 'deleted', 'incorrect'].includes(x.retire_reason ?? ''));
+      rows = this.st.memories.filter((x) => {
+        const start = x.valid_from ?? x.created_at;
+        const end = x.valid_to ?? null;
+        return matches(x) && !retracted(x) && start <= asOf && (end === null || (end > start && end > asOf));
+      });
+    } else if (history) {
       // Whole chains, so the editor can show every version of a matching memory.
       const keep = new Set<string>();
       for (const x of this.st.memories) if (matches(x)) for (const id of this.chainOf(x.id)) keep.add(id);
@@ -889,7 +901,7 @@ export class SettingsBackend extends MockBackend {
     rows.sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id));
     const page = rows.slice(offset, offset + limit);
     const next = offset + limit < rows.length ? String(offset + limit) : null;
-    this.json(res, 200, { items: page, next_cursor: next });
+    this.json(res, 200, { items: page, next_cursor: next, ...(asOf !== null ? { as_of: asOf } : {}) });
   }
 
   /**

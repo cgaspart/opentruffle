@@ -253,4 +253,84 @@ describe('ot restore', () => {
     });
     expect(t.ran.some((x) => x.cmd === 'systemctl')).toBe(false);
   });
+
+  const backup7 = { name: 'opentruffle-2026-12-07.sqlite.zst', bytes: 10, created_at: 1, extras: null };
+  const outcome = (o: { staged_at: number; ok: boolean; error?: string | null }) => ({
+    backup: backup7.name,
+    staged_at: o.staged_at,
+    ok: o.ok,
+    error: o.error ?? null,
+    applied_at: 5,
+    previous_database: o.ok ? '/data/db/opentruffle.sqlite.pre-restore-x' : null,
+    extras_ok: null,
+  });
+
+  /** A core that restarts after the 202: the old process answers `polls` more times before the new one. */
+  async function restartingCore(final: ReturnType<typeof outcome>, polls = 2) {
+    let restored = false;
+    let seen = 0;
+    core = await startFakeCore({
+      apiKey: 'k',
+      handlers: {
+        'GET /auth/status': () => ({ json: { setup_complete: true, authenticated: true, device_id: null } }),
+        'GET /system/backups': () => {
+          if (!restored) return { json: { backups: [backup7], last_restore: null } };
+          seen++;
+          if (seen <= polls) return { json: { backups: [backup7], last_restore: outcome({ staged_at: 1, ok: true }) } };
+          if (seen === polls + 1)
+            return { status: 503, json: { error: { code: 'unavailable', message: 'restarting' } } };
+          return { json: { backups: [backup7], last_restore: final } };
+        },
+        'POST /system/restore': () => {
+          restored = true;
+          return { status: 202, json: { backup: backup7, extras: false, restarting: true, staged_at: 1234 } };
+        },
+      },
+    });
+    return core;
+  }
+
+  it('reports success only once the restarted core says it applied this restore', async () => {
+    const c = await restartingCore(outcome({ staged_at: 1234, ok: true }));
+    t = testEnv({ env: { OT_URL: c.url, OT_API_KEY: 'k' } });
+    const r = await ot(t, 'restore', '2026-12-07', '--yes', '--json');
+    expect(r.code).toBe(0);
+    expect(r.json()).toMatchObject({ ok: true, applied: true, restarting: true, error: null });
+    // The old core's answers (an older record) did not count as success.
+    expect(c.callsTo('GET /system/backups').length).toBeGreaterThanOrEqual(5);
+  });
+
+  it('fails when the restarted core kept the previous database', async () => {
+    const c = await restartingCore(outcome({ staged_at: 1234, ok: false, error: 'the staged copy was missing' }));
+    t = testEnv({ env: { OT_URL: c.url, OT_API_KEY: 'k' } });
+    const r = await ot(t, 'restore', '2026-12-07', '--yes');
+    expect(r.code).toBe(EXIT.error);
+    expect(r.out).toContain('was not restored: the staged copy was missing');
+    expect(r.out).not.toMatch(/^restored /m);
+  });
+
+  it('against an older core, waits for the old process to go before trusting an answer', async () => {
+    let restored = false;
+    let status = 0;
+    core = await startFakeCore({
+      apiKey: 'k',
+      handlers: {
+        'GET /auth/status': () => {
+          if (restored && ++status === 3) return { status: 503, json: { error: { code: 'down', message: 'down' } } };
+          return { json: { setup_complete: true, authenticated: true, device_id: null } };
+        },
+        'GET /system/backups': () => ({ json: { backups: [backup7] } }),
+        'POST /system/restore': () => {
+          restored = true;
+          return { status: 202, json: { backup: backup7, extras: false, restarting: true } };
+        },
+      },
+    });
+    t = testEnv({ env: { OT_URL: core.url, OT_API_KEY: 'k' } });
+    const r = await ot(t, 'restore', '2026-12-07', '--yes', '--json');
+    expect(r.code).toBe(0);
+    expect(r.json()).toMatchObject({ ok: true, applied: true });
+    // Two answers from the old core, the outage, then the new core.
+    expect(status).toBe(4);
+  });
 });

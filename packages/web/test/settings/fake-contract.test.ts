@@ -114,6 +114,16 @@ describe('memory history', () => {
     expect(heldAt(all.items.find((m) => m.id === 'mem_employer_1')!, utc(2025, 10, 1))).toBe(false);
   });
 
+  it('answers as_of with the versions that held then, like core', async () => {
+    await login();
+    const ts = utc(2025, 2, 1);
+    const then = await api.call('GET /memory/items', { query: { q: 'works at', as_of: ts } });
+    expect(then.as_of).toBe(ts);
+    expect(then.items.map((m) => m.id)).toEqual(['mem_employer_1']);
+    const now = await api.call('GET /memory/items', { query: { q: 'works at' } });
+    expect(now.as_of).toBeUndefined();
+  });
+
   it('filters by tag, counts tags and pages with a cursor', async () => {
     await login();
     const fam = await api.call('GET /memory/items', { query: { tag: 'family' } });

@@ -142,8 +142,8 @@ export function MapView() {
   const [webgl] = useState(supportsWebGL2);
 
   const indexQ = useMapIndex(view);
-  const recency = useRecency();
   const index = indexQ.data && indexQ.data.view === view ? indexQ.data : undefined;
+  const recency = useRecency(index);
   useMapLiveUpdates();
 
   // Leaving the Map drops its transient state.

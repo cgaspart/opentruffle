@@ -368,7 +368,8 @@ export const RemoteStatus = z.object({
   lan_url: z.string().nullable(),
   /**
    * SHA-256 fingerprint of the LAN CA certificate (DER, lowercase hex), null without one. Shown in
-   * Settings → Remote so a new client can confirm the certificate it fetched from the
+   * Settings → Remote and by `ot remote status` (`ot status` on the box prints it from the CA file
+   * without a login) so a new client can confirm the certificate it fetched from the
    * unauthenticated `GET /system/lan/ca.crt` (trust on first use, like an SSH host key).
    */
   lan_ca_sha256: z.string().nullable().optional(),
@@ -433,10 +434,38 @@ export type RestoreRequest = z.input<typeof RestoreRequest>;
 export const RestoreResult = z.object({
   backup: BackupFile,
   extras: z.boolean(),
-  /** Core restarts right after answering; poll `GET /auth/status` until it is back. */
+  /**
+   * Core restarts right after answering. To know the restore was applied, poll
+   * `GET /system/backups` until `last_restore.staged_at` equals `staged_at` (connection errors in
+   * between are the restart) and read its `ok`; `GET /auth/status` answering only says some core
+   * is up, possibly still the old one.
+   */
   restarting: z.boolean(),
+  /** When this restore was staged; matches `RestoreOutcome.staged_at` once applied. Absent from older cores. */
+  staged_at: Timestamp.optional(),
 });
 export type RestoreResult = z.infer<typeof RestoreResult>;
+
+/**
+ * `<data>/restore/last.json`: what the last start did with a staged restore (written by
+ * `applyStagedRestore` whether it swapped the database in or kept the old one), served as
+ * `GET /system/backups` `last_restore`.
+ */
+export const RestoreOutcome = z.object({
+  /** The staged backup's name (null when the marker naming it was unreadable). */
+  backup: z.string().nullable(),
+  /** `RestoreResult.staged_at` of the restore this outcome belongs to (null: unknown). */
+  staged_at: Timestamp.nullable(),
+  /** True when the database was replaced. */
+  ok: z.boolean(),
+  error: z.string().nullable(),
+  applied_at: Timestamp,
+  /** Where the replaced database was kept (`db/opentruffle.sqlite.pre-restore-<ts>`). */
+  previous_database: z.string().nullable(),
+  /** With `extras`: whether adapters/ and vault/ were unpacked (null when not asked for). */
+  extras_ok: z.boolean().nullable(),
+});
+export type RestoreOutcome = z.infer<typeof RestoreOutcome>;
 
 // ---------------------------------------------------------------------------
 // Vault-backed secrets Settings stores for other packages (`GET|PUT|DELETE /secrets[/:key]`)

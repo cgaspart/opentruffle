@@ -10,6 +10,7 @@ import { isIOS, isStandalone } from '../../../lib/platform';
 import { disablePush, enablePush, PushError, pushSupport } from '../../../lib/push';
 import { errorMessage, toast } from '../../../lib/toast';
 import { merge, sk, usePatchSettings } from '../data';
+import { SecretField } from '../secrets';
 import { Badge, Loaded, Panel, Row, SectionHeader, Select, Switch, TimeInput } from '../ui';
 import { describeWindow, isQuietNow } from './quiet';
 
@@ -215,7 +216,7 @@ function ChannelsPanel({ s }: { s: Settings }) {
           value={telegram}
           onChange={(e) => setTelegram(e.target.value)}
           placeholder="123456789"
-          hint="Needs the Telegram app connected. Send /start to your bot to find the id."
+          hint="Needs a bot token (below) or the Telegram app connected. Send /start to your bot to find the id."
           inputMode="numeric"
         />
         <div className="grid gap-3 sm:grid-cols-2">
@@ -248,6 +249,43 @@ function ChannelsPanel({ s }: { s: Settings }) {
           </Button>
         </div>
       </form>
+      <div className="mt-4 flex flex-col gap-3 border-t border-line pt-4" data-testid="channel-credentials">
+        <p className="text-[13.5px] text-ink-3">
+          Credentials, kept in the box’s vault. An open ntfy server needs none; one with access control takes a token,
+          or a user name and password.
+        </p>
+        <SecretField
+          vaultKey="notify.telegram.bot_token"
+          label="Telegram bot token"
+          what="Telegram"
+          placeholder="123456:ABC-DEF…"
+          hint="From @BotFather. Not needed when the Telegram app is connected."
+          testId="secret-telegram-bot-token"
+        />
+        <SecretField
+          vaultKey="notify.ntfy.token"
+          label="ntfy access token"
+          what="ntfy"
+          placeholder="tk_…"
+          hint="Used instead of a user name and password when both are stored."
+          testId="secret-ntfy-token"
+        />
+        <div className="grid gap-3 sm:grid-cols-2">
+          <SecretField
+            vaultKey="notify.ntfy.username"
+            label="ntfy user name"
+            what="ntfy"
+            secret={false}
+            testId="secret-ntfy-username"
+          />
+          <SecretField
+            vaultKey="notify.ntfy.password"
+            label="ntfy password"
+            what="ntfy"
+            testId="secret-ntfy-password"
+          />
+        </div>
+      </div>
     </Panel>
   );
 }

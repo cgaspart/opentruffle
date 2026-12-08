@@ -82,4 +82,36 @@ test.describe('settings review fixes', () => {
     await expect(page.getByTestId('web-search-key')).toContainText('brave_api_key');
     await expect(page.getByTestId('web-search-key')).toContainText('fall back to SearXNG');
   });
+
+  test('notification channel and Home Assistant credentials go to the vault', async ({ page, fake, settings }) => {
+    await settings('/settings/notifications');
+    const telegram = page.getByTestId('secret-telegram-bot-token');
+    await expect(telegram).toHaveAttribute('data-set', 'false');
+    await telegram.getByLabel('Telegram bot token').fill('123456:ABC-secret');
+    await telegram.getByRole('button', { name: 'Save' }).click();
+    await expect(telegram).toHaveAttribute('data-set', 'true');
+    await expect(telegram.getByText('Stored in the vault')).toBeVisible();
+    // The value never comes back to the page.
+    await expect(telegram.getByLabel('Telegram bot token')).toHaveValue('');
+    const user = page.getByTestId('secret-ntfy-username');
+    await user.getByLabel('ntfy user name').fill('dana');
+    await user.getByRole('button', { name: 'Save' }).click();
+    await expect(user).toHaveAttribute('data-set', 'true');
+    await user.getByRole('button', { name: 'Remove' }).click();
+    await expect(user).toHaveAttribute('data-set', 'false');
+    const puts = await requestsTo(fake, 'PUT', /^\/secrets\//);
+    expect(puts.map((r) => r.path)).toEqual([
+      '/api/secrets/notify.telegram.bot_token',
+      '/api/secrets/notify.ntfy.username',
+    ]);
+    expect(await requestsTo(fake, 'DELETE', '/secrets/notify.ntfy.username')).toHaveLength(1);
+
+    await settings('/settings/ambient');
+    await page.getByRole('radio', { name: 'Home Assistant' }).click();
+    const url = page.getByTestId('secret-ha-url');
+    await url.getByLabel('Home Assistant address').fill('http://homeassistant.local:8123');
+    await url.getByRole('button', { name: 'Save' }).click();
+    await expect(url).toHaveAttribute('data-set', 'true');
+    await expect(page.getByTestId('secret-ha-token')).toHaveAttribute('data-set', 'false');
+  });
 });

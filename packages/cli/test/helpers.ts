@@ -1,5 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,6 +46,8 @@ export interface FakeCoreOptions {
   extra?: (req: IncomingMessage, res: ServerResponse, body: Buffer) => boolean | Promise<boolean>;
   /** Listen on a unix socket instead of TCP. */
   socketPath?: string;
+  /** Serve HTTPS with this key and certificate (PEM) instead of plain HTTP. */
+  tls?: { key: string | Buffer; cert: string | Buffer };
 }
 
 export interface FakeCore {
@@ -90,7 +93,7 @@ export function sseFrame(f: { id?: string; event: string; data: unknown }): stri
 export async function startFakeCore(o: FakeCoreOptions = {}): Promise<FakeCore> {
   const apiKey = o.apiKey ?? 'test-key';
   const calls: FakeRequest[] = [];
-  const server = createServer(async (req, res) => {
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const rawBody = Buffer.concat(chunks);
@@ -161,12 +164,17 @@ export async function startFakeCore(o: FakeCoreOptions = {}): Promise<FakeCore> 
       if (!res.headersSent) apiError(res, 500, 'internal', (err as Error).message);
       else res.end();
     }
-  });
+  };
+  const server: Server = o.tls
+    ? createHttpsServer({ key: o.tls.key, cert: o.tls.cert }, (req, res) => void handler(req, res))
+    : createServer((req, res) => void handler(req, res));
   await new Promise<void>((resolve) => {
     if (o.socketPath) server.listen(o.socketPath, resolve);
     else server.listen(0, '127.0.0.1', resolve);
   });
-  const url = o.socketPath ? `unix:${o.socketPath}` : `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const url = o.socketPath
+    ? `unix:${o.socketPath}`
+    : `${o.tls ? 'https' : 'http'}://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return {
     url,
     calls,

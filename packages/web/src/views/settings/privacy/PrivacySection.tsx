@@ -9,6 +9,7 @@ import { useSettings } from '../../../lib/auth';
 import { qk } from '../../../lib/query';
 import { errorMessage, toast } from '../../../lib/toast';
 import { merge, sk, usePatchSettings } from '../data';
+import { SECRETS_KEY, useSecretIsSet } from '../secrets';
 import { formatBytesShort } from '../system/format';
 import { Badge, ConfirmDialog, Loaded, Panel, Row, SectionHeader, Segmented, Select, Switch } from '../ui';
 
@@ -161,8 +162,6 @@ export const SEARCH_VAULT_KEY = { brave: 'brave_api_key', exa: 'exa_api_key' } a
   SecretKey
 >;
 
-const SECRETS_KEY = ['secrets'] as const;
-
 /** An API key the box keeps in its vault: whether it is set, and a field to set or replace it. */
 function VaultKeyNote({
   what,
@@ -176,12 +175,7 @@ function VaultKeyNote({
   testId: string;
 }) {
   const qc = useQueryClient();
-  const status = useQuery({
-    queryKey: SECRETS_KEY,
-    queryFn: async ({ signal }) => (await api.call('GET /secrets', { signal })).secrets,
-    staleTime: 30_000,
-  });
-  const isSet = status.data?.find((x) => x.key === vaultKey)?.set === true;
+  const isSet = useSecretIsSet(vaultKey);
   const [value, setValue] = useState('');
   const refresh = () => void qc.invalidateQueries({ queryKey: SECRETS_KEY });
   const save = useMutation({

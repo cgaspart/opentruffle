@@ -111,6 +111,7 @@ import {
   RecoveryResponse,
   RemoteRequest,
   RemoteStatus,
+  RestoreOutcome,
   RestoreRequest,
   RestoreResult,
   SecretKey,
@@ -672,10 +673,25 @@ export const routes = {
       q: z.string().optional(),
       tag: z.string().optional(),
       include_retired: QueryBool.optional(),
+      /**
+       * Point-in-time view (§4.6 bi-temporal, Unix ms): only the versions that held at that
+       * moment (valid time), retracted rows never; `include_retired` is then moot. Settings →
+       * Memory "True on <date>".
+       */
+      as_of: QueryInt.pipe(z.number().int().nonnegative()).optional(),
       cursor: z.string().optional(),
       limit: QueryInt.optional(),
     }),
-    response: z.object({ items: z.array(Memory), next_cursor: z.string().nullable() }),
+    response: z.object({
+      items: z.array(Memory),
+      next_cursor: z.string().nullable(),
+      /**
+       * Echo of the applied `as_of`. Older cores ignore the parameter and leave this out, so a
+       * client can tell a filtered page from an unfiltered one and fall back to working the
+       * snapshot out itself.
+       */
+      as_of: z.number().int().nonnegative().optional(),
+    }),
   }),
   'GET /memory/items/:id': route({
     method: 'GET',
@@ -1259,7 +1275,11 @@ export const routes = {
     path: '/system/backups',
     owner: 'server',
     auth: 'session',
-    response: z.object({ backups: z.array(BackupFile) }),
+    response: z.object({
+      backups: z.array(BackupFile),
+      /** The last staged restore a start applied or refused (null: none yet). Absent from older cores. */
+      last_restore: RestoreOutcome.nullable().optional(),
+    }),
   }),
   /** Credential-level (a browser session or an `admin` key). Core restarts after answering. */
   'POST /system/restore': route({
@@ -1280,10 +1300,12 @@ export const routes = {
     response: LogsResponse,
   }),
   /**
-   * LAN local CA certificate (Settings → Remote → CA download, `ot connect`). Public: a CA
-   * certificate holds no secret, and a client that does not trust the box yet must be able to
-   * fetch it. Clients confirm it out of band against RemoteStatus.lan_ca_sha256 (shown in
-   * Settings → Remote and by `ot status` on the box) before trusting it.
+   * LAN local CA certificate (Settings → Remote → CA download, `ot login`/`ot connect`
+   * `--ca-fingerprint` / `--fetch-ca`). Public: a CA certificate holds no secret, and a client
+   * that does not trust the box yet must be able to fetch it. The body is exactly one PEM
+   * certificate; clients confirm it out of band against RemoteStatus.lan_ca_sha256 (shown in
+   * Settings → Remote, by `ot remote status`, and by `ot status` run on the box, which reads the
+   * CA from disk without a login) and pin only that one certificate.
    */
   'GET /system/lan/ca.crt': route({
     method: 'GET',

@@ -6,7 +6,7 @@ import type {
   ToolAnnotations,
 } from '@opentruffle/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { evaluateGate, isWriteCall, paymentAmountUsd } from '../src/tools/gate.js';
+import { callAnnotations, evaluateGate, isWriteCall, paymentAmountUsd } from '../src/tools/gate.js';
 import { type Harness, harness } from './helpers.js';
 
 const app = (
@@ -252,5 +252,50 @@ describe('createPermissionGate with the auto-review reviewer', () => {
     h.mock.injectFault('500', 1, '/v1/chat');
     const r2 = await h.agent.gate.explain(call, ctx());
     expect(typeof r2.decision === 'object' && r2.decision.approve.reason).toMatch(/review failed/);
+  });
+});
+
+describe('per-call classification (Tool.classify)', () => {
+  const WRITE = { readOnlyHint: false, destructiveHint: true };
+  const clickTool = {
+    name: 'browser_click',
+    description: 'click',
+    inputSchema: { type: 'object' },
+    annotations: WRITE,
+    classify: (args: unknown) => {
+      const ref = (args as { ref?: string }).ref;
+      if (ref === 'link') return { readOnlyHint: false, destructiveHint: false };
+      if (ref === 'buy') return { readOnlyHint: false, destructiveHint: true, payment: true };
+      return WRITE;
+    },
+    execute: async () => ({ content: '' }),
+  };
+  const call = (args: unknown): ResolvedToolCall => ({
+    callId: 'c1',
+    name: 'browser_click',
+    args,
+    // What a caller that did not classify would pass: the static annotations.
+    annotations: { ...WRITE },
+    tool: clickTool,
+  });
+
+  it('lets a non-destructive call through under read_only and still gates the destructive ones', () => {
+    expect(evaluateGate(call({ ref: 'link' }), 'user', inputs('read_only')).kind).toBe('allow');
+    expect(evaluateGate(call({ ref: 'submit' }), 'user', inputs('read_only')).kind).toBe('deny');
+    expect(evaluateGate(call({ ref: 'buy' }), 'user', inputs('read_write')).kind).toBe('approve');
+    expect(evaluateGate(call({ ref: 'submit' }), 'user', inputs('read_write')).kind).toBe('allow');
+  });
+
+  it('uses the static annotations when the classifier is missing or throws', () => {
+    const { classify: _drop, ...plain } = clickTool;
+    expect(evaluateGate({ ...call({ ref: 'link' }), tool: plain }, 'user', inputs('read_only')).kind).toBe('deny');
+    const broken = {
+      ...clickTool,
+      classify: () => {
+        throw new Error('boom');
+      },
+    };
+    expect(callAnnotations(broken, { ref: 'link' })).toEqual(WRITE);
+    expect(evaluateGate({ ...call({ ref: 'link' }), tool: broken }, 'user', inputs('read_only')).kind).toBe('deny');
   });
 });
