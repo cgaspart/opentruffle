@@ -60,7 +60,7 @@ ot_load() {
 }
 
 ot_load_all() {
-  ot_load common preflight packages user kernel release config engines images models units airgap backup update reset steps
+  ot_load common preflight packages user kernel release config engines images models units control airgap backup update reset steps
   ot_env_load "$DEPLOY_DIR/engines/versions.env"
   OT_SRC_DEPLOY=$DEPLOY_DIR
   OT_SELF="$DEPLOY_DIR/install.sh"

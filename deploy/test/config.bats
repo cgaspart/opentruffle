@@ -59,6 +59,47 @@ setup() {
   [ "$(ot_config_profile)" = standard ]
 }
 
+@test "release repository: OT_GITHUB_REPO, else [updates] repo, else upstream; recorded in the toml" {
+  ot_load release
+  unset OT_GITHUB_REPO OT_RELEASE_BASE_URL OT_RELEASE_LATEST_URL
+  [ "$(ot_github_repo)" = opentruffle/opentruffle ]
+  run ot_render_toml standard true "" 991
+  [[ "$output" == *$'channel = "stable"\n# GitHub repository (owner/name) whose signed releases core and install.sh use.\nrepo = "opentruffle/opentruffle"'* ]]
+
+  # A fork's install records its repository; later commands follow the config.
+  OT_GITHUB_REPO=me/opentruffle-fork ot_config_write standard true "" 0
+  [ "$(ot_toml_get updates repo)" = me/opentruffle-fork ]
+  [ "$(ot_github_repo)" = me/opentruffle-fork ]
+  [ "$(ot_release_latest_url)" = https://api.github.com/repos/me/opentruffle-fork/releases/latest ]
+  [ "$(ot_release_url 1.2.3)" = https://github.com/me/opentruffle-fork/releases/download/v1.2.3/opentruffle-1.2.3-linux-x64.tar.zst ]
+
+  # The environment wins for one command; ot_config_sync_repo records it.
+  [ "$(OT_GITHUB_REPO=other/repo ot_github_repo)" = other/repo ]
+  [ "$(ot_toml_get updates repo)" = me/opentruffle-fork ]
+  OT_GITHUB_REPO=other/repo ot_config_sync_repo
+  [ "$(ot_toml_get updates repo)" = other/repo ]
+  grep -q 'channel = "stable"' "$OT_CONFIG_FILE"
+  # Rerunning the install with the same repository changes nothing.
+  OT_GITHUB_REPO=other/repo ot_config_write standard true "" 0
+  [ "$(grep -c '^repo = ' "$OT_CONFIG_FILE")" -eq 1 ]
+
+  # Mirrors and tests override the URLs outright.
+  [ "$(OT_RELEASE_BASE_URL=file:///mirror ot_release_url 1.2.3)" = file:///mirror/v1.2.3/opentruffle-1.2.3-linux-x64.tar.zst ]
+}
+
+@test "release repository: a malformed value is refused before anything is written" {
+  run env OT_GITHUB_REPO='bad repo' bash -c "source '$DEPLOY_DIR/lib/common.sh'; source '$DEPLOY_DIR/lib/config.sh'; ot_config_write standard true '' 0"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"invalid GitHub repository 'bad repo'"* ]]
+  [ ! -e "$OT_CONFIG_FILE" ]
+  for bad in 'owner' 'a/b/c' 'owner/..' 'own_er/x' '-x/../y'; do
+    run ot_valid_github_repo "$bad"
+    [ "$status" -ne 0 ] || { echo "accepted $bad"; false; }
+  done
+  ot_valid_github_repo opentruffle/opentruffle
+  ot_valid_github_repo Some-Owner/repo.name_2
+}
+
 @test "private IPv4 detection" {
   ot_ip_is_private 10.1.2.3
   ot_ip_is_private 172.16.0.1

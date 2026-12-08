@@ -276,7 +276,35 @@ setup() {
   [ "$status" -eq 1 ]
 }
 
-@test "airgap on/off: marker, unit, tailscale, and core restarted to pick it up" {
+@test "airgap on/off: a running core is told over its control socket instead of restarted" {
+  ot_dirs_ensure
+  ot_stub curl
+  STUB_BODY_curl='printf "{\"on\":true}\n200"'
+  export STUB_BODY_curl
+  ot_airgap_on
+  [ -e "$OT_DATA/airgap.on" ]
+  grep -qx 'systemctl start opentruffle-airgap.service' "$STUB_LOG"
+  grep -q -- "--unix-socket $OT_DATA/run/control.sock" "$STUB_LOG"
+  grep -q -- '--data-binary {"on":true,"sync_only":true} http://localhost/airgap' "$STUB_LOG"
+  # The marker and the rules come first, so core reconciles with the new state.
+  [ "$(grep -n 'opentruffle-airgap.service' "$STUB_LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -n -- '--unix-socket' "$STUB_LOG" | head -n 1 | cut -d: -f1)" ]
+  ot_airgap_off
+  grep -q -- '--data-binary {"on":false,"sync_only":true} http://localhost/airgap' "$STUB_LOG"
+  run ! grep -q 'restart opentruffle-core.service' "$STUB_LOG"
+}
+
+@test "airgap: core answering with an error is restarted so it reads the marker" {
+  ot_dirs_ensure
+  ot_stub curl
+  STUB_BODY_curl='printf "{\"error\":{\"code\":\"internal\",\"message\":\"boom\"}}\n500"'
+  export STUB_BODY_curl
+  run ot_airgap_on
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"core did not take the air-gap change: boom"* ]]
+  grep -qx "systemctl --user -M $OT_USER@ restart opentruffle-core.service" "$STUB_LOG"
+}
+
+@test "airgap on/off: marker, unit, tailscale, and a core without a control socket restarted" {
   ot_dirs_ensure
   ot_airgap_on
   [ -e "$OT_DATA/airgap.on" ]
@@ -293,9 +321,12 @@ setup() {
   ot_dirs_ensure
   STUB_BODY_systemctl='[[ "$*" == *is-active* ]] && exit 3; exit 0'
   export STUB_BODY_systemctl
+  ot_stub curl
   ot_airgap_on
   ot_airgap_off
   run ! grep -q 'restart opentruffle-core.service' "$STUB_LOG"
+  # A stopped core reads the marker when it starts; nothing to tell it.
+  run ! grep -q '^curl' "$STUB_LOG"
 }
 
 @test "airgap.nft passes nft --check (needs root, nft and CAP_NET_ADMIN)" {

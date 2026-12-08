@@ -49,9 +49,12 @@ sudo bash install.sh preflight
 > Change visibility) or the pulls fail with "unauthorized". Then
 > download `install.sh` from your fork's release and run it with
 > `OT_GITHUB_REPO=<you>/opentruffle` (for example
-> `sudo OT_GITHUB_REPO=<you>/opentruffle bash install.sh`). Later updates from
-> the shell need the same variable; the in-app update check looks only at
-> `opentruffle/opentruffle`.
+> `sudo OT_GITHUB_REPO=<you>/opentruffle bash install.sh`). The installer
+> records the repository as `[updates] repo` in `opentruffle.toml`, and both
+> the in-app update check and `install.sh update` read it from there, so later
+> updates need no variable. To move an existing install to another repository,
+> edit that key and restart core, or run
+> `sudo OT_GITHUB_REPO=<owner>/<name> install.sh update` once.
 
 ```sh
 curl -fsSLO https://github.com/opentruffle/opentruffle/releases/latest/download/install.sh
@@ -119,7 +122,7 @@ are one-shot: `packages`, `models` and `doctor` are skipped once done. Use
 | `--version V` | Installs or updates to release V instead of the latest. |
 | `--release-tarball F` | Installs from a local tarball. `F.minisig` must sit next to it. Use this for offline installs. |
 | `--pubkey KEY\|FILE` | Supplies the minisign public key, for installs from a git checkout. |
-| `--force` | Continues even though preflight checks failed. This is unsupported. With `profile`, switches while core is running (see below). |
+| `--force` | Continues even though preflight checks failed. This is unsupported. With `profile`, does not ask core: stops it for the switch and starts it again (see below). |
 
 Options that take a value accept `--option value` and `--option=value`; a
 missing value is a usage error.
@@ -143,15 +146,29 @@ included) is already pulled at install, so a switch to `turbo` or `max` does
 not depend on how the machine was installed. `max` needs its own model files
 (`ot models pull --profile max`).
 
-From the shell, `sudo install.sh profile turbo` works while core is stopped.
-While core is running it refuses and points you to Settings, because the
-installer does not ask the running core to switch (`ot profile set` does).
-`sudo install.sh profile turbo --force` stops
-core, pulls any missing images and models first, records the profile, rewrites
-the engine launch environment, stops the engines the new profile does not use
-(and waits for them, so two chat engines never share memory), starts the new
-ones and starts core again. Without `--force` (core stopped), core stays
-stopped.
+From the shell, `sudo install.sh profile turbo` first pulls any missing
+images and models while everything keeps running. Then:
+
+- **Core running:** the installer asks core to switch through its local
+  control socket (`/var/lib/opentruffle/run/control.sock`, `POST /profile`),
+  so the switch is exactly the one Settings makes: the same checks and the
+  same rollback, and core keeps running. The installer then starts or stops
+  the reranker for the new profile and records the profile in
+  `opentruffle.toml`. If the switch fails, core has rolled back, the command
+  exits 1 with core's reason, and nothing else changes. When core has not
+  answered after 30 minutes (`OT_CONTROL_PROFILE_TIMEOUT`), the installer
+  watches `GET /status` for up to another 30 minutes
+  (`OT_CONTROL_PROFILE_WAIT`) and then goes on as above; if the switch is
+  still running then, it exits 1 without touching the reranker,
+  `opentruffle.toml` or the profile record, and leaves the switch to core
+  (`ot status` shows how it ended).
+- **Core stopped:** the installer records the profile, rewrites the engine
+  launch environment, stops the engines the new profile does not use (and
+  waits for them, so two chat engines never share memory) and starts the new
+  ones. Core stays stopped.
+- **Core running but not answering on the socket** (for example a release
+  from before the socket), or `--force`: core is stopped, the installer
+  switches as above, and core is started again.
 
 ### The active profile
 
@@ -170,8 +187,8 @@ installer works out the profile the engines actually run, in this order:
 Rerunning `install.sh`, updates, rollbacks and factory resets all follow
 that profile, and the installer syncs `profile` in `opentruffle.toml` to it
 when it sets one. Core writes `engines/profile` after every successful switch
-and starts with the recorded profile, so a switch made with
-`install.sh profile --force` is what core runs when it starts again.
+and starts with the recorded profile, so a switch the installer made while
+core was stopped is what core runs when it starts again.
 
 ### Reranker
 
@@ -187,20 +204,21 @@ on without it and memory retrieval falls back to RRF + MMR; rerun
 `sudo install.sh --redo models` to try again.
 
 Core's supervisor does not manage the reranker: the installer starts and stops
-it with the profile, and `opentruffle-engines.service` starts it at boot when
-the active profile uses it. After a switch in Settings it follows the new
-profile at the next boot.
+it with the profile (also after a switch it asked core to make), and
+`opentruffle-engines.service` starts it at boot when the active profile uses
+it. After a switch in Settings it follows the new profile at the next boot.
 
 ## What gets installed where
 
 | Path | Contents |
 | --- | --- |
-| `/opt/opentruffle/releases/<v>/`, `current` | Server, CLI, PWA and `deploy/` for each release. `current` is a symlink. |
+| `/opt/opentruffle/releases/<v>/`, `current` | Server, CLI (`cli/ot.js`, which `/usr/local/bin/ot` runs with the bundled Node.js), PWA, app templates and `deploy/` for each release. `current` is a symlink. |
 | `/opt/opentruffle/node` | Node.js runtime. It is a symlink to `node-v<version>`. |
 | `/etc/opentruffle/opentruffle.toml` | Configuration. Restart core after editing it. |
 | `/etc/opentruffle/vault.cred`, `vapid.cred` | Keys sealed with `systemd-creds` (TPM2 when available) |
 | `/etc/opentruffle/tls/` | LAN CA and server certificate |
 | `/var/lib/opentruffle/` | Data: database, models, adapters, backups and so on. Mode 0700, owned by `opentruffle`. |
+| `/var/lib/opentruffle/run/control.sock` | Core's local control socket (mode 0600): `install.sh profile` and `install.sh airgap` talk to a running core through it |
 | `~opentruffle/.config/containers/systemd/` | Quadlets: `ot-llm-core`, `ot-llm-embed`, `ot-llm-rerank`, `ot-gufo` and the `ot-apps` network |
 | `~opentruffle/.config/systemd/user/opentruffle-core.service` | Core, as a systemd user unit |
 | `~opentruffle/.config/systemd/user/opentruffle-engines.service` | Starts the chat engine and the reranker at boot (see below) |
@@ -298,8 +316,11 @@ marker and `opentruffle-airgap.service` restore it.
 
 The marker is the single source of truth for air-gap mode. The Settings
 toggle and the shell commands both set or remove it and load or unload the
-rules. Core reads the marker when it starts, so `install.sh airgap on|off`
-restarts core (when it is running) to bring Settings in line.
+rules. Core reads the marker when it starts. When core is running,
+`install.sh airgap on|off` then tells it over its control socket
+(`POST /airgap` with `sync_only`), and core brings Settings and the features
+air-gap turns off in line without a restart. A core that does not answer on
+the socket is restarted instead.
 
 The drop counter feeds the Verify panel through
 `/run/opentruffle-airgap/status.json`. Tailscale is taken down while air-gap
@@ -348,6 +369,11 @@ sudo install.sh update                 # latest
 sudo install.sh update --version 1.4.2
 ```
 
+Releases come from `[updates] repo` in `opentruffle.toml`
+(`opentruffle/opentruffle` unless the install came from a fork). Setting
+`OT_GITHUB_REPO` for one command overrides it, and `install.sh update` records
+the override in the file.
+
 ## Backups
 
 Core takes a nightly backup at 03:30 into `/var/lib/opentruffle/backups/`. It
@@ -359,7 +385,26 @@ keeps 7 of each:
 `sudo install.sh backup` takes one now. Models are not backed up because they
 can be downloaded again.
 
-To restore, stop core, then replace the database and start core again:
+### Restore
+
+`ot restore` puts a backup back. It runs on the box, as root or as
+`opentruffle`, because core cannot replace its own open database:
+
+```sh
+ot restore --list                   # the backups on this box, newest first
+sudo ot restore latest              # the newest nightly or manual backup
+sudo ot restore 2026-12-01          # by date
+sudo ot restore 2026-12-01 --extras # also adapters/ and vault/ from the .extras.tar.zst
+sudo ot restore /path/to/opentruffle-2026-12-01.sqlite.zst
+```
+
+It asks for confirmation (`-y` skips it), stops core, keeps the current
+database as `db/opentruffle.sqlite.pre-restore-<timestamp>` (with its WAL),
+decompresses the snapshot into place and starts core again (`--no-start`
+leaves it stopped). Changes made after the backup are set aside in that
+`pre-restore` file, not lost.
+
+Without the CLI, the same by hand:
 
 ```sh
 sudo systemctl --user -M opentruffle@ stop opentruffle-core
@@ -420,3 +465,19 @@ models again.
 CI runs all of these through `.github/workflows/images.yml`, which also builds
 the engine images. `.github/workflows/release.yml` builds, pins and signs
 releases.
+
+The test tiers of the workspace (spec §7.1) are root scripts:
+
+| Command | Runs on | What it covers |
+| --- | --- | --- |
+| `pnpm test` | macOS, Linux | Every package's unit tests (vitest), the integration suites included |
+| `pnpm test:int` | macOS, Linux | Only the integration suites: server, apps and proactive composed with `mock-llm` |
+| `pnpm test:e2e` | macOS, Linux | Builds, starts the devworld stack and runs the Playwright journeys (needs `pnpm exec playwright install chromium webkit`) |
+| `pnpm test:containers` | Linux with rootless Podman and Docker | The container tier: the PodmanRunner with a real app image (its MCP port unpublished, reached through the relay, also after every app stopped), sandbox and browser images, the app template, GreenMail and Radicale |
+| `pnpm test:real` | Any machine with a model server | The engine contract suite against a real OpenAI-compatible server: `OT_ENGINE=llamacpp OT_ENGINE_URL=http://127.0.0.1:8080 pnpm test:real` (add `OT_EMBED_URL` for embeddings) |
+| `pnpm test:hw` | The installed Strix Halo box | `deploy/test/hw.sh`: the contract suite against the running engines; `ot doctor` (benchmark, memory, tool-call canary) into a scratch directory; the new prefill and decode rates against the installer's baseline (`engines/benchmark.json`, fails more than `OT_HW_PERF_TOLERANCE`, default 10, percent slower); the LoRA hot-swap of every adapter llama-server loaded (`POST /lora-adapters`, each read back and served, scales restored); and the Dream smoke test, which loads an adapter into llama-server and restarts the engines (`OT_HW_DREAM=0` skips it) |
+
+`.github/workflows/ci.yml` runs lint, typecheck, build and `pnpm test` on
+macOS and Linux, the E2E journeys (Chromium and WebKit on Linux, WebKit on
+macOS), the container tier (`pnpm test:containers`) under rootless Podman on
+Linux and the Dream trainer's CPU tests (`uv run pytest`).

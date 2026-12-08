@@ -41,13 +41,22 @@ ot_airgap_write_status() {
 # The marker file is the authority for air-gap mode: the root unit loads the
 # rules at boot from it, and core reads it at startup to reconcile its
 # settings (Settings → Privacy shows the marker's state). Core toggles it
-# through polkit; the shell commands below do the same and then restart core,
-# when it runs, so it picks up the change instead of keeping a stale setting.
+# through polkit; the shell commands below do the same and then tell a running
+# core over its control socket (POST /airgap with sync_only: core only
+# reconciles Settings and the features air-gap turns off, without a restart).
+# A core that cannot be asked (a release without the socket) is restarted so
+# it reads the marker; a stopped core reads it when it starts.
 ot_airgap_core_resync() {
-  if ot_core_running; then
-    ot_info "restarting core so it picks up the air-gap change"
-    ot_user_systemctl restart opentruffle-core.service || ot_warn "could not restart core; restart it to update Settings"
-  fi
+  local on=$1 rc=0
+  ot_core_running || return 0
+  ot_control_airgap_sync "$on" || rc=$?
+  case $rc in
+    0) ot_ok "core updated Settings (air-gap $([[ "$on" == true ]] && echo on || echo off))" ;;
+    *)
+      ot_info "restarting core so it picks up the air-gap change"
+      ot_user_systemctl restart opentruffle-core.service || ot_warn "could not restart core; restart it to update Settings"
+      ;;
+  esac
 }
 
 ot_airgap_on() {
@@ -56,14 +65,14 @@ ot_airgap_on() {
   if ot_have tailscale; then
     ot_run tailscale down || ot_warn "tailscale down failed (is tailscaled running?)"
   fi
-  ot_airgap_core_resync
+  ot_airgap_core_resync true
   ot_ok "air-gap mode on: egress from uid $OT_USER is dropped except loopback and private ranges"
 }
 
 ot_airgap_off() {
   ot_rm_file "$(ot_airgap_marker)"
   ot_run systemctl stop opentruffle-airgap.service
-  ot_airgap_core_resync
+  ot_airgap_core_resync false
   ot_ok "air-gap mode off (re-enable remote access from Settings if you use it)"
 }
 

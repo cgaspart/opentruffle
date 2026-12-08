@@ -30,7 +30,7 @@
 # the boot choice right; opentruffle-engines.service starts it at boot.
 #
 # The active profile (ot_active_profile) is what the engines run, not what
-# opentruffle.toml says: core persists a switch from Settings → Engines itself
+# opentruffle.toml says: core persists a switch from Settings → Models itself
 # and cannot write the root-owned toml. It is derived from the recorded chat
 # engine and the launch environment it was started with, then from
 # /var/lib/opentruffle/engines/profile (written by the installer; core is to

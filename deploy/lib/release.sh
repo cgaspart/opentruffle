@@ -9,9 +9,23 @@
 #                                                  server/, cli/, web/, deploy/)
 #   /opt/opentruffle/current -> releases/<ver>     active release
 
-: "${OT_GITHUB_REPO:=opentruffle/opentruffle}"
-: "${OT_RELEASE_BASE_URL:=https://github.com/$OT_GITHUB_REPO/releases/download}"
-: "${OT_RELEASE_LATEST_URL:=https://api.github.com/repos/$OT_GITHUB_REPO/releases/latest}"
+# Release download and "latest" URLs. They follow ot_github_repo (config.sh:
+# $OT_GITHUB_REPO, else [updates] repo in opentruffle.toml, else upstream);
+# OT_RELEASE_BASE_URL and OT_RELEASE_LATEST_URL override them (mirrors, tests).
+ot_release_base_url() {
+  if [[ -n "${OT_RELEASE_BASE_URL:-}" ]]; then
+    printf '%s' "$OT_RELEASE_BASE_URL"
+  else
+    printf 'https://github.com/%s/releases/download' "$(ot_github_repo)"
+  fi
+}
+ot_release_latest_url() {
+  if [[ -n "${OT_RELEASE_LATEST_URL:-}" ]]; then
+    printf '%s' "$OT_RELEASE_LATEST_URL"
+  else
+    printf 'https://api.github.com/repos/%s/releases/latest' "$(ot_github_repo)"
+  fi
+}
 : "${OT_NODE_DIST_BASE:=https://nodejs.org/dist}"
 # Root's own download directory: root never downloads into $OT_DATA, which the
 # service user owns (it could plant symlinks there). Staged updates that core
@@ -22,7 +36,7 @@
 OT_MINISIGN_PUBKEY_VALUE=''
 
 ot_release_asset_name() { printf 'opentruffle-%s-linux-x64.tar.zst' "$1"; }
-ot_release_url() { printf '%s/v%s/%s' "$OT_RELEASE_BASE_URL" "$1" "$(ot_release_asset_name "$1")"; }
+ot_release_url() { printf '%s/v%s/%s' "$(ot_release_base_url)" "$1" "$(ot_release_asset_name "$1")"; }
 
 # Download URL to OUT (resumable; file:// works for tests and offline mirrors).
 ot_fetch() {
@@ -48,9 +62,10 @@ ot_sha256() {
 
 # Latest published release version (no leading v).
 ot_release_latest_version() {
-  local json tag
-  json=$(curl -fsSL --retry 3 --proto '=https,file' -H 'Accept: application/vnd.github+json' "$OT_RELEASE_LATEST_URL") ||
-    ot_die "cannot query the latest release from $OT_RELEASE_LATEST_URL"
+  local json tag url
+  url=$(ot_release_latest_url)
+  json=$(curl -fsSL --retry 3 --proto '=https,file' -H 'Accept: application/vnd.github+json' "$url") ||
+    ot_die "cannot query the latest release from $url"
   tag=$(jq -r '.tag_name // empty' <<<"$json")
   tag=${tag#v}
   ot_valid_release_version "$tag" || ot_die "unexpected release tag '$tag'"

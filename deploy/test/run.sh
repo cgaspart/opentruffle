@@ -45,7 +45,7 @@ distros() {
 }
 
 scripts() {
-  printf '%s\n' "$repo/deploy/install.sh" "$repo"/deploy/lib/*.sh "$repo/deploy/test/run.sh" \
+  printf '%s\n' "$repo/deploy/install.sh" "$repo"/deploy/lib/*.sh "$repo/deploy/test/run.sh" "$repo/deploy/test/hw.sh" \
     "$repo/deploy/test/dry-run.sh"
 }
 

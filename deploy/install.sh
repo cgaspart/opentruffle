@@ -49,7 +49,21 @@ ot_bootstrap() {
       -n | --dry-run) dry=1 ;;
     esac
   done
-  local repo=${OT_GITHUB_REPO:-opentruffle/opentruffle}
+  # The repository: OT_GITHUB_REPO, else [updates] repo of an existing
+  # opentruffle.toml (a fork's install), else upstream.
+  local repo=${OT_GITHUB_REPO:-} config=${OT_CONFIG_FILE:-/etc/opentruffle/opentruffle.toml}
+  if [[ -z "$repo" && -r "$config" ]]; then
+    repo=$(awk '
+      /^[[:space:]]*\[/ { sec = $0; sub(/#.*/, "", sec); gsub(/[[:space:]]/, "", sec); next }
+      sec == "[updates]" && /^[[:space:]]*repo[[:space:]]*=/ {
+        v = $0; sub(/^[^=]*=[[:space:]]*"/, "", v); sub(/".*$/, "", v); print v; exit
+      }' "$config")
+  fi
+  repo=${repo:-opentruffle/opentruffle}
+  [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || {
+    echo "error: invalid GitHub repository '$repo' (expected owner/name)" >&2
+    exit 1
+  }
   local opt=${OT_OPT:-/opt/opentruffle}
   local key=${pubkey:-${OT_MINISIGN_PUBKEY:-$OT_EMBEDDED_MINISIGN_PUBKEY}}
   [[ -f "$key" ]] && key=$(grep -v '^untrusted comment:' "$key" | head -n 1)
@@ -160,6 +174,8 @@ source "$_ot_lib/images.sh"
 source "$_ot_lib/models.sh"
 # shellcheck source=deploy/lib/units.sh
 source "$_ot_lib/units.sh"
+# shellcheck source=deploy/lib/control.sh
+source "$_ot_lib/control.sh"
 # shellcheck source=deploy/lib/airgap.sh
 source "$_ot_lib/airgap.sh"
 # shellcheck source=deploy/lib/backup.sh
@@ -188,17 +204,20 @@ Commands:
   reset --mode M          Factory reset; M is keep-models or all
   airgap on|off|status|verify
                           Air-gap mode: nftables per-UID egress drop (spec §6.3);
-                          restarts core (when running) so Settings follows
-  profile NAME            Switch the engine profile: standard, lean, turbo or max.
-                          While core runs, switch in Settings → Engines instead
-                          (or add --force to stop core, switch, and start it again)
+                          a running core is told over its control socket
+                          (restarted when it cannot be asked) so Settings follows
+  profile NAME            Switch the engine profile: standard, lean, turbo or max
+                          (like Settings → Models). Downloads what the profile
+                          needs, then asks a running core to switch over its
+                          control socket; with core stopped (or unreachable, or
+                          --force) the installer switches the engines itself
   lan-cert                Create or renew the LAN CA and server certificate
 
 Options:
   -n, --dry-run           Print every change instead of making it
   -y, --yes               Answer yes to prompts
       --force             Continue despite failed preflight checks (unsupported);
-                          with `profile`: switch while core is running
+                          with `profile`: do not ask core, stop it for the switch
   -v, --verbose           Debug output
       --profile NAME      Engine profile for a new install (default: standard)
       --keep-iommu        Keep the IOMMU (iommu=pt) instead of amd_iommu=off
@@ -331,10 +350,12 @@ ot_cmd_update() {
       ;;
     apply)
       local version=$OT_VERSION_ARG tarball
+      # An update from a fork (OT_GITHUB_REPO=...) also points core's update check there.
+      ot_config_sync_repo
       if [[ -z "$version" ]]; then
         if ot_is_dry_run; then
           version=$(ot_current_version || echo 0.0.0)
-          ot_info "(dry-run: the latest version is resolved from $OT_RELEASE_LATEST_URL)"
+          ot_info "(dry-run: the latest version is resolved from $(ot_release_latest_url))"
         else
           version=$(ot_release_latest_version)
         fi
@@ -366,34 +387,71 @@ ot_cmd_airgap() {
   esac
 }
 
-# Switch the engine profile from the shell. Core owns the switch while it runs
-# (Settings → Engines: its supervisor checks the model files and the memory
-# budget, swaps the engines, persists the profile and rolls back on failure),
-# and there is no authenticated local channel to ask it from here. So with
-# core running this refuses unless --force, which stops core for the switch.
-# The profile is recorded in /var/lib/opentruffle/engines/profile and
-# opentruffle.toml; core is started again only if it ran before.
+# Switch the engine profile from the shell (the same switch as Settings →
+# Models). Images and models are downloaded first, while everything keeps
+# running. Then:
+#   - core running: core switches, through its control socket (POST /profile).
+#     Its supervisor checks the model files and the memory budget, swaps the
+#     engines, persists engines/profile and rolls back on failure, and core
+#     keeps running. The installer only moves the reranker, which the
+#     supervisor does not manage, and records the profile in opentruffle.toml.
+#   - core stopped: the installer switches the engines itself and core stays
+#     stopped.
+#   - core running but unreachable on the socket (a release without it), or
+#     --force: core is stopped for the switch and started again.
 ot_cmd_profile() {
   ot_require_root
   local profile=${OT_SUBARGS[0]:-}
   ot_valid_profile "$profile" || ot_usage_error "profile expects standard, lean, turbo or max"
   local running=0
   ot_core_running && running=1
-  if [[ $running == 1 && "$OT_FORCE" != 1 ]]; then
-    ot_die "core is running: switch the profile in Settings → Engines, or rerun with --force to stop core and switch from the shell"
-  fi
   local dream=1
   ot_dream_enabled || dream=0
-  # Downloads first, while everything keeps running.
   ot_images_ensure "$OT_OPT/current/release-manifest.json"
   ot_models_pull "$profile" "$dream"
+  local rerank_before rerank_after
+  rerank_before=$(ot_toml_get engines rerank_url 2>/dev/null || true)
+  ot_rerank_config_sync
+  rerank_after=$(ot_toml_get engines rerank_url 2>/dev/null || true)
+
+  if [[ $running == 1 && "$OT_FORCE" != 1 ]]; then
+    local previous rc=0
+    previous=$(ot_active_profile 2>/dev/null || ot_config_profile)
+    # Free the reranker's memory first when the new profile does not use it.
+    ot_rerank_wanted "$profile" || ot_rerank_follow "$profile"
+    ot_info "asking core to switch to the $profile profile"
+    ot_control_profile "$profile" || rc=$?
+    if [[ $rc == 0 ]]; then
+      ot_profile_persist "$profile"
+      ot_rerank_follow "$profile"
+      if [[ "$rerank_before" != "$rerank_after" ]]; then
+        # [engines] rerank_url is read when core starts; the engines keep running.
+        ot_info "restarting core so it picks up the reranker configuration"
+        ot_user_systemctl restart opentruffle-core.service || ot_warn "could not restart core; restart it to use the reranker"
+      fi
+      ot_ok "profile $profile active"
+      return 0
+    fi
+    if [[ $rc == "$OT_CONTROL_TIMED_OUT" ]]; then
+      # Core may still finish the switch: leave the reranker, the toml and the
+      # profile record alone (core records the profile itself when it succeeds),
+      # so neither a reranker next to the new chat engine nor a record that
+      # names the wrong profile can result.
+      ot_die "core has not finished switching to the $profile profile; nothing else was changed. Check it with 'ot status' (or Settings → Models) and run 'install.sh profile $profile' again once the switch has ended"
+    fi
+    if [[ $rc != "$OT_CONTROL_UNREACHABLE" ]]; then
+      # Core rolled back to the previous profile's engines; the reranker follows it.
+      ot_rerank_follow "$previous"
+      ot_die "profile unchanged ($previous)"
+    fi
+    ot_warn "core is running but does not answer on $OT_CONTROL_SOCKET; stopping it for the switch"
+  fi
 
   if [[ $running == 1 ]]; then
     ot_info "stopping core for the profile switch"
     ot_user_systemctl stop opentruffle-core.service
   fi
   ot_profile_apply "$profile"
-  ot_rerank_config_sync
   # The old profile's engines are stopped (and waited for) before the new
   # chat engine starts: never two chat engines in memory at once.
   ot_engines_switch "$profile"

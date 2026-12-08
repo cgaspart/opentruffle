@@ -9,10 +9,12 @@ import {
   type Logger,
   type Notifier,
   type OtConfig,
+  PATHS,
   type SettingsRepo,
   type UpdateInfo,
   UpdateLastResult,
 } from '@opentruffle/shared';
+import { parse as parseToml } from 'smol-toml';
 import { type CommandRunner, commandError } from './commands.js';
 import type { ServerState } from './state.js';
 
@@ -35,6 +37,50 @@ export function compareVersions(a: string, b: string): number {
   if (x.pre === undefined) return 1;
   if (y.pre === undefined) return -1;
   return x.pre.localeCompare(y.pre, 'en', { numeric: true });
+}
+
+/** The upstream repository (deploy/engines/versions.env OT_GITHUB_REPO_DEFAULT). */
+export const DEFAULT_GITHUB_REPO = 'opentruffle/opentruffle';
+
+/** GitHub `owner/name`, with the installer's rules (deploy/lib/config.sh ot_valid_github_repo). */
+export const isGithubRepo = (v: string): boolean => /^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9._-]+$/.test(v);
+
+export interface UpdateRepoOptions {
+  env?: Record<string, string | undefined>;
+  /** opentruffle.toml to read `[updates] repo` from; default `$OT_CONFIG`, else /etc/opentruffle/opentruffle.toml if present; null skips it. */
+  configFile?: string | null;
+  log?: Logger;
+}
+
+/**
+ * The GitHub repository whose releases core checks, resolved as the installer does
+ * (deploy/lib/config.sh ot_github_repo): `OT_GITHUB_REPO`, else `[updates] repo` in
+ * opentruffle.toml (the installer records a fork's repository there), else upstream. The shared
+ * OtConfig schema has no `updates.repo` and strips unknown keys, so the key is read from the file.
+ * A malformed value is logged and skipped.
+ */
+export function resolveUpdateRepo(o: UpdateRepoOptions = {}): string {
+  const env = o.env ?? process.env;
+  const fromEnv = env.OT_GITHUB_REPO?.trim();
+  if (fromEnv) {
+    if (isGithubRepo(fromEnv)) return fromEnv;
+    o.log?.warn('ignoring a malformed OT_GITHUB_REPO', { value: fromEnv });
+  }
+  const file =
+    o.configFile === undefined
+      ? (env.OT_CONFIG ?? (existsSync(PATHS.configFile) ? PATHS.configFile : null))
+      : o.configFile;
+  if (file && existsSync(file)) {
+    try {
+      const updates = (parseToml(readFileSync(file, 'utf8')) as { updates?: { repo?: unknown } }).updates;
+      const repo = updates?.repo;
+      if (typeof repo === 'string' && isGithubRepo(repo.trim())) return repo.trim();
+      if (repo !== undefined) o.log?.warn('ignoring a malformed [updates] repo', { file, value: String(repo) });
+    } catch (err) {
+      o.log?.warn('cannot read [updates] repo', { file, err: (err as Error).message });
+    }
+  }
+  return DEFAULT_GITHUB_REPO;
 }
 
 /** Settings seed for first boot: `[updates] check = true` in the toml opts in (core.ts). */
@@ -73,8 +119,10 @@ export interface UpdatesDeps {
   fetch?: typeof fetch;
   notifier?: Notifier;
   cards?: () => CardStore | undefined;
-  /** GitHub repository (default opentruffle/opentruffle). */
+  /** GitHub repository `owner/name` (default: resolveUpdateRepo, as the installer resolves it). */
   repo?: string;
+  /** Where resolveUpdateRepo looks (tests); default the process environment and opentruffle.toml. */
+  repoSource?: Omit<UpdateRepoOptions, 'log'>;
   apiBase?: string;
   /** Download and stage new releases (default: on Linux under systemd). */
   download?: boolean;
@@ -90,9 +138,13 @@ export interface UpdatesDeps {
 export class Updates {
   private readonly fetch: typeof fetch;
   private readonly dir: string;
+  /** The GitHub repository releases come from (`owner/name`). */
+  readonly repo: string;
   constructor(private readonly d: UpdatesDeps) {
     this.fetch = d.fetch ?? globalThis.fetch.bind(globalThis);
     this.dir = join(d.dataDir, 'updates');
+    this.repo = d.repo ?? resolveUpdateRepo({ ...d.repoSource, log: d.log });
+    if (this.repo !== DEFAULT_GITHUB_REPO) d.log.info('release updates come from a fork', { repo: this.repo });
   }
 
   /**
@@ -141,7 +193,7 @@ export class Updates {
 
   private async latestRelease(): Promise<GithubRelease | null> {
     const base = (this.d.apiBase ?? 'https://api.github.com').replace(/\/+$/, '');
-    const repo = this.d.repo ?? 'opentruffle/opentruffle';
+    const repo = this.repo;
     const stable = this.d.config.updates.channel === 'stable';
     const url = stable ? `${base}/repos/${repo}/releases/latest` : `${base}/repos/${repo}/releases?per_page=10`;
     const res = await this.fetch(url, {
