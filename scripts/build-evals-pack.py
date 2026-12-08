@@ -31,6 +31,7 @@ import random
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from collections.abc import Callable, Iterable
@@ -54,8 +55,27 @@ class BuildError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 
+class _SameHostAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization on cross-host redirects (e.g. huggingface.co -> S3 presigned LFS)."""
+
+    def redirect_request(
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> urllib.request.Request | None:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_host = urllib.parse.urlsplit(req.full_url).hostname
+        new_host = urllib.parse.urlsplit(new_req.full_url).hostname
+        if old_host != new_host:
+            new_req.remove_header("Authorization")
+            new_req.headers.pop("Authorization", None)
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
 def http_fetcher(cache: Path, token: str | None = None) -> Fetch:
     """Download ``repo@revision/file`` into ``cache`` (reused on later runs)."""
+    opener = urllib.request.build_opener(_SameHostAuthRedirect())
 
     def fetch(repo: str, revision: str, file: str) -> Path:
         dest = cache / repo / revision / file
@@ -69,7 +89,7 @@ def http_fetcher(cache: Path, token: str | None = None) -> Fetch:
         req = urllib.request.Request(url, headers=headers)
         tmp = dest.with_name(dest.name + ".part")
         try:
-            with urllib.request.urlopen(req, timeout=120) as r, tmp.open("wb") as f:
+            with opener.open(req, timeout=120) as r, tmp.open("wb") as f:
                 while chunk := r.read(1 << 20):
                     f.write(chunk)
         except urllib.error.HTTPError as e:
@@ -156,10 +176,15 @@ def build_wikitext_articles(
 def build_mmlu_pro(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     out = []
     for row in files[0]:
-        options = [str(o) for o in row.get("options") or [] if str(o).strip() and str(o) != "N/A"]
-        answer = row.get("answer_index")
-        if len(options) < 2 or answer is None or answer >= len(options):
+        raw_opts = [str(o) for o in row.get("options") or []]
+        kept = [(i, o) for i, o in enumerate(raw_opts) if o.strip() and o != "N/A"]
+        raw_answer = row.get("answer_index")
+        if len(kept) < 2 or raw_answer is None:
             continue
+        remapped = next((new_i for new_i, (old_i, _) in enumerate(kept) if old_i == int(raw_answer)), None)
+        if remapped is None:
+            continue
+        options = [o for _, o in kept]
         cat = str(row.get("category") or "general knowledge")
         prompt = f"The following is a multiple choice question about {cat}.\n\nQuestion: {row['question']}\nAnswer:"
         out.append(
@@ -167,7 +192,7 @@ def build_mmlu_pro(files: list[list[Row]], _src: dict[str, Any], metric: str, _r
                 "id": f"{metric}-{row.get('question_id', len(out))}",
                 "prompt": prompt,
                 "choices": [f" {o}" for o in options],
-                "answer": int(answer),
+                "answer": remapped,
             }
         )
     return out

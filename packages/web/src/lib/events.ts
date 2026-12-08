@@ -1,8 +1,8 @@
 import type { Approval, BusEvent, EventType, Node, Thread } from '@opentruffle/shared';
 import type { QueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
-import { api } from './api';
-import { type NodesData, replaceNodeIfPresent, upsertNode, upsertThread } from './convo-cache';
+import { api, notifyUnauthorized } from './api';
+import { findNode, type NodesData, replaceNodeIfPresent, upsertNode, upsertThread } from './convo-cache';
 import { clearCursor, createCursorWriter, loadCursor } from './event-cursor';
 import { qk } from './query';
 import { createEventStream, EventHub, type EventStream } from './sse';
@@ -25,8 +25,17 @@ export function useEvent<T extends EventType>(type: T | '*', fn: (e: BusEvent<T>
 }
 
 function patchNode(qc: QueryClient, node: Node) {
-  qc.setQueryData<NodesData>(qk.nodes(node.thread_id), (d) => (d ? upsertNode(d, node) : d));
-  if (qc.getQueryData(qk.node(node.id))) qc.setQueryData(qk.node(node.id), node);
+  qc.setQueryData<NodesData>(qk.nodes(node.thread_id), (d) => {
+    if (!d) return d;
+    const existing = findNode(d, node.id);
+    // Never downgrade a node that has already reached a terminal status.
+    if (existing && existing.status !== 'streaming' && node.status === 'streaming') return d;
+    return upsertNode(d, node);
+  });
+  const existingSingle = qc.getQueryData<Node>(qk.node(node.id));
+  if (existingSingle && !(existingSingle.status !== 'streaming' && node.status === 'streaming')) {
+    qc.setQueryData(qk.node(node.id), node);
+  }
 }
 
 /**
@@ -65,8 +74,16 @@ export function applyEvent(qc: QueryClient, e: BusEvent): void {
       break;
     }
     case 'node.created':
+      patchNode(qc, e.payload.node);
+      if (e.payload.node.status === 'streaming' && catchingUp()) {
+        void resyncNode(qc, e.payload.node.id);
+      }
+      break;
     case 'node.updated':
       patchNode(qc, e.payload.node);
+      if (e.payload.node.status !== 'streaming') {
+        useStreamStore.getState().clear(e.payload.node.id);
+      }
       break;
     case 'node.completed':
       patchNode(qc, e.payload.node);
@@ -121,23 +138,37 @@ export function streamingNodeIds(qc: QueryClient): number[] {
   return ids;
 }
 
+async function resyncNode(qc: QueryClient, id: number): Promise<void> {
+  try {
+    const { node } = await api.call('GET /nodes/:id', { params: { id } });
+    let replaced = false;
+    qc.setQueryData<NodesData>(qk.nodes(node.thread_id), (d) => {
+      const existing = findNode(d, node.id);
+      if (!existing) return d;
+      // Never overwrite a node that already reached a terminal state over live SSE.
+      if (existing.status !== 'streaming' && node.status === 'streaming') return d;
+      replaced = true;
+      return replaceNodeIfPresent(d, node);
+    });
+    if (replaced) {
+      useStreamStore.getState().clear(id);
+      const existingSingle = qc.getQueryData<Node>(qk.node(node.id));
+      if (existingSingle && !(existingSingle.status !== 'streaming' && node.status === 'streaming')) {
+        qc.setQueryData(qk.node(node.id), node);
+      }
+    }
+  } catch {
+    // the node may have been removed (hard reset); a thread refetch covers it
+  }
+}
+
 /**
  * After a reconnect, deltas sent while we were away are gone (they are never persisted), so
  * re-read every node that was streaming (§3.4: `GET /nodes/:id` includes buffered content).
  */
 export async function resyncAfterReconnect(qc: QueryClient): Promise<void> {
   const ids = streamingNodeIds(qc);
-  await Promise.all(
-    ids.map(async (id) => {
-      try {
-        const { node } = await api.call('GET /nodes/:id', { params: { id } });
-        useStreamStore.getState().clear(id);
-        qc.setQueryData<NodesData>(qk.nodes(node.thread_id), (d) => replaceNodeIfPresent(d, node));
-      } catch {
-        // the node may have been removed (hard reset); a thread refetch below covers it
-      }
-    }),
-  );
+  await Promise.all(ids.map((id) => resyncNode(qc, id)));
   await qc.invalidateQueries({ queryKey: qk.threads });
 }
 
@@ -158,7 +189,7 @@ const cursor = createCursorWriter();
 export function startEvents(qc: QueryClient): () => void {
   if (!stream) {
     const since = loadCursor();
-    stream = createEventStream({
+    const created = createEventStream({
       ...(since !== undefined ? { since } : {}),
       onEvent: (e) => {
         applyEvent(qc, e);
@@ -167,17 +198,22 @@ export function startEvents(qc: QueryClient): () => void {
       onSeq: (seq) => cursor.note(seq),
       onStatus: (s) => {
         useConnectionStore.getState().setStream(s);
-        if (s === 'unauthorized') cursor.reset();
+        if (s === 'unauthorized') {
+          cursor.reset();
+          if (stream === created) stream = null;
+          notifyUnauthorized('GET /events');
+        }
       },
       onOpen: ({ reconnect, resumed }) => {
+        if (resumed) quietUntil = Date.now() + 2000;
         if (reconnect) {
           void resyncAfterReconnect(qc);
           return;
         }
-        if (resumed) quietUntil = Date.now() + 2000;
         void resyncAfterFirstOpen(qc);
       },
     });
+    stream = created;
   }
   const s = stream;
   s.start();
@@ -201,6 +237,7 @@ export function startEvents(qc: QueryClient): () => void {
     window.removeEventListener('pagehide', pagehide);
     cursor.flush();
     s.stop();
+    if (stream === s) stream = null;
   };
 }
 
@@ -213,4 +250,6 @@ export function restartEvents(): void {
 export function forgetEventCursor(): void {
   cursor.reset();
   clearCursor();
+  stream?.stop();
+  stream = null;
 }

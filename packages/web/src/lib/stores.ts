@@ -68,6 +68,7 @@ interface RunState {
   noteQueued(threadId: number, runId: string): void;
   /** Seed from `Thread.running` when no event has been seen for the thread. */
   seed(threadId: number, running: boolean): void;
+  reset(): void;
 }
 
 const MAX_FINISHED = 200;
@@ -108,6 +109,7 @@ export const useRunStore = create<RunState>((set) => ({
         byThread: { ...s.byThread, [threadId]: { runId: '', status: running ? 'running' : 'ok', error: null } },
       };
     }),
+  reset: () => set({ byThread: {}, finished: [] }),
 }));
 
 export type Mood = 'idle' | 'thinking' | 'listening' | 'attention';

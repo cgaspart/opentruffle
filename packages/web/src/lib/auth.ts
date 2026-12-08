@@ -1,10 +1,12 @@
 import type { AuthStatus, SessionInfo, Settings } from '@opentruffle/shared';
 import { type QueryClient, queryOptions, useQuery } from '@tanstack/react-query';
+import { useConvoUi } from '../views/convo/store';
 import { api } from './api';
-import { forgetEventCursor, restartEvents } from './events';
+import { clearAllDrafts } from './drafts';
+import { forgetEventCursor } from './events';
 import { useMeetingStore } from './meeting';
 import { qk } from './query';
-import { useStreamStore } from './stores';
+import { useRunStore, useStreamStore } from './stores';
 import { credentialToJSON, passkeysSupported, requestOptionsFromJSON } from './webauthn';
 
 export const authStatusQuery = queryOptions({
@@ -39,7 +41,6 @@ async function afterSignIn(qc: QueryClient, session: SessionInfo): Promise<void>
   });
   // Everything cached under the previous (missing) session is suspect.
   await qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
-  restartEvents();
 }
 
 export async function loginWithPassphrase(qc: QueryClient, passphrase: string, deviceName: string): Promise<void> {
@@ -96,16 +97,27 @@ export async function logout(qc: QueryClient): Promise<void> {
     await api.call('POST /auth/logout');
   } finally {
     forgetEventCursor();
+    clearAllDrafts();
     useMeetingStore.getState().discard();
     qc.clear();
     useStreamStore.getState().clearAll();
+    useRunStore.getState().reset();
+    useConvoUi.getState().reset();
     qc.setQueryData<AuthStatus>(qk.authStatus, { setup_complete: true, authenticated: false, device_id: null });
   }
 }
 
 /** Only same-origin in-app paths are accepted as post-login redirects. */
 export function safeRedirect(target: unknown): string {
-  if (typeof target !== 'string' || !target.startsWith('/') || target.startsWith('//')) return '/';
-  if (target.startsWith('/login')) return '/';
-  return target;
+  if (typeof target !== 'string' || !target.startsWith('/') || target.startsWith('//') || target.startsWith('/\\')) {
+    return '/';
+  }
+  try {
+    const u = new URL(target, 'https://ot.local');
+    if (u.origin !== 'https://ot.local') return '/';
+    if (u.pathname.startsWith('/login')) return '/';
+    return `${u.pathname}${u.search}${u.hash}`;
+  } catch {
+    return '/';
+  }
 }

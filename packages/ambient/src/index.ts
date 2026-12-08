@@ -196,10 +196,36 @@ export function createAmbient(deps: AmbientModuleDeps): AmbientModule {
     cancelWake = clock.setTimeout(update, Math.min(Math.max(0, at - now), MAX_WAKE_MS));
   };
 
+  const isLanUrl = (raw: string): boolean => {
+    try {
+      const u = new URL(raw);
+      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (
+        host === 'localhost' ||
+        host === '::1' ||
+        host.endsWith('.local') ||
+        host.endsWith('.lan') ||
+        host.endsWith('.home.arpa')
+      ) {
+        return true;
+      }
+      const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+      if (v4) {
+        const [a, b] = [Number(v4[1]), Number(v4[2])];
+        return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+      }
+      return /^f[cd][0-9a-f]{2}:/.test(host);
+    } catch {
+      return false;
+    }
+  };
+
   const target = async (): Promise<Target | null> => {
     const amb = settings.get('ambient');
+    const airgap = settings.get('airgap');
     if (amb.provider === 'wled' && amb.wled_url) {
       const url = normaliseWledUrl(amb.wled_url);
+      if (airgap && !isLanUrl(url)) throw new Error('WLED remote URL blocked in air-gap mode');
       return { key: `wled|${url}`, apply: (spec) => applyWled(spec, { url, fetch: doFetch, timeoutMs }) };
     }
     if (amb.provider === 'homeassistant' && amb.ha_entity_id) {
@@ -210,6 +236,7 @@ export function createAmbient(deps: AmbientModuleDeps): AmbientModule {
           `Home Assistant is not connected: no URL and token found (store {url, token} in vault record "${HA_VAULT_REF}" or connect the Home Assistant connector)`,
         );
       }
+      if (airgap && !isLanUrl(conn.url)) throw new Error('Home Assistant remote URL blocked in air-gap mode');
       return { key: `ha|${conn.url}|${entity}`, apply: (spec) => ha.apply(spec, entity, conn) };
     }
     return null;
@@ -363,13 +390,15 @@ export function createAmbient(deps: AmbientModuleDeps): AmbientModule {
       update();
     }),
     settings.onChange((key) => {
-      if (key !== 'ambient' && key !== 'timezone') return;
+      if (key !== 'ambient' && key !== 'timezone' && key !== 'airgap') return;
       nextDimAt = undefined;
       ha.reset();
       lastKey = null;
       update();
     }),
   ];
+
+  const MAX_DATE_MS = 8_640_000_000_000_000;
 
   const set = async (raw: AmbientSetArgs): Promise<void> => {
     const parsed = AmbientSetArgs.safeParse(raw);
@@ -380,7 +409,14 @@ export function createAmbient(deps: AmbientModuleDeps): AmbientModule {
     if (a.theme !== undefined && !isTheme(a.theme)) {
       throw new AmbientError(`unknown theme "${a.theme}" (available: ${THEME_NAMES.join(', ')})`);
     }
-    if (a.until !== undefined && a.until <= now) throw new AmbientError('until is in the past');
+    if (a.until !== undefined && (a.until <= now || a.until > MAX_DATE_MS)) {
+      throw new AmbientError(a.until <= now ? 'until is in the past' : 'until exceeds maximum valid timestamp');
+    }
+    // Apply state override before settings.set so synchronous onChange renders the final state directly.
+    if (a.state !== undefined) {
+      // `idle` without a deadline means "back to automatic".
+      override = a.state === 'idle' && a.until === undefined ? null : { state: a.state, until: a.until ?? null };
+    }
     if (a.theme !== undefined) {
       if (a.until !== undefined) themeOverride = { name: a.theme, until: a.until };
       else {
@@ -388,10 +424,6 @@ export function createAmbient(deps: AmbientModuleDeps): AmbientModule {
         if (settings.get('ambient').theme !== a.theme)
           settings.set('ambient', { ...settings.get('ambient'), theme: a.theme });
       }
-    }
-    if (a.state !== undefined) {
-      // `idle` without a deadline means "back to automatic".
-      override = a.state === 'idle' && a.until === undefined ? null : { state: a.state, until: a.until ?? null };
     }
     update();
     await flush();

@@ -193,7 +193,7 @@ line_of() { grep -n -- "$1" "$STUB_LOG" | head -n 1 | cut -d: -f1; }
     id -u nobody >/dev/null 2>&1 || skip "no unprivileged user to test with"
     as_user=(runuser -u nobody --)
   fi
-  for cmd in backup lan-cert "airgap on" "reset --mode all" "update --check"; do
+  for cmd in backup lan-cert "airgap on" "airgap verify" "reset --mode all" "update --check"; do
     # shellcheck disable=SC2086 # split the command words
     run "${as_user[@]}" "$DEPLOY_DIR/install.sh" $cmd
     [ "$status" -eq 1 ] || { echo "$cmd: $output"; false; }
