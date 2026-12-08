@@ -81,6 +81,7 @@ describe('scenarios', () => {
     for (const n of [
       'donna-recall-search',
       'donna-book-call',
+      'briefing-text',
       'triage-batch',
       'reflector-output',
       'compaction-summary',
@@ -153,7 +154,117 @@ describe('scenarios', () => {
       ],
       tools,
     });
-    expect(selectScenario(builtins, briefing)?.name).toBe('fallback-echo');
+    // It gets the generic briefing (briefing.yaml), never the Donna recall or booking.
+    expect(selectScenario(builtins, briefing)?.name).toBe('briefing-text');
+  });
+
+  describe('the Donna scenarios read only the user’s own words', () => {
+    const tools = ['memory_search', 'app_call'].map((name) => ({
+      type: 'function',
+      function: { name, parameters: {} },
+    }));
+    // What the agent appends after the user's text (§4.4): the digest and recall context nodes,
+    // each its own text part. Once the demo has run, recall quotes the Donna answer back.
+    const recall =
+      '<recall>\n- Sam Okafor’s restaurant recommendation: The Donna in Williamsburg.\n' +
+      '- Earlier answer: That was The Donna, the Italian place that Sam recommended. Want me to book a table?\n</recall>';
+    const digest = '<bulletin_digest>\n- finished work in Map: Which restaurant did Sam recommend?\n</bulletin_digest>';
+    const turn = (text: string, after: unknown[] = []) =>
+      inspectRequest({
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text },
+              { type: 'text', text: digest },
+              { type: 'text', text: recall },
+            ],
+          },
+          ...(after as never[]),
+        ],
+        tools,
+      });
+    const pick = (text: string, after: unknown[] = []) => selectScenario(builtins, turn(text, after))?.name;
+    const afterCall = (name: string, result: string) => [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', function: { name, arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: result },
+    ];
+
+    it('ignores the recall and digest blocks appended to an unrelated message', () => {
+      expect(pick('Can you summarise my week?')).toBe('fallback-echo');
+      expect(pick('# Heading\n\n- a list\n- with **bold**')).toBe('fallback-echo');
+      expect(pick(`Lorem ipsum dolor sit amet. ${'Consectetur adipiscing elit. '.repeat(40)}`)).toBe('fallback-echo');
+    });
+
+    it('ignores the reply-to prefix and what the replied-to message is about', () => {
+      expect(pick('[Replying to [n:42]]\nQASLOW: tell me more')).toBe('fallback-echo');
+      expect(pick('[Replying to [n:42]]\nWhich restaurant was that again?')).toBe('donna-recall-search');
+    });
+
+    it('recalls on a recall question instead of booking', () => {
+      expect(pick('What was the restaurant Sam recommended?')).toBe('donna-recall-search');
+      expect(pick('What was the restaurant Sam recommended?', afterCall('memory_search', 'The Donna'))).toBe(
+        'donna-recall-answer',
+      );
+    });
+
+    it('books only when asked to, and confirms only a booking that went through', () => {
+      expect(pick('Can you recommend a good book?')).toBe('fallback-echo');
+      expect(pick('Yes, book it')).toBe('donna-book-call');
+      expect(pick('Yes, book it', afterCall('app_call', 'Booked: The Donna, Friday 19:00, table for 2.'))).toBe(
+        'donna-book-confirm',
+      );
+      expect(
+        pick(
+          'Yes, book it',
+          afterCall(
+            'app_call',
+            'No installed tool named "resy.default.book_table". Use tools_find to look up the exact qualified name.',
+          ),
+        ),
+      ).toBe('donna-book-failed');
+    });
+
+    it('leaves a background turn that is all context alone', () => {
+      const background = (purpose: string) =>
+        selectScenario(
+          builtins,
+          inspectRequest({
+            messages: [
+              {
+                role: 'user',
+                content: `<context purpose="${purpose}" at="2026-12-08T07:00:00.000Z" id="n:9">\nWrite it.\n# About the user\nLead with one clear recommendation. Find a restaurant and book a table for two.\n</context>`,
+              },
+            ],
+            tools,
+          }),
+        )?.name;
+      // The morning briefing gets its own short answer, not the Donna recall or an echo of the prompt.
+      expect(background('briefing')).toBe('briefing-text');
+      expect(background('meeting_prep')).toBe('fallback-echo');
+    });
+  });
+
+  it('matches tool_result_regex against the latest tool result only', () => {
+    const list = parseScenarios(`
+- name: ok
+  match: { tool_result_regex: "^done" }
+  steps: [{ text: ok }]
+`);
+    const withResult = (content: string) =>
+      inspectRequest({
+        messages: [
+          { role: 'user', content: 'go' },
+          { role: 'assistant', content: null, tool_calls: [{ id: 'c1', function: { name: 't', arguments: '{}' } }] },
+          { role: 'tool', tool_call_id: 'c1', content },
+        ],
+      });
+    expect(selectScenario(list, withResult('Done: it worked'))?.name).toBe('ok');
+    expect(selectScenario(list, withResult('error: it broke'))).toBeUndefined();
+    expect(selectScenario(list, inspectRequest({ messages: [{ role: 'user', content: 'done' }] }))).toBeUndefined();
+    expect(() => parseScenarios('- name: x\n  match: { tool_result_regex: "(" }\n  steps: [{text: a}]')).toThrow(
+      /invalid regex/,
+    );
   });
 
   it('prefers priority, then specificity', () => {

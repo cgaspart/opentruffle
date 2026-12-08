@@ -325,6 +325,25 @@
   padding-top: max(10px, env(safe-area-inset-top));
 }
 
+/* A floating header's scrim: solid behind the status bar / safe-area strip, then fading out, so
+ * content scrolled under it never shows at full contrast above its controls. */
+.header-scrim {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--canvas) 88%, transparent) 0,
+    color-mix(in oklab, var(--canvas) 88%, transparent) max(10px, env(safe-area-inset-top)),
+    color-mix(in oklab, var(--canvas) 70%, transparent) calc(max(10px, env(safe-area-inset-top)) + 40px),
+    transparent 100%
+  );
+}
+
+/* The composer's placeholder stays on one line (ellipsis), however long the assistant's name. */
+.composer-field::placeholder {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ---------------------------------------------------------------------------
  * Assistant prose (markdown)
  * ------------------------------------------------------------------------- */
@@ -422,6 +441,9 @@
   border-bottom: 1px solid var(--line);
   padding: 6px 10px;
   text-align: left;
+  /* Not the prose's `anywhere`: that lets a narrow table crush short columns mid-word ("Opti/on",
+   * "$1,9/00") instead of wrapping the long column between words or scrolling sideways. */
+  overflow-wrap: normal;
 }
 .prose-ot th {
   font-weight: 600;

@@ -25,6 +25,17 @@ test.describe('approvals', () => {
     await expect(lastAnswer(page)).toContainText(SCRIPT.approvalFollowUp);
     await expect(lastAnswer(page)).toHaveAttribute('data-status', 'ok');
 
+    // The approved uninstall really ran: the devworld installed the app, so it succeeded.
+    const nodes = (await (await page.request.get('/api/threads/0/nodes?limit=12')).json()) as {
+      nodes: { role: string; kind: string; content: string; data: { is_error?: boolean } | null }[];
+    };
+    const result = nodes.nodes.filter((n) => n.role === 'tool' && n.kind === 'tool_result').at(-1);
+    expect(result?.data?.is_error ?? false).toBe(false);
+    expect(result?.content).toBe('Uninstalled Old Weather.');
+    const apps = (await (await page.request.get('/api/apps')).json()) as { apps: { id: string }[] };
+    expect(apps.apps.map((a) => a.id)).not.toContain(SCRIPT.approvalAppId);
+    await expect(page.getByTestId('action-chip').last()).not.toHaveAttribute('data-status', 'error');
+
     const scenarios = await stack.scenarios();
     expect(scenarios).toContain('devworld-approval-ask');
     expect(scenarios).toContain('devworld-approval-after');

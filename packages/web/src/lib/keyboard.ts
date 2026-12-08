@@ -1,0 +1,49 @@
+import { useEffect } from 'react';
+
+/** Below this the gap is browser chrome settling, not a keyboard. */
+const MIN_KEYBOARD_PX = 60;
+
+/**
+ * How much of the layout viewport's bottom the on-screen keyboard covers. Android Chrome honours
+ * `interactive-widget=resizes-content` (index.html) and shrinks the layout viewport, so this is 0
+ * there; iOS Safari keeps the layout viewport and only shrinks (and pans) the visual viewport, so
+ * fixed bottom UI would sit under the keyboard. A pinch-zoomed page also shrinks the visual
+ * viewport: that is not a keyboard.
+ */
+export function keyboardInset(
+  v: { height: number; offsetTop: number; scale: number } | null | undefined,
+  layoutHeight: number,
+): number {
+  if (!v || Math.abs(v.scale - 1) > 0.01) return 0;
+  const inset = Math.round(layoutHeight - v.height - v.offsetTop);
+  return inset >= MIN_KEYBOARD_PX ? inset : 0;
+}
+
+/**
+ * Keeps `--keyboard-inset` on <html> at the keyboard's height (0 without one), so fixed bottom UI
+ * (the bottom bar, Convo's message list) can stay above it.
+ */
+export function useKeyboardInset(): void {
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const root = document.documentElement;
+    let last = -1;
+    const update = () => {
+      const inset = keyboardInset(vv, window.innerHeight);
+      if (inset === last) return;
+      last = inset;
+      root.style.setProperty('--keyboard-inset', `${inset}px`);
+    };
+    update();
+    vv.addEventListener('resize', update);
+    vv.addEventListener('scroll', update);
+    window.addEventListener('resize', update);
+    return () => {
+      vv.removeEventListener('resize', update);
+      vv.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+      root.style.removeProperty('--keyboard-inset');
+    };
+  }, []);
+}

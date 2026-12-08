@@ -46,6 +46,7 @@ import {
   DEFAULT_DREAM_NIGHTS,
   DEFAULT_EVENING_DAYS,
   type DevworldTarget,
+  devworldApps,
   devworldScenarios,
   devworldTools,
   generateDevworld,
@@ -257,6 +258,8 @@ function fakes(dataDir: string) {
     system: { connector: async () => ({ connected: false, detail: 'ENETUNREACH' }) },
     fetch: loopbackFetch,
     updates: { download: false, apiBase: closedPort },
+    // The persona's apps (the old weather app the approval demo uninstalls, table reservations).
+    builtinApps: devworldApps(),
   };
 }
 
@@ -317,6 +320,13 @@ async function buildTemplates(): Promise<SeedReport> {
     cards: core.proactive.cards,
     agent: core.agent,
     attachments: core.agent.attachments,
+    apps: {
+      async install(bundleId) {
+        const started = await core.apps.install({ source: bundleId });
+        const done = (await core.apps.installer.settled(started.id)) ?? started;
+        if (done.status !== 'done') throw new Error(`installing ${bundleId} ended ${done.status}: ${done.error ?? ''}`);
+      },
+    },
     settings: core.settings,
     memory: core.memory.writes,
     map: core.map,

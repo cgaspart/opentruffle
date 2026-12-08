@@ -10,6 +10,7 @@ import {
   type SettingsRepo,
   THREAD_IDS,
 } from '@opentruffle/shared';
+import { DEVWORLD_APP_IDS } from './apps.js';
 import type { Devworld } from './generate.js';
 import { DAY } from './time.js';
 
@@ -43,6 +44,12 @@ export interface DevworldTarget {
    * without attachments and cards that show attachments (the moodboard) are skipped.
    */
   attachments?: DevworldAttachmentPort;
+  /**
+   * Installs one of the persona's apps (`devworldApps()`, registered with the box as built-in
+   * apps) by bundle id, resolving once it is installed. Skipped when absent: then the demo's app
+   * flows (uninstalling the old weather app, booking a table) find no app to act on.
+   */
+  apps?: { install(bundleId: string): Promise<void> };
   /** Applies the persona's standing choices (`Devworld.preferences`; skipped when absent). */
   settings?: Pick<SettingsRepo, 'set'>;
   /** Rebuilds the Map once everything is in (skipped when absent). */
@@ -76,6 +83,8 @@ export interface SeedReport {
   attachments: number;
   memories: number;
   profile: number;
+  /** Bundle ids of the apps installed. */
+  apps: string[];
   conversations: { id: string; thread_id: number }[];
   /** Agent runs of the seeded evenings. */
   runs: string[];
@@ -125,6 +134,7 @@ export async function seedDevworld(world: Devworld, target: DevworldTarget, o: S
     attachments: 0,
     memories: 0,
     profile: 0,
+    apps: [],
     conversations: [],
     runs: [],
     dreams: 0,
@@ -156,6 +166,12 @@ export async function seedDevworld(world: Devworld, target: DevworldTarget, o: S
     report.profile++;
   }
   await target.memory.setCustomInstructions(world.custom_instructions);
+  if (target.apps) {
+    for (const id of DEVWORLD_APP_IDS) {
+      await target.apps.install(id);
+      report.apps.push(id);
+    }
+  }
 
   for (const step of seedPlan(world)) {
     await travel(step.at);
@@ -245,7 +261,7 @@ export async function seedDevworld(world: Devworld, target: DevworldTarget, o: S
   }
   await target.settle?.();
   log(
-    `seeded ${report.context} context items, ${report.attachments} attachments, ${report.memories} memories, ${report.conversations.length} side chats, ${report.runs.length} evening runs, ${report.dreams} dreams, ${report.cards.length} cards`,
+    `seeded ${report.apps.length} apps, ${report.context} context items, ${report.attachments} attachments, ${report.memories} memories, ${report.conversations.length} side chats, ${report.runs.length} evening runs, ${report.dreams} dreams, ${report.cards.length} cards`,
   );
   return report;
 }

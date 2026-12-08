@@ -5,6 +5,7 @@ import { IconButton } from '../components/ui/Button';
 import { cx } from '../components/ui/cx';
 import { useAssistantName } from '../lib/auth';
 import { MAIN_THREAD_ID, useSendMessage } from '../lib/convo';
+import { useKeyboardInset } from '../lib/keyboard';
 import { useUiStore } from '../lib/stores';
 import { errorMessage, toast } from '../lib/toast';
 import { VoiceInput } from '../views/convo/VoiceInput';
@@ -20,8 +21,13 @@ const roundLink =
 export function BottomBarFrame({ children, above }: { children: ReactNode; above?: ReactNode }) {
   const matches = useMatches();
   const left = matches.reduce<'map' | 'home'>((acc, m) => m.staticData?.leftIcon ?? acc, 'map');
+  // Stay above the on-screen keyboard where the browser does not resize the layout for it (iOS).
+  useKeyboardInset();
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30">
+    <div
+      className="pointer-events-none fixed inset-x-0 bottom-[var(--keyboard-inset,0px)] z-30"
+      data-testid="bottom-bar"
+    >
       <div className="h-10 bg-gradient-to-b from-transparent to-[color-mix(in_oklab,var(--canvas)_70%,transparent)]" />
       <div className="safe-bottom bg-[color-mix(in_oklab,var(--canvas)_70%,transparent)] px-3">
         <div className="pointer-events-auto mx-auto flex max-w-[820px] flex-col gap-2">

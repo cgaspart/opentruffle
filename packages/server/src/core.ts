@@ -17,6 +17,7 @@ import * as proactivePkg from '@opentruffle/proactive';
 import * as sandboxPkg from '@opentruffle/sandbox';
 import {
   type BackupFile,
+  type BuiltinApp,
   type ChatEngine,
   type Clock,
   DATA_SUBDIRS,
@@ -144,6 +145,11 @@ export interface CoreOptions {
   restart?: (() => void) | null;
   system?: Partial<Pick<SystemDeps, 'connector' | 'statusFile' | 'testTarget' | 'sysfs' | 'systemd' | 'recentLogs'>>;
   updates?: Partial<Pick<UpdatesDeps, 'apiBase' | 'download' | 'repo'>>;
+  /**
+   * More built-in apps, offered next to the first-party connectors (a dev world's demo apps,
+   * tests). Their bundle ids must not clash with the connectors'.
+   */
+  builtinApps?: BuiltinApp[];
 }
 
 /** Every module, wired. The HTTP app is built from this (app.ts); main.ts starts and stops it. */
@@ -373,7 +379,7 @@ export function createCore(o: CoreOptions): Core {
     scheduler: proactive.scheduler,
     cards: proactive.cards,
     embed,
-    builtinApps: connectorsPkg.builtinApps,
+    builtinApps: [...connectorsPkg.builtinApps, ...(o.builtinApps ?? [])],
     vault,
     fetch: fetchFn,
     attachments: agent.attachments,

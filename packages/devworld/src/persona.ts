@@ -140,10 +140,13 @@ export const SCRIPT = {
   mapHighlightTitle: 'You have to try The Donna',
   mapAnswer:
     'Sam recommended **The Donna**, the Italian place in Williamsburg, in the email “You have to try The Donna”. Order the cacio e pepe.',
-  /** Approval flow: an always-approve tool (app_uninstall) behind the permission gate. */
+  /**
+   * Approval flow: an always-approve tool (app_uninstall) behind the permission gate, on the
+   * "Old Weather" app the seeder installs (devworldApps).
+   */
   approvalAsk: 'Please uninstall the old weather app',
   approvalTool: 'app_uninstall',
-  approvalAppId: 'old-weather',
+  approvalAppId: 'dev.devworld.old-weather',
   /** The answer after the approval was decided (the same script for approve and reject). */
   approvalFollowUp: 'Okay, I handled the old weather app the way you decided.',
   /** Settings → Memory: a memory the journey edits. */
