@@ -7,7 +7,7 @@ const PREVIEW_ROWS = 6;
 const NUMERIC: ReadonlySet<ColumnFormat> = new Set(['number', 'currency', 'percent', 'delta']);
 
 /** Alert tables such as a watchlist (H3): compact, right-aligned figures, coloured deltas. */
-export function TableCard({ data, focused }: CardRendererProps<'table'>) {
+export function TableCard({ data, focused, timeZone }: CardRendererProps<'table'>) {
   const rows = focused ? data.rows : data.rows.slice(0, PREVIEW_ROWS);
   const hidden = data.rows.length - rows.length;
   return (
@@ -56,7 +56,7 @@ export function TableCard({ data, focused }: CardRendererProps<'table'>) {
                         c.format && NUMERIC.has(c.format) && 'whitespace-nowrap',
                       )}
                     >
-                      {formatCell(v, c.format, row)}
+                      {formatCell(v, c.format, row, undefined, timeZone)}
                     </td>
                   );
                 })}

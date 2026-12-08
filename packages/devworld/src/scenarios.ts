@@ -1,6 +1,6 @@
 import { EVENING_EXCHANGES } from './generate.js';
 import { MEDIA } from './media.js';
-import { PERSONA, type PROJECTS, SCRIPT } from './persona.js';
+import { PEOPLE, PERSONA, PLACES, type PROJECTS, SCRIPT } from './persona.js';
 
 /**
  * mock-llm scenarios for the devworld (§7.2 scenario format; the built-in Donna recall, card
@@ -68,8 +68,87 @@ const SUB_LABELS: { label: string; words: string }[] = [
   { label: 'Notes and Memories', words: PERSONA.first_name },
 ];
 
+/**
+ * The morning briefing (proactive `briefing.ts`, prompt `prompts/briefing.md`) for each kind of
+ * day the world has. The only events that can fall on "today" are the weekly ones (generate.ts);
+ * the storylines' one-off events are always days away. The prompt lists today's calendar under
+ * "# Today's calendar", so each scenario matches the event it talks about, and a day without
+ * events gets its own. `title` is the event's title exactly as generate.ts writes it.
+ */
+export const BRIEFING_DAYS: readonly { title: string | null; greeting: string; today: string | null }[] = [
+  {
+    title: '1:1 with Priya',
+    greeting: 'One meeting this morning, then a clear afternoon for Atlas.',
+    today: `- **10:00 AM** 1:1 with Priya at ${PLACES.studio.name}. Bring the Atlas onboarding progress and anything that is blocking you.`,
+  },
+  {
+    title: 'Atlas design review',
+    greeting: 'A quiet morning, then the Atlas design review at 3.',
+    today: `- **3:00 PM** Atlas design review in the big room at ${PLACES.studio.name}. Walk through the latest prototype in Figma and bring your open questions.`,
+  },
+  {
+    title: 'Long run with the running club',
+    greeting: 'A long run to start the day, then nothing on the calendar.',
+    today: `- **8:00 AM** Long run with the running club at ${PLACES.prospect.name}. Easy pace, it is a Brooklyn Half training day.`,
+  },
+  {
+    title: null,
+    greeting: 'Nothing on the calendar today, so there is room for the open loops below.',
+    today: null,
+  },
+];
+
+/** What is still open in every briefing: the seeded storylines, none of them tied to today. */
+const BRIEFING_OPEN_LOOPS = [
+  `- **Dinner with Sam** at ${PLACES.donna.name} on Friday at 7:00 PM. Sam says the cacio e pepe is the thing to order.`,
+  `- **Countertop install**: ${PEOPLE.marco.name.split(' ')[0]} moved it to next week. Someone needs to be home to let the crew in.`,
+  `- **Dentist**: ${PEOPLE.hana.name}'s office asked you to confirm your cleaning (reply C).`,
+];
+
+/** The scripted briefing for one kind of day (the format prompts/briefing.md asks for). */
+export function briefingText(day: (typeof BRIEFING_DAYS)[number]): string {
+  return [
+    day.greeting,
+    ...(day.today ? ['', '**Today**', day.today] : []),
+    '',
+    '**Open loops**',
+    ...BRIEFING_OPEN_LOOPS,
+  ].join('\n');
+}
+
 export function devworldScenarios(): DevworldScenario[] {
   const out: DevworldScenario[] = [];
+
+  // ---- Home: the morning briefing ---------------------------------------------------------------
+  // Above the built-in scenarios: the prompt carries the user's profile and recent items, which
+  // mention restaurants and recommendations that loose built-in matches would otherwise answer.
+  BRIEFING_DAYS.forEach((day, i) => {
+    out.push({
+      name: day.title ? `devworld-briefing-${i + 1}` : 'devworld-briefing-free-day',
+      description: day.title
+        ? `The morning briefing on a day with “${day.title}”.`
+        : 'The morning briefing on a day without events.',
+      priority: 50,
+      match: {
+        last_user_regex: day.title
+          ? `morning briefing for[\\s\\S]*# Today's calendar\\s+(?:- [^\\n]*\\n)*?- [^\\n]*${literal(day.title)}`
+          : `morning briefing for[\\s\\S]*# Today's calendar\\s+\\(no events found\\)`,
+        has_tool_result: false,
+      },
+      steps: [{ text: briefingText(day) }],
+    });
+  });
+  out.push({
+    name: 'devworld-briefing',
+    description: 'Any other morning briefing: the open loops, without making up the day.',
+    priority: 45,
+    match: { last_user_regex: 'morning briefing for', has_tool_result: false },
+    steps: [
+      {
+        text: ['Here is what is still open today.', '', '**Open loops**', ...BRIEFING_OPEN_LOOPS].join('\n'),
+      },
+    ],
+  });
 
   // ---- Home: ask about the coffee card ----------------------------------------------------------
   out.push({

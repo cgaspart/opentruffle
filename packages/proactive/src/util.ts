@@ -29,6 +29,45 @@ export function truncate(s: string, max: number): string {
   return `${s.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
+/** `s` as a sentence: trimmed, a capital first letter and closing punctuation ("" stays ""). */
+export function asSentence(s: string): string {
+  const t = s.trim();
+  if (!t) return '';
+  const head = t[0]!.toUpperCase() + t.slice(1);
+  return /[.!?…:)"”’]$/.test(head) ? head : `${head}.`;
+}
+
+/** A tool name for people: `gmail.work.send_email` → "Send email", `devocion_order` → "Devocion order". */
+export function toolLabel(name: string): string {
+  const last = name.split('.').pop() ?? name;
+  const words = last
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return words ? words[0]!.toUpperCase() + words.slice(1) : name;
+}
+
+/**
+ * One line of Markdown as plain text (for card bodies and notifications, which show text as is):
+ * heading, quote and list markers, emphasis, inline code and HTML tags go; links and images keep
+ * their text.
+ */
+export function markdownLineText(line: string): string {
+  return line
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/<(https?:\/\/[^>\s]+)>/g, '$1')
+    .replace(/<\/?[a-z][^>]*>/gi, '')
+    .replace(/^\s{0,3}(?:#{1,6}|>|[-+*]|\d+[.)])\s+/, '')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2')
+    .replace(/(^|[^\w*])[*_](?=\S)(.+?)(?<=\S)[*_](?![\w*])/g, '$1$2')
+    .replace(/~~(.+?)~~/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
 export const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));

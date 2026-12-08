@@ -130,6 +130,9 @@ test.describe('devworld journey', () => {
     for (const [i, symbol] of SCRIPT.watchlistCard.symbols.entries()) {
       await expect(watchlist.locator('tbody tr').nth(i).locator('td').first()).toHaveText(symbol);
     }
+    // A day's move reads as a few percent (the seed's fractions), never +342%.
+    await expect(watchlist.locator('tbody tr').first().locator('td').last()).toHaveText('+3.42%');
+    await expect(watchlist.locator('tbody tr').nth(1).locator('td').last()).toHaveText('-1.12%');
     // The moodboard shows the tile sample photos the box stores as attachments.
     const moodboard = cards.filter({ hasText: SCRIPT.moodboardCard.title }).getByTestId('moodboard-card');
     await moodboard.scrollIntoViewIfNeeded();

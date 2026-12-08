@@ -14,6 +14,30 @@ import type { Row } from '../convo/grouping';
  * Kept free of React and the DOM so it is unit tested directly.
  */
 
+/** The words of a Markdown string without its markup, whitespace collapsed and lowercased. */
+function plainWords(md: string): string {
+  return md
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}|>|[-+*]|\d+[.)])\s+/gm, '')
+    .replace(/[*_`~#<>]/g, '')
+    .replace(/(?:…|\.\.\.)\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * True when a text card's body only repeats the start of its Markdown, which the card shows
+ * right below it (a summary line such as the briefing's greeting). The shell then leaves the
+ * body out instead of printing the same words twice.
+ */
+export function bodyRepeatsMarkdown(body: string | null | undefined, markdown: string | null | undefined): boolean {
+  if (!body || !markdown) return false;
+  const b = plainWords(body);
+  return b.length > 0 && plainWords(markdown).startsWith(b);
+}
+
 /** At most this many cards are active (§4.8 curation); the client never shows more. */
 export const MAX_ACTIVE_CARDS = 12;
 

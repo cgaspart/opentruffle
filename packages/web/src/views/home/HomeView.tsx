@@ -9,30 +9,25 @@ import { errorMessage, toast } from '../../lib/toast';
 import { CardCanvas } from './CardCanvas';
 import { CardFocus } from './CardFocus';
 import { engageCard, useDismissCard, useHomeCards, useHomeLiveUpdates } from './data';
+import { formatLongDate, greeting } from './format';
 import { useNow } from './hooks';
 import { CANVAS_MAX } from './layout';
 import { MeetingStartDialog } from './MeetingStartDialog';
 import { parseMeetingStart, withoutMeetingStart } from './meeting-link';
 import { removalPhrase, visibleCards } from './model';
+import { useUserTimeZone } from './zone';
 import './home.css';
-
-function greeting(now: number): string {
-  const h = new Date(now).getHours();
-  if (h >= 5 && h < 12) return 'Good morning';
-  if (h >= 12 && h < 17) return 'Good afternoon';
-  if (h >= 17 && h < 22) return 'Good evening';
-  return 'Hello';
-}
 
 function Greeting({ now }: { now: number }) {
   const { data } = useSettings();
   const user = (data as Settings | undefined)?.user_name?.trim();
-  const date = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(now);
+  const timeZone = useUserTimeZone();
+  const date = formatLongDate(now, undefined, timeZone);
   return (
     <header className="mb-6 px-1 sm:mb-8">
       <p className="text-[12.5px] font-medium tracking-[0.04em] text-ink-3 uppercase">{date}</p>
       <h1 className="mt-1 font-serif text-[30px] leading-[1.1] tracking-[-0.015em] text-ink sm:text-[34px]">
-        {greeting(now)}
+        {greeting(now, timeZone)}
         {user ? `, ${user}` : ''}
       </h1>
     </header>

@@ -50,6 +50,8 @@ export {
 } from './persona.js';
 export { createRng, hash32, type Rng } from './rng.js';
 export {
+  BRIEFING_DAYS,
+  briefingText,
   type DevworldScenario,
   devworldScenarios,
   LABEL_FOR_PROJECT,

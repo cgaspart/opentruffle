@@ -8,7 +8,7 @@ import {
 } from '@opentruffle/shared';
 import { type ProactiveContext, threadInfo } from '../context.js';
 import { rowToItem } from '../ingest.js';
-import { errorMessage, truncate } from '../util.js';
+import { asSentence, errorMessage, toolLabel, truncate } from '../util.js';
 import type { CardRepo } from './repo.js';
 
 /**
@@ -128,16 +128,18 @@ export function createCardInteractions(ctx: ProactiveContext, cards: CardRepo): 
     try {
       cards.upsert({
         kind: 'approval',
-        title: `Approve ${a.tool}?`,
+        // People read these: the tool's label rather than its id, and the reason as a sentence.
+        title: `Approve ${toolLabel(a.tool)}?`,
         body: truncate(
-          [a.reason, source ? `From the card “${source.title}”.` : null].filter(Boolean).join(' ') ||
-            'The assistant wants to run this action.',
+          [a.reason ? asSentence(a.reason) : null, source ? `From the card “${source.title}”.` : null]
+            .filter(Boolean)
+            .join(' ') || 'The assistant wants to run this action.',
           500,
         ),
         data: { approval_id: a.id },
         actions:
           a.node_id && isConvoVisible(a.thread_id)
-            ? [{ type: 'navigate', id: 'open', label: 'Open', href: `/convo?node=${a.node_id}` }]
+            ? [{ type: 'navigate', id: 'open', label: 'Open in Convo', href: `/convo?node=${a.node_id}` }]
             : [],
         priority: 90,
         dedupe_key: approvalCardKey(a.id),

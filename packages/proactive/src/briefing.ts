@@ -13,7 +13,17 @@ import {
 } from './context.js';
 import type { FeedHeadline, FeedsSource } from './feeds.js';
 import { renderPrompt } from './prompts.js';
-import { DAY, endOfLocalDay, humanDay, isoLocalDay, localHHMM, MINUTE, startOfLocalDay, truncate } from './util.js';
+import {
+  DAY,
+  endOfLocalDay,
+  humanDay,
+  isoLocalDay,
+  localHHMM,
+  MINUTE,
+  markdownLineText,
+  startOfLocalDay,
+  truncate,
+} from './util.js';
 
 /**
  * Morning briefing (H11, §4.8 system automation, default 08:30 from `settings.briefing`): a run in
@@ -61,6 +71,15 @@ export function headlineLines(
   if (!lines.length) lines.push('(nothing new in the last day)');
   if (r.failures.length) lines.push(`(unreadable feeds: ${truncate(r.failures.join('; '), 300)})`);
   return lines.join('\n');
+}
+
+/** The briefing's first line with text in it (its greeting), without Markdown. */
+export function briefingSummary(markdown: string): string {
+  for (const line of markdown.split('\n')) {
+    const text = markdownLineText(line);
+    if (text) return text;
+  }
+  return '';
 }
 
 export function createBriefing(
@@ -162,13 +181,9 @@ export function createBriefing(
         {
           kind: 'text',
           title: `Morning briefing · ${humanDay(now, zone, settings.get('locale'))}`,
-          body: truncate(
-            text
-              .split('\n')
-              .find((l) => l.trim())
-              ?.replace(/^#+\s*/, '') ?? '',
-            200,
-          ),
+          // The greeting line as plain text: the body is shown (and pushed) as is, while the
+          // Markdown below it is rendered. Home leaves the body out where it repeats the Markdown.
+          body: truncate(briefingSummary(text), 200),
           data: { markdown: text, icon: 'sun-horizon' },
           priority: 70,
           dedupe_key: briefingCardKey(day),

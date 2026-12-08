@@ -122,6 +122,38 @@ describe('scenarios', () => {
     expect(selectScenario(builtins, second)?.name).toBe('donna-recall-answer');
     const other = inspectRequest({ messages: [{ role: 'user', content: 'hello there' }] });
     expect(selectScenario(builtins, other)?.name).toBe('fallback-echo');
+    // The question may be followed by the recall block the agent appends.
+    const withRecall = inspectRequest({
+      messages: [{ role: 'user', content: 'Which restaurant did Sam recommend?\n\n<recall>\n- a memory\n</recall>' }],
+      tools,
+    });
+    expect(selectScenario(builtins, withRecall)?.name).toBe('donna-recall-search');
+  });
+
+  it('leaves a long generated prompt that only mentions a restaurant further down to other scenarios', () => {
+    const tools = [
+      { type: 'function', function: { name: 'memory_search', parameters: {} } },
+      { type: 'function', function: { name: 'app_call', parameters: {} } },
+    ];
+    // The morning briefing: a context item whose profile and items mention recommendations,
+    // restaurants and booking a table.
+    const briefing = inspectRequest({
+      messages: [
+        {
+          role: 'user',
+          content: [
+            '<context purpose="briefing" id="n:9">',
+            "Write Maya's morning briefing for Tue, Dec 8 (2026-12-08) (America/New_York).",
+            '# About the user',
+            '- custom instructions: Lead with one clear recommendation.',
+            '- memory: Sam recommended The Donna, an Italian restaurant. Want me to book a table?',
+            '</context>',
+          ].join('\n'),
+        },
+      ],
+      tools,
+    });
+    expect(selectScenario(builtins, briefing)?.name).toBe('fallback-echo');
   });
 
   it('prefers priority, then specificity', () => {

@@ -375,6 +375,8 @@ describe('card ask and actions', () => {
     const ap = h.p.cards.byDedupeKey(approvalCardKey('ap1'))!;
     expect(ap).toMatchObject({ kind: 'approval', state: 'active', data: { approval_id: 'ap1' } });
     expect(ap.body).toContain('Card pr');
+    // Written for people: the tool's label, not its id.
+    expect(ap.title).toBe('Approve Merge pr?');
 
     await expect(h.p.interactions.action(c.id, 'open')).rejects.toBeInstanceOf(CardActionError);
     await expect(h.p.interactions.action(c.id, 'nope')).rejects.toBeInstanceOf(CardActionError);
@@ -404,5 +406,34 @@ describe('card ask and actions', () => {
     h.bus.emit('approval.decided', { approval: { ...base, id: 'a1', thread_id: -1, state: 'approved' } as Approval });
     await settle();
     expect(h.p.cards.byDedupeKey(approvalCardKey('a1'))?.state).toBe('done');
+  });
+
+  it('an approval card from a card action reads as sentences, with a labelled link to Convo', async () => {
+    const h = harness();
+    const source = h.p.cards.upsert(text('coffee', { title: 'Your usual coffee order' }));
+    const thread = h.agent.createThread({ kind: 'card', title: 'Coffee', card_id: source.id });
+    h.bus.emit('approval.created', {
+      approval: {
+        id: 'pay1',
+        run_id: 'r',
+        thread_id: thread.id,
+        node_id: 41,
+        tool: 'devocion_order',
+        args: { item: 'oat flat white', price_usd: 6.5 },
+        connection_id: null,
+        // As the permission gate words it: lower case, no full stop.
+        reason: 'payments need approval',
+        state: 'pending',
+        created_at: T0,
+        decided_at: null,
+        card_id: source.id,
+        reviewer_verdict: null,
+      } as Approval,
+    });
+    await settle();
+    const ap = h.p.cards.byDedupeKey(approvalCardKey('pay1'))!;
+    expect(ap.title).toBe('Approve Devocion order?');
+    expect(ap.body).toBe('Payments need approval. From the card “Your usual coffee order”.');
+    expect(ap.actions).toMatchObject([{ type: 'navigate', label: 'Open in Convo', href: '/convo?node=41' }]);
   });
 });

@@ -99,6 +99,15 @@ describe('generateDevworld', () => {
     expect((watchlist.data as { rows: { symbol: string }[] }).rows.map((r) => r.symbol)).toEqual([
       ...SCRIPT.watchlistCard.symbols,
     ]);
+    // The `delta` column takes the day's move as a fraction (0.0342 shows as +3.42%), so a
+    // plausible daily move is well under 1 (3.42 would show as +342%).
+    const data = watchlist.data as {
+      columns: { key: string; format?: string }[];
+      rows: { change: number }[];
+    };
+    expect(data.columns.find((c) => c.key === 'change')?.format).toBe('delta');
+    for (const r of data.rows) expect(Math.abs(r.change)).toBeLessThan(0.2);
+    expect(data.rows.map((r) => r.change)).toEqual([0.0342, -0.0112, 0.0084, 0.0021]);
   });
 
   it('has images and documents for every project, attached to the side chats', () => {

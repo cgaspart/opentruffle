@@ -2,6 +2,7 @@ import { JOB_TYPES, THREAD_IDS } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
 import {
   briefingCardKey,
+  briefingSummary,
   type CalendarEvent,
   joinHref,
   meetingCardKey,
@@ -130,6 +131,27 @@ describe('morning briefing', () => {
     });
     // Once a day.
     expect(await h.p.briefing.run()).toMatchObject({ skipped: 'already briefed today' });
+  });
+
+  it('the card body is the greeting as plain text, never raw Markdown', async () => {
+    const h = harness({ start: utc(9, 8, 30), automations: false });
+    const markdown =
+      'That was **The Donna**, the Italian place [Sam](https://example.com) recommended. Order the `cacio e pepe`.\n\n**Today**\n- 10:00 1:1';
+    h.agent.autoFinish = { status: 'ok', finalText: markdown };
+    const r = await h.p.briefing.run();
+    const card = h.p.cards.get(r.card_id!)!;
+    expect(card.body).toBe('That was The Donna, the Italian place Sam recommended. Order the cacio e pepe.');
+    expect(card.data).toMatchObject({ markdown });
+  });
+
+  it('plain-texts the first line of a briefing', () => {
+    expect(briefingSummary('\n\n## *Good* morning, Maya\nRest')).toBe('Good morning, Maya');
+    expect(briefingSummary('- **Today**: two meetings')).toBe('Today: two meetings');
+    expect(briefingSummary('> Rain after _6pm_, take ~~sunglasses~~ the umbrella')).toBe(
+      'Rain after 6pm, take sunglasses the umbrella',
+    );
+    expect(briefingSummary('snake_case_name stays 2 * 3 = 6')).toBe('snake_case_name stays 2 * 3 = 6');
+    expect(briefingSummary('')).toBe('');
   });
 
   it('a failed run is retried; it is dropped after 14:00', async () => {

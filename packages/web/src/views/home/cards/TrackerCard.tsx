@@ -1,6 +1,6 @@
 import { ArrowSquareOut, Check } from '@phosphor-icons/react';
 import { cx } from '../../../components/ui/cx';
-import { formatClock, formatEta } from '../format';
+import { formatEta, formatStepTime } from '../format';
 import { useNow } from '../hooks';
 import { classifyHref } from '../links';
 import { isLive } from '../model';
@@ -10,10 +10,10 @@ import type { CardRendererProps } from './types';
  * Live delivery or ride tracker (H3): status, ETA countdown, a progress bar that eases to each
  * new value from the live poll, and the steps so far.
  */
-export function TrackerCard({ card, data, focused }: CardRendererProps<'tracker'>) {
+export function TrackerCard({ card, data, focused, timeZone }: CardRendererProps<'tracker'>) {
   const now = useNow(15_000);
   const live = isLive(card, now);
-  const eta = data.eta !== undefined ? formatEta(data.eta, now) : null;
+  const eta = data.eta !== undefined ? formatEta(data.eta, now, undefined, timeZone) : null;
   const pct = data.progress !== undefined ? Math.round(data.progress * 100) : null;
   const steps = data.steps ?? [];
   const shownSteps = focused ? steps : steps.slice(-4);
@@ -91,7 +91,9 @@ export function TrackerCard({ card, data, focused }: CardRendererProps<'tracker'
                   <span className="sr-only">{s.done ? ' (done)' : active ? ' (in progress)' : ''}</span>
                 </span>
                 {s.at !== undefined ? (
-                  <span className="shrink-0 text-[12px] tabular-nums text-ink-3">{formatClock(s.at)}</span>
+                  <span className="shrink-0 text-[12px] tabular-nums text-ink-3">
+                    {formatStepTime(s.at, now, undefined, timeZone)}
+                  </span>
                 ) : null}
               </li>
             );

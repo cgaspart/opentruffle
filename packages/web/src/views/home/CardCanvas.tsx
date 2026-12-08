@@ -1,8 +1,10 @@
 import type { Card } from '@opentruffle/shared';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { type CSSProperties, memo, useLayoutEffect, useRef, useState } from 'react';
+import { type CSSProperties, memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CardView } from './Card';
-import { COLUMN_GAP, columnCount, distribute, driftFor, estimateHeight, staggerFor } from './layout';
+import { COLUMN_GAP, columnCount, driftFor, estimateHeight, type Placement, placeStable, staggerFor } from './layout';
+
+const cardId = (c: Card) => c.id;
 
 function useWidth(ref: React.RefObject<HTMLElement | null>): number {
   const [w, setW] = useState(() => (typeof window === 'undefined' ? 1024 : Math.min(window.innerWidth, 1180)));
@@ -86,7 +88,8 @@ const CanvasItem = memo(function CanvasItem({
 
 /**
  * The card canvas (§5.3 `CardCanvas`): a staggered masonry of floating cards. Cards are dealt
- * into columns by score (layout.ts); Motion animates arrivals, departures and reflow, and the
+ * into columns by score and keep their column afterwards (layout.ts `placeStable`); Motion
+ * animates arrivals, departures and reflow within a column, and the
  * cards drift gently while idle (paused under reduced motion and while hovered).
  */
 export function CardCanvas({
@@ -103,7 +106,14 @@ export function CardCanvas({
   const ref = useRef<HTMLDivElement>(null);
   const width = useWidth(ref);
   const columns = columnCount(width);
-  const dealt = distribute(cards, columns, estimateHeight);
+  // Cards keep their column while others arrive, leave or change score (a card that changed
+  // column would remount and lose what the person was doing in it); see placeStable.
+  const placement = useRef<Placement | undefined>(undefined);
+  const dealt = useMemo(() => {
+    const r = placeStable(cards, columns, cardId, estimateHeight, placement.current);
+    placement.current = r.placement;
+    return r.columns;
+  }, [cards, columns]);
   // The first batch floats in with a stagger; later arrivals animate on their own.
   const [firstPaint, setFirstPaint] = useState(true);
   useLayoutEffect(() => {
@@ -123,7 +133,7 @@ export function CardCanvas({
     >
       {dealt.map((col, i) => (
         <div
-          // Columns are positional: the same column index keeps its cards across re-deals.
+          // Columns are positional; placeStable keeps each card in the same column index.
           // biome-ignore lint/suspicious/noArrayIndexKey: see above
           key={i}
           className="flex min-w-0 flex-1 flex-col"
