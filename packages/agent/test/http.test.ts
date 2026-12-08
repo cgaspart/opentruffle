@@ -118,6 +118,65 @@ describe('agent HTTP routes', () => {
     expect(a.id).toBe('appr1');
   });
 
+  it('lists and reads approvals (GET /approvals, GET /approvals/:id)', async () => {
+    const h = await setup();
+    h.agent.approvals.create('ap1', { tool: 'a.b.c', args: { x: 1 }, reason: 'first' }, { threadId: 0 });
+    h.clock.advance(10);
+    h.agent.approvals.create('ap2', { tool: 'a.b.d', args: {}, reason: 'second' }, { threadId: 0, runId: 'run9' });
+    h.agent.decideApproval('ap1', 'reject', 'not now');
+    const all = (await (await app.request('/approvals')).json()) as { approvals: { id: string; state: string }[] };
+    expect(all.approvals.map((a) => a.id)).toEqual(['ap2', 'ap1']);
+    const pending = (await (await app.request('/approvals?state=pending')).json()) as { approvals: { id: string }[] };
+    expect(pending.approvals.map((a) => a.id)).toEqual(['ap2']);
+    const byRun = (await (await app.request('/approvals?run_id=run9&limit=1')).json()) as {
+      approvals: { id: string }[];
+    };
+    expect(byRun.approvals.map((a) => a.id)).toEqual(['ap2']);
+    const one = (await (await app.request('/approvals/ap1')).json()) as {
+      approval: { state: string; note: string; args: unknown };
+    };
+    expect(one.approval).toMatchObject({ state: 'rejected', note: 'not now' });
+    expect((await app.request('/approvals/missing')).status).toBe(404);
+    expect((await app.request('/approvals?state=bogus')).status).toBe(400);
+  });
+
+  it('reads a run (GET /runs/:id)', async () => {
+    const h = await setup();
+    const { runId } = await h.agent.send(0, { text: 'hi there' });
+    await h.agent.waitRun(runId, { timeoutMs: 5000 });
+    const res = await app.request(`/runs/${runId}`);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { run: { id: string; status: string; thread_id: number } }).run).toMatchObject({
+      id: runId,
+      status: 'ok',
+      thread_id: 0,
+    });
+    expect((await app.request('/runs/nope')).status).toBe(404);
+    expect(h.agent.getThread(0)?.kind).toBe('main');
+    expect(h.agent.getThread(424242)).toBeUndefined();
+  });
+
+  it('stores files without buffering them (AttachmentWriter.putFile)', async () => {
+    const h = await setup();
+    const { mkdtempSync, writeFileSync, existsSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const dir = mkdtempSync(join(tmpdir(), 'ot-putfile-'));
+    const src = join(dir, 'rec.ogg');
+    writeFileSync(src, Buffer.from('OggS fake recording'));
+    const meta = await h.agent.attachments.putFile(src, {
+      mime: 'audio/ogg',
+      filename: 'meeting.ogg',
+      caption: 'Standup',
+      move: true,
+    });
+    expect(meta).toMatchObject({ mime: 'audio/ogg', filename: 'meeting.ogg', caption: 'Standup', bytes: 19 });
+    expect(existsSync(src)).toBe(false);
+    expect(h.agent.attachments.read(meta.id)?.toString()).toBe('OggS fake recording');
+    const res = await app.request(`/attachments/${meta.id}`);
+    expect(res.status).toBe(200);
+  });
+
   it('interrupts and resets threads', async () => {
     const h = await setup();
     const r = await app.request('/threads/0/interrupt', { method: 'POST' });

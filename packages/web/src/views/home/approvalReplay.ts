@@ -6,10 +6,11 @@ import { SseParser } from '../../lib/sse';
 /**
  * Recover an approval's details for an approval card (H8) when they are not in the cache.
  *
- * Contract gap: the API has no `GET /approvals/:id` and approval cards carry only the id, so the
- * details exist on the client only once `approval.created` / `approval.decided` has been seen.
- * After a reload without a saved event cursor, on a new device, or after a gap the stream did not
- * replay, the card would otherwise stay "blind" (Reject only). The server persists those events
+ * The fallback behind `GET /approvals/:id` (useCardApproval tries the route first): for a core
+ * that predates the route, the details exist on the client only once `approval.created` /
+ * `approval.decided` has been seen. After a reload without a saved event cursor, on a new device,
+ * or after a gap the stream did not replay, the card would otherwise stay "blind" (Reject only).
+ * The server persists those events
  * and replays them on `GET /events?since=` (§3.4 Events), so this opens a short-lived replay
  * filtered to approval events, caches every approval it sees, and closes once the backlog has
  * drained (no frame for `quietMs`) or `timeoutMs` passes.

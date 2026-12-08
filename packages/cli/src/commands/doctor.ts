@@ -9,7 +9,15 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { CORE_ENGINE_DEFAULTS, type EngineProfile, type OtConfig } from '@opentruffle/shared';
+import {
+  BenchmarkFile as BenchmarkFileSchema,
+  CORE_ENGINE_DEFAULTS,
+  type HostCheckStatus,
+  type HostDoctorCheck,
+  type HostDoctorReport,
+  type OtConfig,
+  type BenchmarkFile as SharedBenchmarkFile,
+} from '@opentruffle/shared';
 import { bool, type Command, str } from '../command.js';
 import type { Ctx } from '../context.js';
 import { CliError, EXIT, errorMessage, isAbortError } from '../exit.js';
@@ -37,46 +45,12 @@ import { registryFor } from './models.js';
  * Exit 0 when nothing failed (warnings allowed), 1 otherwise.
  */
 
-export type CheckStatus = 'pass' | 'warn' | 'fail' | 'skip';
-
-export interface DoctorCheck {
-  name: string;
-  status: CheckStatus;
-  detail: string;
-  data?: unknown;
-}
-
-export interface BenchmarkFile {
-  version: 1;
-  measured_at: number;
-  profile: EngineProfile;
-  engine_unit: string;
-  engine_url: string;
-  model: string | null;
-  prefill_tok_s: number | null;
-  decode_tok_s: number | null;
-  ttft_ms: number | null;
-  prompt_tokens: number | null;
-  completion_tokens: number | null;
-  speed_method: BenchResult['method'] | null;
-  /** KV cache + compute buffers of the core engine; null when not measurable (Gufo profiles). */
-  kv_compute_bytes: number | null;
-  kv_compute_method: 'engine_log' | 'gtt_estimate' | null;
-  kv_budget_bytes: number;
-  ctx_total: number;
-}
-
-export interface DoctorReport {
-  version: 1;
-  ok: boolean;
-  generated_at: number;
-  host: string;
-  profile: EngineProfile | null;
-  data_dir: string | null;
-  checks: DoctorCheck[];
-  benchmark: BenchmarkFile | null;
-  files: { doctor: string | null; benchmark: string | null };
-}
+// The file formats are shared contracts (`@opentruffle/shared` system.ts): the installer and
+// core read them.
+export type CheckStatus = HostCheckStatus;
+export type DoctorCheck = HostDoctorCheck;
+export type BenchmarkFile = SharedBenchmarkFile;
+export type DoctorReport = HostDoctorReport;
 
 const GIB = 1024 ** 3;
 const DISK_WARN_BYTES = 50 * GIB;
@@ -387,7 +361,8 @@ function finish(ctx: Ctx, report: DoctorReport, outDir: string | null, dataDir: 
       const doctorFile = join(outDir, 'doctor.json');
       const benchFile = dataDir ? join(enginesDir(dataDir), 'benchmark.json') : join(outDir, 'benchmark.json');
       report.files = { doctor: doctorFile, benchmark: report.benchmark ? benchFile : null };
-      if (report.benchmark) writeJsonAtomic(benchFile, report.benchmark);
+      // The installer and core parse it with the shared schema: never write a file they reject.
+      if (report.benchmark) writeJsonAtomic(benchFile, BenchmarkFileSchema.parse(report.benchmark));
       writeJsonAtomic(doctorFile, report);
     } catch (err) {
       report.files = { doctor: null, benchmark: null };

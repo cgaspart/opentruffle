@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { SLOTS } from '@opentruffle/shared';
+import { DreamDoctorCheck, DreamDoctorReport, SLOTS } from '@opentruffle/shared';
 import { z } from 'zod';
 import { type AdapterRegistry, adapterGguf, adapterIdOfPath, scalesFor } from './adapters.js';
 import { CONTAINER, type DreamContext } from './context.js';
@@ -16,23 +16,11 @@ import { errorMessage } from './util.js';
  * with the normal adapter set. Any failure switches Dream to insights-only mode with the reason.
  */
 
-export const DoctorCheck = z.object({
-  name: z.string(),
-  ok: z.boolean(),
-  detail: z.string().default(''),
-  status: z.enum(['ok', 'failed', 'skipped']).default('ok'),
-});
-export const DoctorReport = z.object({
-  ok: z.boolean(),
-  served: z.boolean().default(false),
-  checks: z.array(DoctorCheck).default([]),
-  targets: z.record(z.string(), z.number()).default({}),
-  adapter_dir: z.string().nullable().default(null),
-  gguf_path: z.string().nullable().default(null),
-  max_seq_len: z.number().nullable().default(null),
-  peak_mem_gb: z.number().nullable().default(null),
-});
-export type DoctorReport = z.infer<typeof DoctorReport>;
+/** The trainer's `doctor.json` (shared/dream.ts DreamDoctorReport, schemas/trainer-doctor.schema.json). */
+export const DoctorCheck = DreamDoctorCheck;
+/** Strict on `ok`: a report that does not say it passed is not a pass. */
+export const DoctorReport = DreamDoctorReport.extend({ ok: z.boolean() });
+export type DoctorReport = DreamDoctorReport;
 
 export interface DoctorRunner {
   doctor(o: DoctorRunOptions, signal: AbortSignal, onLine: (line: unknown) => void): Promise<{ code: number }>;

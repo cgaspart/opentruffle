@@ -348,6 +348,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     registerProvider: (p) => registry.registerProvider(p),
     createThread: (t) => seedBranch(threads.create(t, dynamic.topTools())),
     findThread: (q) => threads.find(q),
+    getThread: (id) => threads.get(id),
     callTool: (name, args, ctx) => mgr.callTool(name, args, ctx),
     waitRun: (runId, o) => mgr.waitRun(runId, o),
     async reconstructPrompt(runId, step, override) {
@@ -385,6 +386,7 @@ export function http(deps: AgentFactoryDeps): Hono {
     manager: agent.manager,
     attachments: agent.attachments,
     search: agent.search,
+    approvals: agent.approvals,
     createSide: agent.createSide,
   });
 }

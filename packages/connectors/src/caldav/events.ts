@@ -1,4 +1,4 @@
-import type { ContextItemDraft, ContextSink } from '@opentruffle/shared';
+import type { CalendarEventRecord, ContextItemDraft, ContextSink } from '@opentruffle/shared';
 import { z } from 'zod';
 import { formatPerson, type Person, shortHash, truncate } from '../imap/kit.js';
 import { humanRange, isoDate, isoLocal } from './time.js';
@@ -96,7 +96,7 @@ export function describeEvent(ev: CalEvent, o: { descriptionMax?: number } = {})
 }
 
 /** Structured event for tool `data`. */
-export function eventData(ev: CalEvent) {
+export function eventData(ev: CalEvent): CalendarEventRecord {
   return {
     id: ev.id,
     ...(ev.uid ? { uid: ev.uid } : {}),

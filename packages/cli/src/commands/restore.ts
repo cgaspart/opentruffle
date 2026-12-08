@@ -15,19 +15,25 @@ import {
 import { basename, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import * as zlib from 'node:zlib';
-import { DATA_SUBDIRS } from '@opentruffle/shared';
+import { DATA_SUBDIRS, type RouteResponse } from '@opentruffle/shared';
 import { bool, type Command } from '../command.js';
 import { type Ctx, SERVICE_USER } from '../context.js';
-import { CliError, EXIT, errorMessage, UsageError } from '../exit.js';
+import { reachableCore } from '../core-route.js';
+import { ApiCallError, CliError, EXIT, errorMessage, UsageError } from '../exit.js';
+import type { ApiClient } from '../http/client.js';
 import { unitActive, userSystemctl } from '../local.js';
 import { formatBytes, formatTime, table } from '../output.js';
 
 /**
- * `ot restore` (§6.4 Backups): put a nightly or manual backup back. Runs on the box as root or
- * the opentruffle user, because core cannot replace its own open database: core is stopped, the
- * current database is kept as `db/opentruffle.sqlite.pre-restore-<ts>` (with its WAL), the
- * snapshot is decompressed into place, and core is started again. `--extras` also restores the
- * adapters and the vault from the matching `.extras.tar.zst`.
+ * `ot restore` (§6.4 Backups): put a nightly or manual backup back.
+ *
+ * When core is reachable and the CLI is logged in, it goes through `POST /system/restore`: core
+ * stages the snapshot, answers 202 and restarts, and swaps the database in before opening it
+ * (works from any machine, no root). Otherwise (core down, `--local`, a backup file path, or
+ * `--no-start`) it runs on the box as root or the opentruffle user: core is stopped, the current
+ * database is kept as `db/opentruffle.sqlite.pre-restore-<ts>` (with its WAL), the snapshot is
+ * decompressed into place, and core is started again. `--extras` also restores the adapters and
+ * the vault from the matching `.extras.tar.zst`.
  */
 
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
@@ -129,9 +135,98 @@ async function waitCore(ctx: Ctx, timeoutMs: number): Promise<boolean> {
   return false;
 }
 
+/** `latest`, a date or a backup name → a name from `GET /system/backups`; null for a file path. */
+function remoteBackupName(ref: string, names: string[]): string | null {
+  if (ref === 'latest') return 'latest';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(ref)) {
+    const hit = names.find((n) => n === `opentruffle-${ref}.sqlite.zst` || n === `opentruffle-${ref}.sqlite`);
+    if (!hit) throw new CliError(`no backup from ${ref} (see: ot restore --list)`);
+    return hit;
+  }
+  return names.includes(ref) ? ref : null;
+}
+
+async function restoreViaCore(ctx: Ctx, client: ApiClient, ref: string, extras: boolean, yes: boolean) {
+  let backups: RouteResponse<'GET /system/backups'>['backups'];
+  try {
+    backups = (await client.call('GET /system/backups')).backups;
+  } catch (err) {
+    // An older core without the restore routes: restore locally.
+    if (err instanceof ApiCallError && err.status === 404) return null;
+    throw err;
+  }
+  const name = remoteBackupName(
+    ref,
+    backups.map((b) => b.name),
+  );
+  if (name === null) return null;
+  const shown =
+    name === 'latest' ? backups.find((b) => b.name.startsWith('opentruffle-')) : backups.find((b) => b.name === name);
+  if (!shown) throw new CliError('no backups on the box');
+  if (extras && !shown.extras) throw new CliError(`no extras archive next to ${shown.name}`, EXIT.usage);
+  if (!yes) {
+    const answer = await ctx.io.prompt(
+      `Replace the database with ${shown.name} (${formatTime(shown.created_at)})? Changes since then are set aside. [y/N] `,
+    );
+    if (answer === null) throw new UsageError('this needs confirmation: pass --yes');
+    if (!/^y(es)?$/i.test(answer.trim())) {
+      ctx.err('cancelled');
+      return EXIT.error;
+    }
+  }
+  const r = await client.call('POST /system/restore', { body: { backup: shown.name, extras, confirm: 'RESTORE' } });
+  let healthy: boolean | null = null;
+  if (r.restarting) {
+    if (!ctx.json) ctx.err('core is restarting with the restored database…');
+    // Give the old process time to go away before polling for the new one.
+    await ctx.deps.sleep(2000);
+    const deadline = ctx.deps.now() + 120_000;
+    healthy = false;
+    while (ctx.deps.now() < deadline) {
+      try {
+        await client.call('GET /auth/status', { timeoutMs: 5000 });
+        healthy = true;
+        break;
+      } catch {
+        await ctx.deps.sleep(2000);
+      }
+    }
+  }
+  const result = {
+    ok: !r.restarting || healthy === true,
+    restored: r.backup.name,
+    extras: r.extras ? r.backup.extras : null,
+    via: 'core' as const,
+    restarting: r.restarting,
+    core_healthy: healthy,
+  };
+  if (ctx.json) ctx.printJson(result);
+  else {
+    ctx.out(`restored ${r.backup.name}${r.extras ? ' with adapters and vault' : ''}`);
+    if (!r.restarting) ctx.out('the restore is applied the next time core starts');
+    else if (!healthy) ctx.out('! core is not answering yet after the restart (check: ot doctor)');
+  }
+  return result.ok ? EXIT.ok : EXIT.error;
+}
+
+function listLocal(ctx: Ctx): number {
+  const config = ctx.config();
+  const all = listBackups(config.data_dir);
+  if (ctx.json) ctx.printJson({ backups: all });
+  else if (!all.length) ctx.out(`no backups in ${join(config.data_dir, DATA_SUBDIRS.backups)}`);
+  else
+    ctx.out(
+      table(
+        all.map((b) => [b.name, formatBytes(b.bytes), formatTime(b.mtime), b.extras ? 'extras' : '']),
+        ['BACKUP', 'SIZE', 'TAKEN', ''],
+      ),
+    );
+  return EXIT.ok;
+}
+
 export const restoreCommand: Command = {
   name: 'restore',
-  summary: 'restore a backup (runs on the box; stops and restarts core)',
+  summary: 'restore a backup (through core when it is reachable, else on the box)',
   usage: '<backup|date|latest>',
   maxPositionals: 1,
   description: `Backups live in <data>/backups/ (nightly at 03:30, and \`ot backup\`). The current database
@@ -144,24 +239,42 @@ Examples:
   options: {
     list: { type: 'boolean', short: 'l', description: 'list the backups on this box' },
     extras: { type: 'boolean', description: 'also restore adapters/ and vault/ from the .extras.tar.zst' },
-    'no-start': { type: 'boolean', description: 'leave core stopped afterwards' },
+    'no-start': { type: 'boolean', description: 'leave core stopped afterwards (local restore)' },
+    local: { type: 'boolean', description: 'restore on the box directly even when core is reachable' },
     yes: { type: 'boolean', short: 'y', description: 'do not ask for confirmation' },
   },
   async run(ctx, a) {
-    const config = ctx.config();
-    if (bool(a, 'list')) {
-      const all = listBackups(config.data_dir);
-      if (ctx.json) ctx.printJson({ backups: all });
-      else if (!all.length) ctx.out(`no backups in ${join(config.data_dir, DATA_SUBDIRS.backups)}`);
-      else
-        ctx.out(
-          table(
-            all.map((b) => [b.name, formatBytes(b.bytes), formatTime(b.mtime), b.extras ? 'extras' : '']),
-            ['BACKUP', 'SIZE', 'TAKEN', ''],
-          ),
-        );
-      return EXIT.ok;
+    const local = bool(a, 'local') || bool(a, 'no-start');
+    const ref0 = a.positionals[0];
+    if (!local && (bool(a, 'list') || ref0)) {
+      const client = await reachableCore(ctx);
+      if (client) {
+        if (bool(a, 'list')) {
+          const backups = await client
+            .call('GET /system/backups')
+            .then((r) => r.backups)
+            .catch((err: unknown) => {
+              if (err instanceof ApiCallError && err.status === 404) return null;
+              throw err;
+            });
+          if (backups === null) return listLocal(ctx);
+          if (ctx.json) ctx.printJson({ backups });
+          else if (!backups.length) ctx.out('no backups on the box');
+          else
+            ctx.out(
+              table(
+                backups.map((b) => [b.name, formatBytes(b.bytes), formatTime(b.created_at), b.extras ? 'extras' : '']),
+                ['BACKUP', 'SIZE', 'TAKEN', ''],
+              ),
+            );
+          return EXIT.ok;
+        }
+        const code = await restoreViaCore(ctx, client, ref0!, bool(a, 'extras'), bool(a, 'yes'));
+        if (code !== null) return code;
+      }
     }
+    const config = ctx.config();
+    if (bool(a, 'list')) return listLocal(ctx);
     const ref = a.positionals[0];
     if (!ref) throw new UsageError('missing backup (a path, a date like 2026-12-01, or latest); see --list');
     const backup = resolveBackup(config.data_dir, ref, ctx.deps.cwd);

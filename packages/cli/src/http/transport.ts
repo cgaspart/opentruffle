@@ -40,6 +40,12 @@ export interface Transport {
 export interface TransportOptions {
   /** PEM CA certificate(s) to trust in addition to the system store (the box's local CA). */
   ca?: string | Buffer;
+  /**
+   * Skip certificate verification. Only for fetching the box's public CA certificate before it
+   * can be trusted (`ot connect --ca-fingerprint`), which the caller then pins by fingerprint;
+   * never for a request that carries credentials.
+   */
+  insecure?: boolean;
 }
 
 /**
@@ -111,7 +117,10 @@ export function createTransport(baseUrl: string, o: TransportOptions = {}): Tran
   const t = parseBaseUrl(baseUrl);
   const agentOpts = { keepAlive: false };
   const ca = trustedCas(o.ca);
-  const agent = t.protocol === 'https:' ? new https.Agent({ ...agentOpts, ...(ca ? { ca } : {}) }) : undefined;
+  const agent =
+    t.protocol === 'https:'
+      ? new https.Agent({ ...agentOpts, ...(ca ? { ca } : {}), ...(o.insecure ? { rejectUnauthorized: false } : {}) })
+      : undefined;
   return {
     origin: t.origin,
     request(req) {

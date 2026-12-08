@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isLanHost, normalizeBoxUrl } from '../src/commands/auth.js';
+import { isLanHost, normalizeBoxUrl, normalizeFingerprint } from '../src/commands/auth.js';
 import { EXIT } from '../src/exit.js';
 import { type FakeCore, ot, startFakeCore, type TestEnv, testEnv } from './helpers.js';
 
@@ -80,6 +80,33 @@ describe('normalizeBoxUrl', () => {
     for (const h of ['box.tail1234.ts.net', 'example.com', '8.8.8.8', '172.32.0.1', '2001:db8::1']) {
       expect(isLanHost(h), h).toBe(false);
     }
+  });
+});
+
+describe('login token and CA fingerprints', () => {
+  it('uses the session token from the login body when no cookie is set', async () => {
+    core = await startFakeCore({
+      apiKey: 'otk_minted_1',
+      handlers: {
+        'GET /auth/status': () => ({ json: { setup_complete: true, authenticated: false, device_id: null } }),
+        'POST /auth/login': (r) => {
+          expect((r.body as { return_token?: boolean }).return_token).toBe(true);
+          return { json: { session: { device_id: 'dev-1', expires_at: 2_000_000_000_000 }, token: 'tok-xyz' } };
+        },
+        'POST /api-keys': () => ({ status: 201, json: key('key-1', 'otk_minted_1') }),
+        'POST /auth/logout': () => ({ json: { ok: true } }),
+      },
+    });
+    t = testEnv({ env: { OT_URL: core.url }, answers: ['correct horse'] });
+    const r = await ot(t, 'login', '--json');
+    expect(r.code).toBe(0);
+    expect(core.callsTo('POST /api-keys')[0]!.headers.cookie).toBe('ot_session=tok-xyz');
+  });
+
+  it('normalizes fingerprints the way Settings and openssl print them', () => {
+    const hex = 'ab'.repeat(32);
+    expect(normalizeFingerprint(`SHA256:${'AB:'.repeat(31)}AB`)).toBe(hex);
+    expect(normalizeFingerprint(hex.toUpperCase())).toBe(hex);
   });
 });
 

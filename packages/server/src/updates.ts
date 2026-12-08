@@ -3,7 +3,16 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
-import type { CardStore, Clock, Logger, Notifier, OtConfig, SettingsRepo, UpdateInfo } from '@opentruffle/shared';
+import {
+  type CardStore,
+  type Clock,
+  type Logger,
+  type Notifier,
+  type OtConfig,
+  type SettingsRepo,
+  type UpdateInfo,
+  UpdateLastResult,
+} from '@opentruffle/shared';
 import { type CommandRunner, commandError } from './commands.js';
 import type { ServerState } from './state.js';
 
@@ -116,7 +125,18 @@ export class Updates {
       notes: s.notes,
       checked_at: s.checked_at,
       enabled: this.enabled(),
+      last_result: this.lastResult(),
     };
+  }
+
+  /** `<data>/updates/last-result.json` from the installer's update flow (deploy/lib/update.sh). */
+  private lastResult(): UpdateLastResult | null {
+    try {
+      const r = UpdateLastResult.safeParse(JSON.parse(readFileSync(join(this.dir, 'last-result.json'), 'utf8')));
+      return r.success ? r.data : null;
+    } catch {
+      return null;
+    }
   }
 
   private async latestRelease(): Promise<GithubRelease | null> {

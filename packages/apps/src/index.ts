@@ -14,6 +14,7 @@ import {
   type GlobalPermissionSetting,
   type InstallRequest,
   type InstallSession,
+  JOB_TYPES,
   type ToolProvider,
   type Vault,
 } from '@opentruffle/shared';
@@ -28,6 +29,7 @@ import {
   signInCardKey,
   unscheduleConnection,
 } from './background.js';
+import { storeBundle } from './bundle-upload.js';
 import { type Catalog, type CatalogOptions, createCatalog } from './catalog.js';
 import {
   type AppsRepo,
@@ -469,6 +471,17 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   instances.set(deps.jobs, mod);
   // Supervised `always` processes resume after a restart.
   supervisor.syncAll();
+  // Built-in remote MCP presets re-list their servers' tools once after start (the tool list
+  // may have changed with a server update while the box was down). Through the job queue, so
+  // nothing runs before core starts it and failures stay in the job log.
+  for (const [id, b] of rt.builtins) {
+    if (!b.discover || !repo.app(id)) continue;
+    try {
+      deps.jobs.enqueue(JOB_TYPES.toolIndexRefresh, { app_id: id }, { dedupeKey: `tool-index:${id}` });
+    } catch (err) {
+      log.warn('could not queue built-in tool discovery', { app: id, err: String(err) });
+    }
+  }
   log.debug('apps ready', {
     builtins: rt.builtins.size,
     podman: !!podman,
@@ -485,6 +498,7 @@ export function http(deps: AppsModuleDeps & { apps?: AppsModule }): Hono {
     catalog: (q) => m.catalog.list(q),
     apps: () => m.apps(),
     install: (req) => m.install(req),
+    uploadBundle: async (archive) => storeBundle(m.runtime.appsDir, archive),
     session: (id) => m.installer.get(id),
     answer: (id, a) => m.installer.answer(id, a),
     cancel: (id) => m.installer.cancel(id),

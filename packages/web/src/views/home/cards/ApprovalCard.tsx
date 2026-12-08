@@ -29,10 +29,10 @@ export function approvalReview(
 /**
  * A proactive write waiting for a yes (H8: proactive writes default to an approval card).
  *
- * The approval's details (tool, arguments, reason) arrive only with `approval.created` /
- * `approval.decided` events: the contract has no `GET /approvals/:id` (a reported contract gap).
- * When they are not cached the card replays the persisted approval events once to recover them
- * (approvalReplay.ts). As in Convo, Approve is offered only when the details are on screen;
+ * The approval's details (tool, arguments, reason) arrive with `approval.created` /
+ * `approval.decided` events; when they are not cached the card loads `GET /approvals/:id`
+ * (falling back to replaying the persisted approval events, approvalReplay.ts, on an older core).
+ * As in Convo, Approve is offered only when the details are on screen;
  * otherwise the card says so, offers to look again, a way to review it in Convo, and Reject
  * (always safe).
  */

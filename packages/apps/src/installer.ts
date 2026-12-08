@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { newId } from '@opentruffle/kernel';
 import {
@@ -18,6 +18,7 @@ import {
 import { stringify as toYaml } from 'yaml';
 import { z } from 'zod';
 import { scheduleConnection } from './background.js';
+import { uploadedBundleDir } from './bundle-upload.js';
 import type { Catalog } from './catalog.js';
 import {
   type AppsRuntime,
@@ -130,6 +131,7 @@ export function detectSourceKind(
   if (builtinIds.has(s)) return 'builtin';
   if (/^(git\+|git@|ssh:\/\/)/.test(s) || /^https?:\/\/.+\.git(#.*)?$/.test(s)) return 'git';
   if (/^https?:\/\//.test(s)) return 'remote_mcp';
+  if (/^upload:[0-9a-f]{64}$/.test(s)) return 'upload';
   if (s.startsWith('file://') || s.startsWith('/') || s.startsWith('./') || s.startsWith('../') || s.startsWith('~/')) {
     return 'local';
   }
@@ -369,13 +371,14 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
    * local path on a box without Podman. Anything else (a git URL above all) must run in a
    * container: the ProcessRunner gives no isolation beyond a scrubbed environment.
    */
-  const processAllowed = (origin: 'local' | 'git') => rt.deps.config.dev || (origin === 'local' && !rt.runners.podman);
+  const processAllowed = (origin: 'local' | 'git' | 'upload') =>
+    rt.deps.config.dev || (origin === 'local' && !rt.runners.podman);
 
   /** Local/git checkout: build or pull with Podman when possible, else run as processes. */
   const fromDirectory = async (
     dir: string,
     sourceRef: string,
-    origin: 'local' | 'git',
+    origin: 'local' | 'git' | 'upload',
     loaded: LoadedManifest,
   ): Promise<Omit<Resolved, 'steps'>> => {
     const m = loaded.manifest;
@@ -407,7 +410,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     if (!processAllowed(origin)) {
       if (!rt.runners.podman) {
         throw new InstallError(
-          'apps installed from git run in a container, but Podman is not available',
+          `apps installed from ${origin === 'upload' ? 'an upload' : 'git'} run in a container, but Podman is not available`,
           'unavailable',
         );
       }
@@ -468,6 +471,28 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       r = rt.repo.app(loaded.manifest.bundle_id)
         ? installedResolved(loaded, dir)
         : await fromDirectory(dir, dir, 'local', loaded);
+    } else if (kind === 'upload') {
+      // `POST /apps/bundles` unpacked it under <apps>/uploads/<sha256>; like a git checkout it is
+      // untrusted code (a container outside dev mode), staged so the upload stays reusable.
+      const dir = uploadedBundleDir(rt.appsDir, source);
+      if (!dir) throw new InstallError(`no uploaded bundle ${source} (upload it with POST /apps/bundles)`, 'not_found');
+      if (!processAllowed('upload') && !rt.runners.podman) {
+        throw new InstallError('uploaded apps run in a container, but Podman is not available', 'unavailable');
+      }
+      const loaded = readManifestDir(dir);
+      if (rt.repo.app(loaded.manifest.bundle_id)) r = installedResolved(loaded, source);
+      else {
+        const tmp = join(rt.appsDir, '.checkout', randomBytes(6).toString('hex'));
+        mkdirSync(join(rt.appsDir, '.checkout'), { recursive: true, mode: 0o700 });
+        let keep = false;
+        try {
+          cpSync(dir, tmp, { recursive: true, verbatimSymlinks: true });
+          r = { ...(await fromDirectory(tmp, source, 'upload', loaded)), staging: tmp };
+          keep = true;
+        } finally {
+          if (!keep) rmSync(tmp, { recursive: true, force: true });
+        }
+      }
     } else if (kind === 'git') {
       if (rt.deps.settings.get('airgap')) {
         throw new InstallError('installing apps from git is disabled in air-gap mode', 'unavailable');

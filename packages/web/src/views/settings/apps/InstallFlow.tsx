@@ -1,4 +1,4 @@
-import type { InstallSession } from '@opentruffle/shared';
+import type { InstallRequest, InstallSession } from '@opentruffle/shared';
 import { ArrowSquareOut, CheckCircle, Copy, WarningCircle } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
@@ -275,7 +275,7 @@ export function useInstallStarter() {
         | {
             type: 'install';
             source: string;
-            kind?: 'catalog' | 'git' | 'oci' | 'remote_mcp' | 'local';
+            kind?: InstallRequest['kind'];
             label?: string;
             title?: string;
           }

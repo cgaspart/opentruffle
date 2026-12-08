@@ -5,7 +5,9 @@ import type { Clock, SqlDb } from '@opentruffle/shared';
 
 // ---------------------------------------------------------------------------
 // Screenshots become ordinary attachments: a content-addressed blob (`blobs/sha256/ab/cd/<hash>`,
-// §2.3) plus an `attachments` row, so the PWA shows them with GET /attachments/:id.
+// §2.3) plus an `attachments` row, so the PWA shows them with GET /attachments/:id. The composed
+// box passes the shared AttachmentWriter (BrowserDeps.attachments) instead; this direct writer is
+// the standalone fallback.
 // ---------------------------------------------------------------------------
 
 export interface StoredAttachment {

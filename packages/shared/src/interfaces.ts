@@ -2,10 +2,11 @@ import type { Hono } from 'hono';
 import type { AppManifest, Connection, CycleResult, InstallStep, ToolAnnotations } from './apps.js';
 import type { Card, CardDraft, ContextItemDraft } from './cards.js';
 import type { JSONSchema } from './common.js';
-import type { EngineUnit, LogLevel, OtConfig, Settings, SettingsKey } from './config.js';
+import type { EngineProfile, EngineUnit, LogLevel, OtConfig, Settings, SettingsKey } from './config.js';
 import type {
   Approval,
   ApprovalDraft,
+  AttachmentMeta,
   Citation,
   Node,
   NodeDraft,
@@ -39,6 +40,9 @@ import type {
   Insight,
   InsightChange,
   InsightScope,
+  Memory,
+  MemoryCreate,
+  MemoryTrust,
   ProfileEntry,
   RecallPack,
   RetrievedItem,
@@ -238,6 +242,21 @@ export interface Supervisor {
   status(): Promise<EngineStatus[]>;
 }
 
+/**
+ * The supervisor the composition root drives (`PUT /system/profile`, §2.4 profiles): the
+ * Supervisor plus runtime profile switching. `createSupervisor` returns one; packages that only
+ * start/stop units (Dream) keep depending on Supervisor and may read `profile()` when present.
+ */
+export interface ProfileSupervisor extends Supervisor {
+  /**
+   * Switch to `profile`: check its model files and memory budget, stop the units it does not use,
+   * start (or restart) its own; on failure bring the previous profile back and rethrow.
+   */
+  applyProfile(profile: EngineProfile): Promise<void>;
+  /** The profile the engines run now (ChatEngine resolution follows it). */
+  profile(): EngineProfile;
+}
+
 export interface ModelRegistry {
   manifest(): ModelManifest | null;
   pull(
@@ -346,6 +365,33 @@ export interface ReconstructedPrompt {
   chatTemplateKwargs: Record<string, unknown>;
 }
 
+/** Options for storing a blob as an attachment (AttachmentWriter). */
+export interface AttachmentPut {
+  /** Content type; sniffed/guessed from the filename when absent or generic. */
+  mime?: string;
+  filename?: string | null;
+  /** Shown under the attachment (e.g. a meeting title). */
+  caption?: string | null;
+}
+
+/**
+ * Content-addressed attachment storage (`blobs/sha256/ab/cd/<hash>` plus an `attachments` row,
+ * §2.3): the in-process counterpart of `POST /attachments`. Implemented by the agent (its
+ * AttachmentStore: documents are text-extracted and indexed, images queued for captioning) and
+ * handed to packages that produce files: speech (meeting recordings), browser (screenshots),
+ * connectors through ConnectionCtx (email attachments), devworld.
+ */
+export interface AttachmentWriter {
+  /** Store bytes (at most MAX_ATTACHMENT_BYTES); idempotent per content. */
+  put(bytes: Uint8Array, o?: AttachmentPut): Promise<AttachmentMeta>;
+  /**
+   * Store a file without buffering it (long recordings may exceed the upload limit). The file is
+   * moved into the blob store when `move` is set (same filesystem), else copied.
+   */
+  putFile(path: string, o?: AttachmentPut & { move?: boolean }): Promise<AttachmentMeta>;
+  get(id: string): AttachmentMeta | undefined;
+}
+
 export interface AgentApi {
   send(threadId: number, msg: SendMessage): Promise<{ nodeId: number; runId: string }>;
   startRun(threadId: number, trigger: RunTrigger, seed?: NodeDraft[]): Promise<string>;
@@ -357,6 +403,8 @@ export interface AgentApi {
   createThread(t: ThreadCreate): Thread;
   /** First thread matching every given field (e.g. the card thread for `card_id`, H4). */
   findThread(q: { card_id?: string; kind?: ThreadKind }): Thread | undefined;
+  /** A thread by id (hidden ones included); other packages never read the `threads` table. */
+  getThread(id: number): Thread | undefined;
 
   /**
    * Execute a tool outside the run loop (card actions H5, live cards, schedule `gate_tool` and
@@ -403,6 +451,20 @@ export interface MemoryApi {
   insightChanges(o: { undreamed?: boolean; since?: number; limit?: number }): InsightChange[];
   /** Set `dreamed_in = dreamId` on these changes (after a dream consumed them). */
   markDreamed(changeIds: string[], dreamId: string): void;
+}
+
+/**
+ * Memory writes as the user makes them (Settings → Memory, `POST /memory/items`,
+ * `POST /memory/profile`, `PUT /memory/custom-instructions`): trust `user`, dedupe/supersede as
+ * the memory writer does, `memory.changed` emitted. Used by the HTTP routes, devworld seeding and
+ * any composition-root tooling, instead of reaching into memory's internals.
+ */
+export interface MemoryWritePort {
+  /** Create (or reinforce/supersede) a memory; throws on invalid input (unknown entity ids …). */
+  writeMemory(m: MemoryCreate, o?: { trust?: MemoryTrust; cause?: string }): Promise<Memory>;
+  /** Upsert a profile entry by key; null when the trust gate kept it out of the profile. */
+  setProfile(key: string, value: string, o?: { trust?: MemoryTrust; cause?: string }): Promise<ProfileEntry | null>;
+  setCustomInstructions(text: string): void;
 }
 
 /** Implemented by proactive. */
@@ -457,11 +519,24 @@ export interface ConnectionCtx {
   dataDir: string;
   log: Logger;
   fetch: typeof fetch;
+  /**
+   * Store a downloaded file (an email attachment, a shared document) as an attachment the user
+   * and the model can open (`GET /attachments/:id`). Absent when the runtime has no blob store.
+   */
+  attachments?: AttachmentWriter;
 }
 
 export interface BuiltinApp {
   manifest: AppManifest;
+  /** The connection's tools now (synchronous; may be a cached or curated list). */
   foreground?(conn: ConnectionCtx): Tool[];
+  /**
+   * Re-discover the connection's tools (a remote MCP preset's `tools/list`). The apps runtime
+   * awaits it when it indexes tools (install, reconnect, rename, `apps.tool_index_refresh`, and
+   * once after start) and indexes what it returns; on failure it falls back to `foreground`.
+   * A built-in with `manifest.remote_mcp` and neither hook is served by the MCP pool directly.
+   */
+  discover?(conn: ConnectionCtx, signal?: AbortSignal): Promise<Tool[]>;
   background?: {
     defaultSchedule: ScheduleSpec;
     cycle(conn: ConnectionCtx, sink: ContextSink, signal: AbortSignal): Promise<CycleResult>;
@@ -543,7 +618,7 @@ export type CreateSupervisor = (
   deps: InferenceDeps & {
     run?: (cmd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
   },
-) => Supervisor;
+) => ProfileSupervisor;
 export type CreateModelRegistry = (deps: InferenceDeps & { dataDir: string }) => ModelRegistry;
 export type CreateFrontier = (
   deps: InferenceDeps & { settings: SettingsRepo; secret(key: string): Promise<string | undefined> },
@@ -564,7 +639,7 @@ export interface AgentDeps extends KernelDeps {
   dream?: () => Pick<DreamApi, 'status' | 'wake' | 'noteActivity'>;
   blobsDir: string;
 }
-export type AgentModule = AgentApi & { tools: ToolRegistry; gate: PermissionGate };
+export type AgentModule = AgentApi & { tools: ToolRegistry; gate: PermissionGate; attachments: AttachmentWriter };
 export type CreateAgent = (deps: AgentDeps) => AgentModule;
 
 // --- memory ---
@@ -576,7 +651,7 @@ export interface MemoryDeps extends KernelDeps {
   /** Weekly review's automation-proposal cards (H9). Lazy: proactive is built after memory. */
   cards?: () => CardStore;
 }
-export type MemoryModule = MemoryApi & { retriever: Retriever };
+export type MemoryModule = MemoryApi & { retriever: Retriever; writes: MemoryWritePort };
 export type CreateMemory = (deps: MemoryDeps) => MemoryModule;
 
 // --- proactive ---
@@ -607,12 +682,16 @@ export interface AppsDeps extends KernelDeps {
   builtinApps: BuiltinApp[];
   /** Podman libpod socket path; absent → ProcessRunner only. */
   podmanSocket?: string;
+  /** Blob store handed to built-in apps as ConnectionCtx.attachments (the agent's). */
+  attachments?: AttachmentWriter;
 }
 export type CreateApps = (deps: AppsDeps) => AppsApi;
 
 // --- browser / sandbox ---
 export interface BrowserDeps extends KernelDeps {
   vault?: Vault;
+  /** Where screenshots are stored (the agent's AttachmentWriter). */
+  attachments?: AttachmentWriter;
 }
 export type CreateBrowser = (deps: BrowserDeps) => BrowserApi;
 /** `ot.call_tool` goes through `agent.callTool` (built-ins and app tools, gate, audit). */
@@ -629,6 +708,8 @@ export type CreateSandbox = (deps: SandboxDeps) => SandboxApi;
 export interface SpeechDeps extends KernelDeps {
   modelsDir: string;
   agent: AgentApi;
+  /** Where meeting recordings are stored (the agent's AttachmentWriter). */
+  attachments?: AttachmentWriter;
 }
 export type CreateSpeech = (deps: SpeechDeps) => SpeechApi;
 

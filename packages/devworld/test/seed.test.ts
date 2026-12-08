@@ -51,8 +51,8 @@ function fakeBox(o: { failFirstRuns?: number; status?: RunStatus; attachments?: 
       },
     },
     memory: {
-      write: async (m: MemoryCreate) => rec('memory', m.text),
-      setProfile: async (k) => rec('profile', k),
+      writeMemory: async (m: MemoryCreate) => rec('memory', m.text) as never,
+      setProfile: async (k) => rec('profile', k) as never,
       setCustomInstructions: (t) => {
         rec('instructions', t);
       },
@@ -61,9 +61,9 @@ function fakeBox(o: { failFirstRuns?: number; status?: RunStatus; attachments?: 
       ? {}
       : {
           attachments: {
-            put: async (bytes: Uint8Array, m: { mime?: string; filename?: string | null }) => {
-              rec('attachment', m.filename);
-              return { id: createHash('sha256').update(bytes).digest('hex') };
+            put: async (bytes: Uint8Array, m?: { mime?: string; filename?: string | null }) => {
+              rec('attachment', m?.filename);
+              return { id: createHash('sha256').update(bytes).digest('hex') } as never;
             },
           },
         }),

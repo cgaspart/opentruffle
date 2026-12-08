@@ -406,3 +406,57 @@ export const TrainerLine = z.discriminatedUnion('type', [
   z.object({ type: z.literal('error'), message: z.string(), fatal: z.boolean().default(true) }),
 ]);
 export type TrainerLine = z.infer<typeof TrainerLine>;
+
+// ---------------------------------------------------------------------------
+// Smoke test (§4.7.3 "ot dream doctor"): `<work>/doctor.json` and `POST /dreams/doctor`
+// ---------------------------------------------------------------------------
+
+export const DreamDoctorCheck = z.object({
+  name: z.string(),
+  /** False for failed and for skipped checks (a check that did not run never reads as a pass). */
+  ok: z.boolean(),
+  detail: z.string().default(''),
+  status: z.enum(['ok', 'failed', 'skipped']).default('ok'),
+});
+export type DreamDoctorCheck = z.infer<typeof DreamDoctorCheck>;
+
+/**
+ * `doctor.json` written by the trainer's `doctor` command (ot_dream/doctor.py, mirrored by its
+ * DoctorReport dataclass and checked against `schemas/trainer-doctor.schema.json`). `ok` is false
+ * when a check failed (skipped checks do not fail it); `served` is true only when llama-server
+ * loaded the adapter and answered a chat inside the trainer container. When it is false the Dream
+ * orchestrator runs the serve check itself against the core engine.
+ */
+export const DreamDoctorReport = z.object({
+  ok: z.boolean().default(true),
+  served: z.boolean().default(false),
+  checks: z.array(DreamDoctorCheck).default([]),
+  /** LoRA target module name → matched module count. */
+  targets: z.record(z.string(), z.number().int()).default({}),
+  adapter_dir: z.string().nullable().default(null),
+  gguf_path: z.string().nullable().default(null),
+  max_seq_len: z.number().int().nullable().default(null),
+  peak_mem_gb: z.number().nullable().default(null),
+});
+export type DreamDoctorReport = z.infer<typeof DreamDoctorReport>;
+
+/** `POST /dreams/doctor` (`ot dream doctor`). Runs for minutes: it stops the core engine. */
+export const DreamDoctorRequest = z.object({
+  steps: z.number().int().min(1).max(100).optional(),
+  max_seq_len: z.number().int().min(128).optional(),
+});
+export type DreamDoctorRequest = z.infer<typeof DreamDoctorRequest>;
+
+export const DreamDoctorResult = z.object({
+  ok: z.boolean(),
+  /** The Dream mode the smoke test set (`insights_only` on failure). */
+  mode: z.enum(['weights', 'insights_only']),
+  reason: z.string().nullable(),
+  previous_mode: DreamMode,
+  report: DreamDoctorReport.nullable(),
+  /** The orchestrator's own serve check (null when the trainer already served the adapter). */
+  serve_check: z.object({ ok: z.boolean(), detail: z.string() }).nullable(),
+  /** Set when the active profile has no weight updates (turbo/max): nothing was tested. */
+  skipped: z.boolean().optional(),
+});
+export type DreamDoctorResult = z.infer<typeof DreamDoctorResult>;

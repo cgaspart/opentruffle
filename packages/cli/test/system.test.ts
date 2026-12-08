@@ -229,4 +229,28 @@ describe('ot restore', () => {
     seed(t);
     expect((await ot(t, 'restore', 'latest')).code).toBe(EXIT.usage);
   });
+
+  it('restores through core when it is reachable and logged in', async () => {
+    const backup = { name: 'opentruffle-2026-12-07.sqlite.zst', bytes: 10, created_at: 1, extras: null };
+    core = await startFakeCore({
+      apiKey: 'k',
+      handlers: {
+        'GET /auth/status': () => ({ json: { setup_complete: true, authenticated: true, device_id: null } }),
+        'GET /system/backups': () => ({ json: { backups: [backup] } }),
+        'POST /system/restore': () => ({ status: 202, json: { backup, extras: false, restarting: false } }),
+      },
+    });
+    t = testEnv({ env: { OT_URL: core.url, OT_API_KEY: 'k' } });
+    const list = await ot(t, 'restore', '--list', '--json');
+    expect(list.json<{ backups: unknown[] }>().backups).toEqual([backup]);
+    const r = await ot(t, 'restore', '2026-12-07', '--yes', '--json');
+    expect(r.code).toBe(0);
+    expect(r.json()).toMatchObject({ via: 'core', restored: backup.name, restarting: false });
+    expect(core.callsTo('POST /system/restore')[0]!.body).toEqual({
+      backup: backup.name,
+      extras: false,
+      confirm: 'RESTORE',
+    });
+    expect(t.ran.some((x) => x.cmd === 'systemctl')).toBe(false);
+  });
 });

@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { DatasetRecord, TrainerConfig, TrainerEvalsFile, TrainerLine, TrainerMetricsFile } from './dream.js';
+import {
+  DatasetRecord,
+  DreamDoctorReport,
+  TrainerConfig,
+  TrainerEvalsFile,
+  TrainerLine,
+  TrainerMetricsFile,
+} from './dream.js';
 
 /**
  * Machine-readable trainer contract for python/dream-trainer (Chunk 10b, §8.2). Each entry is
@@ -16,6 +23,7 @@ export const TRAINER_JSON_SCHEMAS = {
   'trainer-line': TrainerLine,
   'trainer-evals': TrainerEvalsFile,
   'trainer-metrics': TrainerMetricsFile,
+  'trainer-doctor': DreamDoctorReport,
 } as const;
 export type TrainerJsonSchemaName = keyof typeof TRAINER_JSON_SCHEMAS;
 

@@ -16,6 +16,7 @@ import * as notifyPkg from '@opentruffle/notify';
 import * as proactivePkg from '@opentruffle/proactive';
 import * as sandboxPkg from '@opentruffle/sandbox';
 import {
+  type BackupFile,
   type ChatEngine,
   type Clock,
   DATA_SUBDIRS,
@@ -26,6 +27,8 @@ import {
   type KernelDeps,
   type Logger,
   type OtConfig,
+  type RestoreRequest,
+  type RestoreResult,
   type SettingsRepo,
   type SqlDb,
   settingsSeedFromConfig,
@@ -36,6 +39,7 @@ import { type Argon2Params, type AuthServices, createAuthServices } from './auth
 import { ExportDownloads, runBackup, runExport } from './backup.js';
 import { type CommandRunner, execCommand } from './commands.js';
 import { missingJobHandlers, registerSystemJobs, trackedJobs } from './jobs.js';
+import { defaultRestart, listBackups, RestoreError, stageRestore } from './restore.js';
 import { createSecrets, type Secrets } from './secrets.js';
 import { createServerState, type ServerState } from './state.js';
 import {
@@ -124,6 +128,11 @@ export interface CoreOptions {
   mapRunner?: mapPkg.MapOptions['runner'];
   agentLimits?: agentPkg.AgentOptions['limits'];
   argon2?: Argon2Params;
+  /**
+   * How core restarts after `POST /system/restore` (default: SIGTERM under systemd, which restarts
+   * it; null outside systemd, where the restore is applied at the next manual start).
+   */
+  restart?: (() => void) | null;
   system?: Partial<Pick<SystemDeps, 'connector' | 'statusFile' | 'testTarget' | 'sysfs' | 'systemd' | 'recentLogs'>>;
   updates?: Partial<Pick<UpdatesDeps, 'apiBase' | 'download' | 'repo'>>;
 }
@@ -171,6 +180,10 @@ export interface Core {
   readonly downloads: ExportDownloads;
   backup(): ReturnType<typeof runBackup>;
   exportData(): ReturnType<typeof runExport>;
+  /** `GET /system/backups`. */
+  listBackups(): BackupFile[];
+  /** `POST /system/restore`: stage the backup, then restart (applied by start.ts). */
+  restore(req: RestoreRequest): Promise<RestoreResult>;
   /** Job types with a registered handler. */
   registeredJobs(): string[];
   /** Re-read the installer's files (air-gap marker; profile record when it changed underneath). */
@@ -296,6 +309,7 @@ export function createCore(o: CoreOptions): Core {
     builtinApps: connectorsPkg.builtinApps,
     vault,
     fetch: fetchFn,
+    attachments: agent.attachments,
     ...(podmanSocket && o.podman !== false ? { podmanSocket } : {}),
     ...(o.podman === false ? { podmanRunner: null } : {}),
     ...(o.appsProcessRunner ? { processRunner: o.appsProcessRunner } : {}),
@@ -308,6 +322,7 @@ export function createCore(o: CoreOptions): Core {
     ...kernel,
     vault,
     fetch: fetchFn,
+    attachments: agent.attachments,
     ...(o.browserDriver ? { driver: o.browserDriver } : {}),
   };
   const browser = browserPkg.createBrowser(browserDeps);
@@ -337,6 +352,7 @@ export function createCore(o: CoreOptions): Core {
     ...kernel,
     modelsDir: join(dataDir, DATA_SUBDIRS.models),
     agent,
+    attachments: agent.attachments,
     ...(o.speechEngine ? { engine: o.speechEngine } : {}),
   };
   const speech = speechPkg.createSpeech(speechDeps);
@@ -433,6 +449,8 @@ export function createCore(o: CoreOptions): Core {
   const backup = singleFlight(() => runBackup(backupDeps));
   const exportData = singleFlight(() => runExport({ ...backupDeps, downloads }));
   registerSystemJobs({ jobs, backup, updates, airgap: () => settings.get('airgap') });
+  const restart = o.restart === undefined ? defaultRestart() : o.restart;
+  let restoring = false;
 
   const missing = missingJobHandlers(tracked.registered());
   if (missing.length) throw new Error(`no handler registered for job types: ${missing.join(', ')}`);
@@ -505,6 +523,14 @@ export function createCore(o: CoreOptions): Core {
     downloads,
     backup,
     exportData,
+    listBackups: () => listBackups(dataDir),
+    async restore(req) {
+      if (restoring) throw new RestoreError(409, 'restore_pending', 'a restore is already staged; core is restarting');
+      const staged = await stageRestore({ dataDir, log: log.child({ mod: 'restore' }), now: () => clock.now() }, req);
+      restoring = restart !== null;
+      if (restart) restart();
+      return { backup: staged.backup, extras: staged.extras, restarting: restart !== null };
+    },
     registeredJobs: () => tracked.registered(),
     resync() {
       const airgap = system.syncAirgapFromMarker();

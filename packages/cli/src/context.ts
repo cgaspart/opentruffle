@@ -211,7 +211,7 @@ export class Ctx {
   }
 
   /** A client for core. With `auth` (the default) a missing API key is exit 3 with a hint. */
-  client(o: { auth?: boolean; baseUrl?: string; apiKey?: string; ca?: string } = {}): ApiClient {
+  client(o: { auth?: boolean; baseUrl?: string; apiKey?: string; ca?: string; insecure?: boolean } = {}): ApiClient {
     const baseUrl = o.baseUrl ?? this.baseUrl();
     const apiKey = o.apiKey ?? (o.baseUrl ? undefined : this.apiKey());
     if (o.auth !== false && !apiKey) {
@@ -221,7 +221,9 @@ export class Ctx {
       );
     }
     const ca = o.ca ?? this.caPem();
-    const transportOpts = ca ? { ca } : {};
+    // An insecure client never carries credentials (see TransportOptions.insecure).
+    if (o.insecure && (apiKey || o.auth !== false)) throw new CliError('an unverified connection cannot authenticate');
+    const transportOpts = { ...(ca ? { ca } : {}), ...(o.insecure ? { insecure: true } : {}) };
     return new ApiClient({
       baseUrl,
       ...(apiKey ? { apiKey } : {}),

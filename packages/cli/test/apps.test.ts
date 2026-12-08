@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,17 +66,48 @@ describe('ot apps deploy --dry-run', () => {
     expect(r.out).toMatch(/nothing was deployed/);
   });
 
-  it('refuses a local directory when core is on another machine', async () => {
-    core = await startFakeCore({ handlers: {} });
+  it('plans an upload of a local directory when core is on another machine', async () => {
     t = testEnv({ env: { OT_URL: 'https://box.tail1234.ts.net', OT_API_KEY: 'k' } });
     const dir = appDir(t);
     const plan = await ot(t, 'apps', 'deploy', dir, '-n', '--answer', 'name=Ada', '--json');
-    expect(plan.code).toBe(EXIT.error);
-    expect(plan.json<{ problems: string[] }>().problems.join('\n')).toMatch(/cannot read .*run the deploy on the box/);
-    const r = await ot(t, 'apps', 'deploy', dir, '--answer', 'name=Ada');
-    expect(r.code).toBe(EXIT.error);
-    expect(r.err).toMatch(/not on this machine/);
-    expect(core.calls).toHaveLength(0);
+    expect(plan.code).toBe(EXIT.ok);
+    expect(plan.json()).toMatchObject({ ok: true, upload: true, problems: [] });
+  });
+
+  it('uploads the directory as a bundle and installs the returned source', async () => {
+    const sha = 'a'.repeat(64);
+    let uploaded: Buffer | null = null;
+    let contentType: string | undefined;
+    core = await startFakeCore({
+      apiKey: 'k',
+      handlers: {
+        'POST /apps/bundles': (r) => {
+          uploaded = r.rawBody;
+          contentType = r.headers['content-type'] as string | undefined;
+          return {
+            status: 201,
+            json: {
+              source: `upload:${sha}`,
+              kind: 'upload',
+              sha256: sha,
+              bytes: r.rawBody.length,
+              files: 3,
+              bundle_id: 'dev.opentruffle.example.hello',
+              version: '0.1.0',
+            },
+          };
+        },
+        'POST /apps/install': () => ({ status: 500, json: { error: { code: 'stop', message: 'stop here' } } }),
+      },
+    });
+    t = testEnv({ env: { OT_URL: core.url, OT_API_KEY: 'k' } });
+    const dir = appDir(t);
+    const r = await ot(t, 'apps', 'deploy', dir, '--upload', '--answer', 'name=Ada');
+    expect(r.err).toMatch(/stop here/);
+    expect(contentType).toBe('application/gzip');
+    expect(core.callsTo('POST /apps/install')[0]!.body).toEqual({ source: `upload:${sha}`, kind: 'upload' });
+    const listing = spawnSync('tar', ['-tzf', '-'], { input: uploaded! }).stdout.toString('utf8');
+    expect(listing.split('\n')).toContain('opentruffle.app.yaml');
   });
 
   it('passes a git source through for core to fetch', async () => {

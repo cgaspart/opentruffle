@@ -140,12 +140,19 @@ export const createBrowser = ((deps: BrowserModuleDeps): BrowserModule => {
       driver,
       airgap: () => deps.settings.get('airgap'),
       loginUrl,
-      saveScreenshot: (png, page) =>
-        storeAttachment(deps.db, deps.clock, blobsDir, png, {
+      saveScreenshot: async (png, page) => {
+        const o = {
           mime: 'image/png',
           filename: `screenshot-${page.profile}-${deps.clock.now()}.png`,
           caption: `Screenshot of ${page.title || page.url}`,
-        }),
+        };
+        // The shared AttachmentWriter (agent's store) when composed; direct blob + row standalone.
+        if (deps.attachments) {
+          const meta = await deps.attachments.put(png, o);
+          return { id: meta.id, mime: meta.mime, bytes: meta.bytes };
+        }
+        return storeAttachment(deps.db, deps.clock, blobsDir, png, o);
+      },
       secrets: async (profile) => (deps.vault ? deps.vault.get(browserVaultRef(profile)) : null),
       ...(deps.lookup ? { lookup: deps.lookup } : {}),
     }),

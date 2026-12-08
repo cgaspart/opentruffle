@@ -131,7 +131,7 @@ export interface BrowserToolsHost {
   airgap(): boolean;
   /** The noVNC sign-in page for a profile (optionally opening `url`). */
   loginUrl(profile: string, url?: string): string;
-  saveScreenshot(png: Buffer, page: PageInfo & { profile: string }): StoredAttachment;
+  saveScreenshot(png: Buffer, page: PageInfo & { profile: string }): StoredAttachment | Promise<StoredAttachment>;
   /** The vault record `browser.<profile>` (see BrowserCredentials). */
   secrets(profile: string): Promise<Record<string, unknown> | null>;
   /** Host name resolution for the URL check (default: dns.lookup). */
@@ -368,7 +368,7 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       READ,
       async (a, profile, ctx) => {
         const shot = await host.driver.screenshot(profile, { fullPage: a.full_page === true, ...signalOf(ctx) });
-        const att = host.saveScreenshot(shot.png, { url: shot.url, title: shot.title, profile });
+        const att = await host.saveScreenshot(shot.png, { url: shot.url, title: shot.title, profile });
         return {
           content: `Screenshot of ${where(shot, profile)} saved as attachment ${att.id} (PNG, ${Math.ceil(att.bytes / 1024)} KB).`,
           data: { attachment_id: att.id, mime: att.mime, url: shot.url, title: shot.title, profile },

@@ -5,7 +5,7 @@ import { Approval, Node, RunStatus, RunTrigger, Thread } from './convo.js';
 import { DreamPhase, DreamRunStatus } from './dream.js';
 import { MapView } from './map.js';
 import { ScheduleRunStatus } from './schedules.js';
-import { AmbientState, SystemStatus } from './system.js';
+import { AmbientState, Meeting, SystemStatus, TranscriptSegment } from './system.js';
 
 // ---------------------------------------------------------------------------
 // Event types (§3.4 Events). SSE frames: `id: <seq>`, `event: <type>`, `data: <json payload>`.
@@ -79,7 +79,25 @@ export const EVENT_PAYLOADS = {
     tag: z.string().optional(),
   }),
   'system.status': z.object({ status: SystemStatus.partial() }),
+  /** Ambient light state changes; never persisted (EPHEMERAL_EVENTS). */
   'ambient.state': z.object({ state: AmbientState, theme: z.string().optional(), until: Timestamp.optional() }),
+  /**
+   * A meeting was created, ended, or its summary/recording landed (`GET /meetings/:id` shape).
+   * Persisted, so a reconnecting client sees the final state.
+   */
+  'meeting.updated': z.object({ meeting: Meeting }),
+  /**
+   * Live transcript of an open meeting (C7/A21): the segments decoded from the audio chunk
+   * `seq`; `final` segments are also stored as transcript nodes on the meeting thread
+   * (`node.created`), partial ones are replaced by later events. Never persisted.
+   */
+  'meeting.transcript': z.object({
+    meeting_id: Id,
+    thread_id: ThreadId.nullable(),
+    seq: z.number().int().nonnegative(),
+    segments: z.array(TranscriptSegment),
+    final: z.boolean(),
+  }),
 } as const;
 
 export type EventType = keyof typeof EVENT_PAYLOADS;
@@ -90,17 +108,57 @@ export type EventPayload<T extends EventType> = z.infer<(typeof EVENT_PAYLOADS)[
 export type EventPayloadInput<T extends EventType> = z.input<(typeof EVENT_PAYLOADS)[T]>;
 
 /**
- * Event types that are never written to the `events` table. They do not advance the replay cursor:
- * their `seq` is the seq of the most recent persisted event, so an SSE client whose Last-Event-ID
- * came from one of them replays exactly the persisted events it has not seen. Consequently seqs
- * are unique and strictly increasing only among persisted events; SSE dedupe of replayed vs live
- * events must compare seqs of persisted events only.
+ * Event types that are never written to the `events` table, whatever the producer passes.
+ *
+ * Seq semantics (the contract every producer, the bus, SSE and clients follow):
+ *   1. A *persisted* event gets the next seq: persisted seqs are unique and strictly increasing,
+ *      and `replay(since)` / `Last-Event-ID` returns exactly the persisted events with seq > since.
+ *   2. An *ephemeral* event (a type in EPHEMERAL_EVENTS, or any type emitted with
+ *      `{persist:false}`, see OPTIONALLY_EPHEMERAL_EVENTS) is never stored and never replayed. It
+ *      carries the seq of the latest persisted event at the time it was emitted, so its seq is not
+ *      unique: it may repeat, and may equal the seq of a persisted event delivered just before or
+ *      (when a listener emits re-entrantly) just after it.
+ *   3. In process, `BusEvent.ephemeral` is `true` on ephemeral events (absent otherwise).
+ *   4. On the SSE wire every frame carries `id: <seq>`, so `Last-Event-ID` is always the latest
+ *      persisted seq the client has seen and resuming from it never skips a persisted event.
+ *   5. Clients keep `cursor = max(seq seen)`, deliver every live frame whose seq >= cursor and drop
+ *      only frames with seq < cursor (stale duplicates of a replay); a seq equal to the cursor is
+ *      never a duplicate on its own. The server never sends a live event twice and dedupes the
+ *      replay/live overlap by seq for persisted events only.
  */
-export const EPHEMERAL_EVENTS: ReadonlySet<EventType> = new Set<EventType>(['node.delta']);
+export const EPHEMERAL_EVENTS: ReadonlySet<EventType> = new Set<EventType>([
+  'node.delta',
+  'ambient.state',
+  'meeting.transcript',
+]);
+
+/**
+ * Persisted types that some producers emit with `{persist:false}` for high-frequency updates (the
+ * final state is always persisted): Dream progress lines, scheduler bookkeeping (`schedule.fired`
+ * for skipped/coalesced firings) and map rebuild previews. Informational: the bus honours
+ * `persist:false` for any type.
+ */
+export const OPTIONALLY_EPHEMERAL_EVENTS: ReadonlySet<EventType> = new Set<EventType>([
+  'dream.progress',
+  'schedule.fired',
+  'map.updated',
+]);
+
+/** Whether an emit of `type` with `opts` is persisted (rule 1 vs 2 above). */
+export function isPersistedEmit(type: EventType, opts?: { persist?: boolean }): boolean {
+  return !EPHEMERAL_EVENTS.has(type) && opts?.persist !== false;
+}
 
 /** A bus event as delivered to listeners and SSE clients. */
 export type BusEvent<T extends EventType = EventType> = {
-  [K in T]: { seq: number; ts: number; type: K; payload: EventPayload<K> };
+  [K in T]: {
+    seq: number;
+    ts: number;
+    type: K;
+    payload: EventPayload<K>;
+    /** True on events that were not persisted (see EPHEMERAL_EVENTS); absent on persisted ones. */
+    ephemeral?: true;
+  };
 }[T];
 
 /** Parse an unknown event envelope (e.g. on the SSE client). */

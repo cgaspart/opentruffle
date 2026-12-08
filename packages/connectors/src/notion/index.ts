@@ -126,4 +126,5 @@ export const notion: BuiltinApp = {
     requires_internet: true,
   },
   foreground: (conn) => notionProxy.tools(conn),
+  discover: (conn, signal) => notionProxy.discover(conn, signal),
 };

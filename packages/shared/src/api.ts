@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import {
+  APP_BUNDLE_MAX_BYTES,
   App,
+  AppBundleUploaded,
   AppContextSubmit,
   CatalogEntry,
   Connection,
@@ -14,18 +16,29 @@ import {
 } from './apps.js';
 import { Card, CardActionRequest, CardAskRequest, CardAskResponse } from './cards.js';
 import { Id, NodeId, Ok, QueryBool, QueryInt, Sha256 } from './common.js';
-import { SettingsSchema } from './config.js';
+import { SettingsPatch, SettingsSchema } from './config.js';
 import {
   Approval,
   ApprovalDecision,
+  ApprovalsQuery,
   AttachmentMeta,
   Node,
+  Run,
   SearchHit,
   SendMessage,
   Thread,
   ThreadReset,
 } from './convo.js';
-import { Adapter, Dream, DreamDetail, DreamSettings, DreamStatus, Lesson } from './dream.js';
+import {
+  Adapter,
+  Dream,
+  DreamDetail,
+  DreamDoctorRequest,
+  DreamDoctorResult,
+  DreamSettings,
+  DreamStatus,
+  Lesson,
+} from './dream.js';
 import { EventsQuery } from './events.js';
 import {
   OpenAIChatCompletionRequest,
@@ -68,12 +81,14 @@ import {
   ApiKeyCreate,
   ApiKeyCreated,
   AuthStatus,
+  BackupFile,
   BackupResult,
   Device,
   DeviceUpdate,
   ExportResult,
   FactoryResetRequest,
   LoginRequest,
+  LoginResponse,
   LogsQuery,
   LogsResponse,
   Meeting,
@@ -81,6 +96,8 @@ import {
   MeetingAudioQuery,
   MeetingCreate,
   MeetingEndResponse,
+  MeetingsQuery,
+  MeetingTranscriptQuery,
   Passkey,
   PasskeyOptionsRequest,
   PasskeyVerifyRequest,
@@ -94,7 +111,11 @@ import {
   RecoveryResponse,
   RemoteRequest,
   RemoteStatus,
-  SessionInfo,
+  RestoreRequest,
+  RestoreResult,
+  SecretKey,
+  SecretStatus,
+  SecretValue,
   SetupRequest,
   SetupResponse,
   ShortcutAskRequest,
@@ -223,7 +244,7 @@ export const routes = {
     owner: 'server',
     auth: 'none',
     body: LoginRequest,
-    response: z.object({ session: SessionInfo }),
+    response: LoginResponse,
   }),
   ...passkeyRoutes,
   'POST /auth/recovery': route({
@@ -415,6 +436,22 @@ export const routes = {
     params: P.intId,
     response: z.object({ node: Node }),
   }),
+  'GET /approvals': route({
+    method: 'GET',
+    path: '/approvals',
+    owner: 'agent',
+    auth: 'session',
+    query: ApprovalsQuery,
+    response: z.object({ approvals: z.array(Approval) }),
+  }),
+  'GET /approvals/:id': route({
+    method: 'GET',
+    path: '/approvals/:id',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    response: z.object({ approval: Approval }),
+  }),
   'POST /approvals/:id': route({
     method: 'POST',
     path: '/approvals/:id',
@@ -432,6 +469,7 @@ export const routes = {
     query: z.object({ q: z.string().min(1), thread: QueryInt.optional(), limit: QueryInt.optional() }),
     response: z.object({ hits: z.array(SearchHit) }),
   }),
+  /** Multipart: one file per part, named ATTACHMENT_FORM_FIELD (`file`); non-file parts are ignored. */
   'POST /attachments': route({
     method: 'POST',
     path: '/attachments',
@@ -456,6 +494,22 @@ export const routes = {
     auth: 'session',
     params: z.object({ id: Sha256 }),
     responseKind: 'binary',
+  }),
+  'GET /runs/:id': route({
+    method: 'GET',
+    path: '/runs/:id',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    response: z.object({
+      run: Run,
+      /**
+       * Core's automatic retry of a fence-lost run (§4.1): the run this one retries, and the run
+       * that retries this one (null when none). Absent on cores older than the contracts chunk.
+       */
+      retry_of: Id.nullable().optional(),
+      retried_by: Id.nullable().optional(),
+    }),
   }),
   'GET /runs/:id/events': route({
     method: 'GET',
@@ -864,6 +918,15 @@ export const routes = {
     body: DreamSettings,
     response: DreamSettings,
   }),
+  /** The smoke test (§4.7.3, `ot dream doctor`). Stops the core engine for minutes; 409 while dreaming. */
+  'POST /dreams/doctor': route({
+    method: 'POST',
+    path: '/dreams/doctor',
+    owner: 'dream',
+    auth: 'session',
+    body: DreamDoctorRequest,
+    response: DreamDoctorResult,
+  }),
   'GET /dreams/:id': route({
     method: 'GET',
     path: '/dreams/:id',
@@ -888,6 +951,16 @@ export const routes = {
     owner: 'apps',
     auth: 'session',
     response: z.object({ apps: z.array(App) }),
+  }),
+  'POST /apps/bundles': route({
+    method: 'POST',
+    path: '/apps/bundles',
+    owner: 'apps',
+    auth: 'session',
+    bodyKind: 'binary',
+    accepts: ['application/x-tar', 'application/gzip', 'application/x-gzip'],
+    response: AppBundleUploaded,
+    status: 201,
   }),
   'POST /apps/install': route({
     method: 'POST',
@@ -1035,6 +1108,31 @@ export const routes = {
     body: TtsRequest,
     responseKind: 'binary',
   }),
+  'GET /meetings': route({
+    method: 'GET',
+    path: '/meetings',
+    owner: 'speech',
+    auth: 'session',
+    query: MeetingsQuery,
+    response: z.object({ meetings: z.array(Meeting) }),
+  }),
+  'GET /meetings/:id': route({
+    method: 'GET',
+    path: '/meetings/:id',
+    owner: 'speech',
+    auth: 'session',
+    params: P.id,
+    response: Meeting,
+  }),
+  'GET /meetings/:id/transcript': route({
+    method: 'GET',
+    path: '/meetings/:id/transcript',
+    owner: 'speech',
+    auth: 'session',
+    params: P.id,
+    query: MeetingTranscriptQuery,
+    response: Transcript,
+  }),
   'POST /meetings': route({
     method: 'POST',
     path: '/meetings',
@@ -1147,6 +1245,32 @@ export const routes = {
     auth: 'session',
     response: ExportResult,
   }),
+  /** One-time download of an export (`ExportResult.download_url`, valid for an hour). */
+  'GET /system/exports/:token': route({
+    method: 'GET',
+    path: '/system/exports/:token',
+    owner: 'server',
+    auth: 'session',
+    params: z.object({ token: z.string().min(16).max(128) }),
+    responseKind: 'binary',
+  }),
+  'GET /system/backups': route({
+    method: 'GET',
+    path: '/system/backups',
+    owner: 'server',
+    auth: 'session',
+    response: z.object({ backups: z.array(BackupFile) }),
+  }),
+  /** Credential-level (a browser session or an `admin` key). Core restarts after answering. */
+  'POST /system/restore': route({
+    method: 'POST',
+    path: '/system/restore',
+    owner: 'server',
+    auth: 'session',
+    body: RestoreRequest,
+    response: RestoreResult,
+    status: 202,
+  }),
   'GET /system/logs': route({
     method: 'GET',
     path: '/system/logs',
@@ -1155,12 +1279,17 @@ export const routes = {
     query: LogsQuery,
     response: LogsResponse,
   }),
-  /** LAN local CA certificate (Settings → Remote → CA download). */
+  /**
+   * LAN local CA certificate (Settings → Remote → CA download, `ot connect`). Public: a CA
+   * certificate holds no secret, and a client that does not trust the box yet must be able to
+   * fetch it. Clients confirm it out of band against RemoteStatus.lan_ca_sha256 (shown in
+   * Settings → Remote and by `ot status` on the box) before trusting it.
+   */
   'GET /system/lan/ca.crt': route({
     method: 'GET',
     path: '/system/lan/ca.crt',
     owner: 'server',
-    auth: 'session',
+    auth: 'none',
     responseKind: 'binary',
   }),
   'POST /system/factory-reset': route({
@@ -1184,8 +1313,33 @@ export const routes = {
     path: '/settings',
     owner: 'server',
     auth: 'session',
-    body: SettingsSchema.partial(),
+    body: SettingsPatch,
     response: SettingsSchema,
+  }),
+  /** Vault-backed secrets (SecretKey). Credential-level: a browser session or an `admin` key. */
+  'GET /secrets': route({
+    method: 'GET',
+    path: '/secrets',
+    owner: 'server',
+    auth: 'session',
+    response: z.object({ secrets: z.array(SecretStatus) }),
+  }),
+  'PUT /secrets/:key': route({
+    method: 'PUT',
+    path: '/secrets/:key',
+    owner: 'server',
+    auth: 'session',
+    params: z.object({ key: SecretKey }),
+    body: SecretValue,
+    response: SecretStatus,
+  }),
+  'DELETE /secrets/:key': route({
+    method: 'DELETE',
+    path: '/secrets/:key',
+    owner: 'server',
+    auth: 'session',
+    params: z.object({ key: SecretKey }),
+    response: Ok,
   }),
 
   // ---- Ambient -------------------------------------------------------------------------------------
@@ -1229,6 +1383,33 @@ export const routes = {
 
 export type RouteKey = keyof typeof routes;
 export const API_PREFIX = '/api';
+
+/** Multipart field name of `POST /attachments` (one file per part). */
+export const ATTACHMENT_FORM_FIELD = 'file';
+/** Max body of `POST /apps/bundles`. */
+export const APP_BUNDLE_UPLOAD_LIMIT = APP_BUNDLE_MAX_BYTES;
+
+/**
+ * Routes that manage credentials or replace the box's data: a browser session or an API key with
+ * the `admin` scope only, never a plain `api` key (a leaked automation key cannot mint keys, read
+ * the vault's secret list or swap the database). Paths are relative to API_PREFIX.
+ */
+export const CREDENTIAL_ROUTE_KEYS = [
+  'POST /auth/passphrase',
+  'GET /auth/passkeys',
+  'DELETE /auth/passkeys/:id',
+  'POST /auth/passkey/register/options',
+  'POST /auth/passkey/register/verify',
+  'POST /auth/recovery-codes',
+  'GET /api-keys',
+  'POST /api-keys',
+  'DELETE /api-keys/:id',
+  'POST /system/factory-reset',
+  'POST /system/restore',
+  'GET /secrets',
+  'PUT /secrets/:key',
+  'DELETE /secrets/:key',
+] as const satisfies readonly RouteKey[];
 
 /** OpenAI-compatible routes, mounted at `/v1` and aliased at `/if2/v1` (not under /api). */
 export const openaiRoutes = {

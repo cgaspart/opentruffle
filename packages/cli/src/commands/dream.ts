@@ -1,31 +1,35 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { DATA_SUBDIRS, type DreamStatus, type OtConfig } from '@opentruffle/shared';
+import {
+  DATA_SUBDIRS,
+  type DreamStatus,
+  type OtConfig,
+  type DreamDoctorResult as SharedDreamDoctorResult,
+} from '@opentruffle/shared';
 import { bool, type Command, intOption, requirePositional } from '../command.js';
 import type { Ctx } from '../context.js';
+import { missingRoute, reachableCore } from '../core-route.js';
 import { CliError, EXIT, errorMessage, isAbortError } from '../exit.js';
 import { activeProfile, unitActive, userSystemctl } from '../local.js';
 import { formatTime, table } from '../output.js';
 
 /**
  * `ot dream …`: Dream status and controls over the API, and the install/post-update smoke test
- * (`ot dream doctor`, §4.7.3), which runs locally on the box.
+ * (`ot dream doctor`, §4.7.3).
  *
- * Contract gap: the HTTP API has no route that runs the smoke test, so the CLI composes the
- * Dream module itself (database, engine supervisor, trainer container) the way core does, with
- * the agent/memory surfaces stubbed (the smoke test does not use them). It records the outcome
- * in the `dream` setting (`mode`, `mode_reason`); core caches settings, so when the mode changed
- * the CLI restarts core so it reads the new mode.
+ * The smoke test runs in core through `POST /dreams/doctor` when core is reachable and the CLI
+ * is logged in (core owns the database, supervisor and trainer, and its settings cache sees the
+ * new mode at once). Otherwise (the installer, before core is up or without a login) the CLI
+ * composes the Dream module itself the way core does, with the agent/memory surfaces stubbed
+ * (the smoke test does not use them). That path records the outcome in the `dream` setting
+ * (`mode`, `mode_reason`); core caches settings, so when the mode changed the CLI restarts core.
  */
 
-export interface DreamDoctorResult {
-  ok: boolean;
-  mode: 'weights' | 'insights_only';
-  reason: string | null;
-  previous_mode: 'weights' | 'insights_only';
+export type DreamDoctorResult = Omit<SharedDreamDoctorResult, 'previous_mode' | 'report' | 'skipped'> & {
+  previous_mode: SharedDreamDoctorResult['previous_mode'];
   report: unknown;
-  serve_check: { ok: boolean; detail: string } | null;
-}
+  skipped?: boolean;
+};
 
 /** Overrides for the composed Dream module (tests inject fakes). */
 export interface DreamDoctorDeps {
@@ -208,9 +212,10 @@ export const dreamCommand: Command = {
     },
     {
       name: 'doctor',
-      summary: 'the Dream smoke test: train 5 steps, convert, serve (runs on the box)',
+      summary: 'the Dream smoke test: train 5 steps, convert, serve (in core, or on the box with --local)',
       maxPositionals: 0,
-      description: `Runs as the opentruffle user on the box (the installer and updates do). Stops the core and
+      description: `Runs in core (POST /dreams/doctor) when core is reachable and the CLI is logged in; otherwise,
+or with --local, as the opentruffle user on the box (the installer and updates do). Stops the core and
 embedding engines, runs the trainer container's smoke test (load, LoRA targets, 5 steps, save,
 GGUF conversion), serves the adapter once with llama-server, and restarts the engines. On
 failure Dream switches to insights-only mode (exit 1); on success weight updates are enabled.`,
@@ -218,8 +223,36 @@ failure Dream switches to insights-only mode (exit 1); on success weight updates
         steps: { type: 'string', value: '<n>', description: 'training steps (default 5)' },
         'max-seq-len': { type: 'string', value: '<n>', description: 'sequence length for the memory check' },
         'no-restart-core': { type: 'boolean', description: 'do not restart core when the Dream mode changed' },
+        local: { type: 'boolean', description: 'run on the box even when core is reachable' },
       },
       async run(ctx, a) {
+        const steps0 = intOption(a, 'steps', { min: 1 });
+        const maxSeqLen0 = intOption(a, 'max-seq-len', { min: 128 });
+        const client = bool(a, 'local') ? null : await reachableCore(ctx);
+        if (client) {
+          if (!ctx.json)
+            ctx.err('running the Dream smoke test in core (this stops the core engine for a few minutes)…');
+          try {
+            const r = await ctx.deps.interrupts.scope((signal) =>
+              client.call('POST /dreams/doctor', {
+                body: { ...(steps0 ? { steps: steps0 } : {}), ...(maxSeqLen0 ? { max_seq_len: maxSeqLen0 } : {}) },
+                signal,
+                timeoutMs: 60 * 60_000,
+              }),
+            );
+            if (ctx.json) ctx.printJson({ ...r, via: 'core', core_restarted: false });
+            else if (r.skipped) ctx.out(r.reason ?? 'nothing to test on this profile');
+            else {
+              ctx.out(r.ok ? 'smoke test passed: Dream will update weights' : `smoke test failed: ${r.reason}`);
+              if (!r.ok) ctx.out('Dream runs in insights-only mode (lessons and insights, no weight updates).');
+            }
+            return r.ok ? EXIT.ok : EXIT.error;
+          } catch (err) {
+            if (isAbortError(err)) throw new CliError('smoke test interrupted', EXIT.interrupted);
+            if (!missingRoute(err)) throw err;
+            // An older core: run it here.
+          }
+        }
         if (ctx.deps.uid === 0) {
           throw new CliError('run the smoke test as the service user: sudo -u opentruffle ot dream doctor', EXIT.usage);
         }

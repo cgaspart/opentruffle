@@ -270,5 +270,6 @@ export const github: BuiltinApp = {
     requires_internet: true,
   },
   foreground: (conn) => githubProxy.tools(conn),
+  discover: (conn, signal) => githubProxy.discover(conn, signal),
   background: { defaultSchedule: { kind: 'interval', every: '10m' }, cycle: githubCycle },
 };

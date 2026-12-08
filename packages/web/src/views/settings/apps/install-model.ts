@@ -80,6 +80,7 @@ export const SOURCE_KIND_LABEL: Record<SourceKind, string> = {
   git: 'Git repository',
   oci: 'Container image',
   local: 'Folder on the box',
+  upload: 'Uploaded bundle',
 };
 
 /**
@@ -88,7 +89,7 @@ export const SOURCE_KIND_LABEL: Record<SourceKind, string> = {
  * container image works only if it is already on the box (nothing can be pulled).
  */
 export function airgapSourceVerdict(kind: SourceKind): 'ok' | 'cached_only' | 'blocked' {
-  if (kind === 'local') return 'ok';
+  if (kind === 'local' || kind === 'upload') return 'ok';
   if (kind === 'oci') return 'cached_only';
   return 'blocked';
 }

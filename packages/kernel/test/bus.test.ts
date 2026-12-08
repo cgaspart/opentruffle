@@ -53,7 +53,7 @@ describe('EventBus', () => {
     const bus = createEventBus({ db, clock: createFakeClock(5) });
     const a = bus.emit('map.updated', { view: 'all', epoch: 1, full: true });
     const b = bus.emit('card.removed', { id: 'c1', reason: 'dismissed' });
-    const c = bus.emit('ambient.state', { state: 'thinking' });
+    const c = bus.emit('notification', { title: 't', body: 'b', urgency: 'normal' });
     expect(db.prepare('SELECT COUNT(*) AS n FROM events').get()).toEqual({ n: 3 });
     const replayed = bus.replay(a);
     expect(replayed.map((e) => e.seq)).toEqual([b, c]);
@@ -90,11 +90,21 @@ describe('EventBus', () => {
     expect(second.replay(lastDeltaSeq).map((e) => e.seq)).toEqual([next]);
   });
 
-  it('honours an explicit persist override', () => {
+  it('honours persist:false for any type; EPHEMERAL_EVENTS types are never persisted', () => {
     const bus = createEventBus({ db: testDb() });
+    const seen: { type: string; seq: number; ephemeral?: true }[] = [];
+    bus.on('*', (e) => seen.push({ type: e.type, seq: e.seq, ...(e.ephemeral ? { ephemeral: e.ephemeral } : {}) }));
     bus.emit('map.updated', { view: 'all', epoch: 1, full: true }, { persist: false });
     bus.emit('node.delta', delta('x'), { persist: true });
-    expect(bus.replay(0).map((e) => e.type)).toEqual(['node.delta']);
+    const s = bus.emit('map.updated', { view: 'all', epoch: 2, full: true });
+    bus.emit('ambient.state', { state: 'thinking' });
+    expect(bus.replay(0).map((e) => e.type)).toEqual(['map.updated']);
+    expect(seen).toEqual([
+      { type: 'map.updated', seq: 0, ephemeral: true },
+      { type: 'node.delta', seq: 0, ephemeral: true },
+      { type: 'map.updated', seq: s },
+      { type: 'ambient.state', seq: s, ephemeral: true },
+    ]);
   });
 
   it('resumes seq from the events table after a restart', () => {

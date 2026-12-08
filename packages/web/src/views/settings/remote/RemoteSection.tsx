@@ -206,6 +206,15 @@ function LanPanel({ r }: { r: RemoteStatus }) {
             On iPhone: open the file, then Settings → General → VPN &amp; Device Management to install it, and turn it
             on under About → Certificate Trust Settings.
           </p>
+          {r.lan_ca_sha256 ? (
+            <div data-testid="lan-ca-fingerprint">
+              <CopyField value={r.lan_ca_sha256} label="Certificate fingerprint (SHA-256)" />
+              <p className="mt-1 text-[13px] text-ink-3">
+                Compare it with what a new device shows before trusting the certificate (
+                <code className="font-mono text-[12px]">ot connect --ca-fingerprint</code>).
+              </p>
+            </div>
+          ) : null}
         </div>
       ) : (
         <p className="text-[14px] text-ink-3">The local address is not available yet.</p>

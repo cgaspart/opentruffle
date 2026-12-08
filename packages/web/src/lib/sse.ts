@@ -197,11 +197,12 @@ export function createEventStream(o: EventStreamOptions): EventStream {
     const type = m.event as EventType;
     const ephemeral = EPHEMERAL_EVENTS.has(type);
     if (!ephemeral && Number.isFinite(seq)) {
-      // Anything below the cursor was already delivered. The cursor's own seq is not a duplicate:
-      // the server replays only seq > cursor and never repeats a live event (server/src/sse.ts),
-      // while events emitted with `persist: false` (ambient.state, Dream progress, ...) reuse the
-      // latest persisted seq, can repeat legitimately (idle → off → idle) and can even arrive just
-      // ahead of the persisted event that carries their seq (a listener emitting re-entrantly).
+      // The seq rules are in shared/events.ts (EPHEMERAL_EVENTS): anything below the cursor was
+      // already delivered. The cursor's own seq is not a duplicate: the server replays only
+      // seq > cursor and never repeats a live event (server/src/sse.ts), while events emitted
+      // with `persist: false` (Dream progress, ...) reuse the latest persisted seq, can repeat
+      // legitimately and can even arrive just ahead of the persisted event that carries their
+      // seq (a listener emitting re-entrantly). Only max(seq) is kept as the resume cursor.
       if (seq < lastSeq) return;
       if (seq > lastSeq) {
         lastSeq = seq;

@@ -79,8 +79,23 @@ export async function discoverTools(
   if (!manifest) throw new Error(`unknown app ${conn.app_id}`);
   const builtin = rt.builtins.get(conn.app_id);
   let found: DiscoveredTool[] = [];
-  if (builtin) {
-    found = (builtin.foreground?.(connectionCtx(rt, conn, builtin)) ?? []).map((t) => ({
+  if (builtin && (builtin.discover || builtin.foreground)) {
+    const cctx = connectionCtx(rt, conn, builtin);
+    let tools: Tool[] | null = null;
+    if (builtin.discover) {
+      // A remote MCP preset lists its server's tools now; offline or not signed in yet, the
+      // synchronous (cached or curated) list stands in.
+      try {
+        tools = await builtin.discover(cctx, signal);
+      } catch (err) {
+        rt.deps.log.warn('built-in tool discovery failed; using its cached list', {
+          app: conn.app_id,
+          connection: conn.id,
+          err: String(err),
+        });
+      }
+    }
+    found = (tools ?? builtin.foreground?.(cctx) ?? []).map((t) => ({
       name: t.name,
       description: t.description,
       inputSchema: t.inputSchema,
@@ -88,6 +103,7 @@ export async function discoverTools(
       icon: manifest.phosphor_icon ?? null,
     }));
   } else if (manifest.foreground || manifest.remote_mcp) {
+    // Installed apps, and built-ins that are plain remote MCP presets (no foreground/discover hook).
     const tools = await rt.pool.listTools(conn.id, signal ? { signal } : {});
     found = tools.map((t) => ({
       name: t.name,
@@ -289,7 +305,7 @@ export async function callAppTool(
   }
   const a = (args ?? {}) as Record<string, unknown>;
   const builtin = rt.builtins.get(app.id);
-  if (builtin) {
+  if (builtin && (builtin.foreground || !app.manifest.remote_mcp)) {
     const tool = builtin.foreground?.(connectionCtx(rt, conn, builtin)).find((t) => t.name === entry.name);
     if (!tool) return errorResult(`${app.name} no longer offers ${entry.name}`);
     try {

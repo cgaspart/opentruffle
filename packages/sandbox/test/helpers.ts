@@ -97,6 +97,7 @@ export function harness(): Harness {
       registerProvider: unused('agent.registerProvider'),
       createThread: unused('agent.createThread'),
       findThread: unused('agent.findThread'),
+      getThread: unused('agent.getThread'),
       waitRun: unused('agent.waitRun'),
       reconstructPrompt: unused('agent.reconstructPrompt'),
       notePresence: unused('agent.notePresence'),

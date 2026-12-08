@@ -1,6 +1,7 @@
 import {
   API_PREFIX,
   type ApiKeyScope,
+  CREDENTIAL_ROUTE_KEYS,
   OPENAI_ALIAS_PREFIX,
   openaiRoutes,
   type RouteDef,
@@ -58,17 +59,12 @@ const TABLE: CompiledRoute[] = [
 
 /**
  * Routes that manage credentials: a browser session (or an `admin` key) only, never a plain
- * `api` key, so a leaked automation key cannot mint more keys or lock the owner out.
+ * `api` key, so a leaked automation key cannot mint more keys or lock the owner out. The list is
+ * the contract's CREDENTIAL_ROUTE_KEYS (shared/api.ts); a path matches for every method.
  */
-const CREDENTIAL_ROUTES = [
-  /^\/api\/auth\/passphrase\/?$/,
-  /^\/api\/auth\/passkeys(\/.*)?$/,
-  /^\/api\/auth\/passkey\/register\//,
-  /^\/api\/auth\/recovery-codes\/?$/,
-  /^\/api\/api-keys(\/.*)?$/,
-  /^\/api\/system\/factory-reset\/?$/,
-  /^\/api\/secrets(\/.*)?$/,
-];
+const CREDENTIAL_ROUTES = [...new Set(CREDENTIAL_ROUTE_KEYS.map((k) => routes[k].path))].map(
+  (p) => compile('*', `${API_PREFIX}${p}`, 'session').re,
+);
 
 /**
  * The requirement for a method and path. Contract routes use their `auth`; other `/api` routes

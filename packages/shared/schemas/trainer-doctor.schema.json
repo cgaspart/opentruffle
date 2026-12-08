@@ -1,0 +1,93 @@
+{
+  "$id": "https://opentruffle.dev/schemas/trainer-doctor.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "default": true,
+      "type": "boolean"
+    },
+    "served": {
+      "default": false,
+      "type": "boolean"
+    },
+    "checks": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "detail": {
+            "default": "",
+            "type": "string"
+          },
+          "status": {
+            "default": "ok",
+            "type": "string",
+            "enum": [
+              "ok",
+              "failed",
+              "skipped"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "ok"
+        ]
+      }
+    },
+    "targets": {
+      "default": {},
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+      }
+    },
+    "adapter_dir": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "gguf_path": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "max_seq_len": {
+      "default": null,
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "peak_mem_gb": {
+      "default": null,
+      "type": [
+        "number",
+        "null"
+      ]
+    }
+  }
+}

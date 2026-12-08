@@ -1,4 +1,4 @@
-import type { AirgapVerify, ExportResult, Settings } from '@opentruffle/shared';
+import type { AirgapVerify, ExportResult, SecretKey, Settings } from '@opentruffle/shared';
 import { ArrowClockwise, CheckCircle, DownloadSimple, Key, ShieldCheck, WarningCircle } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useId, useState } from 'react';
@@ -148,16 +148,22 @@ const PROVIDERS = [
 const PROVIDER_LABEL = { anthropic: 'Anthropic', openai: 'OpenAI' } as const;
 
 /**
- * Vault entries the box reads the provider keys from (inference/frontier.ts, connectors/web).
- * The API has no route to store a vault secret or to ask whether one exists (contract gap), so
- * this screen can only say where the key goes, not take it or show that it is there.
+ * Vault entries the box reads the provider keys from (inference/frontier.ts, connectors/web): the
+ * shared `SecretKey`s, written with `PUT /secrets/:key` and listed (set or not, never the value)
+ * by `GET /secrets`.
  */
 export const FRONTIER_VAULT_KEY = {
   anthropic: 'frontier.anthropic.api_key',
   openai: 'frontier.openai.api_key',
-} as const;
-export const SEARCH_VAULT_KEY = { brave: 'brave_api_key', exa: 'exa_api_key' } as const;
+} as const satisfies Record<string, SecretKey>;
+export const SEARCH_VAULT_KEY = { brave: 'brave_api_key', exa: 'exa_api_key' } as const satisfies Record<
+  string,
+  SecretKey
+>;
 
+const SECRETS_KEY = ['secrets'] as const;
+
+/** An API key the box keeps in its vault: whether it is set, and a field to set or replace it. */
 function VaultKeyNote({
   what,
   vaultKey,
@@ -165,24 +171,87 @@ function VaultKeyNote({
   testId,
 }: {
   what: string;
-  vaultKey: string;
+  vaultKey: SecretKey;
   without: string;
   testId: string;
 }) {
+  const qc = useQueryClient();
+  const status = useQuery({
+    queryKey: SECRETS_KEY,
+    queryFn: async ({ signal }) => (await api.call('GET /secrets', { signal })).secrets,
+    staleTime: 30_000,
+  });
+  const isSet = status.data?.find((x) => x.key === vaultKey)?.set === true;
+  const [value, setValue] = useState('');
+  const refresh = () => void qc.invalidateQueries({ queryKey: SECRETS_KEY });
+  const save = useMutation({
+    mutationFn: (v: string) => api.call('PUT /secrets/:key', { params: { key: vaultKey }, body: { value: v } }),
+    onSuccess: () => {
+      setValue('');
+      refresh();
+      toast.success('Key saved', { body: `${what} can use it now.` });
+    },
+    onError: (e) => toast.error('Key not saved', { body: errorMessage(e) }),
+  });
+  const remove = useMutation({
+    mutationFn: () => api.call('DELETE /secrets/:key', { params: { key: vaultKey } }),
+    onSuccess: () => {
+      refresh();
+      toast.success('Key removed');
+    },
+    onError: (e) => toast.error('Key not removed', { body: errorMessage(e) }),
+  });
   return (
     <div
-      className="flex items-start gap-2 rounded-[16px] bg-[color-mix(in_oklab,var(--amber)_16%,transparent)] px-3 py-2.5 text-[13.5px] text-ink"
+      className="flex flex-col gap-2 rounded-[16px] bg-[color-mix(in_oklab,var(--amber)_16%,transparent)] px-3 py-2.5 text-[13.5px] text-ink"
       data-testid={testId}
+      data-set={isSet}
     >
-      <Key
-        size={17}
-        weight="duotone"
-        className="mt-0.5 shrink-0 text-[color-mix(in_oklab,var(--amber)_60%,var(--ink))]"
-      />
-      <p>
-        {what} needs an API key, and it cannot be entered here yet. Someone with access to the box has to add it to the
-        box’s credential vault as <code className="font-mono text-[12.5px]">{vaultKey}</code>. Until then, {without}.
-      </p>
+      <div className="flex items-start gap-2">
+        <Key
+          size={17}
+          weight="duotone"
+          className="mt-0.5 shrink-0 text-[color-mix(in_oklab,var(--amber)_60%,var(--ink))]"
+        />
+        <p>
+          {isSet ? (
+            <>
+              {what} uses the API key stored in the box’s credential vault as{' '}
+              <code className="font-mono text-[12.5px]">{vaultKey}</code>.
+            </>
+          ) : (
+            <>
+              {what} needs an API key, stored in the box’s credential vault as{' '}
+              <code className="font-mono text-[12.5px]">{vaultKey}</code>. Until then, {without}.
+            </>
+          )}
+        </p>
+      </div>
+      <form
+        className="flex flex-wrap items-end gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (value.trim()) save.mutate(value.trim());
+        }}
+      >
+        <TextField
+          label={isSet ? 'Replace the key' : 'API key'}
+          type="password"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          className="min-w-0 flex-1 basis-56"
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <Button type="submit" disabled={!value.trim() || save.isPending}>
+          Save
+        </Button>
+        {isSet ? (
+          <Button type="button" variant="ghost" disabled={remove.isPending} onClick={() => remove.mutate()}>
+            Remove
+          </Button>
+        ) : null}
+      </form>
     </div>
   );
 }

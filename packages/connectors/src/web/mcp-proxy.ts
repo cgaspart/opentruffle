@@ -20,11 +20,11 @@ import { type Annotations, authFailureResult, errorResult, failureResult } from 
 //
 // `BuiltinApp.foreground(conn)` is synchronous, so the tool list it returns comes from a cache
 // of the server's last `tools/list` (`<dataDir>/mcp-tools.json`), or from a curated default list
-// until the first listing has been cached. Listing runs in the background the first time the
-// tools are requested and after each new MCP session. The apps runtime re-indexes a built-in
-// app's foreground tools only on install, reconnect and label rename (it has no async discovery
-// hook for built-ins and does not re-discover them on update or restart), so the cached server
-// list reaches `tool_index` at the next reconnect at the earliest.
+// until the first listing has been cached. `BuiltinApp.discover` (`discover()` here) lists the
+// server now: the apps runtime awaits it whenever it indexes tools (install, reconnect, rename,
+// `apps.tool_index_refresh`, once after start) and falls back to `foreground` when the server
+// cannot be reached. Listing also runs in the background the first time the tools are requested
+// and after each new MCP session.
 //
 // Because `tool_index` can therefore hold either list, `tools()` returns their union: the cached
 // server tools (a server tool without annotations inherits the curated ones for the same name,
@@ -64,6 +64,8 @@ export interface RemoteMcpProxy {
   tools(conn: ConnectionCtx): Tool[];
   /** List the server's tools now and cache them. */
   refresh(conn: ConnectionCtx, signal?: AbortSignal): Promise<ProxyToolSpec[]>;
+  /** `BuiltinApp.discover`: refresh, then the connection's tools (throws when the listing fails). */
+  discover(conn: ConnectionCtx, signal?: AbortSignal): Promise<Tool[]>;
   /** Close a connection's session (or all). */
   close(connectionId?: string): Promise<void>;
 }
@@ -413,6 +415,10 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
       return (cached ? mergeToolSpecs(cached.tools, o.defaults) : o.defaults).map((spec) => toTool(conn, spec));
     },
     refresh,
+    async discover(conn, signal) {
+      await refresh(conn, signal);
+      return this.tools(conn);
+    },
     async close(connectionId) {
       const ids = connectionId ? [connectionId] : [...sessions.keys()];
       for (const id of ids) {

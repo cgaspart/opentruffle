@@ -17,9 +17,9 @@ import type { ApiClient } from '../http/client.js';
  * Last-Event-ID; if the route is missing the wait falls back to polling the thread's nodes.
  *
  * A run whose engine was lost ends `fence_lost` and core retries it once under a new run id
- * (§4.1). The contract has no field linking the two (contract gap: `Run.retried_by`), so the wait
- * discovers the retry from the thread: the first run with nodes after the lost run's, while the
- * thread reports `running`.
+ * (§4.1). `GET /runs/:id` reports the link (`retried_by`); against an older core without it the
+ * wait discovers the retry from the thread: the first run with nodes after the lost run's, while
+ * the thread reports `running`.
  */
 
 export type WaitStatus = RunStatus | 'cli_timeout' | 'cli_interrupted';
@@ -274,6 +274,14 @@ async function findRetryRun(
   skip: Set<string>,
   signal: AbortSignal,
 ): Promise<string | null> {
+  // Core links the retry before it marks the run lost, so the link is final once the run is.
+  try {
+    const r = await client.call('GET /runs/:id', { params: { id: lost }, signal });
+    if (r.retried_by !== undefined) return r.retried_by !== null && !skip.has(r.retried_by) ? r.retried_by : null;
+  } catch (err) {
+    if (signal.aborted || !(err instanceof ApiCallError || isTransient(err))) throw err;
+    // An older core (no route or no link field): scan the thread below.
+  }
   let floor: number | undefined;
   let idle = 0;
   let unknown = 0;

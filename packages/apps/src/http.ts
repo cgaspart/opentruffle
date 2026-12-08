@@ -2,8 +2,10 @@ import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname } from 'node:path';
 import {
+  APP_BUNDLE_UPLOAD_LIMIT,
   type ApiError,
   type App,
+  type AppBundleUploaded,
   type CatalogEntry,
   type Connection,
   type ConnectionUpdate,
@@ -18,6 +20,7 @@ import type { Context } from 'hono';
 import { Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { z } from 'zod';
+import { BundleError } from './bundle-upload.js';
 import { InstallError } from './installer.js';
 
 // ---------------------------------------------------------------------------
@@ -30,6 +33,8 @@ export interface AppsHttpDeps {
   catalog(q?: string): Promise<CatalogEntry[]>;
   apps(): App[];
   install(req: InstallRequest): Promise<InstallSession>;
+  /** `POST /apps/bundles`: unpack an uploaded app directory (absent: 501). */
+  uploadBundle?(archive: Buffer): Promise<AppBundleUploaded>;
   session(id: string): InstallSession | undefined;
   answer(id: string, answers: Record<string, unknown>): Promise<InstallSession>;
   cancel(id: string): Promise<InstallSession | undefined>;
@@ -89,6 +94,40 @@ main{max-width:28rem;text-align:center}a{color:LinkText}</style></head>
 export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 /** Step answers may carry base64-encoded file uploads up to 50 MiB. */
 export const MAX_STEP_BODY_BYTES = 72 * 1024 * 1024;
+
+/** The raw request body, capped at `maxBytes` (413 past it, without reading the rest). */
+async function readRaw(
+  c: Context,
+  maxBytes: number,
+): Promise<{ ok: true; value: Buffer } | { ok: false; res: Response }> {
+  const cl = c.req.header('content-length');
+  if (cl !== undefined) {
+    const n = Number(cl);
+    if (Number.isFinite(n) && n > maxBytes) {
+      return { ok: false, res: fail(413, 'payload_too_large', 'request body too large') };
+    }
+  }
+  const body = c.req.raw.body;
+  if (!body) return { ok: true, value: Buffer.alloc(0) };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, res: fail(413, 'payload_too_large', 'request body too large') };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { ok: true, value: Buffer.concat(chunks, total) };
+}
 
 async function readJson(
   c: Context,
@@ -348,6 +387,25 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
   });
 
   app.get(R['GET /apps'].path, (c) => c.json({ apps: d.apps() }, 200));
+
+  app.post(R['POST /apps/bundles'].path, async (c) => {
+    if (!d.uploadBundle) return fail(501, 'not_supported', 'bundle uploads are not available here');
+    const type = (c.req.header('content-type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+    const accepts: readonly string[] = R['POST /apps/bundles'].accepts ?? [];
+    if (!accepts.includes(type)) {
+      return fail(415, 'unsupported_media_type', `send the bundle as ${accepts.join(' or ')}`);
+    }
+    const raw = await readRaw(c, APP_BUNDLE_UPLOAD_LIMIT);
+    if (!raw.ok) return raw.res;
+    if (!raw.value.length) return fail(400, 'validation_error', 'empty bundle');
+    try {
+      return c.json(await d.uploadBundle(raw.value), 201);
+    } catch (err) {
+      if (err instanceof BundleError)
+        return fail(err.status, err.status === 413 ? 'payload_too_large' : 'invalid_bundle', err.message);
+      throw err;
+    }
+  });
 
   app.post(R['POST /apps/install'].path, (c) =>
     guard(async () => {

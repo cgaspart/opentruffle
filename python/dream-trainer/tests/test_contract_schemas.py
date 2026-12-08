@@ -16,6 +16,7 @@ import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from conftest import FIXTURES, dataset_lines
+from ot_dream.doctor import DoctorReport
 from ot_dream.config import (
     DATASET_RECORD,
     TRAINER_LINE,
@@ -38,6 +39,7 @@ PAIRS: dict[str, Any] = {
     "trainer-line": TRAINER_LINE,
     "trainer-evals": TrainerEvalsFile,
     "trainer-metrics": TrainerMetricsFile,
+    "trainer-doctor": TypeAdapter(DoctorReport),
 }
 
 MINIMAL_CONFIG = {
@@ -348,6 +350,15 @@ def _normalise_optional_defaults(s: Any) -> Any:
                 default is None and isinstance(s["shape"], dict) and "object" in s["shape"]
             ):
                 default = "object-default"
+            # Dataclass ``default_factory`` containers (pydantic emits no default) vs zod's
+            # ``.default([])`` / ``.default({})`` on an optional map or array.
+            elif not s["required"] and (
+                (default == [] and isinstance(s["shape"], dict) and "array" in s["shape"])
+                or (default is None and isinstance(s["shape"], dict) and "array" in s["shape"])
+            ):
+                default = "container-default"
+            if s["shape"] == "map" and not s["required"] and default in (None, "object-default"):
+                default = "container-default"
             return {**s, "default": default, "shape": _normalise_optional_defaults(s["shape"])}
         return {k: _normalise_optional_defaults(v) for k, v in s.items()}
     if isinstance(s, list):
@@ -379,3 +390,20 @@ def test_non_finite_numbers_are_refused_not_written_as_null(bad: float) -> None:
         TrainerEvalsFile(schema_version=1, likelihood=[_result(candidate=bad)], personalization=[]).to_json()
     # Unset optionals still serialise (and are still dropped).
     assert "train_loss" not in AdapterMetrics(steps=1).model_dump(mode="json")
+
+
+def test_doctor_report_validates_against_shared_schema(schemas: dict[str, Any]) -> None:
+    report = DoctorReport()
+    report.add("load", True, "model loaded")
+    report.skip("serve", "no llama-server in the trainer image")
+    report.targets = {"q_proj": 48}
+    report.max_seq_len = 8192
+    report.peak_mem_gb = 61.5
+    doc = json.loads(report.to_json())
+    validator(schemas, "trainer-doctor").validate(doc)
+    assert pyd_validate("trainer-doctor", doc) == report
+    bad = {**doc, "checks": [{"name": "x", "ok": True, "status": "unknown"}]}
+    with pytest.raises(jsonschema.ValidationError):
+        validator(schemas, "trainer-doctor").validate(bad)
+    with pytest.raises(ValidationError):
+        pyd_validate("trainer-doctor", bad)

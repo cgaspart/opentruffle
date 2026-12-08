@@ -1,4 +1,4 @@
-import type { Vault } from '@opentruffle/shared';
+import { SecretKey, type Vault } from '@opentruffle/shared';
 
 /**
  * Secrets that Settings stores in the vault on behalf of other packages. Each key names one field
@@ -20,10 +20,10 @@ export const SECRET_KEYS = {
   'notify.ntfy.password': { ref: 'notify.ntfy', field: 'password' },
   'ambient.homeassistant.url': { ref: 'ambient.homeassistant', field: 'url' },
   'ambient.homeassistant.token': { ref: 'ambient.homeassistant', field: 'token' },
-} as const satisfies Record<string, { ref: string; field: string }>;
+} as const satisfies Record<SecretKey, { ref: string; field: string }>;
 
-export type SecretKey = keyof typeof SECRET_KEYS;
-export const isSecretKey = (k: string): k is SecretKey => Object.hasOwn(SECRET_KEYS, k);
+export type { SecretKey };
+export const isSecretKey = (k: string): k is SecretKey => SecretKey.safeParse(k).success;
 
 /** Vault-backed secret access shared by frontier, web search and the Settings routes. */
 export interface Secrets {
@@ -88,7 +88,7 @@ export function createSecrets(vault: () => Vault | undefined): Secrets {
         else await v.put(ref, rest);
       }),
     async status() {
-      const keys = Object.keys(SECRET_KEYS) as SecretKey[];
+      const keys = SecretKey.options;
       return Promise.all(keys.map(async (key) => ({ key, set: (await read(key)) !== undefined })));
     },
   };

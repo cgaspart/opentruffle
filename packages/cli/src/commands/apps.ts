@@ -3,7 +3,8 @@ import type { PermissionLevel, ScheduleSpec } from '@opentruffle/shared';
 import { type Args, bool, type Command, intOption, list, requirePositional, str } from '../command.js';
 import type { Ctx } from '../context.js';
 import { CliError, EXIT, UsageError } from '../exit.js';
-import { table, truncate } from '../output.js';
+import { formatBytes, table, truncate } from '../output.js';
+import { packAppDir } from '../tar-pack.js';
 import { checkAppDir, findTemplate, installRequestFor, planSteps, scaffoldApp } from './apps-local.js';
 import { driveSession, parseAnswers, parseFileAnswers, reportSession, type SessionInputs } from './install-session.js';
 
@@ -72,17 +73,14 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
   const problems: string[] = [];
   const warnings: string[] = [];
   let check: Awaited<ReturnType<typeof checkAppDir>> | null = null;
+  let upload: string | null = null;
   if (localDir) {
     check = await checkAppDir(localDir);
     problems.push(...check.problems);
     warnings.push(...check.warnings);
-    // The API has no route to upload an app bundle (contract gap: e.g. `POST /apps/install` with a
-    // tarball), so core would read `localDir` from its own disk: wrong or missing on a remote box.
-    if (!coreIsLocal(ctx.baseUrl())) {
-      problems.push(
-        `core at ${ctx.baseUrl()} is not on this machine and cannot read ${localDir}: run the deploy on the box itself (core at http://127.0.0.1:7300), or push the app to git / an OCI registry and deploy that URL`,
-      );
-    }
+    // A core on another machine cannot read `localDir`: the directory is packed and uploaded with
+    // `POST /apps/bundles`, and installed from the returned `upload:<sha256>` source.
+    if (bool(a, 'upload') || !coreIsLocal(ctx.baseUrl())) upload = localDir;
   }
   const steps = check?.manifest
     ? planSteps(check.manifest.install_steps, inputs.answers, inputs.files, {
@@ -98,6 +96,7 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
       dry_run: true,
       ok: problems.length === 0,
       request,
+      upload: upload !== null,
       manifest: m
         ? {
             bundle_id: m.bundle_id,
@@ -121,6 +120,7 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
     };
     if (ctx.json) ctx.printJson(plan);
     else {
+      if (upload) ctx.out(`Dry run: would upload ${upload} with POST /api/apps/bundles to ${ctx.baseUrl()}`);
       ctx.out(`Dry run: would POST /api/apps/install ${JSON.stringify(request)} to ${ctx.baseUrl()}`);
       if (m) {
         ctx.out(`  app        ${m.name} (${m.bundle_id} ${m.version})`);
@@ -159,7 +159,14 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
   }
   for (const w of warnings) ctx.err(`! ${w}`);
   const client = ctx.client();
-  const session = await client.call('POST /apps/install', { body: request });
+  let body = request;
+  if (upload) {
+    const packed = packAppDir(upload);
+    if (!ctx.json) ctx.err(`uploading ${upload} (${packed.files} files, ${formatBytes(packed.data.length)})…`);
+    const up = await client.uploadBundle(packed.data);
+    body = { source: up.source, kind: 'upload', ...(request.label ? { label: request.label } : {}) };
+  }
+  const session = await client.call('POST /apps/install', { body });
   if (!ctx.json) ctx.err(`installing ${session.app_id} (session ${session.id})…`);
   const done = await driveSession(ctx, client, session, inputs);
   return reportSession(ctx, done, 'installed');
@@ -288,6 +295,10 @@ Examples:
   ot apps deploy https://github.com/me/whoop-app.git --label personal`,
       options: {
         'dry-run': { type: 'boolean', short: 'n', description: 'validate and show the plan; change nothing' },
+        upload: {
+          type: 'boolean',
+          description: 'upload a local directory to core even when core runs on this machine (e.g. in a container)',
+        },
         kind: {
           type: 'string',
           value: '<kind>',

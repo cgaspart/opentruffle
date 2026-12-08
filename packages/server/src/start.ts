@@ -3,6 +3,7 @@ import type { Logger, OtConfig } from '@opentruffle/shared';
 import { createApp, type ServerApp } from './app.js';
 import { type Core, type CoreOptions, createCore } from './core.js';
 import { type ListenOptions, listen, type RunningServer } from './listen.js';
+import { applyStagedRestore } from './restore.js';
 import { findWebDir } from './static.js';
 
 const RING = 2000;
@@ -52,6 +53,8 @@ export async function startOpentruffle(o: StartOptions = {}): Promise<Opentruffl
   const config = o.config ?? loadConfig();
   const logger = o.log ? { log: o.log, recent: undefined } : createCoreLogger(config);
   const { config: _c, log: _l, listen: listenOpts, webDir, trustedOrigins, ...coreOpts } = o;
+  // A restore staged by `POST /system/restore` swaps the database before it is opened.
+  if (!coreOpts.db) applyStagedRestore(config.data_dir, logger.log);
   const core = createCore({
     ...coreOpts,
     config,

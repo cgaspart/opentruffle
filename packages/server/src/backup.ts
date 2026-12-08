@@ -19,6 +19,7 @@ import {
   DATA_SUBDIRS,
   type ExportResult,
   type Logger,
+  routes,
   type SqlDb,
 } from '@opentruffle/shared';
 import { filesUnder, partialPath, writeTarZst } from './tar.js';
@@ -157,11 +158,8 @@ export class ExportDownloads {
   }
 }
 
-/**
- * The export download route under /api (outside the contract, which only gives `download_url`, a
- * path relative to /api like every other route path).
- */
-export const EXPORT_DOWNLOAD_PREFIX = '/system/exports/';
+/** `GET /system/exports/:token` without the token: `download_url` is relative to /api like every route path. */
+export const EXPORT_DOWNLOAD_PREFIX = routes['GET /system/exports/:token'].path.replace(':token', '');
 
 /**
  * `POST /system/export` (Settings → Privacy): the user's data as one tarball. It holds a database

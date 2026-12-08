@@ -8,7 +8,7 @@ import {
 } from 'imapflow';
 import PostalMime from 'postal-mime';
 import { type Endpoint, isGmailHost, type MailAccountConfig } from './config.js';
-import { AuthError, ConnectorError, errorMessage, htmlToText, type Person } from './kit.js';
+import { AuthError, ConnectorError, errorMessage, htmlToText, type Person, UserInputError } from './kit.js';
 import type { MailAttachment, MailMessage } from './mail.js';
 
 // ---------------------------------------------------------------------------
@@ -48,6 +48,8 @@ export interface ImapSession {
   append(folder: string, raw: Buffer, flags: string[]): Promise<number | undefined>;
   move(folder: string, uids: number[], dest: string): Promise<void>;
   setFlags(folder: string, uids: number[], add: string[], remove: string[]): Promise<void>;
+  /** One body part (BODYSTRUCTURE part id) of a message, decoded, at most `maxBytes`. */
+  download?(folder: string, uid: number, part: string, maxBytes: number): Promise<Buffer>;
   /**
    * Select `folder` and wait (IDLE) until new mail arrives, `maxMs` passes or `signal` aborts.
    * With `sinceUid` (the highest UID the caller has ingested), mail that arrived before the wait
@@ -250,6 +252,24 @@ class FlowSession implements ImapSession {
       const out: MailMessage[] = [];
       for (const m of raw) out.push(await toMailMessage(folder, m, this.log));
       return out;
+    });
+  }
+
+  async download(folder: string, uid: number, part: string, maxBytes: number): Promise<Buffer> {
+    return this.withFolder(folder, `downloading from ${folder}`, async () => {
+      const { content } = await this.client.download(String(uid), part, { uid: true });
+      if (!content) throw new ConnectorError(`part ${part} of message ${uid} is empty`, { status: 404 });
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of content as AsyncIterable<Buffer>) {
+        total += chunk.length;
+        if (total > maxBytes) {
+          content.destroy();
+          throw new UserInputError(`the attachment is larger than ${maxBytes} bytes`);
+        }
+        chunks.push(chunk);
+      }
+      return Buffer.concat(chunks, total);
     });
   }
 

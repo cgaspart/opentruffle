@@ -360,6 +360,29 @@ export const SETTINGS_KEYS = Object.keys(SettingsSchema.shape) as SettingsKey[];
 /** Fully defaulted settings object. */
 export const defaultSettings = (): Settings => SettingsSchema.parse({});
 
+/** Optional, with the top-level `.default()` removed (a missing key must stay missing). */
+type PatchShape = {
+  [K in SettingsKey]: z.ZodOptional<z.ZodType<Settings[K], z.input<(typeof SettingsSchema.shape)[K]>>>;
+};
+
+/**
+ * `PUT /settings` body: any subset of the settings, each key replacing its whole value. Unlike
+ * `SettingsSchema.partial()` (whose fields keep their `.default()`, so zod fills every key left
+ * out), a key the client did not send is absent from the parsed patch. Nested objects that are
+ * sent are still completed with their own defaults.
+ */
+export const SettingsPatch = z.object(
+  Object.fromEntries(
+    Object.entries(SettingsSchema.shape).map(([k, field]) => {
+      let inner = field as z.ZodType;
+      // `.default(v)` and `.prefault(v)` both fill a missing key; peel them off.
+      while (inner instanceof z.ZodDefault || inner instanceof z.ZodPrefault) inner = inner.unwrap() as z.ZodType;
+      return [k, inner.optional()];
+    }),
+  ) as unknown as PatchShape,
+);
+export type SettingsPatch = z.infer<typeof SettingsPatch>;
+
 /**
  * First-boot settings seeded from opentruffle.toml (passed to the kernel's createSettings as
  * `seed`; applied only to keys that have no stored row).

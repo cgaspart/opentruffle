@@ -1,6 +1,13 @@
 import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, ScheduleSpec, Tool } from '@opentruffle/shared';
 import type { SearchObject } from 'imapflow';
 import { z } from 'zod';
+import {
+  DOWNLOAD_ATTACHMENT_DESCRIPTION,
+  downloadAttachmentArgs,
+  MAX_EMAIL_ATTACHMENT_BYTES,
+  pickAttachment,
+  storeEmailAttachment,
+} from './attachments.js';
 import { type ImapSession, openImap, parseMessageId } from './client.js';
 import { fromHeader, loadMailConfig, MAIL_INSTALL_STEPS, type MailAccountConfig } from './config.js';
 import {
@@ -225,6 +232,25 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
         session(async (s) => {
           const m = await readOne(s, a.id);
           return result(messageText(m), messageData(m));
+        }),
+    }),
+    defineTool(conn, {
+      name: 'download_attachment',
+      description: DOWNLOAD_ATTACHMENT_DESCRIPTION,
+      args: downloadAttachmentArgs(idArg),
+      annotations: { readOnlyHint: true },
+      run: (a) =>
+        session(async (s) => {
+          const m = await readOne(s, a.id);
+          const { att } = pickAttachment(m, a);
+          const p = parseMessageId(m.id)!;
+          if (!att.id || !s.download) throw new UserInputError(`${att.filename} cannot be downloaded from this server`);
+          return storeEmailAttachment(
+            conn,
+            m,
+            att,
+            await s.download(p.folder, p.uid, att.id, MAX_EMAIL_ATTACHMENT_BYTES),
+          );
         }),
     }),
     defineTool(conn, {

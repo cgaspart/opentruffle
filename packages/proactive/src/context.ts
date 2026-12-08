@@ -74,13 +74,10 @@ export interface ThreadInfo {
   card_id: string | null;
 }
 
-export function threadInfo(ctx: Pick<ProactiveContext, 'db'>, id: number): ThreadInfo | undefined {
-  const r = ctx.db
-    .prepare<{ id: number; kind: ThreadKind; hidden: number; card_id: string | null }>(
-      'SELECT id, kind, hidden, card_id FROM threads WHERE id = ?',
-    )
-    .get(id);
-  return r ? { id: r.id, kind: r.kind, hidden: r.hidden === 1, card_id: r.card_id } : undefined;
+/** A thread's kind, visibility and card, through AgentApi.getThread (agent owns the threads table). */
+export function threadInfo(ctx: Pick<ProactiveContext, 'agent'>, id: number): ThreadInfo | undefined {
+  const t = ctx.agent.getThread(id);
+  return t ? { id: t.id, kind: t.kind, hidden: t.hidden, card_id: t.card_id } : undefined;
 }
 
 /** Display name of an installed app (falls back to the bundle id). */

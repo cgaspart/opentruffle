@@ -1,12 +1,12 @@
 import {
   type AgentApi,
-  type AttachmentMeta,
+  type AttachmentWriter,
   type Card,
   type CardStore,
   type ContextSink,
   type DreamApi,
   type MapApi,
-  type MemoryCreate,
+  type MemoryWritePort,
   type SettingsRepo,
   THREAD_IDS,
 } from '@opentruffle/shared';
@@ -15,31 +15,23 @@ import { DAY } from './time.js';
 
 /**
  * Writes a generated devworld into a box through the package interfaces in `@opentruffle/shared`
- * (ContextSink, CardStore, AgentApi, MapApi, DreamApi, SettingsRepo) plus the memory writes and
- * the attachment upload the shared contract has no interface for (see `DevworldMemoryPort` and
- * `DevworldAttachmentPort`). The composition root that owns the box (the e2e stack, `pnpm dev`
- * tooling) wires the ports to its modules.
+ * (ContextSink, CardStore, AgentApi, MapApi, DreamApi, SettingsRepo, MemoryWritePort and
+ * AttachmentWriter). The composition root that owns the box (the e2e stack, `pnpm dev` tooling)
+ * wires them to its modules (`core.memory.writes`, `core.agent.attachments`).
  *
  * Everything flows through the real pipelines: context items are ingested, indexed and triaged;
  * the evenings before each past dream are real agent runs against the engine (mock-llm in
  * tests); the dreams run the real orchestrator; the Map is rebuilt from what was ingested.
  */
 
-/** Memory writes as the user makes them in Settings → Memory (trust `user`). */
-export interface DevworldMemoryPort {
-  write(m: MemoryCreate): Promise<unknown>;
-  setProfile(key: string, value: string): Promise<unknown>;
-  setCustomInstructions(text: string): unknown;
-}
+/** Memory writes as the user makes them in Settings → Memory: the shared MemoryWritePort. */
+export type DevworldMemoryPort = Pick<MemoryWritePort, 'writeMemory' | 'setProfile' | 'setCustomInstructions'>;
 
 /**
- * Stores a file the way `POST /attachments` does (the agent's content-addressed AttachmentStore:
- * documents are extracted and indexed, images queued for captioning). The shared contract has the
- * HTTP route but no in-process interface for it.
+ * Stores a file the way `POST /attachments` does (documents extracted and indexed, images queued
+ * for captioning): the shared AttachmentWriter's `put`.
  */
-export interface DevworldAttachmentPort {
-  put(bytes: Uint8Array, o: { mime?: string; filename?: string | null }): Promise<Pick<AttachmentMeta, 'id'>>;
-}
+export type DevworldAttachmentPort = Pick<AttachmentWriter, 'put'>;
 
 export interface DevworldTarget {
   sink: ContextSink;
@@ -173,7 +165,7 @@ export async function seedDevworld(world: Devworld, target: DevworldTarget, o: S
         report.context++;
         break;
       case 'memory':
-        await target.memory.write(world.memories[step.i]!.memory);
+        await target.memory.writeMemory(world.memories[step.i]!.memory);
         report.memories++;
         break;
       case 'conversation': {

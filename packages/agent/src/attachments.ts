@@ -1,9 +1,23 @@
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  copyFileSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { inflateRawSync } from 'node:zlib';
 import {
   type AttachmentMeta,
+  type AttachmentPut,
+  type AttachmentWriter,
   type Clock,
   JOB_TYPES,
   type JobQueue,
@@ -338,7 +352,7 @@ export interface AttachmentIndexing {
  * PDF (pdf.js), DOCX (mammoth) and text files are extracted to text at upload (C11); extracted
  * text is indexed for retrieval and images are queued for captioning (§4.6).
  */
-export class AttachmentStore implements AttachmentSource {
+export class AttachmentStore implements AttachmentSource, AttachmentWriter {
   private readonly dataUrls = new Map<string, string>();
   private dataUrlBytes = 0;
 
@@ -365,12 +379,68 @@ export class AttachmentStore implements AttachmentSource {
     return existsSync(p) ? readFileSync(p) : null;
   }
 
-  async put(bytes: Uint8Array, o: { mime?: string; filename?: string | null } = {}): Promise<AttachmentMeta> {
+  /** The `attachments` row for a stored blob (first writer wins; a generic mime is upgraded). */
+  private register(id: string, size: number, o: AttachmentPut): AttachmentMeta {
+    const mime = guessMime(o.filename, o.mime);
+    const ins = this.db
+      .prepare(
+        'INSERT OR IGNORE INTO attachments(id, mime, bytes, filename, caption, thumb_id, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)',
+      )
+      .run(id, mime, size, o.filename ?? null, o.caption ?? null, this.clock.now());
+    if (ins.changes === 0 && mime !== 'application/octet-stream') {
+      this.db
+        .prepare(
+          "UPDATE attachments SET mime = ?, filename = COALESCE(filename, ?) WHERE id = ? AND mime = 'application/octet-stream'",
+        )
+        .run(mime, o.filename ?? null, id);
+    }
+    return this.get(id)!;
+  }
+
+  /**
+   * Store a file without buffering it (AttachmentWriter.putFile): hashed while streaming, then
+   * moved (`move`, same filesystem) or copied into the blob store. Files over the upload limit
+   * are stored but not text-extracted or captioned.
+   */
+  async putFile(path: string, o: AttachmentPut & { move?: boolean } = {}): Promise<AttachmentMeta> {
+    const st = statSync(path);
+    if (!st.isFile()) throw new Error(`${path} is not a file`);
+    const hash = createHash('sha256');
+    await pipeline(createReadStream(path), hash);
+    const id = hash.digest('hex');
+    const p = this.path(id);
+    if (existsSync(p)) {
+      if (o.move) rmSync(path, { force: true });
+    } else {
+      mkdirSync(dirname(p), { recursive: true });
+      const tmp = `${p}.${process.pid}.${Date.now()}.${randomBytes(8).toString('hex')}.tmp`;
+      try {
+        if (o.move) {
+          try {
+            renameSync(path, tmp);
+          } catch (err) {
+            // Another filesystem: copy, then drop the source.
+            if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
+            copyFileSync(path, tmp);
+            rmSync(path, { force: true });
+          }
+        } else copyFileSync(path, tmp);
+        renameSync(tmp, p);
+      } catch (err) {
+        rmSync(tmp, { force: true });
+        throw err;
+      }
+    }
+    const meta = this.register(id, st.size, o);
+    if (st.size <= MAX_ATTACHMENT_BYTES) await this.afterStore(meta, readFileSync(p));
+    return this.get(id)!;
+  }
+
+  async put(bytes: Uint8Array, o: AttachmentPut = {}): Promise<AttachmentMeta> {
     if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
       throw new Error(`attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`);
     }
     const id = sha256(bytes);
-    const mime = guessMime(o.filename, o.mime);
     const p = this.path(id);
     if (!existsSync(p)) {
       mkdirSync(dirname(p), { recursive: true });
@@ -387,19 +457,14 @@ export class AttachmentStore implements AttachmentSource {
         throw err;
       }
     }
-    const ins = this.db
-      .prepare(
-        'INSERT OR IGNORE INTO attachments(id, mime, bytes, filename, caption, thumb_id, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?)',
-      )
-      .run(id, mime, bytes.byteLength, o.filename ?? null, this.clock.now());
-    if (ins.changes === 0 && mime !== 'application/octet-stream') {
-      this.db
-        .prepare(
-          "UPDATE attachments SET mime = ?, filename = COALESCE(filename, ?) WHERE id = ? AND mime = 'application/octet-stream'",
-        )
-        .run(mime, o.filename ?? null, id);
-    }
-    const meta = this.get(id)!;
+    const meta = this.register(id, bytes.byteLength, o);
+    await this.afterStore(meta, bytes);
+    return this.get(id)!;
+  }
+
+  /** Text extraction + document indexing, and image captioning, for a newly stored blob. */
+  private async afterStore(meta: AttachmentMeta, bytes: Uint8Array): Promise<void> {
+    const id = meta.id;
     if (!this.extractedText(id) && (isTextMime(meta.mime) || isPdfMime(meta.mime) || isDocxMime(meta.mime))) {
       try {
         const extracted = await this.extract(id);
@@ -420,7 +485,6 @@ export class AttachmentStore implements AttachmentSource {
     if (VISION_IMAGE_MIMES.has(baseMime) && detectRasterImageMime(bytes) !== null && !meta.caption) {
       this.queueCaption(meta.id);
     }
-    return this.get(id)!;
   }
 
   /** Chunk and index extracted text as a `document` owner (recall, history search, Map). */

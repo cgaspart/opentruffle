@@ -159,3 +159,23 @@ describe('dream tools', () => {
     expect(T0).toBeGreaterThan(0);
   });
 });
+
+describe('POST /dreams/doctor', () => {
+  it('runs the smoke test through the module and reports the previous mode', async () => {
+    h = harness({ dream: { mode: 'insights_only', mode_reason: 'old failure' } });
+    h.trainer.doctorResult = { ok: true, served: true };
+    const r = await call(h, 'POST', '/dreams/doctor', {});
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ ok: true, mode: 'weights', previous_mode: 'insights_only', reason: null });
+    expect((r.body.report as { ok: boolean }).ok).toBe(true);
+    expect(h.settings.get('dream').mode).toBe('weights');
+  });
+
+  it('skips on a profile without weight updates and validates the body', async () => {
+    h = harness({ profile: 'turbo' });
+    const r = await call(h, 'POST', '/dreams/doctor', {});
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ ok: true, skipped: true, report: null });
+    expect((await call(h, 'POST', '/dreams/doctor', { steps: 0 })).status).toBe(400);
+  });
+});
