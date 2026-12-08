@@ -1,0 +1,350 @@
+import type { Page } from '@playwright/test';
+import { canvasCard, expect, focusLayer, NOW, test } from './fixtures';
+
+/** A card as `GET /home/cards` returns it now. */
+async function cardJson(page: Page, id: string): Promise<Record<string, unknown>> {
+  const res = await page.request.get('/api/home/cards');
+  const { cards } = (await res.json()) as { cards: { id: string }[] };
+  const c = cards.find((x) => x.id === id);
+  expect(c, id).toBeTruthy();
+  return c as Record<string, unknown>;
+}
+
+test.describe('home feed', () => {
+  test('empty Home shows only the Ask bar', async ({ page, home }) => {
+    await home({ cards: 'empty' });
+    await expect(page.getByTestId('home')).toHaveAttribute('data-state', 'empty');
+    await expect(page.getByTestId('home-card')).toHaveCount(0);
+    await expect(page.getByTestId('card-canvas')).toHaveCount(0);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveClass(/sr-only/);
+    await expect(page.locator('#ask-input')).toBeVisible();
+  });
+
+  test('cards drift while idle, and hold still under reduced motion', async ({ page, home }) => {
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await home({ only: ['card_money', 'card_briefing'] });
+    const drift = page.getByTestId('card-canvas').locator('.ot-drift').first();
+    await expect.poll(() => drift.evaluate((el) => getComputedStyle(el).animationName)).toBe('ot-card-drift');
+    const durations = await page
+      .locator('.ot-drift')
+      .evaluateAll((els) => els.map((el) => getComputedStyle(el).animationDuration));
+    expect(new Set(durations).size).toBe(2);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await expect.poll(() => drift.evaluate((el) => getComputedStyle(el).animationName)).toBe('none');
+  });
+
+  test('cards arrive, update live and leave over the event stream', async ({ page, home, mock }) => {
+    await home({ only: ['card_delivery', 'card_money'] });
+    const tracker = canvasCard(page, 'card_delivery');
+    await expect(tracker.getByTestId('live-badge')).toBeVisible();
+    const bar = tracker.getByRole('progressbar');
+    await expect(bar).toHaveAttribute('aria-valuenow', '62');
+    await mock.tick();
+    await expect(bar).toHaveAttribute('aria-valuenow', '74');
+
+    await mock.upsert({
+      id: 'card_new',
+      kind: 'text',
+      app_id: null,
+      connection_id: null,
+      title: 'Ada replied about Saturday',
+      body: null,
+      data: { markdown: 'She can do **8pm**.' },
+      actions: [],
+      live: null,
+      priority: 95,
+      score: 99,
+      dedupe_key: 'ada-saturday',
+      thread_id: null,
+      source_context_ids: [],
+      state: 'active',
+      engaged_at: null,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+      expires_at: null,
+    });
+    await expect(canvasCard(page, 'card_new')).toContainText('She can do 8pm.');
+    // Highest score leads the canvas.
+    await expect(page.getByTestId('home-card').first()).toHaveAttribute('data-card-id', 'card_new');
+
+    await mock.remove('card_money', 'expired');
+    await expect(canvasCard(page, 'card_money')).toHaveCount(0);
+  });
+
+  test('dismisses a card', async ({ page, home, mock }) => {
+    await home({ only: ['card_money', 'card_briefing'] });
+    const card = canvasCard(page, 'card_money');
+    await card.hover();
+    await card.getByTestId('card-dismiss').click();
+    await expect(card).toHaveCount(0);
+    expect((await mock.state()).cards.find((c) => c.id === 'card_money')?.state).toBe('dismissed');
+    await page.reload();
+    await expect(canvasCard(page, 'card_briefing')).toBeVisible();
+    await expect(canvasCard(page, 'card_money')).toHaveCount(0);
+  });
+
+  test('shows an error with a retry', async ({ page, mock }) => {
+    await mock.reset();
+    await mock.fail(true);
+    await mock.signIn();
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: 'Home did not load' })).toBeVisible();
+    await mock.fail(false);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(page.getByTestId('home-card')).toHaveCount(11);
+  });
+
+  test('outside images load only when asked', async ({ page, home }) => {
+    await page.route('https://i.scdn.co/**', (route) =>
+      route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#f08cb4"/></svg>',
+      }),
+    );
+    const outside: string[] = [];
+    page.on('request', (r) => {
+      if (!r.url().startsWith('http://127.0.0.1')) outside.push(r.url());
+    });
+    await home({ only: ['card_player', 'card_restaurant'] });
+    const player = canvasCard(page, 'card_player');
+    await expect(player.locator('img')).toHaveCount(0);
+    expect(outside).toEqual([]);
+    await player.getByTestId('show-image').click();
+    await expect(player.locator('img')).toHaveAttribute('src', /i\.scdn\.co/);
+    await expect.poll(() => outside.some((u) => u.includes('i.scdn.co'))).toBe(true);
+    // Other hosts still wait.
+    await expect(canvasCard(page, 'card_restaurant').getByTestId('show-image')).toBeVisible();
+  });
+});
+
+test.describe('card actions', () => {
+  test('asks to confirm before acting for you', async ({ page, home, mock }) => {
+    await home({ only: ['card_coffee', 'card_money'] });
+    const card = canvasCard(page, 'card_coffee');
+    await card.getByRole('button', { name: 'Order it' }).click();
+    const confirm = card.getByTestId('action-confirm');
+    await expect(confirm).toBeVisible();
+    await confirm.getByRole('button', { name: 'Cancel' }).click();
+    await expect(confirm).toBeHidden();
+    expect((await mock.requests()).some((r) => r.path.endsWith('/action'))).toBe(false);
+
+    await card.getByRole('button', { name: 'Order it' }).click();
+    await card.getByTestId('action-confirm-yes').click();
+    await expect(page.getByText('Order it: done')).toBeVisible();
+    // The server retires the card once the order is placed.
+    await expect(card).toHaveCount(0);
+    const req = (await mock.requests()).find((r) => r.path === '/api/home/cards/card_coffee/action');
+    expect(req?.body).toEqual({ action_id: 'order' });
+  });
+
+  test('controls the player', async ({ page, home }) => {
+    await home({ only: ['card_player'] });
+    const card = canvasCard(page, 'card_player');
+    await expect(card.getByTestId('player-card')).toHaveAttribute('data-playing', 'true');
+    await card.getByRole('button', { name: 'Pause', exact: true }).click();
+    await expect(card.getByTestId('player-card')).toHaveAttribute('data-playing', 'false');
+    await expect(card.getByRole('button', { name: 'Play', exact: true })).toBeVisible();
+    await card.getByRole('button', { name: 'Next', exact: true }).click();
+    await expect(card).toContainText('Ivy');
+    await expect(card.getByTestId('player-card')).toHaveAttribute('data-playing', 'true');
+    // Non-transport actions stay ordinary buttons.
+    await expect(card.getByRole('button', { name: 'Save to Liked' })).toBeVisible();
+  });
+
+  test('says when an action waits for approval', async ({ page, home }) => {
+    await home({ only: ['card_review'] });
+    await canvasCard(page, 'card_review').getByRole('button', { name: 'Join to take notes' }).click();
+    await expect(page.getByText('Waiting for your approval')).toBeVisible();
+  });
+
+  test('opens outside links in a new tab', async ({ page, home, context }) => {
+    await context.route('https://www.tabernadaruadasflores.example/**', (r) => r.fulfill({ body: 'ok' }));
+    await home({ only: ['card_restaurant'] });
+    const popup = page.waitForEvent('popup');
+    await canvasCard(page, 'card_restaurant')
+      .getByRole('button', { name: /Open site/ })
+      .click();
+    expect((await popup).url()).toBe('https://www.tabernadaruadasflores.example/');
+  });
+
+  test('approves a proactive write from its card', async ({ page, home, mock }) => {
+    await home({ only: ['card_invoice'] });
+    const card = canvasCard(page, 'card_invoice');
+    // Without the approval's details there is nothing to approve blind.
+    await expect(card.getByTestId('approval-card-blind')).toBeVisible();
+    await expect(card.getByTestId('approval-card-approve')).toHaveCount(0);
+    await mock.announceApprovals();
+    await expect(card).toContainText('Send email');
+    await expect(card).toContainText('ada@studio.example');
+    await card.getByTestId('approval-card-approve').click();
+    await expect(card.getByTestId('approval-card-decided')).toHaveText('Approved');
+    await expect(card).toHaveCount(0);
+    expect((await mock.state()).approval[0]?.state).toBe('approved');
+  });
+
+  test('an approval card with no approval event to replay says so and offers a way out', async ({
+    page,
+    home,
+    mock,
+  }) => {
+    const replays: string[] = [];
+    page.on('request', (r) => {
+      if (r.url().includes('/api/events?since=0')) replays.push(new URL(r.url()).search);
+    });
+    // Nothing was announced, so there is nothing to recover: the card cannot be approved blind.
+    await home({ only: ['card_invoice'] });
+    const card = canvasCard(page, 'card_invoice');
+    await expect(card.getByTestId('approval-card-blind')).toBeVisible();
+    await expect(card.getByTestId('approval-card-approve')).toHaveCount(0);
+    await expect(card.getByTestId('approval-card-retry')).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Reject' })).toBeVisible();
+    // It looked for the details in the server's persisted approval events first.
+    expect(replays).toEqual(['?since=0&types=approval.created%2Capproval.decided']);
+
+    // With a thread to go to, the card links to it for review.
+    const threadId = 4242;
+    await mock.upsert({ ...(await cardJson(page, 'card_invoice')), thread_id: threadId, updated_at: NOW });
+    await card.getByTestId('approval-card-review').click();
+    await expect(page).toHaveURL(new RegExp(`/convo/${threadId}$`));
+  });
+
+  test('recovers an approval’s details after a reload and approves it', async ({ page, mock }) => {
+    await mock.reset({ only: ['card_invoice'] });
+    // Announced before this page ever connected: only the server's persisted log has it.
+    await mock.announceApprovals();
+    await mock.signIn();
+    await page.goto('/');
+    const card = canvasCard(page, 'card_invoice');
+    await expect(card).toContainText('ada@studio.example');
+    await expect(card.getByTestId('approval-card-blind')).toHaveCount(0);
+    await card.getByTestId('approval-card-approve').click();
+    await expect(card.getByTestId('approval-card-decided')).toHaveText('Approved');
+    expect((await mock.state()).approval[0]?.state).toBe('approved');
+    await expect(card).toHaveCount(0);
+  });
+
+  test('tells the result of an action that finishes after the card closed', async ({ page, home, mock }) => {
+    await home({ only: ['card_review', 'card_money'] });
+    await mock.delayActions(800);
+    await canvasCard(page, 'card_review').getByTestId('card-open').click();
+    await focusLayer(page).getByRole('button', { name: 'Join to take notes' }).click();
+    await page.keyboard.press('Escape');
+    await expect(focusLayer(page)).toHaveCount(0);
+    await expect(page.getByText('Waiting for your approval')).toBeVisible();
+  });
+
+  test('rejects with a note', async ({ page, home, mock }) => {
+    await home({ only: ['card_invoice'] });
+    const card = canvasCard(page, 'card_invoice');
+    await card.getByRole('button', { name: 'Reject' }).click();
+    await card.getByPlaceholder('Tell it why (optional)').fill('wait for the PO number');
+    await card.getByRole('button', { name: 'Reject' }).click();
+    await expect
+      .poll(async () => (await mock.state()).approval[0])
+      .toMatchObject({
+        state: 'rejected',
+        note: 'wait for the PO number',
+      });
+  });
+});
+
+test.describe('talking to a card', () => {
+  test('asks about a card and streams the answer inline @mobile', async ({ page, home, mock }) => {
+    await home({ only: ['card_watchlist', 'card_money'] });
+    await canvasCard(page, 'card_watchlist').getByTestId('card-open').click();
+    await expect(page).toHaveURL(/\?card=card_watchlist/);
+    const focus = focusLayer(page);
+    await expect(focus).toBeVisible();
+    await expect(focus.getByTestId('card-ask-input')).toBeFocused();
+    await expect
+      .poll(async () => (await mock.state()).cards.find((c) => c.id === 'card_watchlist')?.engaged_at)
+      .toBe(NOW);
+
+    await focus.getByTestId('card-ask-input').fill('why did AMD jump?');
+    await focus.getByTestId('card-ask-input').press('Enter');
+    const thread = focus.getByTestId('mini-thread');
+    await expect(thread.locator('[data-role="user"]')).toContainText('why did AMD jump?');
+    const answer = thread.locator('[data-role="assistant"]').last();
+    await expect(answer).toContainText('Here is what I found about “why did AMD jump?”');
+    await expect(answer).toHaveAttribute('data-status', 'ok');
+    await expect(focus.getByTestId('card-ask-input')).toHaveValue('');
+
+    // A follow-up continues the same thread.
+    await focus.getByTestId('card-ask-input').fill('and NVDA?');
+    await focus.getByTestId('card-ask-send').click();
+    await expect(thread.locator('[data-role="user"]')).toHaveCount(2);
+    const asks = (await mock.requests()).filter((r) => r.path === '/api/home/cards/card_watchlist/ask');
+    expect(asks.map((r) => r.body)).toEqual([{ text: 'why did AMD jump?' }, { text: 'and NVDA?' }]);
+
+    // Expand to the full conversation.
+    const threadId = (await mock.state()).cards.find((c) => c.id === 'card_watchlist')?.thread_id;
+    await focus.getByTestId('open-in-convo').click();
+    await expect(page).toHaveURL(new RegExp(`/convo/${threadId}$`));
+    await expect(page.getByTestId('convo')).toContainText('why did AMD jump?');
+  });
+
+  test('closes with Escape, the close button and Back', async ({ page, home }) => {
+    await home({ only: ['card_money', 'card_briefing'] });
+    const open = () => canvasCard(page, 'card_money').getByTestId('card-open').click();
+    await open();
+    await expect(focusLayer(page)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(focusLayer(page)).toHaveCount(0);
+    await expect(page).toHaveURL(/\/$/);
+
+    await open();
+    await focusLayer(page).getByTestId('card-focus-close').click();
+    await expect(focusLayer(page)).toHaveCount(0);
+
+    await open();
+    await page.goBack();
+    await expect(focusLayer(page)).toHaveCount(0);
+    await expect(canvasCard(page, 'card_money')).toBeVisible();
+  });
+
+  test('returns focus to the card after closing it from the keyboard', async ({ page, home }) => {
+    await home({ only: ['card_money', 'card_briefing'] });
+    const button = canvasCard(page, 'card_money').getByTestId('card-open');
+    await button.focus();
+    await page.keyboard.press('Enter');
+    await expect(focusLayer(page)).toBeVisible();
+    await expect(focusLayer(page).getByTestId('card-ask-input')).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(focusLayer(page)).toHaveCount(0);
+    await expect(canvasCard(page, 'card_money').getByTestId('card-open')).toBeFocused();
+
+    await canvasCard(page, 'card_money').getByTestId('card-open').press('Enter');
+    await focusLayer(page).getByTestId('card-focus-close').press('Enter');
+    await expect(focusLayer(page)).toHaveCount(0);
+    await expect(canvasCard(page, 'card_money').getByTestId('card-open')).toBeFocused();
+  });
+
+  test('opens a card from a link and cleans up a stale one', async ({ page, home }) => {
+    await home({ path: '/?card=card_money' });
+    await expect(focusLayer(page)).toHaveAttribute('data-card-id', 'card_money');
+    await page.keyboard.press('Escape');
+    await expect(focusLayer(page)).toHaveCount(0);
+
+    await page.goto('/?card=card_gone');
+    await expect(page.getByText('That card is no longer on Home')).toBeVisible();
+    await expect(page).toHaveURL(/\/$/);
+  });
+
+  test('keeps an open card readable after it leaves Home', async ({ page, home, mock }) => {
+    await home({ only: ['card_money', 'card_briefing'] });
+    await canvasCard(page, 'card_money').getByTestId('card-open').click();
+    await mock.remove('card_money', 'expired');
+    await expect(focusLayer(page).getByTestId('card-removed-note')).toHaveText('This card has expired.');
+    await expect(focusLayer(page).getByTestId('card-ask-input')).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await expect(canvasCard(page, 'card_money')).toHaveCount(0);
+  });
+
+  test('dismissing from the focus layer closes it', async ({ page, home }) => {
+    await home({ only: ['card_money', 'card_briefing'] });
+    await canvasCard(page, 'card_money').getByTestId('card-open').click();
+    await focusLayer(page).getByTestId('card-dismiss').click();
+    await expect(focusLayer(page)).toHaveCount(0);
+    await expect(canvasCard(page, 'card_money')).toHaveCount(0);
+  });
+});
