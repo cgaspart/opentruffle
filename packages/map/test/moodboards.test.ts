@@ -141,11 +141,11 @@ describe('rich map items', () => {
 
     const items = new Map(collectItems(h.db).map((i) => [i.id, i]));
     const table = items.get(`att:${SHA('c')}`)!;
-    expect(table.item_type).toBe('document');
+    expect(table.item_type).toBe('table');
     expect(table.preview!.split('\n')[0]).toBe('| Shot | Location | Talent | Tag |');
 
     const video = items.get(`att:${SHA('d')}`)!;
-    expect(video).toMatchObject({ item_type: 'attachment', title: 'IMG_0042.MOV', thumb_id: SHA('f') });
+    expect(video).toMatchObject({ item_type: 'video', title: 'IMG_0042.MOV', thumb_id: SHA('f') });
     expect(video.preview).toContain('dog chasing waves');
     expect(video.owners).toEqual([{ type: 'caption', id: SHA('d') }]);
     // The keyframe is a thumbnail, not an item of its own.
@@ -160,7 +160,7 @@ describe('rich map items', () => {
 
     const board = items.get('mb:b1')!;
     expect(board).toMatchObject({
-      item_type: 'image',
+      item_type: 'moodboard',
       item_id: 'b1',
       title: 'Fall mood board',
       preview: 'Mood board · 1 image · fall coats',
@@ -229,7 +229,15 @@ describe('mood boards', () => {
     expect(h.jobs.list({ type: 'map.rebuild' }).length).toBeGreaterThan(0);
     await h.map.rebuildNow({ full: false });
     const [item] = h.map.repo.items([board.item_id], 'all');
-    expect(item).toMatchObject({ item_type: 'image', item_id: board.id, thumb_id: board.attachment_ids[0] });
+    expect(item).toMatchObject({
+      item_type: 'moodboard',
+      item_id: board.id,
+      thumb_id: board.attachment_ids[0],
+      mime: null,
+    });
+    // Items backed by an attachment carry its media type.
+    const [img] = h.map.repo.items([`att:${board.attachment_ids[0]}`], 'all');
+    expect(img?.mime).toMatch(/^image\//);
     expect(item!.cluster_path).not.toBeNull();
 
     // Asking again refreshes the same board (and card) instead of adding one.

@@ -1,4 +1,4 @@
-import type { JobCtx } from '@opentruffle/shared';
+import { type JobCtx, meetingStartHref } from '@opentruffle/shared';
 import { z } from 'zod';
 import { type CalendarEvent, type EventsSource, safeHttpUrl } from './calendar.js';
 import type { CardRepo } from './cards/repo.js';
@@ -39,23 +39,16 @@ export interface MeetingPrep {
 }
 
 /**
- * The "Join to take notes" link: the Home route (which the PWA serves) with a `meeting=start`
- * request carrying the MeetingCreate fields (`mode`, `title`, `calendar_event_id`). The PWA's Home
- * view (views/home/MeetingStartDialog.tsx) reads it and asks for one click to start recording
- * (capture needs a user gesture), then creates the meeting with those fields (`POST /meetings`),
- * so its notes are tied to the calendar event. The convention is not in shared/cards.ts's
- * CardAction href rules (a contract gap), so both ends name it here and in web/views/home.
+ * The "Join to take notes" link: the shared meeting-start href convention (`meetingStartHref`,
+ * @opentruffle/shared system.ts), carrying the MeetingCreate fields so the PWA's Home starts a
+ * meeting tied to the calendar event after one click.
  */
-export const MEETING_START_PATH = '/';
-
 export function joinHref(ev: CalendarEvent): string {
-  const q = new URLSearchParams({
-    meeting: 'start',
+  return meetingStartHref({
     mode: safeHttpUrl(ev.url) ? 'online' : 'in_person',
     title: ev.title,
     calendar_event_id: ev.key,
   });
-  return `${MEETING_START_PATH}?${q.toString()}`;
 }
 
 export function createMeetingPrep(ctx: ProactiveContext, cards: CardRepo, events: EventsSource): MeetingPrep {

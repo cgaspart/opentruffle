@@ -1,39 +1,45 @@
-import type { InstallSession, Node, Thread } from '@opentruffle/shared';
+import {
+  type InstallSession,
+  type Node,
+  type Thread,
+  USER_ACTION_KEY,
+  UserActionData,
+  UserActionState,
+} from '@opentruffle/shared';
 import { z } from 'zod';
 
 /**
  * Inline setup and sign-in prompts (§1.2 C5: "setup, OAuth and action nodes set
  * pending_user_response; it tells you in Convo when an app needs sign-in"). The agent writes them
- * as `action` nodes whose data carries `user_action` (packages/agent/src/user-actions.ts; not in
- * the shared contract, so this reader is defensive) and keeps `pending_user_response` set until
- * apps reports the outcome.
+ * as `action` nodes whose data carries `user_action` (shared convo.ts `UserActionData`) and keeps
+ * `pending_user_response` set until apps reports the outcome.
  */
 
-const UserAction = z.object({
-  type: z.enum(['setup', 'oauth']),
-  app_id: z.string().min(1),
-  app_name: z.string().min(1),
-  connection_id: z.string().nullable().optional().catch(null),
-  install_session_id: z.string().nullable().optional().catch(null),
-  prompt_type: z.string().nullable().optional().catch(null),
-  source: z.string().optional().catch(undefined),
-  title: z.string().min(1),
-  detail: z.string().optional().catch(undefined),
-  state: z.enum(['pending', 'done', 'cancelled', 'error', 'superseded']).catch('pending'),
-  error: z.string().optional().catch(undefined),
-});
-export type UserAction = z.infer<typeof UserAction>;
+export type UserAction = UserActionData;
 
-/** The prompt an action node carries, or null for an ordinary action chip. */
+/**
+ * The shared schema, read leniently: a state this build does not know (from a newer box) reads as
+ * pending, so `pending_user_response` decides, and malformed optional text is dropped rather than
+ * hiding the prompt. The required fields (type, app, title) still have to be right.
+ */
+const LenientUserAction = UserActionData.extend({
+  state: UserActionState.catch('pending'),
+  source: z.string().min(1).optional().catch(undefined),
+  detail: z.string().optional().catch(undefined),
+  error: z.string().optional().catch(undefined),
+  resolved_at: z.number().int().optional().catch(undefined),
+});
+
+/** The prompt an action node carries, or null for an ordinary action chip (or a malformed one). */
 export function userActionOf(n: Pick<Node, 'kind' | 'data'>): UserAction | null {
-  if (n.kind !== 'action') return null;
-  const raw = (n.data as { user_action?: unknown } | null)?.user_action;
+  if (n.kind !== 'action' || !n.data) return null;
+  const raw = (n.data as Record<string, unknown>)[USER_ACTION_KEY];
   if (raw === undefined) return null;
-  const p = UserAction.safeParse(raw);
+  const p = LenientUserAction.safeParse(raw);
   return p.success ? p.data : null;
 }
 
-export type PromptState = 'pending' | 'done' | 'cancelled' | 'error' | 'superseded';
+export type PromptState = UserActionState;
 
 /** `pending_user_response` is the source of truth: a prompt that stopped waiting is settled. */
 export function promptState(n: Pick<Node, 'pending_user_response'>, ua: UserAction): PromptState {

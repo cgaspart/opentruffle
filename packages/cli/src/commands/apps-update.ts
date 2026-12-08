@@ -1,14 +1,13 @@
-import type { App, AppManifestParsed, InstallRequest } from '@opentruffle/shared';
-import { API_PREFIX } from '@opentruffle/shared';
+import type { App, AppManifestParsed, AppUpdateResult, InstallRequest } from '@opentruffle/shared';
 import type { Ctx } from '../context.js';
 import { ApiCallError, CliError, ConnectError, EXIT, UsageError } from '../exit.js';
-import { type ApiClient, apiError } from '../http/client.js';
+import type { ApiClient } from '../http/client.js';
 
 /**
  * `ot apps deploy --update` and `--replace` (§1.6 D9, `truffile deploy --update/--replace`).
  *
- * --update redeploys an installed app in place through `POST /api/apps/update` (a package route
- * of @opentruffle/apps; not in the shared route table): new code and manifest, same connections,
+ * --update redeploys an installed app in place through `POST /api/apps/update` (shared route
+ * table, owner apps): new code and manifest, same connections,
  * sign-ins, permissions and data. It is refused (409, with `details.blockers`) when the new
  * version needs install answers the connections never gave.
  *
@@ -21,7 +20,7 @@ export const UPDATE_PATH = '/apps/update';
 const UPDATE_TIMEOUT_MS = 30 * 60_000;
 
 type Apps = typeof import('@opentruffle/apps');
-export type UpdateResult = import('@opentruffle/apps').AppUpdateResult;
+export type UpdateResult = AppUpdateResult;
 
 const appsPkg = (): Promise<Apps> => import('@opentruffle/apps');
 
@@ -30,25 +29,22 @@ export async function postUpdate(
   client: ApiClient,
   body: { source?: string; kind?: InstallRequest['kind']; app_id?: string; dry_run?: boolean },
 ): Promise<UpdateResult> {
-  const { AppUpdateResult } = await appsPkg();
-  const res = await client.raw('POST', `${API_PREFIX}${UPDATE_PATH}`, {
-    json: body,
-    timeoutMs: body.dry_run ? 600_000 : UPDATE_TIMEOUT_MS,
-  });
-  // A box from before redeploys answers its generic "no route" 404.
-  if (res.status === 404 && (!res.body.length || res.body.toString('utf8').includes('no route for'))) {
-    throw new CliError(`${client.origin} cannot redeploy apps (no ${UPDATE_PATH}); update opentruffle on the box`);
-  }
-  if (res.status < 200 || res.status >= 300) throw apiError(res, `POST ${UPDATE_PATH}`);
-  let json: unknown;
   try {
-    json = JSON.parse(res.body.toString('utf8'));
-  } catch {
-    throw new CliError(`POST ${UPDATE_PATH}: ${client.origin} did not answer with JSON`);
+    return await client.call('POST /apps/update', {
+      body,
+      timeoutMs: body.dry_run ? 600_000 : UPDATE_TIMEOUT_MS,
+    });
+  } catch (err) {
+    // A box from before redeploys answers its generic "no route" 404 (or an empty one).
+    if (
+      err instanceof ApiCallError &&
+      err.status === 404 &&
+      (err.code === 'http_404' || /no route for/.test(err.message))
+    ) {
+      throw new CliError(`${client.origin} cannot redeploy apps (no ${UPDATE_PATH}); update opentruffle on the box`);
+    }
+    throw err;
   }
-  const parsed = AppUpdateResult.safeParse(json);
-  if (!parsed.success) throw new CliError(`POST ${UPDATE_PATH}: unexpected response shape from ${client.origin}`);
-  return parsed.data;
 }
 
 /** The installed manifest of `appId`, from `GET /apps` (undefined: not installed). */

@@ -62,7 +62,14 @@ export interface SessionState {
   imageRef?: string;
   imageDigest?: string | null;
   sourceDir?: string;
-  ext: { foreground_command?: string[]; explicit_permission?: boolean; update_strategy?: 'catalog' | 'oci' | 'none' };
+  /** What finalize stores as `app_runtime.install_config` (AppRuntimeRow['install_config']). */
+  ext: {
+    foreground_command?: string[];
+    explicit_permission?: boolean;
+    update_strategy?: 'catalog' | 'oci' | 'none';
+    /** The catalog entry's `unofficial` flag (catalog installs only). */
+    unofficial?: boolean;
+  };
   label: string;
   units: StepUnit[];
   welcome: string[];

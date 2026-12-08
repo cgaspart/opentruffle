@@ -173,6 +173,7 @@ export function fakeAgent(): FakeAgent {
     waitRun: notUsed,
     reconstructPrompt: notUsed,
     notePresence: notUsed,
+    updateNode: notUsed,
   };
   return a;
 }

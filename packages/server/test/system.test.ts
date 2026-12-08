@@ -3,7 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { migrate, openDb } from '@opentruffle/db';
 import { createFakeClock, createMemoryLogger, createSettings } from '@opentruffle/kernel';
-import { type DreamRunStatus, type DreamStatus, OtConfig, type SettingsRepo, type SqlDb } from '@opentruffle/shared';
+import {
+  type DreamRunStatus,
+  type DreamStatus,
+  type LongContextState,
+  OtConfig,
+  type SettingsRepo,
+  type SqlDb,
+  SystemStatus,
+} from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { migrationSources } from '../src/core.js';
 import {
@@ -41,6 +49,7 @@ describe('SystemService', () => {
     statusFile?: string;
     recentLogs?: (n: number) => string[];
     statfs?: StatFs;
+    longContext?: () => LongContextState | null;
   }) => {
     clock = createFakeClock();
     db = openDb();
@@ -69,6 +78,7 @@ describe('SystemService', () => {
       },
       ...(o.recentLogs ? { recentLogs: o.recentLogs } : {}),
       ...(o.statfs ? { statfs: o.statfs } : {}),
+      ...(o.longContext ? { longContext: o.longContext } : {}),
     });
   };
 
@@ -534,6 +544,33 @@ describe('SystemService', () => {
 
     it('is empty before any run finished', async () => {
       expect((await service({ systemd: false }).status()).latency).toEqual({});
+    });
+  });
+
+  describe('long-context mode in the status', () => {
+    const engine: LongContextState = {
+      available: true,
+      reason: null,
+      active: false,
+      max_tokens: 1_048_576,
+      slot_tokens: 131_072,
+    };
+
+    it('reports what the long-context mode can do', async () => {
+      const status = await service({ systemd: false, longContext: () => engine }).status();
+      expect(SystemStatus.parse(status).long_context).toEqual(engine);
+    });
+
+    it('leaves the field out when the agent reports nothing or fails', async () => {
+      expect(await service({ systemd: false }).status()).not.toHaveProperty('long_context');
+      expect(await service({ systemd: false, longContext: () => null }).status()).not.toHaveProperty('long_context');
+      const failing = service({
+        systemd: false,
+        longContext: () => {
+          throw new Error('agent not started');
+        },
+      });
+      expect(await failing.status()).not.toHaveProperty('long_context');
     });
   });
 

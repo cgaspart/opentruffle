@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type CatalogEntry, CatalogIndex, PATHS } from '@opentruffle/shared';
+import { type CatalogEntry, CatalogIndex, hasUnofficialCategory, PATHS } from '@opentruffle/shared';
 import { z } from 'zod';
 import type { AppsRuntime } from './connections.js';
 import {
@@ -189,6 +189,8 @@ export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog 
     return [...builtins, ...remote.filter((e) => !ids.has(e.bundle_id))].map((e) => ({
       ...e,
       installed: rt.repo.app(e.bundle_id) !== undefined,
+      // The signed index may say so itself; otherwise the `unofficial` category marks it.
+      unofficial: e.unofficial ?? hasUnofficialCategory(e.categories),
     }));
   };
 

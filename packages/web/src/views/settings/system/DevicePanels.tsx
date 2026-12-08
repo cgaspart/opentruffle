@@ -1,8 +1,7 @@
-import { RunTrigger, type SystemStatus } from '@opentruffle/shared';
+import { RunTrigger, type StorageStatus, type SystemStatus } from '@opentruffle/shared';
 import { useQuery } from '@tanstack/react-query';
 import { cx } from '../../../components/ui/cx';
 import { api } from '../../../lib/api';
-import { EXTRA, StorageStatus } from '../../../lib/extras';
 import { sk } from '../data';
 import { Badge, Loaded, Panel, type Tone } from '../ui';
 import { formatGiB, formatMs, percent } from './format';
@@ -112,7 +111,7 @@ const STORAGE_TONE: Record<StorageStatus['level'], { tone: Tone; label: string }
 export function StoragePanel() {
   const query = useQuery({
     queryKey: sk.storage,
-    queryFn: ({ signal }) => api.extra(EXTRA.storage, StorageStatus, { signal }),
+    queryFn: ({ signal }) => api.call('GET /system/storage', { signal }),
     refetchInterval: 60_000,
   });
   return (

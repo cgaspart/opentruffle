@@ -1,6 +1,7 @@
 import {
   type Clock,
   type EventBus,
+  THREAD_KIND_NODE as SHARED_THREAD_KIND_NODE,
   type SlotId,
   type SqlDb,
   THREAD_IDS,
@@ -51,24 +52,14 @@ export class ThreadError extends Error {
   }
 }
 
-/**
- * `thread_kind` of every Convo thread. Truffle's thread JSON names the conversation backend there
- * ("NODE": the node store Convo moved to from the legacy Chat/Task backend); opentruffle has only
- * that backend. What the thread is for stays in `kind`.
- */
-export const THREAD_KIND_NODE = 'NODE' as const;
+/** `thread_kind` of every Convo thread (shared THREAD_KIND_NODE: the node store backend). */
+export const THREAD_KIND_NODE = SHARED_THREAD_KIND_NODE;
 
 /**
- * Thread JSON as the agent serves it: the shared Thread plus Truffle's `has_unread` and
- * `thread_kind` (docs/research/truffle-site.md, API parity). Contract gap: the shared Thread schema
- * does not list them, so a client that parses responses with it drops them; nothing in the
- * workspace depends on them (`unread_count > 0` and `kind` carry the same information).
+ * Thread JSON as the agent serves it: the shared Thread with the derived Truffle-parity fields
+ * (`has_unread`, `thread_kind`) always set.
  */
-export type ThreadJson = Thread & {
-  /** `unread_count > 0`. */
-  has_unread: boolean;
-  thread_kind: typeof THREAD_KIND_NODE;
-};
+export type ThreadJson = Thread & Required<Pick<Thread, 'has_unread' | 'thread_kind'>>;
 
 /** Threads that never appear in the Convo list unless `include_hidden` (C3). */
 const ALWAYS_HIDDEN: readonly ThreadKind[] = ['bulletin', 'system'];

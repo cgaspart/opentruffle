@@ -29,7 +29,7 @@ import {
   type RunnerKind,
   type StoredSecrets,
 } from './connections.js';
-import { notifyConvo } from './convo.js';
+import { reportInstallEnded, reportReconnected } from './convo.js';
 import {
   imageRepository,
   isValidOciRef,
@@ -136,6 +136,8 @@ interface Resolved extends LoadedManifest {
   /** Git checkout waiting in `<apps>/.checkout/` until finalize moves it into place. */
   staging?: string;
   updateStrategy?: 'catalog' | 'oci' | 'none';
+  /** The catalog entry's `unofficial` flag (catalog installs only), recorded so `App.unofficial` matches it. */
+  unofficial?: boolean;
   steps: InstallStepParsed[];
 }
 
@@ -273,7 +275,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     );
     if (terminal && !TERMINAL.has(cur.status)) {
       const ended = row(id);
-      if (ended) notifyConvo(rt, (c) => c.installEnded(toSession(ended)));
+      if (ended) reportInstallEnded(rt, toSession(ended));
     }
   };
 
@@ -293,9 +295,11 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (work.has(s.id)) continue;
       if (!TERMINAL.has(s.status)) {
         // Nobody finished it in a day: the Convo prompt waiting on it stops waiting.
-        notifyConvo(rt, (c) =>
-          c.installEnded({ ...toSession(s), status: 'cancelled', error: 'The setup expired before it was finished.' }),
-        );
+        reportInstallEnded(rt, {
+          ...toSession(s),
+          status: 'cancelled',
+          error: 'The setup expired before it was finished.',
+        });
       }
       clearWake(s.id);
       try {
@@ -527,6 +531,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       else if (loaded.manifest.remote_mcp)
         r = { ...loaded, source: 'remote_mcp', runner: 'remote', sourceRef: entry.bundle_id };
       else throw new InstallError(`${entry.bundle_id}: catalog apps must ship an image or be remote MCP servers`);
+      if (entry.unofficial !== undefined) r = { ...r, unofficial: entry.unofficial };
     } else if (kind === 'oci') {
       r = await fromImage(source, source, undefined, 'oci');
     } else if (kind === 'local') {
@@ -751,7 +756,9 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       };
       await rt.vault.put(conn.vault_ref!, next as unknown as Record<string, unknown>);
       rt.repo.patchState(conn.id, { config: { ...(rt.repo.state(conn.id)?.config ?? {}), ...st.answers } });
-      // authOk first: it clears the sign-in card and audits while the status is still needs_auth.
+      // authOk first: it clears the sign-in card and audits while the status is still needs_auth
+      // (and reports the connection as reconnected; a reconnect of a working one is reported below).
+      const wasNeedsAuth = conn.status === 'needs_auth';
       await rt.authOk(conn.id);
       rt.repo.setStatus(conn.id, 'ok', 0);
       await rt.foreground.restart(conn.id);
@@ -761,6 +768,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         log.warn('tool discovery after reconnect failed', { connection: conn.id, err: String(err) });
       }
       rt.repo.audit('user', 'app.reconnect', conn.id, { app_id: appId });
+      if (!wasNeedsAuth) reportReconnected(rt, { appId, connectionId: conn.id });
       rt.supervisor.ensure(conn.id);
       await done(id, st);
       return;
@@ -800,6 +808,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
             ...(st.ext.foreground_command ? { foreground_command: st.ext.foreground_command } : {}),
             explicit_permission: st.ext.explicit_permission ?? false,
             ...(st.ext.update_strategy ? { update_strategy: st.ext.update_strategy } : {}),
+            ...(st.ext.unofficial !== undefined ? { unofficial: st.ext.unofficial } : {}),
           },
         });
         mkdirSync(appDataDir(rt, appId), { recursive: true, mode: 0o700 });
@@ -1010,7 +1019,10 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     return {
       loaded,
       sourceRef: entry.bundle_id,
-      build: () => fromImage(image, entry.bundle_id, loaded, 'catalog'),
+      build: async () => ({
+        ...(await fromImage(image, entry.bundle_id, loaded, 'catalog')),
+        ...(entry.unofficial !== undefined ? { unofficial: entry.unofficial } : {}),
+      }),
       cleanup: none,
     };
   };
@@ -1141,6 +1153,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
             ...(r.ext.foregroundCommand ? { foreground_command: r.ext.foregroundCommand } : {}),
             explicit_permission: r.ext.explicitPermission,
             ...(r.updateStrategy ? { update_strategy: r.updateStrategy } : {}),
+            ...(r.unofficial !== undefined ? { unofficial: r.unofficial } : {}),
           },
           label: req.label?.trim() || 'default',
           units,

@@ -177,9 +177,12 @@ describe('Settings → Tools (A13)', () => {
 });
 
 describe('MISSING-2: unofficial integrations', () => {
-  it('reads the unofficial category; site skills are unofficial', () => {
-    expect(isUnofficial(['social', 'Unofficial'])).toBe(true);
-    expect(isUnofficial(['finance'])).toBe(false);
+  it('reads the unofficial flag (or category); site skills are unofficial', () => {
+    expect(isUnofficial({ unofficial: true, categories: [] })).toBe(true);
+    expect(isUnofficial({ unofficial: false, categories: ['Unofficial'] })).toBe(false);
+    // A core that predates the flag: the category decides.
+    expect(isUnofficial({ categories: ['social', 'Unofficial'] })).toBe(true);
+    expect(isUnofficial({ categories: ['finance'] })).toBe(false);
     expect(isUnofficial(undefined)).toBe(false);
     expect(isSiteSkill({ source: 'bundled' })).toBe(true);
     expect(isSiteSkill({ source: 'installed' })).toBe(false);

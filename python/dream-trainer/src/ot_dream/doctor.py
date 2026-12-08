@@ -426,6 +426,7 @@ def run_doctor(
 
     if server is not None and outcome.metrics.gguf_path:
         import gc
+
         import torch
 
         gc.collect()

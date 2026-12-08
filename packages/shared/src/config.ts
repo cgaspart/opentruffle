@@ -204,6 +204,18 @@ export const OtConfig = z.object({
       host: z.string().default('127.0.0.1'),
       port: z.number().int().default(PORTS.core),
       public_url: z.string().optional(),
+      /**
+       * The OAuth client ID metadata document (A6, `GET /oauth/client-metadata.json`): `auto`
+       * (default: published when `public_url` looks internet-reachable), `on` (also on a tailnet
+       * name, for Tailscale Funnel), `off`, or the https URL to publish it at. The installer's
+       * `OT_OAUTH_CLIENT_METADATA_URL` (core.env, `install.sh --oauth-client-metadata`) wins.
+       */
+      oauth_client_metadata: z
+        .string()
+        .refine((v) => /^(auto|on|off)$/i.test(v.trim()) || /^https:\/\/\S+$/i.test(v.trim()), {
+          message: 'expected auto, on, off or an https URL',
+        })
+        .optional(),
     })
     .prefault({}),
   lan: z

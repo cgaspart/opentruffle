@@ -10,6 +10,7 @@ import {
   type EventBus,
   JOB_TYPES,
   type Node,
+  routes,
   type Thread,
   type ToolProvider,
 } from '@opentruffle/shared';
@@ -37,7 +38,7 @@ import { type AgentGate, createPermissionGate } from './tools/gate.js';
 import { Registry } from './tools/registry.js';
 import { createReviewer } from './tools/reviewer.js';
 import { UserActions } from './user-actions.js';
-import { type AgentLimitValues, truncate } from './util.js';
+import { AgentError, type AgentLimitValues, truncate } from './util.js';
 
 export { ApprovalError, ApprovalStore } from './approvals.js';
 export { AttachmentStore, guessMime, MAX_ATTACHMENT_BYTES, parsePages, VIDEO_MIMES } from './attachments.js';
@@ -154,8 +155,8 @@ export interface Agent extends AgentModule {
   readonly manager: RunManager;
   readonly dynamic: DynamicTools;
   /**
-   * Pending sign-in/setup prompts in Convo (C5). Also the AppsConvoPort the composition root hands
-   * to apps (`installEnded`, `needsSignIn`, `signedIn`, `removed`).
+   * Pending sign-in/setup prompts in Convo (C5). Also the shared UserActionsPort the composition
+   * root hands to apps as AppsDeps.convo (`installEnded`, `needsSignIn`, `signedIn`, `removed`).
    */
   readonly userActions: UserActions;
   /** The 'agent' tool provider (tools_find, app_call, history_*, context_message, threads_list, attachment_read, doc_extract). */
@@ -452,6 +453,13 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     startRun: (threadId, trigger, seed) => mgr.startRun(threadId, trigger, seed),
     interrupt: (threadId) => mgr.interrupt(threadId),
     appendNode: (threadId, node) => mgr.appendNode(threadId, node),
+    updateNode(id, patch) {
+      const { mergeData, ...rest } = patch;
+      const cur = nodes.get(id);
+      if (!cur) throw new AgentError('not_found', `node ${id} not found`);
+      if (mergeData && rest.data) rest.data = { ...(cur.data ?? {}), ...rest.data };
+      return nodes.update(id, rest);
+    },
     registerProvider: (p) => registry.registerProvider(p),
     createThread: (t) => seedBranch(threads.create(t, dynamic.topTools())),
     findThread: (q) => threads.find(q),
@@ -503,8 +511,8 @@ export function http(deps: AgentFactoryDeps): Hono {
     createSide: agent.createSide,
     longJobs: agent.longJobs,
   });
-  // A10: per-tool icons for the Convo trace. Not in the shared API contract (api.ts) yet.
-  app.get('/tools/icons', (c) => {
+  // A10: per-tool icons for the Convo trace.
+  app.get(routes['GET /tools/icons'].path, (c) => {
     c.header('cache-control', 'private, max-age=60');
     return c.json({ icons: agent.dynamic.toolIcons() });
   });

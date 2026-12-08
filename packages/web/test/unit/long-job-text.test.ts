@@ -1,23 +1,24 @@
+import type { LongJob } from '@opentruffle/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiRequestError } from '../../src/lib/api.ts';
+import { ApiRequestError, api } from '../../src/lib/api.ts';
 import {
   formatTokens,
-  type LongJob,
   longJobDetail,
   longJobEngineText,
   longJobHeading,
   longJobOpen,
   longJobStatusText,
-  longJobsApi,
-} from '../../src/lib/long-jobs.ts';
+} from '../../src/lib/long-job-text.ts';
 import { isVisibleNode } from '../../src/views/convo/grouping.ts';
 import { node } from './helpers.ts';
 
 const job = (p: Partial<LongJob> = {}): LongJob => ({
   id: 'J1',
   thread_id: 0,
+  run_id: null,
   title: 'Where does the novel take place?',
   instruction: 'Where does the novel take place?',
+  sources: { attachment_ids: ['a'.repeat(64)], history: null },
   status: 'done',
   mode: 'long',
   input_tokens: 312_408,
@@ -65,7 +66,7 @@ describe('long-context jobs (§1.4 L4)', () => {
     expect(longJobEngineText({ ...engine, active: true })).toMatch(/running a long job now/);
   });
 
-  it('lists and cancels jobs over the API, surfacing its errors', async () => {
+  it('lists and cancels jobs over the typed client, surfacing its errors', async () => {
     const calls: { url: string; method: string }[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
       calls.push({ url, method: init.method ?? 'GET' });
@@ -77,10 +78,10 @@ describe('long-context jobs (§1.4 L4)', () => {
       }
       return new Response(JSON.stringify({ jobs: [job()], engine }), { status: 200 });
     });
-    const list = await longJobsApi.list();
+    const list = await api.call('GET /long-jobs', { query: { limit: 10 } });
     expect(list.jobs[0]?.id).toBe('J1');
     expect(calls[0]).toEqual({ url: '/api/long-jobs?limit=10', method: 'GET' });
-    const err = await longJobsApi.cancel('J1').catch((e: unknown) => e);
+    const err = await api.call('POST /long-jobs/:id/cancel', { params: { id: 'J1' } }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiRequestError);
     expect(err).toMatchObject({ status: 409, code: 'conflict', message: 'long job J1 already ended (done)' });
     expect(calls[1]).toEqual({ url: '/api/long-jobs/J1/cancel', method: 'POST' });

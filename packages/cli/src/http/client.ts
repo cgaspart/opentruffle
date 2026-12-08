@@ -143,33 +143,6 @@ export class ApiClient {
     return parsed.data as RouteResponse<K>;
   }
 
-  /**
-   * A JSON route core serves beside the shared table (`/api` + `path`, see extras.ts), validated
-   * with `schema`. A non-2xx answer throws ApiCallError (404 from an older core included).
-   */
-  async extra<T>(
-    route: { method: string; path: string },
-    schema: z.ZodType<T>,
-    o: { json?: unknown; timeoutMs?: number } = {},
-  ): Promise<T> {
-    const what = `${route.method} ${route.path}`;
-    const res = await this.raw(route.method, `${API_PREFIX}${route.path}`, {
-      ...(o.json !== undefined ? { json: o.json } : {}),
-      ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}),
-    });
-    if (res.status < 200 || res.status >= 300) throw apiError(res, what);
-    let json: unknown;
-    try {
-      json = JSON.parse(res.body.toString('utf8'));
-    } catch {
-      throw new CliError(`${what}: ${this.origin} did not answer with JSON (HTTP ${res.status})`);
-    }
-    const parsed = schema.safeParse(json);
-    if (!parsed.success)
-      throw new CliError(`${what}: unexpected response shape from ${this.origin}:\n${z.prettifyError(parsed.error)}`);
-    return parsed.data;
-  }
-
   /** A request outside the route table (e.g. `/v1/*`, `/mcp`), returning the raw body. */
   async raw(
     method: string,

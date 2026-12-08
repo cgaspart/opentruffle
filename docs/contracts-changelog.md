@@ -165,3 +165,112 @@ role `event`. `ApprovalNodeData` gains optional `state`, `tool`, `tool_call_id`,
 - **App-token validator**: routes with `auth: 'app_token'` are still checked by the apps package,
   not by a shared validator. Only apps mints and checks these tokens, so a shared validator
   would just move apps' code into shared.
+
+## Wave 6 (contracts-2)
+
+The extras wave 6 kept beside the contract (package-local route lists, `api.extra()` in the web
+and CLI clients, local schemas and casts) are now in `@opentruffle/shared`. Producers and
+consumers use the shared definitions; the workarounds are gone (`packages/web/src/lib/extra-api.ts`,
+`packages/web/src/lib/extras.ts`, `packages/cli/src/extras.ts`, `ApiClient.extra()` on both
+clients, the server's `PUBLIC_EXTRAS` and `SYSTEM_EXTRA_ROUTES`, apps' `APP_UPDATE_ROUTES` and
+`APPS_EXTRA_ROUTES`, map's `MOODBOARD_ROUTES`, web's `expectThread` cast).
+
+### Routes
+
+`RouteDef.owner` adds `sandbox` and `browser`.
+
+| Route | Owner | Replaces |
+|---|---|---|
+| `GET/POST /long-jobs`, `GET /long-jobs/:id`, `POST /long-jobs/:id/cancel` | agent | Agent-local schemas and `web/lib/long-jobs.ts` `longJobsApi` |
+| `GET /tools/icons` | agent | `api.extra` in ToolIcon |
+| `GET /sandbox/tools`, `GET/PATCH/DELETE /sandbox/tools/:name`, `GET /sandbox/skills` | sandbox | Sandbox-local zod bodies, `api.extra` in Settings → Tools |
+| `GET /browser/profiles`, `DELETE /browser/profiles/:profile`, `PUT/DELETE /browser/profiles/:profile/sites[/:site]` | browser | Browser-local types, `api.extra` in Settings → Browser |
+| `POST /apps/update`, `GET /apps/:id/update` | apps | `APP_UPDATE_ROUTES`, `ot apps update` raw fetch, web `update-app.ts` raw fetch |
+| `POST /system/updates/check`, `POST /system/updates/download`, `GET /system/storage` | server | `SYSTEM_EXTRA_ROUTES`, CLI/web `extras` |
+| `GET /apps/data`, `DELETE /apps/:id/data`, `DELETE /connections/:id/data` | apps | `APPS_EXTRA_ROUTES`, CLI/web `extras` |
+| `POST/GET /map/moodboards`, `GET/DELETE /map/moodboards/:id` | map | `MOODBOARD_ROUTES`, web `moodboardCall` |
+| `GET /oauth/client-metadata.json` (auth `none`) | apps | Server `PUBLIC_EXTRAS` |
+| `POST /threads/:id/interrupt` | agent | Was built by `threadAction('interrupt')` and typed `Ok \| {thread}` |
+
+`threadAction()` now covers hide, restore and read only and types them `{thread}` (that is what
+the agent always returned); `POST /threads/:id/read` has its body `{node_id?}` in the table.
+
+### Schemas that stripped fields
+
+- `Thread.has_unread` and `Thread.thread_kind` (`'NODE'`, `THREAD_KIND_NODE`), both optional.
+  The agent's `ThreadJson` is `Thread` with both required.
+- `UpdateInfo` gains `downloading`, `downloading_version`, `download_error`, `can_download` and
+  `apply_after_download` (optional). The server's `UpdateStatus` is `UpdateInfo` with them required;
+  the web `UpdateStatus` schema is gone.
+- `MapItem.mime` (optional, nullable): the attachment's media type. Map selects it from
+  `attachments`; the web plays a video from it and keeps the `HEAD` probe for older boxes.
+
+### New contracts
+
+- **User actions** (`convo.ts`): `USER_ACTION_KEY`, `UserActionType` (setup, oauth),
+  `UserActionRequest`, `UserActionState`, `UserActionData`, `userActionRequestOf()`, and
+  `ActionNodeData.user_action`. A setup or sign-in prompt is an `action` node carrying
+  `user_action` with `pending_user_response` set. Apps builds the request; the agent stores and
+  settles it (`user-actions.ts` re-exports the shared schemas); the web reads it with the shared
+  schema (unknown states read as pending).
+- **Ports** (`interfaces.ts`): `UserActionsPort` (installEnded, needsSignIn, signedIn, removed),
+  `AgentModule.userActions`, `AppsDeps.convo`, and `AgentApi.updateNode(id, NodePatch)` (with
+  `mergeData`) so modules can patch a node they appended. Every fake agent implements it.
+- **Long jobs** (`long-jobs.ts`): `LongJob`, `LongJobCreate`, `LongJobStatus`, `LongJobMode`,
+  `LongJobSources`, `LongContextState`, `LongJobsQuery`, `LongJobList`, `LongJobResponse`,
+  `LONG_JOB_ACTIVE`, `longJobOpen()`. `CONTEXT_PURPOSES` lists `long_job`, and
+  `ContextItemNodeData` gains `long_job_id`, `title`, `status`, `mode` and `input_tokens`.
+- **System status**: `SystemStatus.long_context` (`LongContextState`), from
+  `agent.longJobs.engineState()`; absent when the agent reports nothing. `StorageStatus` and
+  `StorageLevel` move from the server.
+- **Events**: `app.updated` `{app_id, from_version, version}` (redeploy), `app.reconnected`
+  `{app_id, connection_id}` (a connection that needed sign-in works again, or a reconnect of a
+  working one finished), `app.install_ended` `{session_id, app_id, connection_id, status:
+  error|cancelled, error}` (a session ended unfinished, including expiry). Apps emits them
+  through `reportInstallEnded`/`reportReconnected`; the web refreshes Settings → Apps and tool
+  icons on them.
+- **Catalog provenance**: `App.unofficial`, `CatalogEntry.unofficial`, `UNOFFICIAL_CATEGORY` and
+  `hasUnofficialCategory()`. The signed index may set `CatalogEntry.unofficial`; otherwise apps
+  derives it from the categories. An app installed or redeployed from the catalog records the
+  catalog's flag (`app_runtime.install_config.unofficial`) and `App.unofficial` reports it, so the
+  badge does not change on install; other apps use the manifest categories. The web reads the
+  flag and falls back to the category for older boxes.
+- **Map item types**: `MapItemType` adds `moodboard`, `table` and `video`
+  (`ATTACHMENT_MAP_ITEM_TYPES` lists the types backed by an attachment). Map writes them, and
+  migration `0502_item_types.sql` retypes rows stored by earlier builds (`mb:` ids, video
+  attachments by mime, Markdown-table previews). The moodboard schemas (`Moodboard`,
+  `MoodboardCreate`, `MoodboardCreated`, `MoodboardResponse`, `MoodboardsQuery`, `MoodboardList`,
+  `MOODBOARD_MIN_IMAGES`/`MAX_IMAGES`) move from map; the `moodboard_create` tool uses
+  `MoodboardCreate`.
+- **Feeds** (`apps.ts`): `FEEDS_RECENT_TOOL`, `FEEDS_LIST_TOOL`, `FeedsRecentArgs`,
+  `FeedItemRecord`, `FeedStatus`, `FeedsRecentResult`. Connectors' built-in feeds app and
+  proactive's feed reader use them.
+- **Meeting link** (`system.ts`): `MEETING_START_PATH`, `MEETING_START_PARAMS`,
+  `meetingStartHref()` and `parseMeetingStart()`. Proactive's meeting-prep card builds the link
+  with it, and Home reads it with it.
+- **Config**: `server.oauth_client_metadata` (`auto`, `on`, `off` or an https URL).
+  `OT_OAUTH_CLIENT_METADATA_URL` still wins over it.
+- **Sandbox and browser**: `UserToolDetail`, `UserToolPatch`, `SkillSource`, `SkillInfo`,
+  `ToolIcons`, `BROWSER_PROFILE_RE`, `SiteGrant`, `ProfileAccess`, `BrowserProfiles`,
+  `SiteGrantRequest`, `ProfileAccessResponse`.
+- **App updates and data**: `AppUpdateRequest`, `ManifestChange`, `AppUpdateResult`,
+  `AppUpdateInfo`, `DataSource`, `DataSources`, `PurgeResult`.
+
+### Behaviour changes
+
+- A redeploy (`POST /apps/update`) emits `app.updated` instead of `app.installed`. As a result, a
+  redeploy no longer settles sessionless setup prompts the way a real install does.
+- Rich map items are told apart by `item_type` only (the web no longer guesses from `mb:` ids,
+  file names or caption text). Boxes upgrade their stored rows with migration 0502. A web build
+  from before this change rejects the new item types, so web and core must ship together, as
+  they always do in one release.
+- The web's long-job text helpers moved to `lib/long-job-text.ts`; the jobs come from the typed client.
+
+### Still documented, not changed
+
+- `[updates] repo` (wave 5) is still not a config key; the release repository stays built in.
+- There is no `setup`/`oauth` `NodeKind`: prompts are `action` nodes with `user_action`, so
+  every client that renders action chips keeps working.
+- Feeds stay a built-in app with no setting of their own.
+- The supervisor has no long-context method; the state is reported through `SystemStatus`.
+- The trainer's CI lint covers `src` (`ruff check src`); the test files keep their own style.

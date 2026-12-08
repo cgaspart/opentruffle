@@ -1,4 +1,4 @@
-import { THREAD_IDS } from '@opentruffle/shared';
+import { FEEDS_RECENT_TOOL, THREAD_IDS } from '@opentruffle/shared';
 import type { ProactiveContext } from './context.js';
 import { readOnlyTools } from './tool-index.js';
 import { errorMessage, HOUR, isRecord, truncate } from './util.js';
@@ -8,16 +8,14 @@ import { errorMessage, HOUR, isRecord, truncate } from './util.js';
  *
  * The user's subscriptions live in the built-in "RSS & Atom feeds" app (connectors/src/feeds):
  * every connected, read-only `feeds_recent` tool in the tool index is called through
- * AgentApi.callTool (trigger 'proactive') for the window, and its result `data.items[]`
- * (`{feed_url, feed_title, id, title, url?, summary?, published?, author?}`) is read leniently, so a
- * third-party app exposing a tool with the same name works too. A different source can be
- * injected (ProactiveOptions.feeds).
- *
- * Contract gap: shared/apps.ts defines the calendar tool contract (CALENDAR_LIST_EVENTS_TOOL)
- * but nothing for feeds; FEEDS_RECENT_TOOL and the result shape mirror the connector's export.
+ * AgentApi.callTool (trigger 'proactive') for the window, and its result `data` (the shared
+ * FeedsRecentResult, `@opentruffle/shared` apps.ts) is read leniently entry by entry, so one
+ * malformed entry from a third-party app exposing a tool with the same name does not drop the
+ * rest. A different source can be injected (ProactiveOptions.feeds).
  */
 
-export const FEEDS_RECENT_TOOL = 'feeds_recent';
+export { FEEDS_RECENT_TOOL } from '@opentruffle/shared';
+
 const MAX_PER_FEED = 8;
 
 export interface FeedHeadline {

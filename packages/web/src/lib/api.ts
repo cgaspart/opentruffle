@@ -17,7 +17,9 @@ import { z } from 'zod';
  * Typed HTTP client derived from the shared route table (`@opentruffle/shared` api.ts). Every call
  * is addressed by its route key (`'POST /threads/:id/messages'`), so params, query, body and the
  * parsed response type all come from the contract. Responses are validated with the route's zod
- * schema, so contract drift surfaces as a clear error instead of a broken view.
+ * schema, so contract drift surfaces as a clear error instead of a broken view. Every route the
+ * box serves under `/api` is in that table (package routes such as `/long-jobs`, `/sandbox/*`,
+ * `/browser/profiles` and `/map/moodboards` included), so there is no second, untyped client.
  */
 
 export class ApiRequestError extends Error {
@@ -79,15 +81,6 @@ export interface ApiClient {
     key: K,
     o: { params: Defined<RouteParams<K>>; query: Defined<RouteQuery<K>>; body: Blob; signal?: AbortSignal },
   ): Promise<RouteResponse<K>>;
-  /**
-   * A JSON route the box serves beside the shared table (contract gaps, see lib/extras.ts),
-   * validated with `schema`. Errors are ApiRequestErrors like `call`'s.
-   */
-  extra<T>(
-    route: { method: string; path: string },
-    schema: z.ZodType<T>,
-    o?: { body?: unknown; signal?: AbortSignal },
-  ): Promise<T>;
   /** URL of an attachment (or its thumbnail) for `<img src>` / download links. */
   attachmentUrl(id: string, variant?: 'full' | 'thumb'): string;
   url(path: string): string;
@@ -258,39 +251,9 @@ export function createApiClient(o: ApiClientOptions = {}): ApiClient {
     return parseWith(route.response, await res.json(), key);
   }
 
-  async function extra<T>(
-    route: { method: string; path: string },
-    schema: z.ZodType<T>,
-    eo: { body?: unknown; signal?: AbortSignal } = {},
-  ): Promise<T> {
-    const key = `${route.method} ${route.path}`;
-    const init: RequestInit = {
-      method: route.method,
-      credentials: 'same-origin',
-      headers: { accept: 'application/json' },
-      signal: eo.signal,
-    };
-    if (eo.body !== undefined) {
-      init.body = JSON.stringify(eo.body);
-      init.headers = { ...init.headers, 'content-type': 'application/json' };
-    }
-    let res: Response;
-    try {
-      res = await doFetch(url(route.path), init);
-    } catch (e) {
-      if ((e as Error)?.name === 'AbortError') throw e;
-      throw new ApiRequestError(0, 'network', 'Could not reach your box. Check the connection and try again.');
-    }
-    if (res.status === 401) o.onUnauthorized?.(key);
-    if (!res.ok) throw await errorFrom(res);
-    const text = await res.text();
-    return parseWith(schema, text ? JSON.parse(text) : null, key) as T;
-  }
-
   return {
     call: call as ApiClient['call'],
     binary: binary as ApiClient['binary'],
-    extra,
     upload,
     transcribe,
     attachmentUrl: (id, variant = 'full') =>
@@ -311,6 +274,16 @@ export function onUnauthorized(fn: UnauthorizedListener): () => void {
 /** Notify listeners of a 401 from an auxiliary channel (e.g. the SSE stream). */
 export function notifyUnauthorized(key: string): void {
   for (const fn of [...unauthorizedListeners]) fn(key);
+}
+
+/**
+ * The noVNC sign-in page of a browser profile (`GET /browser/vnc`, opened in a new tab rather
+ * than fetched), optionally opening `url` there (same origin).
+ */
+export function browserSignInUrl(profile: string, url?: string, baseUrl = ''): string {
+  const q = new URLSearchParams({ profile });
+  if (url) q.set('url', url);
+  return `${baseUrl}${API_PREFIX}${routes['GET /browser/vnc'].path}?${q.toString()}`;
 }
 
 /** The app-wide client (same origin). */

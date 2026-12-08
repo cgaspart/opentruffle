@@ -1,7 +1,6 @@
-import { RemoteStatus, UpdateInfo } from '@opentruffle/shared';
+import { RemoteStatus, StorageStatus, UpdateInfo } from '@opentruffle/shared';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { type ApiClient, createApiClient } from '../../src/lib/api.ts';
-import { DataSources, EXTRA, PurgeResult, StorageStatus, UpdateStatus } from '../../src/lib/extras.ts';
 import { itemsLabel } from '../../src/views/settings/apps/AppsSection.tsx';
 import { latencyRows, TRIGGER_LABEL } from '../../src/views/settings/system/DevicePanels.tsx';
 import { lastUpdateLine, updatesPollInterval } from '../../src/views/settings/system/SystemSection.tsx';
@@ -10,12 +9,12 @@ import { FAKE_CA_SHA256, type SettingsBackend, startSettingsBackend } from './fa
 
 /**
  * §1.7 in the PWA: the pure helpers behind Settings → System (updates, task speed) and Apps
- * (data left by removed sources), and the fake's server extras against the client and schemas
+ * (data left by removed sources), and the fake's §1.7 routes against the typed client and schemas
  * the views use.
  */
 
 describe('updates helpers', () => {
-  const base: UpdateStatus = {
+  const base: UpdateInfo = {
     current: '0.1.0',
     latest: '0.2.0',
     available: true,
@@ -91,7 +90,7 @@ describe('itemsLabel', () => {
   });
 });
 
-describe('the Settings fake: §1.7 extras', () => {
+describe('the Settings fake: §1.7 routes', () => {
   let fake: SettingsBackend;
   let cookie = '';
   let api: ApiClient;
@@ -118,30 +117,33 @@ describe('the Settings fake: §1.7 extras', () => {
   });
 
   it('serves update states that parse as UpdateInfo and as the extended status', async () => {
-    const u = await api.extra(EXTRA.updates, UpdateStatus);
+    const u = await api.call('GET /system/updates');
     expect(UpdateInfo.safeParse(u).success).toBe(true);
     expect(u).toMatchObject({ available: true, downloaded: false, downloading: false, can_download: true });
-    const checked = await api.extra(EXTRA.updatesCheck, UpdateStatus);
+    const checked = await api.call('POST /system/updates/check');
     expect(checked.checked_at).toBeGreaterThan(u.checked_at ?? 0);
 
-    const started = await api.extra(EXTRA.updatesApply, UpdateStatus);
+    const started = await api.call('POST /system/updates/apply');
     expect(started).toMatchObject({ downloading: true, apply_after_download: true });
     let now = started;
-    for (let i = 0; i < 5 && now.downloading; i++) now = await api.extra(EXTRA.updates, UpdateStatus);
+    for (let i = 0; i < 5 && now.downloading; i++) now = await api.call('GET /system/updates');
     expect(now).toMatchObject({ downloading: false, downloaded: true });
-    // The contract route still answers UpdateInfo.
-    expect((await api.call('GET /system/updates')).downloaded).toBe(true);
   });
 
   it('serves storage, data sources and deleting a source', async () => {
-    expect(StorageStatus.parse(await api.extra(EXTRA.storage, StorageStatus)).level).toBe('ok');
-    const { sources } = await api.extra(EXTRA.dataSources, DataSources);
+    expect(StorageStatus.parse(await api.call('GET /system/storage')).level).toBe('ok');
+    const { sources } = await api.call('GET /apps/data');
     expect(sources.find((x) => x.connection_id === 'con_gmail_old')).toMatchObject({ status: 'removed', items: 52 });
     await api.call('DELETE /connections/:id', { params: { id: 'con_cal' }, query: {} });
-    const after = (await api.extra(EXTRA.dataSources, DataSources)).sources;
+    const after = (await api.call('GET /apps/data')).sources;
     expect(after.find((x) => x.connection_id === 'con_cal')).toMatchObject({ status: 'removed', items: 34 });
-    expect(await api.extra(EXTRA.connectionData('con_cal'), PurgeResult)).toEqual({ ok: true, deleted: 34 });
-    await expect(api.extra(EXTRA.connectionData('con_cal'), PurgeResult)).rejects.toMatchObject({ status: 404 });
+    expect(await api.call('DELETE /connections/:id/data', { params: { id: 'con_cal' } })).toEqual({
+      ok: true,
+      deleted: 34,
+    });
+    await expect(api.call('DELETE /connections/:id/data', { params: { id: 'con_cal' } })).rejects.toMatchObject({
+      status: 404,
+    });
   });
 
   it('reports the LAN address and CA fingerprint, and serves the CA with it', async () => {

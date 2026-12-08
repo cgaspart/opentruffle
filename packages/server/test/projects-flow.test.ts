@@ -177,7 +177,7 @@ describe('integration: projects, mood boards and videos (M8)', { timeout: 90_000
       `/api/map/items?ids=${encodeURIComponent(board.item_id)}`,
     );
     expect(items.body.items).toEqual([
-      expect.objectContaining({ id: board.item_id, item_type: 'image', title: 'Fall campaign mood board' }),
+      expect.objectContaining({ id: board.item_id, item_type: 'moodboard', title: 'Fall campaign mood board' }),
     ]);
   });
 
@@ -224,12 +224,11 @@ describe('integration: projects, mood boards and videos (M8)', { timeout: 90_000
     expect(transcribed.length).toBeGreaterThan(0);
 
     await b.ot.core.map.rebuildNow({ full: true });
-    const found = await c.req<{ items: { id: string; item_type: string; title: string; thumb_id: string | null }[] }>(
-      'GET',
-      `/api/map/search?q=${encodeURIComponent('that windy lighthouse clip')}`,
-    );
+    const found = await c.req<{
+      items: { id: string; item_type: string; title: string; thumb_id: string | null; mime?: string | null }[];
+    }>('GET', `/api/map/search?q=${encodeURIComponent('that windy lighthouse clip')}`);
     const hit = found.body.items.find((i) => i.id === `att:${video!.id}`);
-    expect(hit).toMatchObject({ item_type: 'attachment' });
+    expect(hit).toMatchObject({ item_type: 'video', mime: expect.stringMatching(/^video\//) });
     expect(hit!.thumb_id).toMatch(/^[a-f0-9]{64}$/);
     // The poster frame is the video's thumbnail and plays back in ranges.
     const range = await fetch(`${b.url}/api/attachments/${video!.id}`, {
@@ -237,7 +236,7 @@ describe('integration: projects, mood boards and videos (M8)', { timeout: 90_000
     });
     expect(range.status).toBe(206);
     expect(await range.text()).toBe('fake');
-    // The Map peek learns the media type with a HEAD before showing a player.
+    // The item says its media type; a HEAD tells the peek too (a box without `MapItem.mime`).
     const head = await fetch(`${b.url}/api/attachments/${video!.id}`, { method: 'HEAD', headers: c.headers() });
     expect(head.status).toBe(200);
     expect(head.headers.get('content-type')).toMatch(/^video\/mp4/);

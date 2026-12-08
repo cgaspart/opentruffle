@@ -7,10 +7,10 @@
  * of its chunk vectors (`chunks` + `chunks_vec`, written by memory's indexer); items whose chunks
  * are not embedded yet fall back to embedding their title and preview directly.
  *
- * Rich items within the shared `MapItemType` set: a table-shaped document's preview is a small
- * Markdown table (`tables.ts`); a mood board is an `image` item whose id starts with `mb:` and
- * whose `item_id` is the board id (`GET /map/moodboards/:id` has its images); a video is an
- * `attachment` item whose thumbnail is a keyframe.
+ * Rich items have their own `MapItemType`: a `table` is a table-shaped document whose preview is
+ * a small Markdown table (`tables.ts`); a `moodboard` item (`mb:<board id>`) has the board id as
+ * its `item_id` (`GET /map/moodboards/:id` has its images); a `video`'s thumbnail is a keyframe.
+ * Items backed by an attachment carry its `mime` (read from `attachments` by the repo).
  *
  * Item ids are derived from the source (`att:<sha256>`, `mem:<id>`, `ctx:<hash>` ...) so an item
  * keeps its id, coordinates and cluster across rebuilds.
@@ -401,7 +401,7 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
     const preview = table ?? a.caption ?? text ?? context?.text ?? null;
     push({
       id: `att:${safeId(a.id)}`,
-      item_type: isImage ? 'image' : isDoc ? 'document' : 'attachment',
+      item_type: isImage ? 'image' : isVideo ? 'video' : table ? 'table' : isDoc ? 'document' : 'attachment',
       item_id: a.id,
       title: truncate(title, 120),
       preview: preview === null ? null : table ? table : truncate(preview, 280),
@@ -650,7 +650,7 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
       }));
       push({
         id: `mb:${safeId(b.id)}`,
-        item_type: 'image',
+        item_type: 'moodboard',
         item_id: b.id,
         title: truncate(b.title, 120),
         preview: moodboardPreview(images.length, b.query),

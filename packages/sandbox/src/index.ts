@@ -364,7 +364,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
   return module;
 }) satisfies CreateSandbox;
 
-/** Routes for managing self-authored tools and listing skills (outside the shared API contract). */
+/** Routes for managing self-authored tools and listing skills (`/sandbox/*` in the shared route table). */
 export function http(deps: SandboxModuleDeps): Hono {
   return createSandboxHttp(createSandbox(deps));
 }

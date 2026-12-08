@@ -6,9 +6,12 @@ import {
   type ApiError,
   type App,
   type AppBundleUploaded,
+  type AppUpdateInfo,
+  type AppUpdateResult,
   type CatalogEntry,
   type Connection,
   type ConnectionUpdate,
+  type DataSource,
   type GlobalPermissionSetting,
   type InstallRequest,
   type InstallSession,
@@ -24,7 +27,6 @@ import { appSettingsPath } from './background.js';
 import { BundleError } from './bundle-upload.js';
 import { InstallError } from './installer.js';
 import { ManifestError } from './manifest.js';
-import { type AppUpdateInfo, AppUpdateRequest, type AppUpdateResult } from './redeploy.js';
 
 // ---------------------------------------------------------------------------
 // Routes owned by apps (§3.4 Apps; schemas in shared/api.ts). Mounted by the server under
@@ -62,47 +64,15 @@ export interface AppsHttpDeps {
   /** OAuth client ID metadata document (served when the box is publicly reachable). */
   clientMetadata(): Record<string, unknown> | null;
   /** `POST /apps/update`: redeploy an installed app in place (absent: 501). */
-  update?(req: AppUpdateRequest): Promise<AppUpdateResult>;
+  update?(req: z.infer<(typeof routes)['POST /apps/update']['body']>): Promise<AppUpdateResult>;
   /** `GET /apps/:id/update`: whether it can be redeployed, and from where by default. */
   updateInfo?(appId: string): AppUpdateInfo | undefined;
   /** How long install routes wait for quick steps before answering (default 1500 ms). */
   waitMs?: number;
 }
 
-/**
- * Package routes outside the shared route table (contract gap; see redeploy.ts). Paths are
- * relative to `/api`, like the table's.
- */
-export const APP_UPDATE_ROUTES = {
-  update: { method: 'POST', path: '/apps/update' },
-  info: { method: 'GET', path: '/apps/:id/update' },
-} as const;
-
-/**
- * One source of context items (O10, "Delete data from this connection"): an app connection, or
- * an app's items without one, with what it contributed. `removed` sources are what is left of
- * an app or connection removed without deleting its data. Contract gap: no shared schema or
- * route covers this, so the routes are apps extras (session auth, like every `/api` extra).
- */
-export interface DataSource {
-  app_id: string;
-  /** Null when the app is no longer installed. */
-  app_name: string | null;
-  connection_id: string | null;
-  /** The connection's label; null when removed or for app-level items. */
-  label: string | null;
-  items: number;
-  first_at: number | null;
-  last_at: number | null;
-  status: 'connected' | 'removed';
-}
-
-/** Apps extras beside the contract's routes (see DataSource). */
-export const APPS_EXTRA_ROUTES = {
-  dataSources: { method: 'GET', path: '/apps/data' },
-  connectionData: { method: 'DELETE', path: '/connections/:id/data' },
-  appData: { method: 'DELETE', path: '/apps/:id/data' },
-} as const;
+/** One source of context items (O10); the shared DataSource (`GET /apps/data`). */
+export type { DataSource } from '@opentruffle/shared';
 
 const apiError = (code: string, message: string, details?: unknown): ApiError => ({
   error: { code, message, ...(details !== undefined ? { details } : {}) },
@@ -486,12 +456,12 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
   );
 
   // Registered before `/apps/:id/…` patterns, like the table's literal paths.
-  app.post(APP_UPDATE_ROUTES.update.path, (c) =>
+  app.post(R['POST /apps/update'].path, (c) =>
     guard(async () => {
       if (!d.update) return fail(501, 'not_supported', 'redeploying apps is not available here');
       const raw = await readJson(c);
       if (!raw.ok) return raw.res;
-      const body = AppUpdateRequest.safeParse(raw.value);
+      const body = R['POST /apps/update'].body.safeParse(raw.value);
       if (!body.success) return fail(400, 'validation_error', 'invalid update request', body.error.issues);
       try {
         return c.json(await d.update(body.data), 200);
@@ -502,7 +472,7 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
     }),
   );
 
-  app.get(APP_UPDATE_ROUTES.info.path, (c) => {
+  app.get(R['GET /apps/:id/update'].path, (c) => {
     if (!d.updateInfo) return fail(501, 'not_supported', 'redeploying apps is not available here');
     const info = d.updateInfo(c.req.param('id'));
     return info ? c.json(info, 200) : fail(404, 'not_found', 'app not installed');
@@ -553,7 +523,7 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
   });
 
   // ---- "Delete data from this connection" (O10): separate from removing it -------------------
-  app.get(APPS_EXTRA_ROUTES.dataSources.path, (c) =>
+  app.get(R['GET /apps/data'].path, (c) =>
     d.dataSources
       ? c.json({ sources: d.dataSources() }, 200)
       : fail(501, 'not_supported', 'data sources are not available here'),
@@ -573,8 +543,8 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
       return fail(500, 'purge_failed', `could not delete the data: ${(err as Error).message}`);
     }
   };
-  app.delete(APPS_EXTRA_ROUTES.connectionData.path, (c) => purge({ connectionId: c.req.param('id') }, 'connection'));
-  app.delete(APPS_EXTRA_ROUTES.appData.path, (c) => purge({ appId: c.req.param('id') }, 'app'));
+  app.delete(R['DELETE /connections/:id/data'].path, (c) => purge({ connectionId: c.req.param('id') }, 'connection'));
+  app.delete(R['DELETE /apps/:id/data'].path, (c) => purge({ appId: c.req.param('id') }, 'app'));
 
   const oauthHeaders = { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' };
   app.get(R['GET /oauth/callback'].path, async (c) => {
@@ -588,7 +558,7 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
     );
   });
 
-  app.get('/oauth/client-metadata.json', (c) => {
+  app.get(R['GET /oauth/client-metadata.json'].path, (c) => {
     const doc = d.clientMetadata();
     return doc ? c.json(doc, 200) : fail(404, 'not_found', 'client metadata is not published on this box');
   });

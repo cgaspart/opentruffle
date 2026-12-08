@@ -1,16 +1,16 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import {
+import type {
   App,
-  type AppManifestParsed,
-  type AppSource,
-  type Connection,
+  AppManifestParsed,
+  AppSource,
+  Connection,
   InstallRequest,
-  type InstallStepParsed,
+  InstallStepParsed,
+  ManifestChange,
 } from '@opentruffle/shared';
 import { stringify as toYaml } from 'yaml';
-import { z } from 'zod';
 import { backgroundSchedule, scheduleConnection, unscheduleConnection } from './background.js';
 import type { AppRuntimeRow, AppsRuntime, RunnerKind } from './connections.js';
 import type { ManifestExtensions } from './manifest.js';
@@ -23,53 +23,16 @@ import { discoverTools } from './tools.js';
 // The installer resolves and builds the new source; this module compares the manifests, decides
 // whether the update can be applied without asking the user anything, and swaps it in.
 //
-// Contract gap: the request and response below are not in @opentruffle/shared's route table;
-// they are served as package routes (`POST /api/apps/update`, `GET /api/apps/:id/update`).
+// Contract: @opentruffle/shared apps.ts (AppUpdateRequest, AppUpdateResult, AppUpdateInfo), served
+// as `POST /apps/update` and `GET /apps/:id/update`. A redeploy emits `app.updated`.
 // ---------------------------------------------------------------------------
 
-export const AppUpdateRequest = z.object({
-  /** The new version: same forms as an install source. Default: where the app was installed from. */
-  source: z.string().min(1).optional(),
-  kind: InstallRequest.shape.kind,
-  /** The installed app this must update (required without `source`; checked against the new manifest). */
-  app_id: z.string().min(1).optional(),
-  /** Resolve the source and report the changes without building or changing anything. */
-  dry_run: z.boolean().optional(),
-});
-export type AppUpdateRequest = z.infer<typeof AppUpdateRequest>;
-
-export const ManifestChange = z.object({ field: z.string(), from: z.unknown(), to: z.unknown() });
-export type ManifestChange = z.infer<typeof ManifestChange>;
-
-export const AppUpdateResult = z.object({
-  app_id: z.string(),
-  dry_run: z.boolean(),
-  applied: z.boolean(),
-  from_version: z.string(),
-  to_version: z.string(),
-  /** The source the new version came from (an upload is reported as `upload:<sha256>`). */
-  source: z.string(),
-  changes: z.array(ManifestChange),
-  /** Why the update cannot be applied in place (empty when it can). */
-  blockers: z.array(z.string()),
-  connections: z.number().int(),
-  /** Tools indexed after the update (absent on a dry run). */
-  tools: z.number().int().optional(),
-  app: App.optional(),
-});
-export type AppUpdateResult = z.infer<typeof AppUpdateResult>;
-
-export const AppUpdateInfo = z.object({
-  app_id: z.string(),
-  updatable: z.boolean(),
-  /** Why it cannot be redeployed in place, when it cannot. */
-  reason: z.string().nullable(),
-  /** The source a redeploy uses by default (null: give one). */
-  source: z.string().nullable(),
-  kind: InstallRequest.shape.kind.nullable(),
-  runner: z.string().nullable(),
-});
-export type AppUpdateInfo = z.infer<typeof AppUpdateInfo>;
+export {
+  AppUpdateInfo,
+  AppUpdateRequest,
+  AppUpdateResult,
+  ManifestChange,
+} from '@opentruffle/shared';
 
 /** A built (or pulled) new version, as the installer resolved it. */
 export interface UpdateTarget {
@@ -84,6 +47,8 @@ export interface UpdateTarget {
   /** A git or upload checkout waiting in `<apps>/.checkout/`, moved to `<apps>/<id>/src`. */
   staging?: string;
   updateStrategy?: 'catalog' | 'oci' | 'none';
+  /** The catalog entry's `unofficial` flag (catalog sources only); other sources fall back to the manifest. */
+  unofficial?: boolean;
 }
 
 /** Why an installed app cannot be redeployed at all (null: it can). */
@@ -351,6 +316,7 @@ export async function applyUpdate(
           ...(target.ext.foregroundCommand ? { foreground_command: target.ext.foregroundCommand } : {}),
           explicit_permission: target.ext.explicitPermission,
           ...(target.updateStrategy ? { update_strategy: target.updateStrategy } : {}),
+          ...(target.unofficial !== undefined ? { unofficial: target.unofficial } : {}),
         },
         ...(target.imageDigest ? { latest_digest: target.imageDigest } : {}),
       });
@@ -424,7 +390,7 @@ export async function applyUpdate(
     source: target.sourceRef,
     image: target.imageRef ?? null,
   });
-  rt.deps.bus.emit('app.installed', { app_id: appId, version: next.version, connection_id: null });
+  rt.deps.bus.emit('app.updated', { app_id: appId, from_version: app.version, version: next.version });
   log.info('app redeployed', { app: appId, from: app.version, to: next.version });
   const updated = rt.repo.apps().find((a) => a.id === appId) ?? rt.repo.app(appId)!;
   return { app: updated, tools, connections: conns.length };

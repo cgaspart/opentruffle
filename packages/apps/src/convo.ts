@@ -1,45 +1,27 @@
-import type { Connection, InstallSession, Logger } from '@opentruffle/shared';
+import type {
+  Connection,
+  EventBus,
+  InstallSession,
+  Logger,
+  UserActionRequest,
+  UserActionsPort,
+} from '@opentruffle/shared';
 
 // ---------------------------------------------------------------------------
 // Inline setup and sign-in prompts in Convo (§1.2 C5, A5, A7, C17).
 //
-// Contract gap: neither ToolResult nor AppsDeps can express "the user has to do something in the
-// conversation". Apps asks for it by returning `data.user_action` from a tool (the agent turns the
-// call's action chip into a node with `pending_user_response`), and reports how install sessions
-// end, connections that need a new sign-in, and removals through AppsConvoPort, which the
-// composition root wires to the agent's UserActions. The request shape below is the agent's
-// `UserActionRequest` (packages/agent/src/user-actions.ts), which validates it.
+// Contract: @opentruffle/shared (convo.ts USER_ACTION_KEY / UserActionRequest, interfaces.ts
+// UserActionsPort). Apps asks for a prompt by returning `data.user_action` from a tool (the agent
+// turns the call's action chip into a node with `pending_user_response`), and reports how install
+// sessions end, connections that need a new sign-in, and removals through AppsDeps.convo (the
+// agent's UserActions, wired by the composition root). Clients learn the same outcomes from the
+// `app.install_ended` and `app.reconnected` events.
 // ---------------------------------------------------------------------------
 
-/** Key on a tool result's `data`. */
-export const USER_ACTION_KEY = 'user_action';
+export { USER_ACTION_KEY, type UserActionRequest } from '@opentruffle/shared';
 
-export interface UserActionRequest {
-  type: 'setup' | 'oauth';
-  app_id: string;
-  app_name: string;
-  connection_id: string | null;
-  install_session_id: string | null;
-  prompt_type: string | null;
-  source?: string;
-  title: string;
-  detail?: string;
-}
-
-/** Where apps reports what the agent needs to keep Convo prompts current (AppsOptions.convo). */
-export interface AppsConvoPort {
-  /** An install session ended: done, error or cancelled. */
-  installEnded(s: Pick<InstallSession, 'id' | 'app_id' | 'connection_id' | 'status' | 'error'>): void;
-  /** A connection needs the user to sign in again (A5): tell them in Convo. */
-  needsSignIn(req: UserActionRequest): void;
-  /**
-   * A connection that needed a new sign-in works again without a reconnect (a call or background
-   * cycle that was already in flight succeeded): its sign-in prompts stop waiting.
-   */
-  signedIn(o: { appId: string; connectionId: string }): void;
-  /** A connection, or the whole app when `connectionId` is absent, was removed. */
-  removed(o: { appId: string; connectionId?: string | null }): void;
-}
+/** The port apps reports to (shared UserActionsPort). */
+export type AppsConvoPort = UserActionsPort;
 
 /** Install prompts that are a sign-in rather than a setup question. */
 const SIGN_IN_PROMPTS: ReadonlySet<string> = new Set(['oauth', 'device_code', 'browser_login']);
@@ -99,5 +81,41 @@ export function notifyConvo(
     fn(rt.convo);
   } catch (err) {
     rt.deps.log.warn('could not update the Convo prompts', { err: String(err) });
+  }
+}
+
+/**
+ * An install, add-connection or reconnect session ended without finishing (`error` or
+ * `cancelled`, expiry included): tell Convo's prompts and the clients (`app.install_ended`).
+ */
+export function reportInstallEnded(
+  rt: { convo?: AppsConvoPort | undefined; deps: { log: Logger; bus: EventBus } },
+  s: Pick<InstallSession, 'id' | 'app_id' | 'connection_id' | 'status' | 'error'>,
+): void {
+  notifyConvo(rt, (c) => c.installEnded(s));
+  if (s.status !== 'error' && s.status !== 'cancelled') return;
+  try {
+    rt.deps.bus.emit('app.install_ended', {
+      session_id: s.id,
+      app_id: s.app_id,
+      connection_id: s.connection_id,
+      status: s.status,
+      error: s.error,
+    });
+  } catch (err) {
+    rt.deps.log.warn('could not emit app.install_ended', { err: String(err) });
+  }
+}
+
+/** A connection that needed a new sign-in works again: Convo's prompts and `app.reconnected`. */
+export function reportReconnected(
+  rt: { convo?: AppsConvoPort | undefined; deps: { log: Logger; bus: EventBus } },
+  o: { appId: string; connectionId: string },
+): void {
+  notifyConvo(rt, (c) => c.signedIn(o));
+  try {
+    rt.deps.bus.emit('app.reconnected', { app_id: o.appId, connection_id: o.connectionId });
+  } catch (err) {
+    rt.deps.log.warn('could not emit app.reconnected', { err: String(err) });
   }
 }

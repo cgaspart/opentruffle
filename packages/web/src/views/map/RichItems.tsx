@@ -187,30 +187,44 @@ export function PlayBadge({ className }: { className?: string }) {
   );
 }
 
-/** The stored file's media type, from a HEAD request (the Map item does not carry it). */
-export function useAttachmentMedia(id: string | null) {
-  return useQuery({
+export type MediaKind = 'video' | 'audio';
+
+const SHA256 = /^[a-f0-9]{64}$/;
+/** Item types that can be a playable file (older boxes stored videos as attachments). */
+const PLAYABLE_TYPES: ReadonlySet<MapItem['item_type']> = new Set(['attachment', 'document', 'video']);
+
+export const mediaOfMime = (mime: string): MediaKind | null => {
+  const type = mime.split(';')[0]!.trim().toLowerCase();
+  return type.startsWith('video/') ? 'video' : type.startsWith('audio/') ? 'audio' : null;
+};
+
+/**
+ * Whether an item is a playable video or audio file: from its `mime` when the box sends it (shared
+ * `MapItem.mime`), else from a HEAD request on the stored file (a box that predates the field).
+ */
+export function useAttachmentMedia(item: Pick<MapItem, 'item_type' | 'item_id' | 'mime'>): MediaKind | null {
+  const id = PLAYABLE_TYPES.has(item.item_type) && SHA256.test(item.item_id) ? item.item_id : null;
+  const mime = item.mime ?? null;
+  const probe = useQuery({
     queryKey: ['map', 'media', id ?? ''],
     queryFn: async ({ signal }) => {
       const res = await fetch(api.attachmentUrl(id!), { method: 'HEAD', credentials: 'same-origin', signal });
-      if (!res.ok) return null;
-      const type = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
-      return type.startsWith('video/') ? 'video' : type.startsWith('audio/') ? 'audio' : null;
+      return res.ok ? mediaOfMime(res.headers.get('content-type') ?? '') : null;
     },
-    enabled: id !== null,
+    enabled: id !== null && mime === null,
     staleTime: Number.POSITIVE_INFINITY,
     retry: false,
   });
+  if (id === null) return null;
+  return mime !== null ? mediaOfMime(mime) : (probe.data ?? null);
 }
 
 /** Plays a video or audio attachment in the peek; null for anything else. */
 export function MediaPlayer({ item, className }: { item: MapItem; className?: string }) {
-  const isAttachment =
-    (item.item_type === 'attachment' || item.item_type === 'document') && /^[a-f0-9]{64}$/.test(item.item_id);
-  const media = useAttachmentMedia(isAttachment ? item.item_id : null);
-  if (!isAttachment || !media.data) return null;
+  const media = useAttachmentMedia(item);
+  if (!media) return null;
   const src = api.attachmentUrl(item.item_id);
-  if (media.data === 'audio') {
+  if (media === 'audio') {
     // biome-ignore lint/a11y/useMediaCaption: the user's own recordings have no caption track
     return <audio src={src} controls preload="metadata" className={cx('w-full', className)} data-testid="item-audio" />;
   }

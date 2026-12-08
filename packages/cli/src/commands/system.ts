@@ -1,20 +1,19 @@
 import {
   type AirgapVerify,
-  API_PREFIX,
   ApiKeyScope,
   EngineProfile,
   type EngineProfile as EngineProfileT,
   type RemoteStatus,
-  routes,
   SETTINGS_KEYS,
   type SettingsKey,
+  type StorageStatus,
   type SystemStatus,
+  type UpdateInfo,
 } from '@opentruffle/shared';
 import { bool, type Command, intOption, list, requirePositional, str } from '../command.js';
 import type { Ctx } from '../context.js';
 import { ApiCallError, CliError, EXIT, UsageError } from '../exit.js';
-import { EXTRA, StorageStatus, UpdateStatus } from '../extras.js';
-import { type ApiClient, apiError } from '../http/client.js';
+import type { ApiClient } from '../http/client.js';
 import { formatBytes, formatDuration, formatTime, rate, table } from '../output.js';
 import { localCaSha256, prettyFingerprint } from './auth.js';
 
@@ -179,8 +178,8 @@ export const statusCommand: Command = {
       return EXIT.ok;
     }
     const s = await client.call('GET /system/status');
-    // Device health: free disk space (a server extra; an older core has none).
-    const storage = await client.extra(EXTRA.storage, StorageStatus).catch(() => null);
+    // Device health: free disk space (an older core has no `GET /system/storage`).
+    const storage = await client.call('GET /system/storage').catch(() => null);
     if (ctx.json) ctx.printJson({ reachable: true, url: client.origin, status: s, storage, lan_ca_sha256: lanCa });
     else {
       printStatus(ctx, s, client.origin, storage);
@@ -393,7 +392,7 @@ export const resetCommand: Command = {
 };
 
 /** The update state for people: versions, download, the last update's outcome. */
-function printUpdate(ctx: Ctx, u: UpdateStatus): void {
+function printUpdate(ctx: Ctx, u: UpdateInfo): void {
   ctx.out(`current ${u.current}${u.latest ? `, latest ${u.latest}` : ''}${u.available ? ' (update available)' : ''}`);
   if (u.checked_at) ctx.out(`checked ${formatTime(u.checked_at)}`);
   if (u.downloading)
@@ -429,9 +428,9 @@ export const updateCommand: Command = {
         'Contacts GitHub Releases through core (never in air-gap mode). Use `ot update status` to read the last result without asking.',
       async run(ctx) {
         const client = ctx.client();
-        let u: UpdateStatus;
+        let u: UpdateInfo;
         try {
-          u = await client.extra(EXTRA.updatesCheck, UpdateStatus, { timeoutMs: 120_000 });
+          u = await client.call('POST /system/updates/check', { timeoutMs: 120_000 });
         } catch (err) {
           // An older core has no forced check: show what it knows.
           if (!(err instanceof ApiCallError && err.status === 404)) throw err;
@@ -447,7 +446,7 @@ export const updateCommand: Command = {
       summary: 'what the last check found, the download and the last update’s outcome',
       maxPositionals: 0,
       async run(ctx) {
-        const u = await ctx.client().extra({ method: 'GET', path: '/system/updates' }, UpdateStatus);
+        const u = await ctx.client().call('GET /system/updates');
         if (ctx.json) ctx.printJson(u);
         else printUpdate(ctx, u);
         return EXIT.ok;
@@ -458,7 +457,7 @@ export const updateCommand: Command = {
       summary: 'download and stage the latest release in the background',
       maxPositionals: 0,
       async run(ctx) {
-        const u = await ctx.client().extra(EXTRA.updatesDownload, UpdateStatus);
+        const u = await ctx.client().call('POST /system/updates/download');
         if (ctx.json) ctx.printJson(u);
         else
           ctx.out(
@@ -476,9 +475,7 @@ export const updateCommand: Command = {
       options: { yes: { type: 'boolean', short: 'y', description: 'do not ask for confirmation' } },
       async run(ctx, a) {
         if (!(await confirm(ctx, 'Apply the update now? Core restarts. [y/N] ', bool(a, 'yes')))) return EXIT.error;
-        const res = await ctx.client().raw('POST', `${API_PREFIX}${routes['POST /system/updates/apply'].path}`);
-        if (res.status < 200 || res.status >= 300) throw apiError(res, 'POST /system/updates/apply');
-        const u = UpdateStatus.parse(JSON.parse(res.body.toString('utf8')));
+        const u = await ctx.client().call('POST /system/updates/apply');
         if (ctx.json) ctx.printJson(u);
         else if (u.downloading)
           ctx.out(`downloading ${u.downloading_version ?? u.latest}; it installs when verified and core restarts`);

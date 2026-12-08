@@ -1,4 +1,4 @@
-import type { MessageNodeData, Node } from '@opentruffle/shared';
+import { ContextItemNodeData, type MessageNodeData, type Node } from '@opentruffle/shared';
 import {
   ArrowBendUpLeft,
   ArrowClockwise,
@@ -16,7 +16,7 @@ import { memo, useMemo, useState } from 'react';
 import { cx } from '../../components/ui/cx';
 import { Dots } from '../../components/ui/Spinner';
 import { liveContent, useCreateSideThread } from '../../lib/convo';
-import { formatTokens, longJobHeading } from '../../lib/long-jobs';
+import { formatTokens, longJobHeading } from '../../lib/long-job-text';
 import { closeOpenFence, renderMarkdown } from '../../lib/markdown';
 import { useStreamBuffer } from '../../lib/stores';
 import { formatClock, formatSeparator } from '../../lib/time';
@@ -259,7 +259,8 @@ export function EventRow({ node }: { node: Node }) {
 /** A long-context job's answer: Markdown, not clamped (it is the job's whole result). */
 function LongJobRow({ node }: { node: Node }) {
   const html = useMemo(() => renderMarkdown(node.content), [node.content]);
-  const d = (node.data ?? {}) as { status?: string; mode?: string; input_tokens?: number };
+  const parsed = ContextItemNodeData.safeParse(node.data ?? {});
+  const d: ContextItemNodeData = parsed.success ? parsed.data : {};
   const failed = d.status === 'failed';
   return (
     <article
@@ -269,7 +270,7 @@ function LongJobRow({ node }: { node: Node }) {
     >
       <header className="flex items-center gap-1.5 text-[13px] font-medium text-ink-2">
         <BookOpenText size={15} weight="duotone" aria-hidden />
-        <span className={cx(failed ? 'text-stop' : 'text-ink')}>{longJobHeading(node.data)}</span>
+        <span className={cx(failed ? 'text-stop' : 'text-ink')}>{longJobHeading(d)}</span>
         {!failed && typeof d.input_tokens === 'number' ? (
           <span className="font-normal text-ink-3">
             · {formatTokens(d.input_tokens)}

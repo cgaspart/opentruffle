@@ -32,7 +32,14 @@ import {
   type SettingsRepo,
   type ToolCtx,
 } from '@opentruffle/shared';
-import { type AppsModule, type AppsOptions, appsMigrationSource, createApps, staticKeySource } from '../src/index.js';
+import {
+  type AppsModule,
+  type AppsModuleDeps,
+  type AppsOptions,
+  appsMigrationSource,
+  createApps,
+  staticKeySource,
+} from '../src/index.js';
 
 export const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 export const TEMPLATE_DIR = join(REPO_ROOT, 'templates/app-python');
@@ -235,7 +242,7 @@ export const offlineFetch: typeof fetch = async (input, init) => {
 };
 
 /** createApps with a static vault key, no Podman and an offline fetch unless overridden. */
-export function apps(h: Harness, o: AppsOptions = {}): AppsModule {
+export function apps(h: Harness, o: AppsOptions & Pick<AppsModuleDeps, 'convo'> = {}): AppsModule {
   return createApps({
     ...h,
     fetch: offlineFetch,

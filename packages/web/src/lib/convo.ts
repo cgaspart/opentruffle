@@ -209,33 +209,17 @@ export function useRenameThread() {
   );
 }
 
-/**
- * `threadAction()` in the shared route table types every thread action's response as
- * `Ok | { thread }` and drops the `read` body type, so narrow here.
- */
-function expectThread(res: unknown): { thread: Thread } {
-  if (res && typeof res === 'object' && 'thread' in res) return res as { thread: Thread };
-  throw new Error('The server did not return the updated conversation.');
-}
-
 export function useHideThread() {
-  return useThreadMutation(async (v: { id: number; hidden: boolean }) =>
-    expectThread(
-      v.hidden
-        ? await api.call('POST /threads/:id/hide', { params: { id: v.id } })
-        : await api.call('POST /threads/:id/restore', { params: { id: v.id } }),
-    ),
+  return useThreadMutation((v: { id: number; hidden: boolean }) =>
+    v.hidden
+      ? api.call('POST /threads/:id/hide', { params: { id: v.id } })
+      : api.call('POST /threads/:id/restore', { params: { id: v.id } }),
   );
 }
 
 export function useMarkRead() {
-  return useThreadMutation(async (v: { id: number; nodeId?: number }) =>
-    expectThread(
-      await api.call('POST /threads/:id/read', {
-        params: { id: v.id },
-        ...({ body: v.nodeId ? { node_id: v.nodeId } : {} } as unknown as { body?: undefined }),
-      }),
-    ),
+  return useThreadMutation((v: { id: number; nodeId?: number }) =>
+    api.call('POST /threads/:id/read', { params: { id: v.id }, body: v.nodeId ? { node_id: v.nodeId } : {} }),
   );
 }
 

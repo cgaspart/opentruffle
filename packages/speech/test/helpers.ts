@@ -206,6 +206,9 @@ export class FakeAgent implements AgentApi {
     throw new Error('FakeAgent.reconstructPrompt not implemented');
   }
   notePresence(): void {}
+  updateNode(): never {
+    throw new Error('FakeAgent.updateNode not implemented');
+  }
 }
 
 /** `seconds` of a sine tone at 16 kHz. */

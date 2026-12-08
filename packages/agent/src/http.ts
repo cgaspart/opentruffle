@@ -15,7 +15,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
 import { ApprovalError, type ApprovalStore } from './approvals.js';
 import { type AttachmentStore, hasPdfMagic, MAX_ATTACHMENT_BYTES, VISION_IMAGE_MIMES } from './attachments.js';
-import { LongJobCreate, type LongJobs } from './long-jobs.js';
+import type { LongJobs } from './long-jobs.js';
 import type { NodeStore } from './nodes.js';
 import type { RunManager } from './run-manager.js';
 import type { RunStore } from './runs.js';
@@ -304,11 +304,10 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
   }
   {
     const r = routes['POST /threads/:id/read'];
-    const readBody = r.body as z.ZodType<{ node_id?: number }>;
     app.post(r.path, (c) =>
       handle(async () => {
         const p = parse(r.params, c.req.param(), 'params');
-        const b = parse(readBody, await jsonBody(c), 'body');
+        const b = parse(r.body, await jsonBody(c), 'body');
         return c.json({ thread: d.threads.markRead(p.id, b.node_id) });
       }),
     );
@@ -636,16 +635,12 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
     );
   }
 
-  // ---- long-context jobs (§1.4 L4; local contract: long-jobs.ts) ------------------------------
+  // ---- long-context jobs (§1.4 L4) --------------------------------------------------------------
   {
-    const listQuery = z.object({
-      limit: z.coerce.number().int().min(1).max(200).optional(),
-      thread_id: z.coerce.number().int().optional(),
-    });
-    const idParams = z.object({ id: z.string().min(1).max(64) });
-    app.get('/long-jobs', (c) =>
+    const r = routes['GET /long-jobs'];
+    app.get(r.path, (c) =>
       handle(() => {
-        const q = parse(listQuery, c.req.query(), 'query');
+        const q = parse(r.query, c.req.query(), 'query');
         return c.json({
           jobs: d.longJobs.list({
             ...(q.limit !== undefined ? { limit: q.limit } : {}),
@@ -655,21 +650,30 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
         });
       }),
     );
-    app.get('/long-jobs/:id', (c) =>
-      handle(() => {
-        const p = parse(idParams, c.req.param(), 'params');
-        return c.json({ job: d.longJobs.require(p.id) });
-      }),
-    );
-    app.post('/long-jobs', (c) =>
+  }
+  {
+    const r = routes['POST /long-jobs'];
+    app.post(r.path, (c) =>
       handle(async () => {
-        const b = parse(LongJobCreate, await jsonBody(c), 'body');
+        const b = parse(r.body, await jsonBody(c), 'body');
         return c.json({ job: d.longJobs.create(b) }, 202);
       }),
     );
-    app.post('/long-jobs/:id/cancel', (c) =>
+  }
+  {
+    const r = routes['GET /long-jobs/:id'];
+    app.get(r.path, (c) =>
       handle(() => {
-        const p = parse(idParams, c.req.param(), 'params');
+        const p = parse(r.params, c.req.param(), 'params');
+        return c.json({ job: d.longJobs.require(p.id) });
+      }),
+    );
+  }
+  {
+    const r = routes['POST /long-jobs/:id/cancel'];
+    app.post(r.path, (c) =>
+      handle(() => {
+        const p = parse(r.params, c.req.param(), 'params');
         return c.json({ job: d.longJobs.cancel(p.id) });
       }),
     );

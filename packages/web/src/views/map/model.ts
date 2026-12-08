@@ -353,6 +353,9 @@ export const ITEM_TYPE_LABEL: Record<MapItemType, string> = {
   entity: 'Entity',
   calendar_event: 'Event',
   conversation: 'Conversation',
+  moodboard: 'Mood board',
+  table: 'Table',
+  video: 'Video',
 };
 
 /** Initials for a person card ("Marguerite Duval" → "MD"). */

@@ -148,6 +148,12 @@ export const App = z.object({
   updated_at: Timestamp,
   /** Derived for the PWA. */
   connection_count: z.number().int().optional(),
+  /**
+   * Derived: the catalog entry's `unofficial` flag when the app was installed from the catalog
+   * (so the badge does not change on install), otherwise the manifest categories
+   * (UNOFFICIAL_CATEGORY). Absent from older cores.
+   */
+  unofficial: z.boolean().optional(),
 });
 export type App = z.infer<typeof App>;
 
@@ -221,7 +227,48 @@ export const Skill = z.object({
 });
 export type Skill = z.infer<typeof Skill>;
 
+// --- self-authored tools and skills (Settings → Tools; owner: sandbox, §4.10) -----
+
+/** `GET /sandbox/tools/:name`: the tool and its code. */
+export const UserToolDetail = z.object({ tool: UserTool, code: z.string() });
+export type UserToolDetail = z.infer<typeof UserToolDetail>;
+
+/** `PATCH /sandbox/tools/:name`. */
+export const UserToolPatch = z.object({ enabled: z.boolean() });
+export type UserToolPatch = z.infer<typeof UserToolPatch>;
+
+/** Where a skill comes from: an installed app, the data directory, or bundled site skills. */
+export const SkillSource = z.enum(['installed', 'data', 'bundled']);
+export type SkillSource = z.infer<typeof SkillSource>;
+
+/** `GET /sandbox/skills` entries. Bundled skills are the browser site skills (unofficial by nature). */
+export const SkillInfo = z.object({
+  name: z.string(),
+  description: z.string(),
+  source: SkillSource,
+  app_id: z.string().nullable().optional(),
+});
+export type SkillInfo = z.infer<typeof SkillInfo>;
+
+/** `GET /tools/icons` (A10): Phosphor icon name per tool name (built-in and qualified app tools). */
+export const ToolIcons = z.object({ icons: z.record(z.string(), z.string()) });
+export type ToolIcons = z.infer<typeof ToolIcons>;
+
 // --- catalog (App Store, §4.9) -----------------------------------------------
+
+/**
+ * "Unofficial" integrations (Truffle's privacy policy: integrations may be marked unofficial): not
+ * made or endorsed by the service they connect to (a third-party app, or a site skill that drives
+ * the service's website because there is no public API). A manifest or catalog index marks one
+ * with this category; apps derives `CatalogEntry.unofficial` from it (unless the signed index sets
+ * the flag) and `App.unofficial` keeps the catalog's value for apps installed from it.
+ */
+export const UNOFFICIAL_CATEGORY = 'unofficial';
+
+/** Whether a category list marks an integration unofficial (case-insensitive). */
+export function hasUnofficialCategory(categories: readonly string[] | null | undefined): boolean {
+  return (categories ?? []).some((c) => c.trim().toLowerCase() === UNOFFICIAL_CATEGORY);
+}
 
 export const CatalogEntry = z.object({
   bundle_id: z.string(),
@@ -235,6 +282,11 @@ export const CatalogEntry = z.object({
   categories: z.array(z.string()).default([]),
   builtin: z.boolean().default(false),
   installed: z.boolean().optional(),
+  /**
+   * Not made or endorsed by the service it connects to. The signed index may set it; otherwise
+   * apps derives it from `categories` (UNOFFICIAL_CATEGORY). Absent from older cores.
+   */
+  unofficial: z.boolean().optional(),
 });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;
 
@@ -479,3 +531,134 @@ export const CalendarListEventsResult = z.object({
   events: z.array(CalendarEventRecord),
 });
 export type CalendarListEventsResult = z.infer<typeof CalendarListEventsResult>;
+
+// --- feeds tool contract (H11 morning briefing) --------------------------------
+
+/**
+ * The feeds tool contract (H11 "web search, RSS and calendar"). A feeds app (the built-in "RSS &
+ * Atom feeds" app, `dev.opentruffle.feeds`, one connection per set of subscriptions) exposes a
+ * read-only `feeds_recent` tool; proactive's morning briefing calls
+ * `<app>.<connection>.feeds_recent` (AgentApi.callTool, trigger `proactive`) and reads the tool
+ * result's `data` as FeedsRecentResult. Subscriptions are connections of that app, not a setting.
+ */
+export const FEEDS_RECENT_TOOL = 'feeds_recent';
+/** The subscriptions of one connection. */
+export const FEEDS_LIST_TOOL = 'feeds_list';
+
+export const FeedsRecentArgs = z.object({
+  /** How far back (hours, default 24, at most two weeks). */
+  hours: z.number().int().min(1).max(336).default(24),
+  max_per_feed: z.number().int().min(1).max(50).default(10),
+  /** Only feeds whose URL contains this. */
+  feed: z.string().min(1).optional(),
+});
+export type FeedsRecentArgs = z.input<typeof FeedsRecentArgs>;
+
+/** One entry as `feeds_recent` returns it. */
+export const FeedItemRecord = z.object({
+  feed_url: z.string(),
+  feed_title: z.string(),
+  id: z.string(),
+  title: z.string(),
+  url: z.string().optional(),
+  summary: z.string().optional(),
+  /** Unix ms. */
+  published: z.number().optional(),
+  author: z.string().optional(),
+});
+export type FeedItemRecord = z.infer<typeof FeedItemRecord>;
+
+export const FeedStatus = z.object({
+  url: z.string(),
+  title: z.string().optional(),
+  ok: z.boolean(),
+  error: z.string().optional(),
+  /** Entries returned from this feed. */
+  items: z.number().int(),
+});
+export type FeedStatus = z.infer<typeof FeedStatus>;
+
+/** `data` of a `feeds_recent` result. */
+export const FeedsRecentResult = z.object({
+  since: Timestamp,
+  feeds: z.array(FeedStatus),
+  /** Newest first. */
+  items: z.array(FeedItemRecord),
+});
+export type FeedsRecentResult = z.infer<typeof FeedsRecentResult>;
+
+// --- redeploying an installed app (§1.6 D9, `truffile deploy --update`) ---------
+
+/** `POST /apps/update`: new code and manifest for an app that keeps its connections and data. */
+export const AppUpdateRequest = z.object({
+  /** The new version: same forms as an install source. Default: where the app was installed from. */
+  source: z.string().min(1).optional(),
+  kind: InstallRequest.shape.kind,
+  /** The installed app this must update (required without `source`; checked against the new manifest). */
+  app_id: z.string().min(1).optional(),
+  /** Resolve the source and report the changes without building or changing anything. */
+  dry_run: z.boolean().optional(),
+});
+export type AppUpdateRequest = z.infer<typeof AppUpdateRequest>;
+
+export const ManifestChange = z.object({ field: z.string(), from: z.unknown(), to: z.unknown() });
+export type ManifestChange = z.infer<typeof ManifestChange>;
+
+export const AppUpdateResult = z.object({
+  app_id: z.string(),
+  dry_run: z.boolean(),
+  applied: z.boolean(),
+  from_version: z.string(),
+  to_version: z.string(),
+  /** The source the new version came from (an upload is reported as `upload:<sha256>`). */
+  source: z.string(),
+  changes: z.array(ManifestChange),
+  /** Why the update cannot be applied in place (empty when it can). */
+  blockers: z.array(z.string()),
+  connections: z.number().int(),
+  /** Tools indexed after the update (absent on a dry run). */
+  tools: z.number().int().optional(),
+  app: App.optional(),
+});
+export type AppUpdateResult = z.infer<typeof AppUpdateResult>;
+
+/** `GET /apps/:id/update`: whether the app can be redeployed, and from where by default. */
+export const AppUpdateInfo = z.object({
+  app_id: z.string(),
+  updatable: z.boolean(),
+  /** Why it cannot be redeployed in place, when it cannot. */
+  reason: z.string().nullable(),
+  /** The source a redeploy uses by default (null: give one). */
+  source: z.string().nullable(),
+  kind: InstallRequest.shape.kind.nullable(),
+  runner: z.string().nullable(),
+});
+export type AppUpdateInfo = z.infer<typeof AppUpdateInfo>;
+
+// --- data per source (O10 "Delete data from this connection") ------------------
+
+/**
+ * One source of context items: an app connection, or an app's items without one, with what it
+ * contributed. `removed` sources are what is left of an app or connection removed without
+ * deleting its data (`GET /apps/data`; `DELETE /connections/:id/data`, `DELETE /apps/:id/data`).
+ */
+export const DataSource = z.object({
+  app_id: z.string(),
+  /** Null when the app is no longer installed. */
+  app_name: z.string().nullable(),
+  connection_id: z.string().nullable(),
+  /** The connection's label; null when removed or for app-level items. */
+  label: z.string().nullable(),
+  items: z.number().int(),
+  first_at: z.number().nullable(),
+  last_at: z.number().nullable(),
+  status: z.enum(['connected', 'removed']),
+});
+export type DataSource = z.infer<typeof DataSource>;
+
+export const DataSources = z.object({ sources: z.array(DataSource) });
+export type DataSources = z.infer<typeof DataSources>;
+
+/** `DELETE /connections/:id/data`, `DELETE /apps/:id/data`: how many context items were deleted. */
+export const PurgeResult = z.object({ ok: z.literal(true), deleted: z.number().int() });
+export type PurgeResult = z.infer<typeof PurgeResult>;

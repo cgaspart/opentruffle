@@ -11,6 +11,7 @@ import {
   type ConnectionCtx,
   type ConnectionStatus,
   type ConnectionUpdate,
+  hasUnofficialCategory,
   type JSONSchema,
   type OAuthTokens,
   type PermissionLevel,
@@ -44,6 +45,12 @@ export interface AppRuntimeRow {
     foreground_command?: string[];
     explicit_permission?: boolean;
     update_strategy?: 'catalog' | 'oci' | 'none';
+    /**
+     * The catalog's `unofficial` flag when the app was installed or redeployed from the catalog
+     * (the signed index may set it over the manifest categories). `App.unofficial` uses it so
+     * the badge does not change on install; absent for other sources.
+     */
+    unofficial?: boolean;
   };
   latest_digest: string | null;
   checked_at: number | null;
@@ -88,7 +95,22 @@ interface AppRow {
   installed_at: number;
   updated_at: number;
   connection_count?: number;
+  /** `app_runtime.install_config` (LEFT JOIN; null without a runtime row). */
+  runtime_config?: string | null;
 }
+
+/** The catalog's recorded flag wins; otherwise the manifest categories decide (as the catalog does). */
+const appUnofficial = (r: AppRow, manifest: App['manifest']): boolean => {
+  if (r.runtime_config) {
+    try {
+      const flag = (JSON.parse(r.runtime_config) as AppRuntimeRow['install_config']).unofficial;
+      if (typeof flag === 'boolean') return flag;
+    } catch {
+      // a broken runtime row falls back to the manifest
+    }
+  }
+  return hasUnofficialCategory(manifest.categories);
+};
 
 interface ConnectionRow {
   id: string;
@@ -104,18 +126,22 @@ interface ConnectionRow {
   created_at: number;
 }
 
-const toApp = (r: AppRow): App => ({
-  id: r.id,
-  name: r.name,
-  version: r.version,
-  source: r.source,
-  manifest: AppManifest.parse(JSON.parse(r.manifest)),
-  image_digest: r.image_digest,
-  enabled: r.enabled === 1,
-  installed_at: r.installed_at,
-  updated_at: r.updated_at,
-  ...(r.connection_count !== undefined ? { connection_count: r.connection_count } : {}),
-});
+const toApp = (r: AppRow): App => {
+  const manifest = AppManifest.parse(JSON.parse(r.manifest));
+  return {
+    id: r.id,
+    name: r.name,
+    version: r.version,
+    source: r.source,
+    manifest,
+    image_digest: r.image_digest,
+    enabled: r.enabled === 1,
+    installed_at: r.installed_at,
+    updated_at: r.updated_at,
+    ...(r.connection_count !== undefined ? { connection_count: r.connection_count } : {}),
+    unofficial: appUnofficial(r, manifest),
+  };
+};
 
 const toConnection = (r: ConnectionRow): Connection => ({
   ...r,
@@ -130,13 +156,17 @@ export function createAppsRepo(db: SqlDb, now: () => number) {
   const repo = {
     // --- apps ---
     app(id: string): App | undefined {
-      const r = db.prepare<AppRow>('SELECT * FROM apps WHERE id = ?').get(id);
+      const r = db
+        .prepare<AppRow>(
+          'SELECT a.*, r.install_config AS runtime_config FROM apps a LEFT JOIN app_runtime r ON r.app_id = a.id WHERE a.id = ?',
+        )
+        .get(id);
       return r ? toApp(r) : undefined;
     },
     apps(): App[] {
       return db
         .prepare<AppRow>(
-          'SELECT a.*, (SELECT COUNT(*) FROM connections c WHERE c.app_id = a.id) AS connection_count FROM apps a ORDER BY a.name COLLATE NOCASE',
+          'SELECT a.*, (SELECT COUNT(*) FROM connections c WHERE c.app_id = a.id) AS connection_count, r.install_config AS runtime_config FROM apps a LEFT JOIN app_runtime r ON r.app_id = a.id ORDER BY a.name COLLATE NOCASE',
         )
         .all()
         .map(toApp);

@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
-import type { AppManifest, Connection, CycleResult, InstallStep, ToolAnnotations } from './apps.js';
+import type { AppManifest, Connection, CycleResult, InstallSession, InstallStep, ToolAnnotations } from './apps.js';
 import type { Card, CardDraft, ContextItemDraft } from './cards.js';
-import type { JSONSchema } from './common.js';
+import type { JSONSchema, JsonObject } from './common.js';
 import type { EngineProfile, EngineUnit, LogLevel, OtConfig, Settings, SettingsKey } from './config.js';
 import type {
   Approval,
@@ -10,12 +10,14 @@ import type {
   Citation,
   Node,
   NodeDraft,
+  NodeStatus,
   Run,
   RunTrigger,
   SendMessage,
   Thread,
   ThreadCreate,
   ThreadKind,
+  UserActionRequest,
 } from './convo.js';
 import type { DreamStatus } from './dream.js';
 import type { BusEvent, EventPayloadInput, EventType } from './events.js';
@@ -404,11 +406,48 @@ export interface AttachmentWriter {
   get(id: string): AttachmentMeta | undefined;
 }
 
+/** AgentApi.updateNode: the fields other packages may change on a stored node. */
+export interface NodePatch {
+  content?: string;
+  data?: JsonObject | null;
+  /** Merge `data` into the stored object instead of replacing it. */
+  mergeData?: boolean;
+  status?: NodeStatus;
+  pending_user_response?: boolean;
+}
+
+/**
+ * Inline setup and sign-in prompts in Convo (§1.2 C5, A5, A7, C17; see USER_ACTION_KEY in
+ * convo.ts). Implemented by the agent (`AgentModule.userActions`), which keeps the prompt nodes;
+ * apps reports through it (AppsDeps.convo) how install sessions end, connections that need a new
+ * sign-in, sign-ins that work again and removals, so a prompt stops waiting whether the user
+ * finishes it inline, in Settings → Apps or from the Home sign-in card.
+ */
+export interface UserActionsPort {
+  /** An install session ended: done, error or cancelled. */
+  installEnded(s: Pick<InstallSession, 'id' | 'app_id' | 'connection_id' | 'status' | 'error'>): void;
+  /** A connection needs the user to sign in again (A5): tell them in Convo. */
+  needsSignIn(req: UserActionRequest): void;
+  /**
+   * A connection that needed a new sign-in works again without a reconnect (a call or background
+   * cycle that was already in flight succeeded): its sign-in prompts stop waiting.
+   */
+  signedIn(o: { appId: string; connectionId: string }): void;
+  /** A connection, or the whole app when `connectionId` is absent, was removed. */
+  removed(o: { appId: string; connectionId?: string | null }): void;
+}
+
 export interface AgentApi {
   send(threadId: number, msg: SendMessage): Promise<{ nodeId: number; runId: string }>;
   startRun(threadId: number, trigger: RunTrigger, seed?: NodeDraft[]): Promise<string>;
   interrupt(threadId: number): void;
   appendNode(threadId: number, node: NodeDraft): number;
+  /**
+   * Change a stored node (only the agent writes `nodes`, §3.1) and emit `node.updated` with the
+   * full node. `data` replaces the whole object unless `mergeData` is set. Throws when the node
+   * does not exist.
+   */
+  updateNode(id: number, patch: NodePatch): Node;
   registerProvider(p: ToolProvider): void;
 
   /** Create a card/side/meeting/automation thread (§3.1: only the agent writes `threads`). */
@@ -651,7 +690,13 @@ export interface AgentDeps extends KernelDeps {
   dream?: () => Pick<DreamApi, 'status' | 'wake' | 'noteActivity'>;
   blobsDir: string;
 }
-export type AgentModule = AgentApi & { tools: ToolRegistry; gate: PermissionGate; attachments: AttachmentWriter };
+export type AgentModule = AgentApi & {
+  tools: ToolRegistry;
+  gate: PermissionGate;
+  attachments: AttachmentWriter;
+  /** Convo's setup and sign-in prompts, handed to apps as AppsDeps.convo. */
+  userActions: UserActionsPort;
+};
 export type CreateAgent = (deps: AgentDeps) => AgentModule;
 
 // --- memory ---
@@ -696,6 +741,8 @@ export interface AppsDeps extends KernelDeps {
   podmanSocket?: string;
   /** Blob store handed to built-in apps as ConnectionCtx.attachments (the agent's). */
   attachments?: AttachmentWriter;
+  /** Convo's inline setup and sign-in prompts (the agent's `userActions`); absent: nothing to tell. */
+  convo?: UserActionsPort;
 }
 export type CreateApps = (deps: AppsDeps) => AppsApi;
 

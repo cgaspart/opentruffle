@@ -1,42 +1,13 @@
-import { API_PREFIX, App, InstallRequest } from '@opentruffle/shared';
-import { z } from 'zod';
-import { ApiRequestError, errorFrom, notifyUnauthorized } from '../../../lib/api';
+import type { AppUpdateInfo, AppUpdateResult, InstallRequest, ManifestChange } from '@opentruffle/shared';
+import { type ApiClient, ApiRequestError, api, createApiClient, notifyUnauthorized } from '../../../lib/api';
 
 /**
  * Redeploying an installed app (§1.6 D9, `ot apps deploy --update` / `--replace`) from Settings →
- * Apps. The box serves two package routes of @opentruffle/apps that are not in the shared route
- * table (a contract gap): `GET /api/apps/:id/update` says whether and from where an app can be
- * redeployed, and `POST /api/apps/update` previews (`dry_run`) or applies the new version. The
- * schemas below mirror the ones in packages/apps/src/redeploy.ts.
+ * Apps, through the typed client: `GET /apps/:id/update` says whether and from where an app can be
+ * redeployed, and `POST /apps/update` previews (`dry_run`) or applies the new version.
  */
 
-export const ManifestChange = z.object({ field: z.string(), from: z.unknown(), to: z.unknown() });
-export type ManifestChange = z.infer<typeof ManifestChange>;
-
-export const AppUpdateResult = z.object({
-  app_id: z.string(),
-  dry_run: z.boolean(),
-  applied: z.boolean(),
-  from_version: z.string(),
-  to_version: z.string(),
-  source: z.string(),
-  changes: z.array(ManifestChange),
-  blockers: z.array(z.string()),
-  connections: z.number().int(),
-  tools: z.number().int().optional(),
-  app: App.optional(),
-});
-export type AppUpdateResult = z.infer<typeof AppUpdateResult>;
-
-export const AppUpdateInfo = z.object({
-  app_id: z.string(),
-  updatable: z.boolean(),
-  reason: z.string().nullable(),
-  source: z.string().nullable(),
-  kind: InstallRequest.shape.kind.nullable(),
-  runner: z.string().nullable(),
-});
-export type AppUpdateInfo = z.infer<typeof AppUpdateInfo>;
+export type { AppUpdateInfo, AppUpdateResult, ManifestChange } from '@opentruffle/shared';
 
 export interface AppUpdateBody {
   app_id: string;
@@ -46,57 +17,41 @@ export interface AppUpdateBody {
 }
 
 export interface UpdateClientOptions {
-  /** Origin prefix (empty = same origin). */
+  /** Origin prefix (empty = same origin); with `fetch`, calls go through a client of their own. */
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
   signal?: AbortSignal;
 }
 
-async function request<T>(
-  method: 'GET' | 'POST',
-  path: string,
-  schema: z.ZodType<T>,
-  body: unknown,
-  o: UpdateClientOptions,
-): Promise<T> {
-  const key = `${method} ${path}`;
-  let res: Response;
-  try {
-    res = await (o.fetch ?? globalThis.fetch)(`${o.baseUrl ?? ''}${API_PREFIX}${path}`, {
-      method,
-      credentials: 'same-origin',
-      headers: { accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      ...(o.signal ? { signal: o.signal } : {}),
-    });
-  } catch (e) {
-    if ((e as Error)?.name === 'AbortError') throw e;
-    throw new ApiRequestError(0, 'network', 'Could not reach your box. Check the connection and try again.');
+const clientFor = (o: UpdateClientOptions): ApiClient =>
+  o.baseUrl !== undefined || o.fetch
+    ? createApiClient({
+        ...(o.baseUrl !== undefined ? { baseUrl: o.baseUrl } : {}),
+        ...(o.fetch ? { fetch: o.fetch } : {}),
+        onUnauthorized: notifyUnauthorized,
+      })
+    : api;
+
+/** A box from before redeploys has no such route: its generic 404 becomes a clear message. */
+function olderBox(e: unknown): never {
+  if (e instanceof ApiRequestError && e.status === 404 && e.code === 'not_found' && /^no route for /.test(e.message)) {
+    throw new ApiRequestError(404, 'not_supported', 'This box cannot update apps yet. Update opentruffle first.');
   }
-  if (res.status === 401) notifyUnauthorized(key);
-  if (!res.ok) {
-    const err = await errorFrom(res);
-    // A box from before redeploys has no such route.
-    if (res.status === 404 && err.code === 'not_found' && /^no route for /.test(err.message)) {
-      throw new ApiRequestError(404, 'not_supported', 'This box cannot update apps yet. Update opentruffle first.');
-    }
-    throw err;
-  }
-  const parsed = schema.safeParse(await res.json());
-  if (!parsed.success) {
-    throw new ApiRequestError(0, 'bad_response', `Unexpected response from ${key}: ${z.prettifyError(parsed.error)}`);
-  }
-  return parsed.data;
+  throw e;
 }
 
 /** `GET /api/apps/:id/update`. */
 export function fetchUpdateInfo(appId: string, o: UpdateClientOptions = {}): Promise<AppUpdateInfo> {
-  return request('GET', `/apps/${encodeURIComponent(appId)}/update`, AppUpdateInfo, undefined, o);
+  return clientFor(o)
+    .call('GET /apps/:id/update', { params: { id: appId }, ...(o.signal ? { signal: o.signal } : {}) })
+    .catch(olderBox);
 }
 
 /** `POST /api/apps/update`: a preview with `dry_run`, otherwise the redeploy itself. */
 export function postAppUpdate(body: AppUpdateBody, o: UpdateClientOptions = {}): Promise<AppUpdateResult> {
-  return request('POST', '/apps/update', AppUpdateResult, body, o);
+  return clientFor(o)
+    .call('POST /apps/update', { body, ...(o.signal ? { signal: o.signal } : {}) })
+    .catch(olderBox);
 }
 
 /** The blockers a 409 carries (`error.details.blockers`), if any. */

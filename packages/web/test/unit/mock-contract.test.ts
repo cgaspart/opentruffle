@@ -193,11 +193,11 @@ describe('mock backend against the shared contract', () => {
 
   it('marks a thread read, hides and restores it', async () => {
     await login();
-    const read = await api.call('POST /threads/:id/read', { params: { id: 1 } });
-    expect('thread' in read && read.thread.unread_count).toBe(0);
+    const read = await api.call('POST /threads/:id/read', { params: { id: 1 }, body: {} });
+    expect(read.thread.unread_count).toBe(0);
     const hidden = await api.call('POST /threads/:id/hide', { params: { id: 1 } });
-    expect('thread' in hidden && hidden.thread.hidden).toBe(true);
+    expect(hidden.thread.hidden).toBe(true);
     const restored = await api.call('POST /threads/:id/restore', { params: { id: 1 } });
-    expect('thread' in restored && restored.thread.hidden).toBe(false);
+    expect(restored.thread.hidden).toBe(false);
   });
 });

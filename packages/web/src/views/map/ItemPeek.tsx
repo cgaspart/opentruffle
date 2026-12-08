@@ -115,9 +115,7 @@ export function ItemPeek({
 
 /** The picture part of a peek: a person's initials, a collage, a playable video or a thumbnail. */
 function PeekMedia({ item }: { item: MapItem }) {
-  const media = useAttachmentMedia(
-    item.item_type === 'attachment' && /^[a-f0-9]{64}$/.test(item.item_id) ? item.item_id : null,
-  );
+  const media = useAttachmentMedia(item);
   if (item.item_type === 'person') {
     return (
       <span className="mb-3 flex size-16 items-center justify-center rounded-full bg-[linear-gradient(135deg,var(--peach),var(--rose)_55%,var(--violet))] font-serif text-[24px] text-white">
@@ -126,7 +124,7 @@ function PeekMedia({ item }: { item: MapItem }) {
     );
   }
   if (isMoodboardItem(item)) return <BoardCollage item={item} />;
-  if (media.data) return <MediaPlayer item={item} className="mb-3 max-h-[260px]" />;
+  if (media) return <MediaPlayer item={item} className="mb-3 max-h-[260px]" />;
   if (parsePreviewTable(item.preview)) return null;
   return <Thumb item={item} className="mb-3 max-h-[220px] w-full rounded-[16px]" />;
 }

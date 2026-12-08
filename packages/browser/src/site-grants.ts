@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { ProfileAccess } from '@opentruffle/shared';
 import { DEFAULT_PROFILE, PROFILE_RE } from './driver.js';
 
 // ---------------------------------------------------------------------------
@@ -15,19 +16,8 @@ import { DEFAULT_PROFILE, PROFILE_RE } from './driver.js';
 
 export const SITE_GRANTS_FILE = '.site-grants.json';
 
-export interface SiteGrant {
-  /** A host name; it covers the host and its subdomains ("amctheatres.com" covers "www.amctheatres.com"). */
-  site: string;
-  granted_at: number;
-}
-
-export interface ProfileAccess {
-  profile: string;
-  /** The user opened a sign-in for this profile, so its cookies may be signed in somewhere. */
-  signed_in: boolean;
-  signed_in_at: number | null;
-  sites: SiteGrant[];
-}
+/** A grant and a profile's access: the shared contract (`GET /browser/profiles`). */
+export type { ProfileAccess, SiteGrant } from '@opentruffle/shared';
 
 interface FileShape {
   version: 1;

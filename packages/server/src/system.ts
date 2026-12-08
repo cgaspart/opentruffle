@@ -22,6 +22,7 @@ import {
   type EngineStatus,
   type Logger,
   type LogsResponse,
+  type LongContextState,
   type OtConfig,
   type ProfileSupervisor,
   type RemoteStatus,
@@ -29,6 +30,7 @@ import {
   type SettingsRepo,
   type SlotState,
   type SqlDb,
+  type StorageStatus,
   type SystemStatus,
 } from '@opentruffle/shared';
 import { type CommandRunner, commandError } from './commands.js';
@@ -72,17 +74,8 @@ export const DISK_LOW_BYTES = 50 * GIB;
 /** ... and below which it is critical (Dream, backups and model pulls start failing). */
 export const DISK_CRITICAL_BYTES = 5 * GIB;
 
-/**
- * `GET /system/storage`: free space on the disk that holds the data directory (device health on
- * the System page; contract gap: SystemStatus has no disk figure, so this is a server extra).
- */
-export interface StorageStatus {
-  path: string;
-  total_bytes: number;
-  free_bytes: number;
-  used_bytes: number;
-  level: 'ok' | 'low' | 'critical';
-}
+/** `GET /system/storage`: free space on the disk that holds the data directory (shared contract). */
+export type { StorageStatus } from '@opentruffle/shared';
 
 export type StatFs = (path: string) => { blocks: number | bigint; bavail: number | bigint; bsize: number | bigint };
 
@@ -182,6 +175,8 @@ export interface SystemDeps {
   dream: () => Pick<DreamApi, 'status'> | undefined;
   /** Core runs a one-off long-context job (§1.4 L4) and restarts with its normal context after it. */
   longContextActive?: () => boolean;
+  /** `SystemStatus.long_context`: what the long-context mode can do (absent: not reported). */
+  longContext?: () => LongContextState | null;
   version: string;
   startedAt: number;
   /** Talk to systemd/polkit units and Tailscale (default: config.engines.supervisor === 'systemd'). */
@@ -309,6 +304,12 @@ export class SystemService {
     const total = totalmem();
     const remote = this.d.settings.get('remote');
     const dream = this.d.dream()?.status();
+    let longContext: LongContextState | null = null;
+    try {
+      longContext = this.d.longContext?.() ?? null;
+    } catch (err) {
+      this.d.log.warn('long-context state failed', { err });
+    }
     return {
       version: this.d.version,
       uptime_s: Math.round((this.d.clock.now() - this.d.startedAt) / 1000),
@@ -327,6 +328,7 @@ export class SystemService {
       remote: { on: remote.enabled, url: remote.enabled ? this.remoteUrlCache : null },
       latency: this.latency(),
       jobs: this.jobs(),
+      ...(longContext ? { long_context: longContext } : {}),
     };
   }
 

@@ -4,15 +4,25 @@ import {
   App,
   AppBundleUploaded,
   AppContextSubmit,
+  AppUpdateInfo,
+  AppUpdateRequest,
+  AppUpdateResult,
   CatalogEntry,
   Connection,
   ConnectionCreate,
   ConnectionUpdate,
+  DataSources,
   GlobalPermissionSetting,
   InstallRequest,
   InstallSession,
   InstallStepAnswer,
   OAuthCallbackQuery,
+  PurgeResult,
+  SkillInfo,
+  ToolIcons,
+  UserTool,
+  UserToolDetail,
+  UserToolPatch,
 } from './apps.js';
 import { Card, CardActionRequest, CardAskRequest, CardAskResponse } from './cards.js';
 import { Id, NodeId, Ok, QueryBool, QueryInt, Sha256 } from './common.js';
@@ -46,6 +56,7 @@ import {
   OpenAIEmbeddingsResponse,
   OpenAIModelsResponse,
 } from './inference.js';
+import { LongJobCreate, LongJobList, LongJobResponse, LongJobsQuery } from './long-jobs.js';
 import {
   MapClusterItemsResponse,
   MapItemsQuery,
@@ -57,6 +68,11 @@ import {
   MapQueryResult,
   MapResponse,
   MapSearchQuery,
+  MoodboardCreate,
+  MoodboardCreated,
+  MoodboardList,
+  MoodboardResponse,
+  MoodboardsQuery,
 } from './map.js';
 import {
   CustomInstructions,
@@ -83,6 +99,8 @@ import {
   AuthStatus,
   BackupFile,
   BackupResult,
+  BROWSER_PROFILE_RE,
+  BrowserProfiles,
   Device,
   DeviceUpdate,
   ExportResult,
@@ -104,6 +122,7 @@ import {
   PasskeyVerifyResponse,
   PassphraseChange,
   PresencePing,
+  ProfileAccessResponse,
   ProfileSetting,
   PushSubscriptionJSON,
   RecoveryCodesResponse,
@@ -121,6 +140,8 @@ import {
   SetupResponse,
   ShortcutAskRequest,
   ShortcutTextResponse,
+  SiteGrantRequest,
+  StorageStatus,
   SystemStatus,
   ToggleRequest,
   Transcript,
@@ -151,7 +172,19 @@ export interface RouteDef {
   method: HttpMethod;
   path: string;
   /** Package whose `http(deps)` mounts this route. */
-  owner: 'server' | 'agent' | 'proactive' | 'memory' | 'map' | 'dream' | 'apps' | 'speech' | 'notify' | 'ambient';
+  owner:
+    | 'server'
+    | 'agent'
+    | 'proactive'
+    | 'memory'
+    | 'map'
+    | 'dream'
+    | 'apps'
+    | 'speech'
+    | 'notify'
+    | 'ambient'
+    | 'sandbox'
+    | 'browser';
   auth: 'none' | 'session' | 'app_token' | `scope:${string}`;
   params?: z.ZodType;
   query?: z.ZodType;
@@ -172,6 +205,13 @@ const P = {
   intId: z.object({ id: z.coerce.number().int() }),
   threadId: z.object({ id: z.coerce.number().int() }),
   session: z.object({ session: Id }),
+  toolName: z.object({
+    name: z
+      .string()
+      .regex(/^[a-z][a-z0-9_]*$/)
+      .max(64),
+  }),
+  profile: z.object({ profile: z.string().regex(BROWSER_PROFILE_RE) }),
 };
 
 /** Passkey ceremonies; `{register,login}/{options,verify}`. */
@@ -210,15 +250,15 @@ const passkeyRoutes = {
   }),
 } as const;
 
-const threadAction = (action: 'hide' | 'restore' | 'read' | 'interrupt', body?: z.ZodType) =>
+/** `POST /threads/:id/{hide,restore,read}`: the updated thread. */
+const threadAction = <const A extends 'hide' | 'restore' | 'read'>(action: A) =>
   route({
     method: 'POST',
-    path: `/threads/:id/${action}`,
+    path: `/threads/:id/${action}` as const,
     owner: 'agent',
     auth: 'session',
     params: P.threadId,
-    ...(body ? { body } : {}),
-    response: action === 'interrupt' ? Ok : z.object({ thread: Thread }),
+    response: z.object({ thread: Thread }),
   });
 
 export const routes = {
@@ -399,8 +439,15 @@ export const routes = {
   }),
   'POST /threads/:id/hide': threadAction('hide'),
   'POST /threads/:id/restore': threadAction('restore'),
-  'POST /threads/:id/read': threadAction('read', z.object({ node_id: NodeId.optional() })),
-  'POST /threads/:id/interrupt': threadAction('interrupt'),
+  'POST /threads/:id/read': { ...threadAction('read'), body: z.object({ node_id: NodeId.optional() }) },
+  'POST /threads/:id/interrupt': route({
+    method: 'POST',
+    path: '/threads/:id/interrupt',
+    owner: 'agent',
+    auth: 'session',
+    params: P.threadId,
+    response: Ok,
+  }),
   'POST /threads/:id/reset': route({
     method: 'POST',
     path: '/threads/:id/reset',
@@ -521,6 +568,48 @@ export const routes = {
     responseKind: 'sse',
   }),
 
+  /** Long-context jobs (§1.4 L4), newest first, with what the long-context mode can do now. */
+  'GET /long-jobs': route({
+    method: 'GET',
+    path: '/long-jobs',
+    owner: 'agent',
+    auth: 'session',
+    query: LongJobsQuery,
+    response: LongJobList,
+  }),
+  'POST /long-jobs': route({
+    method: 'POST',
+    path: '/long-jobs',
+    owner: 'agent',
+    auth: 'session',
+    body: LongJobCreate,
+    response: LongJobResponse,
+    status: 202,
+  }),
+  'GET /long-jobs/:id': route({
+    method: 'GET',
+    path: '/long-jobs/:id',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    response: LongJobResponse,
+  }),
+  'POST /long-jobs/:id/cancel': route({
+    method: 'POST',
+    path: '/long-jobs/:id/cancel',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    response: LongJobResponse,
+  }),
+  /** Phosphor icon per tool for the Convo trace (A10); cached for a minute. */
+  'GET /tools/icons': route({
+    method: 'GET',
+    path: '/tools/icons',
+    owner: 'agent',
+    auth: 'session',
+    response: ToolIcons,
+  }),
   // ---- Home (proactive) -------------------------------------------------------------
   'GET /home/cards': route({
     method: 'GET',
@@ -855,6 +944,41 @@ export const routes = {
     status: 201,
   }),
 
+  /** Mood boards (M8). 201 when a board was created, 200 when the same title/project refreshed one. */
+  'POST /map/moodboards': route({
+    method: 'POST',
+    path: '/map/moodboards',
+    owner: 'map',
+    auth: 'session',
+    body: MoodboardCreate,
+    response: MoodboardCreated,
+    status: 201,
+  }),
+  'GET /map/moodboards': route({
+    method: 'GET',
+    path: '/map/moodboards',
+    owner: 'map',
+    auth: 'session',
+    query: MoodboardsQuery,
+    response: MoodboardList,
+  }),
+  'GET /map/moodboards/:id': route({
+    method: 'GET',
+    path: '/map/moodboards/:id',
+    owner: 'map',
+    auth: 'session',
+    params: P.id,
+    response: MoodboardResponse,
+  }),
+  'DELETE /map/moodboards/:id': route({
+    method: 'DELETE',
+    path: '/map/moodboards/:id',
+    owner: 'map',
+    auth: 'session',
+    params: P.id,
+    response: Ok,
+  }),
+
   // ---- Dream ---------------------------------------------------------------------------------
   'GET /dreams': route({
     method: 'GET',
@@ -968,6 +1092,14 @@ export const routes = {
     auth: 'session',
     response: z.object({ apps: z.array(App) }),
   }),
+  /** Every source of context items (O10), removed apps and connections included. */
+  'GET /apps/data': route({
+    method: 'GET',
+    path: '/apps/data',
+    owner: 'apps',
+    auth: 'session',
+    response: DataSources,
+  }),
   'POST /apps/bundles': route({
     method: 'POST',
     path: '/apps/bundles',
@@ -986,6 +1118,15 @@ export const routes = {
     body: InstallRequest,
     response: InstallSession,
     status: 201,
+  }),
+  /** Redeploy an installed app in place (D9): new code and manifest, same connections and data. */
+  'POST /apps/update': route({
+    method: 'POST',
+    path: '/apps/update',
+    owner: 'apps',
+    auth: 'session',
+    body: AppUpdateRequest,
+    response: AppUpdateResult,
   }),
   'GET /apps/install/:session': route({
     method: 'GET',
@@ -1020,6 +1161,23 @@ export const routes = {
     params: P.id,
     query: z.object({ purge_data: QueryBool.optional() }),
     response: Ok,
+  }),
+  /** Delete what an app (or its removed connections) brought in, keeping the app. */
+  'DELETE /apps/:id/data': route({
+    method: 'DELETE',
+    path: '/apps/:id/data',
+    owner: 'apps',
+    auth: 'session',
+    params: P.id,
+    response: PurgeResult,
+  }),
+  'GET /apps/:id/update': route({
+    method: 'GET',
+    path: '/apps/:id/update',
+    owner: 'apps',
+    auth: 'session',
+    params: P.id,
+    response: AppUpdateInfo,
   }),
   'GET /apps/:id/connections': route({
     method: 'GET',
@@ -1056,6 +1214,15 @@ export const routes = {
     params: P.id,
     response: InstallSession,
   }),
+  /** Delete what a connection brought in, keeping the connection (O10). */
+  'DELETE /connections/:id/data': route({
+    method: 'DELETE',
+    path: '/connections/:id/data',
+    owner: 'apps',
+    auth: 'session',
+    params: P.id,
+    response: PurgeResult,
+  }),
   'DELETE /connections/:id': route({
     method: 'DELETE',
     path: '/connections/:id',
@@ -1072,6 +1239,18 @@ export const routes = {
     auth: 'none',
     query: OAuthCallbackQuery,
     responseKind: 'html',
+  }),
+  /**
+   * The OAuth client ID metadata document (A6): authorization servers fetch it anonymously to
+   * learn about the client whose `client_id` is its URL. Public client metadata only; 404 when
+   * the box does not publish it (`server.oauth_client_metadata`).
+   */
+  'GET /oauth/client-metadata.json': route({
+    method: 'GET',
+    path: '/oauth/client-metadata.json',
+    owner: 'apps',
+    auth: 'none',
+    response: z.record(z.string(), z.unknown()),
   }),
   'POST /apps/context': route({
     method: 'POST',
@@ -1104,6 +1283,82 @@ export const routes = {
     auth: 'session',
     query: z.object({ profile: z.string() }),
     responseKind: 'html',
+  }),
+
+  // ---- Browser profiles (Settings → Browser) -------------------------------------------------
+  'GET /browser/profiles': route({
+    method: 'GET',
+    path: '/browser/profiles',
+    owner: 'browser',
+    auth: 'session',
+    response: BrowserProfiles,
+  }),
+  'DELETE /browser/profiles/:profile': route({
+    method: 'DELETE',
+    path: '/browser/profiles/:profile',
+    owner: 'browser',
+    auth: 'session',
+    params: P.profile,
+    response: Ok,
+  }),
+  /** Allow the agent to drive a profile on a site (a host name and its subdomains). */
+  'PUT /browser/profiles/:profile/sites': route({
+    method: 'PUT',
+    path: '/browser/profiles/:profile/sites',
+    owner: 'browser',
+    auth: 'session',
+    params: P.profile,
+    body: SiteGrantRequest,
+    response: ProfileAccessResponse,
+  }),
+  'DELETE /browser/profiles/:profile/sites/:site': route({
+    method: 'DELETE',
+    path: '/browser/profiles/:profile/sites/:site',
+    owner: 'browser',
+    auth: 'session',
+    params: P.profile.extend({ site: z.string().min(1).max(2048) }),
+    response: ProfileAccessResponse,
+  }),
+
+  // ---- Self-authored tools and skills (sandbox, Settings → Tools) ------------------------------
+  'GET /sandbox/tools': route({
+    method: 'GET',
+    path: '/sandbox/tools',
+    owner: 'sandbox',
+    auth: 'session',
+    response: z.object({ tools: z.array(UserTool) }),
+  }),
+  'GET /sandbox/tools/:name': route({
+    method: 'GET',
+    path: '/sandbox/tools/:name',
+    owner: 'sandbox',
+    auth: 'session',
+    params: P.toolName,
+    response: UserToolDetail,
+  }),
+  'PATCH /sandbox/tools/:name': route({
+    method: 'PATCH',
+    path: '/sandbox/tools/:name',
+    owner: 'sandbox',
+    auth: 'session',
+    params: P.toolName,
+    body: UserToolPatch,
+    response: z.object({ tool: UserTool }),
+  }),
+  'DELETE /sandbox/tools/:name': route({
+    method: 'DELETE',
+    path: '/sandbox/tools/:name',
+    owner: 'sandbox',
+    auth: 'session',
+    params: P.toolName,
+    response: Ok,
+  }),
+  'GET /sandbox/skills': route({
+    method: 'GET',
+    path: '/sandbox/skills',
+    owner: 'sandbox',
+    auth: 'session',
+    response: z.object({ skills: z.array(SkillInfo) }),
   }),
 
   // ---- Speech ------------------------------------------------------------------------------------
@@ -1246,6 +1501,31 @@ export const routes = {
     auth: 'session',
     response: UpdateInfo,
     status: 202,
+  }),
+  /** "Check now": asks for the latest release even with the daily check off (never in air-gap). */
+  'POST /system/updates/check': route({
+    method: 'POST',
+    path: '/system/updates/check',
+    owner: 'server',
+    auth: 'session',
+    response: UpdateInfo,
+  }),
+  /** Start downloading the latest release in the background (`downloading` in the answer). */
+  'POST /system/updates/download': route({
+    method: 'POST',
+    path: '/system/updates/download',
+    owner: 'server',
+    auth: 'session',
+    response: UpdateInfo,
+    status: 202,
+  }),
+  /** Free space on the disk that holds the data directory. */
+  'GET /system/storage': route({
+    method: 'GET',
+    path: '/system/storage',
+    owner: 'server',
+    auth: 'session',
+    response: StorageStatus,
   }),
   'POST /system/backup': route({
     method: 'POST',

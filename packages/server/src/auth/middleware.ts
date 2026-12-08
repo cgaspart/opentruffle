@@ -67,22 +67,14 @@ const CREDENTIAL_ROUTES = [...new Set(CREDENTIAL_ROUTE_KEYS.map((k) => routes[k]
 );
 
 /**
- * Package routes outside the api.ts contract that must be public. The OAuth client ID metadata
- * document (A6, apps package): authorization servers fetch it anonymously to learn about the
- * client whose `client_id` is its URL. It holds only public client metadata (name, redirect URI).
- */
-const PUBLIC_EXTRAS: CompiledRoute[] = [compile('GET', `${API_PREFIX}/oauth/client-metadata.json`, 'none')];
-
-/**
- * The requirement for a method and path. Contract routes use their `auth`; the few public
- * package extras (PUBLIC_EXTRAS) need nothing; other `/api` routes (package extras such as
- * `/api/browser/profiles`) need a session; `/v1` and `/if2/v1` need `infer`; `/mcp` needs `mcp`;
- * everything else (the PWA's static files) is public.
+ * The requirement for a method and path. Contract routes use their `auth` (the OAuth client
+ * metadata document and the other public routes say `none` there); any other `/api` route needs a
+ * session; `/v1` and `/if2/v1` need `infer`; `/mcp` needs `mcp`; everything else (the PWA's static
+ * files) is public.
  */
 export function authRequirement(method: string, path: string): AuthRequirement {
   const m = method === 'HEAD' ? 'GET' : method;
   for (const r of TABLE) if (r.method === m && r.re.test(path)) return r.auth;
-  for (const r of PUBLIC_EXTRAS) if (r.method === m && r.re.test(path)) return r.auth;
   if (path === '/mcp' || path.startsWith('/mcp/')) return 'scope:mcp';
   if (path.startsWith('/v1/') || path.startsWith(`${OPENAI_ALIAS_PREFIX}/v1/`)) return 'scope:infer';
   if (path === API_PREFIX || path.startsWith(`${API_PREFIX}/`)) return 'session';

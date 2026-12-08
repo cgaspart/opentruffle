@@ -70,7 +70,27 @@ export const EVENT_PAYLOADS = {
     summary: z.string().nullable().optional(),
   }),
   'app.needs_auth': z.object({ app_id: z.string(), connection_id: Id, detail: z.string().optional() }),
+  /** An app was installed, or a connection added (`connection_id`). Not emitted for a redeploy. */
   'app.installed': z.object({ app_id: z.string(), version: z.string(), connection_id: Id.nullable().optional() }),
+  /** An installed app was redeployed in place (`POST /apps/update`): new code, same connections. */
+  'app.updated': z.object({ app_id: z.string(), from_version: z.string(), version: z.string() }),
+  /**
+   * A connection that needed a new sign-in works again: a reconnect finished, or a call or
+   * background cycle already in flight succeeded. Its sign-in prompts and cards stop waiting.
+   */
+  'app.reconnected': z.object({ app_id: z.string(), connection_id: Id }),
+  /**
+   * An install, add-connection or reconnect session ended without finishing (`error` or
+   * `cancelled`, expiry included); a session that finishes emits `app.installed` (or
+   * `app.reconnected`) instead.
+   */
+  'app.install_ended': z.object({
+    session_id: Id,
+    app_id: z.string(),
+    connection_id: Id.nullable(),
+    status: z.enum(['error', 'cancelled']),
+    error: z.string().nullable(),
+  }),
   notification: z.object({
     title: z.string(),
     body: z.string(),

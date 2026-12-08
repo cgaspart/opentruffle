@@ -203,6 +203,7 @@ export function fakeAgent(db: SqlDb, clock: FakeClock): FakeAgent {
     callTool: notUsed('callTool'),
     waitRun: notUsed('waitRun'),
     notePresence: notUsed('notePresence'),
+    updateNode: notUsed('updateNode'),
     appendNode(threadId, node) {
       const r = db
         .prepare('INSERT INTO nodes(thread_id, role, kind, content, data, created_at) VALUES (?, ?, ?, ?, ?, ?)')
