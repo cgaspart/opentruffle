@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "seed": 20261208,
-  "description": "Dream likelihood eval pack (spec §4.7.5): 15 metrics, each a fixed-seed subset. Built into /var/lib/opentruffle/evals by scripts/build-evals-pack.py; the built pack's manifest.json adds sha256 and item counts.",
+  "description": "Dream eval pack (spec §4.7.5): 15 likelihood metrics, each a fixed-seed subset, and the 2 generation evals (IFEval, Hermes function calling). Built into /var/lib/opentruffle/evals by scripts/build-evals-pack.py; the built pack's manifest.json adds sha256 and item counts.",
   "metrics": {
     "fineweb_edu_ppl": {
       "kind": "likelihood",
@@ -247,6 +247,34 @@
     "sets": {
       "chat": { "from_metric": "multiturn_chat_ppl", "n": 400 },
       "tools": { "from_metric": "hermes_fc_traj_ppl", "n": 200 }
+    }
+  },
+  "generation": {
+    "description": "Generation evals run on llama.cpp with the best and the candidate adapter (spec §4.7.5): IFEval prompts whose instructions the deterministic checkers of packages/dream/src/evalgen.ts verify, and Hermes function-calling prompts with one expected call (AST match). Without them the orchestrator falls back to its built-in synthetic suites (development only).",
+    "suites": {
+      "ifeval": {
+        "kind": "generation",
+        "n": 150,
+        "file": "generation/ifeval.jsonl",
+        "source": {
+          "builder": "ifeval",
+          "repo": "google/IFEval",
+          "revision": "966cd89545d6b6acfd7638bc708b98261ca58e84",
+          "files": ["ifeval_input_data.jsonl"]
+        }
+      },
+      "hermes_fc": {
+        "kind": "generation",
+        "n": 100,
+        "file": "generation/hermes_fc.jsonl",
+        "source": {
+          "builder": "hermes_fc_calls",
+          "repo": "NousResearch/hermes-function-calling-v1",
+          "revision": "dae3e1d28cfbcf4b915c04ea1e072030529b4bda",
+          "files": ["func-calling-singleturn.json"],
+          "exclude_metric": "hermes_fc_traj_ppl"
+        }
+      }
     }
   }
 }

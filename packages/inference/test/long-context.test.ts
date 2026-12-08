@@ -122,6 +122,29 @@ describe('long-context mode (§1.4 L4)', () => {
     expect(engine.active()).toBeNull();
   });
 
+  it('leaves core in long-context mode on shutdown; the next start restores it', async () => {
+    const { sd, engine, coreEnv } = setup();
+    const phases: LongContextPhase[] = [];
+    await expect(
+      engine.run(
+        async () => {
+          throw new Error('core is shutting down');
+        },
+        { onPhase: (p) => phases.push(p), skipRestore: () => true },
+      ),
+    ).rejects.toThrow('core is shutting down');
+    expect(phases).toEqual(['starting', 'running']);
+    expect(sd.verbs).toEqual(['stop ot-llm-core', 'start ot-llm-core']);
+    expect(coreEnv()).toMatch(/-c 1441792 /);
+    expect(existsSync(join(dir, 'engines', 'long-context.json'))).toBe(true);
+
+    // The next process: recover() puts the normal context back.
+    const next = createLongContextEngine({ ...deps({ data_dir: dir }), supervisor: setup().supervisor });
+    expect(await next.recover()).toBe(true);
+    expect(coreEnv()).toMatch(/-c 524288 /);
+    expect(existsSync(join(dir, 'engines', 'long-context.json'))).toBe(false);
+  });
+
   it('falls back to the normal context when core does not come up with the long one', async () => {
     const { sd, engine, coreEnv } = setup();
     sd.failNext.add('start ot-llm-core.service');

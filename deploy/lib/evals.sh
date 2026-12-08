@@ -4,7 +4,8 @@
 # §4.7.5, L12/L18).
 #
 # The release workflow builds the pack with scripts/build-evals-pack.py (15
-# likelihood metrics, each a fixed-seed subset, plus the bundled anchors) and
+# likelihood metrics, each a fixed-seed subset, the bundled anchors, and the
+# IFEval and Hermes FC generation suites under generation/) and
 # ships it inside the signed release tarball as evals/. The box never downloads
 # eval data itself. This step copies the active release's pack into
 # $OT_DATA/evals, which the trainer mounts read-only at /evals and refuses to
@@ -20,6 +21,8 @@ OT_EVALS_CHANGED=0
 # The 15 likelihood metrics of §4.7.5 (EVAL_METRICS.likelihood in packages/shared/src/dream.ts).
 OT_EVALS_METRICS=(fineweb_edu_ppl wikitext_ppl mmlu_pro arc_challenge hellaswag gsm8k_gold_ll math500_gold_ll
   mbpp_ppl humaneval_ppl hermes_fc_traj_ppl bfcl_traj_ppl multiturn_chat_ppl flores_ppl needle_16k_ll refusal_pref_ll)
+# The 2 generation evals of §4.7.5 (EVAL_METRICS.generation), in generation/<name>.jsonl.
+OT_EVALS_GENERATION=(ifeval hermes_fc)
 
 ot_evals_dest() { printf '%s/evals' "$OT_DATA"; }
 
@@ -33,9 +36,10 @@ ot_evals_source() {
 }
 
 # "SHA256  FILE" lines (sha256sum -c format) for every file a built pack
-# manifest lists: each metric and the anchors. Fails when the manifest is not
-# a built pack (no sha256 or item count), lacks one of the 15 metrics, or names
-# a file outside the pack.
+# manifest lists: each metric, the anchors and the generation suites. Fails
+# when the manifest is not a built pack (no sha256 or item count), lacks one of
+# the 15 metrics or 2 generation suites, or names a file outside the pack (the
+# only subdirectory allowed is generation/).
 ot_evals_checklist() {
   local manifest=$1 m
   [[ -f "$manifest" && ! -L "$manifest" ]] || {
@@ -49,9 +53,19 @@ ot_evals_checklist() {
       return 1
     }
   done
-  jq -r '([.metrics[]] + [(.anchors // empty)])[] | "\(.sha256)  \(.file)"' "$manifest" |
+  for m in "${OT_EVALS_GENERATION[@]}"; do
+    jq -e --arg m "$m" '.generation.suites[$m] | (.count // 0) > 0 and ((.sha256 // "") | test("^[0-9a-f]{64}$"))' \
+      "$manifest" >/dev/null 2>&1 || {
+      ot_err "the eval pack manifest $manifest has no built 'generation.$m' suite (item count and sha256)"
+      return 1
+    }
+  done
+  jq -r '([.metrics[]] + [(.anchors // empty)] + [(.generation.suites // {})[]])[] | "\(.sha256)  \(.file)"' \
+    "$manifest" |
     while read -r sum file; do
-      if [[ ! "$sum" =~ ^[0-9a-f]{64}$ || -z "$file" || "$file" == /* || "$file" == *..* || "$file" == */* ]]; then
+      local base=${file#generation/}
+      if [[ ! "$sum" =~ ^[0-9a-f]{64}$ || -z "$file" || "$file" == /* || "$file" == *..* || -z "$base" ||
+        "$base" == */* ]]; then
         ot_err "the eval pack manifest $manifest lists an invalid entry '$file'"
         exit 1
       fi

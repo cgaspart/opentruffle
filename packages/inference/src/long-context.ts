@@ -63,7 +63,15 @@ export interface LongContextEngine {
    */
   run<T>(
     fn: (info: { ctxTotal: number }) => Promise<T>,
-    o?: { onPhase?: (phase: LongContextPhase) => void },
+    o?: {
+      onPhase?: (phase: LongContextPhase) => void;
+      /**
+       * Checked when `fn` ends: true leaves core in long-context mode with the marker in place
+       * (shutdown: `recover` restores the normal context at the next start instead of the stop
+       * waiting for a restart).
+       */
+      skipRestore?: () => boolean;
+    },
   ): Promise<T>;
   /** Boot recovery: restore the normal context if a previous process left core in long mode. */
   recover(): Promise<boolean>;
@@ -156,9 +164,12 @@ export function createLongContextEngine(o: LongContextOptions): LongContextEngin
           );
         }
         ro.onPhase?.('running');
-        try {
-          return await fn({ ctxTotal: args.ctx_total });
-        } finally {
+        const restoreAfter = async () => {
+          if (ro.skipRestore?.()) {
+            // The marker stays: the next start of core (recover) restores the normal context.
+            log.warn('leaving the core engine in long-context mode; its next start restores the context');
+            return;
+          }
           ro.onPhase?.('restoring');
           log.info('restoring the core engine context');
           try {
@@ -168,7 +179,16 @@ export function createLongContextEngine(o: LongContextOptions): LongContextEngin
             // is still good, so this does not fail it.
             log.error('restoring the core engine after a long-context job failed', { err: errorMessage(e) });
           }
+        };
+        let out: Awaited<ReturnType<typeof fn>>;
+        try {
+          out = await fn({ ctxTotal: args.ctx_total });
+        } catch (e) {
+          await restoreAfter();
+          throw e;
         }
+        await restoreAfter();
+        return out;
       } finally {
         busy = false;
       }

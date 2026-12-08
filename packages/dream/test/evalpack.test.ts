@@ -4,13 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EVAL_METRICS } from '@opentruffle/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { checkEvalPack, verifyEvalPack } from '../src/index.js';
+import { checkEvalPack, loadGenerationSuite, verifyEvalPack } from '../src/index.js';
 import { type Harness, harness, seedHistory } from './helpers.js';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
-/** A built pack like scripts/build-evals-pack.py writes: one jsonl per metric plus anchors. */
-function writePack(dir: string, o: { skip?: string[]; noCounts?: boolean } = {}): void {
+/** A built pack like scripts/build-evals-pack.py writes: one jsonl per metric, anchors, generation suites. */
+function writePack(dir: string, o: { skip?: string[]; noCounts?: boolean; noGeneration?: boolean } = {}): void {
   mkdirSync(dir, { recursive: true });
   const metrics: Record<string, unknown> = {};
   for (const name of EVAL_METRICS.likelihood) {
@@ -29,6 +29,44 @@ function writePack(dir: string, o: { skip?: string[]; noCounts?: boolean } = {})
   }
   const anchors = `${JSON.stringify({ kind: 'anchor', source: 'bundled' })}\n`;
   writeFileSync(join(dir, 'anchors.jsonl'), anchors);
+  const suites: Record<string, unknown> = {};
+  if (!o.noGeneration) {
+    mkdirSync(join(dir, 'generation'), { recursive: true });
+    const items = {
+      ifeval: {
+        kind: 'ifeval',
+        id: 'ifeval-1',
+        prompt: 'Write a haiku in lowercase.',
+        checks: [{ type: 'lowercase' }],
+      },
+      hermes_fc: {
+        kind: 'hermes_fc',
+        id: 'hermes_fc-1',
+        messages: [{ role: 'user', content: 'Weather in Oslo?' }],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'get_weather',
+              description: 'Weather',
+              parameters: { type: 'object', properties: { city: { type: 'string' } } },
+            },
+          },
+        ],
+        expect: { name: 'get_weather', args: { city: 'Oslo' } },
+      },
+    };
+    for (const [name, item] of Object.entries(items)) {
+      const body = `${JSON.stringify(item)}\n`;
+      writeFileSync(join(dir, 'generation', `${name}.jsonl`), body);
+      suites[name] = {
+        kind: 'generation',
+        n: 1,
+        file: `generation/${name}.jsonl`,
+        ...(o.noCounts ? {} : { count: 1, sha256: sha(body) }),
+      };
+    }
+  }
   writeFileSync(
     join(dir, 'manifest.json'),
     JSON.stringify({
@@ -36,6 +74,7 @@ function writePack(dir: string, o: { skip?: string[]; noCounts?: boolean } = {})
       seed: 1,
       metrics,
       anchors: { file: 'anchors.jsonl', ...(o.noCounts ? {} : { count: 1, sha256: sha(anchors) }) },
+      ...(o.noGeneration ? {} : { generation: { suites } }),
     }),
   );
 }
@@ -50,7 +89,20 @@ describe('eval pack check (§4.7.5)', () => {
     const quick = checkEvalPack(dir);
     expect(quick).toMatchObject({ ok: true, anchors: true, problems: [], verified: false });
     expect(quick.metrics).toEqual([...EVAL_METRICS.likelihood]);
+    expect(quick.generation).toEqual(['ifeval', 'hermes_fc']);
     expect(await verifyEvalPack(dir)).toMatchObject({ ok: true, verified: true });
+    // The orchestrator's generation evals come from the pack, not the built-in development suites.
+    const suite = loadGenerationSuite(dir);
+    expect(suite.ifeval.map((i) => i.id)).toEqual(['ifeval-1']);
+    expect(suite.hermes_fc.map((i) => i.id)).toEqual(['hermes_fc-1']);
+
+    // A tampered generation suite fails verification.
+    writeFileSync(join(dir, 'generation', 'ifeval.jsonl'), '{"id":"x"}\n');
+    const g = await verifyEvalPack(dir);
+    expect(g.ok).toBe(false);
+    expect(g.problems).toEqual([expect.stringMatching(/^generation\.ifeval: .*does not match its sha256/)]);
+    expect(g.generation).toEqual(['hermes_fc']);
+    writePack(dir);
 
     // A file changed after the build passes the quick check but not verification.
     writeFileSync(join(dir, 'mmlu_pro.jsonl'), '{"id":"x"}\n');
@@ -83,6 +135,20 @@ describe('eval pack check (§4.7.5)', () => {
     expect(st.problems).toHaveLength(5);
     expect(st.problems[0]).toMatch(/not a built pack/);
     expect(st.problems.at(-1)).toMatch(/^and \d+ more$/);
+  });
+
+  it('requires the generation suites (IFEval, Hermes FC)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'ot-evals-'));
+    writePack(dir, { noGeneration: true });
+    expect(checkEvalPack(dir)).toMatchObject({
+      ok: false,
+      generation: [],
+      problems: ['generation.ifeval: not in the pack', 'generation.hermes_fc: not in the pack'],
+    });
+    rmSync(dir, { recursive: true });
+    writePack(dir);
+    rmSync(join(dir, 'generation', 'hermes_fc.jsonl'));
+    expect(checkEvalPack(dir).problems).toEqual(['generation.hermes_fc: generation/hermes_fc.jsonl is missing']);
   });
 
   it('refuses file names that leave the pack directory', () => {

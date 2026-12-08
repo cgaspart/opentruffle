@@ -22,6 +22,8 @@ CREATE TABLE long_jobs(
   error TEXT,
   -- when a waiting job is tried again (the engines were busy, e.g. a Dream night)
   retry_at INTEGER,
+  -- tries that ended on a transient engine error (engine restarting, connection lost); capped
+  attempts INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   started_at INTEGER,
   ended_at INTEGER,

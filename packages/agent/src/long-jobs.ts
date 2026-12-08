@@ -32,8 +32,13 @@ import { AgentError, errorMessage, estimateTokens, parseJson, truncate } from '.
  * @opentruffle/inference's long-context engine and wired by the composition root together with
  * Dream's engine lock); the job waits for running conversations to finish their turn first, and
  * the engine comes back with its normal context afterwards. One job runs at a time; the rest
- * queue. Jobs survive a core restart as rows in `long_jobs` (an interrupted one fails with the
- * reason; queued ones run when core is back).
+ * queue. Jobs survive a core restart as rows in `long_jobs`: one a crash interrupted fails with
+ * the reason, one a clean shutdown stopped is queued again, and queued ones run when core is back.
+ *
+ * While Dream or maintenance holds the engines (core may be stopped or restarting) a job waits
+ * before it reads anything; a transient engine error (core down, connection lost) is retried with
+ * a backoff, and a slot request the engine rejects as over its context moves to the long mode.
+ * Sizes are estimated conservatively (no tokenizer on ChatEngine), with a margin on the slot fit.
  */
 
 // ---------------------------------------------------------------------------
@@ -120,9 +125,22 @@ export interface LongContextRunner {
   readonly maxTokens: number;
   available(): { ok: true } | { ok: false; reason: string };
   active(): unknown | null;
+  /**
+   * Why the engines cannot take a job right now (a Dream night, a smoke test or adapter change, a
+   * profile switch), or null. Checked before a job gathers its material, for slot-sized jobs too:
+   * core may be stopped or restarting in those windows.
+   */
+  busy?(): { reason: string; retryAfterMs?: number } | null;
   run<T>(
     fn: (info: { ctxTotal: number }) => Promise<T>,
-    o?: { onPhase?: (phase: LongContextPhase) => void },
+    o?: {
+      onPhase?: (phase: LongContextPhase) => void;
+      /**
+       * Checked when `fn` ends: true leaves core in long-context mode (shutdown: the marker makes
+       * the next start restore the normal context instead of stalling the stop for a restart).
+       */
+      skipRestore?: () => boolean;
+    },
   ): Promise<T>;
 }
 
@@ -150,6 +168,38 @@ const MAX_MATERIAL_CHARS = 4_400_000;
 const MAX_PDF_PAGES_PER_JOB = 20_000;
 /** How long a job waits for running conversations to finish their turn before restarting core. */
 const IDLE_WAIT_MS = 2 * 60_000;
+/** Retry delay while the engines are busy and the busy source names none. */
+const BUSY_RETRY_MS = 5 * 60_000;
+/** Transient engine errors (core restarting, connection lost) a job retries before it fails. */
+export const LONG_JOB_ENGINE_RETRIES = 6;
+const ENGINE_RETRY_BASE_MS = 30_000;
+const ENGINE_RETRY_MAX_MS = 10 * 60_000;
+/**
+ * Safety margin on the estimate for the slot-vs-long decision: the estimate is a heuristic, and a
+ * slot request over the slot context fails (it then escalates to the long mode, at the cost of a
+ * wasted prefill).
+ */
+const SLOT_MARGIN = 1.1;
+
+/**
+ * A conservative token estimate without the engine's tokenizer (ChatEngine has no /tokenize):
+ * ASCII text at 3.5 characters per token (prose is ~4, code and JSON ~3) and every other code
+ * point as one token (CJK is about one token per character; accented Latin letters are
+ * overcounted, which only errs towards the long mode).
+ */
+export function conservativeTokens(text: string): number {
+  if (!text) return 0;
+  let ascii = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x80) ascii++;
+    else if (c >= 0xdc00 && c <= 0xdfff)
+      continue; // low surrogate: counted with its high half
+    else other++;
+  }
+  return Math.ceil(ascii / 3.5 + other);
+}
 /** Thread kinds a job may post into (the user reads them). */
 export const LONG_JOB_THREAD_KINDS: readonly ThreadKind[] = ['main', 'side', 'card', 'meeting', 'automation'];
 
@@ -178,6 +228,7 @@ interface Row {
   result_node_id: number | null;
   error: string | null;
   retry_at: number | null;
+  attempts: number;
   created_at: number;
   started_at: number | null;
   ended_at: number | null;
@@ -215,6 +266,11 @@ export interface LongJobsDeps {
   notifier?: Notifier;
   /** Late-bound: the composition root sets it after Dream exists (undefined: slot-sized jobs only). */
   engine: () => LongContextRunner | undefined;
+  /**
+   * Why Dream holds the core engine (training), or null. The agent's own view of Dream, so slot
+   * jobs wait even without the composition root's `LongContextRunner.busy`.
+   */
+  enginesHeld?: () => string | null;
   /** Resolves when no conversation run executes (RunManager.whenIdle). */
   whenAgentIdle: () => Promise<void>;
   /** Prompt plus answer that fits one normal slot (the agent's per-slot request limit). */
@@ -223,6 +279,11 @@ export interface LongJobsDeps {
 }
 
 class JobCancelled extends Error {}
+/** The process stops: the job is queued again for the next start (the user did not cancel it). */
+class ShutdownError extends Error {}
+
+/** The phases in which core is down for a long job's restart (conversations hold their runs). */
+export type LongContextRestart = { phase: 'starting' | 'restoring'; since: number };
 
 export class LongJobs {
   private current: { id: string; abort: AbortController } | null = null;
@@ -230,6 +291,7 @@ export class LongJobs {
   private rekick = false;
   private timer: (() => void) | null = null;
   private stopped = false;
+  private restart: LongContextRestart | null = null;
   private readonly log: Logger;
 
   constructor(private readonly d: LongJobsDeps) {
@@ -341,11 +403,20 @@ export class LongJobs {
     this.kick();
   }
 
+  /**
+   * Shutdown: the running job stops and is queued again (it runs at the next start); core is left
+   * in long-context mode rather than restarted during the stop (the next start restores it).
+   */
   stop(): void {
     this.stopped = true;
     this.timer?.();
     this.timer = null;
-    this.current?.abort.abort(new JobCancelled('core is shutting down'));
+    this.current?.abort.abort(new ShutdownError('core is shutting down'));
+  }
+
+  /** Set while core is down for a long job's restart; conversations hold new runs meanwhile. */
+  engineRestart(): LongContextRestart | null {
+    return this.restart ? { ...this.restart } : null;
   }
 
   /** Resolves when no job is running (tests). */
@@ -416,14 +487,40 @@ export class LongJobs {
     }
   }
 
+  /** Why the engines cannot take a job now (Dream, maintenance, a profile switch), or null. */
+  private busyReason(): { reason: string; retryAfterMs: number } | null {
+    try {
+      const held = this.d.enginesHeld?.();
+      if (held) return { reason: held, retryAfterMs: BUSY_RETRY_MS };
+      const b = this.d.engine()?.busy?.();
+      if (b) return { reason: b.reason, retryAfterMs: b.retryAfterMs ?? BUSY_RETRY_MS };
+    } catch (err) {
+      this.log.warn('could not check whether the engines are busy', { err: errorMessage(err) });
+    }
+    return null;
+  }
+
+  private waitFor(id: string, reason: string, retryAfterMs: number): void {
+    this.update(id, { status: 'waiting', error: reason, retry_at: this.d.clock.now() + retryAfterMs });
+    this.log.info('long job waits for the engines', { id, reason });
+  }
+
   private async execute(job: LongJob): Promise<void> {
+    const now = () => this.d.clock.now();
+    // Before any work: gathering the material is expensive (PDF extraction on the event loop), and
+    // while Dream or maintenance holds the engines core may be stopped or restarting.
+    const busy = this.busyReason();
+    if (busy) {
+      this.waitFor(job.id, busy.reason, busy.retryAfterMs);
+      return;
+    }
     const abort = new AbortController();
     this.current = { id: job.id, abort };
-    const now = () => this.d.clock.now();
     this.update(job.id, { status: 'preparing', started_at: job.started_at ?? now(), error: null, retry_at: null });
+    let mode: 'slot' | 'long' | null = null;
     try {
       const messages = await this.prompt(job, abort.signal);
-      const tokens = messages.reduce((n, m) => n + estimateTokens(String(m.content)) + 4, 0);
+      const tokens = messages.reduce((n, m) => n + conservativeTokens(String(m.content)) + 4, 0);
       const engine = this.d.engine();
       const max = engine?.maxTokens ?? NATIVE_CONTEXT_TOKENS;
       if (tokens + LONG_JOB_ANSWER_TOKENS > max) {
@@ -431,8 +528,10 @@ export class LongJobs {
           `the material is about ${tokens.toLocaleString('en-US')} tokens; a long job holds at most ${max.toLocaleString('en-US')} tokens including the answer. Narrow it down (fewer attachments or a shorter span of history).`,
         );
       }
-      const mode = tokens + LONG_JOB_ANSWER_TOKENS <= this.d.slotTokens ? 'slot' : 'long';
+      // A job that overflowed a slot before stays in the long mode on its retries.
+      mode = job.mode === 'long' || tokens * SLOT_MARGIN + LONG_JOB_ANSWER_TOKENS > this.d.slotTokens ? 'long' : 'slot';
       this.update(job.id, { mode, input_tokens: tokens });
+      let answered = false;
       let resultNode: number | null = null;
       const ask = async () => {
         this.update(job.id, { status: 'running' });
@@ -452,40 +551,74 @@ export class LongJobs {
           ...(res.usage?.prompt_tokens ? { input_tokens: res.usage.prompt_tokens } : {}),
         });
         resultNode = this.postResult({ ...this.require(job.id), status: 'done' }, text);
+        answered = true;
       };
       if (mode === 'slot') {
-        await ask();
-      } else {
+        try {
+          await ask();
+        } catch (err) {
+          // The estimate was short of the real token count: the long mode holds what a slot cannot.
+          if (abort.signal.aborted || !isContextOverflow(err)) throw err;
+          this.log.info('long job overflowed a slot; switching to the long context', {
+            id: job.id,
+            err: errorMessage(err),
+          });
+          mode = 'long';
+          this.update(job.id, { mode, status: 'preparing' });
+        }
+      }
+      if (!answered) {
         if (!engine) throw new Error('long-context mode is not set up on this box');
         const av = engine.available();
         if (!av.ok) throw new Error(`long-context mode is unavailable: ${av.reason}`);
         // Let conversations finish their turn: the restart ends requests in flight (fence_lost).
         await this.waitAgentIdle(abort.signal);
-        await engine.run(
-          async () => {
-            if (abort.signal.aborted) throw abort.signal.reason;
-            await ask();
-          },
-          {
-            onPhase: (phase) => {
-              if (phase !== 'running') this.update(job.id, { status: phase });
+        // The idle wait may have taken minutes: check the engines again before stopping core.
+        const b = this.busyReason();
+        if (b) throw new LongContextBusyError(b.reason, b.retryAfterMs);
+        try {
+          await engine.run(
+            async () => {
+              if (abort.signal.aborted) throw abort.signal.reason;
+              await ask();
             },
-          },
-        );
+            {
+              onPhase: (phase) => {
+                this.restart = phase === 'running' ? null : { phase, since: now() };
+                if (phase !== 'running') this.update(job.id, { status: phase });
+              },
+              skipRestore: () => abort.signal.reason instanceof ShutdownError,
+            },
+          );
+        } finally {
+          this.restart = null;
+        }
       }
-      this.update(job.id, { status: 'done', ended_at: now(), result_node_id: resultNode });
+      this.update(job.id, { status: 'done', ended_at: now(), result_node_id: resultNode, attempts: 0 });
       this.log.info('long job finished', { id: job.id, mode, tokens });
     } catch (err) {
       const reason = abort.signal.aborted ? abort.signal.reason : err;
-      if (reason instanceof JobCancelled) {
+      if (reason instanceof ShutdownError) {
+        // Not the user's doing: run it again at the next start.
+        this.update(job.id, { status: 'queued', error: null, retry_at: null });
+        this.log.info('long job queued again for the next start (shutdown)', { id: job.id });
+      } else if (reason instanceof JobCancelled) {
         this.update(job.id, { status: 'cancelled', ended_at: now(), error: reason.message });
         this.log.info('long job cancelled', { id: job.id });
       } else if (err instanceof LongContextBusyError || isRetryable(err)) {
-        const retryAfter = (err as { retryAfterMs?: number }).retryAfterMs ?? 5 * 60_000;
-        this.update(job.id, { status: 'waiting', error: errorMessage(err), retry_at: now() + retryAfter });
-        this.log.info('long job waits for the engines', { id: job.id, err: errorMessage(err) });
+        const retryAfter = (err as { retryAfterMs?: number }).retryAfterMs ?? BUSY_RETRY_MS;
+        this.waitFor(job.id, errorMessage(err), retryAfter);
+      } else if (isTransientEngineError(err) && this.attempts(job.id) < LONG_JOB_ENGINE_RETRIES) {
+        // Core restarting (a smoke test, a crash, Dream stopping it mid-request): try again later.
+        const attempts = this.attempts(job.id) + 1;
+        const delay = Math.min(ENGINE_RETRY_BASE_MS * 2 ** (attempts - 1), ENGINE_RETRY_MAX_MS);
+        this.update(job.id, { attempts });
+        this.waitFor(job.id, `the engine is unavailable (${errorMessage(err)}); retrying`, delay);
       } else {
-        const error = errorMessage(err);
+        const error =
+          mode === 'long' && isContextOverflow(err)
+            ? `the material is larger than the long context holds (${errorMessage(err)}). Narrow it down (fewer attachments or a shorter span of history).`
+            : errorMessage(err);
         this.update(job.id, { status: 'failed', ended_at: now(), error });
         const nodeId = this.postResult({ ...this.require(job.id), status: 'failed', error }, null);
         this.update(job.id, { result_node_id: nodeId });
@@ -494,6 +627,12 @@ export class LongJobs {
     } finally {
       this.current = null;
     }
+  }
+
+  private attempts(id: string): number {
+    return (
+      this.d.db.prepare<{ attempts: number }>('SELECT attempts FROM long_jobs WHERE id = ?').get(id)?.attempts ?? 0
+    );
   }
 
   private async waitAgentIdle(signal: AbortSignal): Promise<void> {
@@ -617,6 +756,40 @@ function isRetryable(err: unknown): boolean {
   return (
     typeof err === 'object' && err !== null && typeof (err as { retryAfterMs?: unknown }).retryAfterMs === 'number'
   );
+}
+
+/** The error and its causes (a few levels). */
+function* errorChain(err: unknown): Generator<Record<string, unknown>> {
+  let e: unknown = err;
+  for (let i = 0; i < 4 && e && typeof e === 'object'; i++) {
+    yield e as Record<string, unknown>;
+    e = (e as { cause?: unknown }).cause;
+  }
+}
+
+/** llama-server's answer to a prompt over the slot's context (HTTP 400 exceed_context_size_error, older 500s). */
+const CONTEXT_OVERFLOW_RE =
+  /exceed(?:s|ed)?[_ ](?:the )?(?:available )?context|context[_ ](?:size|length|window)[^.]*exceed|too large to process|n_ctx/i;
+
+export function isContextOverflow(err: unknown): boolean {
+  for (const e of errorChain(err)) {
+    if (typeof e.message === 'string' && CONTEXT_OVERFLOW_RE.test(e.message)) return true;
+  }
+  return false;
+}
+
+/**
+ * The engine is down, loading or restarting (inference EngineError 'unavailable' | 'loading' |
+ * 'disconnected', or a 5xx): trying again later can succeed.
+ */
+export function isTransientEngineError(err: unknown): boolean {
+  if (isContextOverflow(err)) return false;
+  for (const e of errorChain(err)) {
+    if (e.code === 'unavailable' || e.code === 'loading' || e.code === 'disconnected') return true;
+    if (e.retryable === true) return true;
+    if (typeof e.status === 'number' && e.status >= 500) return true;
+  }
+  return false;
 }
 
 const escapeAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');

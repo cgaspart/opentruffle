@@ -98,6 +98,16 @@ describe('long-context jobs on the full server', { timeout: 60_000 }, () => {
       expect(b.supervisor.calls).toEqual([]);
       const cancelled = await c.req<{ job: LongJob }>('POST', `/api/long-jobs/${id}/cancel`);
       expect(cancelled.body.job.status).toBe('cancelled');
+      // A slot-sized job waits too: core may be stopped or restarting while the lock is held.
+      const small = await book(4_000);
+      const slotJob = await c.req<{ job: LongJob }>('POST', '/api/long-jobs', {
+        thread_id: THREAD_IDS.main,
+        instruction: 'Summarise',
+        attachment_ids: [small.id],
+      });
+      const waiting = await settled(slotJob.body.job.id, 'waiting');
+      expect(waiting).toMatchObject({ error: 'the engines are busy (a smoke test)', mode: null });
+      await c.req('POST', `/api/long-jobs/${waiting.id}/cancel`);
     } finally {
       release();
       await held;

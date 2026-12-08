@@ -6,8 +6,9 @@ import { z } from 'zod';
 import { errorMessage } from './util.js';
 
 /**
- * The Dream likelihood eval pack (§2.3 `<data>/evals`, §4.7.5): `manifest.json` plus one
- * `<metric>.jsonl` per likelihood metric and the bundled `anchors.jsonl`. The release workflow
+ * The Dream eval pack (§2.3 `<data>/evals`, §4.7.5): `manifest.json` plus one `<metric>.jsonl` per
+ * likelihood metric, the bundled `anchors.jsonl`, and the generation evals the orchestrator runs
+ * (`generation/ifeval.jsonl`, `generation/hermes_fc.jsonl`: pinned IFEval and Hermes FC subsets). The release workflow
  * builds it with `scripts/build-evals-pack.py` and ships it inside the signed release tarball
  * (`<release>/evals`); the installer copies it into `<data>/evals` (deploy/lib/evals.sh), which the
  * trainer mounts read-only at `/evals`.
@@ -28,6 +29,10 @@ const BuiltManifest = z.object({
   schema_version: z.literal(1),
   metrics: z.record(z.string(), BuiltMetric),
   anchors: BuiltMetric.nullable().optional(),
+  generation: z
+    .object({ suites: z.record(z.string(), BuiltMetric) })
+    .nullable()
+    .optional(),
 });
 
 export interface EvalPackStatus {
@@ -37,6 +42,8 @@ export interface EvalPackStatus {
   metrics: string[];
   /** Whether the bundled anchors are present. */
   anchors: boolean;
+  /** Generation eval suites the pack provides (`generation/<name>.jsonl`). */
+  generation: string[];
   /** Human-readable problems, empty when ok. */
   problems: string[];
   /** Whether file contents were checked against their sha256 (`verify`). */
@@ -48,6 +55,8 @@ export interface EvalPackCheckOptions {
   verify?: boolean;
   /** Metrics that must be present (default: the 15 likelihood metrics of §4.7.5). */
   required?: readonly string[];
+  /** Generation suites that must be present (default: IFEval and Hermes FC, §4.7.5). */
+  generation?: readonly string[];
 }
 
 /** The first problems are enough to act on; the rest are summarised. */
@@ -98,11 +107,20 @@ function summarise(problems: string[]): string[] {
 function inspect(
   dir: string,
   required: readonly string[],
+  generation: readonly string[],
 ): {
   status: EvalPackStatus;
   files: { name: string; path: string; sha256: string }[];
 } {
-  const status: EvalPackStatus = { ok: false, dir, metrics: [], anchors: false, problems: [], verified: false };
+  const status: EvalPackStatus = {
+    ok: false,
+    dir,
+    metrics: [],
+    anchors: false,
+    generation: [],
+    problems: [],
+    verified: false,
+  };
   const files: { name: string; path: string; sha256: string }[] = [];
   const manifestPath = join(dir, 'manifest.json');
   if (!existsSync(manifestPath)) {
@@ -143,6 +161,21 @@ function inspect(
       files.push({ name: 'anchors', path: r.path!, sha256: manifest.anchors.sha256! });
     }
   }
+  // The generation evals (IFEval, Hermes FC): without them the gate would judge candidates on the
+  // orchestrator's synthetic development suites instead of the benchmarks §4.7.5 names.
+  for (const name of generation) {
+    const spec = manifest.generation?.suites[name];
+    if (!spec) {
+      problems.push(`generation.${name}: not in the pack`);
+      continue;
+    }
+    const r = checkFile(dir, `generation.${name}`, spec);
+    if (r.problem) problems.push(r.problem);
+    else {
+      status.generation.push(name);
+      files.push({ name: `generation.${name}`, path: r.path!, sha256: spec.sha256! });
+    }
+  }
   status.problems = problems;
   status.ok = problems.length === 0;
   return { status, files };
@@ -150,7 +183,7 @@ function inspect(
 
 /** Quick check (stat only): every required metric file is present and non-empty. */
 export function checkEvalPack(dir: string, o: Omit<EvalPackCheckOptions, 'verify'> = {}): EvalPackStatus {
-  const { status } = inspect(dir, o.required ?? EVAL_METRICS.likelihood);
+  const { status } = inspect(dir, o.required ?? EVAL_METRICS.likelihood, o.generation ?? EVAL_METRICS.generation);
   status.problems = summarise(status.problems);
   return status;
 }
@@ -160,13 +193,18 @@ export async function verifyEvalPack(
   dir: string,
   o: Omit<EvalPackCheckOptions, 'verify'> = {},
 ): Promise<EvalPackStatus> {
-  const { status, files } = inspect(dir, o.required ?? EVAL_METRICS.likelihood);
+  const { status, files } = inspect(
+    dir,
+    o.required ?? EVAL_METRICS.likelihood,
+    o.generation ?? EVAL_METRICS.generation,
+  );
   const problems = [...status.problems];
   for (const f of files) {
     try {
       if ((await sha256File(f.path)) !== f.sha256.toLowerCase()) {
         problems.push(`${f.name}: ${f.path} does not match its sha256 in the manifest`);
         status.metrics = status.metrics.filter((m) => m !== f.name);
+        status.generation = status.generation.filter((g) => `generation.${g}` !== f.name);
         if (f.name === 'anchors') status.anchors = false;
       }
     } catch (e) {

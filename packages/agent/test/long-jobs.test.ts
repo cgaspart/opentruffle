@@ -1,8 +1,19 @@
 import { nullLogger } from '@opentruffle/kernel';
-import { type NotificationDraft, OtConfig, SLOTS, THREAD_IDS } from '@opentruffle/shared';
+import {
+  type ChatEngine,
+  type DreamStatus,
+  type NotificationDraft,
+  OtConfig,
+  SLOTS,
+  THREAD_IDS,
+} from '@opentruffle/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  conservativeTokens,
   http,
+  isContextOverflow,
+  isTransientEngineError,
+  LONG_JOB_ENGINE_RETRIES,
   LongContextBusyError,
   type LongContextPhase,
   type LongContextRunner,
@@ -26,7 +37,14 @@ const SMALL_SLOTS = { engines: { ctx_total: 131_072, parallel: 4 } };
 const ANSWER = 'The book argues that small kitchens cook better food.';
 
 /** A fake long-context engine: records runs and phases; `hold` keeps it in 'starting'. */
-function fakeEngine(o: { maxTokens?: number; available?: boolean; busyTimes?: number } = {}) {
+function fakeEngine(
+  o: {
+    maxTokens?: number;
+    available?: boolean;
+    busyTimes?: number;
+    busy?: () => { reason: string; retryAfterMs?: number } | null;
+  } = {},
+) {
   const runs: LongContextPhase[][] = [];
   let busy = o.busyTimes ?? 0;
   let hold: Promise<void> | null = null;
@@ -36,6 +54,7 @@ function fakeEngine(o: { maxTokens?: number; available?: boolean; busyTimes?: nu
     available: () =>
       o.available === false ? { ok: false, reason: 'the turbo profile runs Gufo' } : ({ ok: true } as const),
     active: () => active,
+    ...(o.busy ? { busy: o.busy } : {}),
     async run(fn, ro = {}) {
       if (busy > 0) {
         busy--;
@@ -54,8 +73,10 @@ function fakeEngine(o: { maxTokens?: number; available?: boolean; busyTimes?: nu
         phase('running');
         return await fn({ ctxTotal: 1_441_792 });
       } finally {
-        phase('restoring');
-        active = null;
+        if (!ro.skipRestore?.()) {
+          phase('restoring');
+          active = null;
+        }
       }
     },
   };
@@ -67,6 +88,47 @@ function fakeEngine(o: { maxTokens?: number; available?: boolean; busyTimes?: nu
     },
   };
 }
+
+/** Fail `complete` with `errors` (one per call, in order) before passing calls through. */
+function failingChat(errors: (() => Error)[], blocked?: { started(): void; release: Promise<void> }) {
+  const calls = { n: 0 };
+  const wrap = (c: ChatEngine): ChatEngine => ({
+    chat: (req, o) => c.chat(req, o),
+    async complete(req, o) {
+      const isJob = req.messages.some(
+        (m) => typeof m.content === 'string' && m.content.includes('one-off long-context job'),
+      );
+      if (isJob) {
+        const next = errors[calls.n++];
+        if (next) throw next();
+        if (blocked) {
+          blocked.started();
+          await new Promise<void>((resolve, reject) => {
+            void blocked.release.then(resolve);
+            o?.signal?.addEventListener('abort', () => reject(o.signal?.reason), { once: true });
+          });
+        }
+      }
+      return c.complete(req, o);
+    },
+    saveSlot: (slot, name) => c.saveSlot(slot, name),
+    restoreSlot: (slot, name) => c.restoreSlot(slot, name),
+    setAdapterScales: (scales) => c.setAdapterScales(scales),
+    health: () => c.health(),
+  });
+  return { wrap, calls };
+}
+
+const engineDown = () =>
+  Object.assign(new Error('engine unreachable at http://127.0.0.1:8080: connect ECONNREFUSED'), {
+    code: 'unavailable',
+    retryable: true,
+  });
+const contextOverflow = () =>
+  Object.assign(
+    new Error('chat completion failed (400): the request exceeds the available context size, try increasing it'),
+    { code: 'http', status: 400, retryable: false },
+  );
 
 async function setup(o: HarnessOptions = {}) {
   const notes: NotificationDraft[] = [];
@@ -167,7 +229,7 @@ describe('long-context jobs (§1.4 L4)', () => {
     await h.agent.longJobs.whenIdle();
     const failed = h.agent.longJobs.require(job.id);
     expect(failed.status).toBe('failed');
-    expect(failed.error).toMatch(/about 75,\d{3} tokens; a long job holds at most 60,000 tokens/);
+    expect(failed.error).toMatch(/about 85,\d{3} tokens; a long job holds at most 60,000 tokens/);
     expect(jobRequests(h)).toHaveLength(0);
     const [node] = resultNodes(h);
     expect(node?.content).toMatch(/^The long job “Read all” failed: the material is about/);
@@ -410,5 +472,206 @@ describe('long-context jobs (§1.4 L4)', () => {
     const again = await post(`/long-jobs/${job.id}/cancel`);
     expect(again.status).toBe(409);
     expect(fake.runs).toHaveLength(0);
+  });
+  it('estimates tokens conservatively: CJK text counts one token per character', () => {
+    expect(conservativeTokens('')).toBe(0);
+    expect(conservativeTokens('a'.repeat(350))).toBe(100);
+    expect(conservativeTokens('日本語のテキスト'.repeat(100))).toBe(800);
+    expect(conservativeTokens('😀'.repeat(10))).toBe(10);
+    expect(isContextOverflow(contextOverflow())).toBe(true);
+    expect(isContextOverflow(new Error('input is too large to process. increase the physical batch size'))).toBe(true);
+    expect(isContextOverflow(engineDown())).toBe(false);
+    expect(isTransientEngineError(engineDown())).toBe(true);
+    expect(isTransientEngineError(Object.assign(new Error('x'), { code: 'loading', status: 503 }))).toBe(true);
+    expect(isTransientEngineError(new Error('wrapped', { cause: { code: 'disconnected' } }))).toBe(true);
+    expect(isTransientEngineError(contextOverflow())).toBe(false);
+    expect(isTransientEngineError(new Error('the model returned an empty answer'))).toBe(false);
+  });
+
+  it('puts dense (CJK) material that a chars/4 estimate would fit in a slot on the long context', async () => {
+    const fake = fakeEngine();
+    const { h } = await setup({ longContext: fake.engine });
+    // 20K characters of Japanese: ~5K tokens by chars/4, really ~20K, which with the 16K answer
+    // budget does not fit the 32K slot.
+    const att = await putText(h, '吾輩は猫である。名前はまだ無い。'.repeat(1250), 'neko.txt');
+    const job = h.agent.longJobs.create({ thread_id: MAIN, instruction: 'Summarise', attachment_ids: [att.id] });
+    await until(() => h.agent.longJobs.require(job.id).status === 'done');
+    expect(h.agent.longJobs.require(job.id).mode).toBe('long');
+    expect(fake.runs).toHaveLength(1);
+  });
+
+  it('switches a slot job that overflows the slot context to the long context', async () => {
+    const fake = fakeEngine();
+    const chat = failingChat([contextOverflow]);
+    const { h, notes } = await setup({ longContext: fake.engine, wrapChat: chat.wrap });
+    const att = await putText(h, text(8_000));
+    const job = h.agent.longJobs.create({ thread_id: MAIN, instruction: 'Summarise', attachment_ids: [att.id] });
+    await until(() => h.agent.longJobs.require(job.id).status === 'done');
+    expect(h.agent.longJobs.require(job.id)).toMatchObject({ mode: 'long', error: null });
+    expect(fake.runs).toEqual([['starting', 'running', 'restoring']]);
+    expect(chat.calls.n).toBe(2);
+    expect(resultNodes(h).map((n) => n.data?.status)).toEqual(['done']);
+    await until(() => notes.length === 1);
+  });
+
+  it('holds a slot job while Dream trains, without reading the material, and runs it afterwards', async () => {
+    const dream = { training: true };
+    const status = () =>
+      ({ current: dream.training ? { status: 'training' } : null, back_by: null }) as unknown as DreamStatus;
+    const { h } = await setup({
+      longContext: fakeEngine().engine,
+      dream: () => ({ status, wake: async () => {}, noteActivity: () => {} }),
+    });
+    const att = await putText(h, text(8_000));
+    let extracts = 0;
+    const extract = h.agent.attachments.extract.bind(h.agent.attachments);
+    h.agent.attachments.extract = (...a: Parameters<typeof extract>) => {
+      extracts++;
+      return extract(...a);
+    };
+    const job = h.agent.longJobs.create({ thread_id: MAIN, instruction: 'Summarise', attachment_ids: [att.id] });
+    await h.agent.longJobs.whenIdle();
+    expect(h.agent.longJobs.require(job.id)).toMatchObject({
+      status: 'waiting',
+      error: 'Dream is training the core model',
+      retry_at: h.clock.now() + 5 * 60_000,
+    });
+    expect(extracts).toBe(0);
+    expect(jobRequests(h)).toHaveLength(0);
+
+    // Still training at the first retry: it waits again, still without any work.
+    await h.clock.advanceAsync(5 * 60_000);
+    await h.agent.longJobs.whenIdle();
+    expect(h.agent.longJobs.require(job.id).status).toBe('waiting');
+    expect(extracts).toBe(0);
+
+    dream.training = false;
+    await h.clock.advanceAsync(5 * 60_000);
+    await until(() => h.agent.longJobs.require(job.id).status === 'done');
+    expect(h.agent.longJobs.require(job.id)).toMatchObject({ mode: 'slot', error: null });
+    expect(extracts).toBe(1);
+  });
+
+  it("waits while the runner reports the engines busy (maintenance), using the runner's retry delay", async () => {
+    let busy: { reason: string; retryAfterMs?: number } | null = {
+      reason: 'the engines are busy (a smoke test)',
+      retryAfterMs: 60_000,
+    };
+    const fake = fakeEngine({ busy: () => busy });
+    const { h } = await setup({ longContext: fake.engine });
+    const att = await putText(h, text(120_000));
+    const job = h.agent.longJobs.create({ thread_id: MAIN, instruction: 'Read all', attachment_ids: [att.id] });
+    await h.agent.longJobs.whenIdle();
+    expect(h.agent.longJobs.require(job.id)).toMatchObject({
+      status: 'waiting',
+      error: 'the engines are busy (a smoke test)',
+      retry_at: h.clock.now() + 60_000,
+    });
+    expect(fake.runs).toHaveLength(0);
+    busy = null;
+    await h.clock.advanceAsync(60_000);
+    await until(() => h.agent.longJobs.require(job.id).status === 'done');
+    expect(fake.runs).toHaveLength(1);
+  });
+
+  it('retries a slot job when core is down (e.g. stopped for a Dream night) instead of failing it', async () => {
+    const chat = failingChat([engineDown, engineDown]);
+    const { h, notes } = await setup({ longContext: fakeEngine().engine, wrapChat: chat.wrap });
+    const att = await putText(h, text(8_000));
+    const job = h.agent.longJobs.create({ thread_id: MAIN, instruction: 'Summarise', attachment_ids: [att.id] });
+    await h.agent.longJobs.whenIdle();
+    const first = h.agent.longJobs.require(job.id);
+    expect(first.status).toBe('waiting');
+    expect(first.error).toMatch(/^the engine is unavailable \(engine unreachable/);
+    expect(first.retry_at).toBe(h.clock.now() + 30_000);
+    await h.clock.advanceAsync(30_000);
+    await h.agent.longJobs.whenIdle();
+    // Backoff doubles.
+    expect(h.agent.longJobs.require(job.id).retry_at).toBe(h.clock.now() + 60_000);
+    await h.clock.advanceAsync(60_000);
+    await until(() => h.agent.longJobs.require(job.id).status === 'done');
+    expect(resultNodes(h).map((n) => n.data?.status)).toEqual(['done']);
+    await until(() => notes.length === 1);
+    expect(notes[0]?.title).toBe('Long job finished');
+  });
+
+  it('fails a job once core stays down past the retry cap', async () => {
+    const chat = failingChat(Array.from({ length: LONG_JOB_ENGINE_RETRIES + 1 }, () => engineDown));
+    const { h } = await setup({ longContext: fakeEngine().engine, wrapChat: chat.wrap });
+    const att = await putText(h, text(8_000));
+    const job = h.agent.longJobs.create({ thread_id: MAIN, instruction: 'Summarise', attachment_ids: [att.id] });
+    await h.agent.longJobs.whenIdle();
+    for (let i = 0; i < LONG_JOB_ENGINE_RETRIES; i++) {
+      const j = h.agent.longJobs.require(job.id);
+      expect(j.status).toBe('waiting');
+      await h.clock.advanceAsync((j.retry_at ?? 0) - h.clock.now());
+      await until(() => h.agent.longJobs.require(job.id).status !== 'preparing' && !!chat.calls.n);
+      await h.agent.longJobs.whenIdle();
+    }
+    expect(h.agent.longJobs.require(job.id)).toMatchObject({ status: 'failed', error: /engine unreachable/ });
+    expect(chat.calls.n).toBe(LONG_JOB_ENGINE_RETRIES + 1);
+    expect(resultNodes(h).map((n) => n.data?.status)).toEqual(['failed']);
+  });
+
+  it('queues a slot job again on shutdown instead of cancelling it', async () => {
+    const started = gate();
+    const chat = failingChat([], { started: () => started.open(), release: new Promise(() => {}) });
+    const { h, notes } = await setup({ longContext: fakeEngine().engine, wrapChat: chat.wrap });
+    const att = await putText(h, text(8_000));
+    const job = h.agent.longJobs.create({ thread_id: MAIN, instruction: 'Summarise', attachment_ids: [att.id] });
+    await started.promise;
+    h.agent.longJobs.stop();
+    await h.agent.longJobs.whenIdle();
+    expect(h.agent.longJobs.require(job.id)).toMatchObject({ status: 'queued', error: null, ended_at: null });
+    expect(resultNodes(h)).toHaveLength(0);
+    expect(notes).toHaveLength(0);
+  });
+
+  it('on shutdown during a long job leaves core for the next start to restore and queues the job again', async () => {
+    const fake = fakeEngine();
+    const started = gate();
+    const chat = failingChat([], { started: () => started.open(), release: new Promise(() => {}) });
+    const { h } = await setup({ longContext: fake.engine, wrapChat: chat.wrap });
+    const att = await putText(h, text(120_000));
+    const job = h.agent.longJobs.create({ thread_id: MAIN, instruction: 'Read all', attachment_ids: [att.id] });
+    await started.promise;
+    h.agent.longJobs.stop();
+    await h.agent.longJobs.whenIdle();
+    // No 'restoring': the stop does not wait for a core restart.
+    expect(fake.runs).toEqual([['starting', 'running']]);
+    expect(h.agent.longJobs.require(job.id)).toMatchObject({ status: 'queued', mode: 'long' });
+    expect(resultNodes(h)).toHaveLength(0);
+  });
+
+  it('holds new conversation runs while core restarts for a long job, then runs them', async () => {
+    const fake = fakeEngine();
+    const held = gate();
+    fake.hold(held.promise);
+    const { h } = await setup({ longContext: fake.engine, dreamPollMs: 1000 });
+    h.mock.addScenarios([
+      { name: 'hello', priority: 100, match: { last_user_regex: 'hello there' }, steps: [{ text: 'Hi!' }] },
+    ]);
+    const att = await putText(h, text(120_000));
+    const job = h.agent.longJobs.create({ thread_id: MAIN, instruction: 'Read all', attachment_ids: [att.id] });
+    await until(() => h.agent.longJobs.require(job.id).status === 'starting');
+    expect(h.agent.longJobs.engineRestart()).toMatchObject({ phase: 'starting' });
+
+    const { runId } = await h.agent.send(MAIN, { text: 'hello there' });
+    await until(
+      () => h.agent.nodes.query("SELECT * FROM nodes WHERE thread_id = 0 AND kind = 'action'").length === 1,
+      3000,
+      'the hold chip',
+    );
+    const chip = h.agent.nodes.query("SELECT * FROM nodes WHERE thread_id = 0 AND kind = 'action'")[0]!;
+    expect(chip.content).toBe('Restarting for a long job — back in ~1 min');
+    expect(h.agent.runs.get(runId)!.status).toBe('queued');
+
+    held.open();
+    await until(() => h.agent.longJobs.require(job.id).status === 'done');
+    expect(h.agent.longJobs.engineRestart()).toBeNull();
+    await h.clock.advanceAsync(1000);
+    const out = await h.agent.waitRun(runId, { timeoutMs: 5000 });
+    expect(out.run.status).toBe('ok');
+    expect(h.agent.nodes.get(chip.id)!.data?.status).toBe('ok');
   });
 });

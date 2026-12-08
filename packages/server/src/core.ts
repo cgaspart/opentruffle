@@ -295,6 +295,13 @@ export function createCore(o: CoreOptions): Core {
     maxTokens: longEngine.maxTokens,
     available: () => longEngine.available(),
     active: () => longEngine.active(),
+    // Checked before a job gathers its material, slot-sized ones too: during a night, a smoke test,
+    // an adapter change or a profile switch core may be stopped or restarting.
+    busy() {
+      if (systemRef?.profileSwitching()) return { reason: 'an engine profile switch is running', retryAfterMs: 60_000 };
+      const why = dream?.orchestrator.busyReason();
+      return why ? { reason: `the engines are busy (${why})`, retryAfterMs: 60_000 } : null;
+    },
     async run(fn, ro) {
       if (systemRef?.profileSwitching()) {
         throw new agentPkg.LongContextBusyError('an engine profile switch is running', 60_000);

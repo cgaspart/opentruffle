@@ -58,12 +58,17 @@ export { DynamicTools, inlinedFunctionName, jsonSchemaOf, ToolCallError } from '
 export { blobServePolicy } from './http.js';
 export { extractUrls, LinkUnfurler, previewFromFetch } from './link-previews.js';
 export {
+  conservativeTokens,
+  isContextOverflow,
+  isTransientEngineError,
   LONG_JOB_ACTIVE,
   LONG_JOB_ANSWER_TOKENS,
+  LONG_JOB_ENGINE_RETRIES,
   LONG_JOB_THREAD_KINDS,
   LongContextBusyError,
   LongContextJobArgs,
   type LongContextPhase,
+  type LongContextRestart,
   type LongContextRunner,
   LongJob,
   LongJobCreate,
@@ -188,6 +193,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   const { db, bus, clock, settings } = deps;
   const newId = deps.newId ?? (() => kernelNewId());
   let manager: RunManager | undefined;
+  let longJobsRef: LongJobs | undefined;
 
   const nodes = new NodeStore(db, clock, bus);
   const threads = new ThreadStore(db, clock, bus, (id) => manager?.isRunning(id) ?? false);
@@ -277,6 +283,11 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     newId,
     limits: runLimits,
     ...(deps.dreamPollMs !== undefined ? { dreamPollMs: deps.dreamPollMs } : {}),
+    // Core is down while a long job restarts it (§1.4 L4): new runs wait instead of failing.
+    engineHold: () => {
+      const r = longJobsRef?.engineRestart();
+      return r ? { label: 'Restarting for a long job — back in ~1 min', since: r.since } : null;
+    },
   });
   manager = mgr;
 
@@ -291,7 +302,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   };
   registry.registerProvider(provider);
 
-  const longJobs = new LongJobs({
+  const longJobs: LongJobs = new LongJobs({
     db,
     clock,
     log,
@@ -302,10 +313,19 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     appendNode: (t, n) => mgr.appendNode(t, n),
     ...(deps.notifier ? { notifier: deps.notifier } : {}),
     engine: () => deps.longContext,
+    enginesHeld: () => {
+      if (!deps.dream) return null;
+      try {
+        return deps.dream().status().current?.status === 'training' ? 'Dream is training the core model' : null;
+      } catch {
+        return null;
+      }
+    },
     whenAgentIdle: () => mgr.whenIdle(),
     slotTokens: slotCtx,
     newId,
   });
+  longJobsRef = longJobs;
   const longJobProvider: ToolProvider = {
     id: 'long-jobs',
     tools: ({ threadKind }) => (LONG_JOB_THREAD_KINDS.includes(threadKind) ? [longJobTool(longJobs)] : []),

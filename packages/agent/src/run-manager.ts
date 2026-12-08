@@ -128,6 +128,12 @@ export interface RunManagerDeps {
   limits?: Partial<RunLimits>;
   /** How often a run waiting for Dream checks whether training finished. */
   dreamPollMs?: number;
+  /**
+   * Set while core is down for a planned restart outside Dream (a long job switching core to its
+   * 1M context and back, §1.4 L4): new runs wait, polled like a Dream hold, instead of failing on a
+   * stopped engine; a request the restart cuts off counts as fence-lost (retried once).
+   */
+  engineHold?: () => { label: string; since: number } | null;
 }
 
 type AbortReason = 'interrupt' | 'timeout' | 'preempt' | 'shutdown';
@@ -552,10 +558,24 @@ export class RunManager {
     }
   }
 
+  private engineHeld(): { label: string; since: number } | null {
+    try {
+      return this.d.engineHold?.() ?? null;
+    } catch (err) {
+      this.d.log.warn('engine hold check failed', { err: errorMessage(err) });
+      return null;
+    }
+  }
+
   /** Keep the run queued while Dream trains the core model: tell the user, wake Dream, poll. */
   private waitForDream(run: Run, backBy: number | null): void {
+    const text = backBy ? `Dreaming — back by ${this.formatTime(backBy)}` : 'Dreaming — back soon';
+    this.holdRun(run, text, true);
+  }
+
+  /** Keep the run queued while the engine is unavailable: an action chip with `text`, then poll. */
+  private holdRun(run: Run, text: string, wakeDream: boolean): void {
     if (!this.dreamNodes.has(run.id) && INTERACTIVE_TRIGGERS.includes(run.trigger)) {
-      const text = backBy ? `Dreaming — back by ${this.formatTime(backBy)}` : 'Dreaming — back soon';
       const node = this.d.nodes.insert(run.thread_id, {
         role: NODE_ROLE_BY_KIND.action,
         kind: 'action',
@@ -564,10 +584,12 @@ export class RunManager {
         run_id: run.id,
       });
       this.dreamNodes.set(run.id, node.id);
-      this.d
-        .dream?.()
-        .wake()
-        .catch((err: unknown) => this.d.log.warn('dream wake failed', { err: errorMessage(err) }));
+      if (wakeDream) {
+        this.d
+          .dream?.()
+          .wake()
+          .catch((err: unknown) => this.d.log.warn('dream wake failed', { err: errorMessage(err) }));
+      }
     }
     if (this.dreamTimers.has(run.thread_id)) return;
     const cancel = this.d.clock.setTimeout(() => {
@@ -726,6 +748,13 @@ export class RunManager {
         held = true;
         this.executing.delete(threadId);
         this.waitForDream(run0, training.backBy);
+        return;
+      }
+      const restart = this.engineHeld();
+      if (restart) {
+        held = true;
+        this.executing.delete(threadId);
+        this.holdRun(run0, restart.label, false);
         return;
       }
       // Abort and wait for any background compaction on this thread before acquiring the slot
@@ -1296,7 +1325,9 @@ export class RunManager {
   private onStepEnd(st: RunState, end: StepEnd): void {
     const cur = st.cur;
     if (!cur) return;
-    const fence = end.error !== undefined && isFenceLost(end.error);
+    // A request cut off by a planned core restart (engineHold) is fence-lost too: it is retried
+    // once the engine is back.
+    const fence = end.error !== undefined && (isFenceLost(end.error) || this.engineHeld() !== null);
     if (fence) st.fenceLost = true;
     const status =
       end.finish === 'abort' ? 'interrupted' : end.finish === 'error' ? (fence ? 'fence_lost' : 'error') : 'ok';
@@ -1715,7 +1746,7 @@ export class RunManager {
         error = `stopped after ${this.limits.maxSteps} steps`;
         break;
       case 'error':
-        status = st.fenceLost || isFenceLost(outcome.error) ? 'fence_lost' : 'error';
+        status = st.fenceLost || isFenceLost(outcome.error) || this.engineHeld() !== null ? 'fence_lost' : 'error';
         error = errorMessage(outcome.error);
         break;
     }
