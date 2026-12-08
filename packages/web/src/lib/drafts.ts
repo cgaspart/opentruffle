@@ -63,6 +63,21 @@ export function clearDraft(threadId: number): void {
   }
 }
 
+export function clearAllDrafts(): void {
+  const s = storage();
+  if (!s) return;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < s.length; i++) {
+      const k = s.key(i);
+      if (k?.startsWith(PREFIX)) keys.push(k);
+    }
+    for (const k of keys) s.removeItem(k);
+  } catch {
+    // ignore
+  }
+}
+
 /** Small typed wrapper for other per-device conveniences (hidden hints, toggles). */
 export function readPref<T>(key: string, fallback: T): T {
   const s = storage();

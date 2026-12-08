@@ -25,16 +25,25 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
  * cannot send the user to another site.
  */
 export function resolveNavigate(navigate: string | undefined, origin: string): string {
-  if (!navigate) return `${origin}/`;
+  let base: URL;
   try {
-    const u = new URL(navigate, origin);
-    if (u.origin !== origin) {
-      // A payload built with the box's other hostname (LAN vs tailnet) keeps its path.
-      return `${origin}${u.pathname}${u.search}${u.hash}`;
-    }
-    return u.href;
+    base = new URL(origin);
   } catch {
-    return `${origin}/`;
+    return '/';
+  }
+  const fallback = `${base.origin}/`;
+  if (!navigate) return fallback;
+  try {
+    const u = new URL(navigate, base);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return fallback;
+    if (!u.pathname.startsWith('/')) return fallback;
+    if (u.origin === base.origin) return u.href;
+    // A payload built with the box's other hostname (LAN vs tailnet) keeps its path,
+    // provided the re-parsed target still resolves strictly to this origin.
+    const out = new URL(`${u.pathname}${u.search}${u.hash}`, base);
+    return out.origin === base.origin ? out.href : fallback;
+  } catch {
+    return fallback;
   }
 }
 

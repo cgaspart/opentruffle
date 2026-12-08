@@ -52,7 +52,7 @@ expect "+ useradd --system --user-group --create-home --home-dir /home/opentruff
 expect "+ loginctl enable-linger opentruffle"
 expect "+ write /etc/opentruffle/opentruffle.toml (mode 0640, root:opentruffle)"
 expect "  | profile = \"standard\""
-expect "+ systemd-creds encrypt --with-key=auto --uid=opentruffle --name=vault - /etc/opentruffle/vault.cred"
+expect "+ systemd-creds encrypt --with-key=auto --uid=opentruffle --name=vault - - >/etc/opentruffle/vault.cred"
 expect "+ write /home/opentruffle/.config/containers/systemd/ot-llm-core.container"
 expect "+ write /etc/systemd/system/opentruffle-airgap.service"
 expect "+ write /etc/polkit-1/rules.d/50-opentruffle.rules"

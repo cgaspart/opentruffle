@@ -141,6 +141,8 @@ export function createFrontierClient(o: FrontierOptions): FrontierClientControl 
 
   async function askOpenAI(apiKey: string, model: string, prompt: string, signal?: AbortSignal): Promise<string> {
     const base = (o.openaiBaseUrl ?? 'https://api.openai.com').replace(/\/+$/, '');
+    const timeout = AbortSignal.timeout(120_000);
+    const reqSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let res: Response;
     try {
       res = await doFetch(`${base}/v1/chat/completions`, {
@@ -151,13 +153,19 @@ export function createFrontierClient(o: FrontierOptions): FrontierClientControl 
           messages: [{ role: 'user', content: prompt }],
           max_completion_tokens: maxTokens,
         }),
-        ...(signal ? { signal } : {}),
+        signal: reqSignal,
       });
     } catch (e) {
       if (signal?.aborted) throw signal.reason ?? e;
       throw new FrontierError('network', `OpenAI unreachable: ${(e as Error).message}`, { cause: e });
     }
-    const text = await res.text();
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason ?? e;
+      throw new FrontierError('network', `OpenAI response read failed: ${(e as Error).message}`, { cause: e });
+    }
     if (!res.ok) {
       let msg = text.slice(0, 300);
       try {
@@ -170,11 +178,19 @@ export function createFrontierClient(o: FrontierOptions): FrontierClientControl 
       if (res.status === 429) throw new FrontierError('rate_limited', `OpenAI rate limit: ${msg}`);
       throw new FrontierError('http', `OpenAI API error ${res.status}: ${msg}`);
     }
-    const body = JSON.parse(text) as {
+    let body: {
       choices?: { message?: { content?: string | null; refusal?: string | null }; finish_reason?: string }[];
     };
+    try {
+      body = JSON.parse(text) as typeof body;
+    } catch (e) {
+      throw new FrontierError('http', `OpenAI returned invalid JSON: ${text.slice(0, 200)}`, { cause: e });
+    }
     const choice = body.choices?.[0];
     if (choice?.message?.refusal) throw new FrontierError('refusal', `${model} declined: ${choice.message.refusal}`);
+    if (choice?.finish_reason === 'content_filter') {
+      throw new FrontierError('refusal', `${model} filtered this request`);
+    }
     return (choice?.message?.content ?? '').trim();
   }
 
@@ -184,7 +200,7 @@ export function createFrontierClient(o: FrontierOptions): FrontierClientControl 
     if (reason) throw new FrontierError('disabled', 'Frontier handoff is not enabled (Settings → Privacy)');
     const f = o.settings.get('frontier');
     const provider = f.provider as FrontierProvider;
-    const model = f.model ?? DEFAULT_FRONTIER_MODELS[provider];
+    const model = f.model?.trim() || DEFAULT_FRONTIER_MODELS[provider];
     const apiKey = await o.secret(FRONTIER_SECRET_KEYS[provider]);
     if (!apiKey)
       throw new FrontierError('no_key', `No ${provider} API key in the vault (${FRONTIER_SECRET_KEYS[provider]})`);
@@ -291,6 +307,9 @@ export function frontierTools(deps: FrontierToolDeps): ToolProvider {
         return { content: 'Frontier handoff is not available (disabled or air-gap mode).', isError: true };
       }
       const ids = [...new Set(parsed.data.include_node_ids ?? [])];
+      if (ids.length > 100) {
+        return { content: `too many include_node_ids (${ids.length}, max 100)`, isError: true };
+      }
       let nodes: NodeRow[] = [];
       if (ids.length > 0) {
         // Only nodes of the calling thread may leave the device: other conversations and System

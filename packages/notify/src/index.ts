@@ -421,6 +421,7 @@ export function createNotifier(deps: NotifyModuleDeps): NotifierModule {
           fetch: doFetch,
           timeoutMs,
           now: () => clock.now(),
+          allowLocalHttp: config.dev,
         }),
       ),
     );
@@ -748,6 +749,7 @@ export function http(deps: NotifyDeps): Hono {
   return createNotifyHttp({
     db: deps.db,
     vapidPublicKey: async () => (await cachedVapidKeys(vapidStore(deps, log))).publicKey,
+    allowLocalHttp: deps.config.dev,
   });
 }
 
@@ -770,6 +772,9 @@ export function notifyUserTool(notifier: NotifierModule): Tool {
         return { content: `invalid arguments: ${z.prettifyError(parsed.error)}`, isError: true };
       }
       const a = parsed.data;
+      if (!a.title.trim()) {
+        return { content: 'invalid arguments: title must not be empty', isError: true };
+      }
       // The model may be steered by untrusted content (emails, web pages): a tap must never open
       // a page outside the app, so only same-origin app paths are accepted.
       let link: string | undefined;

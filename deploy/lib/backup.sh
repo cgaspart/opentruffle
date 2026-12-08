@@ -16,13 +16,14 @@ ot_backup_dir() { printf '%s/backups' "$OT_DATA"; }
 
 # Snapshot the database to backups/NAME.sqlite.zst; prints the path.
 ot_backup_db() {
-  local name=$1 db out tmp
+  local name=$1 db out out_tmp tmp
   [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || ot_die "invalid backup name '$name'"
   db=$(ot_db_path)
   out="$(ot_backup_dir)/$name.sqlite.zst"
+  out_tmp="$(ot_backup_dir)/.$name.sqlite.zst.tmp"
   tmp="$(ot_backup_dir)/.$name.sqlite"
   if ot_is_dry_run; then
-    ot_as_user sqlite3 "$db" "VACUUM INTO '$tmp'" >&2
+    ot_as_user sqlite3 -cmd '.timeout 30000' "$db" "VACUUM INTO '$tmp'" >&2
     ot_as_user zstd -q -T0 --rm -o "$out" "$tmp" >&2
     printf '%s' "$out"
     return 0
@@ -31,9 +32,16 @@ ot_backup_db() {
     ot_warn "no database at $db yet; nothing to back up"
     return 1
   fi
-  ot_as_user rm -f "$tmp" "$out"
-  ot_as_user sqlite3 "$db" "VACUUM INTO '$tmp'" || ot_die "VACUUM INTO failed for $db"
-  ot_as_user zstd -q -T0 --rm -o "$out" "$tmp" || ot_die "zstd failed for $tmp"
+  ot_as_user rm -f -- "$tmp" "$out_tmp"
+  ot_as_user sqlite3 -cmd '.timeout 30000' "$db" "VACUUM INTO '$tmp'" || {
+    ot_as_user rm -f -- "$tmp"
+    ot_die "VACUUM INTO failed for $db"
+  }
+  ot_as_user zstd -q -T0 --rm -o "$out_tmp" "$tmp" || {
+    ot_as_user rm -f -- "$tmp" "$out_tmp"
+    ot_die "zstd failed for $tmp"
+  }
+  ot_as_user mv -f -- "$out_tmp" "$out" || ot_die "failed to install backup $out"
   printf '%s' "$out"
 }
 
@@ -51,11 +59,17 @@ ot_backup_rotate() {
 }
 
 ot_backup_run() {
-  local date db_out extras
+  local date db_out extras extras_tmp
   date=$(date +%Y-%m-%d)
   db_out=$(ot_backup_db "opentruffle-$date") || return 1
   extras="$(ot_backup_dir)/opentruffle-$date.extras.tar.zst"
-  ot_as_user tar --zstd -cf "$extras" -C "$OT_DATA" adapters vault
+  extras_tmp="$(ot_backup_dir)/.opentruffle-$date.extras.tar.zst.tmp"
+  ot_as_user rm -f -- "$extras_tmp"
+  ot_as_user tar --zstd -cf "$extras_tmp" -C "$OT_DATA" adapters vault || {
+    ot_as_user rm -f -- "$extras_tmp"
+    ot_die "tar failed for $extras"
+  }
+  ot_as_user mv -f -- "$extras_tmp" "$extras" || ot_die "failed to install backup $extras"
   ot_backup_rotate 'opentruffle-*.sqlite.zst'
   ot_backup_rotate 'opentruffle-*.extras.tar.zst'
   ot_ok "backup written: $db_out, $extras"

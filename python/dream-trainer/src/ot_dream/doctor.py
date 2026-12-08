@@ -425,6 +425,12 @@ def run_doctor(
     report.add("convert", outcome.metrics.gguf_path is not None, outcome.metrics.gguf_path or "export disabled")
 
     if server is not None and outcome.metrics.gguf_path:
+        import gc
+        import torch
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         try:
             text = server.run(outcome.metrics.gguf_path, work / "llama-server.log")
             report.add("llama_server", True, text[:200])

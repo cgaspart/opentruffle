@@ -69,7 +69,15 @@ ot_airgap_off() {
 
 # Show the counters and prove that egress from the service user is blocked.
 ot_airgap_verify() {
-  ot_airgap_status_json
+  local before loaded before_packets after after_packets
+  before=$(ot_airgap_status_json)
+  printf '%s\n' "$before"
+  loaded=$(jq -r .loaded <<<"$before" 2>/dev/null || echo false)
+  before_packets=$(jq -r .packets <<<"$before" 2>/dev/null || echo 0)
+  if [[ "$loaded" != true ]]; then
+    ot_err "air-gap nftables table is not loaded"
+    return 1
+  fi
   if ! id -u "$OT_USER" >/dev/null 2>&1; then
     ot_warn "user $OT_USER does not exist"
     return 1
@@ -78,7 +86,13 @@ ot_airgap_verify() {
     ot_err "test connect to $OT_AIRGAP_TEST_TARGET:443 as $OT_USER SUCCEEDED; air-gap is not effective"
     return 1
   fi
-  ot_ok "test connect to $OT_AIRGAP_TEST_TARGET:443 as $OT_USER was blocked"
+  after=$(ot_airgap_status_json)
+  after_packets=$(jq -r .packets <<<"$after" 2>/dev/null || echo 0)
+  if ((after_packets <= before_packets)); then
+    ot_err "test connect failed, but the air-gap drop counter did not increase ($before_packets -> $after_packets)"
+    return 1
+  fi
+  ot_ok "test connect to $OT_AIRGAP_TEST_TARGET:443 as $OT_USER was dropped by nftables ($before_packets -> $after_packets packets)"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

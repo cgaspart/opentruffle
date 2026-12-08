@@ -143,15 +143,27 @@ setup() {
   [ "$(ot_vapid_generate | jq -r .public_key)" != "$pub" ]
 }
 
+@test "VAPID private key normalization preserves short scalars and rejects zero keys" {
+  # 62-hex-char scalar (leading 0x00 omitted by OpenSSL) must be left-padded, not wiped to zeros.
+  short=$(printf 'ab%.0s' {1..31})
+  [ "$(ot_vapid_normalize_priv "$short")" = "00$short" ]
+  # 66-hex-char scalar (leading 0x00 sign byte added by OpenSSL) strips only the extra prefix byte.
+  padded="00$(printf 'cd%.0s' {1..32})"
+  [ "$(ot_vapid_normalize_priv "$padded")" = "$(printf 'cd%.0s' {1..32})" ]
+  # All-zero key is rejected.
+  run ot_vapid_normalize_priv "$(printf '00%.0s' {1..32})"
+  [ "$status" -eq 1 ]
+}
+
 @test "secrets are sealed with systemd-creds for the service user" {
   ot_stub systemd-creds
-  STUB_BODY_systemd_creds='cat >/dev/null; printf sealed >"${@: -1}"'
+  STUB_BODY_systemd_creds='cat >/dev/null; printf sealed'
   export STUB_BODY_systemd_creds
   ot_vault_key_ensure
   [ "$(cat "$OT_VAULT_CRED")" = sealed ]
   [ "$(stat -c %a "$OT_VAULT_CRED")" = 640 ]
   run stub_calls
-  [[ "${lines[0]}" == "systemd-creds encrypt --with-key=auto --uid=$OT_USER --name=vault - $OT_ETC/.cred."* ]]
+  [[ "${lines[0]}" == "systemd-creds encrypt --with-key=auto --uid=$OT_USER --name=vault - -" ]]
   # An existing key is kept unless forced (factory reset).
   ot_vault_key_ensure
   [ "$(wc -l <"$STUB_LOG")" -eq 1 ]
@@ -161,7 +173,7 @@ setup() {
 
 @test "sealing falls back to the host key when auto is rejected" {
   ot_stub systemd-creds
-  STUB_BODY_systemd_creds='cat >/dev/null; case "$*" in *with-key=auto*) exit 1 ;; esac; printf sealed >"${@: -1}"'
+  STUB_BODY_systemd_creds='cat >/dev/null; case "$*" in *with-key=auto*) exit 1 ;; esac; printf sealed'
   export STUB_BODY_systemd_creds
   run ot_vapid_ensure
   [ "$status" -eq 0 ]

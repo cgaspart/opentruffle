@@ -10,12 +10,15 @@ scenarios:
           profile: []
           memories:
             - op: create
+              kind: fact
               text: The user discussed plans worth remembering during this conversation.
+              confidence: 0.9
               tags: [mock]
               entities: []
               source_node_ids:
                 $each: '\[n:(\d+)\]'
                 $in: all
                 $template: "{{1|int}}"
+          relations: []
           insights: []
           corrections: []
