@@ -29,6 +29,13 @@ describe('system automations', () => {
 
   it('enqueues memory.weekly_review on Sunday 02:00 in the user timezone', async () => {
     const h = harness({ startScheduler: true, settings: { timezone: 'Europe/Berlin' } });
+    // Eleven simulated days of every system schedule is ~4800 fake-timer steps (meeting prep checks
+    // every 5 minutes), enough CPU to blow the test timeout when the whole workspace runs at once.
+    // Only the weekly review is under test: switch the others off as a user can.
+    const weekly = h.p.automations.scheduleFor('weekly_review')!;
+    for (const s of h.p.scheduler.list({ owner: 'system' })) {
+      if (s.id !== weekly.id) h.p.scheduler.update(s.id, { enabled: false });
+    }
     // Tue 12:00 UTC → Sun 13 02:00 Berlin = Sat 13 01:00 UTC.
     await h.clock.advanceAsync(utc(13, 0, 59) - T0);
     expect(jobsOf(h, JOB_TYPES.memoryWeeklyReview)).toHaveLength(0);

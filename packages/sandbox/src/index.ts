@@ -290,11 +290,15 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
     let r: InvocationResult;
     let budgetMs = timeoutMs;
     try {
-      // A nested run gets no more than what is left of its parent's deadline.
-      if (parent) budgetMs = Math.min(timeoutMs, Math.floor(parent.deadline - Date.now()));
+      // A nested run gets no more than what is left of its parent's deadline. The deadline is
+      // fixed here, before the sandbox spawns, and the invocation is cut off at exactly this
+      // instant, so a parent and the children it gave its remaining time to share one deadline.
+      const now = Date.now();
+      if (parent) budgetMs = Math.min(timeoutMs, Math.floor(parent.deadline - now));
       if (parent && budgetMs < 500) {
         return { content: `${name} was not started: its parent tool is about to run out of time.`, isError: true };
       }
+      const deadline = now + budgetMs;
       const handlers = createRpcHandlers(
         name,
         ctx,
@@ -305,7 +309,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
           kv: createFileKv(join(store.dir(name), 'kv.json')),
           log,
         },
-        { depth, deadline: Date.now() + budgetMs },
+        { depth, deadline },
       );
       ctx.progress(`Running ${name}`);
       r = await invoke({
@@ -320,6 +324,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
         },
         handlers,
         timeoutMs: budgetMs,
+        deadline,
         signal: ctx.signal,
       });
     } finally {

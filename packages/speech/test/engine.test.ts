@@ -34,7 +34,6 @@ describe('SherpaWorker', () => {
     });
     try {
       await w.start();
-      const t0 = Date.now();
       const first = w.request('transcribe', { samples: new Float32Array(16), sampleRate: 16000 });
       await new Promise((r) => setTimeout(r, 150));
       const second = w.request('vad.accept', { vad: 1, samples: new Float32Array(16) });
@@ -43,9 +42,9 @@ describe('SherpaWorker', () => {
       expect(b.status).toBe('rejected');
       const reason = (b as PromiseRejectedResult).reason as Error;
       expect(reason).toBeInstanceOf(WorkerCrashedError);
+      // Rejected together with the stuck request (its own 400 ms timer, started later, would have
+      // said "request vad.accept timed out"), whatever the wall-clock time under load.
       expect(reason.message).toMatch(/worker stopped: request transcribe timed out/);
-      // Rejected together with the stuck request, well before its own 400 ms timer would fire.
-      expect(Date.now() - t0).toBeLessThan(150 + 380);
       expect(records.some((r) => r.msg === 'speech worker timed out; restarting')).toBe(true);
 
       // The next request starts a fresh worker.

@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { PassThrough } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BRIDGE_LIMITS,
   createProcessRunner,
@@ -10,6 +11,8 @@ import {
   parseOutbound,
   RpcFault,
   type RpcHandlers,
+  type SandboxExit,
+  type SandboxRunner,
   type StartMessage,
 } from '../src/index.js';
 import { hasPython } from './helpers.js';
@@ -41,6 +44,95 @@ describe('protocol parsing', () => {
     expect(parseOutbound('[1,2]')).toBeNull();
     expect(parseOutbound('{"type":"request","id":"x","method":"m"}')).toBeNull();
     expect(parseOutbound('{"type":"bogus"}')).toBeNull();
+  });
+});
+
+/** A sandbox whose output the test writes: `reply(line)` is what the tool prints. */
+function scriptedRunner() {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  let exit!: (x: SandboxExit) => void;
+  const exited = new Promise<SandboxExit>((r) => {
+    exit = r;
+  });
+  const runner: SandboxRunner = {
+    kind: 'process',
+    start: () => ({
+      stdin,
+      stdout,
+      stderr,
+      exited,
+      spawnError: Promise.resolve(null),
+      kill: async () => exit({ code: null, signal: 'SIGKILL' }),
+    }),
+  };
+  const started = new Promise<void>((r) => stdin.once('data', () => r()));
+  return {
+    runner,
+    started,
+    reply: (m: unknown) => stdout.write(`${JSON.stringify(m)}\n`),
+    exit: () => exit({ code: 0, signal: null }),
+  };
+}
+
+describe('deadline', () => {
+  const T = Date.UTC(2026, 11, 8, 12);
+  beforeEach(() => {
+    // Only Date is faked: the deadline timer stays a real (long) timer that never gets to run.
+    vi.useFakeTimers({ toFake: ['Date'], now: T });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const invokeScripted = (o: { timeoutMs: number; deadline?: number }) => {
+    const s = scriptedRunner();
+    const done = invoke({
+      runner: s.runner,
+      spec: { id: 'test', mode: 'run', toolDir: '/nonexistent', network: false },
+      start: start(),
+      handlers: { request: async () => null },
+      ...o,
+    });
+    return { ...s, done };
+  };
+
+  it('a result that arrives before the deadline is the result', async () => {
+    const s = invokeScripted({ timeoutMs: 60_000 });
+    await s.started;
+    vi.setSystemTime(T + 59_999);
+    s.reply({ type: 'result', ok: true, value: 1 });
+    s.exit();
+    expect((await s.done).outcome).toEqual({ kind: 'result', value: 1 });
+  });
+
+  it('anything the tool reports at or after its deadline is a timeout, even before the timer runs', async () => {
+    const result = invokeScripted({ timeoutMs: 60_000 });
+    await result.started;
+    vi.setSystemTime(T + 60_000);
+    result.reply({ type: 'result', ok: true, value: 1 });
+    expect((await result.done).outcome).toEqual({ kind: 'timeout' });
+
+    // A ToolError the tool caught and re-raised (a nested run cut off at this same deadline).
+    const error = invokeScripted({ timeoutMs: 60_000 });
+    await error.started;
+    vi.setSystemTime(T + 60_000 + 60_001);
+    error.reply({ type: 'result', ok: false, error: { type: 'ToolError', message: 'child timed out' } });
+    expect((await error.done).outcome).toEqual({ kind: 'timeout' });
+  });
+
+  it('an explicit deadline is the cut-off, however long ago it was fixed', async () => {
+    // The deadline was fixed (and handed to nested runs) before the sandbox spawned.
+    const s = invokeScripted({ timeoutMs: 60_000, deadline: T + 1000 });
+    await s.started;
+    vi.setSystemTime(T + 1000);
+    s.reply({ type: 'result', ok: true, value: 1 });
+    expect((await s.done).outcome).toEqual({ kind: 'timeout' });
+
+    // Already past: the invocation times out without waiting for the tool.
+    const late = invokeScripted({ timeoutMs: 60_000, deadline: T });
+    expect((await late.done).outcome).toEqual({ kind: 'timeout' });
   });
 });
 
@@ -313,7 +405,8 @@ describe.skipIf(!hasPython)('RPC bridge with the Python runner (process runner)'
     expect(r.outcome).toEqual({ kind: 'timeout' });
     // Answers stop once the pipe is full instead of piling up in core's memory.
     expect(answered).toBeLessThan(10);
-  });
+    // It runs into its 3 s deadline by design: leave room above that for a busy machine.
+  }, 15_000);
 
   it('reports an interpreter that cannot be started as unavailable', async () => {
     writeFileSync(join(dir, 'tool.py'), 'def run(args, ot):\n    return 1\n');

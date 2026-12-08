@@ -236,7 +236,9 @@ describe('parsePages', () => {
     const t0 = performance.now();
     expect(parsePages('1-99999999999', 3)).toEqual([1, 2, 3]);
     expect(parsePages('99999999990-99999999999', 3)).toEqual([]);
-    expect(performance.now() - t0).toBeLessThan(50);
+    // Iterating those ranges would take minutes; the bound only has to tell that apart from a
+    // clamp, with room for a busy machine (a GC pause or a descheduled worker).
+    expect(performance.now() - t0).toBeLessThan(1000);
     expect(() => parsePages('x', 3)).toThrow(/invalid page range/);
   });
 

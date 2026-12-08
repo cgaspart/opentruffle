@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { BuiltinApp, CatalogIndex } from '@opentruffle/shared';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AgeError,
   ageDecrypt,
@@ -826,7 +826,8 @@ describe('HI-26 & M29: FileVault rekey atomicity, prototype safety, and seal/uns
       };
       const v = createFileVault({ path: join(dir, 'v.age'), keys: [slowSource] });
       const unsealP = v.unseal();
-      await new Promise((r) => setTimeout(r, 10));
+      // seal() lands while unseal() is waiting for the key.
+      await vi.waitFor(() => expect(releaseKey).toBeTypeOf('function'));
       v.seal();
       releaseKey();
       await expect(unsealP).rejects.toThrow(VaultError);
@@ -920,12 +921,13 @@ describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
       });
       const p1 = freshTokens(m.runtime, { vault_ref: 'connection:c1' });
       const p2 = freshTokens(m.runtime, { vault_ref: 'connection:c1' });
-      await new Promise((r) => setTimeout(r, 10));
-      expect(refreshCalls).toBe(1);
+      // The refresh is in flight (reading the vault first takes real I/O time).
+      await vi.waitFor(() => expect(refreshCalls).toBe(1));
       // Delete vault record while refresh is in flight.
       await m.vault.delete('connection:c1');
       releaseRefresh();
       await Promise.all([p1, p2]);
+      expect(refreshCalls).toBe(1);
       // Must NOT have resurrected the deleted vault record!
       expect(await m.vault.get('connection:c1')).toBeNull();
 
@@ -939,7 +941,7 @@ describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
         },
       });
       const r1 = freshTokens(m.runtime, { vault_ref: 'connection:c2' });
-      await new Promise((r) => setTimeout(r, 10));
+      await vi.waitFor(() => expect(refreshCalls).toBe(2));
       await m.vault.put('connection:c2', {
         values: {},
         oauth: { access_token: 'reconnected-at', refresh_token: 'reconnected-rt', token_type: 'Bearer' },

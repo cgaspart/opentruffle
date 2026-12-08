@@ -55,7 +55,14 @@ export interface InvokeOptions {
   spec: SandboxSpec;
   start: StartMessage;
   handlers: RpcHandlers;
+  /** How long the tool may run, from the start of `invoke` (unless `deadline` is given). */
   timeoutMs: number;
+  /**
+   * Epoch ms (`Date.now()`) when the invocation is cut off, instead of `timeoutMs` after `invoke`
+   * starts. Pass the deadline nested runs are measured against (`ToolScope.deadline`), so a
+   * parent never outlives the deadline its children were given (spawning the sandbox takes time).
+   */
+  deadline?: number;
   signal?: AbortSignal;
   /** Longest protocol line accepted from the sandbox (default 8 MiB). */
   maxLineBytes?: number;
@@ -90,6 +97,7 @@ function requestIdOf(line: string): number | null {
 
 export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
   const started = Date.now();
+  const deadline = o.deadline ?? started + o.timeoutMs;
   const maxLine = o.maxLineBytes ?? DEFAULT_MAX_LINE;
   const maxRequests = o.maxRequests ?? 500;
   const stderrMax = o.stderrTail ?? 16 * 1024;
@@ -120,6 +128,12 @@ export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
   });
   const settle = (x: InvocationOutcome) => {
     if (settled) return;
+    // Whatever the tool reports at or after its deadline is too late, even when the deadline timer
+    // has not run yet (a busy event loop, or a nested run cut off at this same deadline whose
+    // error the tool caught and returned).
+    if ((x.kind === 'result' || x.kind === 'error' || x.kind === 'crashed') && Date.now() >= deadline) {
+      x = { kind: 'timeout' };
+    }
     settled = x;
     resolveOutcome(x);
     invocation.abort(new Error(`the tool invocation ended (${x.kind})`));
@@ -290,7 +304,14 @@ export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
   });
   proc.stderr.on('error', () => {});
 
-  const timer = setTimeout(() => settle({ kind: 'timeout' }), o.timeoutMs);
+  // Timers can fire a little before `Date.now()` reaches the deadline; re-arm until it has.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onDeadline = () => {
+    const left = deadline - Date.now();
+    if (left > 0) timer = setTimeout(onDeadline, left);
+    else settle({ kind: 'timeout' });
+  };
+  onDeadline();
   const onAbort = () => settle({ kind: 'aborted' });
   o.signal?.addEventListener('abort', onAbort, { once: true });
 

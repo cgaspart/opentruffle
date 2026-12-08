@@ -333,20 +333,37 @@ describe('integration: a ProcessRunner app pushes context over HTTP', { timeout:
 
   it('runs a cycle whose submit_text lands as a context item', async () => {
     expect(connectionId).toBeTruthy();
+    const items = () =>
+      b.ot.core.db
+        .prepare(
+          'SELECT app_id, content, external_id, priority FROM context_items WHERE connection_id = ? ORDER BY external_id',
+        )
+        .all(connectionId);
+    const checkIn = (n: number) => ({
+      app_id: 'dev.opentruffle.test.push',
+      content: `Push app check-in #${n}.`,
+      external_id: `push-checkin-${n}`,
+      priority: 'low',
+    });
+    // The install kicked off a first cycle (a queued app.cycle job the running queue picks up on
+    // its own time): wait for it, so the run below is the second one and never races it.
+    const firstCycle = () =>
+      b.ot.core.jobs
+        .list({ type: JOB_TYPES.appCycle })
+        .filter((j) => (j.payload as { connection_id?: string }).connection_id === connectionId);
+    await until(
+      () => firstCycle().length > 0 && firstCycle().every((j) => j.state !== 'queued' && j.state !== 'running'),
+      60_000,
+      'the first cycle after install',
+    );
+    expect(firstCycle().map((j) => j.state)).toEqual(['done']);
+    expect(b.ot.core.apps.repo.state(connectionId)).toMatchObject({ last_cycle_status: 'ok', last_error: null });
+    expect(items()).toEqual([checkIn(1)]);
+
     const cycle = await b.ot.core.apps.runCycle(connectionId);
     expect(b.ot.core.apps.repo.state(connectionId)).toMatchObject({ last_cycle_status: 'ok', last_error: null });
     expect(cycle.auth_failure).toBe(false);
-    const rows = b.ot.core.db
-      .prepare('SELECT app_id, content, external_id, priority FROM context_items WHERE connection_id = ?')
-      .all(connectionId);
-    expect(rows).toEqual([
-      {
-        app_id: 'dev.opentruffle.test.push',
-        content: 'Push app check-in #1.',
-        external_id: 'push-checkin-1',
-        priority: 'low',
-      },
-    ]);
+    expect(items()).toEqual([checkIn(1), checkIn(2)]);
   }, 60_000);
 
   it('answers POST /api/apps/context by the app token, not as an API key', async () => {

@@ -10,6 +10,7 @@ import {
   type SandboxRunner,
   type SandboxSpec,
   toolAppId,
+  toolScope,
 } from '../src/index.js';
 import { type Harness, harness, hasPython, toolCtx } from './helpers.js';
 
@@ -298,23 +299,27 @@ describe.skipIf(!hasPython)('self-authored tools', () => {
   it('a nested run gets only what is left of its parent deadline', async () => {
     const h2 = harness();
     try {
-      const s2 = make(h2, { timeoutMs: 4000 });
-      const budgets: number[] = [];
+      const s2 = make(h2, { timeoutMs: 6000 });
+      const children: { left: number; deadline: number; ended: number }[] = [];
+      let parentDeadline = 0;
       h2.onCall = async (name, args, ctx) => {
         if (name === 'pause') {
-          await new Promise((r) => setTimeout(r, 2000));
+          // Leave the parent 2 s, measured from its own deadline rather than from when the call
+          // arrives: how long Python takes to start depends on how busy the machine is.
+          parentDeadline = toolScope.getStore()!.deadline;
+          await new Promise((r) => setTimeout(r, Math.max(0, parentDeadline - Date.now() - 2000)));
           return { content: 'ok' };
         }
-        const t0 = Date.now();
+        const left = toolScope.getStore()!.deadline - Date.now();
         const r = await tool(s2, 'tool_run').execute(args, { ...toolCtx(), runId: ctx.runId });
-        budgets.push(Date.now() - t0);
+        children.push({ left, deadline: parentDeadline, ended: Date.now() });
         return r;
       };
       await s2.create({
         name: 'sleeper',
         description: 'sleeper',
         schema: {},
-        code: 'import time\ndef run(args, ot):\n    time.sleep(5)\n',
+        code: 'import time\ndef run(args, ot):\n    time.sleep(30)\n',
       });
       await s2.create({
         name: 'parent',
@@ -330,12 +335,17 @@ describe.skipIf(!hasPython)('self-authored tools', () => {
         ].join('\n'),
       });
       const r = await s2.run('parent', {}, toolCtx());
-      expect(r.isError).toBe(true);
-      expect(r.content).toContain('timed out');
+      // The parent times out at its deadline, even though the child's timeout reached it as a
+      // ToolError it caught and returned: anything it reports from then on is too late.
+      expect(r).toMatchObject({ isError: true, content: expect.stringContaining('timed out') });
       // The child (its own signal is not linked here) was cut short at its parent's deadline
-      // instead of running its own 4 s.
-      await vi.waitFor(() => expect(budgets).toHaveLength(1), { timeout: 5000 });
-      expect(budgets[0]).toBeLessThan(3200);
+      // instead of running its own 6 s (it would have ended 4 s after that deadline).
+      await vi.waitFor(() => expect(children).toHaveLength(1), { timeout: 10_000 });
+      const [child] = children;
+      expect(child!.left).toBeGreaterThan(500);
+      expect(child!.left).toBeLessThanOrEqual(2000);
+      expect(child!.ended).toBeGreaterThanOrEqual(child!.deadline);
+      expect(child!.ended - child!.deadline).toBeLessThan(2500);
     } finally {
       h2.close();
     }

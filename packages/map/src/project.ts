@@ -11,7 +11,7 @@
  * Loaded by the projection worker (type-stripped by Node from source): relative imports use the
  * `.ts` extension (rewritten to `.js` on build) and only erasable syntax is allowed.
  */
-import { Worker } from 'node:worker_threads';
+import { Worker, type WorkerOptions } from 'node:worker_threads';
 import umapPkg from 'umap-js';
 import { type ClusterNode, type ClusterParams, clusterTree } from './cluster.ts';
 import { NeighborIndex, sampleIndices, seededRandom } from './vec.ts';
@@ -326,6 +326,9 @@ export class ProjectionStartError extends Error {
 
 type WorkerMessage = { ready: true } | { ok: true; out: ComputeOutput } | { ok: false; error: string };
 
+/** The part of a `node:worker_threads` Worker the runner uses. */
+export type ProjectionWorker = Pick<Worker, 'on' | 'once' | 'off' | 'postMessage' | 'terminate'>;
+
 /**
  * A fresh worker thread per computation (rebuilds are hours apart, so there is nothing to keep
  * warm). Aborting terminates the worker. Typed arrays are transferred, not copied. The worker
@@ -336,15 +339,17 @@ export function workerRunner(
     resourceLimits?: { maxOldGenerationSizeMb?: number };
     /** Worker entry (defaults to `WORKER_URL`). */
     url?: URL;
+    /** Starts the worker (defaults to `new Worker(url, options)`); for tests. */
+    spawn?: (url: URL, options: WorkerOptions) => ProjectionWorker;
   } = {},
 ): ProjectionRunner {
   return {
     run(input, signal) {
       return new Promise<ComputeOutput>((resolve, reject) => {
         if (signal?.aborted) return reject(abortError());
-        let worker: Worker;
+        let worker: ProjectionWorker;
         try {
-          worker = new Worker(o.url ?? WORKER_URL, {
+          worker = (o.spawn ?? ((url, options) => new Worker(url, options)))(o.url ?? WORKER_URL, {
             workerData: { marker: WORKER_MARKER },
             ...(o.resourceLimits ? { resourceLimits: o.resourceLimits } : {}),
           });
@@ -381,8 +386,15 @@ export function workerRunner(
           finish(() => (msg.ok ? resolve(msg.out) : reject(new Error(`map projection failed: ${msg.error}`))));
         };
         worker.on('message', onMessage);
-        worker.once('error', (err) => fail(err));
-        worker.once('exit', (code) => fail(new Error(`map projection worker exited with code ${code}`)));
+        // An uncaught error reaches us on the worker's internal port, which is not ordered with
+        // the messages it posted before it (`ready`): judged now, a crash right after the worker
+        // reported ready can look like a start failure. 'exit' always follows 'error', and Node
+        // delivers every pending message before it, so the error is judged there.
+        let error: Error | null = null;
+        worker.once('error', (err) => {
+          error = err;
+        });
+        worker.once('exit', (code) => fail(error ?? new Error(`map projection worker exited with code ${code}`)));
         try {
           const transfer: ArrayBuffer[] = [];
           // Copy so the caller's buffers stay usable after the transfer.
