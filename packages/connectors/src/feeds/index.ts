@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, Tool } from '@opentruffle/shared';
 import { z } from 'zod';
-import { classifyIp } from '../web/fetch.js';
+import { classifyIp, guardedDispatcher, type Lookup } from '../web/fetch.js';
 import { ensureOk, HttpError, readLimited, request } from '../web/http.js';
 import { clip, defineTool, READ, ToolFailure } from '../web/kit.js';
 import { type FeedEntry, NotAFeedError, type ParsedFeed, parseFeed } from './parse.js';
@@ -30,11 +31,15 @@ export {
 //   (proactive/src/feeds.ts); its result `data` is FeedsRecentResult below.
 // - Background cycle (hourly): new entries per feed become one low-priority context item (a
 //   digest), so triage can surface an interesting post on Home and memory learns the user's
-//   interests. ETag / Last-Modified make unchanged feeds cost one 304.
+//   interests. ETag / Last-Modified make unchanged feeds cost one 304. A subscription that is a
+//   website remembers the feed it advertises (cursor `resolved`) and polls that feed directly
+//   with the feed's own validators; the page is read again only when that feed is gone.
 //
 // Feed URLs are the user's own (a self-hosted reader on the LAN is fine), but feed servers are
-// not trusted: http(s) only, and no hop of a redirect may reach this box itself (localhost,
-// loopback, link-local or unspecified addresses, where the engines listen without auth, §2.2).
+// not trusted: http(s) only, and no hop (redirect or autodiscovered link) may reach this box
+// itself (localhost, loopback, link-local or unspecified addresses, where the engines listen
+// without auth, §2.2). Host names are resolved and checked before each request, and again when
+// the socket connects (web_fetch's guarded dispatcher), so DNS rebinding cannot get past it.
 // ---------------------------------------------------------------------------
 
 export const FEEDS_BUNDLE_ID = 'dev.opentruffle.feeds';
@@ -134,7 +139,28 @@ async function subscriptions(conn: ConnectionCtx): Promise<string[]> {
 // Fetching
 // ---------------------------------------------------------------------------
 
-/** Refuse URLs that are not http(s) or that name this box (localhost, loopback, link-local). */
+/** DNS-aware network options for feed requests (tests inject the lookup). */
+export interface FeedNetOptions {
+  /** Resolution used for the address checks (default: node:dns lookup, all addresses). */
+  lookup?: Lookup;
+}
+
+const defaultLookup: Lookup = (host) => dnsLookup(host, { all: true, verbatim: true });
+
+/** A feed that is not one (any more): the page or URL no longer serves RSS, Atom or JSON Feed. */
+export class NotAFeedFailure extends ToolFailure {
+  override name = 'NotAFeedFailure';
+}
+
+const thisBox = (host: string, via?: string) =>
+  new ToolFailure(
+    `${host}${via ? ` resolves to this box (${via})` : ' is this box itself'}; feeds must come from another host`,
+  );
+
+/**
+ * Refuse URLs that are not http(s) or that literally name this box (localhost, loopback,
+ * link-local). Host names are checked after resolution by `checkFeedUrl`.
+ */
 export function assertFeedUrl(raw: string): URL {
   let u: URL;
   try {
@@ -145,8 +171,27 @@ export function assertFeedUrl(raw: string): URL {
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new ToolFailure(`${raw}: only http and https feeds`);
   const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (host === 'localhost' || host.endsWith('.localhost') || (isIP(host) && classifyIp(host) === 'local')) {
-    throw new ToolFailure(`${host} is this box itself; feeds must come from another host`);
+    throw thisBox(host);
   }
+  return u;
+}
+
+/**
+ * `assertFeedUrl` plus DNS: a host name that resolves to a local address (loopback, link-local,
+ * unspecified) is refused. LAN addresses are allowed (a self-hosted reader).
+ */
+export async function checkFeedUrl(raw: string, o: FeedNetOptions = {}): Promise<URL> {
+  const u = assertFeedUrl(raw);
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (isIP(host)) return u;
+  let addrs: { address: string }[];
+  try {
+    addrs = await (o.lookup ?? defaultLookup)(host);
+  } catch (err) {
+    throw new HttpError(0, `cannot resolve ${host}: ${(err as { code?: string }).code ?? errText(err)}`);
+  }
+  if (!addrs.length) throw new HttpError(0, `cannot resolve ${host}`);
+  for (const a of addrs) if (classifyIp(a.address) === 'local') throw thisBox(host, a.address);
   return u;
 }
 
@@ -156,22 +201,39 @@ export interface FeedValidators {
 }
 
 export type FeedFetch =
-  | { status: 'ok'; url: string; feed: ParsedFeed; validators: FeedValidators }
+  | {
+      status: 'ok';
+      /** Final URL of the feed (after redirects). */
+      url: string;
+      /** The feed URL an HTML page advertised, when `url` was reached by autodiscovery. */
+      discovered?: string;
+      feed: ParsedFeed;
+      /** Validators of the feed response (for the discovered feed, not the page). */
+      validators: FeedValidators;
+    }
   | { status: 'not_modified' };
+
+export interface FetchFeedOptions extends FeedNetOptions {
+  signal?: AbortSignal;
+  validators?: FeedValidators;
+  /** Follow an HTML page to the feed it advertises (default true). */
+  discover?: boolean;
+}
 
 /**
  * GET a feed (following up to five checked redirects). With `validators`, a 304 resolves
- * `not_modified`. An HTML page that advertises a feed is followed to it once (autodiscovery).
+ * `not_modified`. An HTML page that advertises a feed is followed to it once (autodiscovery);
+ * the page itself is never sent validators then, and the result names the discovered feed.
  */
-export async function fetchFeed(
-  fetchFn: typeof fetch,
-  url: string,
-  o: { signal?: AbortSignal; validators?: FeedValidators; discover?: boolean } = {},
-): Promise<FeedFetch> {
-  let current = assertFeedUrl(url).toString();
+export async function fetchFeed(fetchFn: typeof fetch, url: string, o: FetchFeedOptions = {}): Promise<FeedFetch> {
+  const net: FeedNetOptions = o.lookup ? { lookup: o.lookup } : {};
+  // Connect-time check: the address the socket uses is checked again (rebinding).
+  const dispatcher = guardedDispatcher({ ...net, allowPrivateNetworks: true });
+  let current = (await checkFeedUrl(url, net)).toString();
   let res: Response | undefined;
   for (let hop = 0; ; hop++) {
     res = await request(fetchFn, current, {
+      dispatcher,
       headers: {
         'user-agent': FEED_UA,
         accept: ACCEPT,
@@ -187,7 +249,7 @@ export async function fetchFeed(
     await res.body?.cancel().catch(() => undefined);
     if (!loc) throw new HttpError(res.status, `${new URL(current).host} redirected without a location`);
     if (hop >= MAX_REDIRECTS) throw new ToolFailure(`too many redirects fetching ${url}`);
-    current = assertFeedUrl(new URL(loc, current).toString()).toString();
+    current = (await checkFeedUrl(new URL(loc, current).toString(), net)).toString();
   }
   if (res.status === 304) {
     await res.body?.cancel().catch(() => undefined);
@@ -204,14 +266,16 @@ export async function fetchFeed(
     return { status: 'ok', url: current, feed: parseFeed(body.text, current), validators };
   } catch (err) {
     if (err instanceof NotAFeedError && err.discovered.length && o.discover !== false) {
-      const next = await fetchFeed(fetchFn, err.discovered[0]!, {
+      const feedUrl = err.discovered[0]!;
+      // No validators: the ones passed in (if any) were for this page, not for the feed.
+      const next = await fetchFeed(fetchFn, feedUrl, {
+        ...net,
         ...(o.signal ? { signal: o.signal } : {}),
         discover: false,
       });
-      // Validators belong to the feed, not the page that pointed at it.
-      return next;
+      return next.status === 'ok' ? { ...next, discovered: feedUrl } : next;
     }
-    if (err instanceof NotAFeedError) throw new ToolFailure(`${url}: ${err.message}`);
+    if (err instanceof NotAFeedError) throw new NotAFeedFailure(`${url}: ${err.message}`);
     throw err;
   }
 }
@@ -251,11 +315,14 @@ const toRecord = (feedUrl: string, feed: ParsedFeed, e: FeedEntry): FeedItemReco
 export async function recentEntries(
   fetchFn: typeof fetch,
   feeds: readonly string[],
-  o: { since: number; maxPerFeed: number; signal?: AbortSignal },
+  o: FeedNetOptions & { since: number; maxPerFeed: number; signal?: AbortSignal },
 ): Promise<FeedsRecentResult> {
   const results = await mapLimit(feeds, FETCH_CONCURRENCY, async (url) => {
     try {
-      const r = await fetchFeed(fetchFn, url, o.signal ? { signal: o.signal } : {});
+      const r = await fetchFeed(fetchFn, url, {
+        ...(o.lookup ? { lookup: o.lookup } : {}),
+        ...(o.signal ? { signal: o.signal } : {}),
+      });
       if (r.status !== 'ok') return { status: { url, ok: true, items: 0 }, items: [] as FeedItemRecord[] };
       const dated = r.feed.entries.some((e) => e.published !== undefined);
       const picked = (dated ? r.feed.entries.filter((e) => (e.published ?? 0) >= o.since) : r.feed.entries)
@@ -286,7 +353,7 @@ export const fmtItem = (i: FeedItemRecord, summaryChars = 240): string =>
 // Tools
 // ---------------------------------------------------------------------------
 
-export function feedsTools(conn: ConnectionCtx): Tool[] {
+export function feedsTools(conn: ConnectionCtx, net: FeedNetOptions = {}): Tool[] {
   const env = { service: 'Feeds', conn };
   return [
     defineTool(
@@ -326,7 +393,12 @@ export function feedsTools(conn: ConnectionCtx): Tool[] {
               data,
             };
           }
-          const r = await recentEntries(conn.fetch, feeds, { since, maxPerFeed: a.max_per_feed, signal: ctx.signal });
+          const r = await recentEntries(conn.fetch, feeds, {
+            ...net,
+            since,
+            maxPerFeed: a.max_per_feed,
+            signal: ctx.signal,
+          });
           const failed = r.feeds.filter((f) => !f.ok);
           if (failed.length === r.feeds.length) {
             throw new ToolFailure(`no feed could be read: ${failed.map((f) => `${f.url} (${f.error})`).join('; ')}`);
@@ -363,6 +435,11 @@ export function feedsTools(conn: ConnectionCtx): Tool[] {
 interface FeedCursor extends FeedValidators {
   /** Hashed ids of entries already seen (newest first). */
   seen: string[];
+  /**
+   * The feed a website subscription advertised (autodiscovery). Polled directly; the validators
+   * above belong to it, never to the subscription (page) URL.
+   */
+  resolved?: string;
 }
 
 interface CyclePosition {
@@ -384,6 +461,7 @@ export function readCyclePosition(raw: string | undefined): CyclePosition {
           seen: c.seen.filter((x): x is string => typeof x === 'string').slice(0, SEEN_PER_FEED),
           ...(typeof c.etag === 'string' ? { etag: c.etag } : {}),
           ...(typeof c.last_modified === 'string' ? { last_modified: c.last_modified } : {}),
+          ...(typeof c.resolved === 'string' && /^https?:\/\//i.test(c.resolved) ? { resolved: c.resolved } : {}),
         };
       }
       return { v: 1, feeds };
@@ -413,8 +491,52 @@ export function feedDigest(feedUrl: string, feed: ParsedFeed, fresh: FeedEntry[]
   };
 }
 
+const validatorsOf = (c: FeedCursor | undefined): FeedValidators | undefined =>
+  c && (c.etag || c.last_modified)
+    ? { ...(c.etag ? { etag: c.etag } : {}), ...(c.last_modified ? { last_modified: c.last_modified } : {}) }
+    : undefined;
+
+/** The remembered feed of a website subscription is gone (404/410) or no longer a feed. */
+const feedGone = (err: unknown) =>
+  err instanceof NotAFeedFailure || (err instanceof HttpError && (err.status === 404 || err.status === 410));
+
+/**
+ * Poll one subscription. A website subscription polls its remembered feed directly with that
+ * feed's validators, and reads the page again (without validators) only when the feed is gone.
+ */
+async function pollSubscription(
+  fetchFn: typeof fetch,
+  url: string,
+  before: FeedCursor | undefined,
+  o: FeedNetOptions & { signal: AbortSignal },
+): Promise<{ fetched: FeedFetch; resolved?: string }> {
+  const base = { ...(o.lookup ? { lookup: o.lookup } : {}), signal: o.signal };
+  const validators = validatorsOf(before);
+  if (before?.resolved) {
+    try {
+      const fetched = await fetchFeed(fetchFn, before.resolved, {
+        ...base,
+        discover: false,
+        ...(validators ? { validators } : {}),
+      });
+      return { fetched, resolved: before.resolved };
+    } catch (err) {
+      if (!feedGone(err)) throw err;
+    }
+    const fetched = await fetchFeed(fetchFn, url, base);
+    return fetched.status === 'ok' && fetched.discovered ? { fetched, resolved: fetched.discovered } : { fetched };
+  }
+  const fetched = await fetchFeed(fetchFn, url, { ...base, ...(validators ? { validators } : {}) });
+  return fetched.status === 'ok' && fetched.discovered ? { fetched, resolved: fetched.discovered } : { fetched };
+}
+
 /** Poll every subscribed feed and submit one digest item per feed with new entries. */
-export async function feedsCycle(conn: ConnectionCtx, sink: ContextSink, signal: AbortSignal): Promise<CycleResult> {
+export async function feedsCycle(
+  conn: ConnectionCtx,
+  sink: ContextSink,
+  signal: AbortSignal,
+  net: FeedNetOptions = {},
+): Promise<CycleResult> {
   const feeds = await subscriptions(conn);
   const prev = readCyclePosition(conn.cursor.get());
   const next: CyclePosition = { v: 1, feeds: {} };
@@ -425,17 +547,7 @@ export async function feedsCycle(conn: ConnectionCtx, sink: ContextSink, signal:
   await mapLimit(feeds, FETCH_CONCURRENCY, async (url) => {
     const before = prev.feeds[url];
     try {
-      const r = await fetchFeed(conn.fetch, url, {
-        signal,
-        ...(before
-          ? {
-              validators: {
-                ...(before.etag ? { etag: before.etag } : {}),
-                ...(before.last_modified ? { last_modified: before.last_modified } : {}),
-              },
-            }
-          : {}),
-      });
+      const { fetched: r, resolved } = await pollSubscription(conn.fetch, url, before, { ...net, signal });
       if (r.status === 'not_modified') {
         if (before) next.feeds[url] = before;
         return;
@@ -454,6 +566,7 @@ export async function feedsCycle(conn: ConnectionCtx, sink: ContextSink, signal:
       next.feeds[url] = {
         seen: [...new Set([...hashed.map((x) => x.h), ...(before?.seen ?? [])])].slice(0, SEEN_PER_FEED),
         ...r.validators,
+        ...(resolved ? { resolved } : {}),
       };
       if (!fresh.length) return;
       const digest = feedDigest(url, r.feed, fresh);
@@ -483,32 +596,42 @@ export async function feedsCycle(conn: ConnectionCtx, sink: ContextSink, signal:
   return { items, cursor };
 }
 
-export const feeds: BuiltinApp = {
-  manifest: {
-    manifest_version: 1,
-    bundle_id: FEEDS_BUNDLE_ID,
-    name: 'RSS & Atom feeds',
-    version: '1.0.0',
-    description:
-      'Follow news sites and blogs by their RSS, Atom or JSON feeds. New posts reach the morning briefing and Home.',
-    phosphor_icon: 'Rss',
-    connections: 'multi',
-    install_steps: [
-      {
-        type: 'text',
-        id: FEEDS_STEP_ID,
-        scope: 'connection',
-        label: 'Feed URLs',
-        placeholder: 'https://example.com/feed.xml https://blog.example.org',
-        help: 'One or more feed or website addresses, separated by spaces or commas. A website that advertises its feed works too.',
-        validator: FEED_LIST_PATTERN,
-      },
-    ],
-    permissions_default: 'read_only',
-    categories: ['news'],
-    homepage: 'https://www.rssboard.org/rss-specification',
-    requires_internet: true,
-  },
-  foreground: (conn) => feedsTools(conn),
-  background: { defaultSchedule: { kind: 'interval', every: '1h' }, cycle: feedsCycle },
+/** The feeds app; `net` injects DNS resolution (tests). */
+export function createFeedsApp(net: FeedNetOptions = {}): BuiltinApp {
+  return {
+    manifest: FEEDS_MANIFEST,
+    foreground: (conn) => feedsTools(conn, net),
+    background: {
+      defaultSchedule: { kind: 'interval', every: '1h' },
+      cycle: (conn, sink, signal) => feedsCycle(conn, sink, signal, net),
+    },
+  };
+}
+
+const FEEDS_MANIFEST: BuiltinApp['manifest'] = {
+  manifest_version: 1,
+  bundle_id: FEEDS_BUNDLE_ID,
+  name: 'RSS & Atom feeds',
+  version: '1.0.0',
+  description:
+    'Follow news sites and blogs by their RSS, Atom or JSON feeds. New posts reach the morning briefing and Home.',
+  phosphor_icon: 'Rss',
+  connections: 'multi',
+  install_steps: [
+    {
+      type: 'text',
+      id: FEEDS_STEP_ID,
+      scope: 'connection',
+      label: 'Feed URLs',
+      placeholder: 'https://example.com/feed.xml https://blog.example.org',
+      help: 'One or more feed or website addresses, separated by spaces or commas. A website that advertises its feed works too.',
+      validator: FEED_LIST_PATTERN,
+    },
+  ],
+  permissions_default: 'read_only',
+  categories: ['news'],
+  homepage: 'https://www.rssboard.org/rss-specification',
+  requires_internet: true,
 };
+
+export const feeds: BuiltinApp = createFeedsApp();

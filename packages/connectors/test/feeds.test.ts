@@ -1,7 +1,11 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { AppManifest, InstallStep } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   assertFeedUrl,
+  checkFeedUrl,
+  createFeedsApp,
   decodeEntities,
   discoverFeeds,
   FEED_LIST_PATTERN,
@@ -18,11 +22,23 @@ import {
   readCyclePosition,
 } from '../src/feeds/index.js';
 import { builtinApps } from '../src/index.js';
+import type { Lookup } from '../src/web/fetch.js';
 import { fakeConn, fakeFetch, fakeSink, fixture, on, run, text } from './helpers.js';
 
 const NOW = Date.UTC(2026, 11, 8, 12, 0);
 const RSS = 'application/rss+xml; charset=utf-8';
 const ATOM = 'application/atom+xml';
+
+/** Fake DNS: public unless listed (so no test touches the network's resolver). */
+const dns =
+  (local: Record<string, string> = {}): Lookup =>
+  async (host) => {
+    const address = local[host] ?? '93.184.216.34';
+    return [{ address, family: address.includes(':') ? 6 : 4 }];
+  };
+const lookup = dns();
+const app = createFeedsApp({ lookup });
+const net = { lookup };
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -169,14 +185,84 @@ describe('subscriptions and URL checks', () => {
         () => new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:7301/v1' } }),
       ),
     );
-    const r = await fetchFeed(f, 'https://jo.example.org/');
-    expect(r).toMatchObject({ status: 'ok', url: 'https://jo.example.org/atom.xml', validators: { etag: '"v1"' } });
-    await expect(fetchFeed(f, 'https://evil.example/rss')).rejects.toThrow(/this box/);
+    const r = await fetchFeed(f, 'https://jo.example.org/', net);
+    expect(r).toMatchObject({
+      status: 'ok',
+      url: 'https://jo.example.org/atom.xml',
+      discovered: 'https://jo.example.org/atom.xml',
+      validators: { etag: '"v1"' },
+    });
+    await expect(fetchFeed(f, 'https://evil.example/rss', net)).rejects.toThrow(/this box/);
     expect(f.calls.map((c) => c.url.href)).toEqual([
       'https://jo.example.org/',
       'https://jo.example.org/atom.xml',
       'https://evil.example/rss',
     ]);
+  });
+
+  it('refuses host names that resolve to this box: first hop, redirect hop and discovered feed link', async () => {
+    const local = dns({
+      '127.0.0.1.nip.io': '127.0.0.1',
+      'localtest.me': '127.0.0.1',
+      'six.example': '::1',
+      'lan.example': '192.168.1.20',
+    });
+    await expect(checkFeedUrl('http://127.0.0.1.nip.io:8080/v1', { lookup: local })).rejects.toThrow(
+      /127\.0\.0\.1\.nip\.io resolves to this box \(127\.0\.0\.1\)/,
+    );
+    expect((await checkFeedUrl('http://lan.example/freshrss', { lookup: local })).host).toBe('lan.example');
+    await expect(checkFeedUrl('https://nowhere.example/', { lookup: async () => [] })).rejects.toThrow(
+      /cannot resolve/,
+    );
+
+    const f = fakeFetch(
+      on('GET', 'lan.example/freshrss', () => text(fixture('feed-atom.xml'), ATOM)),
+      on(
+        'GET',
+        'hop.example/rss',
+        () => new Response(null, { status: 301, headers: { location: 'http://six.example:7301/slots' } }),
+      ),
+      on('GET', 'page.example/', () =>
+        text(
+          '<html><head><link rel="alternate" type="application/atom+xml" href="http://localtest.me:8080/v1"></head></html>',
+          'text/html',
+        ),
+      ),
+    );
+    const o = { lookup: local };
+    await expect(fetchFeed(f, 'http://127.0.0.1.nip.io:8080/v1', o)).rejects.toThrow(/resolves to this box/);
+    await expect(fetchFeed(f, 'https://hop.example/rss', o)).rejects.toThrow(
+      /six\.example resolves to this box \(::1\)/,
+    );
+    await expect(fetchFeed(f, 'https://page.example/', o)).rejects.toThrow(/localtest\.me resolves to this box/);
+    // A self-hosted reader on the LAN is fine.
+    expect(await fetchFeed(f, 'http://lan.example/freshrss', o)).toMatchObject({ status: 'ok' });
+    // Only the hosts that are not this box were ever asked.
+    expect(f.calls.map((c) => c.url.host)).toEqual(['hop.example', 'page.example', 'lan.example']);
+  });
+
+  it('checks the address again when the socket connects (DNS rebinding)', async () => {
+    let hits = 0;
+    const server = createServer((_req, res) => {
+      hits++;
+      res.setHeader('content-type', RSS);
+      res.end(fixture('feed-rss2.xml'));
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address() as AddressInfo;
+    let lookups = 0;
+    const rebinding: Lookup = async () => [
+      lookups++ === 0 ? { address: '93.184.216.34', family: 4 } : { address: '127.0.0.1', family: 4 },
+    ];
+    try {
+      await expect(
+        fetchFeed(globalThis.fetch, `http://rebind.example:${port}/rss`, { lookup: rebinding }),
+      ).rejects.toThrow(/resolves to a local address \(127\.0\.0\.1\)/);
+      expect(lookups).toBeGreaterThanOrEqual(2);
+      expect(hits).toBe(0);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
   });
 });
 
@@ -200,11 +286,12 @@ describe('RSS & Atom feeds app', () => {
     expect(m.connections).toBe('multi');
     expect(m.install_steps.map((s) => InstallStep.parse(s).id)).toEqual(['feeds']);
     expect(feeds.background?.defaultSchedule).toEqual({ kind: 'interval', every: '1h' });
+    expect(app.manifest).toBe(feeds.manifest);
   });
 
   it('feeds_recent returns recent posts across feeds, newest first, with failures reported', async () => {
     const c = conn('https://news.example.com/rss https://jo.example.org/atom.xml https://down.example/feed');
-    const tools = feeds.foreground!(c);
+    const tools = app.foreground!(c);
     const list = await run(tools, 'feeds_list');
     expect(list.content).toContain('3 feed(s)');
 
@@ -235,8 +322,8 @@ describe('RSS & Atom feeds app', () => {
   });
 
   it('feeds_recent fails when no feed can be read, and says when none are configured', async () => {
-    expect((await run(feeds.foreground!(conn('https://down.example/feed')), FEEDS_RECENT_TOOL)).isError).toBe(true);
-    const none = await run(feeds.foreground!(conn('')), FEEDS_RECENT_TOOL);
+    expect((await run(app.foreground!(conn('https://down.example/feed')), FEEDS_RECENT_TOOL)).isError).toBe(true);
+    const none = await run(app.foreground!(conn('')), FEEDS_RECENT_TOOL);
     expect(none.content).toBe('No feeds are configured.');
   });
 
@@ -244,7 +331,7 @@ describe('RSS & Atom feeds app', () => {
     const f = feedFetch();
     const c = conn('https://news.example.com/rss https://jo.example.org/atom.xml', f);
     const sink = fakeSink();
-    const first = await feedsCycle(c, sink, new AbortController().signal);
+    const first = await app.background!.cycle(c, sink, new AbortController().signal);
     // First sync: only the last day counts (the week-old posts are marked seen).
     expect(first.items).toBe(2);
     expect(sink.items.map((i) => i.content.split('\n')[0])).toEqual([
@@ -268,7 +355,7 @@ describe('RSS & Atom feeds app', () => {
 
     // Second run: the RSS feed answers 304, the Atom feed has nothing new.
     c.cursor.set(first.cursor!);
-    const second = await feedsCycle(c, sink, new AbortController().signal);
+    const second = await app.background!.cycle(c, sink, new AbortController().signal);
     expect(second.items).toBe(0);
     expect(sink.items).toHaveLength(2);
     expect(f.calls.filter((x) => x.url.host === 'news.example.com').at(-1)!.headers['if-none-match']).toBe('"n1"');
@@ -283,21 +370,99 @@ describe('RSS & Atom feeds app', () => {
     );
     const c = conn('https://jo.example.org/atom.xml', f);
     const sink = fakeSink();
-    c.cursor.set((await feedsCycle(c, sink, new AbortController().signal)).cursor!);
+    c.cursor.set((await feedsCycle(c, sink, new AbortController().signal, net)).cursor!);
     body = body.replace(
       '<entry>',
       '<entry><title>Brand new</title><id>tag:new</id><link href="https://jo.example.org/new"/><updated>2026-12-08T11:00:00Z</updated></entry><entry>',
     );
-    const r = await feedsCycle(c, sink, new AbortController().signal);
+    const r = await app.background!.cycle(c, sink, new AbortController().signal);
     expect(r.items).toBe(1);
     expect(sink.items.at(-1)!.content).toContain('1 new post on the feed "Jo’s blog"');
     expect(sink.items.at(-1)!.content).toContain('Brand new — https://jo.example.org/new');
 
     const down = conn('https://down.example/feed', f);
     down.cursor.set(JSON.stringify({ v: 1, feeds: { 'https://down.example/feed': { seen: ['abc'] } } }));
-    const failed = await feedsCycle(down, sink, new AbortController().signal);
+    const failed = await feedsCycle(down, sink, new AbortController().signal, net);
     expect(failed.error).toMatch(/no feed could be read/);
     expect(readCyclePosition(failed.cursor).feeds['https://down.example/feed']).toEqual({ seen: ['abc'] });
     expect(readCyclePosition('garbage')).toEqual({ v: 1, feeds: {} });
+  });
+
+  it('a website subscription polls its discovered feed with the feed validators, and rediscovers when it is gone', async () => {
+    const FEED_LM = 'Mon, 08 Dec 2026 07:15:00 GMT';
+    let advertised = '/atom.xml';
+    let atomGone = false;
+    const f = fakeFetch(
+      // A static page older than the feed: it would answer 304 to the feed's Last-Modified.
+      on('GET', /^blog\.example\/$/, (req) =>
+        req.headers['if-modified-since'] || req.headers['if-none-match']
+          ? new Response(null, { status: 304 })
+          : text(
+              `<html><head><link rel="alternate" type="application/atom+xml" href="${advertised}"></head></html>`,
+              'text/html',
+              200,
+              {
+                'last-modified': 'Mon, 01 Dec 2026 00:00:00 GMT',
+              },
+            ),
+      ),
+      on('GET', 'blog.example/atom.xml', (req) =>
+        atomGone
+          ? new Response('gone', { status: 410 })
+          : req.headers['if-modified-since'] === FEED_LM
+            ? new Response(null, { status: 304 })
+            : text(fixture('feed-atom.xml'), ATOM, 200, { 'last-modified': FEED_LM }),
+      ),
+      on('GET', 'blog.example/new-feed.xml', () => text(fixture('feed-rss2.xml'), RSS, 200, { etag: '"r1"' })),
+    );
+    const c = conn('https://blog.example/', f);
+    const sink = fakeSink();
+    const cycle = () => app.background!.cycle(c, sink, new AbortController().signal);
+
+    const first = await cycle();
+    expect(first.items).toBe(1);
+    expect(readCyclePosition(first.cursor).feeds['https://blog.example/']).toMatchObject({
+      resolved: 'https://blog.example/atom.xml',
+      last_modified: FEED_LM,
+    });
+    c.cursor.set(first.cursor!);
+
+    // Second poll: straight to the feed, with the feed's validators; the page is not asked.
+    f.calls.length = 0;
+    const second = await cycle();
+    expect(second.items).toBe(0);
+    expect(f.calls.map((x) => [x.url.href, x.headers['if-modified-since']])).toEqual([
+      ['https://blog.example/atom.xml', FEED_LM],
+    ]);
+    expect(readCyclePosition(second.cursor)).toEqual(readCyclePosition(first.cursor));
+
+    // The feed moved: the page is read again without validators and the new feed is remembered.
+    atomGone = true;
+    advertised = '/new-feed.xml';
+    f.calls.length = 0;
+    const third = await cycle();
+    expect(third.error).toBeUndefined();
+    expect(f.calls.map((x) => x.url.href)).toEqual([
+      'https://blog.example/atom.xml',
+      'https://blog.example/',
+      'https://blog.example/new-feed.xml',
+    ]);
+    expect(f.calls[1]!.headers['if-modified-since']).toBeUndefined();
+    expect(f.calls[1]!.headers['if-none-match']).toBeUndefined();
+    const pos = readCyclePosition(third.cursor).feeds['https://blog.example/']!;
+    expect(pos).toMatchObject({ resolved: 'https://blog.example/new-feed.xml', etag: '"r1"' });
+    expect(pos.last_modified).toBeUndefined();
+  });
+
+  it('a transient failure of the discovered feed keeps its position without reading the page', async () => {
+    const f = fakeFetch(on('GET', 'blog.example/atom.xml', () => new Response('busy', { status: 503 })));
+    const c = conn('https://blog.example/', f);
+    const before = { seen: ['abc'], etag: '"a1"', resolved: 'https://blog.example/atom.xml' };
+    c.cursor.set(JSON.stringify({ v: 1, feeds: { 'https://blog.example/': before } }));
+    const r = await app.background!.cycle(c, fakeSink(), new AbortController().signal);
+    expect(r.error).toMatch(/no feed could be read/);
+    expect(f.calls.map((x) => x.url.href)).toEqual(['https://blog.example/atom.xml']);
+    expect(f.calls[0]!.headers['if-none-match']).toBe('"a1"');
+    expect(readCyclePosition(r.cursor).feeds['https://blog.example/']).toEqual(before);
   });
 });
