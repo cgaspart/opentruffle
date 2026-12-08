@@ -1,0 +1,172 @@
+import {
+  type ApiError,
+  type Logger,
+  type Meeting,
+  routes,
+  type Transcript,
+  type TtsRequest,
+} from '@opentruffle/shared';
+import { type Context, Hono } from 'hono';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import { baseMime } from './audio/decode.js';
+import { SpeechError } from './audio/errors.js';
+import type { MeetingManager } from './meeting.js';
+import { TTS_MIME } from './tts.js';
+
+/** What the routes need from the speech module. */
+export interface SpeechHttpTarget {
+  transcribeUpload(audio: Uint8Array, mime: string | null): Promise<Transcript>;
+  synthesizeWith(req: TtsRequest): Promise<Buffer>;
+  meetings: MeetingManager;
+}
+
+export interface SpeechHttpOptions {
+  /** Largest `POST /speech/transcribe` body (default 100 MiB). */
+  maxTranscribeBytes?: number;
+  /** Largest meeting chunk (default 16 MiB). */
+  maxChunkBytes?: number;
+  log?: Logger;
+}
+
+const apiError = (code: string, message: string, details?: unknown): ApiError => ({
+  error: { code, message, ...(details !== undefined ? { details } : {}) },
+});
+
+/**
+ * Speech routes (§3.4 Speech): `POST /speech/transcribe`, `POST /speech/tts`, `POST /meetings`,
+ * `POST /meetings/:id/audio?seq=`, `POST /meetings/:id/end`. Mounted under `/api` by the server.
+ */
+export function createSpeechHttp(target: SpeechHttpTarget, o: SpeechHttpOptions = {}): Hono {
+  const app = new Hono();
+  const maxTranscribe = o.maxTranscribeBytes ?? 100 * 1024 * 1024;
+  const maxChunk = o.maxChunkBytes ?? 16 * 1024 * 1024;
+
+  const fail = (status: ContentfulStatusCode, code: string, message: string, details?: unknown) =>
+    new Response(JSON.stringify(apiError(code, message, details)), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  const handleError = (err: unknown): Response => {
+    if (err instanceof SpeechError) return fail(err.status, err.code, err.message);
+    o.log?.error('speech request failed', { error: err instanceof Error ? err.message : String(err) });
+    throw err;
+  };
+
+  /** Read a binary body, enforcing a size limit before buffering it all when the length is declared. */
+  const readBody = async (c: Context, limit: number): Promise<Uint8Array | Response> => {
+    const declared = Number(c.req.header('content-length') ?? Number.NaN);
+    if (Number.isFinite(declared) && declared > limit)
+      return fail(413, 'audio_too_long', `body exceeds ${limit} bytes`);
+    const buf = new Uint8Array(await c.req.arrayBuffer());
+    if (buf.length > limit) return fail(413, 'audio_too_long', `body exceeds ${limit} bytes`);
+    if (!buf.length) return fail(400, 'invalid_audio', 'empty audio body');
+    return buf;
+  };
+
+  /** A declared content type outside the route's `accepts` (octet-stream and none are sniffed). */
+  const rejectedType = (c: Context, accepts: readonly string[]): Response | null => {
+    const mime = baseMime(c.req.header('content-type'));
+    if (!mime || mime === 'application/octet-stream' || accepts.includes(mime)) return null;
+    const aliases: Record<string, string> = {
+      'audio/x-wav': 'audio/wav',
+      'audio/wave': 'audio/wav',
+      'audio/vnd.wave': 'audio/wav',
+      'video/webm': 'audio/webm',
+      'audio/opus': 'audio/ogg',
+      'audio/x-m4a': 'audio/mp4',
+      'audio/m4a': 'audio/mp4',
+      'audio/aac': 'audio/mp4',
+    };
+    if (aliases[mime] && accepts.includes(aliases[mime]!)) return null;
+    return fail(415, 'unsupported_audio', `unsupported content type ${mime}; expected one of ${accepts.join(', ')}`);
+  };
+
+  const transcribe = routes['POST /speech/transcribe'];
+  app.post(transcribe.path, async (c) => {
+    const bad = rejectedType(c, transcribe.accepts);
+    if (bad) return bad;
+    const body = await readBody(c, maxTranscribe);
+    if (body instanceof Response) return body;
+    try {
+      return c.json(await target.transcribeUpload(body, c.req.header('content-type') ?? null), 200);
+    } catch (err) {
+      return handleError(err);
+    }
+  });
+
+  const tts = routes['POST /speech/tts'];
+  app.post(tts.path, async (c) => {
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return fail(400, 'invalid_json', 'request body must be JSON');
+    }
+    const parsed = tts.body.safeParse(raw);
+    if (!parsed.success) return fail(400, 'validation_error', 'invalid tts request', parsed.error.issues);
+    try {
+      const audio = await target.synthesizeWith(parsed.data);
+      return new Response(new Uint8Array(audio.buffer, audio.byteOffset, audio.byteLength), {
+        status: 200,
+        headers: { 'content-type': TTS_MIME, 'content-length': String(audio.byteLength), 'cache-control': 'no-store' },
+      });
+    } catch (err) {
+      return handleError(err);
+    }
+  });
+
+  const create = routes['POST /meetings'];
+  app.post(create.path, async (c) => {
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return fail(400, 'invalid_json', 'request body must be JSON');
+    }
+    const parsed = create.body.safeParse(raw);
+    if (!parsed.success) return fail(400, 'validation_error', 'invalid meeting', parsed.error.issues);
+    try {
+      const meeting: Meeting = target.meetings.create(parsed.data);
+      return c.json(meeting, 201);
+    } catch (err) {
+      return handleError(err);
+    }
+  });
+
+  const audio = routes['POST /meetings/:id/audio'];
+  app.post(audio.path, async (c) => {
+    const params = audio.params.safeParse(c.req.param());
+    if (!params.success) return fail(400, 'invalid_params', 'invalid meeting id', params.error.issues);
+    const query = audio.query.safeParse(c.req.query());
+    if (!query.success) return fail(400, 'validation_error', 'seq query parameter required', query.error.issues);
+    const bad = rejectedType(c, audio.accepts);
+    if (bad) return bad;
+    const body = await readBody(c, maxChunk);
+    if (body instanceof Response) return body;
+    try {
+      const ack = await target.meetings.appendAudio(
+        params.data.id,
+        query.data.seq,
+        body,
+        c.req.header('content-type') ?? null,
+      );
+      return c.json(ack, 200);
+    } catch (err) {
+      return handleError(err);
+    }
+  });
+
+  const end = routes['POST /meetings/:id/end'];
+  app.post(end.path, async (c) => {
+    const params = end.params.safeParse(c.req.param());
+    if (!params.success) return fail(400, 'invalid_params', 'invalid meeting id', params.error.issues);
+    try {
+      return c.json(await target.meetings.end(params.data.id), 200);
+    } catch (err) {
+      return handleError(err);
+    }
+  });
+
+  return app;
+}
