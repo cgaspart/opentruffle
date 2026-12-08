@@ -40,6 +40,16 @@ sudo bash install.sh preflight
 
 ## Install
 
+> **No release has been published yet.** Until the first official release, cut
+> one from your fork: set the repository secret `MINISIGN_SECRET_KEY` and the
+> variable `MINISIGN_PUBLIC_KEY`, push a `v<semver>` tag, and let
+> `.github/workflows/release.yml` build the images and the signed tarball. Then
+> download `install.sh` from your fork's release and run it with
+> `OT_GITHUB_REPO=<you>/opentruffle` (for example
+> `sudo OT_GITHUB_REPO=<you>/opentruffle bash install.sh`). Later updates from
+> the shell need the same variable; the in-app update check looks only at
+> `opentruffle/opentruffle`.
+
 ```sh
 curl -fsSLO https://github.com/opentruffle/opentruffle/releases/latest/download/install.sh
 sudo bash install.sh
@@ -122,7 +132,8 @@ Exit codes: 0 success, 1 failure, 2 usage error, 10 reboot required.
 | `turbo` | Gufo on ROCm (`ot-gufo`, port 7303), `qwen4-35b-a3b` | llama.cpp | `ot-llm-rerank` |
 | `max` | Gufo on ROCm, `qwen3.8-flash-next` | llama.cpp | off (memory) |
 
-Switch profiles later in **Settings → Engines**. Core checks that the models
+Switch profiles later in **Settings → Models** (or with `ot profile set NAME`,
+which asks core through its API). Core checks that the models
 are downloaded and fit in memory, swaps the engines, remembers the profile
 and rolls back if the new engines do not come up. Every release image (Gufo
 included) is already pulled at install, so a switch to `turbo` or `max` does
@@ -130,8 +141,9 @@ not depend on how the machine was installed. `max` needs its own model files
 (`ot models pull --profile max`).
 
 From the shell, `sudo install.sh profile turbo` works while core is stopped.
-While core is running it refuses and points you to Settings, because the shell
-has no way to ask core to switch. `sudo install.sh profile turbo --force` stops
+While core is running it refuses and points you to Settings, because the
+installer does not ask the running core to switch (`ot profile set` does).
+`sudo install.sh profile turbo --force` stops
 core, pulls any missing images and models first, records the profile, rewrites
 the engine launch environment, stops the engines the new profile does not use
 (and waits for them, so two chat engines never share memory), starts the new
@@ -154,10 +166,9 @@ installer works out the profile the engines actually run, in this order:
 
 Rerunning `install.sh`, updates, rollbacks and factory resets all follow
 that profile, and the installer syncs `profile` in `opentruffle.toml` to it
-when it sets one. Core's supervisor is meant to write
-`engines/profile` on every successful switch and to read it at start; until
-it does, a `install.sh profile --force` switch is picked up by core from
-`opentruffle.toml` only if core has no profile of its own saved.
+when it sets one. Core writes `engines/profile` after every successful switch
+and starts with the recorded profile, so a switch made with
+`install.sh profile --force` is what core runs when it starts again.
 
 ### Reranker
 
@@ -246,7 +257,8 @@ IPv4 addresses, so trusting it cannot expose your other sites.
 
 To set it up on a device:
 
-1. Download `ca.crt` from onboarding, or copy `/etc/opentruffle/tls/ca.crt`.
+1. Copy `/etc/opentruffle/tls/ca.crt` from the box, or download it from
+   Settings → Remote access on a device that is already signed in.
 2. Trust it on the device. On iOS: Settings → General → About → Certificate
    Trust Settings.
 3. Open the URL.
