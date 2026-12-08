@@ -11,6 +11,7 @@ export const PROMPT_NAMES = [
   'entity-summary',
   'workflow-proposal',
   'caption',
+  'caption_video',
 ] as const;
 export type PromptName = (typeof PROMPT_NAMES)[number];
 

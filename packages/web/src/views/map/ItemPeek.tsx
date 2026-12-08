@@ -1,16 +1,21 @@
 import type { MapItem } from '@opentruffle/shared';
-import { ArrowSquareOut, ChatCircleDots, Crosshair, X } from '@phosphor-icons/react';
+import { ArrowSquareOut, ChatCircleDots, Crosshair, Trash, X } from '@phosphor-icons/react';
 import { Link } from '@tanstack/react-router';
 import { motion, useReducedMotion } from 'motion/react';
 import { buttonClass, IconButton } from '../../components/ui/Button';
 import { Spinner } from '../../components/ui/Spinner';
-import { ItemIcon, itemDate, Thumb } from './items';
+import { errorMessage } from '../../lib/toast';
+import { useDeleteMoodboard, useMoodboard } from './create';
+import { ItemIcon, itemDate, itemLabel, Thumb } from './items';
 import { openTarget } from './links';
-import { ITEM_TYPE_LABEL, initials } from './model';
+import { initials } from './model';
+import { MediaPlayer, MoodboardCollage, PreviewTableView, useAttachmentMedia } from './RichItems';
+import { isMoodboardItem, parsePreviewTable, richKind } from './rich';
 
 /**
  * Item peek (§5.3 `ItemPeek`, M4): the details of one item — a side panel on wide screens, a
- * sheet on phones — with ways to ask about it, find it on the map or open it.
+ * sheet on phones — with ways to ask about it, find it on the map or open it. Rich items show
+ * what they are: a mood board's whole collage, a table with its tags, a video that plays.
  */
 export function ItemPeek({
   item,
@@ -30,6 +35,7 @@ export function ItemPeek({
   const reduce = useReducedMotion();
   const target = item ? openTarget(item) : null;
   const date = item ? itemDate(item) : null;
+  const kind = item ? richKind(item) : null;
   return (
     <motion.aside
       initial={reduce ? { opacity: 0 } : { opacity: 0, x: 24 }}
@@ -39,13 +45,14 @@ export function ItemPeek({
       className="glass-strong pointer-events-auto flex max-h-full w-full flex-col overflow-hidden rounded-[26px] sm:w-[340px]"
       aria-label={item ? item.title : 'Item'}
       data-testid="item-peek"
+      data-rich={kind ?? undefined}
     >
       <div className="flex items-start gap-2 p-4 pb-2">
         <div className="min-w-0 flex-1">
           {item ? (
             <p className="flex items-center gap-1.5 text-[12.5px] text-ink-3">
-              <ItemIcon type={item.item_type} size={14} />
-              {ITEM_TYPE_LABEL[item.item_type]}
+              <ItemIcon type={item.item_type} kind={kind} size={14} />
+              {itemLabel(item)}
               {date ? <span aria-hidden="true">·</span> : null}
               {date}
             </p>
@@ -66,19 +73,11 @@ export function ItemPeek({
           </p>
         ) : item ? (
           <>
-            {item.item_type === 'person' ? (
-              <span className="mb-3 flex size-16 items-center justify-center rounded-full bg-[linear-gradient(135deg,var(--peach),var(--rose)_55%,var(--violet))] font-serif text-[24px] text-white">
-                {initials(item.title)}
-              </span>
-            ) : (
-              <Thumb item={item} className="mb-3 max-h-[220px] w-full rounded-[16px]" />
-            )}
+            <PeekMedia item={item} />
             <h2 className="font-serif text-[22px] leading-tight text-ink" data-testid="item-peek-title">
               {item.title}
             </h2>
-            {item.preview ? (
-              <p className="mt-2 text-[14.5px] leading-relaxed whitespace-pre-line text-ink-2">{item.preview}</p>
-            ) : null}
+            <PeekBody item={item} />
             <div className="mt-4 flex flex-wrap gap-2">
               <button type="button" className={buttonClass('primary', 'sm')} onClick={() => onAsk(item)}>
                 <ChatCircleDots size={15} weight="bold" /> Ask about this
@@ -101,10 +100,75 @@ export function ItemPeek({
                   <ArrowSquareOut size={15} /> Open
                 </Link>
               ) : null}
+              {isMoodboardItem(item) ? <RemoveBoard boardId={item.item_id} onRemoved={onClose} /> : null}
             </div>
           </>
-        ) : null}
+        ) : (
+          <p className="py-4 text-[14px] text-ink-3" data-testid="item-peek-missing">
+            This isn’t on the map yet. It shows up after the next redraw.
+          </p>
+        )}
       </div>
     </motion.aside>
+  );
+}
+
+/** The picture part of a peek: a person's initials, a collage, a playable video or a thumbnail. */
+function PeekMedia({ item }: { item: MapItem }) {
+  const media = useAttachmentMedia(
+    item.item_type === 'attachment' && /^[a-f0-9]{64}$/.test(item.item_id) ? item.item_id : null,
+  );
+  if (item.item_type === 'person') {
+    return (
+      <span className="mb-3 flex size-16 items-center justify-center rounded-full bg-[linear-gradient(135deg,var(--peach),var(--rose)_55%,var(--violet))] font-serif text-[24px] text-white">
+        {initials(item.title)}
+      </span>
+    );
+  }
+  if (isMoodboardItem(item)) return <BoardCollage item={item} />;
+  if (media.data) return <MediaPlayer item={item} className="mb-3 max-h-[260px]" />;
+  if (parsePreviewTable(item.preview)) return null;
+  return <Thumb item={item} className="mb-3 max-h-[220px] w-full rounded-[16px]" />;
+}
+
+function BoardCollage({ item }: { item: MapItem }) {
+  const board = useMoodboard(item.item_id);
+  const ids = board.data?.attachment_ids ?? (item.thumb_id ? [item.thumb_id] : []);
+  return (
+    <MoodboardCollage
+      ids={ids}
+      layout={board.data?.layout ?? 'collage'}
+      max={12}
+      className="mb-3 w-full overflow-hidden rounded-[16px]"
+    />
+  );
+}
+
+function PeekBody({ item }: { item: MapItem }) {
+  const table = parsePreviewTable(item.preview);
+  if (table) return <PreviewTableView table={table} className="mt-3" />;
+  if (!item.preview) return null;
+  return <p className="mt-2 text-[14.5px] leading-relaxed whitespace-pre-line text-ink-2">{item.preview}</p>;
+}
+
+function RemoveBoard({ boardId, onRemoved }: { boardId: string; onRemoved: () => void }) {
+  const remove = useDeleteMoodboard();
+  return (
+    <>
+      <button
+        type="button"
+        className={buttonClass('quiet', 'sm')}
+        disabled={remove.isPending}
+        onClick={() => remove.mutate(boardId, { onSuccess: onRemoved })}
+        data-testid="moodboard-remove"
+      >
+        {remove.isPending ? <Spinner size={13} /> : <Trash size={15} />} Remove board
+      </button>
+      {remove.isError ? (
+        <p className="w-full text-[13px] text-stop" role="alert">
+          {errorMessage(remove.error)}
+        </p>
+      ) : null}
+    </>
   );
 }

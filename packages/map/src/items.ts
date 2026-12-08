@@ -1,10 +1,16 @@
 /**
  * Map items (§4.11 Items): documents and attachments (with captions), context items grouped by
  * conversation (an email thread, a Slack thread), memories, entities (people, projects), calendar
- * events, saved images, and conversations (side/card/meeting threads and Main's compaction
- * summaries). Each item's embedding is the mean of its chunk vectors (`chunks` + `chunks_vec`,
- * written by memory's indexer); items whose chunks are not embedded yet fall back to embedding
- * their title and preview directly.
+ * events, saved images (uploads, and pictures apps saved alongside a message: `attachment:<sha256>`
+ * uris), videos (found by their keyframe captions and transcript), mood boards, and conversations
+ * (side/card/meeting threads and Main's compaction summaries). Each item's embedding is the mean
+ * of its chunk vectors (`chunks` + `chunks_vec`, written by memory's indexer); items whose chunks
+ * are not embedded yet fall back to embedding their title and preview directly.
+ *
+ * Rich items within the shared `MapItemType` set: a table-shaped document's preview is a small
+ * Markdown table (`tables.ts`); a mood board is an `image` item whose id starts with `mb:` and
+ * whose `item_id` is the board id (`GET /map/moodboards/:id` has its images); a video is an
+ * `attachment` item whose thumbnail is a keyframe.
  *
  * Item ids are derived from the source (`att:<sha256>`, `mem:<id>`, `ctx:<hash>` ...) so an item
  * keeps its id, coordinates and cluster across rebuilds.
@@ -12,6 +18,8 @@
 import { createHash } from 'node:crypto';
 import type { ChunkOwnerType, EmbedEngine, Logger, MapItemType, SqlDb } from '@opentruffle/shared';
 import { errorMessage, truncate } from './context.js';
+import { attachmentRefs } from './refs.js';
+import { tablePreview } from './tables.js';
 import { blobToVec, MAP_DIM, meanUnit } from './vec.js';
 
 export interface ItemOwner {
@@ -230,6 +238,59 @@ function parseJsonArray(s: string | null): string[] {
   }
 }
 
+/** Characters of a document read to build its table preview. */
+const TABLE_SCAN_CHARS = 8000;
+const TABLE_MIMES = /^(text\/(csv|tab-separated-values|tsv|comma-separated-values)|application\/csv)\b/i;
+
+/** Cheap pre-check on the first 600 characters: worth reading more to build a table preview? */
+function maybeTable(mime: string, filename: string | null, head: string): boolean {
+  if (TABLE_MIMES.test(mime) || /\.(csv|tsv)$/i.test(filename ?? '')) return true;
+  return /\|[^\n]*\|/.test(head) || /\t[^\n]*\n[^\n]*\t/.test(head);
+}
+
+function tableOf(
+  stmt: { get(id: string): { text: string } | undefined } | null,
+  a: { id: string; mime: string; filename: string | null },
+): string | null {
+  const raw = stmt?.get(a.id)?.text;
+  if (!raw) return null;
+  // A prefix of a longer text: drop the (possibly cut) last line.
+  const text = raw.length >= TABLE_SCAN_CHARS ? raw.slice(0, Math.max(0, raw.lastIndexOf('\n'))) : raw;
+  try {
+    return tablePreview(text, a.mime, a.filename);
+  } catch {
+    return null;
+  }
+}
+
+/** The message that saved a picture (the newest one naming it): what the picture is about. */
+interface SavedImageContext {
+  text: string;
+  contextItemId: string;
+}
+
+/**
+ * Image attachments named by context items (`attachment:<sha256>` uris), with the text of the
+ * newest message that names each. `mimes` is every attachment's mime by id.
+ */
+function savedImageContext(db: SqlDb, mimes: ReadonlyMap<string, string>): Map<string, SavedImageContext> {
+  const out = new Map<string, SavedImageContext>();
+  for (const r of db
+    .prepare<{ id: string; content: string; uris: string | null }>(
+      `SELECT id, substr(content, 1, 2000) AS content, uris FROM context_items
+       WHERE triage <> 'noise' AND uris LIKE '%attachment%'
+       ORDER BY COALESCE(occurred_at, ingested_at) DESC, id`,
+    )
+    .iterate()) {
+    for (const sha of attachmentRefs(parseJsonArray(r.uris))) {
+      if (out.has(sha) || !mimes.get(sha)?.startsWith('image/')) continue;
+      const text = bodyText(r.content).trim();
+      if (text) out.set(sha, { text, contextItemId: r.id });
+    }
+  }
+  return out;
+}
+
 function tableExists(db: SqlDb, name: string): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = ?").get(name);
 }
@@ -290,7 +351,7 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
     });
   };
 
-  // --- attachments: documents, images, other files ------------------------------------------
+  // --- attachments: documents, images, videos, other files ----------------------------------
   const thumbs = new Set(
     db
       .prepare<{ thumb_id: string }>('SELECT DISTINCT thumb_id FROM attachments WHERE thumb_id IS NOT NULL')
@@ -307,9 +368,17 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
       created_at: number;
     }>('SELECT id, mime, filename, caption, thumb_id, created_at FROM attachments')
     .all();
+  const attachmentMime = new Map(attachments.map((a) => [a.id, a.mime]));
   const docText = tableExists(db, 'attachment_text')
     ? db.prepare<{ text: string }>('SELECT substr(text, 1, 600) AS text FROM attachment_text WHERE attachment_id = ?')
     : null;
+  const longText = tableExists(db, 'attachment_text')
+    ? db.prepare<{ text: string }>(
+        `SELECT substr(text, 1, ${TABLE_SCAN_CHARS}) AS text FROM attachment_text WHERE attachment_id = ?`,
+      )
+    : null;
+  // Pictures apps saved with a message: the message text describes them (and finds them).
+  const savedFrom = savedImageContext(db, attachmentMime);
   for (const a of attachments) {
     if (thumbs.has(a.id)) continue;
     const owners: ItemOwner[] = [
@@ -318,24 +387,35 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
       { type: 'caption', id: a.id },
     ].filter((ow) => chunks.has(`${ow.type}:${ow.id}`)) as ItemOwner[];
     const isImage = a.mime.startsWith('image/');
-    const isDoc = !isImage && (chunks.has(`document:${a.id}`) || !!docText?.get(a.id));
-    const text = !isImage ? (docText?.get(a.id)?.text ?? null) : null;
+    const isVideo = a.mime.startsWith('video/');
+    const isDoc = !isImage && !isVideo && (chunks.has(`document:${a.id}`) || !!docText?.get(a.id));
+    const text = isDoc ? (docText?.get(a.id)?.text ?? null) : null;
+    const table = isDoc && text && maybeTable(a.mime, a.filename, text) ? tableOf(longText, a) : null;
+    const context = isImage ? (savedFrom.get(a.id) ?? null) : null;
     const title =
       a.filename?.trim() ||
       (a.caption ? truncate(a.caption.split(/[.\n]/)[0] ?? a.caption, 80) : null) ||
       (text ? firstLine(text) : null) ||
-      (isImage ? 'Image' : 'Attachment');
+      (context ? firstLine(context.text) : null) ||
+      (isImage ? 'Image' : isVideo ? 'Video' : 'Attachment');
+    const preview = table ?? a.caption ?? text ?? context?.text ?? null;
     push({
       id: `att:${safeId(a.id)}`,
       item_type: isImage ? 'image' : isDoc ? 'document' : 'attachment',
       item_id: a.id,
       title: truncate(title, 120),
-      preview: a.caption ? truncate(a.caption, 280) : text ? truncate(text, 280) : null,
+      preview: preview === null ? null : table ? table : truncate(preview, 280),
       thumb_id: a.thumb_id ?? (isImage ? a.id : null),
       occurred_at: a.created_at,
-      owners: owners.length ? owners : [{ type: isImage ? 'caption' : isDoc ? 'document' : 'attachment', id: a.id }],
-      // Without a caption or text there is nothing meaningful to embed yet (captioning is queued).
-      fallbackText: a.caption || text ? [a.filename, a.caption, text].filter(Boolean).join('\n') : null,
+      owners: owners.length
+        ? owners
+        : [{ type: isImage || isVideo ? 'caption' : isDoc ? 'document' : 'attachment', id: a.id }],
+      // Without a caption, text or a message around it there is nothing meaningful to embed yet
+      // (captioning is queued).
+      fallbackText:
+        a.caption || text || context
+          ? [a.filename, a.caption, text, context ? truncate(context.text, 1200) : null].filter(Boolean).join('\n')
+          : null,
     });
   }
 
@@ -406,13 +486,18 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
     const title = subject ?? firstLine(first.content) ?? first.app_id;
     const owners: ItemOwner[] = g.rows.map((r) => ({ type: 'context_item', id: r.id }));
     const latestBody = truncate(bodyText(last.content), 280);
+    // A picture saved with the conversation (newest first) is its thumbnail.
+    let thumb: string | null = null;
+    for (let i = g.rows.length - 1; i >= 0 && !thumb; i--) {
+      thumb = attachmentRefs(g.rows[i]!.uris).find((sha) => attachmentMime.get(sha)?.startsWith('image/')) ?? null;
+    }
     push({
       id: `${g.kind === 'calendar_event' ? 'cal' : 'ctx'}:${shortHash(key)}`,
       item_type: g.kind,
       item_id: key,
       title: truncate(title, 120),
       preview: latestBody || null,
-      thumb_id: null,
+      thumb_id: thumb,
       occurred_at: g.kind === 'calendar_event' ? (last.occurred_at ?? last.ingested_at) : maxTime(g.rows),
       owners,
       fallbackText: [subject, ...g.rows.slice(-8).map((r) => truncate(bodyText(r.content), 600))]
@@ -545,8 +630,52 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
     });
   }
 
+  // --- mood boards: collages of saved images -------------------------------------------------
+  if (tableExists(db, 'map_moodboards')) {
+    const captionOf = new Map(attachments.map((a) => [a.id, a.caption]));
+    for (const b of db
+      .prepare<{
+        id: string;
+        title: string;
+        query: string | null;
+        attachment_ids: string;
+        updated_at: number;
+      }>('SELECT id, title, query, attachment_ids, updated_at FROM map_moodboards')
+      .iterate()) {
+      const images = parseJsonArray(b.attachment_ids).filter((id) => attachmentMime.get(id)?.startsWith('image/'));
+      if (images.length === 0) continue;
+      const owners: ItemOwner[] = images.map((id) => ({
+        type: chunks.has(`caption:${id}`) ? 'caption' : 'attachment',
+        id,
+      }));
+      push({
+        id: `mb:${safeId(b.id)}`,
+        item_type: 'image',
+        item_id: b.id,
+        title: truncate(b.title, 120),
+        preview: moodboardPreview(images.length, b.query),
+        thumb_id: images[0]!,
+        occurred_at: b.updated_at,
+        owners,
+        fallbackText: [b.title, b.query, ...images.map((id) => captionOf.get(id)).filter((c): c is string => !!c)]
+          .filter(Boolean)
+          .map((t) => truncate(t as string, 400))
+          .join('\n'),
+      });
+    }
+  }
+
   return out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
+
+/** Preview line of a mood board item. */
+export function moodboardPreview(images: number, query: string | null): string {
+  const head = `Mood board · ${images} image${images === 1 ? '' : 's'}`;
+  return query?.trim() ? `${head} · ${truncate(query, 200)}` : head;
+}
+
+/** Map item id of a mood board. */
+export const moodboardItemId = (boardId: string): string => `mb:${safeId(boardId)}`;
 
 function summaryLevel(data: string | null): number {
   if (!data) return 1;

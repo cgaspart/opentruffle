@@ -17,8 +17,12 @@ import { MockBackend, type MockOptions } from '../mock/server.ts';
  * side thread like the real `map_query` agent run. Only `import type` from shared, so Node runs
  * it directly with type stripping.
  *
- * Control: `POST /__mock/map` `{empty?: boolean, epoch?: number, pageSize?: number}` swaps the
- * dataset; `pageSize` caps the cluster item pages (to exercise `next_cursor` paging).
+ * Control: `POST /__mock/map` `{empty?: boolean, epoch?: number, pageSize?: number, rich?: boolean}`
+ * swaps the dataset; `pageSize` caps the cluster item pages (to exercise `next_cursor` paging);
+ * `rich` adds the "Fall shoot" cluster of rich items (a table with tags, a video, a mood board).
+ *
+ * M8 routes: `POST /map/projects` (with its confirmation card's File action at
+ * `POST /home/cards/:id/action`) and `/map/moodboards`.
  */
 
 const DAY = 86_400_000;
@@ -38,6 +42,34 @@ interface Spec {
   title: string;
   preview?: string;
   ageDays: number;
+  itemId?: string;
+  thumb?: string;
+}
+
+/** A video attachment in the world (its HEAD answers `video/mp4`). */
+export const MOCK_VIDEO_SHA = 'f'.repeat(64);
+/** The saved images of the world's mood board. */
+export const MOCK_BOARD_IMAGES = ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64)];
+const SHOT_LIST = [
+  '| Shot | Look | Tag |',
+  '| --- | --- | --- |',
+  '| Coat on the pier | Rust wool | Select |',
+  '| Dunes at dusk | Camel | Hero |',
+  '| Café window | Charcoal | Hold |',
+  '| Lighthouse steps | Rust wool | Alt |',
+].join('\n');
+
+interface MockBoard {
+  id: string;
+  item_id: string;
+  title: string;
+  query: string | null;
+  attachment_ids: string[];
+  layout: 'grid' | 'collage';
+  project_entity_id: string | null;
+  card_id: string | null;
+  created_at: number;
+  updated_at: number;
 }
 
 function clusterOf(p: Partial<MapCluster> & Pick<MapCluster, 'id' | 'label' | 'x' | 'y' | 'radius'>, view: MapView) {
@@ -45,7 +77,7 @@ function clusterOf(p: Partial<MapCluster> & Pick<MapCluster, 'id' | 'label' | 'x
 }
 
 /** A small fictional world: a product launch, home life and a photo studio. */
-export function mapWorld(now: number, o: { empty?: boolean; epoch?: number } = {}): MapWorld {
+export function mapWorld(now: number, o: { empty?: boolean; epoch?: number; rich?: boolean } = {}): MapWorld {
   const epoch = o.epoch ?? 1;
   if (o.empty) {
     return {
@@ -65,6 +97,7 @@ export function mapWorld(now: number, o: { empty?: boolean; epoch?: number } = {
     ),
     clusterOf({ id: 'home', label: 'Home and family', x: 40, y: 25, radius: 18 }, 'all'),
     clusterOf({ id: 'studio', label: 'Studio', x: 0, y: -40, radius: 18 }, 'all'),
+    ...(o.rich ? [clusterOf({ id: 'fall', label: 'Fall shoot', x: 50, y: -50, radius: 14 }, 'all')] : []),
   ];
   const nowClusters: MapCluster[] = [
     clusterOf({ id: 'week', label: 'This week', x: 0, y: 0, radius: 20 }, 'now'),
@@ -101,7 +134,30 @@ export function mapWorld(now: number, o: { empty?: boolean; epoch?: number } = {
       { id: 's2', type: 'image', title: 'Lighting test, softbox', ageDays: 8 },
       { id: 's3', type: 'context_thread', title: 'Email: gate code for the studio', ageDays: 6 },
     ],
+    // Rich items: a table document with tags, a video, a mood board.
+    fall: [
+      { id: 'f1', type: 'document', title: 'Shot list, fall lookbook', preview: SHOT_LIST, ageDays: 10 },
+      {
+        id: 'f2',
+        type: 'attachment',
+        title: 'Lighthouse walk.mp4',
+        preview: 'Video (0:42): a windy walk up to a white lighthouse. Speech: “Keep the coat moving.”',
+        ageDays: 11,
+        itemId: MOCK_VIDEO_SHA,
+        thumb: MOCK_VIDEO_SHA,
+      },
+      {
+        id: 'mb:board-fall',
+        type: 'image',
+        title: 'Autumn coats mood board',
+        preview: 'Mood board · 4 images · autumn coats',
+        ageDays: 12,
+        itemId: 'board-fall',
+        thumb: MOCK_BOARD_IMAGES[0],
+      },
+    ],
   };
+  if (!o.rich) delete groups.fall;
   const byId = new Map(all.map((c) => [c.id, c]));
   const items: MapItem[] = [];
   const leafAll = new Map<string, string>();
@@ -115,10 +171,10 @@ export function mapWorld(now: number, o: { empty?: boolean; epoch?: number } = {
       items.push({
         id: s.id,
         item_type: s.type,
-        item_id: s.type === 'conversation' ? '1' : `${s.type}:${s.id}`,
+        item_id: s.itemId ?? (s.type === 'conversation' ? '1' : `${s.type}:${s.id}`),
         title: s.title,
         preview: s.preview ?? null,
-        thumb_id: null,
+        thumb_id: s.thumb ?? null,
         occurred_at: now - s.ageDays * DAY,
         x: c.x + Math.cos(angle) * r,
         y: c.y + Math.sin(angle) * r,
@@ -153,25 +209,70 @@ export function mapWorld(now: number, o: { empty?: boolean; epoch?: number } = {
 export class MapMockBackend extends MockBackend {
   private world: MapWorld | null = null;
   private pageSize: number | null = null;
+  /** Mood boards by id (the world's board plus any built through `/map/moodboards`). */
+  private boards = new Map<string, MockBoard>();
+  /** Project confirmation cards (`POST /map/projects`), answered by their File action. */
+  private projectCards = new Map<string, { name: string; entityId: string; ids: string[] }>();
 
   get map(): MapWorld {
     this.world ??= mapWorld(Date.now());
     return this.world;
   }
 
+  private get moodboards(): Map<string, MockBoard> {
+    if (!this.boards.has('board-fall')) {
+      const t = Date.now() - 12 * DAY;
+      this.boards.set('board-fall', {
+        id: 'board-fall',
+        item_id: 'mb:board-fall',
+        title: 'Autumn coats mood board',
+        query: 'autumn coats',
+        attachment_ids: [...MOCK_BOARD_IMAGES],
+        layout: 'collage',
+        project_entity_id: null,
+        card_id: null,
+        created_at: t,
+        updated_at: t,
+      });
+    }
+    return this.boards;
+  }
+
   override reset(): void {
     super.reset();
     this.world = null;
     this.pageSize = null;
+    this.boards?.clear();
+    this.projectCards?.clear();
   }
 
   override async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://mock');
+    // The video's media type, for the peek's player (the base mock serves GET only).
+    if (req.method === 'HEAD' && url.pathname === `/api/attachments/${MOCK_VIDEO_SHA}`) {
+      if (!this.session(req)) return this.err(res, 401, 'unauthorized', 'Sign in to continue.');
+      res.writeHead(200, { 'content-type': 'video/mp4', 'accept-ranges': 'bytes', 'content-length': '0' });
+      return void res.end();
+    }
+    const action = /^\/api\/home\/cards\/([^/]+)\/action$/.exec(url.pathname);
+    if (action && req.method === 'POST' && this.projectCards.has(decodeURIComponent(action[1]!))) {
+      const raw = await this.readBody(req);
+      const body = raw.length ? (JSON.parse(raw.toString('utf8')) as Record<string, unknown>) : {};
+      this.requests.push({
+        method: 'POST',
+        path: url.pathname,
+        body,
+        contentType: req.headers['content-type'] ?? null,
+      });
+      if (!this.session(req)) return this.err(res, 401, 'unauthorized', 'Sign in to continue.');
+      return this.fileProject(decodeURIComponent(action[1]!), String(body.action_id ?? ''), res);
+    }
     if (url.pathname === '/__mock/map') {
       const b = JSON.parse((await this.readBody(req)).toString('utf8') || '{}') as {
         empty?: boolean;
         epoch?: number;
         pageSize?: number;
+        rich?: boolean;
       };
       this.world = mapWorld(Date.now(), b);
       this.pageSize = b.pageSize ?? null;
@@ -338,7 +439,91 @@ export class MapMockBackend extends MockBackend {
       })();
       return;
     }
+    if (api === '/map/projects' && method === 'POST') {
+      const name = String(body.name ?? '').trim();
+      const query = String(body.query ?? '').trim();
+      if (!name || !query) return this.err(res, 400, 'invalid_request', 'name and query are required');
+      const entityId = `ent_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+      const ids = this.matches(query, 'all').map((it) => it.id);
+      if (ids.length === 0) {
+        return this.json(res, 200, { entity_id: entityId, candidate_item_ids: [], card_id: null, filed: 0 });
+      }
+      const cardId = `card_proj_${this.projectCards.size + 1}`;
+      this.projectCards.set(cardId, { name, entityId, ids });
+      return this.json(res, 200, { entity_id: entityId, candidate_item_ids: ids, card_id: cardId, filed: 0 });
+    }
+    if (api === '/map/moodboards' && method === 'POST') {
+      const query = typeof body.query === 'string' ? body.query.trim() : '';
+      if (!query) return this.err(res, 400, 'invalid_request', 'Say what the mood board is about.');
+      const images = this.matches(query, 'all').filter((it) => it.item_type === 'image' && !it.id.startsWith('mb:'));
+      if (images.length < 2) {
+        return this.err(
+          res,
+          422,
+          'not_enough_images',
+          `I found ${images.length === 0 ? 'no saved images' : 'only one saved image'} for “${query}”. Save a few more and try again.`,
+        );
+      }
+      const now = Date.now();
+      const id = `board-${this.moodboards.size + 1}`;
+      const board: MockBoard = {
+        id,
+        item_id: `mb:${id}`,
+        title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : `${query} mood board`,
+        query,
+        attachment_ids: images.map((_it, i) => MOCK_BOARD_IMAGES[i % MOCK_BOARD_IMAGES.length]!),
+        layout: body.layout === 'grid' ? 'grid' : 'collage',
+        project_entity_id: null,
+        card_id: `card_${id}`,
+        created_at: now,
+        updated_at: now,
+      };
+      this.moodboards.set(id, board);
+      return this.json(res, 201, { moodboard: board, created: true });
+    }
+    if (api === '/map/moodboards' && method === 'GET') {
+      return this.json(res, 200, { moodboards: [...this.moodboards.values()] });
+    }
+    m = /^\/map\/moodboards\/([^/]+)$/.exec(api);
+    if (m) {
+      const id = decodeURIComponent(m[1]!);
+      const board = this.moodboards.get(id);
+      if (!board) return this.err(res, 404, 'not_found', 'No such mood board.');
+      if (method === 'GET') return this.json(res, 200, { moodboard: board });
+      if (method === 'DELETE') {
+        this.moodboards.delete(id);
+        return this.json(res, 200, { ok: true });
+      }
+    }
     return this.err(res, 404, 'not_found', api);
+  }
+
+  /** The project card's File action: files the proposed items (and saved images make a board). */
+  private fileProject(cardId: string, actionId: string, res: ServerResponse): void {
+    const card = this.projectCards.get(cardId)!;
+    if (actionId !== 'file') {
+      this.json(res, 200, { status: 'done', result: 'Dismissed.' });
+      return;
+    }
+    this.projectCards.delete(cardId);
+    const images = card.ids.filter((id) => this.map.items.find((it) => it.id === id)?.item_type === 'image');
+    if (images.length > 0) {
+      const now = Date.now();
+      const id = `board-${card.entityId}`;
+      this.moodboards.set(id, {
+        id,
+        item_id: `mb:${id}`,
+        title: `${card.name} mood board`,
+        query: null,
+        attachment_ids: images.map((_x, i) => MOCK_BOARD_IMAGES[i % MOCK_BOARD_IMAGES.length]!),
+        layout: 'collage',
+        project_entity_id: card.entityId,
+        card_id: `card_${id}`,
+        created_at: now,
+        updated_at: now,
+      });
+    }
+    this.json(res, 200, { status: 'done', result: { filed: card.ids.length, entity_id: card.entityId } });
   }
 }
 

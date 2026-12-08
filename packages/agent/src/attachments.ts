@@ -47,6 +47,8 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
 
 /** Raster image formats supported by vision models and captioning. */
 export const VISION_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+/** Video formats captioned from keyframes and transcript. */
+export const VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm', 'video/x-matroska', 'video/x-m4v']);
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const TEXT_MIMES = new Set([
@@ -147,6 +149,10 @@ export function guessMime(filename: string | null | undefined, given?: string): 
     ogg: 'audio/ogg',
     wav: 'audio/wav',
     mp3: 'audio/mpeg',
+    mp4: 'video/mp4',
+    m4v: 'video/mp4',
+    mov: 'video/quicktime',
+    mkv: 'video/x-matroska',
   };
   return map[ext] ?? (g || 'application/octet-stream');
 }
@@ -433,6 +439,10 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
     }
     const meta = this.register(id, st.size, o);
     if (st.size <= MAX_ATTACHMENT_BYTES) await this.afterStore(meta, readFileSync(p));
+    else if (VIDEO_MIMES.has(meta.mime.split(';')[0]!.trim().toLowerCase()) && !meta.caption) {
+      // Long videos are captioned from the file on disk (keyframes and audio), never buffered.
+      this.queueCaption(meta.id);
+    }
     return this.get(id)!;
   }
 
@@ -485,6 +495,8 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
     if (VISION_IMAGE_MIMES.has(baseMime) && detectRasterImageMime(bytes) !== null && !meta.caption) {
       this.queueCaption(meta.id);
     }
+    // Videos are captioned from keyframes and their transcript (memory's caption job, ffmpeg).
+    if (VIDEO_MIMES.has(baseMime) && !meta.caption) this.queueCaption(meta.id);
   }
 
   /** Chunk and index extracted text as a `document` owner (recall, history search, Map). */

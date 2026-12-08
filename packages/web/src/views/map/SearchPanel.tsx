@@ -7,8 +7,8 @@ import { IconButton } from '../../components/ui/Button';
 import { Spinner } from '../../components/ui/Spinner';
 import { errorMessage } from '../../lib/toast';
 import { primeItems, useMapSearch } from './data';
-import { ItemIcon, itemDate } from './items';
-import { ITEM_TYPE_LABEL } from './model';
+import { ItemIcon, itemDate, itemLabel } from './items';
+import { previewLine, richKind } from './rich';
 import { useMapUi } from './store';
 
 /** Debounce for search-as-you-type. */
@@ -105,15 +105,15 @@ export function SearchPanel({ view, onPick }: { view: MapView; onPick: (item: Ma
                       data-item-id={it.id}
                     >
                       <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
-                        <ItemIcon type={it.item_type} size={15} />
+                        <ItemIcon type={it.item_type} kind={richKind(it)} size={15} />
                       </span>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-[14.5px] font-medium text-ink">{it.title}</span>
-                        {it.preview ? (
-                          <span className="line-clamp-2 text-[13px] leading-snug text-ink-2">{it.preview}</span>
+                        {previewLine(it) ? (
+                          <span className="line-clamp-2 text-[13px] leading-snug text-ink-2">{previewLine(it)}</span>
                         ) : null}
                         <span className="mt-0.5 block text-[12px] text-ink-3">
-                          {ITEM_TYPE_LABEL[it.item_type]}
+                          {itemLabel(it)}
                           {date ? ` · ${date}` : ''}
                         </span>
                       </span>

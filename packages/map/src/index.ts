@@ -22,6 +22,7 @@ import { createMapHttp } from './http.js';
 import type { ConversationKeyFn } from './items.js';
 import { createRebuilder, enqueueRebuild, type Rebuilder, type RebuildResult } from './job.js';
 import { CLUSTER_LABEL_SYSTEM, createLabeller, type Labeller } from './label.js';
+import { createMoodboards, type Moodboards } from './moodboards.js';
 import { inlineRunner, type ProjectionParams, type ProjectionRunner, workerRunner } from './project.js';
 import { createProjects, type Projects } from './projects.js';
 import { createQueryEngine, type QueryEngine } from './query.js';
@@ -34,11 +35,14 @@ export * from './http.js';
 export * from './items.js';
 export * from './job.js';
 export * from './label.js';
+export * from './moodboards.js';
 export * from './project.js';
 export * from './projects.js';
 export * from './query.js';
+export * from './refs.js';
 export * from './repo.js';
 export * from './stable-ids.js';
+export * from './tables.js';
 export * from './tools.js';
 export * from './vec.js';
 
@@ -86,6 +90,7 @@ export interface MapModuleFull extends MapApi {
   rebuilder: Rebuilder;
   queryEngine: QueryEngine;
   projects: Projects;
+  moodboards: Moodboards;
   labeller: Labeller;
   tuning: MapTuning;
   /** Rebuild with the result (MapApi.rebuild resolves void). */
@@ -140,8 +145,9 @@ function buildModule(deps: MapModuleDeps): MapModuleFull {
     ...(deps.clusterSeed !== undefined ? { clusterSeed: deps.clusterSeed } : {}),
   });
   const queryEngine = createQueryEngine(ctx, repo, tuning);
-  const projects = createProjects(ctx, repo, tuning);
-  const toolProvider = mapToolProvider({ query: queryEngine, projects, repo });
+  const moodboards = createMoodboards(ctx, repo, tuning);
+  const projects = createProjects(ctx, repo, tuning, moodboards);
+  const toolProvider = mapToolProvider({ query: queryEngine, projects, repo, moodboards });
 
   return {
     async rebuild(o) {
@@ -156,11 +162,12 @@ function buildModule(deps: MapModuleDeps): MapModuleFull {
     rebuilder,
     queryEngine,
     projects,
+    moodboards,
     labeller,
     tuning,
     rebuildNow: (o) => rebuilder.rebuild(o),
     toolProvider,
-    routes: () => createMapHttp({ ctx, repo, query: queryEngine, projects }),
+    routes: () => createMapHttp({ ctx, repo, query: queryEngine, projects, moodboards }),
   };
 }
 

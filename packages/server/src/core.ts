@@ -127,6 +127,8 @@ export interface CoreOptions {
   /** `false` disables Podman for apps even when a socket is configured. */
   podman?: boolean;
   mapRunner?: mapPkg.MapOptions['runner'];
+  /** Video caption analyser (default: ffmpeg on PATH; null turns video captions off). */
+  videoAnalyzer?: memoryPkg.VideoAnalyzer | null;
   agentLimits?: agentPkg.AgentOptions['limits'];
   argon2?: Argon2Params;
   /**
@@ -282,7 +284,23 @@ export function createCore(o: CoreOptions): Core {
   // ---- domain packages ------------------------------------------------------------------------
   let proactive: proactivePkg.ProactiveModule | undefined;
   let dream: dreamPkg.DreamModule | undefined;
-  const memory = memoryPkg.createMemory({ ...kernel, chat, embed, cards: () => requireProactive().cards });
+  // Video captions (memory) need speech-to-text and the agent's blob store, both built later.
+  let speechRef: speechPkg.SpeechModule | undefined;
+  let agentRef: agentPkg.Agent | undefined;
+  const memory = memoryPkg.createMemory({
+    ...kernel,
+    chat,
+    embed,
+    cards: () => requireProactive().cards,
+    video: {
+      ...(o.videoAnalyzer !== undefined ? { analyzer: o.videoAnalyzer } : {}),
+      transcribe: async (audio, mime) => {
+        if (!speechRef) throw new Error('speech is not ready');
+        return (await speechRef.transcribe(audio, mime)).text;
+      },
+      attachments: () => agentRef?.attachments,
+    },
+  });
   const notifyDeps: notifyPkg.NotifyModuleDeps = { ...kernel, vault, fetch: fetchFn };
   const notifier = notifyPkg.createNotifier(notifyDeps);
   const agentDeps: agentPkg.AgentFactoryDeps = {
@@ -296,6 +314,7 @@ export function createCore(o: CoreOptions): Core {
     ...(o.agentLimits ? { limits: o.agentLimits } : {}),
   };
   const agent = agentPkg.createAgent(agentDeps);
+  agentRef = agent;
   proactive = proactivePkg.createProactive({ ...kernel, agent, retriever: memory.retriever, memory, notifier, chat });
   const requireProactive = () => {
     if (!proactive) throw new Error('proactive is not ready');
@@ -359,6 +378,7 @@ export function createCore(o: CoreOptions): Core {
     ...(o.speechEngine ? { engine: o.speechEngine } : {}),
   };
   const speech = speechPkg.createSpeech(speechDeps);
+  speechRef = speech;
 
   const map = mapPkg.createMap({
     ...kernel,

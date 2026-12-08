@@ -38,7 +38,7 @@ import { createReviewer } from './tools/reviewer.js';
 import { type AgentLimitValues, truncate } from './util.js';
 
 export { ApprovalError, ApprovalStore } from './approvals.js';
-export { AttachmentStore, guessMime, MAX_ATTACHMENT_BYTES, parsePages } from './attachments.js';
+export { AttachmentStore, guessMime, MAX_ATTACHMENT_BYTES, parsePages, VIDEO_MIMES } from './attachments.js';
 export {
   CompactionPreemptedError,
   type CompactOptions,
@@ -54,7 +54,7 @@ export {
   toolCallArguments,
 } from './context.js';
 export { DynamicTools, inlinedFunctionName, jsonSchemaOf, ToolCallError } from './dynamic-tools.js';
-export { blobServePolicy } from './http.js';
+export { blobServePolicy, parseByteRange } from './http.js';
 export { extractUrls, LinkUnfurler, previewFromFetch } from './link-previews.js';
 export { byRenderKey, NodeStore, renderKey } from './nodes.js';
 export { actionLabel, type RecallSource, RunManager, untilAborted, usedRecallCitations } from './run-manager.js';

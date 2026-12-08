@@ -175,6 +175,7 @@ const PASSIVE_INLINE = new Set([
   'audio/flac',
   'video/mp4',
   'video/webm',
+  'video/quicktime',
   'text/plain',
 ]);
 /** Text-like types shown as plain text rather than rendered (HTML, SVG, XML, JSON, Markdown…). */
@@ -194,6 +195,28 @@ export function blobServePolicy(mime: string): { contentType: string; inline: bo
   if (m === 'application/pdf') return { contentType: m, inline: true, csp: PDF_CSP };
   if (AS_TEXT.test(m)) return { contentType: 'text/plain; charset=utf-8', inline: true, csp: BLOB_CSP };
   return { contentType: 'application/octet-stream', inline: false, csp: BLOB_CSP };
+}
+
+/**
+ * A single `Range: bytes=…` request against a body of `size` bytes (RFC 9110 §14): the inclusive
+ * byte span, `'unsatisfiable'` (416), or null to answer with the whole body (absent, malformed or
+ * multi-range headers).
+ */
+export function parseByteRange(header: string, size: number): { start: number; end: number } | 'unsatisfiable' | null {
+  const m = /^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/i.exec(header);
+  if (!m || (m[1] === '' && m[2] === '')) return null;
+  if (size === 0) return 'unsatisfiable';
+  if (m[1] === '') {
+    // Suffix range: the last N bytes.
+    const n = Number(m[2]);
+    if (n === 0) return 'unsatisfiable';
+    return { start: Math.max(0, size - n), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  const end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+  if (start >= size) return 'unsatisfiable';
+  if (end < start) return null;
+  return { start, end };
 }
 
 /** The agent's routes (`shared/api.ts`, owner 'agent'), mounted by the server under `/api`. */
@@ -417,7 +440,7 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
       }),
     );
   }
-  const serveBlob = (id: string, mime: string, filename: string | null): Response => {
+  const serveBlob = (id: string, mime: string, filename: string | null, rangeHeader?: string): Response => {
     const bytes = d.attachments.read(id);
     if (!bytes) throw new HttpError(404, 'not_found', `attachment ${id} has no stored content`);
     let policy = blobServePolicy(mime);
@@ -430,6 +453,7 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
       'cache-control': 'private, max-age=31536000, immutable',
       'x-content-type-options': 'nosniff',
       'cross-origin-resource-policy': 'same-origin',
+      'accept-ranges': 'bytes',
     };
     // Uploads are untrusted: nothing served from the app origin may run script there.
     if (policy.csp) headers['content-security-policy'] = policy.csp;
@@ -438,6 +462,27 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
       if (name) headers['content-disposition'] = `inline${name}`;
     } else {
       headers['content-disposition'] = `attachment${name}`;
+    }
+    // Byte ranges (Safari only plays <video>/<audio> that can be fetched in ranges).
+    if (rangeHeader) {
+      const range = parseByteRange(rangeHeader, bytes.byteLength);
+      if (range === 'unsatisfiable') {
+        return new Response(null, {
+          status: 416,
+          headers: { ...headers, 'content-length': '0', 'content-range': `bytes */${bytes.byteLength}` },
+        });
+      }
+      if (range) {
+        const part = bytes.subarray(range.start, range.end + 1);
+        return new Response(new Uint8Array(part), {
+          status: 206,
+          headers: {
+            ...headers,
+            'content-length': String(part.byteLength),
+            'content-range': `bytes ${range.start}-${range.end}/${bytes.byteLength}`,
+          },
+        });
+      }
     }
     return new Response(new Uint8Array(bytes), { status: 200, headers });
   };
@@ -448,7 +493,7 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
         const p = parse(r.params, c.req.param(), 'params');
         const meta = d.attachments.get(p.id);
         if (!meta) throw new HttpError(404, 'not_found', `attachment ${p.id} not found`);
-        return serveBlob(meta.id, meta.mime, meta.filename);
+        return serveBlob(meta.id, meta.mime, meta.filename, c.req.header('range'));
       }),
     );
   }

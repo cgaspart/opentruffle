@@ -10,16 +10,17 @@
  *    indexed for recall). When nothing matches yet, the project is created straight away.
  * 4. Filing links the project entity to every chunk owner behind each item (`entity_links`,
  *    rel `project_item`), so recall's entity-graph leg reaches them; filing two or more saved
- *    images also builds the project's mood board card. Filing removes the confirmation card.
+ *    images also builds the project's mood board (`moodboards.ts`: a Map item and a Home card).
+ *    Filing removes the confirmation card. "Review on Map" opens the Map with the query searched
+ *    and the project panel ready to file (`/map?q=…&project=…`).
  */
-import type { CardStore, MapItem, MapProjectResult, SqlDb } from '@opentruffle/shared';
+import type { CardStore, MapItem, MapProjectResult } from '@opentruffle/shared';
 import { errorMessage, type MapContext, type MapTuning, truncate } from './context.js';
 import { enqueueRebuild } from './job.js';
+import { findProjectEntity, hasTable, type Moodboards, normalizeAlias } from './moodboards.js';
 import type { Repo } from './repo.js';
 
 export const PROJECT_LINK_REL = 'project_item';
-
-const SHA256 = /^[a-f0-9]{64}$/;
 
 export interface ProjectRequest {
   name: string;
@@ -47,44 +48,10 @@ export interface Projects {
   create(req: ProjectRequest): Promise<ProjectOutcome>;
 }
 
-/** Same normalisation as memory's canonical aliases (lowercase, diacritics folded, trimmed). */
-export function normalizeAlias(s: string): string {
-  return s
-    .normalize('NFKD')
-    .replace(/\p{M}+/gu, '')
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[‘’`´]/g, "'")
-    .replace(/[“”]/g, '"')
-    .replace(/\s+/g, ' ')
-    .replace(/^[\s"'([{<]+/, '')
-    .replace(/[\s"')\]}>.,;:!?]+$/, '')
-    .trim();
-}
-
-function hasTable(db: SqlDb, name: string): boolean {
-  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
-}
-
-export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning): Projects {
+export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning, boards: Moodboards): Projects {
   const { db } = ctx;
 
-  function findProject(name: string): string | null {
-    const norm = normalizeAlias(name);
-    if (hasTable(db, 'entity_aliases')) {
-      const r = db
-        .prepare<{ id: string }>(
-          `SELECT e.id FROM entity_aliases a JOIN entities e ON e.id = a.entity_id
-           WHERE a.alias_norm = ? AND e.kind = 'project' ORDER BY e.created_at LIMIT 1`,
-        )
-        .get(norm);
-      if (r) return r.id;
-    }
-    const rows = db
-      .prepare<{ id: string; name: string }>("SELECT id, name FROM entities WHERE kind = 'project' ORDER BY created_at")
-      .all();
-    return rows.find((r) => normalizeAlias(r.name) === norm)?.id ?? null;
-  }
+  const findProject = (name: string): string | null => findProjectEntity(db, name, { byId: false })?.id ?? null;
 
   function createProject(name: string, query: string, reserved?: string): string {
     const taken = reserved ? !!db.prepare('SELECT 1 FROM entities WHERE id = ?').get(reserved) : true;
@@ -168,24 +135,17 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning): 
     return filed;
   }
 
-  function moodboard(cards: CardStore, entityId: string, name: string, items: readonly MapItem[]): void {
-    const images = items.filter((i) => i.item_type === 'image' && SHA256.test(i.item_id)).map((i) => i.item_id);
-    if (images.length < 2) return;
-    const existing = db
-      .prepare<{ target_id: string }>(
-        `SELECT DISTINCT a.id AS target_id FROM entity_links l JOIN attachments a ON a.id = l.target_id
-         WHERE l.entity_id = ? AND l.rel = ? AND l.valid_to IS NULL AND a.mime LIKE 'image/%'`,
-      )
-      .all(entityId, PROJECT_LINK_REL)
-      .map((r) => r.target_id);
-    const all = [...new Set([...existing, ...images])].filter((id) => SHA256.test(id)).slice(0, 48);
-    cards.upsert({
-      kind: 'moodboard',
-      title: truncate(`${name} mood board`, 120),
+  /** The project's mood board, once two or more of its filed items are saved images. */
+  function moodboard(entityId: string, name: string, items: readonly MapItem[]): void {
+    if (!items.some((i) => i.item_type === 'image')) return;
+    const all = boards.projectImages(entityId);
+    if (all.length < 2) return;
+    boards.save({
+      title: `${name} mood board`,
+      query: null,
+      attachment_ids: all,
+      project_entity_id: entityId,
       body: `${all.length} saved images filed into ${name}.`,
-      data: { attachment_ids: all, project_entity_id: entityId, layout: 'collage' },
-      priority: 40,
-      dedupe_key: `moodboard:${entityId}`,
     });
   }
 
@@ -243,14 +203,12 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning): 
         const items = repo.items(req.item_ids, 'all');
         const p = ensure();
         const filed = file(p.id, items);
-        if (cards) {
-          try {
-            moodboard(cards, p.id, name, items);
-          } catch (err) {
-            ctx.log.warn('map: mood board card failed', { err: errorMessage(err) });
-          }
-          dismissConfirmation(cards, name, req.card_id);
+        try {
+          moodboard(p.id, name, items);
+        } catch (err) {
+          ctx.log.warn('map: project mood board failed', { err: errorMessage(err) });
         }
+        if (cards) dismissConfirmation(cards, name, req.card_id);
         return outcome(p.id, items, filed, null, p.created);
       }
 
@@ -290,7 +248,7 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning): 
             id: 'review',
             label: 'Review on Map',
             style: 'secondary',
-            href: `/map?q=${encodeURIComponent(query)}`,
+            href: `/map?${new URLSearchParams({ q: query, project: name }).toString()}`,
           },
         ],
         priority: 60,

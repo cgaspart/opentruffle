@@ -8,8 +8,10 @@ export function thumbUrl(item: Pick<MapItem, 'thumb_id'>): string | null {
 
 /** Where "Open" goes for an item, when it has a screen of its own. */
 export function openTarget(
-  item: Pick<MapItem, 'item_type' | 'item_id'>,
+  item: Pick<MapItem, 'id' | 'item_type' | 'item_id'>,
 ): { kind: 'thread'; threadId: string } | { kind: 'href'; href: string } | null {
+  // A mood board (`mb:`) is not a file: its peek is the collage.
+  if (item.id.startsWith('mb:')) return null;
   switch (item.item_type) {
     case 'image':
     case 'attachment':

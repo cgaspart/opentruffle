@@ -4,18 +4,24 @@ import {
   ChatsCircle,
   File,
   FileText,
+  FilmStrip,
   FolderSimple,
   type Icon,
   Image as ImageIcon,
   Lightbulb,
+  SquaresFour,
+  Table,
   Tag,
   User,
 } from '@phosphor-icons/react';
 import { useState } from 'react';
 import { cx } from '../../components/ui/cx';
 import { formatSeparator } from '../../lib/time';
+import { useMoodboard } from './create';
 import { thumbUrl } from './links';
 import { ITEM_TYPE_LABEL, initials, recencyWeight } from './model';
+import { MoodboardCollage, PlayBadge, PreviewTableView } from './RichItems';
+import { parsePreviewTable, type RichKind, richKind, richLabel } from './rich';
 
 const ICONS: Record<MapItemType, Icon> = {
   document: FileText,
@@ -30,9 +36,31 @@ const ICONS: Record<MapItemType, Icon> = {
   conversation: ChatsCircle,
 };
 
-export function ItemIcon({ type, size = 16, className }: { type: MapItemType; size?: number; className?: string }) {
-  const I = ICONS[type];
+const RICH_ICONS: Record<Exclude<RichKind, null>, Icon> = {
+  moodboard: SquaresFour,
+  table: Table,
+  video: FilmStrip,
+};
+
+export function ItemIcon({
+  type,
+  kind = null,
+  size = 16,
+  className,
+}: {
+  type: MapItemType;
+  /** A rich kind (`rich.ts`) overrides the type's icon. */
+  kind?: RichKind;
+  size?: number;
+  className?: string;
+}) {
+  const I = kind ? RICH_ICONS[kind] : ICONS[type];
   return <I size={size} weight="duotone" className={className} aria-hidden="true" />;
+}
+
+/** The label of an item's kind ("Mood board", "Video", "Table", else its type). */
+export function itemLabel(item: Pick<MapItem, 'id' | 'item_type' | 'title' | 'preview'>): string {
+  return richLabel(richKind(item)) ?? ITEM_TYPE_LABEL[item.item_type];
 }
 
 export function Thumb({ item, className }: { item: MapItem; className?: string }) {
@@ -52,7 +80,11 @@ export function Thumb({ item, className }: { item: MapItem; className?: string }
   );
 }
 
-/** Card body for the constellation (§5.3, M3): images, documents, messages and people. */
+/**
+ * Card body for the constellation (§5.3, M3): images, documents, messages and people, plus the
+ * rich kinds — a mood board as a collage, a table-shaped document as a small table (tags as
+ * pills), a video as its poster frame with a play badge.
+ */
 export function ItemCard({ item, now }: { item: MapItem; now: number }) {
   const fresh = recencyWeight({ occurredAt: item.occurred_at, now }) > 0.5;
   if (item.item_type === 'person') {
@@ -65,24 +97,58 @@ export function ItemCard({ item, now }: { item: MapItem; now: number }) {
       </div>
     );
   }
-  const hasThumb = !!item.thumb_id;
+  const kind = richKind(item);
+  if (kind === 'moodboard') return <MoodboardItemCard item={item} fresh={fresh} />;
+  const table = kind === 'table' ? parsePreviewTable(item.preview) : null;
+  const hasThumb = !!item.thumb_id && !table;
   return (
-    <div className="flex h-full flex-col overflow-hidden">
-      {hasThumb ? <Thumb item={item} className="h-[58%] w-full" /> : null}
-      <div className="flex min-h-0 flex-1 flex-col gap-0.5 px-2.5 py-2">
-        <span className="flex items-center gap-1.5 text-[11px] text-ink-3">
-          <ItemIcon type={item.item_type} size={13} />
-          <span className="truncate">{ITEM_TYPE_LABEL[item.item_type]}</span>
-          {fresh ? <span className="ml-auto size-1.5 shrink-0 rounded-full bg-accent" title="This week" /> : null}
+    <div className="flex h-full flex-col overflow-hidden" data-rich={kind ?? undefined}>
+      {hasThumb ? (
+        <span className="relative block h-[58%] w-full">
+          <Thumb item={item} className="size-full" />
+          {kind === 'video' ? <PlayBadge className="top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" /> : null}
         </span>
+      ) : null}
+      <div className="flex min-h-0 flex-1 flex-col gap-0.5 px-2.5 py-2">
+        <CardKind item={item} kind={kind} fresh={fresh} />
         <span
-          className={cx('text-[13px] leading-snug font-medium text-ink', hasThumb ? 'line-clamp-1' : 'line-clamp-2')}
+          className={cx(
+            'text-[13px] leading-snug font-medium text-ink',
+            hasThumb || table ? 'line-clamp-1' : 'line-clamp-2',
+          )}
         >
           {item.title}
         </span>
-        {!hasThumb && item.preview ? (
+        {table ? (
+          <PreviewTableView table={table} compact className="mt-0.5 min-h-0 overflow-hidden" />
+        ) : !hasThumb && item.preview ? (
           <span className="line-clamp-2 text-[12px] leading-snug text-ink-2">{item.preview}</span>
         ) : null}
+      </div>
+    </div>
+  );
+}
+
+function CardKind({ item, kind, fresh }: { item: MapItem; kind: RichKind; fresh: boolean }) {
+  return (
+    <span className="flex items-center gap-1.5 text-[11px] text-ink-3">
+      <ItemIcon type={item.item_type} kind={kind} size={13} />
+      <span className="truncate">{richLabel(kind) ?? ITEM_TYPE_LABEL[item.item_type]}</span>
+      {fresh ? <span className="ml-auto size-1.5 shrink-0 rounded-full bg-accent" title="This week" /> : null}
+    </span>
+  );
+}
+
+/** A mood board in the constellation: its images as a small collage. */
+function MoodboardItemCard({ item, fresh }: { item: MapItem; fresh: boolean }) {
+  const board = useMoodboard(item.item_id);
+  const ids = board.data?.attachment_ids ?? (item.thumb_id ? [item.thumb_id] : []);
+  return (
+    <div className="flex h-full flex-col overflow-hidden" data-rich="moodboard">
+      <MoodboardCollage ids={ids} max={3} strip className="h-[62%] w-full overflow-hidden p-1" />
+      <div className="flex min-h-0 flex-1 flex-col gap-0.5 px-2.5 py-1.5">
+        <CardKind item={item} kind="moodboard" fresh={fresh} />
+        <span className="line-clamp-1 text-[13px] leading-snug font-medium text-ink">{item.title}</span>
       </div>
     </div>
   );
