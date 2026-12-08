@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import type { Readable } from 'node:stream';
+import tls from 'node:tls';
 import { CliError, ConnectError, EXIT } from '../exit.js';
 
 /**
@@ -39,6 +40,15 @@ export interface Transport {
 export interface TransportOptions {
   /** PEM CA certificate(s) to trust in addition to the system store (the box's local CA). */
   ca?: string | Buffer;
+}
+
+/**
+ * The CA list for an extra trusted CA. Node's `ca` option replaces its bundled roots, so the local
+ * CA is added to them: public certificates (a tailnet or Let's Encrypt URL) stay trusted while
+ * --ca / OT_CA_FILE is set.
+ */
+export function trustedCas(extra: string | Buffer | undefined): string[] | undefined {
+  return extra ? [...tls.rootCertificates, extra.toString()] : undefined;
 }
 
 interface Target {
@@ -100,7 +110,8 @@ const TLS_CODES = new Set([
 export function createTransport(baseUrl: string, o: TransportOptions = {}): Transport {
   const t = parseBaseUrl(baseUrl);
   const agentOpts = { keepAlive: false };
-  const agent = t.protocol === 'https:' ? new https.Agent({ ...agentOpts, ...(o.ca ? { ca: o.ca } : {}) }) : undefined;
+  const ca = trustedCas(o.ca);
+  const agent = t.protocol === 'https:' ? new https.Agent({ ...agentOpts, ...(ca ? { ca } : {}) }) : undefined;
   return {
     origin: t.origin,
     request(req) {

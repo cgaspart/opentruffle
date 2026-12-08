@@ -46,14 +46,20 @@ prints one JSON document:
 
 `status` is one of `ok`, `error`, `interaction_required`, `interrupted`, `timeout`,
 `fence_lost`. `--thinking` adds a `thinking` field with the model's reasoning. Read `text` for
-the answer (`jq -r .text`).
+the answer (`jq -r .text`). In `tool_calls`, `result` is the tool's structured result when it
+returned one, else its text output.
+
+If the box loses its inference engine mid-run, core retries the run once by itself under a new
+run id. `ot` follows the retry and reports its outcome: `run_id` is then the retry's, and
+`retried_from` lists the lost run.
 
 ## Exit codes and what to do
 
 | Exit | `status` | Meaning | Next step |
 |------|----------|---------|-----------|
 | 0 | `ok` | answered | use `text` |
-| 1 | `error`, `fence_lost` | the run failed | report `error`; retrying the same message once is fine |
+| 1 | `error` | the run failed | report `error` |
+| 1 | `fence_lost` | the engine was lost and core's automatic retry failed too | **do not resend** (core already retried); report it and check `ot doctor` |
 | 2 | | bad arguments | fix the command |
 | 3 | | not logged in, key rejected or lacks the `api` scope | ask the user for `ot login` |
 | 75 | `interaction_required` | **the run is paused on an approval** | see below |
@@ -81,8 +87,13 @@ ot approvals approve apr_7 --wait --json          # resumes the run and waits fo
 ot approvals reject apr_7 --note "not now" --json # the model sees the note
 ```
 
+With `--wait`, the result is the run's next outcome, the same JSON document as above. It exits
+75 again only if the run pauses on another approval (listed in `approvals`).
+
 The user can also approve on their phone. To wait for that, run
-`ot convo wait <run_id> --thread <thread_id> --json`.
+`ot convo wait <run_id> --thread <thread_id> --json`: it keeps waiting while the run is paused
+on the approvals that are already pending, and exits 75 only for a new one
+(`--return-on-approval` exits 75 at once while the run is paused).
 
 ## Threads
 

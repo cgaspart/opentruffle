@@ -79,8 +79,10 @@ ot apps deploy dev.opentruffle.weather                # from the catalog (ot app
 ```
 
 - A **local directory** is validated first and sent to core as an absolute path, which core
-  reads from its own disk. Run local deploys on the box itself, or push to git or a registry and deploy
-  that. The CLI warns when core is not local.
+  reads from its own disk. Core cannot receive an uploaded app yet, so the CLI refuses (exit 1,
+  listed in `problems`) to deploy a local directory unless core runs on the same machine
+  (`http://127.0.0.1:7300` or its unix socket). From a laptop, push to git or a registry and
+  deploy that, or copy the directory to the box and deploy it there.
 - Install steps run in order. Text and secret fields take `--answer`. `files` steps take `--file`.
 - **Sign-in steps** (`oauth`, `device_code`, `browser_login`) need the user. The CLI prints the
   URL or code on stderr and waits up to `--sign-in-timeout` (default 600 s). Tell the user what

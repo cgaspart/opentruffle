@@ -40,7 +40,7 @@ Settings → API keys instead, through the environment:
 |----------|---------|
 | `OT_URL` | Core's URL (`http://127.0.0.1:7300`, `https://opentruffle.local:7443`, `https://<name>.ts.net`, or `unix:/path.sock`) |
 | `OT_API_KEY` | API key (sent as `Authorization: Bearer`) |
-| `OT_CA_FILE` | CA certificate to trust (the box's LAN CA, `/etc/opentruffle/tls/ca.crt`) |
+| `OT_CA_FILE` | CA certificate to trust in addition to the system roots (the box's LAN CA, `/etc/opentruffle/tls/ca.crt`) |
 | `OT_CLI_CONFIG` | Where `ot login` keeps the URL and key |
 
 A stored key is only ever sent to the URL it was created for.

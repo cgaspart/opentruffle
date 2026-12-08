@@ -301,3 +301,224 @@ describe('ot convo subcommands', () => {
     expect(core.callsTo('POST /approvals/:id')[0]!.body).toEqual({ decision: 'approve', note: 'go' });
   });
 });
+
+const threadRow = (running: boolean) => ({
+  id: 0,
+  kind: 'main',
+  title: null,
+  parent_thread_id: null,
+  parent_node_id: null,
+  card_id: null,
+  hidden: false,
+  last_read_node_id: null,
+  latest_node_id: null,
+  unread_count: 0,
+  slot_hint: null,
+  running,
+  created_at: 1,
+  updated_at: 1,
+});
+
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** An approval node as the agent stores it: node status ok, the approval state in data. */
+function approvalNode(id: string, tool: string, callId: string, state: 'pending' | 'approved' = 'pending') {
+  return node({
+    role: 'event',
+    kind: 'approval',
+    content: `${tool}(…) — needs approval`,
+    data: { approval_id: id, tool_call_id: callId, tool, state },
+    pending_user_response: state === 'pending',
+  });
+}
+
+/** A run stream that starts with the server's snapshot (no id), then live frames. */
+const resumedStream =
+  (snapshot: string, ...live: { event: string; data: unknown }[]) =>
+  async (res: ServerResponse) => {
+    res.write(sseFrame(runStatus(snapshot)));
+    await delay(60);
+    for (const [i, f] of live.entries()) res.write(sseFrame({ id: String(10 + i), ...f }));
+    res.end();
+  };
+
+describe('waiting through approvals', () => {
+  it('approvals approve --wait ignores the stale interaction_required snapshot', async () => {
+    const call = node({
+      role: 'assistant',
+      kind: 'tool_call',
+      data: { tool_call_id: 'c9', name: 'gmail.send', args: { to: 'sam' } },
+    });
+    const decided = approvalNode('ap-1', 'gmail.send', 'c9', 'approved');
+    const answer = node({ role: 'assistant', kind: 'message', content: 'Sent.' });
+    const { t } = await setup({
+      events: resumedStream('interaction_required', runStatus('running'), runStatus('ok')),
+      nodes: [call, decided, answer],
+      extra: {
+        'POST /approvals/:id': () => ({
+          json: { approval: { ...approval, node_id: decided.id, state: 'approved', decided_at: 2 } },
+        }),
+      },
+    });
+    const r = await ot(t, 'approvals', 'approve', 'ap-1', '--wait', '--json');
+    expect(r.code).toBe(EXIT.ok);
+    expect(r.json<ConvoResult>()).toMatchObject({ status: 'ok', text: 'Sent.', approvals: [] });
+  });
+
+  it('approvals approve --wait still exits 75 when another approval is pending', async () => {
+    const call = node({
+      role: 'assistant',
+      kind: 'tool_call',
+      data: { tool_call_id: 'c10', name: 'calendar.create', args: { title: 'Lunch' } },
+    });
+    const { t } = await setup({
+      events: async (res) => {
+        res.write(sseFrame(runStatus('interaction_required')));
+        // The stream stays open: the run stays parked.
+      },
+      nodes: [
+        approvalNode('ap-1', 'gmail.send', 'c9', 'approved'),
+        call,
+        approvalNode('ap-2', 'calendar.create', 'c10'),
+      ],
+      extra: {
+        'POST /approvals/:id': () => ({ json: { approval: { ...approval, state: 'approved', decided_at: 2 } } }),
+      },
+    });
+    const r = await ot(t, 'approvals', 'approve', 'ap-1', '--wait', '--json', '--timeout', '5');
+    expect(r.code).toBe(EXIT.tempfail);
+    expect(r.json<ConvoResult>().approvals).toEqual([
+      { id: 'ap-2', tool: 'calendar.create', args: { title: 'Lunch' }, reason: expect.any(String), state: 'pending' },
+    ]);
+  });
+
+  it('convo wait keeps waiting while the user decides a pending approval', async () => {
+    let decided = false;
+    const answer = node({ role: 'assistant', kind: 'message', content: 'Done.' });
+    const { t } = await setup({
+      events: async (res) => {
+        res.write(sseFrame(runStatus('interaction_required')));
+        await delay(60);
+        decided = true;
+        res.write(sseFrame({ id: '11', ...runStatus('running') }));
+        res.end(sseFrame({ id: '12', ...runStatus('ok') }));
+      },
+      extra: {
+        'GET /threads/:id/nodes': () => ({
+          json: {
+            nodes: decided
+              ? [approvalNode('ap-1', 'gmail.send', 'c9', 'approved'), answer]
+              : [approvalNode('ap-1', 'gmail.send', 'c9')],
+            has_more: false,
+          },
+        }),
+      },
+    });
+    const r = await ot(t, 'convo', 'wait', 'run-1', '--json', '--timeout', '5');
+    expect(r.code).toBe(EXIT.ok);
+    expect(r.json<ConvoResult>()).toMatchObject({ status: 'ok', text: 'Done.' });
+  });
+
+  it('convo wait --return-on-approval reports the parked run with its approval from the nodes', async () => {
+    const call = node({
+      role: 'assistant',
+      kind: 'tool_call',
+      data: { tool_call_id: 'c9', name: 'gmail.send', args: { to: 'sam' } },
+    });
+    const { t } = await setup({
+      events: [runStatus('interaction_required')],
+      nodes: [call, approvalNode('ap-1', 'gmail.send', 'c9')],
+    });
+    const r = await ot(t, 'convo', 'wait', 'run-1', '--return-on-approval', '--json');
+    expect(r.code).toBe(EXIT.tempfail);
+    expect(r.json<ConvoResult>().approvals).toEqual([
+      {
+        id: 'ap-1',
+        tool: 'gmail.send',
+        args: { to: 'sam' },
+        reason: 'gmail.send(…) — needs approval',
+        state: 'pending',
+      },
+    ]);
+  });
+
+  it('detects a parked run from its approval nodes when polling', async () => {
+    const { t } = await setup({
+      nodes: [approvalNode('ap-1', 'gmail.send', 'c9')],
+      extra: {
+        'GET /runs/:id/events': () => ({ status: 404, json: { error: { code: 'not_found', message: 'nope' } } }),
+        'GET /threads': () => ({ json: { threads: [threadRow(true)] } }),
+      },
+    });
+    const r = await ot(t, 'convo', '--json', '--timeout', '5', 'email sam');
+    expect(r.code).toBe(EXIT.tempfail);
+    const doc = r.json<ConvoResult>();
+    expect(doc.status).toBe('interaction_required');
+    expect(doc.approvals.map((a) => [a.id, a.tool])).toEqual([['ap-1', 'gmail.send']]);
+  });
+});
+
+describe('run results', () => {
+  it('uses the tool text when the agent stored data.result null', async () => {
+    const call = node({
+      role: 'assistant',
+      kind: 'tool_call',
+      data: { tool_call_id: 'c1', name: 'web.fetch', args: {} },
+    });
+    const result = node({
+      role: 'tool',
+      kind: 'tool_result',
+      content: 'page text',
+      data: { tool_call_id: 'c1', name: 'web.fetch', result: null, is_error: false },
+    });
+    const structured = node({
+      role: 'tool',
+      kind: 'tool_result',
+      content: '2 events',
+      data: { tool_call_id: 'c2', name: 'calendar.list', result: { events: 2 }, is_error: false },
+    });
+    const { t } = await setup({ events: [runStatus('ok')], nodes: [call, result, structured] });
+    const r = await ot(t, 'convo', '--json', 'hello');
+    expect(r.json<ConvoResult>().tool_calls.map((c) => c.result)).toEqual(['page text', { events: 2 }]);
+  });
+
+  it("follows core's automatic retry of a fence-lost run", async () => {
+    const lost = node({ role: 'assistant', kind: 'message', content: '', status: 'fence_lost' });
+    const answer = node({ role: 'assistant', kind: 'message', content: 'Retried answer.', run_id: 'run-2' });
+    const { t, core } = await setup({
+      nodes: [lost, answer],
+      extra: {
+        'GET /runs/:id/events': (req) => ({
+          sse:
+            req.params.id === 'run-1'
+              ? [runStatus('running'), runStatus('fence_lost', { error: 'engine restarted' })]
+              : [runStatus('ok', { run_id: 'run-2' })],
+        }),
+        'GET /threads': () => ({ json: { threads: [threadRow(true)] } }),
+      },
+    });
+    const r = await ot(t, 'convo', '--json', 'hello');
+    expect(r.code).toBe(EXIT.ok);
+    expect(r.json<ConvoResult>()).toMatchObject({
+      status: 'ok',
+      run_id: 'run-2',
+      retried_from: ['run-1'],
+      text: 'Retried answer.',
+    });
+    expect(core.callsTo('POST /threads/:id/messages')).toHaveLength(1);
+  });
+
+  it('reports fence_lost (exit 1) when core did not retry', async () => {
+    const lost = node({ role: 'assistant', kind: 'message', content: '', status: 'fence_lost' });
+    const { t } = await setup({
+      events: [runStatus('fence_lost', { error: 'engine restarted' })],
+      nodes: [lost],
+      extra: { 'GET /threads': () => ({ json: { threads: [threadRow(false)] } }) },
+    });
+    const r = await ot(t, 'convo', '--json', 'hello');
+    expect(r.code).toBe(EXIT.error);
+    const doc = r.json<ConvoResult>();
+    expect(doc).toMatchObject({ status: 'fence_lost', run_id: 'run-1', error: 'engine restarted' });
+    expect(doc).not.toHaveProperty('retried_from');
+  });
+});

@@ -65,6 +65,19 @@ describe('ot apps deploy --dry-run', () => {
     expect(r.out).toMatch(/nothing was deployed/);
   });
 
+  it('refuses a local directory when core is on another machine', async () => {
+    core = await startFakeCore({ handlers: {} });
+    t = testEnv({ env: { OT_URL: 'https://box.tail1234.ts.net', OT_API_KEY: 'k' } });
+    const dir = appDir(t);
+    const plan = await ot(t, 'apps', 'deploy', dir, '-n', '--answer', 'name=Ada', '--json');
+    expect(plan.code).toBe(EXIT.error);
+    expect(plan.json<{ problems: string[] }>().problems.join('\n')).toMatch(/cannot read .*run the deploy on the box/);
+    const r = await ot(t, 'apps', 'deploy', dir, '--answer', 'name=Ada');
+    expect(r.code).toBe(EXIT.error);
+    expect(r.err).toMatch(/not on this machine/);
+    expect(core.calls).toHaveLength(0);
+  });
+
   it('passes a git source through for core to fetch', async () => {
     t = testEnv({ env: { OT_URL: 'http://127.0.0.1:1', OT_API_KEY: 'k' } });
     const r = await ot(t, 'apps', 'deploy', 'https://github.com/example/notes-app.git', '--dry-run', '--json');

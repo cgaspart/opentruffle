@@ -233,7 +233,8 @@ export async function runTurn(
         result = toolResultText(res);
         isError = Boolean(res.isError);
       } catch (err) {
-        if (isAbortError(err)) throw err;
+        // An aborted request can surface as a plain `Error: aborted` (ECONNRESET): ask the signal.
+        if (s.signal?.aborted || isAbortError(err)) throw err;
         result = `Error: ${errorMessage(err)}`;
         isError = true;
       }
@@ -355,9 +356,11 @@ async function repl(ctx: Ctx, client: ApiClient, a: Args): Promise<number> {
       messages.push({ role: 'user', content: input });
       const before = messages.length;
       let wroteText = false;
+      let turnSignal: AbortSignal | undefined;
       try {
-        await ctx.deps.interrupts.scope((signal) =>
-          runTurn(client, messages, {
+        await ctx.deps.interrupts.scope((signal) => {
+          turnSignal = signal;
+          return runTurn(client, messages, {
             ...s,
             stream: !bool(a, 'no-stream'),
             mcp,
@@ -369,12 +372,12 @@ async function repl(ctx: Ctx, client: ApiClient, a: Args): Promise<number> {
             },
             ...(showReasoning ? { onReasoning: (t: string) => ctx.io.stderr.write(t) } : {}),
             onTool: (name, args) => ctx.err(`\n→ ${name}(${args})`),
-          }),
-        );
+          });
+        });
         if (wroteText) ctx.out();
       } catch (err) {
         if (wroteText) ctx.out();
-        if (isAbortError(err)) {
+        if (turnSignal?.aborted || isAbortError(err)) {
           // Drop the unanswered turn so the next question starts clean.
           messages.splice(before - 1);
           ctx.err('stopped');
@@ -396,12 +399,14 @@ export const inferCommand: Command = {
   summary: 'chat with the model directly over /v1 (no agent, no memory); REPL or one-shot',
   usage: '[prompt...]',
   description: `Without a prompt (and with a terminal) starts a REPL; /mcp lists the box's MCP tools and
-/mcp on lets the model call them. A prompt argument or piped stdin is one-shot.
+/mcp on lets the model call them. A prompt argument or piped stdin is one-shot. stdin is
+read only when no prompt argument is given, or with --stdin (then appended to the prompt).
 Needs an API key with scope infer (and mcp for --mcp).
 
 Examples:
   ot infer "translate to German: good morning"
   git diff | ot infer --system "review this diff" --json
+  git diff | ot infer --stdin "summarise this diff in one line"
   ot infer --mcp "what is on my home screen?"`,
   options: {
     model: { type: 'string', value: '<id>', description: 'model id (default: the server default)' },
@@ -414,11 +419,15 @@ Examples:
     temperature: { type: 'string', value: '<t>', description: 'sampling temperature' },
     'no-stream': { type: 'boolean', description: 'wait for the whole answer' },
     timeout: { type: 'string', value: '<seconds>', description: 'give up after this long (one-shot)' },
+    stdin: { type: 'boolean', description: 'append stdin to the prompt argument' },
   },
   async run(ctx, a) {
     const client = ctx.client();
     let prompt = a.positionals.join(' ').trim();
-    const piped = !ctx.io.stdinIsTTY ? (await ctx.io.readStdin()).trim() : '';
+    // Like `ot convo`: stdin is the prompt only without a prompt argument (a `while read` loop or
+    // an open stdin pipe must not be consumed), unless --stdin asks to append it.
+    const readStdin = bool(a, 'stdin') || (!prompt && !ctx.io.stdinIsTTY);
+    const piped = readStdin ? (await ctx.io.readStdin()).trim() : '';
     if (piped) prompt = prompt ? `${prompt}\n\n${piped}` : piped;
     if (!prompt) {
       if (ctx.json || !ctx.io.stdinIsTTY) throw new UsageError('missing prompt (pass it as an argument or on stdin)');
@@ -459,6 +468,8 @@ Examples:
           });
         } catch (err) {
           if (ac.signal.reason === timedOut) throw new CliError(`no answer within ${timeout} s`, EXIT.timeout);
+          // Aborting a streaming response surfaces as `Error: aborted` (ECONNRESET), not AbortError.
+          if (ac.signal.aborted) throw new CliError('interrupted', EXIT.interrupted);
           throw err;
         } finally {
           clearTimeout(timer);

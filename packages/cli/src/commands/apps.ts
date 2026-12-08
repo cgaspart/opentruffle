@@ -76,9 +76,11 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
     check = await checkAppDir(localDir);
     problems.push(...check.problems);
     warnings.push(...check.warnings);
+    // The API has no route to upload an app bundle (contract gap: e.g. `POST /apps/install` with a
+    // tarball), so core would read `localDir` from its own disk: wrong or missing on a remote box.
     if (!coreIsLocal(ctx.baseUrl())) {
-      warnings.push(
-        `core at ${ctx.baseUrl()} reads ${localDir} from its own disk: deploy local directories on the box itself, or push to git / an OCI registry and deploy that`,
+      problems.push(
+        `core at ${ctx.baseUrl()} is not on this machine and cannot read ${localDir}: run the deploy on the box itself (core at http://127.0.0.1:7300), or push the app to git / an OCI registry and deploy that URL`,
       );
     }
   }
@@ -275,7 +277,8 @@ export const appsCommand: Command = {
       usage: '[<source>]',
       maxPositionals: 1,
       description: `The source defaults to the current directory. A local directory is validated first and
-sent as an absolute path, which core reads from its own disk: run that on the box.
+sent as an absolute path, which core reads from its own disk, so it is refused unless core
+runs on this machine (loopback URL or unix socket): run it on the box, or deploy a git / OCI source.
 --dry-run validates and prints the plan (request, manifest, install steps and which answers
 are still missing) without contacting core; it exits 1 when deploying would fail.
 

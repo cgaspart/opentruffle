@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { normalizeBoxUrl } from '../src/commands/auth.js';
+import { isLanHost, normalizeBoxUrl } from '../src/commands/auth.js';
 import { EXIT } from '../src/exit.js';
 import { type FakeCore, ot, startFakeCore, type TestEnv, testEnv } from './helpers.js';
 
@@ -61,6 +61,25 @@ describe('normalizeBoxUrl', () => {
     expect(normalizeBoxUrl('https://x.example/')).toBe('https://x.example');
     expect(normalizeBoxUrl('unix:/run/ot.sock')).toBe('unix:/run/ot.sock');
     expect(() => normalizeBoxUrl('ftp://x')).toThrow(/scheme/);
+  });
+
+  it('only auto-trusts the local CA for LAN hosts', () => {
+    for (const h of [
+      'opentruffle.local',
+      'localhost',
+      '127.0.0.1',
+      '10.0.0.4',
+      '172.20.1.1',
+      '192.168.1.5',
+      '100.101.1.2',
+      '[::1]',
+      'fd12::1',
+    ]) {
+      expect(isLanHost(h), h).toBe(true);
+    }
+    for (const h of ['box.tail1234.ts.net', 'example.com', '8.8.8.8', '172.32.0.1', '2001:db8::1']) {
+      expect(isLanHost(h), h).toBe(false);
+    }
   });
 });
 

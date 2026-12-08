@@ -159,6 +159,50 @@ describe('ot infer', () => {
     expect(r.err).toMatch(/reasoning off/);
   });
 
+  it('reads stdin only without a prompt argument, or with --stdin', async () => {
+    const { t } = await setup();
+    let reads = 0;
+    t.deps.io = {
+      ...t.io,
+      readStdin: async () => {
+        reads++;
+        return 'translate to German: good morning';
+      },
+    };
+    let r = await ot(t, 'infer', '--json', 'good morning');
+    expect(r.code).toBe(0);
+    expect(reads).toBe(0);
+    r = await ot(t, 'infer', '--json');
+    expect(r.code).toBe(0);
+    expect(reads).toBe(1);
+    expect(r.json<{ text: string }>().text).toBe('Guten Morgen');
+    r = await ot(t, 'infer', '--json', '--stdin', 'please:');
+    expect(r.code).toBe(0);
+    expect(reads).toBe(2);
+  });
+
+  it('exits 130 when interrupted in the middle of a streamed answer', async () => {
+    core = await startFakeCore({
+      extra: async (req, res) => {
+        if (!req.url?.startsWith('/v1/chat/completions')) return false;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(
+          `data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: { role: 'assistant', content: 'Hel' }, finish_reason: null }] })}\n\n`,
+        );
+        // Never finishes: the client has to abort.
+        return true;
+      },
+    });
+    t = testEnv({ env: { OT_URL: core.url, OT_API_KEY: 'test-key' } });
+    const pending = ot(t, 'infer', 'say hello slowly');
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.deps.interrupts.fire()).toBe(true);
+    const r = await pending;
+    expect(r.out).toContain('Hel');
+    expect(r.code).toBe(EXIT.interrupted);
+    expect(r.err).toMatch(/interrupted/);
+  });
+
   it('exits 3 with a bad key and 2 without a prompt', async () => {
     const { t } = await setup();
     expect((await ot(t, 'infer', '--api-key', 'bad', 'hi')).code).toBe(EXIT.auth);

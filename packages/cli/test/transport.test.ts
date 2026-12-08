@@ -2,10 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { rootCertificates } from 'node:tls';
 import { describe, expect, it } from 'vitest';
 import { ApiClient } from '../src/http/client.js';
 import { parseSse } from '../src/http/sse.js';
-import { parseBaseUrl } from '../src/http/transport.js';
+import { parseBaseUrl, trustedCas } from '../src/http/transport.js';
 import { ot, startFakeCore, testEnv } from './helpers.js';
 
 async function collect(chunks: string[]) {
@@ -31,6 +32,15 @@ describe('parseSse', () => {
 });
 
 describe('transport', () => {
+  it('adds a custom CA to the system roots instead of replacing them', () => {
+    const pem = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n';
+    expect(trustedCas(undefined)).toBeUndefined();
+    const cas = trustedCas(Buffer.from(pem))!;
+    expect(cas.at(-1)).toBe(pem);
+    expect(cas.slice(0, -1)).toEqual([...rootCertificates]);
+    expect(cas.length).toBeGreaterThan(1);
+  });
+
   it('parses base URLs', () => {
     expect(parseBaseUrl('http://127.0.0.1:7300')).toMatchObject({ protocol: 'http:', host: '127.0.0.1', port: 7300 });
     expect(parseBaseUrl('unix:/run/ot.sock')).toMatchObject({ socketPath: '/run/ot.sock' });

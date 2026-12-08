@@ -35,9 +35,42 @@ export function normalizeBoxUrl(input: string): string {
   return `https://${host}:${port ?? PORTS.lan}`;
 }
 
+/**
+ * Hosts the box's local CA can have signed: mDNS `.local` names, loopback and private (RFC 1918,
+ * CGNAT/tailnet, link-local, ULA) addresses. Public names (e.g. `*.ts.net`) use public CAs.
+ */
+export function isLanHost(host: string): boolean {
+  const h = host
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '');
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.localhost')) return true;
+  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return (
+      a === 10 ||
+      a === 127 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127)
+    );
+  }
+  if (h.includes(':')) return h === '::1' || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
+  return false;
+}
+
 /** On the box itself, the LAN CA next to the configured certificate (`/etc/opentruffle/tls/ca.crt`). */
 function localCaFile(ctx: Ctx, url: string): string | undefined {
   if (!url.startsWith('https://')) return undefined;
+  let host: string;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return undefined;
+  }
+  if (!isLanHost(host)) return undefined;
   const c = ctx.configLenient();
   const candidates = [
     c.lan.cert_file ? join(dirname(c.lan.cert_file), 'ca.crt') : undefined,

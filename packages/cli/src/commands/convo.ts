@@ -52,6 +52,8 @@ export interface ConvoResult extends RunOutput {
   node_id: number;
   error: string | null;
   wall_ms: number;
+  /** Fence-lost runs core retried (§4.1); `run_id` is then the retry's. Absent without a retry. */
+  retried_from?: string[];
 }
 
 const STATUS_FOR_JSON: Partial<Record<WaitStatus, string>> = { cli_timeout: 'timeout', cli_interrupted: 'interrupted' };
@@ -190,6 +192,9 @@ export interface FollowOptions {
   thinking: boolean;
   json: boolean;
   started: number;
+  /** Keep waiting while the run is parked on approvals being decided (see WaitOptions). */
+  throughApprovals?: boolean;
+  expectApprovals?: string[] | 'current';
 }
 
 /** Wait for a run, print it (streaming or JSON) and map its outcome to an exit code. */
@@ -203,9 +208,14 @@ export async function followRun(ctx: Ctx, client: ApiClient, o: FollowOptions): 
       timeoutMs: o.timeoutMs,
       sinceNodeId: o.nodeId,
       sleep: ctx.deps.sleep,
+      ...(o.throughApprovals ? { throughApprovals: true } : {}),
+      ...(o.expectApprovals ? { expectApprovals: o.expectApprovals } : {}),
       ...(printer ? { onEvent: printer.onEvent } : {}),
     }),
   );
+  if (!o.json && wait.retriedFrom.length) {
+    ctx.err(`(the engine was lost mid-run; core retried it as run ${wait.runId})`);
+  }
   if (wait.status === 'cli_interrupted' || (wait.status === 'cli_timeout' && o.interruptOnTimeout)) {
     const why = wait.status;
     try {
@@ -214,14 +224,19 @@ export async function followRun(ctx: Ctx, client: ApiClient, o: FollowOptions): 
         ctx.err(why === 'cli_interrupted' ? '\n^C interrupting the run…' : '\ntimed out; interrupting the run…');
       const settled = await waitForRun(client, {
         threadId: o.threadId,
-        runId: o.runId,
+        runId: wait.runId,
         timeoutMs: 10_000,
         sinceNodeId: o.nodeId,
         sleep: ctx.deps.sleep,
+        followRetry: false,
       });
       if (settled.status !== 'cli_timeout') {
         for (const [k, v] of wait.approvals) if (!settled.approvals.has(k)) settled.approvals.set(k, v);
-        wait = { ...settled, status: why === 'cli_timeout' ? 'cli_timeout' : settled.status };
+        wait = {
+          ...settled,
+          retriedFrom: wait.retriedFrom,
+          status: why === 'cli_timeout' ? 'cli_timeout' : settled.status,
+        };
       }
     } catch (err) {
       ctx.verbose(`interrupt failed: ${errorMessage(err)}`);
@@ -229,7 +244,7 @@ export async function followRun(ctx: Ctx, client: ApiClient, o: FollowOptions): 
   }
   let output: RunOutput;
   try {
-    output = summarizeRun(await fetchRunNodes(client, o.threadId, o.runId, o.nodeId), wait.approvals);
+    output = summarizeRun(await fetchRunNodes(client, o.threadId, wait.runId, o.nodeId), wait.approvals);
   } catch (err) {
     ctx.verbose(`could not fetch the run's nodes: ${errorMessage(err)}`);
     output = summarizeRun([], wait.approvals);
@@ -241,12 +256,13 @@ export async function followRun(ctx: Ctx, client: ApiClient, o: FollowOptions): 
       status: (STATUS_FOR_JSON[wait.status] ?? wait.status) as WaitStatus,
       exit_code: exit,
       thread_id: o.threadId,
-      run_id: o.runId,
+      run_id: wait.runId,
       node_id: o.nodeId,
       ...output,
       thinking: o.thinking ? output.thinking : '',
       error: wait.error,
       wall_ms: ctx.deps.now() - o.started,
+      ...(wait.retriedFrom.length ? { retried_from: wait.retriedFrom } : {}),
     };
     if (!o.thinking) delete (doc as Partial<ConvoResult>).thinking;
     ctx.printJson(doc);
@@ -264,12 +280,17 @@ export async function followRun(ctx: Ctx, client: ApiClient, o: FollowOptions): 
       break;
     case 'cli_timeout':
       ctx.err(
-        `timed out after ${Math.round(o.timeoutMs / 1000)} s; the run continues: ot convo wait ${o.runId} --thread=${o.threadId}`,
+        `timed out after ${Math.round(o.timeoutMs / 1000)} s; the run continues: ot convo wait ${wait.runId} --thread=${o.threadId}`,
       );
       break;
     case 'cli_interrupted':
     case 'interrupted':
       ctx.err('interrupted');
+      break;
+    case 'fence_lost':
+      ctx.err(
+        `run fence_lost${wait.error ? `: ${wait.error}` : ''} (core retries a lost run once by itself; do not resend the message)`,
+      );
       break;
     default:
       ctx.err(`run ${wait.status}${wait.error ? `: ${wait.error}` : ''}`);
@@ -465,8 +486,15 @@ Examples:
       name: 'wait',
       summary: 'wait for a run started earlier (after --no-wait, a timeout or an approval)',
       usage: '<run-id>',
+      description: `Waits until the run ends. A run that is paused on an approval keeps being waited on
+while that approval is decided elsewhere (e.g. on the phone); the wait exits 75 only when the run
+pauses on a new approval. --return-on-approval exits 75 as soon as the run is paused.`,
       maxPositionals: 1,
       options: {
+        'return-on-approval': {
+          type: 'boolean',
+          description: 'exit 75 at once if the run is (or becomes) paused on an approval',
+        },
         thread: SEND_OPTIONS.thread,
         timeout: SEND_OPTIONS.timeout,
         'interrupt-on-timeout': SEND_OPTIONS['interrupt-on-timeout'],
@@ -485,6 +513,7 @@ Examples:
           thinking: bool(a, 'thinking'),
           json: ctx.json,
           started: ctx.deps.now(),
+          ...(bool(a, 'return-on-approval') ? {} : { throughApprovals: true, expectApprovals: 'current' as const }),
         });
       },
     },
@@ -638,6 +667,9 @@ export const approvalsCommand: Command = {
             thinking: bool(a, 'thinking'),
             json: ctx.json,
             started: ctx.deps.now(),
+            // The run stays parked until core resumes it: wait through this approval only.
+            throughApprovals: true,
+            expectApprovals: [approval.id],
           });
         }
         if (ctx.json) ctx.printJson({ ok: true, approval });
