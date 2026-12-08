@@ -215,6 +215,22 @@ describe('mock-llm server over HTTP', () => {
     expect((await post('/lora-adapters', { id: 0 })).status).toBe(400);
   });
 
+  it('reloads the LoRA table as a restart with new --lora flags would', async () => {
+    const before = mock.adapters();
+    try {
+      mock.loadAdapters([{ path: '/adapters/c/adapter.gguf', scale: 1 }, { path: '/adapters/a/adapter.gguf' }]);
+      expect(await (await fetch(`${srv.url}/lora-adapters`)).json()).toEqual([
+        { id: 0, path: '/adapters/c/adapter.gguf', scale: 1 },
+        { id: 1, path: '/adapters/a/adapter.gguf', scale: 0 },
+      ]);
+      expect((await post('/lora-adapters', [{ id: 1, scale: 1 }])).status).toBe(200);
+      expect(mock.adapters().map((a) => a.scale)).toEqual([0, 1]);
+      expect((await post('/lora-adapters', [{ id: 2, scale: 1 }])).status).toBe(400);
+    } finally {
+      mock.loadAdapters(before);
+    }
+  });
+
   it('serves deterministic embeddings (float and base64)', async () => {
     const res = (await (
       await post('/v1/embeddings', { input: ['the donna italian restaurant', 'italian restaurant the donna', 'tax'] })

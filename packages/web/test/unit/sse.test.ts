@@ -169,6 +169,40 @@ describe('createEventStream', () => {
     s.stop();
   });
 
+  it('keeps a persisted event that arrives after an unpersisted one carrying its seq', async () => {
+    const f = scriptedFetch();
+    const events: { type: string; seq: number }[] = [];
+    const seqs: number[] = [];
+    const s = createEventStream({
+      fetch: f.fetch,
+      onEvent: (e) => events.push({ type: e.type, seq: e.seq }),
+      onSeq: (n) => seqs.push(n),
+      setTimeout: () => {},
+      clearTimeout: () => {},
+      random: () => 0.5,
+    });
+    s.start();
+    await tick();
+    const ok = { run_id: 'r', thread_id: 5, trigger: 'user', status: 'ok', error: null, slot: 2 };
+    f.write(frame(7, 'node.created', { node: node({ id: 1 }) }));
+    // A run.status listener emits ambient.state (persist: false) re-entrantly: it takes the
+    // run.status's seq and reaches the stream first.
+    f.write(frame(8, 'ambient.state', { state: 'idle', theme: 'default' }));
+    f.write(frame(8, 'run.status', ok));
+    f.write(frame(8, 'run.status', ok)); // an exact repeat is still a duplicate
+    f.write(frame(7, 'node.created', { node: node({ id: 1 }) })); // replayed, below the cursor
+    f.write(frame(9, 'node.created', { node: node({ id: 2 }) }));
+    await tick();
+    expect(events).toEqual([
+      { type: 'node.created', seq: 7 },
+      { type: 'ambient.state', seq: 8 },
+      { type: 'run.status', seq: 8 },
+      { type: 'node.created', seq: 9 },
+    ]);
+    expect(seqs).toEqual([7, 8, 9]);
+    s.stop();
+  });
+
   it('stops on 401 and can be restarted', async () => {
     const f = scriptedFetch();
     f.setStatus(401);

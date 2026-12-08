@@ -1,0 +1,173 @@
+import { EVENING_EXCHANGES } from './generate.js';
+import { PERSONA, type PROJECTS, SCRIPT } from './persona.js';
+
+/**
+ * mock-llm scenarios for the devworld (§7.2 scenario format; the built-in Donna recall, card
+ * creation, triage, reflector and Dream scenarios already cover the rest). They give the persona's
+ * demo exchanges scripted answers and the Map's clusters project labels instead of the generic
+ * built-in "Related Notes".
+ *
+ * Plain data so this package needs no runtime dependency on mock-llm: the shape is mock-llm's
+ * `ScenarioInput`.
+ */
+export interface DevworldScenario {
+  name: string;
+  description?: string;
+  priority?: number;
+  match: {
+    system_contains?: string | string[];
+    last_user_regex?: string;
+    has_tool_result?: boolean;
+    tool_names_include?: string | string[];
+    last_tool_name?: string;
+    response_format?: 'text' | 'json_object' | 'json_schema';
+  };
+  /** Streaming pace (tokens per second) for this scenario; the server default otherwise. */
+  tokens_per_second?: number;
+  steps: ({ think: string } | { text: string } | { tool_call: { name: string; args?: unknown } } | { json: unknown })[];
+}
+
+/**
+ * A scenario regex for a user message that is exactly `text` (case-insensitive, as mock-llm
+ * compiles `last_user_regex`). The agent appends the recall block after the user's words (§4.4),
+ * so the message may continue on the next line.
+ */
+export function literalRegex(text: string): string {
+  return `^\\s*${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:$|\\n)`;
+}
+
+/**
+ * Cluster labels by the words in the representative titles (§4.11 Labels: at most four words).
+ * The most specific come first: a scenario's priority decides between several that match.
+ */
+const TOP_LABELS: { label: string; words: string }[] = [
+  { label: 'Food and Friends', words: 'Donna|cacio|restaurant|dinner' },
+  { label: 'Coffee Runs', words: 'Devoción|coffee|receipt' },
+  { label: 'Atlas Status Updates', words: 'Atlas status' },
+  { label: 'Atlas Design Reviews', words: 'design review' },
+  { label: 'Atlas Team Chat', words: '#atlas' },
+  { label: 'Atlas Redesign', words: 'Atlas|onboarding|usability|Figma|prototype' },
+  { label: 'Kitchen Renovation', words: 'kitchen|tile|countertop|cabinet|backsplash|Bellini|showroom' },
+  { label: 'Lisbon Trip', words: 'Lisbon|Alfama|Sintra|TAP|flight|itinerary' },
+  { label: 'Brooklyn Half Training', words: 'training plan|long run|Brooklyn Half|tempo|Prospect Park|pace' },
+  { label: 'Work With Priya', words: '1:1|Priya' },
+  { label: 'Appointments', words: 'dentist|appointment|cleaning' },
+];
+
+const SUB_LABELS: { label: string; words: string }[] = [
+  { label: 'Team Chat', words: 'Slack|#atlas' },
+  { label: 'Calendar', words: 'Calendar event|review|1:1|Long run with|install|visit' },
+  { label: 'Receipts', words: 'receipt' },
+  { label: 'Email Threads', words: 'Re:|status|confirmation|plan' },
+  { label: 'Notes and Memories', words: PERSONA.first_name },
+];
+
+export function devworldScenarios(): DevworldScenario[] {
+  const out: DevworldScenario[] = [];
+
+  // ---- Home: ask about the coffee card ----------------------------------------------------------
+  out.push({
+    name: 'devworld-card-ask',
+    description: 'A question about the coffee card, asked from its focus view.',
+    priority: 40,
+    match: { last_user_regex: literalRegex(SCRIPT.cardAsk) },
+    steps: [{ think: 'The user is asking about the Devoción order on the coffee card.' }, { text: SCRIPT.cardAnswer }],
+  });
+
+  // ---- Map: the ask bar's answer, streamed at a readable pace -----------------------------------
+  out.push({
+    name: 'devworld-map-ask',
+    description: 'The Map ask bar: answer from the highlighted items.',
+    priority: 40,
+    match: { last_user_regex: literalRegex(SCRIPT.mapAsk) },
+    tokens_per_second: 120,
+    steps: [{ think: 'The Map highlighted Sam’s email about The Donna.' }, { text: SCRIPT.mapAnswer }],
+  });
+
+  // ---- Convo: an approval behind the permission gate -------------------------------------------
+  out.push(
+    {
+      name: 'devworld-approval-ask',
+      description: 'Uninstalling an app always needs the user’s approval (§4.3).',
+      priority: 40,
+      match: { last_user_regex: literalRegex(SCRIPT.approvalAsk), has_tool_result: false },
+      steps: [
+        { think: 'Uninstalling an app needs the user to approve it first.' },
+        { text: 'I will ask before removing it.' },
+        { tool_call: { name: SCRIPT.approvalTool, args: { app_id: SCRIPT.approvalAppId } } },
+      ],
+    },
+    {
+      name: 'devworld-approval-after',
+      description: 'The answer once the approval was decided (approved or rejected).',
+      priority: 40,
+      match: { last_user_regex: literalRegex(SCRIPT.approvalAsk), last_tool_name: SCRIPT.approvalTool },
+      steps: [{ text: SCRIPT.approvalFollowUp }],
+    },
+  );
+
+  // ---- Onboarding: the first hello in Main -----------------------------------------------------
+  out.push({
+    name: 'devworld-hello',
+    description: 'The seeded onboarding prompt ("Hi <assistant>, I’m <name>. …").',
+    priority: 30,
+    match: { last_user_regex: `^Hi ${PERSONA.assistant_name}\\b`, has_tool_result: false },
+    steps: [
+      {
+        text: `Hi ${PERSONA.first_name}! I am ${PERSONA.assistant_name}. I already see a few things worth knowing: the Atlas redesign, the kitchen renovation and a trip to Lisbon. What would you like help with first?`,
+      },
+    ],
+  });
+
+  // ---- The evening chats in Main (what the past dreams learn from) -------------------------------
+  EVENING_EXCHANGES.forEach((ex, i) => {
+    out.push({
+      name: `devworld-evening-${i + 1}`,
+      description: 'A scripted exchange from a seeded evening in Main.',
+      priority: 40,
+      match: { last_user_regex: literalRegex(ex.text), has_tool_result: false },
+      steps: [{ text: ex.answer }],
+    });
+  });
+
+  // ---- Map cluster labels -----------------------------------------------------------------------
+  TOP_LABELS.forEach((l, i) => {
+    out.push({
+      name: `devworld-map-label-${i + 1}`,
+      description: `Top-level cluster label: ${l.label}.`,
+      priority: 30 - i,
+      match: {
+        system_contains: ['cluster', 'label'],
+        response_format: 'json_schema',
+        last_user_regex: `Top-level cluster[\\s\\S]*(?:${l.words})`,
+      },
+      steps: [{ json: { label: l.label } }],
+    });
+  });
+  SUB_LABELS.forEach((l, i) => {
+    out.push({
+      name: `devworld-map-sublabel-${i + 1}`,
+      description: `Sub-cluster label: ${l.label}.`,
+      priority: 20 - i,
+      match: {
+        system_contains: ['cluster', 'label'],
+        response_format: 'json_schema',
+        last_user_regex: `Parent cluster[\\s\\S]*(?:${l.words})`,
+      },
+      steps: [{ json: { label: l.label } }],
+    });
+  });
+
+  return out;
+}
+
+/** Every top-level label the Map can show for the devworld (for assertions). */
+export const MAP_LABELS: readonly string[] = TOP_LABELS.map((l) => l.label);
+
+/** Sanity: every project has a top-level label. */
+export const LABEL_FOR_PROJECT: Record<keyof typeof PROJECTS, string> = {
+  atlas: 'Atlas Redesign',
+  kitchen: 'Kitchen Renovation',
+  lisbon: 'Lisbon Trip',
+  marathon: 'Brooklyn Half Training',
+};

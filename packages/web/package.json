@@ -25,11 +25,11 @@
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.sw.json --noEmit && tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run --root ../.. --project web",
-    "test:e2e": "playwright test -c test/playwright.config.ts",
-    "test:e2e:dream": "playwright test -c test/dream/playwright.config.ts",
-    "test:e2e:home": "playwright test -c test/home/playwright.config.ts",
-    "test:e2e:map": "playwright test -c test/map/playwright.config.ts",
-    "test:e2e:settings": "playwright test -c test/settings/playwright.config.ts",
+    "test:e2e": "playwright test -c ../../playwright.config.ts --project 'web-*'",
+    "test:e2e:dream": "playwright test -c ../../playwright.config.ts --project 'dream-*'",
+    "test:e2e:home": "playwright test -c ../../playwright.config.ts --project 'home-*'",
+    "test:e2e:map": "playwright test -c ../../playwright.config.ts --project 'map-*'",
+    "test:e2e:settings": "playwright test -c ../../playwright.config.ts --project 'settings-*'",
     "clean": "rm -rf dist"
   },
   "dependencies": {

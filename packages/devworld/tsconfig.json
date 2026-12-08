@@ -3,7 +3,8 @@
   "compilerOptions": {
     "rootDir": ".",
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "customConditions": ["@opentruffle/source"]
   },
-  "include": ["src", "test"]
+  "include": ["src", "test", "e2e"]
 }

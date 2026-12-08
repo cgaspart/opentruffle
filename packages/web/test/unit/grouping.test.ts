@@ -23,6 +23,23 @@ describe('buildRows', () => {
     expect(rowKeyOfNode(rows, 99)).toBe(-1);
   });
 
+  it('keeps a run’s action and approval events (role event) in its turn', () => {
+    // As the agent writes them: the tool call, then `event` nodes for the action and the approval.
+    const rows = buildRows([
+      node({ id: 1, role: 'user', created_at: t0 }),
+      node({ id: 2, role: 'assistant', kind: 'message', run_id: 'r1', created_at: t0 + 1 }),
+      node({ id: 3, role: 'assistant', kind: 'tool_call', run_id: 'r1', created_at: t0 + 2 }),
+      node({ id: 4, role: 'event', kind: 'action', run_id: 'r1', created_at: t0 + 3 }),
+      node({ id: 5, role: 'event', kind: 'approval', run_id: 'r1', created_at: t0 + 4 }),
+      // A free-standing event line (no run) stays its own row.
+      node({ id: 6, role: 'event', kind: 'message', run_id: null, created_at: t0 + 5 }),
+    ]);
+    expect(rows.map((r) => r.kind)).toEqual(['separator', 'user', 'assistant', 'event']);
+    const turn = rows[2]!;
+    expect(turn.kind === 'assistant' && turn.items.map((n) => n.id)).toEqual([2, 4, 5]);
+    expect(rowKeyOfNode(rows, 5)).toBe(2);
+  });
+
   it('adds separators after long gaps and on new days', () => {
     const rows = buildRows([
       node({ id: 1, created_at: t0 }),

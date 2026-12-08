@@ -32,7 +32,14 @@ export function settingsRoutes(d: SettingsRoutesDeps): Hono<AuthEnv> {
   app.get(R['GET /settings'].path, (c) => c.json(d.settings.all()));
 
   app.put(R['PUT /settings'].path, async (c) => {
-    const body = (await readJson(c, R['PUT /settings'].body)) as Partial<Settings>;
+    const parsed = (await readJson(c, R['PUT /settings'].body)) as Partial<Settings>;
+    // The body schema is `SettingsSchema.partial()`, whose fields keep their `.default()`s: zod
+    // fills every key the client left out with its default. A PUT is a patch, so keep only the
+    // keys that were actually sent (Hono caches the body, so reading it again is free).
+    const sent = await c.req.json<Record<string, unknown>>().catch(() => ({}));
+    const body = Object.fromEntries(
+      Object.entries(parsed).filter(([k]) => Object.hasOwn(sent ?? {}, k)),
+    ) as Partial<Settings>;
     const { airgap, remote, ...rest } = body;
     if (rest.timezone !== undefined) {
       try {

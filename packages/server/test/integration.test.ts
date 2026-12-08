@@ -237,6 +237,19 @@ describe('integration: full server against mock-llm', { timeout: 60_000 }, () =>
     const put = await c.req<{ assistant_name: string }>('PUT', '/api/settings', { assistant_name: 'Donna' });
     expect(put.status).toBe(200);
     expect(put.body.assistant_name).toBe('Donna');
+    // A PUT patches only what it names: the keys it leaves out keep their values, not defaults.
+    const named = await c.req('PUT', '/api/settings', { user_name: 'Maya', timezone: 'America/New_York' });
+    expect(named.status).toBe(200);
+    const done = await c.req<{ user_name: string; assistant_name: string; timezone: string }>('PUT', '/api/settings', {
+      onboarding_complete: true,
+    });
+    expect(done.body).toMatchObject({
+      user_name: 'Maya',
+      assistant_name: 'Donna',
+      timezone: 'America/New_York',
+      onboarding_complete: true,
+    });
+    expect((await c.req('GET', '/api/settings')).body).toMatchObject({ user_name: 'Maya', assistant_name: 'Donna' });
     const bad = await c.req('PUT', '/api/settings', { timezone: 'Mars/Olympus' });
     expect(bad.status).toBe(400);
   });

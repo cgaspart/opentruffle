@@ -88,6 +88,11 @@ export interface MockLlm {
   readonly requests: RecordedRequest[];
   /** Current LoRA adapter table. */
   adapters(): { id: number; path: string; scale: number }[];
+  /**
+   * Replace the LoRA adapter table (ids in list order), as if llama-server had been restarted with
+   * these `--lora` flags. A fake supervisor calls this from `restartCore`.
+   */
+  loadAdapters(list: readonly { path: string; scale?: number }[]): void;
   /** Clear request log, queued faults, slot state and metrics (scenarios are kept). */
   reset(): void;
   /** Record mode: resolves once every recorded scenario has been written. */
@@ -233,7 +238,15 @@ export function createMockLlm(o: MockLlmOptions = {}): MockLlm {
   const faults = new FaultQueue();
   const requests: RecordedRequest[] = [];
   const savedSlots = new Map<string, string[]>();
-  const adapters = (o.loraAdapters ?? []).map((a, id) => ({ id, path: a.path, scale: a.scale ?? 0 }));
+  const adapters: { id: number; path: string; scale: number }[] = [];
+  /** Replace the adapter table, as llama-server restarted with these `--lora` flags would have it. */
+  const loadAdapters = (list: readonly { path: string; scale?: number }[]) => {
+    adapters.length = 0;
+    list.forEach((a, id) => {
+      adapters.push({ id, path: a.path, scale: a.scale ?? 0 });
+    });
+  };
+  loadAdapters(o.loraAdapters ?? []);
   let slots: SlotState[] = [];
   let taskSeq = 0;
   let completionSeq = 0;
@@ -800,6 +813,7 @@ export function createMockLlm(o: MockLlmOptions = {}): MockLlm {
     addScenarios,
     requests,
     adapters: () => adapters.map((a) => ({ ...a })),
+    loadAdapters,
     reset,
     flushRecording: () => recorder?.flush() ?? Promise.resolve(),
   };
