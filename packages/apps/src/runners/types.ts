@@ -1,0 +1,96 @@
+import { connect } from 'node:net';
+
+// ---------------------------------------------------------------------------
+// App runners (§4.9 Runtime): PodmanRunner (rootless containers) in production, ProcessRunner
+// (plain child processes) for local apps, development and the integration tier (§7.1).
+// ---------------------------------------------------------------------------
+
+export interface AppWorkload {
+  appId: string;
+  /** Null for install-scope work (bash install steps). */
+  connectionId: string | null;
+  /** Container image (PodmanRunner). */
+  image?: string;
+  /** App source directory (ProcessRunner: the working directory). */
+  sourceDir?: string;
+  /** argv; for containers it overrides the image CMD. */
+  command?: string[];
+  /** Environment for the app (secrets included); never logged. */
+  env: Record<string, string>;
+  /** Host directory exposed to the app as /data (container) or `OT_DATA_DIR` (process). */
+  dataDir: string;
+  /** Allowed egress hosts from the manifest (advisory where the runner cannot enforce it). */
+  egress?: string[];
+}
+
+export interface ForegroundSpec extends AppWorkload {
+  /** Port the MCP server listens on inside the container (manifest `foreground.mcp.port`). */
+  port: number;
+  /** MCP endpoint path (manifest `foreground.mcp.path`). */
+  path: string;
+}
+
+export interface ForegroundHandle {
+  /** Streamable HTTP endpoint of the app's MCP server. */
+  readonly url: string;
+  readonly alive: boolean;
+  stop(): Promise<void>;
+  /** Called once when the server exits on its own (crash, OOM). */
+  onExit(fn: (info: { code: number | null; stderrTail: string }) => void): void;
+}
+
+export interface RunOptions {
+  onStdoutLine(line: string): void;
+  onStderrLine?(line: string): void;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface RunOutcome {
+  code: number;
+  stderrTail: string;
+  killed?: 'timeout' | 'abort';
+}
+
+export interface AppRunner {
+  readonly kind: 'podman' | 'process';
+  /** Start the foreground MCP server and wait until it accepts connections. */
+  startForeground(spec: ForegroundSpec): Promise<ForegroundHandle>;
+  /** Run a command to completion (background cycle, bash install step), streaming stdout lines. */
+  run(spec: AppWorkload & { command: string[] }, o: RunOptions): Promise<RunOutcome>;
+}
+
+export class RunnerError extends Error {
+  override name = 'RunnerError';
+}
+
+/** Wait until a TCP port accepts connections. */
+export async function waitForPort(
+  host: string,
+  port: number,
+  o: { timeoutMs?: number; signal?: AbortSignal; isAlive?: () => boolean } = {},
+): Promise<void> {
+  const deadline = Date.now() + (o.timeoutMs ?? 20_000);
+  let delay = 25;
+  for (;;) {
+    if (o.signal?.aborted) throw new RunnerError('aborted while waiting for the app to start');
+    if (o.isAlive && !o.isAlive()) throw new RunnerError('the app exited before it accepted connections');
+    const ok = await new Promise<boolean>((resolve) => {
+      const s = connect({ host, port });
+      s.once('connect', () => {
+        s.destroy();
+        resolve(true);
+      });
+      s.once('error', () => {
+        s.destroy();
+        resolve(false);
+      });
+    });
+    if (ok) return;
+    if (Date.now() > deadline) throw new RunnerError(`the app did not listen on ${host}:${port} in time`);
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(delay * 2, 250);
+  }
+}
+
+export const tailText = (s: string, max = 4000) => (s.length > max ? s.slice(s.length - max) : s);

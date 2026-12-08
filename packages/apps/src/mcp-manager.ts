@@ -1,0 +1,267 @@
+import {
+  type AuthProvider,
+  type CallToolResult,
+  Client,
+  type Tool as McpTool,
+  ProtocolError,
+  SdkError,
+  SdkErrorCode,
+  SdkHttpError,
+  StreamableHTTPClientTransport,
+  UnauthorizedError,
+} from '@modelcontextprotocol/client';
+import { APP_LIMITS, type Clock, type Logger } from '@opentruffle/shared';
+
+// ---------------------------------------------------------------------------
+// MCP client pool (§4.9 Client): `@modelcontextprotocol/client` 2.4.0 over streamable HTTP, one
+// client per connection, connected lazily and closed after 10 minutes without use. Closing an
+// idle client also releases its endpoint (the app's foreground container or process).
+// ---------------------------------------------------------------------------
+
+export interface McpEndpoint {
+  url: string;
+  /** Bearer auth for remote servers (refreshes on 401 through `onUnauthorized`). */
+  auth?: AuthProvider;
+  /** Extra request headers. */
+  headers?: Record<string, string>;
+  /** Called when the pool drops this endpoint (idle, error, close) — e.g. stop the app server. */
+  release?(): Promise<void>;
+}
+
+export interface McpPoolOptions {
+  clock: Clock;
+  log: Logger;
+  /** Resolve (and start, if needed) the endpoint for a connection. */
+  resolve(connectionId: string): Promise<McpEndpoint>;
+  keepAliveMs?: number;
+  /** Per-request timeout (default 120 s for tools/call, 30 s for tools/list). */
+  callTimeoutMs?: number;
+  fetch?: typeof fetch;
+  clientInfo?: { name: string; version: string };
+}
+
+/** The server rejected our credentials and refreshing them did not help. */
+export class McpAuthError extends Error {
+  override name = 'McpAuthError';
+}
+
+/** The connection could not be established or broke mid-request. */
+export class McpUnavailableError extends Error {
+  override name = 'McpUnavailableError';
+}
+
+interface Entry {
+  client: Client;
+  endpoint: McpEndpoint;
+  busy: number;
+  cancelIdle: (() => void) | null;
+  closed: boolean;
+}
+
+export interface McpPool {
+  listTools(connectionId: string, o?: { signal?: AbortSignal }): Promise<McpTool[]>;
+  callTool(
+    connectionId: string,
+    name: string,
+    args: Record<string, unknown>,
+    o?: { signal?: AbortSignal; timeoutMs?: number; onProgress?: (msg: string) => void },
+  ): Promise<CallToolResult>;
+  /** Drop a connection's client (credentials rotated, app updated or removed). */
+  close(connectionId: string): Promise<void>;
+  closeAll(): Promise<void>;
+  /** Connection ids with a live client. */
+  active(): string[];
+}
+
+/**
+ * Rejected credentials. With an auth provider the SDK raises UnauthorizedError or
+ * ClientHttpAuthentication/Forbidden; with static headers (app tokens, bearer remotes) a 401/403
+ * arrives as a plain SdkHttpError carrying the status.
+ */
+const isAuthError = (err: unknown) =>
+  err instanceof UnauthorizedError ||
+  (err instanceof SdkError &&
+    (err.code === SdkErrorCode.ClientHttpAuthentication || err.code === SdkErrorCode.ClientHttpForbidden)) ||
+  (err instanceof SdkHttpError && (err.status === 401 || err.status === 403));
+
+/** Errors after which a fresh connection may succeed (server restarted, session expired, network). */
+const isRetryable = (err: unknown) =>
+  !(err instanceof ProtocolError) && !isAuthError(err) && !(err as Error)?.name?.includes('Abort');
+
+export function createMcpPool(o: McpPoolOptions): McpPool {
+  const keepAlive = o.keepAliveMs ?? APP_LIMITS.mcpKeepAliveMs;
+  const entries = new Map<string, Entry>();
+  const connecting = new Map<string, Promise<Entry>>();
+  const log = o.log;
+
+  const drop = async (id: string, entry: Entry, why: string) => {
+    if (entry.closed) return;
+    entry.closed = true;
+    entry.cancelIdle?.();
+    if (entries.get(id) === entry) entries.delete(id);
+    log.debug('mcp client closed', { connection: id, why });
+    await entry.client.close().catch(() => undefined);
+    await entry.endpoint
+      .release?.()
+      .catch((err: unknown) => log.warn('mcp endpoint release failed', { connection: id, err: String(err) }));
+  };
+
+  const connect = async (id: string): Promise<Entry> => {
+    const endpoint = await o.resolve(id);
+    const transport = new StreamableHTTPClientTransport(new URL(endpoint.url), {
+      ...(endpoint.auth ? { authProvider: endpoint.auth } : {}),
+      ...(endpoint.headers ? { requestInit: { headers: endpoint.headers } } : {}),
+      ...(o.fetch ? { fetch: o.fetch } : {}),
+    });
+    const client = new Client(o.clientInfo ?? { name: 'opentruffle', version: '1.0.0' }, { capabilities: {} });
+    try {
+      await client.connect(transport, { timeout: 30_000 });
+    } catch (err) {
+      await client.close().catch(() => undefined);
+      await endpoint.release?.().catch(() => undefined);
+      if (isAuthError(err)) throw new McpAuthError(`authorization rejected by ${new URL(endpoint.url).host}`);
+      throw new McpUnavailableError(`cannot connect to the app's MCP server: ${(err as Error).message}`);
+    }
+    const entry: Entry = { client, endpoint, busy: 0, cancelIdle: null, closed: false };
+    client.onclose = () => {
+      void drop(id, entry, 'transport closed');
+    };
+    entries.set(id, entry);
+    log.debug('mcp client connected', { connection: id, url: endpoint.url });
+    return entry;
+  };
+
+  const acquire = async (id: string): Promise<Entry> => {
+    const existing = entries.get(id);
+    if (existing && !existing.closed) return existing;
+    let p = connecting.get(id);
+    if (!p) {
+      p = connect(id).finally(() => connecting.delete(id));
+      connecting.set(id, p);
+    }
+    return p;
+  };
+
+  const use = async <T>(id: string, fn: (c: Client) => Promise<T>): Promise<T> => {
+    for (let attempt = 0; ; attempt++) {
+      const entry = await acquire(id);
+      entry.busy++;
+      entry.cancelIdle?.();
+      entry.cancelIdle = null;
+      try {
+        return await fn(entry.client);
+      } catch (err) {
+        if (isAuthError(err)) {
+          await drop(id, entry, 'unauthorized');
+          throw new McpAuthError(`authorization rejected by ${new URL(entry.endpoint.url).host}`);
+        }
+        if (attempt === 0 && isRetryable(err)) {
+          log.info('mcp request failed; reconnecting once', { connection: id, err: String(err) });
+          await drop(id, entry, 'request failed');
+          continue;
+        }
+        if (isRetryable(err)) {
+          await drop(id, entry, 'request failed twice');
+          throw new McpUnavailableError(`the app's MCP server failed: ${(err as Error).message}`);
+        }
+        throw err;
+      } finally {
+        entry.busy--;
+        if (entry.busy === 0 && !entry.closed) {
+          entry.cancelIdle = o.clock.setTimeout(() => {
+            if (entry.busy === 0) void drop(id, entry, 'idle');
+          }, keepAlive);
+        }
+      }
+    }
+  };
+
+  return {
+    listTools(id, lo = {}) {
+      return use(id, async (c) => {
+        const tools: McpTool[] = [];
+        let cursor: string | undefined;
+        for (let page = 0; page < 50; page++) {
+          const r = await c.listTools(cursor ? { cursor } : undefined, {
+            timeout: 30_000,
+            cacheMode: 'bypass',
+            ...(lo.signal ? { signal: lo.signal } : {}),
+          });
+          tools.push(...r.tools);
+          cursor = r.nextCursor;
+          if (!cursor) break;
+        }
+        return tools;
+      });
+    },
+
+    callTool(id, name, args, co = {}) {
+      return use(
+        id,
+        (c) =>
+          c.callTool(
+            { name, arguments: args },
+            {
+              timeout: co.timeoutMs ?? o.callTimeoutMs ?? 120_000,
+              resetTimeoutOnProgress: true,
+              ...(co.signal ? { signal: co.signal } : {}),
+              ...(co.onProgress
+                ? {
+                    onprogress: (p: { progress: number; total?: number; message?: string }) =>
+                      co.onProgress!(
+                        p.message ?? (p.total ? `${Math.round((p.progress / p.total) * 100)}%` : String(p.progress)),
+                      ),
+                  }
+                : {}),
+            },
+          ) as Promise<CallToolResult>,
+      );
+    },
+
+    async close(id) {
+      const pending = connecting.get(id);
+      if (pending) await pending.catch(() => undefined);
+      const entry = entries.get(id);
+      if (entry) await drop(id, entry, 'closed');
+    },
+
+    async closeAll() {
+      await Promise.all([...connecting.values()].map((p) => p.catch(() => undefined)));
+      await Promise.all([...entries].map(([id, e]) => drop(id, e, 'shutdown')));
+    },
+
+    active: () => [...entries.keys()],
+  };
+}
+
+/** Flatten MCP content blocks into model-facing text. */
+export function contentToText(result: CallToolResult): string {
+  const parts: string[] = [];
+  for (const block of result.content ?? []) {
+    switch (block.type) {
+      case 'text':
+        parts.push(block.text);
+        break;
+      case 'image':
+        parts.push(`[image ${block.mimeType}, ${Math.round((block.data.length * 3) / 4)} bytes]`);
+        break;
+      case 'audio':
+        parts.push(`[audio ${block.mimeType}]`);
+        break;
+      case 'resource_link':
+        parts.push(`[resource ${block.name}: ${block.uri}]`);
+        break;
+      case 'resource': {
+        const r = block.resource as { uri: string; text?: string; mimeType?: string };
+        parts.push(
+          r.text !== undefined ? `[${r.uri}]\n${r.text}` : `[resource ${r.uri}${r.mimeType ? ` ${r.mimeType}` : ''}]`,
+        );
+        break;
+      }
+      default:
+        parts.push(JSON.stringify(block));
+    }
+  }
+  if (!parts.length && result.structuredContent !== undefined) parts.push(JSON.stringify(result.structuredContent));
+  return parts.join('\n');
+}

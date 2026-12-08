@@ -1,0 +1,21 @@
+# The image must stay under 200 MiB (spec §4.9). python:3.14-slim plus the dependency-free SDK
+# comes to about 130 MiB.
+FROM docker.io/library/python:3.14.2-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /app
+COPY pyproject.toml ./
+COPY hello_app ./hello_app
+# Installs the SDK pinned in pyproject.toml. Inside the opentruffle repo you can install from
+# sdk/python/opentruffle_app instead by building with that directory as an extra context.
+RUN pip install --no-compile . && useradd --uid 1000 --create-home app
+USER 1000
+
+# opentruffle mounts /data and sets OT_* (see docs/app-sdk.md). The background cycle runs in
+# the same image as: python3 -m hello_app cycle
+EXPOSE 8080
+CMD ["python3", "-m", "hello_app", "serve"]

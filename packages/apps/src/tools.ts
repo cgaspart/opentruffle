@@ -1,0 +1,316 @@
+import { createHash } from 'node:crypto';
+import {
+  BUILTIN_TOOL_ARGS,
+  type Connection,
+  JOB_TYPES,
+  type JobCtx,
+  type JSONSchema,
+  type Tool,
+  type ToolAnnotations,
+  type ToolCtx,
+  type ToolIndexEntry,
+  type ToolProvider,
+  type ToolResult,
+} from '@opentruffle/shared';
+import { z } from 'zod';
+import { type AppsRuntime, connectionCtx } from './connections.js';
+import { appSlug, describeManifest, qualifiedToolName } from './manifest.js';
+import { contentToText, McpAuthError, McpUnavailableError } from './mcp-manager.js';
+
+// ---------------------------------------------------------------------------
+// Tool index (§4.9 Tool discovery) and app tool calls, plus the apps package's own built-in
+// tools (§4.2: app_search, app_install, app_uninstall, connection_status).
+// ---------------------------------------------------------------------------
+
+interface DiscoveredTool {
+  name: string;
+  description: string;
+  inputSchema: JSONSchema;
+  annotations: ToolAnnotations;
+  icon: string | null;
+}
+
+/** The app part of qualified names; falls back to the whole bundle id when two apps share a last segment. */
+export function appPrefix(rt: AppsRuntime, appId: string): string {
+  const slug = appSlug(appId);
+  const clash = rt.repo.apps().some((a) => a.id !== appId && appSlug(a.id) === slug);
+  return clash ? appId.replace(/[^a-z0-9]+/gi, '-').toLowerCase() : slug;
+}
+
+function annotationsOf(t: { annotations?: Record<string, unknown>; _meta?: Record<string, unknown> }): ToolAnnotations {
+  const a = t.annotations ?? {};
+  const out: ToolAnnotations = {};
+  if (typeof a.title === 'string') out.title = a.title;
+  for (const k of ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'] as const) {
+    if (typeof a[k] === 'boolean') out[k] = a[k] as boolean;
+  }
+  const payment = a.payment ?? t._meta?.['dev.opentruffle/payment'];
+  if (typeof payment === 'boolean') out.payment = payment;
+  return out;
+}
+
+/** List a connection's tools (MCP `tools/list` or a built-in app's foreground) and rewrite its tool_index rows. */
+export async function discoverTools(
+  rt: AppsRuntime,
+  connectionId: string,
+  signal?: AbortSignal,
+): Promise<ToolIndexEntry[]> {
+  const conn = rt.repo.connection(connectionId);
+  if (!conn) throw new Error(`unknown connection ${connectionId}`);
+  const manifest = rt.repo.manifest(conn.app_id);
+  if (!manifest) throw new Error(`unknown app ${conn.app_id}`);
+  const builtin = rt.builtins.get(conn.app_id);
+  let found: DiscoveredTool[] = [];
+  if (builtin) {
+    found = (builtin.foreground?.(connectionCtx(rt, conn, builtin)) ?? []).map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: t.inputSchema,
+      annotations: t.annotations,
+      icon: manifest.phosphor_icon ?? null,
+    }));
+  } else if (manifest.foreground || manifest.remote_mcp) {
+    const tools = await rt.pool.listTools(conn.id, signal ? { signal } : {});
+    found = tools.map((t) => ({
+      name: t.name,
+      description: t.description ?? t.title ?? t.name,
+      inputSchema: t.inputSchema as JSONSchema,
+      annotations: annotationsOf(t as { annotations?: Record<string, unknown>; _meta?: Record<string, unknown> }),
+      icon: t.icons?.[0]?.src ?? manifest.phosphor_icon ?? null,
+    }));
+  }
+  const prefix = appPrefix(rt, conn.app_id);
+  const entries = found.map((t) => ({
+    qualified_name: qualifiedToolName(prefix, conn.label, t.name),
+    app_id: conn.app_id,
+    connection_id: conn.id,
+    name: t.name,
+    description: t.description,
+    input_schema: t.inputSchema,
+    annotations: t.annotations,
+    icon: t.icon,
+  }));
+  rt.repo.replaceTools(conn.app_id, conn.id, entries);
+  await embedTools(rt, entries).catch((err: unknown) =>
+    rt.deps.log.warn('tool embedding failed', { err: String(err) }),
+  );
+  rt.deps.log.info('tools indexed', { app: conn.app_id, connection: conn.id, count: entries.length });
+  return rt.repo.tools({ connectionId: conn.id });
+}
+
+/** Embed new or changed tool descriptions for `tools_find` (§4.9). */
+async function embedTools(rt: AppsRuntime, entries: Omit<ToolIndexEntry, 'updated_at'>[]): Promise<void> {
+  const embed = rt.deps.embed;
+  if (!embed || !entries.length) return;
+  const todo = entries
+    .map((e) => {
+      const text = `${e.qualified_name}: ${e.annotations.title ? `${e.annotations.title}. ` : ''}${e.description}`;
+      return { e, text, hash: createHash('sha256').update(text).digest('hex') };
+    })
+    .filter((x) => rt.repo.embedding(x.e.qualified_name)?.text_hash !== x.hash);
+  for (let i = 0; i < todo.length; i += 32) {
+    const batch = todo.slice(i, i + 32);
+    const vecs = await embed.embed(
+      batch.map((b) => b.text),
+      'doc',
+    );
+    batch.forEach((b, j) => {
+      const v = vecs[j];
+      if (v) rt.repo.putEmbedding(b.e.qualified_name, v, b.hash);
+    });
+  }
+}
+
+export function registerToolIndexJob(rt: AppsRuntime): void {
+  rt.deps.jobs.register(JOB_TYPES.toolIndexRefresh, async (payload: unknown, ctx: JobCtx) => {
+    const p = z.object({ connection_id: z.string().optional(), app_id: z.string().optional() }).parse(payload ?? {});
+    const conns = p.connection_id
+      ? [p.connection_id]
+      : rt.repo
+          .connections(p.app_id)
+          .filter((c) => c.status === 'ok')
+          .map((c) => c.id);
+    const counts: Record<string, number> = {};
+    for (const id of conns) {
+      if (ctx.signal.aborted) break;
+      try {
+        counts[id] = (await discoverTools(rt, id, ctx.signal)).length;
+      } catch (err) {
+        ctx.log.warn('tool discovery failed', { connection: id, err: String(err) });
+      }
+    }
+    return counts;
+  });
+}
+
+const errorResult = (content: string): ToolResult => ({ content, isError: true });
+
+/** `AppsApi.callTool`: execute an indexed app tool. The permission gate ran in the agent already. */
+export async function callAppTool(
+  rt: AppsRuntime,
+  qualifiedName: string,
+  args: unknown,
+  ctx: ToolCtx,
+): Promise<ToolResult> {
+  const entry = rt.repo.tool(qualifiedName);
+  if (!entry?.connection_id) return errorResult(`unknown tool ${qualifiedName}; use tools_find to look it up`);
+  const conn = rt.repo.connection(entry.connection_id);
+  const app = rt.repo.app(entry.app_id);
+  if (!conn || !app) return errorResult(`the app behind ${qualifiedName} was removed`);
+  if (!app.enabled || conn.status === 'disabled') return errorResult(`${app.name} (${conn.label}) is disabled`);
+  if (conn.status === 'needs_auth') {
+    return errorResult(`${app.name} (${conn.label}) needs the user to sign in again (Settings → Apps → Reconnect)`);
+  }
+  if (rt.deps.settings.get('airgap') && app.manifest.requires_internet) {
+    return errorResult(`${app.name} needs the internet and air-gap mode is on`);
+  }
+  if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
+    return errorResult('tool arguments must be a JSON object');
+  }
+  const a = (args ?? {}) as Record<string, unknown>;
+  const builtin = rt.builtins.get(app.id);
+  if (builtin) {
+    const tool = builtin.foreground?.(connectionCtx(rt, conn, builtin)).find((t) => t.name === entry.name);
+    if (!tool) return errorResult(`${app.name} no longer offers ${entry.name}`);
+    return tool.execute(a, { ...ctx, connectionId: conn.id });
+  }
+  try {
+    const r = await rt.pool.callTool(conn.id, entry.name, a, {
+      signal: ctx.signal,
+      onProgress: (m) => ctx.progress(m),
+    });
+    await rt.authOk(conn.id);
+    return {
+      content: contentToText(r) || (r.isError ? 'the tool failed without a message' : 'done'),
+      ...(r.structuredContent !== undefined ? { data: r.structuredContent } : {}),
+      ...(r.isError ? { isError: true } : {}),
+    };
+  } catch (err) {
+    if (err instanceof McpAuthError) {
+      await rt.authFailed(conn.id, err.message);
+      return errorResult(`${app.name} rejected our credentials: ${err.message}`);
+    }
+    if (err instanceof McpUnavailableError) return errorResult(err.message);
+    if ((err as Error).name === 'AbortError' || ctx.signal.aborted) return errorResult('cancelled');
+    return errorResult(`${entry.name} failed: ${(err as Error).message}`);
+  }
+}
+
+// --- the apps ToolProvider -----------------------------------------------------------------
+
+export interface AppsToolsDeps {
+  rt: AppsRuntime;
+  search(
+    q: string,
+  ): Promise<{ bundle_id: string; name: string; description: string; installed?: boolean; builtin: boolean }[]>;
+  install(
+    source: string,
+  ): Promise<{ status: string; app_id: string; error: string | null; session_id: string; prompt_type: string | null }>;
+  uninstall(appId: string): Promise<void>;
+}
+
+const schema = (s: z.ZodType) => z.toJSONSchema(s, { io: 'input' }) as JSONSchema;
+
+function statusLine(rt: AppsRuntime, c: Connection): string {
+  const st = rt.repo.state(c.id);
+  const tools = rt.repo.tools({ connectionId: c.id }).length;
+  const last = st?.last_cycle_at
+    ? `, last sync ${new Date(st.last_cycle_at).toISOString()} (${st.last_cycle_status}${st.last_error ? `: ${st.last_error}` : ''})`
+    : '';
+  return `- ${c.label} [${c.status}${c.consecutive_auth_failures ? `, ${c.consecutive_auth_failures} auth failures` : ''}] permission=${c.permission}, ${tools} tools${last}`;
+}
+
+export function appsToolProvider(d: AppsToolsDeps): ToolProvider {
+  const { rt } = d;
+  const tools: Tool[] = [
+    {
+      name: 'app_search',
+      description: 'Search the app catalog (built-in connectors and the App Store) for apps that can be installed.',
+      inputSchema: schema(BUILTIN_TOOL_ARGS.app_search),
+      annotations: { readOnlyHint: true },
+      async execute(args) {
+        const p = BUILTIN_TOOL_ARGS.app_search.safeParse(args);
+        if (!p.success) return errorResult(`invalid arguments: ${z.prettifyError(p.error)}`);
+        if (rt.deps.settings.get('airgap')) return errorResult('the App Store is disabled in air-gap mode');
+        const hits = (await d.search(p.data.query)).slice(0, 10);
+        if (!hits.length) return { content: `No apps match "${p.data.query}".`, data: [] };
+        return {
+          content: hits
+            .map(
+              (h) =>
+                `- ${h.bundle_id}: ${h.name} — ${h.description}${h.installed ? ' (installed)' : ''}${h.builtin ? ' (built in)' : ''}`,
+            )
+            .join('\n'),
+          data: hits,
+        };
+      },
+    },
+    {
+      name: 'app_install',
+      description:
+        'Install an app: a catalog bundle id, an OCI image, a git URL, a local path or a remote MCP server URL. ' +
+        'Always needs the user’s approval. Sign-in steps are finished by the user in Settings → Apps.',
+      inputSchema: schema(BUILTIN_TOOL_ARGS.app_install),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+      async execute(args) {
+        const p = BUILTIN_TOOL_ARGS.app_install.safeParse(args);
+        if (!p.success) return errorResult(`invalid arguments: ${z.prettifyError(p.error)}`);
+        try {
+          const s = await d.install(p.data.source);
+          if (s.status === 'error') return errorResult(`installation failed: ${s.error}`);
+          if (s.status === 'done') {
+            const tools = rt.repo.tools({ appId: s.app_id }).map((t) => t.qualified_name);
+            return {
+              content: `Installed ${s.app_id}.${tools.length ? ` Tools: ${tools.join(', ')}` : ''}`,
+              data: s,
+            };
+          }
+          return {
+            content: `Installation of ${s.app_id || p.data.source} has started and needs the user (${s.prompt_type ?? 'setup'}): ask them to finish it in Settings → Apps.`,
+            data: s,
+          };
+        } catch (err) {
+          return errorResult(`installation failed: ${(err as Error).message}`);
+        }
+      },
+    },
+    {
+      name: 'app_uninstall',
+      description:
+        'Uninstall an app and all its connections (its synced data is kept). Always needs the user’s approval.',
+      inputSchema: schema(BUILTIN_TOOL_ARGS.app_uninstall),
+      annotations: { readOnlyHint: false, destructiveHint: true },
+      async execute(args) {
+        const p = BUILTIN_TOOL_ARGS.app_uninstall.safeParse(args);
+        if (!p.success) return errorResult(`invalid arguments: ${z.prettifyError(p.error)}`);
+        const app = rt.repo.app(p.data.app_id);
+        if (!app) return errorResult(`${p.data.app_id} is not installed`);
+        await d.uninstall(app.id);
+        return { content: `Uninstalled ${app.name}.` };
+      },
+    },
+    {
+      name: 'connection_status',
+      description:
+        'Installed apps and the state of each connection (signed in, needs sign-in, last background sync, tools).',
+      inputSchema: schema(BUILTIN_TOOL_ARGS.connection_status),
+      annotations: { readOnlyHint: true },
+      async execute(args) {
+        const p = BUILTIN_TOOL_ARGS.connection_status.safeParse(args);
+        if (!p.success) return errorResult(`invalid arguments: ${z.prettifyError(p.error)}`);
+        const apps = rt.repo.apps().filter((a) => !p.data.app_id || a.id === p.data.app_id);
+        if (!apps.length)
+          return { content: p.data.app_id ? `${p.data.app_id} is not installed.` : 'No apps are installed.' };
+        const lines = apps.flatMap((a) => [
+          `${describeManifest({ ...a.manifest, bundle_id: a.id, name: a.name, version: a.version })}${a.enabled ? '' : ' (disabled)'}`,
+          ...rt.repo.connections(a.id).map((c) => statusLine(rt, c)),
+        ]);
+        return {
+          content: lines.join('\n'),
+          data: apps.map((a) => ({ app_id: a.id, connections: rt.repo.connections(a.id) })),
+        };
+      },
+    },
+  ];
+  return { id: 'apps', tools: () => tools };
+}

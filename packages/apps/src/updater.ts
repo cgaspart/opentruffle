@@ -1,0 +1,140 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { AppManifest, type AppManifestParsed, JOB_TYPES, type JobCtx } from '@opentruffle/shared';
+import { stringify as toYaml } from 'yaml';
+import type { Catalog } from './catalog.js';
+import type { AppsRuntime } from './connections.js';
+import { imageRepository } from './manifest.js';
+import { discoverTools } from './tools.js';
+
+// ---------------------------------------------------------------------------
+// App updates (§6.4 "App updates", A8, O6): daily digest check, then pull, then restart the
+// container. Catalog apps follow the digest pinned in the signed index; apps installed from an
+// OCI tag follow the tag. A Home card announces each update.
+// ---------------------------------------------------------------------------
+
+export interface UpdateOutcome {
+  app_id: string;
+  from: string | null;
+  to: string;
+  version: string;
+}
+
+export interface Updater {
+  /** Check every container app; apply updates when `apply` (default true). */
+  check(o?: { apply?: boolean; signal?: AbortSignal }): Promise<UpdateOutcome[]>;
+}
+
+export const updateCardKey = (appId: string) => `app-update:${appId}`;
+
+export function createUpdater(rt: AppsRuntime, catalog: Catalog): Updater {
+  const log = rt.deps.log.child({ pkg: 'apps', part: 'updater' });
+
+  const apply = async (appId: string, next: { imageRef: string; digest: string; manifest?: AppManifestParsed }) => {
+    const app = rt.repo.app(appId)!;
+    const runtime = rt.repo.runtime(appId)!;
+    const manifest = next.manifest ?? AppManifest.parse(app.manifest);
+    manifest.image = next.imageRef;
+    rt.repo.updateApp(appId, { version: manifest.version, manifest, image_digest: next.digest, name: manifest.name });
+    rt.repo.upsertRuntime({ ...runtime, image_ref: next.imageRef, latest_digest: next.digest });
+    try {
+      writeFileSync(join(rt.appsDir, appId, 'manifest.yaml'), toYaml(manifest), { mode: 0o600 });
+    } catch {
+      // the copy on disk is informational
+    }
+    for (const c of rt.repo.connections(appId)) {
+      await rt.foreground.restart(c.id);
+      if (c.status === 'ok') {
+        await discoverTools(rt, c.id).catch((err: unknown) =>
+          log.warn('tool discovery after update failed', { connection: c.id, err: String(err) }),
+        );
+      }
+    }
+    rt.repo.audit('system', 'app.update', appId, {
+      from: app.image_digest,
+      to: next.digest,
+      version: manifest.version,
+    });
+    try {
+      rt.deps.cards.upsert({
+        kind: 'text',
+        app_id: appId,
+        title: `${manifest.name} updated`,
+        body: `Now on version ${manifest.version}.`,
+        data: {
+          markdown: `**${manifest.name}** was updated to ${manifest.version} and restarted.`,
+          icon: 'ArrowCircleUp',
+        },
+        priority: 20,
+        dedupe_key: updateCardKey(appId),
+        expires_at: rt.deps.clock.now() + 3 * 24 * 3600_000,
+      });
+    } catch (err) {
+      log.warn('update card failed', { err: String(err) });
+    }
+    return { app_id: appId, from: app.image_digest, to: next.digest, version: manifest.version };
+  };
+
+  return {
+    async check(o = {}) {
+      const podman = rt.runners.podman;
+      if (!podman || rt.deps.settings.get('airgap')) return [];
+      const out: UpdateOutcome[] = [];
+      for (const app of rt.repo.apps()) {
+        if (o.signal?.aborted) break;
+        const runtime = rt.repo.runtime(app.id);
+        if (app.source !== 'container' || runtime?.runner !== 'podman' || !runtime.source_ref) continue;
+        try {
+          const entry = /^[a-z0-9]+(\.[a-z0-9-]+)+$/.test(runtime.source_ref)
+            ? await catalog.find(runtime.source_ref)
+            : undefined;
+          if (entry && !entry.builtin) {
+            rt.repo.markChecked(app.id, entry.digest ?? null);
+            if (!entry.digest || entry.digest === app.image_digest) continue;
+            if (o.apply === false) {
+              out.push({ app_id: app.id, from: app.image_digest, to: entry.digest, version: entry.version });
+              continue;
+            }
+            const loaded = await catalog.manifest(entry);
+            const info = await podman.pull(loaded.manifest.image!, o.signal ? { signal: o.signal } : {});
+            const digest = info.digest ?? entry.digest;
+            out.push(
+              await apply(app.id, {
+                imageRef: `${imageRepository(loaded.manifest.image!)}@${digest}`,
+                digest,
+                manifest: loaded.manifest,
+              }),
+            );
+            continue;
+          }
+          // Installed from an OCI reference: follow its tag (a digest-pinned reference never changes).
+          if (runtime.source_ref.includes('@sha256:')) continue;
+          const info = await podman.pull(runtime.source_ref, o.signal ? { signal: o.signal } : {});
+          rt.repo.markChecked(app.id, info.digest);
+          if (!info.digest || info.digest === app.image_digest) continue;
+          if (o.apply === false) {
+            out.push({ app_id: app.id, from: app.image_digest, to: info.digest, version: app.version });
+            continue;
+          }
+          out.push(
+            await apply(app.id, {
+              imageRef: `${imageRepository(runtime.source_ref)}@${info.digest}`,
+              digest: info.digest,
+            }),
+          );
+        } catch (err) {
+          log.warn('app update check failed', { app: app.id, err: String(err) });
+        }
+      }
+      if (out.length) log.info('apps updated', { apps: out.map((u) => u.app_id) });
+      return out;
+    },
+  };
+}
+
+export function registerUpdateJob(rt: AppsRuntime, updater: Updater): void {
+  rt.deps.jobs.register(JOB_TYPES.appUpdateCheck, async (_payload: unknown, ctx: JobCtx) => {
+    ctx.extendLease(60 * 60_000);
+    return updater.check({ signal: ctx.signal });
+  });
+}

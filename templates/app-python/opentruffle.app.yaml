@@ -1,0 +1,44 @@
+# opentruffle app manifest. The reference is docs/app-sdk.md.
+manifest_version: 1
+bundle_id: dev.opentruffle.example.hello
+name: Hello
+version: 0.1.0
+description: An example app with a greeting tool, a notes tool and a background cycle.
+phosphor_icon: hand-waving
+connections: multi
+
+# When Podman is available, the installer builds this image (or pulls `image:` instead).
+build:
+  containerfile: Containerfile
+  context: .
+
+# Foreground: the MCP server that provides the app's tools.
+# - `mcp` says where the server listens inside the container.
+# - `command` (an opentruffle extension) starts the server when the app runs as a plain
+#   process, without Podman.
+foreground:
+  mcp:
+    port: 8080
+    path: /mcp
+  command: ["python3", "-m", "hello_app", "serve"]
+
+# Background: one cycle per run. It writes JSONL context lines to stdout.
+background:
+  command: ["python3", "-m", "hello_app", "cycle"]
+  default_schedule:
+    kind: interval
+    every: 1h
+
+install_steps:
+  - type: text
+    id: name
+    label: What should Hello call you?
+    placeholder: Ada
+    validator: "^.{1,40}$"
+  - type: welcome
+    markdown: |
+      **Hello is connected.** Ask the agent to greet you or to keep a note.
+
+permissions_default: read_write
+requires_internet: false
+categories: [examples]
