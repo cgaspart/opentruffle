@@ -7,7 +7,7 @@ import { type CardStore, type Notifier, OtConfig, type SettingsRepo } from '@ope
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { migrationSources } from '../src/core.js';
 import { createServerState } from '../src/state.js';
-import { compareVersions, releaseAssetName, UpdateError, Updates } from '../src/updates.js';
+import { compareVersions, releaseAssetName, UpdateError, Updates, updateCheckSeed } from '../src/updates.js';
 import { type FakeRunner, fakeRunner } from './helpers.js';
 
 type CardInput = Parameters<CardStore['upsert']>[0];
@@ -32,6 +32,7 @@ describe('Updates', () => {
   let release: Record<string, unknown> | null;
   let cards: CardInput[];
   let notes: Notification[];
+  let failDownloads: number;
 
   const fakeFetch = (async (input: string | URL | Request) => {
     const url = String(input);
@@ -40,7 +41,13 @@ describe('Updates', () => {
       return release ? Response.json(release) : new Response('{}', { status: 404 });
     }
     if (url.includes('/releases?')) return Response.json(release ? [{ draft: true }, release] : []);
-    if (url.startsWith('https://dl.example/')) return new Response(`bytes of ${url.slice(19)}`);
+    if (url.startsWith('https://dl.example/')) {
+      if (failDownloads > 0) {
+        failDownloads--;
+        return new Response('gateway timeout', { status: 504 });
+      }
+      return new Response(`bytes of ${url.slice(19)}`);
+    }
     return new Response('nope', { status: 500 });
   }) as typeof fetch;
 
@@ -48,14 +55,16 @@ describe('Updates', () => {
     const clock = createFakeClock();
     const db = openDb();
     migrate(db, { sources: migrationSources(), now: () => clock.now() });
-    settings = createSettings({ db, clock });
+    const config = OtConfig.parse({
+      data_dir: dataDir,
+      updates: { check: o.check ?? true, channel: o.channel ?? 'stable' },
+    });
+    // As core does: the toml seeds the setting at first boot.
+    settings = createSettings({ db, clock, seed: updateCheckSeed(config) });
     return new Updates({
       dataDir,
       version: '1.0.0',
-      config: OtConfig.parse({
-        data_dir: dataDir,
-        updates: { check: o.check ?? true, channel: o.channel ?? 'stable' },
-      }),
+      config,
       settings,
       state: createServerState(db, clock),
       clock,
@@ -80,6 +89,7 @@ describe('Updates', () => {
     fetched = [];
     cards = [];
     notes = [];
+    failDownloads = 0;
     const asset = releaseAssetName('1.1.0');
     release = {
       tag_name: 'v1.1.0',
@@ -110,6 +120,33 @@ describe('Updates', () => {
     await u.check();
     expect(fetched.filter((f) => f.startsWith('https://dl.example/'))).toEqual([]);
     expect(cards).toHaveLength(1);
+  });
+
+  it('announces once when the first download fails and a later check stages it', async () => {
+    const u = updates();
+    failDownloads = 1;
+    await expect(u.check()).rejects.toThrow(/HTTP 504/);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(notes).toEqual([]);
+    expect(u.info()).toMatchObject({ latest: '1.1.0', available: true, downloaded: false });
+
+    const info = await u.check();
+    expect(info).toMatchObject({ latest: '1.1.0', downloaded: true });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({ title: 'opentruffle 1.1.0 is ready', body: 'Apply it from Settings → System.' });
+    await u.check();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(notes).toHaveLength(1);
+  });
+
+  it('lets the owner turn the check off even when the toml turned it on', async () => {
+    const u = updates({ check: true });
+    expect(u.info().enabled).toBe(true);
+    settings.set('update_check', false);
+    expect(u.info().enabled).toBe(false);
+    expect((await u.check()).enabled).toBe(false);
+    expect(fetched).toEqual([]);
   });
 
   it('applies through the polkit-allowed update unit', async () => {

@@ -7,7 +7,7 @@ import { createFakeClock, createMemoryLogger, type FakeClock } from '@opentruffl
 import type { SqlDb } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { BACKUP_KEEP, EXPORT_DOWNLOAD_PREFIX, ExportDownloads, runBackup, runExport } from '../src/backup.js';
-import { migrationSources } from '../src/core.js';
+import { migrationSources, singleFlight } from '../src/core.js';
 import { writeTarZst } from '../src/tar.js';
 
 /** Read a ustar archive back into {name → contents}. */
@@ -112,6 +112,20 @@ describe('backup and export', () => {
   });
 
   it('exports user data without secrets behind a one-time download link', async () => {
+    const pass = '$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$aGFzaA';
+    db.prepare("INSERT INTO credentials(id, kind, secret_hash, created_at) VALUES ('c1', 'passphrase', ?, 1)").run(
+      pass,
+    );
+    db.prepare(
+      "INSERT INTO credentials(id, kind, secret_hash, created_at) VALUES ('c2', 'api_key', 'keyhash', 1)",
+    ).run();
+    db.prepare(
+      "INSERT INTO devices(id, name, push_endpoint, push_p256dh, push_auth, created_at) VALUES ('d1', 'Phone', 'https://push.example/abc', 'p256dh-key', 'auth-secret', 1)",
+    ).run();
+    db.prepare("INSERT INTO sessions(id, device_id, created_at, expires_at) VALUES ('s1', 'd1', 1, 9e12)").run();
+    db.prepare("INSERT INTO server_state(key, value, updated_at) VALUES ('webauthn.user_id', '\"dXNlcg\"', 1)").run();
+    db.prepare("INSERT INTO notify_keys(name, value, created_at) VALUES ('vapid', 'private-key', 1)").run();
+
     const downloads = new ExportDownloads(clock);
     const r = await runExport({ ...deps(), downloads });
     const url = r.download_url ?? '';
@@ -123,11 +137,78 @@ describe('backup and export', () => {
     expect(t.has('opentruffle-export/README.txt')).toBe(true);
     expect([...t.keys()].some((k) => k.includes('vault'))).toBe(false);
 
+    // The database copy carries no sign-in material, not even in free pages.
+    const sqlite = t.get('opentruffle-export/db/opentruffle.sqlite')!;
+    for (const secret of [pass, 'keyhash', 'auth-secret', 'p256dh-key', 'push.example', 'private-key', 'dXNlcg']) {
+      expect(sqlite.includes(secret), secret).toBe(false);
+    }
+    const exported = join(dataDir, 'exported.sqlite');
+    writeFileSync(exported, sqlite);
+    const x = openDb(exported, { readonly: true });
+    const count = (sql: string) => (x.prepare(sql).get() as { n: number }).n;
+    expect(count('SELECT COUNT(*) AS n FROM credentials')).toBe(0);
+    expect(count('SELECT COUNT(*) AS n FROM sessions')).toBe(0);
+    expect(count('SELECT COUNT(*) AS n FROM notify_keys')).toBe(0);
+    expect(count("SELECT COUNT(*) AS n FROM server_state WHERE key LIKE 'webauthn.%'")).toBe(0);
+    expect(x.prepare('SELECT name, push_endpoint, push_p256dh, push_auth FROM devices').all()).toEqual([
+      { name: 'Phone', push_endpoint: null, push_p256dh: null, push_auth: null },
+    ]);
+    expect(x.prepare("SELECT value FROM server_state WHERE key = 'probe'").get()).toEqual({ value: '"kept"' });
+    x.close();
+    // The live database is untouched.
+    expect((db.prepare('SELECT COUNT(*) AS n FROM credentials').get() as { n: number }).n).toBe(2);
+    expect(readdirSync(join(dataDir, 'exports')).filter((f) => f.startsWith('.'))).toEqual([]);
+
     const token = url.slice(EXPORT_DOWNLOAD_PREFIX.length);
     expect(downloads.take(token)).toBe(r.path);
     expect(downloads.take(token)).toBeNull();
     const again = downloads.issue(r.path);
     clock.advance(3600_000 + 1);
     expect(downloads.take(again)).toBeNull();
+  });
+
+  it('overlapping backups never share temp files', async () => {
+    const [a, b] = await Promise.all([runBackup(deps()), runBackup(deps())]);
+    expect(a.path).toBe(b.path);
+    const sqlite = zstdDecompressSync(readFileSync(a.path));
+    expect(sqlite.subarray(0, 15).toString()).toBe('SQLite format 3');
+    const restored = join(dataDir, 'overlap.sqlite');
+    writeFileSync(restored, sqlite);
+    const back = openDb(restored, { readonly: true });
+    expect(back.prepare('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' });
+    back.close();
+    expect(readdirSync(join(dataDir, 'backups')).filter((f) => f.startsWith('.'))).toEqual([]);
+  });
+});
+
+describe('singleFlight', () => {
+  it('shares the run in flight and starts a new one after it settles', async () => {
+    let runs = 0;
+    let release!: () => void;
+    const once = singleFlight(async () => {
+      runs++;
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      return runs;
+    });
+    const a = once();
+    const b = once();
+    expect(a).toBe(b);
+    release();
+    expect(await a).toBe(1);
+    const c = once();
+    expect(c).not.toBe(a);
+    release();
+    expect(await c).toBe(2);
+    expect(runs).toBe(2);
+
+    const failing = singleFlight(async () => {
+      runs++;
+      throw new Error('disk full');
+    });
+    await expect(failing()).rejects.toThrow('disk full');
+    await expect(failing()).rejects.toThrow('disk full');
+    expect(runs).toBe(4);
   });
 });

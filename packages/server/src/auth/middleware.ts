@@ -20,6 +20,8 @@ export type Principal =
       deviceId: string;
       token: string;
       expiresAt: number;
+      /** When this session signed in (for actions that need a recent sign-in). */
+      createdAt: number;
       /** The session slid forward on this request: the cookie is re-issued. */
       refreshed: boolean;
     }
@@ -129,6 +131,7 @@ export function identify(
         deviceId: s.deviceId,
         token,
         expiresAt: s.expiresAt,
+        createdAt: s.createdAt,
         refreshed: s.refreshed,
       };
     }
@@ -144,6 +147,13 @@ export function authMiddleware(o: AuthMiddlewareOptions): MiddlewareHandler<Auth
   return async (c, next) => {
     const path = c.req.path;
     const req = authRequirement(c.req.method, path);
+    if (req === 'app_token') {
+      // `POST /apps/context`: apps present their own `ot_app_…` connection token, which the apps
+      // router verifies itself. It is not an API key, so it must not be checked as one here.
+      c.set('principal', { kind: 'anonymous' });
+      await next();
+      return;
+    }
     const who = identify(o, { authorization: c.req.header('authorization'), cookie: c.req.header('cookie') });
     if (who === 'invalid_key') {
       return errorResponse(401, 'unauthorized', 'invalid or revoked API key', undefined, {

@@ -1,7 +1,9 @@
 import { createECDH, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { JOB_TYPES, THREAD_IDS } from '@opentruffle/shared';
+import { fileURLToPath } from 'node:url';
+import { createProcessRunner, freePort } from '@opentruffle/apps';
+import { type InstallSession, JOB_TYPES, THREAD_IDS } from '@opentruffle/shared';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Booted, boot, Client, openSse, signedIn, until } from './helpers.js';
 
@@ -262,5 +264,103 @@ describe('integration: full server against mock-llm', { timeout: 60_000 }, () =>
     const denied = await anon.req<{ error: { code: string } }>('GET', '/api/threads');
     expect(denied.status).toBe(401);
     expect(denied.body.error.code).toBe('unauthorized');
+  });
+});
+
+const FIXTURE_APP = fileURLToPath(new URL('./fixtures/app-push', import.meta.url));
+const SDK_SRC = fileURLToPath(new URL('../../../sdk/python/opentruffle_app/src', import.meta.url));
+
+/**
+ * Apps through the ProcessRunner (§7.1): a Python app built on the SDK, installed over HTTP from a
+ * local path, reaches core the way every app does without Podman: `POST /api/apps/context` on
+ * OT_CORE_URL with its `ot_app_…` token, through the full server (rate limiter, auth middleware,
+ * apps router).
+ */
+describe('integration: a ProcessRunner app pushes context over HTTP', { timeout: 90_000 }, () => {
+  let b: Booted;
+  let c: Client;
+  let connectionId: string;
+
+  beforeAll(async () => {
+    // Process apps get OT_CORE_URL from the configured port, so it must be a real one.
+    const port = await freePort();
+    b = await boot({
+      config: { server: { host: '127.0.0.1', port } },
+      start: {
+        appsProcessRunner: createProcessRunner({
+          baseEnv: { PYTHONPATH: SDK_SRC, PYTHONDONTWRITEBYTECODE: '1' },
+        }),
+      },
+    });
+    expect(b.url).toBe(`http://127.0.0.1:${port}`);
+    c = await signedIn(b.url);
+  }, 60_000);
+
+  afterAll(async () => {
+    await b?.close();
+  });
+
+  it('installs the app from a local path over HTTP', async () => {
+    const started = await c.req<InstallSession>('POST', '/api/apps/install', { source: FIXTURE_APP, kind: 'local' });
+    expect(started.status).toBe(201);
+    let session = started.body;
+    await until(
+      async () => {
+        session = (await c.req<InstallSession>('GET', `/api/apps/install/${started.body.id}`)).body;
+        return session.status !== 'running';
+      },
+      60_000,
+      'install to settle',
+    );
+    expect(session.error).toBeNull();
+    expect(session.status).toBe('done');
+    connectionId = session.connection_id!;
+    expect(b.ot.core.apps.repo.runtime('dev.opentruffle.test.push')).toMatchObject({ runner: 'process' });
+  }, 60_000);
+
+  it('runs a cycle whose submit_text lands as a context item', async () => {
+    expect(connectionId).toBeTruthy();
+    const cycle = await b.ot.core.apps.runCycle(connectionId);
+    expect(b.ot.core.apps.repo.state(connectionId)).toMatchObject({ last_cycle_status: 'ok', last_error: null });
+    expect(cycle.auth_failure).toBe(false);
+    const rows = b.ot.core.db
+      .prepare('SELECT app_id, content, external_id, priority FROM context_items WHERE connection_id = ?')
+      .all(connectionId);
+    expect(rows).toEqual([
+      {
+        app_id: 'dev.opentruffle.test.push',
+        content: 'Push app check-in #1.',
+        external_id: 'push-checkin-1',
+        priority: 'low',
+      },
+    ]);
+  }, 60_000);
+
+  it('answers POST /api/apps/context by the app token, not as an API key', async () => {
+    const conn = b.ot.core.apps.repo.connection(connectionId)!;
+    const token = (b.vault.records.get(conn.vault_ref!) as { app_token: string }).app_token;
+    expect(token).toMatch(/^ot_app_/);
+    const app = new Client(b.url, { bearer: token, origin: null });
+    const ok = await app.req<{ id: string; deduped: boolean }>('POST', '/api/apps/context', {
+      content: 'pushed by hand',
+      external_id: 'by-hand-1',
+    });
+    expect(ok.status).toBe(202);
+    expect(ok.body.deduped).toBe(false);
+    const again = await app.req<{ id: string; deduped: boolean }>('POST', '/api/apps/context', {
+      content: 'pushed by hand',
+      external_id: 'by-hand-1',
+    });
+    expect(again.body).toEqual({ id: ok.body.id, deduped: true });
+
+    const wrong = await new Client(b.url, { bearer: 'ot_app_wrong', origin: null }).req<{ error: { message: string } }>(
+      'POST',
+      '/api/apps/context',
+      { content: 'x' },
+    );
+    expect(wrong.status).toBe(401);
+    expect(wrong.body.error.message).toBe('unknown app token');
+    // The app token is good for that one route only.
+    expect((await app.req('GET', '/api/threads')).status).toBe(401);
   });
 });

@@ -1,5 +1,5 @@
 import { migrate, openDb } from '@opentruffle/db';
-import { createFakeClock, type FakeClock } from '@opentruffle/kernel';
+import { createFakeClock, createSettings, type FakeClock } from '@opentruffle/kernel';
 import type { SqlDb } from '@opentruffle/shared';
 import { Hono } from 'hono';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -17,6 +17,7 @@ import {
   normalizeRecoveryCode,
   PassphraseStore,
   type Principal,
+  RECENT_SIGN_IN_MS,
   RecoveryCodes,
   readSessionCookie,
   SESSION_TTL_MS,
@@ -24,6 +25,8 @@ import {
   sessionCookie,
 } from '../src/auth/index.js';
 import { migrationSources } from '../src/core.js';
+import { HttpError } from '../src/http-util.js';
+import { authRoutes } from '../src/routes/auth.js';
 import { createServerState } from '../src/state.js';
 import { FAST_ARGON2 } from './helpers.js';
 
@@ -191,6 +194,7 @@ describe('auth requirements', () => {
       deviceId: 'd',
       token: 't',
       expiresAt: 0,
+      createdAt: 0,
       refreshed: false,
     };
     const api: Principal = { kind: 'api_key', keyId: 'k', scopes: ['api'] };
@@ -239,6 +243,9 @@ describe('auth middleware', () => {
     app.get('/api/system/status', (c) => c.json({ who: c.get('principal').kind }));
     app.post('/api/system/backup', (c) => c.json({ ok: true }));
     app.get('/api/auth/status', (c) => c.json({ who: c.get('principal').kind }));
+    app.post('/api/apps/context', (c) =>
+      c.json({ who: c.get('principal').kind, auth: c.req.header('authorization') ?? null }, 202),
+    );
   });
 
   const session = () => {
@@ -293,5 +300,69 @@ describe('auth middleware', () => {
     expect(slid.headers.get('set-cookie')).toMatch(
       new RegExp(`^ot_session=${token};.*Max-Age=${SESSION_TTL_MS / 1000}`),
     );
+  });
+
+  it('leaves app tokens on POST /api/apps/context to the apps router', async () => {
+    const res = await app.request('/api/apps/context', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ot_app_abc123', 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ who: 'anonymous', auth: 'Bearer ot_app_abc123' });
+    expect(apiKeyHits).toEqual([]);
+    // Still only that route: the same token anywhere else is an invalid API key.
+    const elsewhere = await app.request('/api/system/status', { headers: { authorization: 'Bearer ot_app_abc123' } });
+    expect(elsewhere.status).toBe(401);
+  });
+});
+
+describe('recent sign-in for recovery credentials', () => {
+  let clock: FakeClock;
+  let app: Hono<AuthEnv>;
+  let services: ReturnType<typeof createAuthServices>;
+
+  beforeEach(() => {
+    clock = createFakeClock();
+    const db = freshDb(clock);
+    services = createAuthServices(db, clock, createServerState(db, clock), {
+      argon2: FAST_ARGON2,
+      rpName: () => 'opentruffle',
+    });
+    const now = () => clock.now();
+    app = new Hono<AuthEnv>();
+    app.onError((err) => {
+      if (err instanceof HttpError) return err.toResponse();
+      throw err;
+    });
+    app.use('*', authMiddleware({ sessions: services.sessions, apiKeys: services.apiKeys, now }));
+    app.route('/api', authRoutes({ db, auth: services, settings: createSettings({ db, clock }), now }));
+  });
+
+  const post = (path: string, cookie: string, body?: unknown) =>
+    app.request(`http://127.0.0.1:7300/api${path}`, {
+      method: 'POST',
+      headers: { cookie, origin: 'http://127.0.0.1:7300', 'content-type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+
+  it('regenerates recovery codes and registers passkeys only right after signing in', async () => {
+    const dev = services.sessions.createDevice('Phone', null);
+    const cookie = `ot_session=${services.sessions.create(dev.id).token}`;
+    const fresh = await post('/auth/recovery-codes', cookie);
+    expect(fresh.status).toBe(200);
+    expect(((await fresh.json()) as { recovery_codes: string[] }).recovery_codes).toHaveLength(10);
+    expect((await post('/auth/passkey/register/options', cookie, {})).status).toBe(200);
+
+    clock.advance(RECENT_SIGN_IN_MS + 1);
+    const stale = await post('/auth/recovery-codes', cookie);
+    expect(stale.status).toBe(403);
+    expect(((await stale.json()) as { error: { code: string } }).error.code).toBe('reauth_required');
+    expect((await post('/auth/passkey/register/options', cookie, {})).status).toBe(403);
+    expect((await post('/auth/passkey/register/verify', cookie, { response: {} })).status).toBe(403);
+
+    // Signing in again (here: a new session) unlocks them.
+    const again = `ot_session=${services.sessions.create(dev.id).token}`;
+    expect((await post('/auth/recovery-codes', again)).status).toBe(200);
   });
 });

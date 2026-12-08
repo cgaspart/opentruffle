@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, lstatSync, readdirSync, renameSync, rmSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress, constants as zc } from 'node:zlib';
@@ -89,9 +90,13 @@ export function filesUnder(dir: string, under: string, o: { skip?: (rel: string)
   return out;
 }
 
-/** Write a zstd-compressed tarball atomically (`<out>.partial`, then rename). */
+/** A per-call temp name next to `out` (`.<name>.<random>.partial`): overlapping writers never share a file. */
+export const partialPath = (out: string) =>
+  join(dirname(out), `.${basename(out)}.${randomBytes(6).toString('hex')}.partial`);
+
+/** Write a zstd-compressed tarball atomically (a per-call partial file, then rename). */
 export async function writeTarZst(out: string, entries: Iterable<TarEntry>): Promise<void> {
-  const partial = `${out}.partial`;
+  const partial = partialPath(out);
   try {
     await pipeline(
       Readable.from(tarStream(entries)),

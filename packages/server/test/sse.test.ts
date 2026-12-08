@@ -144,7 +144,7 @@ describe('eventStream', () => {
     expect(frames).toEqual([]);
   });
 
-  it('cuts off a client whose live buffer overflows', async () => {
+  it('cuts off a client whose replay-time buffer overflows', async () => {
     const real = createEventBus();
     let calls = 0;
     const bus: EventBusControl = {
@@ -159,6 +159,44 @@ describe('eventStream', () => {
     const text = await new Response(stream).text();
     expect(text).toBe('retry: 3000\n\n');
     expect(calls).toBe(1);
+  });
+
+  it('cuts off a client that stops reading once its live queue passes the byte limit', async () => {
+    const bus = createEventBus();
+    for (let i = 0; i < 20; i++) bus.emit('memory.changed', memory(`old-${'x'.repeat(500)}-${i}`));
+    // A big replay is queued at once and does not count against the live limit.
+    const stream = eventStream(bus, { cursor: 0, maxQueuedBytes: 8_000, heartbeatMs: 60_000 });
+    const big = 'y'.repeat(1000);
+    for (let i = 0; i < 100; i++) bus.emit('memory.changed', memory(`live-${big}-${i}`));
+    // Nobody read anything: the stream has been closed instead of queueing all 100 live frames.
+    const frames = parse(await new Response(stream).text());
+    const live = frames.filter((f) => (f.data as { id: string }).id.startsWith('live-'));
+    expect(frames.filter((f) => (f.data as { id: string }).id.startsWith('old-'))).toHaveLength(20);
+    expect(live.length).toBeGreaterThan(3);
+    expect(live.length).toBeLessThan(15);
+    // Further events after the cut-off are dropped quietly.
+    expect(() => bus.emit('memory.changed', memory('after'))).not.toThrow();
+  });
+
+  it('keeps a client that reads, however much flows through', async () => {
+    const bus = createEventBus();
+    const ctrl = new AbortController();
+    const stream = eventStream(bus, { cursor: null, maxQueuedBytes: 8_000, heartbeatMs: 60_000, signal: ctrl.signal });
+    const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+    let text = '';
+    const big = 'z'.repeat(1000);
+    for (let i = 0; i < 50; i++) {
+      bus.emit('memory.changed', memory(`m-${big}-${i}`));
+      const { value } = await reader.read();
+      text += value ?? '';
+    }
+    ctrl.abort();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += value;
+    }
+    expect(parse(text)).toHaveLength(50);
   });
 });
 

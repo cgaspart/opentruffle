@@ -7,6 +7,12 @@ export const SESSION_COOKIE = 'ot_session';
 export const SESSION_TTL_MS = 30 * 24 * 3600_000;
 /** `devices.last_seen_at` / `sessions.last_seen_at` are written at most this often per session. */
 const TOUCH_EVERY_MS = 60_000;
+/**
+ * Actions that mint account-recovery credentials (recovery codes, a new passkey) need a session
+ * signed in this recently: a stolen or unlocked device holding an old cookie cannot use them to
+ * take the account over. The PWA re-authenticates (passphrase or passkey) to get a fresh session.
+ */
+export const RECENT_SIGN_IN_MS = 10 * 60_000;
 
 export interface DeviceRow {
   id: string;
@@ -37,6 +43,8 @@ export interface ResolvedSession {
   id: string;
   deviceId: string;
   expiresAt: number;
+  /** When the owner signed in (passphrase, passkey or recovery code); never slides. */
+  createdAt: number;
   /** Set when the session was extended and the cookie must be re-issued. */
   refreshed: boolean;
 }
@@ -101,8 +109,8 @@ export class SessionStore {
     if (!token || token.length > 200) return null;
     const id = hashToken(token);
     const row = this.db
-      .prepare<{ id: string; device_id: string | null; expires_at: number }>(
-        'SELECT id, device_id, expires_at FROM sessions WHERE id = ?',
+      .prepare<{ id: string; device_id: string | null; expires_at: number; created_at: number }>(
+        'SELECT id, device_id, expires_at, created_at FROM sessions WHERE id = ?',
       )
       .get(id);
     const now = this.clock.now();
@@ -124,7 +132,7 @@ export class SessionStore {
       this.db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(now, id);
       this.db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?').run(now, row.device_id);
     }
-    return { id, deviceId: row.device_id, expiresAt, refreshed };
+    return { id, deviceId: row.device_id, expiresAt, createdAt: row.created_at, refreshed };
   }
 
   revoke(token: string): void {

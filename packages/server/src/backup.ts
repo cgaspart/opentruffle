@@ -12,6 +12,7 @@ import {
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress, constants as zc } from 'node:zlib';
+import { openDb } from '@opentruffle/db';
 import {
   type BackupResult,
   type Clock,
@@ -20,7 +21,7 @@ import {
   type Logger,
   type SqlDb,
 } from '@opentruffle/shared';
-import { filesUnder, writeTarZst } from './tar.js';
+import { filesUnder, partialPath, writeTarZst } from './tar.js';
 
 /** Backups kept per kind (§6.4: keep 7). */
 export const BACKUP_KEEP = 7;
@@ -47,6 +48,46 @@ function snapshot(db: SqlDb, path: string) {
   db.exec(`VACUUM INTO '${path.replaceAll("'", "''")}'`);
 }
 
+const tableExists = (db: SqlDb, name: string) =>
+  db.prepare<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
+    ?.n === 1;
+
+/**
+ * Credential material removed from a data export's database copy. Exports are meant to leave the
+ * box, so they carry no way to sign in or to impersonate it: the passphrase hash (crackable
+ * offline), API-key and recovery-code hashes, passkeys and the WebAuthn user handle, sign-in
+ * sessions, Web Push subscriptions (endpoint + keys are enough to push to the owner's phones),
+ * app connection tokens, pending OAuth exchanges and the dev-mode VAPID keys.
+ */
+const EXPORT_SCRUB: { table: string; sql: string }[] = [
+  { table: 'credentials', sql: 'DELETE FROM credentials' },
+  { table: 'sessions', sql: 'DELETE FROM sessions' },
+  { table: 'devices', sql: 'UPDATE devices SET push_endpoint = NULL, push_p256dh = NULL, push_auth = NULL' },
+  { table: 'server_state', sql: "DELETE FROM server_state WHERE key LIKE 'webauthn.%'" },
+  { table: 'app_connection_state', sql: 'UPDATE app_connection_state SET token_hash = NULL' },
+  { table: 'app_oauth_pending', sql: 'DELETE FROM app_oauth_pending' },
+  { table: 'notify_keys', sql: 'DELETE FROM notify_keys' },
+];
+
+/**
+ * Strip credentials from a database snapshot, then VACUUM so the deleted rows leave no trace in
+ * free pages, and leave it as a self-contained rollback-journal file.
+ */
+export function scrubExportDb(path: string): void {
+  const db = openDb(path);
+  try {
+    db.pragma('secure_delete = ON');
+    db.transaction(() => {
+      for (const s of EXPORT_SCRUB) if (tableExists(db, s.table)) db.exec(s.sql);
+    })();
+    db.exec('VACUUM');
+    db.pragma('journal_mode = DELETE');
+  } finally {
+    db.close();
+  }
+  for (const ext of ['-wal', '-shm']) rmSync(`${path}${ext}`, { force: true });
+}
+
 /** Keep the newest `keep` files in `dir` whose names match `re`. */
 function rotate(dir: string, re: RegExp, keep: number) {
   const files = readdirSync(dir)
@@ -70,9 +111,9 @@ export async function runBackup(d: BackupDeps): Promise<BackupResult> {
   const tmp = join(dir, `.${name}.${randomBytes(4).toString('hex')}.sqlite`);
   const dbOut = join(dir, `${name}.sqlite.zst`);
   const extrasOut = join(dir, `${name}.extras.tar.zst`);
+  const partial = partialPath(dbOut);
   try {
     snapshot(d.db, tmp);
-    const partial = `${dbOut}.partial`;
     await pipeline(
       createReadStream(tmp),
       createZstdCompress({ params: { [zc.ZSTD_c_compressionLevel]: 6 } }),
@@ -81,7 +122,7 @@ export async function runBackup(d: BackupDeps): Promise<BackupResult> {
     renameSync(partial, dbOut);
   } finally {
     rmSync(tmp, { force: true });
-    rmSync(`${dbOut}.partial`, { force: true });
+    rmSync(partial, { force: true });
   }
   await writeTarZst(extrasOut, [
     ...filesUnder(join(d.dataDir, DATA_SUBDIRS.adapters), 'adapters'),
@@ -125,7 +166,8 @@ export const EXPORT_DOWNLOAD_PREFIX = '/system/exports/';
 /**
  * `POST /system/export` (Settings → Privacy): the user's data as one tarball. It holds a database
  * snapshot, attachments, Dream lessons and adapters, self-authored tools and skills. Secrets (the
- * vault), models and app installs are left out.
+ * vault), models and app installs are left out, and the snapshot is scrubbed of credentials
+ * (scrubExportDb).
  */
 export async function runExport(d: BackupDeps & { downloads: ExportDownloads }): Promise<ExportResult> {
   const dir = join(d.dataDir, 'exports');
@@ -135,6 +177,7 @@ export async function runExport(d: BackupDeps & { downloads: ExportDownloads }):
   const tmp = join(dir, `.export-${randomBytes(4).toString('hex')}.sqlite`);
   try {
     snapshot(d.db, tmp);
+    scrubExportDb(tmp);
     const st = statSync(tmp);
     await writeTarZst(out, [
       { name: 'opentruffle-export/db/opentruffle.sqlite', path: tmp, size: st.size, mtime: now },
@@ -146,13 +189,13 @@ export async function runExport(d: BackupDeps & { downloads: ExportDownloads }):
       {
         name: 'opentruffle-export/README.txt',
         data: Buffer.from(
-          'opentruffle data export\n\ndb/opentruffle.sqlite  the SQLite database (conversations, memory, cards, settings)\nblobs/sha256/           attachments by content hash\ndream/, adapters/       Dream lessons, datasets and LoRA adapters\ntools/, skills/         self-authored tools and skills\n\nSecrets (the vault) and model weights are not included.\n',
+          'opentruffle data export\n\ndb/opentruffle.sqlite  the SQLite database (conversations, memory, cards, settings)\nblobs/sha256/           attachments by content hash\ndream/, adapters/       Dream lessons, datasets and LoRA adapters\ntools/, skills/         self-authored tools and skills\n\nSecrets (the vault) and model weights are not included. The database copy has no sign-in\nmaterial: passphrase, API keys, recovery codes, passkeys, sessions, push subscriptions and app\ntokens are removed.\n',
         ),
         mtime: now,
       },
     ]);
   } finally {
-    rmSync(tmp, { force: true });
+    for (const f of [tmp, `${tmp}-wal`, `${tmp}-shm`]) rmSync(f, { force: true });
   }
   rotate(dir, /^opentruffle-export-.*\.tar\.zst$/, EXPORT_KEEP);
   const bytes = statSync(out).size;

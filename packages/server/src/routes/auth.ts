@@ -7,6 +7,7 @@ import {
   deviceNameFromUserAgent,
   PasskeyError,
   type Principal,
+  RECENT_SIGN_IN_MS,
   type RelyingParty,
   sessionCookie,
 } from '../auth/index.js';
@@ -31,6 +32,20 @@ function relyingParty(c: Context): RelyingParty {
 function requireSession(p: Principal): Extract<Principal, { kind: 'session' }> {
   if (p.kind !== 'session') throw new HttpError(403, 'session_required', 'sign in from the app to do this');
   return p;
+}
+
+/**
+ * A session that signed in within RECENT_SIGN_IN_MS. Minting recovery credentials (fresh recovery
+ * codes, a new passkey) with an old cookie would let whoever holds an unlocked device take the
+ * account over (a recovery code resets the passphrase and signs every other device out). The
+ * contract gives these routes no `current` passphrase field, so the PWA signs in again instead.
+ */
+function requireRecentSession(p: Principal, now: number): Extract<Principal, { kind: 'session' }> {
+  const s = requireSession(p);
+  if (now - s.createdAt > RECENT_SIGN_IN_MS) {
+    throw new HttpError(403, 'reauth_required', 'sign in again (passphrase or passkey) to do this');
+  }
+  return s;
 }
 
 /** `/auth/*` (§3.4 Auth and devices; D7: passphrase + passkeys + recovery codes). */
@@ -99,7 +114,7 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
 
   app.post(R['POST /auth/passkey/register/options'].path, async (c) => {
     const body = await readJson(c, R['POST /auth/passkey/register/options'].body);
-    const p = requireSession(c.get('principal'));
+    const p = requireRecentSession(c.get('principal'), d.now());
     const options = await auth.passkeys.registrationOptions(relyingParty(c), {
       deviceId: p.deviceId,
       ...(body.label ? { label: body.label } : {}),
@@ -109,7 +124,7 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
 
   app.post(R['POST /auth/passkey/register/verify'].path, async (c) => {
     const body = await readJson(c, R['POST /auth/passkey/register/verify'].body);
-    const p = requireSession(c.get('principal'));
+    const p = requireRecentSession(c.get('principal'), d.now());
     try {
       const r = await auth.passkeys.verifyRegistration(relyingParty(c), body.response, {
         deviceId: p.deviceId,
@@ -191,6 +206,7 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
   });
 
   app.post(R['POST /auth/recovery-codes'].path, (c) => {
+    requireRecentSession(c.get('principal'), d.now());
     const recovery_codes = auth.recovery.regenerate();
     audit(d.db, { now: d.now }, 'user', 'auth.recovery_codes_regenerated', null);
     return c.json({ recovery_codes });

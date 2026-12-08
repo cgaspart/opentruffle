@@ -45,7 +45,7 @@ import {
   SystemService,
   writeProfileRecord,
 } from './system.js';
-import { Updates, type UpdatesDeps } from './updates.js';
+import { Updates, type UpdatesDeps, updateCheckSeed } from './updates.js';
 
 /** Directory of this package's migrations (range 0700–0799). */
 export const SERVER_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
@@ -84,6 +84,17 @@ export function readVersion(): string {
   } catch {
     return '0.0.0';
   }
+}
+
+/** Callers that arrive while `fn` runs share its promise; the next call after it settles starts anew. */
+export function singleFlight<T>(fn: () => Promise<T>): () => Promise<T> {
+  let inflight: Promise<T> | null = null;
+  return () => {
+    inflight ??= fn().finally(() => {
+      inflight = null;
+    });
+    return inflight;
+  };
 }
 
 /** Seams for tests and dev; production leaves them unset. */
@@ -191,7 +202,14 @@ export function createCore(o: CoreOptions): Core {
   const bus = createEventBus({ db, clock, log: log.child({ mod: 'bus' }) });
   const tracked = trackedJobs(createJobQueue({ db, clock, log: log.child({ mod: 'jobs' }) }));
   const jobs = tracked.jobs;
-  const settings = createSettings({ db, clock, log, seed: settingsSeedFromConfig(config) });
+  // `[updates] check` seeds the setting at first boot only (insert-if-absent): from then on
+  // Settings → System is the authority, and the toml cannot override the owner's choice.
+  const settings = createSettings({
+    db,
+    clock,
+    log,
+    seed: { ...settingsSeedFromConfig(config), ...updateCheckSeed(config) },
+  });
   const state = createServerState(db, clock);
   const kernel: KernelDeps = { db, bus, jobs, clock, log, settings, config };
   for (const sub of [DATA_SUBDIRS.blobs, DATA_SUBDIRS.models, 'run'])
@@ -410,8 +428,10 @@ export function createCore(o: CoreOptions): Core {
   });
   const downloads = new ExportDownloads(clock);
   const backupDeps = { db, dataDir, clock, log: log.child({ mod: 'backup' }) };
-  const backup = () => runBackup(backupDeps);
-  const exportData = () => runExport({ ...backupDeps, downloads });
+  // One run of each at a time: the nightly job, "Back up now" and a double click share the run in
+  // flight instead of writing the same day's files concurrently.
+  const backup = singleFlight(() => runBackup(backupDeps));
+  const exportData = singleFlight(() => runExport({ ...backupDeps, downloads }));
   registerSystemJobs({ jobs, backup, updates, airgap: () => settings.get('airgap') });
 
   const missing = missingJobHandlers(tracked.registered());

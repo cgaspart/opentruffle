@@ -7,6 +7,7 @@ import {
   type AirgapVerify,
   type Clock,
   type DreamApi,
+  type DreamRunStatus,
   type EngineProfile,
   type EngineStatus,
   type Logger,
@@ -131,6 +132,13 @@ export interface SystemDeps {
   /** `tailscale serve` target (default the core port on loopback). */
   serveTarget?: string;
 }
+
+/** Dream night states during which the night owns the inference engines. */
+const DREAM_OWNS_ENGINES: ReadonlySet<DreamRunStatus> = new Set<DreamRunStatus>([
+  'generating',
+  'training',
+  'evaluating',
+]);
 
 /**
  * System operations behind §3.4 System: status, engine profile, air-gap, remote access, logs,
@@ -273,6 +281,17 @@ export class SystemService {
   setProfile(profile: EngineProfile): { started: boolean; done: Promise<void> } {
     if (this.profileSwitch) throw new SystemError(409, 'profile_switch_running', 'a profile switch is already running');
     if (profile === this.d.supervisor.profile()) return { started: false, done: Promise.resolve() };
+    // A night in progress owns the engines (§4.7.1: it stops them for training, then restarts core
+    // with the new adapter for the evals): starting another profile's units next to the ROCm
+    // trainer breaks the memory budget (§2.6), and the night would restore the wrong profile.
+    const night = this.d.dream()?.status().current;
+    if (night && DREAM_OWNS_ENGINES.has(night.status)) {
+      throw new SystemError(
+        409,
+        'dreaming',
+        `a Dream is ${night.status}; wake it (POST /dreams/wake) or wait for it to finish before switching profile`,
+      );
+    }
     this.pendingProfile = profile;
     this.lastProfileError = null;
     const done = this.d.supervisor

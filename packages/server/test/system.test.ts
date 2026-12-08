@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { migrate, openDb } from '@opentruffle/db';
 import { createFakeClock, createMemoryLogger, createSettings } from '@opentruffle/kernel';
-import { OtConfig, type SettingsRepo } from '@opentruffle/shared';
+import { type DreamRunStatus, type DreamStatus, OtConfig, type SettingsRepo } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { migrationSources } from '../src/core.js';
 import { airgapMarker, readProfileRecord, SystemError, SystemService, writeProfileRecord } from '../src/system.js';
@@ -15,6 +15,7 @@ describe('SystemService', () => {
   let settings: SettingsRepo;
   let supervisor: ReturnType<typeof fakeSupervisor>;
   let connects: string[];
+  let night: DreamRunStatus | null;
 
   const service = (o: { systemd: boolean; statusFile?: string; recentLogs?: (n: number) => string[] }) => {
     const clock = createFakeClock();
@@ -29,7 +30,10 @@ describe('SystemService', () => {
       log: createMemoryLogger('error').log,
       run,
       supervisor,
-      dream: () => undefined,
+      dream: () => ({
+        status: () =>
+          ({ current: night ? ({ id: 'd1', status: night } as DreamStatus['current']) : null }) as DreamStatus,
+      }),
       version: '1.2.3',
       startedAt: clock.now(),
       systemd: o.systemd,
@@ -47,6 +51,7 @@ describe('SystemService', () => {
     run = fakeRunner();
     supervisor = fakeSupervisor('standard');
     connects = [];
+    night = null;
   });
 
   afterEach(() => {
@@ -191,6 +196,19 @@ describe('SystemService', () => {
       expect(supervisor.applied).toEqual(['turbo']);
       expect(sys.profile()).toBe('turbo');
       expect(sys.profileError()).toBeNull();
+    });
+
+    it('refuses to switch while a Dream owns the engines', async () => {
+      const sys = service({ systemd: false });
+      for (const status of ['generating', 'training', 'evaluating'] as const) {
+        night = status;
+        expect(() => sys.setProfile('turbo')).toThrow(expect.objectContaining({ status: 409, code: 'dreaming' }));
+      }
+      expect(supervisor.applied).toEqual([]);
+      expect(sys.profile()).toBe('standard');
+      night = 'awaiting_review';
+      await sys.setProfile('turbo').done;
+      expect(supervisor.applied).toEqual(['turbo']);
     });
 
     it('keeps the profile record on disk', () => {

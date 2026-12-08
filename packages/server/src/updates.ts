@@ -28,6 +28,13 @@ export function compareVersions(a: string, b: string): number {
   return x.pre.localeCompare(y.pre, 'en', { numeric: true });
 }
 
+/** Settings seed for first boot: `[updates] check = true` in the toml opts in (core.ts). */
+export const updateCheckSeed = (c: Pick<OtConfig, 'updates'>): { update_check?: true } =>
+  c.updates.check ? { update_check: true } : {};
+
+/** server_state key: the `<version>:<downloaded>` the owner was last told about. */
+const ANNOUNCED_KEY = 'updates.announced';
+
 /** The asset name of a release tarball (deploy/lib/release.sh ot_release_asset_name). */
 export const releaseAssetName = (v: string) => `opentruffle-${v}-linux-x64.tar.zst`;
 
@@ -79,8 +86,12 @@ export class Updates {
     this.dir = join(d.dataDir, 'updates');
   }
 
+  /**
+   * The setting is the authority (opt-in, §6.4); `[updates] check` in the toml only seeds it at
+   * first boot (core.ts).
+   */
   enabled(): boolean {
-    return (this.d.settings.get('update_check') || this.d.config.updates.check) && !this.d.settings.get('airgap');
+    return this.d.settings.get('update_check') && !this.d.settings.get('airgap');
   }
 
   private stored(): Stored {
@@ -144,7 +155,6 @@ export class Updates {
     const now = this.d.clock.now();
     const tag = rel?.tag_name?.replace(/^v/, '') ?? null;
     const latest = tag && VERSION_RE.test(tag) ? tag : null;
-    const before = this.stored();
     this.d.state.set('updates', {
       latest,
       notes: rel?.body ? rel.body.slice(0, MAX_NOTES) : null,
@@ -159,18 +169,23 @@ export class Updates {
       const sig = rel.assets?.find((a) => a.name === `${releaseAssetName(latest)}.minisig`);
       if (!asset || !sig) {
         this.d.log.warn('release has no linux-x64 tarball and signature', { version: latest });
-        return info;
+      } else {
+        const vdir = join(this.dir, latest);
+        mkdirSync(vdir, { recursive: true, mode: 0o755 });
+        // A failed download throws before anything is announced: the next check retries it and
+        // announces then.
+        await this.download(sig.browser_download_url, join(vdir, `${releaseAssetName(latest)}.minisig`));
+        await this.download(asset.browser_download_url, join(vdir, releaseAssetName(latest)));
+        writeFileSync(join(this.dir, 'staged.tmp'), `${latest}\n`, { mode: 0o644 });
+        renameSync(join(this.dir, 'staged.tmp'), join(this.dir, 'staged'));
+        this.d.log.info('update downloaded and staged', { version: latest });
       }
-      const vdir = join(this.dir, latest);
-      mkdirSync(vdir, { recursive: true, mode: 0o755 });
-      await this.download(sig.browser_download_url, join(vdir, `${releaseAssetName(latest)}.minisig`));
-      await this.download(asset.browser_download_url, join(vdir, releaseAssetName(latest)));
-      writeFileSync(join(this.dir, 'staged.tmp'), `${latest}\n`, { mode: 0o644 });
-      renameSync(join(this.dir, 'staged.tmp'), join(this.dir, 'staged'));
-      this.d.log.info('update downloaded and staged', { version: latest });
     }
     const after = this.info();
-    if (before.latest !== latest) {
+    // Announce each (version, downloaded) state once, whatever happened on earlier checks.
+    const key = `${latest}:${after.downloaded}`;
+    if (this.d.state.get<string>(ANNOUNCED_KEY) !== key) {
+      this.d.state.set(ANNOUNCED_KEY, key);
       this.announce(after).catch((err) => this.d.log.warn('update announcement failed', { err }));
     }
     return after;
