@@ -1,7 +1,7 @@
 import type { App, AppManifestParsed, InstallRequest } from '@opentruffle/shared';
 import { API_PREFIX } from '@opentruffle/shared';
 import type { Ctx } from '../context.js';
-import { ApiCallError, CliError, EXIT, UsageError } from '../exit.js';
+import { ApiCallError, CliError, ConnectError, EXIT, UsageError } from '../exit.js';
 import { type ApiClient, apiError } from '../http/client.js';
 
 /**
@@ -138,4 +138,49 @@ export async function confirmReplace(ctx: Ctx, app: App, yes: boolean): Promise<
   );
   if (answer === null) throw new UsageError('--replace removes the installed app: confirm with --yes');
   return /^y(es)?$/i.test(answer.trim());
+}
+
+/**
+ * Which installed app a non-local install source names, for `--replace` (undefined: it cannot
+ * be told, which a replace treats as "not installed yet"). A replace never needs the update
+ * route, so a box without it, or a source the route will not redeploy (a remote MCP server, a
+ * catalog preset without an image), falls back to a lookup that does not use it.
+ */
+export async function identifyApp(
+  client: ApiClient,
+  body: { source: string; kind?: InstallRequest['kind'] },
+): Promise<string | undefined> {
+  const { detectSourceKind, remoteBundleId } = await appsPkg();
+  const kind = body.kind ?? detectSourceKind(body.source, new Set());
+  // A remote MCP server's bundle id is derived from its URL (the update route refuses these).
+  if (kind === 'remote_mcp') {
+    try {
+      return remoteBundleId(body.source);
+    } catch {
+      return undefined;
+    }
+  }
+  try {
+    return (await postUpdate(client, { source: body.source, ...(body.kind ? { kind: body.kind } : {}), dry_run: true }))
+      .app_id;
+  } catch (err) {
+    // 400: the route will not redeploy this source; 404: unknown source or app not installed;
+    // 501: redeploys are off on this box; a plain CliError: the box predates the route.
+    const cannotTell =
+      err instanceof ApiCallError
+        ? [400, 404, 501].includes(err.status)
+        : err instanceof CliError && !(err instanceof ConnectError);
+    if (!cannotTell) throw err;
+  }
+  if (kind === 'catalog' || kind === 'builtin') {
+    // A catalog source is the entry's bundle id.
+    try {
+      const { apps } = await client.call('GET /apps/catalog', { query: { q: body.source } });
+      return apps.find((e) => e.bundle_id === body.source)?.bundle_id ?? body.source;
+    } catch (err) {
+      if (!(err instanceof CliError) || err instanceof ConnectError) throw err;
+      return body.source;
+    }
+  }
+  return undefined;
 }

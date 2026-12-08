@@ -302,24 +302,71 @@ export function selectAgents(
 export interface ExampleResult {
   name: string;
   path: string;
-  action: 'copied' | 'replaced' | 'unchanged' | 'skipped';
+  action: 'copied' | 'updated' | 'replaced' | 'unchanged' | 'skipped';
   reason?: string;
 }
 
+/** Written into the examples folder: what `ot load examples` wrote (path → sha256), to tell its files from edits. */
+export const EXAMPLES_STAMP = '.opentruffle-examples.json';
+
+/** Folders a copy keeps (and never compares): virtualenvs, caches, the app's local data. */
 const EXAMPLE_SKIP = new Set(['__pycache__', '.venv', 'data', '.pytest_cache', '.ruff_cache', 'node_modules']);
 const copyFilter = (src: string) => !EXAMPLE_SKIP.has(basename(src)) && !src.endsWith('.pyc');
+const exampleFile = (rel: string) => rel.split('/').every((s) => !EXAMPLE_SKIP.has(s)) && !rel.endsWith('.pyc');
 
-function sameTree(a: string, b: string): boolean {
+/** An example's own files (relative path → sha256), without what running it leaves behind. */
+function exampleHashes(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rel of walkFiles(dir).filter(exampleFile)) out[rel] = sha256(readFileSync(join(dir, rel)));
+  return out;
+}
+
+interface ExamplesStamp {
+  version: string;
+  installed_at: string;
+  /** Path under the examples folder → sha256 of what ot wrote there. */
+  files: Record<string, string>;
+}
+
+function readExamplesStamp(dest: string): ExamplesStamp {
   try {
-    const fa = walkFiles(a).filter((p) => p.split('/').every((s) => !EXAMPLE_SKIP.has(s)) && !p.endsWith('.pyc'));
-    const fb = walkFiles(b);
-    return (
-      fa.length === fb.length &&
-      fa.every((p, i) => p === fb[i] && readFileSync(join(a, p)).equals(readFileSync(join(b, p))))
-    );
+    const s = JSON.parse(readFileSync(join(dest, EXAMPLES_STAMP), 'utf8')) as ExamplesStamp;
+    if (s && typeof s.files === 'object' && s.files) return s;
   } catch {
-    return false;
+    // none yet, or unreadable: nothing is known to be ours
   }
+  return { version: '', installed_at: '', files: {} };
+}
+
+/** The stamp's entries under `prefix/`, relative to it. */
+const stampedUnder = (files: Record<string, string>, prefix: string) => {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(files)) if (k.startsWith(`${prefix}/`)) out[k.slice(prefix.length + 1)] = v;
+  return out;
+};
+
+/**
+ * Remove an example's own files (not the folders in EXAMPLE_SKIP), then prune the folders that
+ * are left empty, so a fresh copy can go in while the virtualenv and data stay.
+ */
+function clearExample(path: string): void {
+  if (!lstatSync(path).isDirectory()) {
+    rmSync(path, { force: true });
+    return;
+  }
+  const prune = (dir: string): boolean => {
+    let empty = true;
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory() && !e.isSymbolicLink()) {
+        if (EXAMPLE_SKIP.has(e.name) || !prune(p)) empty = false;
+        else rmSync(p, { recursive: true, force: true });
+      } else if (e.name.endsWith('.pyc')) empty = false;
+      else rmSync(p, { force: true });
+    }
+    return empty;
+  };
+  prune(path);
 }
 
 function examplesReadme(names: string[], version: string): string {
@@ -342,11 +389,16 @@ ot apps deploy ${names[0] ?? 'app-python'} --update             # push a new ver
 `;
 }
 
+/**
+ * Copy the example apps (and a README plus the SDK docs) into `dest`. A copy ot wrote and
+ * nobody changed since is updated to the current templates; one with edits is left alone
+ * unless `force`. Virtualenvs, caches and data/ folders inside a copy are always kept.
+ */
 export function copyExamples(
   assets: AgentAssets,
   dest: string,
-  o: { force: boolean; dryRun: boolean; version: string },
-): ExampleResult[] {
+  o: { force: boolean; dryRun: boolean; version: string; now?: number },
+): { examples: ExampleResult[]; files: ExampleResult[] } {
   if (!assets.templatesDir) {
     throw new CliError('cannot find the example apps (templates/); set OT_TEMPLATES_DIR to the templates folder');
   }
@@ -356,18 +408,32 @@ export function copyExamples(
     .sort();
   if (!names.length) throw new CliError(`no example apps in ${assets.templatesDir}`);
   if (existsSync(dest) && !statSync(dest).isDirectory()) throw new CliError(`${dest} exists and is not a folder`);
-  const results: ExampleResult[] = [];
+  const stamp = readExamplesStamp(dest);
+  const written: Record<string, string> = {};
+  const record = (prefix: string, hashes: Record<string, string>) => {
+    for (const [k, v] of Object.entries(hashes)) written[`${prefix}/${k}`] = v;
+  };
+
+  const examples: ExampleResult[] = [];
   for (const name of names) {
     const src = join(assets.templatesDir, name);
     const path = join(dest, name);
+    const want = exampleHashes(src);
     let action: ExampleResult['action'] = 'copied';
     if (existsSync(path)) {
-      if (sameTree(src, path)) {
-        results.push({ name, path, action: 'unchanged' });
+      const have = lstatSync(path).isDirectory() ? exampleHashes(path) : null;
+      const ours = stampedUnder(stamp.files, name);
+      if (have && sameHashes(have, want)) {
+        record(name, want);
+        examples.push({ name, path, action: 'unchanged' });
         continue;
       }
-      if (!o.force) {
-        results.push({
+      if (have && Object.keys(ours).length && sameHashes(have, ours)) action = 'updated';
+      else if (o.force) action = 'replaced';
+      else {
+        // Keep what is known about it, so a later run can still tell the user's edits apart.
+        record(name, ours);
+        examples.push({
           name,
           path,
           action: 'skipped',
@@ -375,24 +441,65 @@ export function copyExamples(
         });
         continue;
       }
-      action = 'replaced';
     }
     if (!o.dryRun) {
-      rmSync(path, { recursive: true, force: true });
+      if (existsSync(path)) clearExample(path);
       mkdirSync(dest, { recursive: true });
       cpSync(src, path, { recursive: true, filter: copyFilter });
     }
-    results.push({ name, path, action });
+    record(name, want);
+    examples.push({ name, path, action });
   }
-  if (!o.dryRun) {
-    mkdirSync(join(dest, 'docs'), { recursive: true });
-    writeFileSync(join(dest, 'README.md'), examplesReadme(names, o.version));
-    for (const doc of ['app-sdk.md', 'llms.txt']) {
-      const src = join(assets.docsDir, doc);
-      if (existsSync(src)) cpSync(src, join(dest, 'docs', doc));
+
+  // The README and docs next to the examples follow the same rule as the examples themselves.
+  const extra = new Map<string, Buffer>([['README.md', Buffer.from(examplesReadme(names, o.version))]]);
+  for (const doc of ['app-sdk.md', 'llms.txt']) {
+    const src = join(assets.docsDir, doc);
+    if (existsSync(src)) extra.set(`docs/${doc}`, readFileSync(src));
+  }
+  const files: ExampleResult[] = [];
+  for (const [rel, data] of extra) {
+    const path = join(dest, rel);
+    const want = sha256(data);
+    let action: ExampleResult['action'] = 'copied';
+    if (existsSync(path)) {
+      const have = lstatSync(path).isFile() ? sha256(readFileSync(path)) : null;
+      if (have === want) {
+        written[rel] = want;
+        files.push({ name: rel, path, action: 'unchanged' });
+        continue;
+      }
+      if (have !== null && stamp.files[rel] === have) action = 'updated';
+      else if (o.force) action = 'replaced';
+      else {
+        if (stamp.files[rel]) written[rel] = stamp.files[rel];
+        files.push({
+          name: rel,
+          path,
+          action: 'skipped',
+          reason: 'changed since ot wrote it (pass --force to replace it)',
+        });
+        continue;
+      }
     }
+    if (!o.dryRun) {
+      rmSync(path, { recursive: true, force: true });
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, data);
+    }
+    written[rel] = want;
+    files.push({ name: rel, path, action });
   }
-  return results;
+
+  if (!o.dryRun) {
+    const next: ExamplesStamp = {
+      version: o.version,
+      installed_at: new Date(o.now ?? Date.now()).toISOString(),
+      files: written,
+    };
+    writeFileSync(join(dest, EXAMPLES_STAMP), `${JSON.stringify(next, null, 2)}\n`);
+  }
+  return { examples, files };
 }
 
 // ---------------------------------------------------------------------------
@@ -456,16 +563,24 @@ function runSkills(ctx: Ctx, a: Args, assets: AgentAssets): SkillResult[] {
   return results;
 }
 
-function report(ctx: Ctx, a: Args, plan: LoadPlan, skills: SkillResult[], examples: ExampleResult[], dest: string) {
+function report(
+  ctx: Ctx,
+  a: Args,
+  plan: LoadPlan,
+  skills: SkillResult[],
+  ex: { examples: ExampleResult[]; files: ExampleResult[] },
+  dest: string,
+) {
   const dryRun = bool(a, 'dry-run');
-  const skipped = [...skills, ...examples].filter((r) => r.action === 'skipped');
+  const { examples, files } = ex;
+  const skipped = [...skills, ...examples, ...files].filter((r) => r.action === 'skipped');
   const ok = skipped.length === 0;
   if (ctx.json) {
     ctx.printJson({
       ok,
       dry_run: dryRun,
       ...(plan.skills ? { skills } : {}),
-      ...(plan.examples ? { examples, examples_dir: dest } : {}),
+      ...(plan.examples ? { examples, example_files: files, examples_dir: dest } : {}),
     });
     return ok ? EXIT.ok : EXIT.error;
   }
@@ -482,6 +597,9 @@ function report(ctx: Ctx, a: Args, plan: LoadPlan, skills: SkillResult[], exampl
   if (plan.examples) {
     ctx.out(`Examples (${tilde(ctx, dest)}):`);
     for (const r of examples) ctx.out(`  ${r.name.padEnd(20)} ${verb(r.action)}${r.reason ? `: ${r.reason}` : ''}`);
+    for (const r of files.filter((f) => f.action !== 'unchanged')) {
+      ctx.out(`  ${r.name.padEnd(20)} ${verb(r.action)}${r.reason ? `: ${r.reason}` : ''}`);
+    }
   }
   if (!dryRun && plan.skills && skills.some((r) => r.action !== 'skipped')) {
     ctx.out('');
@@ -528,8 +646,13 @@ function loadRunner(plan: LoadPlan): Command['run'] {
     const dest = resolve(ctx.deps.cwd, str(a, 'dest') ?? 'opentruffle-examples');
     const skills = plan.skills ? runSkills(ctx, a, assets) : [];
     const examples = plan.examples
-      ? copyExamples(assets, dest, { force: bool(a, 'force'), dryRun: bool(a, 'dry-run'), version: ctx.deps.version })
-      : [];
+      ? copyExamples(assets, dest, {
+          force: bool(a, 'force'),
+          dryRun: bool(a, 'dry-run'),
+          version: ctx.deps.version,
+          now: ctx.deps.now(),
+        })
+      : { examples: [], files: [] };
     return report(ctx, a, plan, skills, examples, dest);
   };
 }
@@ -540,7 +663,8 @@ export const loadCommand: Command = {
   description: `Skills are SKILL.md folders (opentruffle-convo, -apps, -ops, -api) that teach a coding agent
 to drive the box with \`ot\`; they go to ~/.claude/skills (Claude Code) and ~/.codex/skills
 (Codex). Running it again updates them; a skill you edited is kept unless you pass --force.
-Examples are complete apps to start from, copied into ./opentruffle-examples.
+Examples are complete apps to start from, copied into ./opentruffle-examples; running it again
+updates the copies you did not change (their .venv, caches and data/ are always kept).
 
 Examples:
   ot load all

@@ -112,11 +112,22 @@ export function fakeScheduler(clock: { now(): number }, db?: Db): FakeScheduler 
         action: c.action,
         owner: c.owner ?? 'user',
         app_id: c.app_id ?? null,
+        enabled: c.enabled ?? true,
       } as Schedule);
       schedules.set(s.id, s);
       db?.prepare(
-        'INSERT INTO schedules(id, owner, app_id, name, kind, spec, action, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)',
-      ).run(s.id, s.owner, s.app_id, s.name, s.kind, JSON.stringify(s.spec), JSON.stringify(s.action), s.created_at);
+        'INSERT INTO schedules(id, owner, app_id, name, kind, spec, action, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        s.id,
+        s.owner,
+        s.app_id,
+        s.name,
+        s.kind,
+        JSON.stringify(s.spec),
+        JSON.stringify(s.action),
+        s.enabled ? 1 : 0,
+        s.created_at,
+      );
       return s;
     },
     remove(id) {

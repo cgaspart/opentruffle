@@ -102,8 +102,11 @@ ot apps deploy . --replace --yes               # uninstall (data kept), then ins
   schedules and data. It prints `{ok, app_id, from_version, to_version, changes, blockers,
   connections, tools}`. It takes no `--answer`, `--file` or `--label` (exit 2).
 - It is refused (exit 1, `error.details.blockers`) when the new version cannot be applied
-  without asking the user again: a new required install step, a switch to or from a remote MCP
-  server, or `connections: single` while several accounts are connected. Use `--replace` then.
+  without asking the user again: a new required install step; a changed one the connections
+  cannot reuse (an OAuth step asking for more scopes or another server, a bash step that runs
+  something else, a text step whose new validator rejects a stored answer or that became
+  required); a switch to or from a remote MCP server; or `connections: single` while several
+  accounts are connected. Use `--replace` then.
 - `--replace` uninstalls the installed app (its connections and sign-ins go; what it learned
   stays) and installs the new version, asking every install step again. It needs `--yes`
   without a terminal. Only use it when the user agreed to reconnect their accounts.

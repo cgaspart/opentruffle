@@ -158,6 +158,11 @@ describe('ot load examples', () => {
       ok: true,
       dry_run: false,
       examples: [{ name: 'app-python', path: join(dest, 'app-python'), action: 'copied' }],
+      example_files: [
+        { name: 'README.md', path: join(dest, 'README.md'), action: 'copied' },
+        { name: 'docs/app-sdk.md', path: join(dest, 'docs', 'app-sdk.md'), action: 'copied' },
+        { name: 'docs/llms.txt', path: join(dest, 'docs', 'llms.txt'), action: 'copied' },
+      ],
       examples_dir: dest,
     });
     expect(existsSync(join(dest, 'app-python', 'opentruffle.app.yaml'))).toBe(true);
@@ -176,6 +181,72 @@ describe('ot load examples', () => {
     r = await ot(t, 'load', 'examples', '--force', '--dest', dest);
     expect(r.code).toBe(EXIT.ok);
     expect(readFileSync(join(dest, 'app-python', 'README.md'), 'utf8')).not.toBe('mine\n');
+  });
+
+  it('ignores what running an example leaves behind, and keeps it on --force', async () => {
+    t = testEnv();
+    expect((await ot(t, 'load', 'examples')).code).toBe(EXIT.ok);
+    const app = join(t.dir, 'opentruffle-examples', 'app-python');
+    // `uv run pytest` and the app itself leave these behind.
+    mkdirSync(join(app, '.venv', 'bin'), { recursive: true });
+    writeFileSync(join(app, '.venv', 'bin', 'python'), 'venv');
+    mkdirSync(join(app, '__pycache__'), { recursive: true });
+    writeFileSync(join(app, '__pycache__', 'app.cpython-314.pyc'), 'pyc');
+    mkdirSync(join(app, 'data'), { recursive: true });
+    writeFileSync(join(app, 'data', 'state.json'), '{}');
+    let r = await ot(t, 'load', 'examples', '--json');
+    expect(r.code).toBe(EXIT.ok);
+    expect(r.json<{ examples: { action: string }[] }>().examples[0]!.action).toBe('unchanged');
+
+    writeFileSync(join(app, 'README.md'), 'mine\n');
+    r = await ot(t, 'load', 'examples', '--force', '--json');
+    expect(r.code).toBe(EXIT.ok);
+    expect(r.json<{ examples: { action: string }[] }>().examples[0]!.action).toBe('replaced');
+    expect(readFileSync(join(app, 'README.md'), 'utf8')).not.toBe('mine\n');
+    expect(readFileSync(join(app, '.venv', 'bin', 'python'), 'utf8')).toBe('venv');
+    expect(readFileSync(join(app, 'data', 'state.json'), 'utf8')).toBe('{}');
+  });
+
+  it('updates untouched copies after an upgrade, and keeps edited ones and an edited README', async () => {
+    t = testEnv();
+    // A release of our own, whose template and docs change between two runs.
+    const release = join(t.dir, 'release');
+    cpSync(DOCS, join(release, 'docs'), { recursive: true });
+    cpSync(join(REPO, 'templates'), join(release, 'templates'), {
+      recursive: true,
+      filter: (p) => !/(^|\/)(\.venv|__pycache__|data|\.pytest_cache)$/.test(p),
+    });
+    const load = (...args: string[]) => ot(t!, 'load', 'examples', '--docs', join(release, 'docs'), ...args);
+    expect((await load()).code).toBe(EXIT.ok);
+    const dest = join(t.dir, 'opentruffle-examples');
+
+    writeFileSync(join(release, 'templates', 'app-python', 'NEW.md'), 'new in this release\n');
+    writeFileSync(join(release, 'docs', 'llms.txt'), 'new llms\n');
+    let r = await load('--json');
+    expect(r.code).toBe(EXIT.ok);
+    const doc = r.json<{ examples: { action: string }[]; example_files: { name: string; action: string }[] }>();
+    expect(doc.examples[0]!.action).toBe('updated');
+    expect(doc.example_files.find((f) => f.name === 'docs/llms.txt')!.action).toBe('updated');
+    expect(readFileSync(join(dest, 'app-python', 'NEW.md'), 'utf8')).toBe('new in this release\n');
+    expect(readFileSync(join(dest, 'docs', 'llms.txt'), 'utf8')).toBe('new llms\n');
+
+    // Edits are kept: the example's and the README's.
+    writeFileSync(join(dest, 'app-python', 'NEW.md'), 'my notes\n');
+    writeFileSync(join(dest, 'README.md'), 'my readme\n');
+    writeFileSync(join(release, 'templates', 'app-python', 'NEW.md'), 'newer\n');
+    r = await load();
+    expect(r.code).toBe(EXIT.error);
+    expect(r.out).toMatch(/app-python\s+skipped: already there and changed/);
+    expect(r.out).toMatch(/README\.md\s+skipped: changed since ot wrote it/);
+    expect(readFileSync(join(dest, 'app-python', 'NEW.md'), 'utf8')).toBe('my notes\n');
+    expect(readFileSync(join(dest, 'README.md'), 'utf8')).toBe('my readme\n');
+    // …and still recognised as edits on the next run.
+    r = await load();
+    expect(r.code).toBe(EXIT.error);
+    r = await load('--force');
+    expect(r.code).toBe(EXIT.ok);
+    expect(readFileSync(join(dest, 'app-python', 'NEW.md'), 'utf8')).toBe('newer\n');
+    expect(readFileSync(join(dest, 'README.md'), 'utf8')).toContain('# opentruffle examples');
   });
 
   it('load all does both', async () => {

@@ -9,6 +9,7 @@ import { packAppDir } from '../tar-pack.js';
 import { checkAppDir, findTemplate, installRequestFor, planSteps, scaffoldApp } from './apps-local.js';
 import {
   confirmReplace,
+  identifyApp,
   installedApp,
   localUpdatePreview,
   postUpdate,
@@ -163,17 +164,8 @@ async function replaceInstalled(
   body: InstallRequest,
   manifest: AppManifestParsed | null | undefined,
 ): Promise<boolean> {
-  let appId = manifest?.bundle_id;
-  if (!appId) {
-    // A git / OCI / catalog source: core reads its manifest to say which app it is.
-    try {
-      appId = (
-        await postUpdate(client, { source: body.source, ...(body.kind ? { kind: body.kind } : {}), dry_run: true })
-      ).app_id;
-    } catch (err) {
-      if (!(err instanceof ApiCallError && err.status === 404)) throw err;
-    }
-  }
+  // A git / OCI / catalog / remote MCP source: work out which app it is without installing it.
+  const appId = manifest?.bundle_id ?? (await identifyApp(client, body));
   const installed = appId ? await installedApp(client, appId) : undefined;
   if (!installed) {
     if (!ctx.json) ctx.err(`${appId ?? 'the app'} is not installed yet; installing it`);
@@ -433,7 +425,8 @@ are still missing) without contacting core; it exits 1 when deploying would fail
 An app that is already installed is redeployed with --update (new code and manifest in place;
 its connections, sign-ins, permissions and data stay) or --replace (uninstall it, keeping
 the data, then install the new version and answer its install steps again). --update is
-refused when the new version adds install steps the connections never answered; use
+refused when the new version adds install steps the connections never answered, or changes
+one they cannot reuse (more OAuth scopes, a different bash setup, a stricter text answer); use
 --replace then. With --update, --dry-run compares the manifests (it asks core which version is
 installed) and lists what would change.
 

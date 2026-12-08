@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createMemoryLogger } from '@opentruffle/kernel';
-import { AppManifest } from '@opentruffle/shared';
+import { AppManifest, JOB_TYPES } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   type AppsModule,
@@ -301,10 +301,118 @@ describe('redeploying an installed app in place', () => {
     const res = await m.installer.update({ source: dir });
     expect(res.applied).toBe(true);
     const runtime = m.repo.runtime('dev.example.notes')!;
-    expect(runtime.image_ref).toMatch(/:0-2-0$/);
+    expect(runtime.image_ref).toMatch(/:0-2-0-[0-9a-f]{8}$/);
     expect(runtime.image_ref).not.toBe(firstTag);
     expect(m.repo.app('dev.example.notes')!.image_digest).toBe(`sha256:${'2'.repeat(64)}`);
     expect(removed).toEqual([firstTag]);
+  });
+
+  it('builds a same-version redeploy under its own tag, so a failed one keeps the old image', async () => {
+    h.cleanup();
+    h = harness({ dev: false });
+    const builds: string[] = [];
+    const removed: string[] = [];
+    const podman = {
+      kind: 'podman',
+      async build(b: { tag: string }) {
+        builds.push(b.tag);
+        return { id: `id-${builds.length}`, digest: `sha256:${String(builds.length).repeat(64)}`, size: 1 };
+      },
+      async removeImage(ref: string) {
+        removed.push(ref);
+      },
+      async removeAppContainers() {},
+    } as unknown as PodmanRunner;
+    writeApp(dir, { build: true, skills: [] });
+    m = apps(h, { podmanRunner: podman });
+    await installed(m, dir);
+    const firstTag = m.repo.runtime('dev.example.notes')!.image_ref!;
+
+    // Same version, new code that fails to install: the old tag still names the old image.
+    writeApp(dir, { build: true, skills: ['skills/missing'] });
+    await expect(m.installer.update({ source: dir })).rejects.toThrow(/skills\/missing is not a folder/);
+    expect(builds).toHaveLength(2);
+    expect(builds[1]).toMatch(/:0-1-0-[0-9a-f]{8}$/);
+    expect(builds[1]).not.toBe(firstTag);
+    expect(m.repo.runtime('dev.example.notes')!.image_ref).toBe(firstTag);
+    expect(m.repo.app('dev.example.notes')!.image_digest).toBe(`sha256:${'1'.repeat(64)}`);
+    expect(removed).toEqual([builds[1]]);
+
+    // Same version again, and it works: the old image goes.
+    writeApp(dir, { build: true, skills: [] });
+    expect((await m.installer.update({ source: dir })).applied).toBe(true);
+    expect(m.repo.runtime('dev.example.notes')!.image_ref).toBe(builds[2]);
+    expect(builds[2]).not.toBe(firstTag);
+    expect(removed).toEqual([builds[1], firstTag]);
+  });
+
+  it('keeps a disabled app schedule disabled and schedules only connections that are ok', async () => {
+    writeApp(dir);
+    m = apps(h, { processRunner: createProcessRunner({ log }) });
+    const off = await installed(m, dir, 'Ada');
+    const pending = await installed(m, dir, 'Bob');
+    // The user turned the first connection's schedule off; the second needs to sign in again.
+    const offSchedule = m.repo.state(off)!.schedule_id!;
+    h.scheduler.schedules.get(offSchedule)!.enabled = false;
+    h.db.prepare('UPDATE schedules SET enabled = 0 WHERE id = ?').run(offSchedule);
+    h.scheduler.remove(m.repo.state(pending)!.schedule_id!);
+    m.repo.patchState(pending, { schedule_id: null });
+    m.repo.setStatus(pending, 'needs_auth');
+    h.db.prepare('DELETE FROM jobs').run();
+
+    writeApp(dir, { version: '0.2.0', schedule: '{ kind: interval, every: 30m }' });
+    expect((await m.installer.update({ source: dir })).applied).toBe(true);
+
+    const next = m.repo.state(off)!.schedule_id!;
+    expect(h.scheduler.schedules.get(next)).toMatchObject({ enabled: false, spec: { kind: 'interval', every: '30m' } });
+    expect(h.db.prepare('SELECT enabled FROM schedules WHERE id = ?').get(next)).toEqual({ enabled: 0 });
+    expect(h.scheduler.schedules.has(offSchedule)).toBe(false);
+    expect(m.repo.state(pending)!.schedule_id).toBeNull();
+    expect(h.db.prepare('SELECT COUNT(*) AS n FROM jobs WHERE type = ?').get(JOB_TYPES.appCycle)).toEqual({ n: 0 });
+  });
+
+  it('stops foreground servers again once the new version is committed', async () => {
+    writeApp(dir);
+    m = apps(h, { processRunner: createProcessRunner({ log }) });
+    const connectionId = await installed(m, dir);
+    const fg = m.runtime.foreground;
+    const restart = fg.restart.bind(fg);
+    const seen: string[] = [];
+    fg.restart = async (id: string) => {
+      seen.push(m!.repo.app('dev.example.notes')!.version);
+      return restart(id);
+    };
+    writeApp(dir, { version: '0.2.0' });
+    await m.installer.update({ source: dir });
+    expect(seen[0]).toBe('0.1.0');
+    expect(seen.at(-1)).toBe('0.2.0');
+    expect(m.repo.connections('dev.example.notes').map((c) => c.id)).toEqual([connectionId]);
+  });
+
+  it('refuses a changed text step whose new check the stored answers fail', async () => {
+    writeApp(dir);
+    m = apps(h, { processRunner: createProcessRunner({ log }) });
+    await installed(m, dir, 'Ada');
+    const withValidator = (re: string) => (yaml: string) =>
+      yaml.replace(
+        '{ type: text, id: name, label: Name }',
+        `{ type: text, id: name, label: Name, validator: "${re}" }`,
+      );
+    const write = (version: string, edit: (y: string) => string) => {
+      writeApp(dir, { version });
+      const f = join(dir, 'opentruffle.app.yaml');
+      writeFileSync(f, edit(readFileSync(f, 'utf8')));
+    };
+    write('0.2.0', withValidator('^[a-z]+$'));
+    const dry = await m.installer.update({ source: dir, dry_run: true });
+    expect(dry.blockers).toEqual([
+      'install step "name" (text) checks its answer differently now, and a stored answer does not pass',
+    ]);
+    await expect(m.installer.update({ source: dir })).rejects.toMatchObject({ code: 'conflict' });
+    expect(m.repo.app('dev.example.notes')!.version).toBe('0.1.0');
+
+    write('0.2.1', withValidator('^[A-Z][a-z]+$'));
+    expect(await m.installer.update({ source: dir })).toMatchObject({ applied: true, blockers: [] });
   });
 
   it('serves POST /apps/update and GET /apps/:id/update', async () => {
@@ -391,6 +499,48 @@ describe('redeploy rules', () => {
         3,
       ),
     ).toEqual(['new install step "oauth" (oauth) needs input the installed connections do not have']);
+  });
+
+  it('blocks changed steps the stored sign-ins, answers or setup cannot satisfy', () => {
+    const oauth = (scopes: string[], token_url = 'https://t') => ({
+      type: 'oauth',
+      provider: { authorize_url: 'https://a', token_url, scopes },
+    });
+    const steps = (...s: unknown[]) => manifest({ install_steps: s });
+    // More scopes, or another server: sign in again. Fewer scopes: fine.
+    expect(updateBlockers(steps(oauth(['read'])), steps(oauth(['read', 'write'])), 1)).toEqual([
+      'install step "oauth" (oauth) now asks for more scopes (write): sign in again',
+    ]);
+    expect(updateBlockers(steps(oauth(['read'])), steps(oauth(['read'], 'https://other')), 1)).toEqual([
+      'install step "oauth" (oauth) signs in somewhere else now: sign in again',
+    ]);
+    expect(updateBlockers(steps(oauth(['read', 'write'])), steps(oauth(['read'])), 1)).toEqual([]);
+    const device = (scopes: string[]) => ({
+      type: 'device_code',
+      provider: { device_authorization_url: 'https://d', token_url: 'https://t', client_id: 'c', scopes },
+    });
+    expect(updateBlockers(steps(device([])), steps(device(['offline'])), 1)).toHaveLength(1);
+    // A setup script that changed would not run again; a new timeout alone is fine.
+    expect(updateBlockers(steps({ type: 'bash', run: 'echo 1' }), steps({ type: 'bash', run: 'echo 2' }), 1)).toEqual([
+      'install step "bash" (bash) changed what it runs, and it would not run again for the installed app',
+    ]);
+    expect(
+      updateBlockers(steps({ type: 'bash', run: 'echo 1' }), steps({ type: 'bash', run: 'echo 1', timeout_s: 9 }), 1),
+    ).toEqual([]);
+    // A text step that became required, checked against the stored answers.
+    const text = (o: Record<string, unknown> = {}) => ({ type: 'text', id: 'city', label: 'City', ...o });
+    const prev = steps(text({ optional: true }));
+    expect(updateBlockers(prev, steps(text()), 2, [{ city: 'Oslo' }, {}])).toEqual([
+      'install step "city" (text) is required now, but a connection has no answer',
+    ]);
+    expect(updateBlockers(prev, steps(text()), 2, [{ city: 'Oslo' }, { city: 'Rome' }])).toEqual([]);
+    expect(updateBlockers(steps(text()), steps(text({ validator: '^\\d+$' })), 1, [{ city: 'Oslo' }])).toHaveLength(1);
+    // Without the stored answers (a preview elsewhere), text checks are left to core.
+    expect(updateBlockers(prev, steps(text({ validator: '^\\d+$' })), 1)).toEqual([]);
+    // Labels and help text are not blockers.
+    expect(updateBlockers(steps(text()), steps(text({ label: 'Town', help: 'where' })), 1, [{ city: 'Oslo' }])).toEqual(
+      [],
+    );
   });
 
   it('never redeploys built-in apps or remote MCP servers', () => {

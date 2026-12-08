@@ -395,12 +395,17 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
   const processAllowed = (origin: 'local' | 'git' | 'upload') =>
     rt.deps.config.dev || (origin === 'local' && !rt.runners.podman);
 
-  /** Local/git checkout: build or pull with Podman when possible, else run as processes. */
+  /**
+   * Local/git checkout: build or pull with Podman when possible, else run as processes.
+   * `rebuild`: a redeploy, whose image gets a tag of its own (`<version>-<random>`) so the
+   * installed image keeps its tag (and its code) until the new one is in place.
+   */
   const fromDirectory = async (
     dir: string,
     sourceRef: string,
     origin: 'local' | 'git' | 'upload',
     loaded: LoadedManifest,
+    o: { rebuild?: boolean } = {},
   ): Promise<Omit<Resolved, 'steps'>> => {
     const m = loaded.manifest;
     if (rt.runners.podman && m.build) {
@@ -411,7 +416,8 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         throw new InstallError('build.containerfile and build.context must be paths inside the app directory');
       }
       const idHash = createHash('sha256').update(m.bundle_id).digest('hex').slice(0, 8);
-      const tag = `localhost/ot-app-${slugify(m.bundle_id)}-${idHash}:${slugify(m.version, 'latest')}`;
+      const version = slugify(m.version, 'latest');
+      const tag = `localhost/ot-app-${slugify(m.bundle_id)}-${idHash}:${o.rebuild ? `${version}-${randomBytes(4).toString('hex')}` : version}`;
       const offline = rt.deps.settings.get('airgap');
       const info = await rt.runners.podman.build({ tag, containerfile, context, offline });
       return {
@@ -939,7 +945,12 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (!existsSync(dir) || !statSync(dir).isDirectory())
         throw new InstallError(`${dir} is not a directory`, 'not_found');
       const loaded = readManifestDir(dir);
-      return { loaded, sourceRef: dir, build: () => fromDirectory(dir, dir, 'local', loaded), cleanup: none };
+      return {
+        loaded,
+        sourceRef: dir,
+        build: () => fromDirectory(dir, dir, 'local', loaded, { rebuild: true }),
+        cleanup: none,
+      };
     }
     if (kind === 'upload' || kind === 'git') {
       let tmp: string;
@@ -960,7 +971,10 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
           loaded,
           sourceRef: source,
           cleanup,
-          build: async () => ({ ...(await fromDirectory(tmp, source, kind, loaded)), staging: tmp }),
+          build: async () => ({
+            ...(await fromDirectory(tmp, source, kind, loaded, { rebuild: true })),
+            staging: tmp,
+          }),
         };
       } catch (err) {
         cleanup();
@@ -1026,8 +1040,10 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         if (updating.has(appId)) throw new InstallError(`${app.name} is already being redeployed`, 'conflict');
         updating.add(appId);
         locked = appId;
-        const connections = rt.repo.connections(appId).length;
-        const blockers = updateBlockers(app.manifest, next, connections);
+        const conns = rt.repo.connections(appId);
+        const connections = conns.length;
+        const answers = conns.map((c) => rt.repo.state(c.id)?.config ?? {});
+        const blockers = updateBlockers(app.manifest, next, connections, answers);
         const base = {
           app_id: appId,
           from_version: app.version,

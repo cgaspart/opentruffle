@@ -5,12 +5,13 @@ import {
   App,
   type AppManifestParsed,
   type AppSource,
+  type Connection,
   InstallRequest,
   type InstallStepParsed,
 } from '@opentruffle/shared';
 import { stringify as toYaml } from 'yaml';
 import { z } from 'zod';
-import { scheduleConnection, unscheduleConnection } from './background.js';
+import { backgroundSchedule, scheduleConnection, unscheduleConnection } from './background.js';
 import type { AppRuntimeRow, AppsRuntime, RunnerKind } from './connections.js';
 import type { ManifestExtensions } from './manifest.js';
 import { installSkills } from './skills.js';
@@ -132,16 +133,119 @@ export function manifestChanges(prev: AppManifestParsed, next: AppManifestParsed
   return out;
 }
 
+type StepOf<T extends InstallStepParsed['type']> = Extract<InstallStepParsed, { type: T }>;
+
+/** Scopes a step asks for that its previous version did not. */
+const newScopes = (prev: readonly string[], next: readonly string[]) => next.filter((x) => !prev.includes(x));
+
+/** Does this regular expression accept the value? (An invalid one accepts nothing.) */
+const matches = (re: string, value: string) => {
+  try {
+    return new RegExp(re).test(value);
+  } catch {
+    return false;
+  }
+};
+
 /**
- * What stops an in-place update: a new step would need answers (or a sign-in, or to run once)
- * that the existing connections never gave, or the app changes shape in a way its connections
- * cannot follow. Redeploying with replace (uninstall, then install) is the way out.
+ * Why a step that kept its id cannot reuse what the installed connections stored for it (null: it
+ * can). `answers` are the connections' stored text answers; without them (a preview on another
+ * machine) only the changes that never depend on them are checked.
  */
-export function updateBlockers(prev: AppManifestParsed, next: AppManifestParsed, connections: number): string[] {
+function changedStepBlocker(
+  before: InstallStepParsed,
+  after: InstallStepParsed,
+  answers: readonly Record<string, unknown>[] | undefined,
+): string | null {
+  const id = `"${after.id}" (${after.type})`;
+  switch (after.type) {
+    case 'oauth': {
+      const p = (before as StepOf<'oauth'>).provider;
+      const n = after.provider;
+      const added = newScopes(p.scopes, n.scopes);
+      if (added.length) return `install step ${id} now asks for more scopes (${added.join(', ')}): sign in again`;
+      if (
+        p.authorize_url !== n.authorize_url ||
+        p.token_url !== n.token_url ||
+        p.client_id !== n.client_id ||
+        Boolean(p.discover) !== Boolean(n.discover)
+      ) {
+        return `install step ${id} signs in somewhere else now: sign in again`;
+      }
+      return null;
+    }
+    case 'device_code': {
+      const p = (before as StepOf<'device_code'>).provider;
+      const n = after.provider;
+      const added = newScopes(p.scopes, n.scopes);
+      if (added.length) return `install step ${id} now asks for more scopes (${added.join(', ')}): sign in again`;
+      if (
+        p.device_authorization_url !== n.device_authorization_url ||
+        p.token_url !== n.token_url ||
+        p.client_id !== n.client_id
+      ) {
+        return `install step ${id} signs in somewhere else now: sign in again`;
+      }
+      return null;
+    }
+    case 'bash':
+      return (before as StepOf<'bash'>).run !== after.run
+        ? `install step ${id} changed what it runs, and it would not run again for the installed app`
+        : null;
+    case 'text': {
+      if (!answers) return null;
+      const stored = answers.map((a) => a[after.id]);
+      const missing = stored.filter((v) => typeof v !== 'string' || v === '').length;
+      if (!after.optional && missing) {
+        return `install step ${id} is required now, but ${missing === 1 ? 'a connection has' : `${missing} connections have`} no answer`;
+      }
+      const re = after.validator;
+      if (re !== undefined && re !== (before as StepOf<'text'>).validator) {
+        const bad = stored.filter((v) => typeof v === 'string' && v !== '' && !matches(re, v)).length;
+        if (bad) {
+          return `install step ${id} checks its answer differently now, and ${bad === 1 ? 'a stored answer does' : `${bad} stored answers do`} not pass`;
+        }
+      }
+      return null;
+    }
+    case 'files':
+      return (before as StepOf<'files'>).dest !== after.dest
+        ? `install step ${id} puts its files somewhere else now (${after.dest}), where the installed connections have none`
+        : null;
+    case 'browser_login': {
+      const b = before as StepOf<'browser_login'>;
+      return b.url !== after.url || b.profile !== after.profile
+        ? `install step ${id} signs in to a different site or profile now: sign in again`
+        : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * What stops an in-place update: a new or changed step would need answers (or a sign-in, or to
+ * run once) that the existing connections never gave, or the app changes shape in a way its
+ * connections cannot follow. Redeploying with replace (uninstall, then install) is the way out.
+ * `answers` are the connections' stored text answers (when known), to check changed text steps.
+ */
+export function updateBlockers(
+  prev: AppManifestParsed,
+  next: AppManifestParsed,
+  connections: number,
+  answers?: readonly Record<string, unknown>[],
+): string[] {
   const out: string[] = [];
-  const known = new Set(prev.install_steps.map(stepKey));
+  const known = new Map(prev.install_steps.map((s) => [stepKey(s), s]));
   for (const s of next.install_steps) {
-    if (s.type === 'welcome' || known.has(stepKey(s))) continue;
+    if (s.type === 'welcome') continue;
+    const before = known.get(stepKey(s));
+    if (before) {
+      if (stable(before) === stable(s)) continue;
+      const why = changedStepBlocker(before, s, answers);
+      if (why) out.push(why);
+      continue;
+    }
     if (s.type === 'text' && s.optional) continue;
     out.push(
       s.type === 'bash'
@@ -275,7 +379,13 @@ export async function applyUpdate(
       ...(prevRuntime?.source_dir ? { dir: prevRuntime.source_dir } : {}),
       ...(prevRuntime?.image_ref ? { image: prevRuntime.image_ref } : {}),
     }).catch((e: unknown) => log.warn('restoring app skills failed', { app: appId, err: String(e) }));
-    for (const c of conns) rt.supervisor.ensure(c.id);
+    // A server may have started on the new rows before they were put back.
+    for (const c of conns) {
+      await rt.foreground.restart(c.id).catch(() => undefined);
+      rt.supervisor.ensure(c.id);
+    }
+    // The new build is not used by anything now (each redeploy builds under its own tag).
+    await removeLocalImage(rt, target.imageRef, prevRuntime?.image_ref, log);
     throw err;
   }
   if (oldSrc) rmSync(oldSrc, { recursive: true, force: true });
@@ -286,19 +396,18 @@ export async function applyUpdate(
   }
 
   // 3. The previous locally built image is garbage now (pulled images may be shared: keep them).
-  const oldImage = prevRuntime?.image_ref;
-  if (oldImage && oldImage !== target.imageRef && oldImage.startsWith('localhost/ot-app-') && rt.runners.podman) {
-    await rt.runners.podman
-      .removeImage(oldImage)
-      .catch((err: unknown) => log.warn('could not remove the old app image', { image: oldImage, err: String(err) }));
-  }
+  await removeLocalImage(rt, prevRuntime?.image_ref, target.imageRef, log);
 
   // 4. Restart every connection on the new code and re-list its tools (§4.9: tools/list on update).
+  // A tool call between step 1 and the commit may have started a server on the old rows: stop
+  // it again now, so nothing (tool discovery above all) talks to the old version.
   const scheduleChanged = stable(prev.background?.default_schedule) !== stable(next.background?.default_schedule);
   let tools = 0;
   for (const c of rt.repo.connections(appId)) {
+    await rt.foreground.restart(c.id);
+    await rt.supervisor.restart(c.id);
     if (!next.background) unscheduleConnection(rt, c.id);
-    else if (scheduleChanged || !rt.repo.state(c.id)?.schedule_id) scheduleConnection(rt, c, next.name);
+    else if (scheduleChanged || !rt.repo.state(c.id)?.schedule_id) rescheduleConnection(rt, c, next.name);
     if (c.status === 'ok') {
       try {
         tools += (await discoverTools(rt, c.id)).length;
@@ -319,4 +428,51 @@ export async function applyUpdate(
   log.info('app redeployed', { app: appId, from: app.version, to: next.version });
   const updated = rt.repo.apps().find((a) => a.id === appId) ?? rt.repo.app(appId)!;
   return { app: updated, tools, connections: conns.length };
+}
+
+/** Remove a locally built app image unless it is the one still in use (pulled images may be shared: kept). */
+async function removeLocalImage(
+  rt: AppsRuntime,
+  image: string | null | undefined,
+  inUse: string | null | undefined,
+  log: AppsRuntime['deps']['log'],
+): Promise<void> {
+  if (!image || image === inUse || !image.startsWith('localhost/ot-app-') || !rt.runners.podman) return;
+  await rt.runners.podman
+    .removeImage(image)
+    .catch((err: unknown) => log.warn('could not remove an app image', { image, err: String(err) }));
+}
+
+/**
+ * Point a connection's app schedule at the new version's default_schedule. The scheduler has no
+ * in-place update, so the schedule is recreated with the user's `enabled` choice carried over,
+ * and no extra cycle is started. A connection without a schedule gets one only when it is ok
+ * (one that needs sign-in, errored or is disabled is scheduled when it is reconnected).
+ */
+function rescheduleConnection(rt: AppsRuntime, conn: Connection, appName: string): void {
+  const existing = rt.repo.state(conn.id)?.schedule_id ?? null;
+  const row = existing
+    ? rt.db.prepare<{ enabled: number }>('SELECT enabled FROM schedules WHERE id = ?').get(existing)
+    : undefined;
+  if (!existing || !row) {
+    if (conn.status === 'ok') scheduleConnection(rt, conn, appName);
+    else if (existing) rt.repo.patchState(conn.id, { schedule_id: null });
+    return;
+  }
+  const spec = backgroundSchedule(rt, conn.app_id);
+  if (!spec) return;
+  try {
+    rt.deps.scheduler.remove(existing);
+  } catch {
+    // already gone
+  }
+  const schedule = rt.deps.scheduler.create({
+    name: `${appName} (${conn.label})`,
+    spec,
+    action: { type: 'app_cycle', connection_id: conn.id },
+    owner: 'app',
+    app_id: conn.app_id,
+    enabled: row.enabled === 1,
+  });
+  rt.repo.patchState(conn.id, { schedule_id: schedule.id });
 }

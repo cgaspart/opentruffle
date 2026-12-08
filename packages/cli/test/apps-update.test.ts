@@ -293,6 +293,86 @@ describe('ot apps deploy --replace', () => {
     expect(r.err).toMatch(/built in and cannot be replaced/);
   });
 
+  const refuse = (message: string) => () => ({
+    status: 400,
+    json: { error: { code: 'invalid', message } },
+  });
+
+  it('replaces a remote MCP server without asking the update route', async () => {
+    const id = 'mcp.com.notion.mcp';
+    const updates = await setup({
+      apps: [installed({ id, name: 'Notion', source: 'remote_mcp' })],
+      update: refuse('a remote MCP server has no code on the box to redeploy'),
+      handlers: { ...handlers, 'POST /apps/install': () => ({ json: { ...session, app_id: id } }) },
+    });
+    t = testEnv({ env: { OT_URL: core!.url, OT_API_KEY: 'test-key' } });
+    const src = 'https://mcp.notion.com/mcp';
+    const r = await ot(t, 'apps', 'deploy', src, '--replace', '--yes');
+    expect(r.code).toBe(EXIT.ok);
+    expect(updates).toHaveLength(0);
+    expect(core!.callsTo('DELETE /apps/:id')[0]!.params).toEqual({ id });
+    expect(core!.callsTo('POST /apps/install')[0]!.body).toEqual({ source: src, kind: 'remote_mcp' });
+  });
+
+  it('replaces a catalog preset the update route will not redeploy', async () => {
+    const id = 'com.example.remote';
+    const entry = {
+      bundle_id: id,
+      name: 'Remote',
+      description: 'a remote MCP preset',
+      version: '1.0.0',
+      manifest_url: 'https://catalog.example/remote.yaml',
+      categories: [],
+      builtin: false,
+    };
+    const updates = await setup({
+      apps: [installed({ id, name: 'Remote', source: 'remote_mcp' })],
+      update: refuse(`${id} in the catalog has no container image to redeploy`),
+      handlers: {
+        ...handlers,
+        'GET /apps/catalog': () => ({ json: { apps: [entry] } }),
+        'POST /apps/install': () => ({ json: { ...session, app_id: id } }),
+      },
+    });
+    t = testEnv({ env: { OT_URL: core!.url, OT_API_KEY: 'test-key' } });
+    const r = await ot(t, 'apps', 'deploy', id, '--replace', '--yes');
+    expect(r.code).toBe(EXIT.ok);
+    expect(updates.map((u) => u.body)).toEqual([{ source: id, kind: 'catalog', dry_run: true }]);
+    expect(core!.callsTo('GET /apps/catalog')[0]!.query.get('q')).toBe(id);
+    expect(core!.callsTo('DELETE /apps/:id')[0]!.params).toEqual({ id });
+    expect(core!.callsTo('POST /apps/install')).toHaveLength(1);
+  });
+
+  it('replaces a catalog app on a box without the update route', async () => {
+    const id = 'com.example.remote';
+    core = await startFakeCore({
+      handlers: {
+        ...handlers,
+        'GET /apps': () => ({ json: { apps: [installed({ id, name: 'Remote', source: 'container' })] } }),
+        'POST /apps/install': () => ({ json: { ...session, app_id: id } }),
+      },
+    });
+    t = testEnv({ env: { OT_URL: core.url, OT_API_KEY: 'test-key' } });
+    const r = await ot(t, 'apps', 'deploy', id, '--replace', '--yes');
+    expect(r.code).toBe(EXIT.ok);
+    expect(core.callsTo('DELETE /apps/:id')[0]!.params).toEqual({ id });
+    expect(core.callsTo('POST /apps/install')).toHaveLength(1);
+  });
+
+  it('installs a git source as new when the update route cannot say which app it is', async () => {
+    const updates = await setup({
+      update: () => ({ status: 501, json: { error: { code: 'not_supported', message: 'no redeploys here' } } }),
+      handlers,
+    });
+    t = testEnv({ env: { OT_URL: core!.url, OT_API_KEY: 'test-key' } });
+    const r = await ot(t, 'apps', 'deploy', 'https://github.com/example/hello.git', '--replace', '--yes');
+    expect(r.code).toBe(EXIT.ok);
+    expect(updates).toHaveLength(1);
+    expect(r.err).toMatch(/the app is not installed yet; installing it/);
+    expect(core!.callsTo('DELETE /apps/:id')).toHaveLength(0);
+    expect(core!.callsTo('POST /apps/install')).toHaveLength(1);
+  });
+
   it('marks a dry run as a replace', async () => {
     t = testEnv({ env: { OT_URL: 'http://127.0.0.1:1', OT_API_KEY: 'k' } });
     const r = await ot(t, 'apps', 'deploy', appDir(t), '--replace', '--dry-run', '--answer', 'name=Ada');
