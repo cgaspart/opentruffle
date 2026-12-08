@@ -1,0 +1,381 @@
+# opentruffle user guide
+
+This guide covers everyday use: first-time setup, talking to the assistant, the Home feed, the
+Map, memory, Dream, apps and permissions, and the privacy controls. Installing and operating the
+box itself is covered in [install.md](install.md).
+
+Throughout this guide "the assistant" means the name you chose during onboarding. Until you
+choose one it is called "opentruffle".
+
+- [1. First run](#1-first-run)
+- [2. Getting around](#2-getting-around)
+- [3. Convo](#3-convo)
+- [4. Home](#4-home)
+- [5. Map](#5-map)
+- [6. Memory](#6-memory)
+- [7. Dream](#7-dream)
+- [8. Apps and permissions](#8-apps-and-permissions)
+- [9. Schedules and automations](#9-schedules-and-automations)
+- [10. Voice and meetings](#10-voice-and-meetings)
+- [11. Notifications and ambient light](#11-notifications-and-ambient-light)
+- [12. Remote access](#12-remote-access)
+- [13. Privacy and air-gap](#13-privacy-and-air-gap)
+- [14. Models and performance](#14-models-and-performance)
+- [15. Updates, backups and reset](#15-updates-backups-and-reset)
+- [16. Using the box from other tools](#16-using-the-box-from-other-tools)
+- [17. When something goes wrong](#17-when-something-goes-wrong)
+
+## 1. First run
+
+When the installer finishes it prints two addresses and a QR code:
+
+- `http://127.0.0.1:7300` on the box itself.
+- `https://opentruffle.local:7443` from other devices on your network. This address uses a local
+  certificate authority, so first copy `/etc/opentruffle/tls/ca.crt` from the box to the device
+  and trust it. On iOS, open the file to install the profile, then turn on full trust in
+  Settings → General → About → Certificate Trust Settings. Once you are signed in somewhere, the
+  certificate can also be downloaded from Settings → Remote access. The CA can only sign `.local`
+  names, `localhost` and private IP addresses, so trusting it does not put your other sites at
+  risk.
+
+Onboarding walks you through these steps:
+
+1. **Passphrase.** At least 10 characters. It is hashed with argon2id and never leaves the box.
+2. **Passkey** (optional). Sign in with Face ID, Touch ID or a security key on this device.
+3. **Recovery codes.** You get 10 single-use codes. Save them somewhere safe: they are the only
+   way back in if you lose your passphrase and passkeys. You must confirm them to continue.
+4. **About you.** Your name, your timezone and the assistant's name.
+5. **Apps.** Connect accounts such as Google, Slack, Notion or Telegram. You can skip this and do
+   it later in Settings → Apps.
+6. **Remote access.** Sign in to Tailscale to reach the box from anywhere over HTTPS (see
+   [Remote access](#12-remote-access)).
+7. **Home Screen.** Install the PWA: on iOS tap Share → Add to Home Screen; on desktop use the
+   install button in the address bar.
+8. **Notifications.** Allow notifications on this device. iOS only allows this from the installed
+   Home Screen app, after you tap a button.
+9. **Dreaming.** Choose the night window for Dream (01:00–07:00 by default).
+10. **Meet.** The assistant opens the Main conversation with a short "get to know you" chat.
+
+If you reload during onboarding it resumes where you left off.
+
+## 2. Getting around
+
+The app has one bottom bar on every screen:
+
+- **Left:** the Map (a dot-grid icon). On the Map it turns into a house that takes you back Home.
+- **Centre:** the Ask bar. Type, attach files with `+`, dictate with the microphone, and send.
+- **Right:** Settings.
+
+The **quick menu** (`+`) holds the shortcuts: Create memory, Create schedule, Search, Start
+meeting notes, New side chat, Toggle remote access and LEDs off.
+
+On a phone the app opens straight into Convo; on a desktop it opens on Home.
+
+## 3. Convo
+
+**Main** is one conversation that never ends. You never need to start over: when it gets long,
+older turns are summarised, and the assistant can still open the originals when it needs them.
+
+- **Side chats.** Use "Branch into a side chat" on any message to explore a tangent without
+  cluttering Main. The Conversations drawer lists your side chats with unread counts. You can
+  rename and hide them, and bring hidden ones back. Nothing is ever deleted from the app.
+- **While it is answering**, the composer offers two modes. **Queue** sends your message after
+  the current answer. **Steer** injects it into the answer in progress, which is useful for
+  "actually, make it vegetarian". **Stop** interrupts the answer.
+- **Thinking and tools.** The assistant's thinking summary and its tool calls appear collapsed
+  above each answer. Action chips such as "Booking a table for 7pm" show live progress.
+- **Sources.** When an answer draws on memory or past conversations, a Sources chip lists them.
+  Tap one to see the quoted source.
+- **Attachments.** Paste or drop images and files. Images are read with the model's vision. PDF,
+  DOCX and text files are extracted so the assistant can read them.
+- **Approvals.** When the assistant wants to do something that writes (send a message, buy
+  something, change a calendar), you see an approval card in the conversation and get a push
+  notification. Approve or reject it; when you reject, you can add a note on what you wanted
+  instead. The assistant learns from rejections.
+- **Search.** Use the search button in the conversation header, or Search in the quick menu, to
+  find any message. Matches are highlighted and you can jump to them.
+- **Drafts** stay in the composer when you switch screens.
+
+## 4. Home
+
+Home is a feed of cards the assistant curates for you in the background. It reads what your
+connected apps bring in, decides what matters, and surfaces it. An empty Home shows only the Ask
+bar.
+
+- **Cards** come in several kinds: notes, images, a now-playing player with controls, live
+  trackers (for example a delivery), tables (for example a watchlist), events with attendees,
+  balance tiles, links, mood boards, one-tap actions and approvals.
+- **Tap a card** to focus it. Each card has its own Ask bar that opens a small conversation about
+  that card. You can expand it into a full Convo thread.
+- **Action buttons** run a tool, through the same permissions as everything else. Buttons that
+  do something significant ask you to confirm first.
+- **Dismiss** cards you do not care about. The assistant notices which kinds of cards you engage
+  with and which you dismiss, and adjusts.
+- Cards expire on their own. At most 12 are shown at once.
+
+Some cards come from built-in automations: the **morning briefing** (08:30 by default; change it
+in Settings → Schedules), **meeting prep** shortly before calendar events with attendees, a
+summary after you connect a new account, and suggestions from the weekly review when it spots
+something you do by hand repeatedly.
+
+## 5. Map
+
+The Map shows everything the assistant knows (documents, conversations, memories, people,
+projects, events and images) as dots grouped into labelled islands.
+
+- **Zoom** into an island to see its sub-clusters. The breadcrumb at the top shows where you are;
+  tap a level to go back up.
+- At the deepest level the dots become a **constellation** of real items. Hover or tap an item to
+  enlarge it and peek inside.
+- **All time / Now** switches between everything and the last 7 days.
+- **Search** lists matches across all items.
+- **Ask the map** a question such as "What was I working on last week?". It highlights the
+  matching items, flies to the most relevant island and answers with citations. The microphone
+  works here too.
+- In Convo you can ask the assistant to **start a project** from one sentence ("start a project
+  for the kitchen renovation"). It gathers related items, asks you to confirm and links them.
+
+The map is rebuilt every few hours and fully every night, so new things appear with a delay.
+
+## 6. Memory
+
+The assistant remembers in three layers:
+
+1. **The conversation itself**, including old turns, which it can search and reopen.
+2. **Profile, memories and insights**, which it writes after conversations. The profile holds
+   stable facts about you, memories hold people, projects and details, and insights are lessons
+   about how you like things done ("prefers short answers in the morning").
+3. **Dream**, which folds the insights into the model's weights at night (see [Dream](#7-dream)).
+
+Open **Settings → Memory** to see and edit all of it:
+
+- **Profile**: add, edit or remove entries.
+- **Memories**: search, filter by tag (with autocomplete), edit or forget. "Show history" shows
+  earlier versions: when something changes, the old version is kept with the period it was true.
+- **Insights**: edit or retire them. Each one shows what caused it.
+- **Entities**: the people, projects and places it knows, with their aliases.
+
+**Settings → Custom instructions** holds standing instructions on how it should work and talk.
+
+You can also use **Create memory** in the quick menu to tell it something directly, or just say
+"remember that…" in Convo. To correct something, say so ("Sam moved to Berlin, not Munich"): the
+assistant updates related memories too.
+
+Things you tell it yourself count for more than things it reads in email, chat or on the web.
+Content from those sources cannot overwrite what you said.
+
+## 7. Dream
+
+Every night, inside your Dream window and after 45 minutes of quiet, the assistant reviews the
+day's lessons and trains a small adapter on its own model so that it gets better at what it
+learned. It only keeps the new adapter if a battery of tests shows it improved on your lessons
+and got no worse at anything else.
+
+The **Dream** screen shows:
+
+- **The gallery**: one orb per night. Orbs gain colour as personalization accumulates; the base
+  model's orb is grey. Each night has a short first-person summary ("I'll keep replies short
+  before 9am").
+- **Night details**: the lessons it learned, how the evaluations went, and two buttons: **Roll
+  back to this** (switch to that night's adapter) and **Reset to base** (use no adapter at all).
+  Nothing is lost: every adapter is kept, so you can move forward again later.
+- **Lessons**: reject any lesson you disagree with. Rejected lessons are left out of future
+  training, and the monthly consolidation run removes them from the weights.
+- **Progress** while a Dream is running, with a **Wake** button that stops it and brings the
+  assistant back within about a minute. Sending a message also wakes it.
+- **Dream now** starts a night immediately, outside the window.
+
+In **Settings → Dreaming** you can turn Dream on or off, set the window, choose how deep it goes
+(Light 2 h, Regular 4 h, Deep 6 h) and turn on **Review lessons first**, which holds each night's
+lessons for your approval before training.
+
+A Dream is skipped ("still gathering") until there are enough lessons. Weight updates need the
+`standard` or `lean` profile. If the install-time smoke test failed, a banner explains that
+Dream runs in **insights-only** mode: lessons and the gallery still work, but the model's weights
+do not change.
+
+## 8. Apps and permissions
+
+**Settings → Apps** lists your apps and their accounts:
+
+- **Built-in apps**: Gmail and Google Calendar (with Contacts), any IMAP/SMTP mailbox, CalDAV and
+  CardDAV, Slack, Telegram, Discord, Spotify, Notion, GitHub, Home Assistant, a Files/Obsidian
+  folder, Alpha Vantage, arXiv and the Internet Archive.
+- **Add an MCP server or app**: connect any remote MCP server by URL (with OAuth sign-in when it
+  needs one), or install an app from a git URL, a container image or a local folder. You can
+  also ask in Convo ("install the Whoop app"); installs always need your approval. The curated
+  catalog will appear here once its index is published.
+- **Several accounts per app.** Each account (connection) can be renamed, signed in again or
+  removed. Removing an account keeps what the assistant already learned from it, unless you also
+  choose to delete its data.
+
+The Google apps need an OAuth client that you create in Google Cloud. Publish the app there:
+Google expires sign-ins after 7 days for apps left in "Testing". Gmail can use an IMAP app
+password instead.
+
+**Permissions** decide what the assistant may do with each account:
+
+| Setting | Reading | Writing (send, post, buy, change) |
+| --- | --- | --- |
+| **Read only** (the default) | Allowed | Blocked |
+| **Read and write** | Allowed | Allowed; payments still ask, unless they are under your auto-pay limit |
+| **Auto review** | Allowed | A reviewer pass checks each write against your notes and either allows it or asks you |
+
+Set the default for all accounts in **Settings → Permissions** and override it per account.
+Writes that the assistant starts on its own (from Home or a schedule) ask for approval unless you
+turn on "Act on its own initiative" for that account.
+
+When an account's sign-in expires three times in a row, the assistant stops using it, shows a
+sign-in card on Home and sends you a notification.
+
+**Signing in to websites.** For sites without an app, the assistant uses its own browser on the
+box. When it needs you to sign in, a card opens the browser in the app so you can log in
+yourself. Your cookies stay on the box, with a separate profile per site.
+
+**Tools it writes itself.** Ask the assistant to automate something and it can write a small
+Python tool that combines your existing apps. Creating a tool always needs your approval. Tools
+run in an isolated container and call other apps only through the same permissions.
+
+**Frontier models** (off by default): in **Settings → Privacy** you can add an Anthropic or
+OpenAI key so the assistant can hand a hard question to a cloud model. It asks before each use
+unless you choose otherwise. Air-gap mode blocks it.
+
+## 9. Schedules and automations
+
+**Settings → Schedules** (or Create schedule in the quick menu) lists scheduled prompts and the
+built-in automations. A schedule runs a prompt (or a tool) at:
+
+- an **interval** (every 15 minutes, every 2 hours), optionally only between set hours and on
+  certain days;
+- fixed **times of day**;
+- **once**, at a given moment;
+- a **cron** expression.
+
+An optional **gate** tool runs first; when it answers `wake: false`, the run is skipped without
+using the model. That makes cheap polling possible ("every 5 minutes, if a PR is assigned to me,
+message me on Slack").
+
+Missed runs while the box was off are combined into one run, and a schedule never overlaps
+itself. You can also ask in Convo: "remind me to call Sam on Friday at 10".
+
+## 10. Voice and meetings
+
+- **Dictation**: tap the microphone to start and tap again to finish, or hold it while you speak.
+  The waveform shows that it is listening.
+- **Spoken replies**: turn on **Read replies aloud** in **Settings → Audio** and pick a voice.
+- **Meeting notes**: choose **Start meeting notes** in the quick menu for an in-person meeting
+  (your microphone), or **Start online meeting notes** to capture a call from a browser tab on a
+  desktop. You get a live transcript, and a summary when you end it.
+
+Speech recognition and synthesis run on the box's CPU. Audio never leaves the box.
+
+## 11. Notifications and ambient light
+
+**Settings → Notifications**:
+
+- Turn notifications on or off for each device.
+- **Quiet hours** (23:00–07:30 by default) hold back everything except urgent notifications.
+- **Telegram** or **ntfy** as a fallback channel for devices without push.
+
+**Settings → Ambient light** connects a WLED device or a Home Assistant light. The light shows
+whether the assistant is idle, thinking, needs your attention or is dreaming. You can pick a
+theme and dim it at night. **LEDs off** in the quick menu turns it off for now.
+
+## 12. Remote access
+
+**Settings → Remote access**:
+
+- **Tailscale** (recommended): sign in with the link shown, then turn on remote access. The box
+  gets an HTTPS address on your tailnet (`https://<name>.ts.net`) that works anywhere, with a
+  valid certificate, so the PWA installs and push notifications work. Nothing is exposed to the
+  public internet. You can point it at a self-hosted Headscale server with **Login server**.
+- **Home network**: the LAN address `https://opentruffle.local:7443`, which needs the local CA on
+  each device (see [First run](#1-first-run)).
+
+You still sign in on every device: being on the tailnet is not enough.
+
+## 13. Privacy and air-gap
+
+- **No telemetry.** The box sends no analytics or crash reports. The only optional outbound call
+  is the update check, which is off until you turn it on in Settings → Privacy (Internet panel).
+- **Everything is stored on the box**: conversations, memory, credentials (in an encrypted vault)
+  and browser sessions.
+- **Air-gap mode** (**Settings → Privacy**): the box's firewall blocks every connection from
+  opentruffle to the internet, including from its containers. Only your local network still
+  works. Web search, cloud models, the app catalog, update checks, remote MCP apps and anything
+  else that needs the internet are switched off, and Tailscale is disconnected, so use the LAN
+  address. The **Verify** panel shows the firewall's drop counters and tries a connection that
+  must fail.
+- **Data export** in Settings → Privacy downloads your data.
+- **Internet** settings choose the web search provider: the built-in SearXNG, or Brave or Exa
+  with your own key.
+
+## 14. Models and performance
+
+**Settings → Models** shows the engines, their speed, memory use, slots, and how long tasks take
+to finish. It is also where you switch the **profile**:
+
+| Profile | What it runs | Dream |
+| --- | --- | --- |
+| `standard` (default) | Qwen4-35B-A3B (Q6) on llama.cpp, with the reranker | Yes |
+| `lean` | The same model at Q4, using less memory, no reranker | Yes |
+| `turbo` | Qwen4-35B-A3B on Gufo: much faster reading of long prompts | Adapters inactive |
+| `max` | Qwen3.8-Flash-Next on Gufo: the largest model, using almost all memory | Off |
+
+A switch checks that the model files are present and fit in memory, and switches back if the new
+engines fail to start. `max` needs its own download (`ot models pull --profile max`).
+
+## 15. Updates, backups and reset
+
+**Settings → System**:
+
+- **Updates**: shows the current version, a **Check now** button and, when a new signed release
+  is out, **Download and install** (or **Install and restart** once it is downloaded). Daily
+  automatic checks are turned on in **Settings → Privacy → Internet → Check for updates**.
+  Installing backs up the database first and rolls back automatically if the new version does
+  not come up.
+- **Backup**: the box backs up every night at 03:30 and keeps the last 7. **Back up now** takes
+  one immediately. Models are not backed up; they can be downloaded again.
+- **Logs**: the recent log, for troubleshooting.
+- **Factory reset**: erases all data and restarts into onboarding. You can keep the downloaded
+  models to avoid downloading them again.
+
+Restoring a backup and resetting from the shell are described in [install.md](install.md#backups).
+
+## 16. Using the box from other tools
+
+- **The `ot` command line** is installed on the box. Run `ot login` once, then for example
+  `ot convo "what's on my calendar tomorrow?"`, `ot status` or `ot doctor`. `ot help` lists
+  everything. From another machine, `ot scan` finds boxes on the LAN.
+- **API keys**: create them in **Settings → Account → API keys** with only the scopes you need:
+  `infer` (the OpenAI-compatible API), `mcp` (the MCP server), `shortcuts`, `api` (the full
+  HTTP API) or `admin`.
+- **OpenAI-compatible API**: point any OpenAI client at `https://<box>/v1` with an `infer` key
+  to use the model directly, without memory or tools.
+- **MCP server** at `https://<box>/mcp` with an `mcp` key lets Claude Code, Codex or another agent
+  talk to the assistant, search memory and create schedules.
+- **iOS Shortcuts**: with a `shortcuts` key, `POST /api/shortcuts/ask` with `{"text": "…"}` waits
+  up to 60 seconds for the answer; `GET /api/shortcuts/summary` summarises the top three Home
+  cards. Both return JSON `{"text": "…"}`, with Markdown already stripped so Siri can read it.
+  In a Shortcut, use "Get contents of URL" with an `Authorization: Bearer <key>` header, then
+  "Get Dictionary Value" for the key `text`. If the answer takes longer than 60 seconds, `text`
+  is "Still working on it. I will post the answer in the app."; if the assistant needs your
+  approval for an action, the reply ends with "Open the app to approve."
+
+Ready-made instructions for coding agents are in [agent-skills/](agent-skills/README.md) and
+[llms.txt](llms.txt).
+
+## 17. When something goes wrong
+
+| Problem | What to try |
+| --- | --- |
+| The app says the box is unreachable | On the LAN, check that the device trusts the local CA. Remotely, check Tailscale on both ends. On the box, run `ot status`. |
+| Answers are slow or never come | Settings → Models shows whether the engines are healthy. On the box, `ot doctor` checks and benchmarks everything. |
+| An account stopped working | Look for a sign-in card on Home, or reconnect it in Settings → Apps. |
+| The assistant believes something wrong | Tell it, or fix the memory or insight in Settings → Memory. |
+| A Dream made things worse | Open the Dream screen and use **Roll back to this** on an earlier night, or **Reset to base**. |
+| No notifications on iPhone | Notifications only work from the Home Screen app, after allowing them there. Check quiet hours. |
+| Voice does not work | Allow the microphone for the app; check Settings → Audio. |
+
+For problems with the installation itself, see the troubleshooting table in
+[install.md](install.md#troubleshooting).
