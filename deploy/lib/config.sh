@@ -13,9 +13,43 @@ OT_CERT_RENEW_SECONDS=$((30 * 24 * 3600))
 # opentruffle.toml (schema: OtConfig in packages/shared/src/config.ts)
 # ---------------------------------------------------------------------------
 
+# GitHub owner/name (GitHub's own character rules; no "." or ".." names).
+ot_valid_github_repo() {
+  [[ "$1" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && "${1#*/}" != . && "${1#*/}" != .. ]]
+}
+
+# The GitHub repository releases come from: $OT_GITHUB_REPO when given, else
+# [updates] repo in opentruffle.toml (written at install; core's in-app update
+# check reads the same key), else upstream. Dies on a malformed value.
+ot_github_repo() {
+  local repo=${OT_GITHUB_REPO:-} source=OT_GITHUB_REPO
+  if [[ -z "$repo" ]]; then
+    repo=$(ot_toml_get updates repo 2>/dev/null || true)
+    source="[updates] repo in $OT_CONFIG_FILE"
+  fi
+  if [[ -z "$repo" ]]; then
+    repo=${OT_GITHUB_REPO_DEFAULT:-opentruffle/opentruffle}
+    source=default
+  fi
+  ot_valid_github_repo "$repo" || ot_die "invalid GitHub repository '$repo' ($source); expected owner/name"
+  printf '%s' "$repo"
+}
+
+# Record an explicit $OT_GITHUB_REPO as [updates] repo in an existing config,
+# so later updates from the shell and core's in-app update check use it too.
+ot_config_sync_repo() {
+  [[ -n "${OT_GITHUB_REPO:-}" && -f "$OT_CONFIG_FILE" ]] || return 0
+  local repo
+  repo=$(ot_github_repo)
+  [[ "$(ot_toml_get updates repo 2>/dev/null || true)" == "$repo" ]] && return 0
+  ot_config_update updates repo "\"$repo\""
+  ot_ok "releases now come from github.com/$repo ([updates] repo in $OT_CONFIG_FILE)"
+}
+
 # ot_render_toml PROFILE LAN_ENABLED(true|false) DREAM_ENABLED(true|false|'') UID [TRAINER_IMAGE]
 ot_render_toml() {
-  local profile=$1 lan=$2 dream=$3 uid=$4 trainer=${5:-}
+  local profile=$1 lan=$2 dream=$3 uid=$4 trainer=${5:-} repo
+  repo=$(ot_github_repo) || return 1
   cat <<EOF
 # opentruffle configuration (spec §2.3), written by deploy/install.sh.
 # Restart core after editing:
@@ -57,6 +91,8 @@ apps_network = "ot-apps"
 # Daily signed-release check; opt-in during onboarding, off in air-gap mode.
 check = false
 channel = "stable"
+# GitHub repository (owner/name) whose signed releases core and install.sh use.
+repo = "$repo"
 EOF
 }
 
@@ -145,6 +181,7 @@ ot_config_write() {
   uid=$(ot_user_uid)
   if [[ -f "$OT_CONFIG_FILE" ]]; then
     ot_ok "keeping existing $OT_CONFIG_FILE"
+    ot_config_sync_repo
     if [[ "$explicit_profile" == 1 ]]; then
       ot_config_update '' profile "\"$profile\""
     fi
@@ -153,6 +190,9 @@ ot_config_write() {
     fi
     return 0
   fi
+  # Validated here, outside the pipeline: a bad repository must stop the
+  # install, not leave an empty config behind.
+  ot_github_repo >/dev/null
   ot_render_toml "$profile" "$lan" "$dream" "$uid" "$trainer" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
 }
 
@@ -179,7 +219,7 @@ ot_config_pin_trainer_image() {
 }
 
 # Profile named in the existing config (or the default). This is only the
-# seed: a switch in Settings → Engines is persisted by core, which cannot write
+# seed: a switch in Settings → Models is persisted by core, which cannot write
 # this file; ot_active_profile (engines.sh) is what the installer acts on.
 ot_config_profile() {
   local p

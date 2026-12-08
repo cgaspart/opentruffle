@@ -12,7 +12,7 @@
 OT_LOCAL_IMAGE_PREFIX=localhost/opentruffle
 
 # Images pulled (and snapshotted for rollback) at install and on every update,
-# whatever the profile: a switch in Settings → Engines must find the Gufo
+# whatever the profile: a switch in Settings → Models must find the Gufo
 # image (ot-gufo uses localhost/opentruffle/gufo:current with Pull=never, and
 # core never pulls engine images), and a release's images are pinned and
 # tested together (§6.4). dream-trainer is pulled lazily by core on the first

@@ -121,7 +121,7 @@ stage_update() {
   [ "$(jq -r .dream_doctor "$OT_DATA/updates/last-result.json")" = passed ]
 }
 
-# What core's supervisor leaves behind after a switch in Settings → Engines:
+# What core's supervisor leaves behind after a switch in Settings → Models:
 # the new chat engine recorded itself and runs with the profile's launch
 # environment, while the root-owned opentruffle.toml still names the old one.
 settings_switch() {

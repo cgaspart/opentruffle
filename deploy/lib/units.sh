@@ -203,6 +203,22 @@ ot_engines_switch() {
   done
 }
 
+# Whether the reranker runs in PROFILE on this install (the profile uses it
+# and its model is downloaded).
+ot_rerank_wanted() { ot_profile_wants_rerank "$1" && ot_rerank_model_present; }
+
+# Start or stop ot-llm-rerank to match PROFILE. Core's supervisor does not
+# manage the reranker, so a switch made by core is followed up here.
+ot_rerank_follow() {
+  local profile=$1
+  ot_unit_has_quadlet ot-llm-rerank || return 0
+  if ot_rerank_wanted "$profile"; then
+    ot_user_systemctl start --no-block ot-llm-rerank.service || ot_warn "could not start ot-llm-rerank"
+  else
+    ot_user_systemctl stop ot-llm-rerank.service || ot_warn "could not stop ot-llm-rerank"
+  fi
+}
+
 # Whether core runs right now (a real probe, also in dry-run mode).
 ot_core_running() {
   id -u "$OT_USER" >/dev/null 2>&1 || return 1

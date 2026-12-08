@@ -139,16 +139,73 @@ profile_fixture() {
 
 line_of() { grep -n -- "$1" "$STUB_LOG" | head -n 1 | cut -d: -f1; }
 
-@test "profile: refuses while core runs unless --force, then switches with core stopped" {
+# A core answering on its control socket: curl is stubbed, and CONTROL_REPLY
+# ("<status> <json>") is what POST /profile answers.
+control_stub() {
+  ot_stub curl
+  export CONTROL_REPLY=${1:-'200 {"profile":"lean"}'}
+  STUB_BODY_curl='case "$*" in
+    *" POST "*"/profile"*) printf "%s\n%s" "${CONTROL_REPLY#* }" "${CONTROL_REPLY%% *}" ;;
+    *) printf "{}\n200" ;;
+  esac'
+  export STUB_BODY_curl
+}
+
+@test "profile: a running core switches through its control socket and keeps running" {
   [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
   profile_fixture
-  run "$DEPLOY_DIR/install.sh" profile lean
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"Settings"*"--force"* ]]
-  run ! grep -q 'stop opentruffle-core.service' "$STUB_LOG"
-  : >"$STUB_LOG"
-  run "$DEPLOY_DIR/install.sh" --no-dream profile lean --force
+  ot_rerank_config_sync >/dev/null 2>&1
+  control_stub
+  run "$DEPLOY_DIR/install.sh" --no-dream profile lean
   [ "$status" -eq 0 ] || { echo "$output"; false; }
+  grep -q -- "curl -sS --unix-socket $OT_DATA/run/control.sock --max-time 1800 -X POST" "$STUB_LOG"
+  grep -q -- '--data-binary {"profile":"lean"} http://localhost/profile' "$STUB_LOG"
+  # Core's supervisor swaps the engines; the installer neither stops core nor
+  # touches the chat engines, and only moves the reranker (off in lean).
+  run ! grep -q 'opentruffle-core.service' <(grep -v is-active "$STUB_LOG")
+  run ! grep -q 'ot-llm-core.service' "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ stop ot-llm-rerank.service" "$STUB_LOG"
+  # The downloads come first; the profile is recorded for the installer and the toml.
+  [ "$(line_of 'models pull')" -lt "$(line_of 'POST')" ]
+  grep -qx 'profile = "lean"' "$OT_CONFIG_FILE"
+  [ "$(cat "$OT_DATA/engines/profile")" = lean ]
+
+  # Back to standard, the reranker starts again. When the switch also changes
+  # [engines] rerank_url (read at start), core is restarted after it; the
+  # engines keep running.
+  ot_config_unset engines rerank_url
+  : >"$STUB_LOG"
+  run "$DEPLOY_DIR/install.sh" --no-dream profile standard
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  grep -q -- '--data-binary {"profile":"standard"} http://localhost/profile' "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-llm-rerank.service" "$STUB_LOG"
+  [ "$(ot_toml_get engines rerank_url)" = http://127.0.0.1:7307 ]
+  [ "$(line_of 'POST')" -lt "$(line_of 'restart opentruffle-core.service')" ]
+  run ! grep -q 'stop opentruffle-core.service' "$STUB_LOG"
+}
+
+@test "profile: when core refuses, nothing changes and the reranker follows the old profile" {
+  [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
+  profile_fixture
+  control_stub '409 {"error":{"code":"profile_switch_failed","message":"cannot switch to the lean profile: missing core/x.gguf"}}'
+  run "$DEPLOY_DIR/install.sh" --no-dream profile lean
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"core could not switch to the lean profile: cannot switch to the lean profile: missing core/x.gguf"* ]]
+  [[ "$output" == *"profile unchanged (standard)"* ]]
+  grep -qx 'profile = "standard"' "$OT_CONFIG_FILE"
+  [ "$(cat "$OT_DATA/engines/profile")" = standard ]
+  # Stopped for the switch, started again for standard after the rollback.
+  [ "$(line_of 'stop ot-llm-rerank.service')" -lt "$(line_of 'start --no-block ot-llm-rerank.service')" ]
+  run ! grep -q 'opentruffle-core.service' <(grep -v is-active "$STUB_LOG")
+}
+
+@test "profile: a running core without a control socket (or --force) is stopped for the switch" {
+  [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
+  profile_fixture
+  # No socket: core predates it, or is still starting.
+  run "$DEPLOY_DIR/install.sh" --no-dream profile lean
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"does not answer on $OT_DATA/run/control.sock"* ]]
   grep -q "stop opentruffle-core.service" "$STUB_LOG"
   # lean: ot-llm-core restarted with the Q4 launch environment, Gufo and the
   # reranker stopped, embeddings (environment unchanged) left alone.
@@ -165,6 +222,16 @@ line_of() { grep -n -- "$1" "$STUB_LOG" | head -n 1 | cut -d: -f1; }
   [ "$(ot_active_profile)" = lean ]
   # The models are pulled before core is stopped.
   [ "$(line_of 'models pull')" -lt "$(line_of 'stop opentruffle-core.service')" ]
+
+  # --force skips the socket even when core answers on it.
+  control_stub
+  : >"$STUB_LOG"
+  run "$DEPLOY_DIR/install.sh" --no-dream profile standard --force
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  run ! grep -q '^curl' "$STUB_LOG"
+  grep -q "stop opentruffle-core.service" "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ start opentruffle-core.service" "$STUB_LOG"
+  [ "$(ot_active_profile)" = standard ]
 }
 
 @test "profile: the old chat engine is stopped before the new one starts; a stopped core stays stopped" {

@@ -1,5 +1,10 @@
 name: ci
 
+# Spec §7.4: unit and integration tests on macOS and Linux, the cross-view E2E
+# journeys (Playwright: desktop Chromium on Linux, WebKit with the iPhone 15
+# profile on both), and the Dream trainer's CPU tests. The deploy checks and
+# the container images run in images.yml.
+
 on:
   push:
     branches: [main]
@@ -32,5 +37,77 @@ jobs:
         run: pnpm typecheck
       - name: Build
         run: pnpm build
-      - name: Unit tests
+      - name: Unit and integration tests
         run: pnpm test
+
+  e2e:
+    name: e2e / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Every journey in desktop Chromium, the @mobile ones in WebKit.
+          - os: ubuntu-latest
+            browsers: chromium webkit
+            projects: ""
+          # §7.4: macOS runs the WebKit (iPhone 15) journeys.
+          - os: macos-latest
+            browsers: webkit
+            projects: --project e2e-iphone
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Playwright version
+        id: pw
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >>"$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}-${{ matrix.browsers }}
+      - name: Install Playwright browsers (${{ matrix.browsers }})
+        run: |
+          # The system libraries are not cached: install them on every Linux run.
+          if [ "$RUNNER_OS" = Linux ]; then
+            pnpm exec playwright install --with-deps ${{ matrix.browsers }}
+          else
+            pnpm exec playwright install ${{ matrix.browsers }}
+          fi
+      - name: E2E journeys (builds the workspace, starts the devworld stack)
+        run: pnpm test:e2e ${{ matrix.projects }}
+      - name: Upload the Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-${{ matrix.os }}
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  trainer:
+    name: dream-trainer (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: python/dream-trainer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: python/dream-trainer/uv.lock
+      - name: Sync the locked environment (Python from .python-version)
+        run: uv sync --locked
+      - name: Tests
+        run: uv run --locked pytest

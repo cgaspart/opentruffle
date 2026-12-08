@@ -57,7 +57,7 @@ ot_options_resolve() {
 }
 
 # --profile (given or remembered for a new install), else the profile the
-# engines run now: a rerun after a switch in Settings → Engines keeps it.
+# engines run now: a rerun after a switch in Settings → Models keeps it.
 ot_effective_profile() {
   if [[ -n "$OT_PROFILE" ]]; then
     printf '%s' "$OT_PROFILE"
@@ -157,14 +157,14 @@ ot_step_runtime() {
     if [[ -z "$version" ]]; then
       if ot_is_dry_run; then
         version=latest
-        printf '+ resolve the latest release from %s\n' "$OT_RELEASE_LATEST_URL"
+        printf '+ resolve the latest release from %s\n' "$(ot_release_latest_url)"
       else
         version=$(ot_release_latest_version)
       fi
     fi
     ot_pubkey_resolve || ot_is_dry_run || ot_die "no release signing key: use the published install.sh or pass --pubkey"
     if ot_is_dry_run && [[ "$version" == latest ]]; then
-      ot_fetch "$OT_RELEASE_BASE_URL/v<latest>/opentruffle-<latest>-linux-x64.tar.zst" "$OT_DOWNLOAD_DIR/<latest>/"
+      ot_fetch "$(ot_release_base_url)/v<latest>/opentruffle-<latest>-linux-x64.tar.zst" "$OT_DOWNLOAD_DIR/<latest>/"
       printf '+ minisign -V (release key) && extract -> %s/releases/<latest>\n' "$OT_OPT"
       OT_INSTALL_VERSION=''
       ot_node_install "${OT_NODE_VERSION:?}"

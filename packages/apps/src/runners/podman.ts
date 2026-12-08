@@ -1,6 +1,17 @@
-import { randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { dirname, posix } from 'node:path';
+import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
+import {
+  Agent,
+  createServer,
+  request as httpRequest,
+  type IncomingHttpHeaders,
+  type OutgoingHttpHeaders,
+  type Server,
+} from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join, posix } from 'node:path';
 import { APP_LIMITS, type Logger } from '@opentruffle/shared';
 import { isValidOciRef } from '../manifest.js';
 import { type Exec, nodeExec } from './exec.js';
@@ -24,6 +35,20 @@ import {
 //
 // Secrets reach the container as `-e NAME` flags whose values come from the podman client's own
 // environment, so they never appear in argv (`ps`) or on disk.
+//
+// MCP access (§2.2: an app's MCP port is never published to the host). Under rootless Podman the
+// `ot-apps` bridge lives in the rootless network namespace, which host processes such as core
+// cannot route into. So core runs one small relay inside that namespace
+// (`podman unshare --rootless-netns node -e <relay>`): for each foreground container it listens
+// on a Unix socket (mode 0600, in core's private run directory) and forwards connections to the
+// container's `ot-apps` address. Unix sockets live in the filesystem, so core reaches them from
+// the host namespace while the container port stays inside the namespace. The MCP client needs an
+// HTTP URL, so core fronts each socket with an in-process proxy on an ephemeral 127.0.0.1 port
+// that forwards only requests carrying the connection's app token (OT_APP_TOKEN): an app image
+// that forgets to check the token is still unreachable to other local processes, and the
+// endpoint disappears with core. Where the relay cannot run (a remote podman client such as a
+// Podman machine on macOS, rootful podman), `mcpAccess: 'auto'` falls back to publishing the
+// port on 127.0.0.1 only, guarded by the app token the SDK checks.
 // ---------------------------------------------------------------------------
 
 export interface PodmanRunnerOptions {
@@ -45,6 +70,20 @@ export interface PodmanRunnerOptions {
   contextSocket?: string;
   /** Binary name (default `podman`). */
   bin?: string;
+  /**
+   * How core reaches a foreground container's MCP port: `relay` (never published; see above),
+   * `publish` (a random 127.0.0.1 port), or `auto` (default): the relay on Linux when it starts,
+   * else publish. With a scripted `exec` (not nodeExec) and no `spawn`, `auto` means publish.
+   */
+  mcpAccess?: 'auto' | 'relay' | 'publish';
+  /** Directory for the relay's Unix sockets (default `<dir of contextSocket>/app-mcp`, else a private temp dir). */
+  relayDir?: string;
+  /** Starts the relay process (default node:child_process spawn); tests run the relay without podman. */
+  spawn?: typeof nodeSpawn;
+  /** Node binary the relay runs with inside the rootless network namespace (default process.execPath). */
+  nodeBin?: string;
+  /** How long the relay may take to come up (default 20 s). */
+  relayStartTimeoutMs?: number;
 }
 
 export const CONTAINER_CONTEXT_SOCKET = '/run/opentruffle/context.sock';
@@ -88,6 +127,338 @@ const LABEL_CONN = 'dev.opentruffle.connection';
 
 const containerName = (appId: string, connectionId: string | null, suffix: string) =>
   `ot-app-${appId.replace(/[^a-zA-Z0-9_.-]/g, '-')}-${(connectionId ?? 'install').slice(0, 26)}${suffix}`;
+
+// ---------------------------------------------------------------------------
+// MCP relay (runs inside the rootless network namespace) and the authenticating loopback proxy
+// ---------------------------------------------------------------------------
+
+/**
+ * The relay program, run with `node -e` inside `podman unshare --rootless-netns`. Commands arrive
+ * as JSON lines on stdin and are answered on stdout with the same `req`. It exits when stdin
+ * closes, so it never outlives core.
+ *   {"op":"open","req","id","socket","host","port"}  listen on `socket`, forward to host:port
+ *   {"op":"close","req","id"}                        stop listening, drop open connections
+ */
+export const MCP_RELAY_SCRIPT = `'use strict';
+const net = require('node:net');
+const fs = require('node:fs');
+const readline = require('node:readline');
+const servers = new Map();
+const reply = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+process.stdout.on('error', () => process.exit(0));
+const unlink = (p) => { try { fs.unlinkSync(p); } catch {} };
+function close(id) {
+  const s = servers.get(id);
+  if (!s) return;
+  servers.delete(id);
+  s.server.close();
+  for (const c of s.conns) c.destroy();
+  unlink(s.socket);
+}
+function open(m) {
+  close(m.id);
+  unlink(m.socket);
+  const conns = new Set();
+  const server = net.createServer((c) => {
+    const t = net.connect({ host: m.host, port: m.port });
+    conns.add(c);
+    conns.add(t);
+    const end = () => { c.destroy(); t.destroy(); conns.delete(c); conns.delete(t); };
+    for (const s of [c, t]) { s.on('error', end); s.on('close', end); }
+    c.pipe(t);
+    t.pipe(c);
+  });
+  server.once('error', (e) => reply({ req: m.req, error: String((e && e.message) || e) }));
+  server.listen(m.socket, () => {
+    try { fs.chmodSync(m.socket, 0o600); } catch {}
+    servers.set(m.id, { server, conns, socket: m.socket });
+    reply({ req: m.req, ok: true });
+  });
+}
+readline.createInterface({ input: process.stdin })
+  .on('line', (line) => {
+    let m;
+    try { m = JSON.parse(line); } catch { return; }
+    if (!m || typeof m.id !== 'string') return;
+    if (m.op === 'open') open(m);
+    else if (m.op === 'close') { close(m.id); reply({ req: m.req, ok: true }); }
+  })
+  .on('close', () => { for (const id of [...servers.keys()]) close(id); process.exit(0); });
+reply({ ready: true });
+`;
+
+interface McpRelay {
+  readonly alive: boolean;
+  open(id: string, socket: string, host: string, port: number): Promise<void>;
+  close(id: string): Promise<void>;
+  /** Called once when the relay process exits; returns an unsubscribe function. */
+  onExit(fn: (detail: string) => void): () => void;
+  stop(): void;
+}
+
+/** Start the relay with `argv` and wait for its ready line. */
+function startMcpRelay(
+  spawnFn: typeof nodeSpawn,
+  argv: readonly [string, ...string[]],
+  o: { timeoutMs: number; log?: Logger | undefined },
+): Promise<McpRelay> {
+  const [cmd, ...args] = argv;
+  let child: ChildProcess;
+  try {
+    child = spawnFn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (err) {
+    return Promise.reject(new RunnerError(`cannot start the MCP relay: ${(err as Error).message}`));
+  }
+  let alive = true;
+  let stderr = '';
+  let buf = '';
+  let nextReq = 0;
+  const pending = new Map<number, { resolve(): void; reject(e: Error): void }>();
+  const exitFns = new Set<(detail: string) => void>();
+  let onReady: ((err?: Error) => void) | null = null;
+
+  child.stderr?.setEncoding('utf8');
+  child.stderr?.on('data', (d: string) => {
+    stderr = tailText(stderr + d, 2000);
+  });
+  child.stdout?.setEncoding('utf8');
+  child.stdout?.on('data', (d: string) => {
+    buf += d;
+    for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      let m: { ready?: boolean; req?: number; ok?: boolean; error?: string };
+      try {
+        m = JSON.parse(line) as typeof m;
+      } catch {
+        continue;
+      }
+      if (m.ready) {
+        onReady?.();
+        continue;
+      }
+      const p = typeof m.req === 'number' ? pending.get(m.req) : undefined;
+      if (!p) continue;
+      pending.delete(m.req as number);
+      if (m.ok) p.resolve();
+      else p.reject(new RunnerError(`MCP relay: ${m.error ?? 'request failed'}`));
+    }
+  });
+  // stdin breaks when the relay exits; a late write must not crash core.
+  child.stdin?.on('error', () => undefined);
+  const exited = (detail: string) => {
+    if (!alive) return;
+    alive = false;
+    const why = `${detail}${stderr.trim() ? `: ${stderr.trim()}` : ''}`;
+    onReady?.(new RunnerError(`the MCP relay did not start (${why})`));
+    for (const p of pending.values()) p.reject(new RunnerError(`the MCP relay exited (${why})`));
+    pending.clear();
+    o.log?.warn('MCP relay exited', { detail: why });
+    for (const fn of exitFns) fn(why);
+    exitFns.clear();
+  };
+  child.on('error', (err) => exited(err.message));
+  child.on('exit', (code, signal) => exited(signal ? `signal ${signal}` : `exit code ${code}`));
+
+  const send = (cmd: { op: 'open' | 'close'; id: string } & Record<string, unknown>): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const stdin = child.stdin;
+      if (!alive || !stdin?.writable) {
+        reject(new RunnerError('the MCP relay is not running'));
+        return;
+      }
+      const req = nextReq++;
+      pending.set(req, { resolve, reject });
+      stdin.write(`${JSON.stringify({ ...cmd, req })}\n`);
+    });
+
+  const relay: McpRelay = {
+    get alive() {
+      return alive;
+    },
+    open: (id, socket, host, port) => send({ op: 'open', id, socket, host, port }),
+    close: (id) => send({ op: 'close', id }),
+    onExit(fn) {
+      if (!alive) {
+        fn('not running');
+        return () => undefined;
+      }
+      exitFns.add(fn);
+      return () => {
+        exitFns.delete(fn);
+      };
+    },
+    stop() {
+      if (!alive) return;
+      child.stdin?.end();
+      const t = setTimeout(() => {
+        if (alive) child.kill('SIGKILL');
+      }, 2000);
+      t.unref();
+    },
+  };
+  return new Promise<McpRelay>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      onReady = null;
+      child.kill('SIGKILL');
+      reject(
+        new RunnerError(`the MCP relay did not start within ${o.timeoutMs} ms${stderr ? `: ${stderr.trim()}` : ''}`),
+      );
+    }, o.timeoutMs);
+    onReady = (err) => {
+      onReady = null;
+      clearTimeout(timer);
+      if (err) {
+        reject(err);
+        return;
+      }
+      // The relay must not keep core's event loop alive; it exits by itself when core does (its
+      // stdin closes).
+      child.unref();
+      for (const s of [child.stdin, child.stdout, child.stderr]) (s as { unref?: () => void } | null)?.unref?.();
+      resolve(relay);
+    };
+  });
+}
+
+/** Constant-time check of `Authorization: Bearer <token>`. */
+function bearerMatches(header: string | undefined, token: string): boolean {
+  const m = /^Bearer\s+(\S+)\s*$/i.exec(header ?? '');
+  if (!m) return false;
+  return timingSafeEqual(createHash('sha256').update(m[1]!).digest(), createHash('sha256').update(token).digest());
+}
+
+const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'upgrade', 'te']);
+
+function forwardHeaders(h: IncomingHttpHeaders, extra: OutgoingHttpHeaders = {}): OutgoingHttpHeaders {
+  const out: OutgoingHttpHeaders = {};
+  for (const [k, v] of Object.entries(h)) if (v !== undefined && !HOP_BY_HOP.has(k)) out[k] = v;
+  return { ...out, ...extra };
+}
+
+interface McpProxy {
+  url(path: string): string;
+  close(): Promise<void>;
+}
+
+/**
+ * Core's loopback front for one relay socket: an HTTP proxy on 127.0.0.1:<ephemeral> that streams
+ * requests and responses (SSE included) through the socket, refusing requests without the app
+ * token when the connection has one.
+ */
+async function startMcpProxy(o: { socketPath: string; token?: string | undefined; host: string }): Promise<McpProxy> {
+  const agent = new Agent({ keepAlive: true });
+  const server: Server = createServer((req, res) => {
+    if (o.token && !bearerMatches(req.headers.authorization, o.token)) {
+      req.resume();
+      res.writeHead(401, { 'content-type': 'application/json', 'www-authenticate': 'Bearer' });
+      res.end(JSON.stringify({ error: { code: 'unauthorized', message: 'app token required' } }));
+      return;
+    }
+    const up = httpRequest(
+      {
+        socketPath: o.socketPath,
+        agent,
+        method: req.method,
+        path: req.url,
+        headers: forwardHeaders(req.headers, { host: o.host }),
+      },
+      (ur) => {
+        res.writeHead(ur.statusCode ?? 502, forwardHeaders(ur.headers));
+        ur.on('error', () => res.destroy());
+        ur.pipe(res);
+      },
+    );
+    up.on('error', (err) => {
+      if (res.headersSent) {
+        res.destroy(err);
+        return;
+      }
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({ error: { code: 'bad_gateway', message: `app MCP server unreachable: ${err.message}` } }),
+      );
+    });
+    // A client that goes away (an aborted SSE stream) ends the upstream request too.
+    res.on('close', () => {
+      if (!res.writableFinished) up.destroy();
+    });
+    req.pipe(up);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: (path) => `http://127.0.0.1:${port}${path}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+        agent.destroy();
+      }),
+  };
+}
+
+/** Wait until an HTTP server answers through the Unix socket (any status counts). */
+async function waitForSocketHttp(
+  socketPath: string,
+  path: string,
+  o: { timeoutMs: number; isAlive: () => boolean },
+): Promise<void> {
+  const deadline = Date.now() + o.timeoutMs;
+  let delay = 50;
+  for (;;) {
+    if (!o.isAlive()) throw new RunnerError('the app exited before it accepted connections');
+    const ok = await new Promise<boolean>((resolve) => {
+      const r = httpRequest({ socketPath, path, method: 'GET', timeout: 2000 }, (res) => {
+        res.resume();
+        resolve(true);
+      });
+      r.on('timeout', () => r.destroy(new Error('timeout')));
+      r.on('error', () => resolve(false));
+      r.end();
+    });
+    if (ok) return;
+    if (Date.now() > deadline) throw new RunnerError('the app did not listen on its MCP port in time');
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(delay * 2, 500);
+  }
+}
+
+/** Create (or check) a private directory for the relay sockets: ours, a real directory, mode 0700. */
+function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  const uid = process.getuid?.();
+  if (!st.isDirectory() || (uid !== undefined && st.uid !== uid)) {
+    throw new RunnerError(`refusing to use ${dir} for MCP relay sockets: not a directory owned by this user`);
+  }
+  if ((st.mode & 0o077) !== 0) chmodSync(dir, 0o700);
+}
+
+/** The container's address on `network` from `podman inspect` (NetworkSettings.Networks). */
+export function parseContainerAddress(stdout: string, network: string): string | null {
+  let nets: Record<string, { IPAddress?: string; GlobalIPv6Address?: string }> | null;
+  try {
+    nets = JSON.parse(stdout) as typeof nets;
+  } catch {
+    return null;
+  }
+  if (!nets || typeof nets !== 'object') return null;
+  const pick = (n?: { IPAddress?: string; GlobalIPv6Address?: string }) => n?.IPAddress || n?.GlobalIPv6Address || null;
+  return (
+    pick(nets[network]) ??
+    Object.values(nets)
+      .map(pick)
+      .find((a): a is string => !!a) ??
+    null
+  );
+}
 
 function hasControlChar(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
@@ -322,10 +693,8 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
   };
 
   /**
-   * The loopback address the container's MCP port is published on. Under rootless Podman the
-   * `ot-apps` bridge lives inside the rootless network namespace, so core (a host process) can
-   * reach a container only through a published port; it is bound to 127.0.0.1 and every request
-   * must carry the connection's app token.
+   * The loopback address the container's MCP port is published on, when the relay cannot run
+   * (see the header): bound to 127.0.0.1, and every request must carry the connection's app token.
    */
   const publishedAddress = async (name: string, port: number): Promise<{ host: string; port: number }> => {
     const r = await must(['port', name, `${port}/tcp`], {}, 'port');
@@ -344,6 +713,63 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
     return r.code === 0 && r.stdout.trim() === 'true';
   };
 
+  // ---- MCP access: the relay in the rootless network namespace, or a published port ----------
+  const mcpAccess = o.mcpAccess ?? 'auto';
+  const spawnFn = o.spawn ?? nodeSpawn;
+  const relayDir =
+    o.relayDir ??
+    (o.contextSocket
+      ? join(dirname(o.contextSocket), 'app-mcp')
+      : join(tmpdir(), `opentruffle-app-mcp-${process.getuid?.() ?? 'user'}`));
+  let relay: McpRelay | null = null;
+  let relayStarting: Promise<McpRelay | null> | null = null;
+  let relayUnavailable: string | null = null;
+
+  /** The running relay, started on first use; null when this runner publishes ports instead. */
+  const relayFor = async (): Promise<McpRelay | null> => {
+    if (mcpAccess === 'publish') return null;
+    // A scripted podman (tests) has no rootless network namespace to relay from.
+    const scripted = o.exec !== undefined && o.exec !== nodeExec && !o.spawn;
+    if (mcpAccess === 'auto' && (process.platform !== 'linux' || scripted)) return null;
+    if (relay?.alive) return relay;
+    if (mcpAccess === 'auto' && relayUnavailable) return null;
+    relayStarting ??= (async () => {
+      try {
+        ensurePrivateDir(relayDir);
+        // A local podman (no --url): `unshare` joins the rootless network namespace of this user,
+        // which the remote API cannot do.
+        relay = await startMcpRelay(
+          spawnFn,
+          [bin, 'unshare', '--rootless-netns', o.nodeBin ?? process.execPath, '-e', MCP_RELAY_SCRIPT],
+          { timeoutMs: o.relayStartTimeoutMs ?? 20_000, log },
+        );
+        log?.info('MCP relay started in the rootless network namespace', { dir: relayDir });
+        return relay;
+      } catch (err) {
+        if (mcpAccess === 'relay') throw err;
+        relayUnavailable = (err as Error).message;
+        log?.warn('MCP relay unavailable; publishing app MCP ports on 127.0.0.1 instead', {
+          reason: relayUnavailable,
+        });
+        return null;
+      } finally {
+        relayStarting = null;
+      }
+    })();
+    return relayStarting;
+  };
+
+  /** Short, fixed-length socket names: sun_path is limited to 104-108 bytes. */
+  const relaySocketPath = (name: string) =>
+    join(relayDir, `${createHash('sha256').update(name).digest('hex').slice(0, 16)}.sock`);
+
+  const containerAddress = async (name: string, net: string): Promise<string> => {
+    const r = await must(['inspect', '--format', '{{json .NetworkSettings.Networks}}', name], {}, 'inspect');
+    const addr = parseContainerAddress(r.stdout.trim(), net);
+    if (!addr) throw new RunnerError(`container ${name} has no address on network ${net}`);
+    return addr;
+  };
+
   return {
     kind: 'podman',
 
@@ -351,6 +777,10 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
       const image = imageOf(spec);
       const name = containerName(spec.appId, spec.connectionId, '');
       const { args, env } = containerArgs(spec);
+      const net = spec.egress === 'none' ? 'none' : network;
+      // §2.2: through the relay the MCP port is never published; without it, loopback only, on a
+      // random host port read back with `podman port`.
+      const viaRelay = net === 'none' ? null : await relayFor();
       await must(
         [
           'run',
@@ -359,9 +789,7 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
           '--name',
           name,
           ...args,
-          // Loopback only, random host port (read back with `podman port`).
-          '--publish',
-          `127.0.0.1::${spec.port}`,
+          ...(viaRelay ? [] : ['--publish', `127.0.0.1::${spec.port}`]),
           '-e',
           'OT_MCP_HOST',
           '-e',
@@ -380,13 +808,36 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
       let alive = true;
       let stopped = false;
       let monitor: NodeJS.Timeout | undefined;
+      let proxy: McpProxy | null = null;
+      let relayOpen = false;
+      let unwatchRelay: () => void = () => undefined;
       const exitFns: ((i: { code: number | null; stderrTail: string }) => void)[] = [];
+      /** Tear down core's side of the MCP access: the loopback proxy and the relay socket. */
+      const closeAccess = async () => {
+        unwatchRelay();
+        const p = proxy;
+        proxy = null;
+        await p?.close();
+        if (relayOpen && viaRelay?.alive) {
+          relayOpen = false;
+          await viaRelay.close(name).catch(() => undefined);
+        }
+      };
       const stop = async () => {
         if (stopped) return;
         stopped = true;
         alive = false;
         clearInterval(monitor);
+        await closeAccess();
         await podman(['rm', '--force', '--time', '10', name], { timeoutMs: 60_000 });
+      };
+      /** The server is gone on its own: report it once so the next use starts it again. */
+      const died = (info: { code: number | null; stderrTail: string }) => {
+        if (stopped || !alive) return;
+        alive = false;
+        clearInterval(monitor);
+        void closeAccess();
+        for (const fn of exitFns) fn(info);
       };
       /** Notice a container that died on its own (crash, OOM kill) so the next use restarts it. */
       const watch = () => {
@@ -394,13 +845,12 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
           void isRunning(name)
             .then(async (running) => {
               if (running || stopped || !alive) return;
-              alive = false;
               clearInterval(monitor);
               const st = await podman(['inspect', '--format', '{{.State.ExitCode}}', name]);
               const logs = await podman(['logs', '--tail', '50', name]);
               const code = st.code === 0 ? Number(st.stdout.trim()) : null;
               log?.warn('app container exited', { app: spec.appId, connection: spec.connectionId, code });
-              for (const fn of exitFns) fn({ code, stderrTail: tailText(`${logs.stdout}${logs.stderr}`) });
+              died({ code, stderrTail: tailText(`${logs.stdout}${logs.stderr}`) });
             })
             .catch((err: unknown) => {
               log?.warn('container status check failed', {
@@ -413,11 +863,7 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
         monitor.unref();
       };
       try {
-        const addr = await publishedAddress(name, spec.port);
-        const url = `http://${addr.host.includes(':') ? `[${addr.host}]` : addr.host}:${addr.port}${spec.path}`;
         const internalUrl = `http://${name}:${spec.port}${spec.path}`;
-        const wait =
-          o.waitReady ?? ((u: string, w: { timeoutMs: number; isAlive: () => boolean }) => waitForHttp(u, w));
         let running = true;
         const poll = setInterval(() => {
           void isRunning(name)
@@ -429,12 +875,36 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
             });
         }, 1000);
         poll.unref();
+        const timeoutMs = o.startTimeoutMs ?? 30_000;
+        let url: string;
         try {
-          await wait(url, { timeoutMs: o.startTimeoutMs ?? 30_000, isAlive: () => running });
+          if (viaRelay) {
+            const socketPath = relaySocketPath(name);
+            await viaRelay.open(name, socketPath, await containerAddress(name, net), spec.port);
+            relayOpen = true;
+            await waitForSocketHttp(socketPath, spec.path, { timeoutMs, isAlive: () => running && viaRelay.alive });
+            proxy = await startMcpProxy({ socketPath, token: spec.env.OT_APP_TOKEN, host: `${name}:${spec.port}` });
+            url = proxy.url(spec.path);
+            unwatchRelay = viaRelay.onExit((detail) => {
+              log?.warn('app MCP endpoint lost with the relay', { app: spec.appId, connection: spec.connectionId });
+              died({ code: null, stderrTail: `the MCP relay exited (${detail})` });
+            });
+          } else {
+            const addr = await publishedAddress(name, spec.port);
+            url = `http://${addr.host.includes(':') ? `[${addr.host}]` : addr.host}:${addr.port}${spec.path}`;
+            const wait =
+              o.waitReady ?? ((u: string, w: { timeoutMs: number; isAlive: () => boolean }) => waitForHttp(u, w));
+            await wait(url, { timeoutMs, isAlive: () => running });
+          }
         } finally {
           clearInterval(poll);
         }
-        log?.info('app container started', { app: spec.appId, connection: spec.connectionId, name });
+        log?.info('app container started', {
+          app: spec.appId,
+          connection: spec.connectionId,
+          name,
+          mcp: viaRelay ? 'relay' : 'published',
+        });
         watch();
         return {
           url,

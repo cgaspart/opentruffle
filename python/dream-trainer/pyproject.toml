@@ -35,6 +35,8 @@ dev = [
   # NF4 on CPU: the quantisation path (fused experts included) is tested without a GPU.
   "bitsandbytes==0.50.0",
   "accelerate==1.16.0",
+  # Parquet sources in scripts/build-evals-pack.py (tested by tests/test_build_evals_pack.py).
+  "pyarrow==26.0.1",
 ]
 
 [build-system]
