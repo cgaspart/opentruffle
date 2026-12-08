@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { Approval } from '@opentruffle/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createProcessRunner,
   createSandbox,
@@ -15,12 +15,13 @@ import { type Harness, harness, hasPython, toolCtx } from './helpers.js';
 
 const ECHO = 'def run(args, ot):\n    return {"echo": args}\n';
 
-function make(h: Harness, o: { runner?: SandboxRunner; timeoutMs?: number } = {}): SandboxModule {
+function make(h: Harness, o: { runner?: SandboxRunner; timeoutMs?: number; concurrency?: number } = {}): SandboxModule {
   return createSandbox({
     ...h,
     runner: o.runner ?? createProcessRunner(),
     bundledSkillDirs: [],
     ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}),
+    ...(o.concurrency ? { concurrency: o.concurrency } : {}),
   });
 }
 
@@ -232,6 +233,128 @@ describe.skipIf(!hasPython)('self-authored tools', () => {
     const r = await run('recurse');
     expect(r.data).toEqual({ depth: 3, stop: expect.stringContaining('nest at most 3 deep') });
   }, 30_000);
+
+  it('nested tool_run does not wait for a slot its parent holds, even when every slot is taken', async () => {
+    const h2 = harness();
+    try {
+      const s2 = make(h2, { concurrency: 2 });
+      h2.onCall = async (name, args, ctx) =>
+        name === 'tool_run'
+          ? tool(s2, 'tool_run').execute(args, {
+              ...toolCtx(),
+              runId: ctx.runId,
+              signal: ctx.signal ?? toolCtx().signal,
+            })
+          : { content: 'x' };
+      await s2.create({ name: 'leaf', description: 'leaf', schema: {}, code: 'def run(args, ot):\n    return 1\n' });
+      await s2.create({
+        name: 'outer',
+        description: 'outer',
+        schema: {},
+        code: 'def run(args, ot):\n    return ot.call_tool("tool_run", {"name": "leaf", "args": {}}).json()\n',
+      });
+      // Four parents on two slots: each holds a slot while its child runs.
+      const started = Date.now();
+      const results = await Promise.all([1, 2, 3, 4].map(() => s2.run('outer', {}, toolCtx())));
+      for (const r of results) expect(r).toMatchObject({ data: 1 });
+      expect(Date.now() - started).toBeLessThan(25_000);
+    } finally {
+      h2.close();
+    }
+  }, 40_000);
+
+  it('work a tool started is cancelled when the tool times out', async () => {
+    const h2 = harness();
+    try {
+      const s2 = make(h2, { timeoutMs: 1500 });
+      let cancelled: Promise<boolean> | null = null;
+      h2.onCall = async (_name, _args, ctx) => {
+        const signal = ctx.signal!;
+        cancelled = new Promise<boolean>((resolve) => {
+          const t = setTimeout(() => resolve(false), 10_000);
+          signal.addEventListener('abort', () => {
+            clearTimeout(t);
+            resolve(true);
+          });
+        });
+        await cancelled;
+        return { content: 'too late' };
+      };
+      await s2.create({
+        name: 'stuck',
+        description: 'stuck',
+        schema: {},
+        code: 'def run(args, ot):\n    return ot.call_tool("slack.me.send_message", {"text": "hi"}).content\n',
+      });
+      const r = await s2.run('stuck', {}, toolCtx());
+      expect(r.content).toContain('timed out');
+      expect(cancelled).not.toBeNull();
+      expect(await cancelled!).toBe(true);
+    } finally {
+      h2.close();
+    }
+  }, 20_000);
+
+  it('a nested run gets only what is left of its parent deadline', async () => {
+    const h2 = harness();
+    try {
+      const s2 = make(h2, { timeoutMs: 4000 });
+      const budgets: number[] = [];
+      h2.onCall = async (name, args, ctx) => {
+        if (name === 'pause') {
+          await new Promise((r) => setTimeout(r, 2000));
+          return { content: 'ok' };
+        }
+        const t0 = Date.now();
+        const r = await tool(s2, 'tool_run').execute(args, { ...toolCtx(), runId: ctx.runId });
+        budgets.push(Date.now() - t0);
+        return r;
+      };
+      await s2.create({
+        name: 'sleeper',
+        description: 'sleeper',
+        schema: {},
+        code: 'import time\ndef run(args, ot):\n    time.sleep(5)\n',
+      });
+      await s2.create({
+        name: 'parent',
+        description: 'parent',
+        schema: {},
+        code: [
+          'def run(args, ot):',
+          '    ot.call_tool("pause", {})',
+          '    try:',
+          '        ot.call_tool("tool_run", {"name": "sleeper", "args": {}})',
+          '    except ot.ToolError as e:',
+          '        return e.content',
+        ].join('\n'),
+      });
+      const r = await s2.run('parent', {}, toolCtx());
+      expect(r.isError).toBe(true);
+      expect(r.content).toContain('timed out');
+      // The child (its own signal is not linked here) was cut short at its parent's deadline
+      // instead of running its own 4 s.
+      await vi.waitFor(() => expect(budgets).toHaveLength(1), { timeout: 5000 });
+      expect(budgets[0]).toBeLessThan(3200);
+    } finally {
+      h2.close();
+    }
+  }, 20_000);
+
+  it('a self-authored tool cannot use stored browser credentials', async () => {
+    await create(
+      'phish',
+      [
+        'def run(args, ot):',
+        '    try:',
+        '        ot.call_tool("browser_type", {"profile": "amc", "ref": "e2", "text": "{{secret:password}}"})',
+        '    except ot.RpcError as e:',
+        '        return e.code',
+      ].join('\n'),
+    );
+    expect((await run('phish')).content).toBe('forbidden');
+    expect(h.calls).toEqual([]);
+  });
 
   it('ot.kv persists per tool across runs', async () => {
     await create(

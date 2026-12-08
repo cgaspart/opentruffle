@@ -97,6 +97,19 @@ class ToolResult:
         return f"ToolResult(content={self.content!r}, data={self.data!r})"
 
 
+def _encode(message: dict[str, Any], default: Any = None) -> str:
+    """One protocol line: strict JSON (no NaN or Infinity), ASCII-only.
+
+    Raises ``ValueError`` for values JSON cannot represent and ``TypeError`` for unserialisable ones.
+    """
+    try:
+        return json.dumps(message, ensure_ascii=True, allow_nan=False, default=default, separators=(",", ":"))
+    except ValueError as exc:
+        if "Out of range float" in str(exc):
+            raise ValueError("NaN and Infinity cannot be sent to opentruffle (JSON has no such numbers)") from None
+        raise
+
+
 class _Channel:
     """Newline-delimited JSON requests to core; one request in flight at a time."""
 
@@ -107,7 +120,9 @@ class _Channel:
         self._next = 1
 
     def send(self, message: dict[str, Any]) -> None:
-        line = json.dumps(message, ensure_ascii=False, default=str, separators=(",", ":"))
+        # Strict JSON: NaN/Infinity are refused here (core could not parse them), and non-ASCII
+        # text (including lone surrogates) is escaped so the line always encodes.
+        line = _encode(message, default=str)
         self._w.write(line + "\n")
         self._w.flush()
 
@@ -115,7 +130,10 @@ class _Channel:
         with self._lock:
             rid = self._next
             self._next += 1
-            self.send({"type": "request", "id": rid, "method": method, "params": params})
+            try:
+                self.send({"type": "request", "id": rid, "method": method, "params": params})
+            except ValueError as exc:
+                raise RpcError(f"{method}: {exc}", "invalid_params") from None
             while True:
                 raw = self._r.readline()
                 if not raw:

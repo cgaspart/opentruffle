@@ -124,9 +124,11 @@ def main(argv: list[str]) -> int:
 
     def finish(payload: dict[str, Any]) -> int:
         try:
-            line = json.dumps({"type": "result", **payload}, ensure_ascii=False, default=_default)
-        except (TypeError, ValueError) as exc:
-            line = json.dumps({"type": "result", "ok": False, "error": _error(exc)})
+            line = ot._encode({"type": "result", **payload}, default=_default)
+        except (TypeError, ValueError, RecursionError) as exc:
+            err = _error(exc)
+            err["message"] = f"the tool's result cannot be sent: {err['message']}"
+            line = ot._encode({"type": "result", "ok": False, "error": err}, default=str)
         proto.write(line + "\n")
         proto.flush()
         return 0

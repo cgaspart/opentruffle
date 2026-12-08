@@ -1,3 +1,4 @@
+import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { BrowserError } from './driver.js';
 
@@ -66,6 +67,41 @@ export function checkUrl(raw: string, o: { airgap: boolean }): URL {
   }
   if (o.airgap && !isLocalNetworkHost(host)) {
     throw new BrowserError('invalid_url', 'air-gap mode is on: the browser can only open local-network pages');
+  }
+  return url;
+}
+
+/** Resolves a host name to all its addresses (dns.lookup with `all: true`); injectable for tests. */
+export type HostLookup = (host: string) => Promise<string[]>;
+
+export const dnsLookup: HostLookup = async (host) =>
+  (await lookup(host, { all: true, verbatim: true })).map((a) => a.address);
+
+/**
+ * checkUrl, plus the same refusal for host names that resolve to a blocked address
+ * (`localtest.me`, `127.0.0.1.nip.io`, a rebinding domain): the browser would otherwise reach the
+ * box's own loopback services. A name that does not resolve is left to the browser to report.
+ */
+export async function checkUrlResolved(
+  raw: string,
+  o: { airgap: boolean; lookup?: HostLookup; timeoutMs?: number },
+): Promise<URL> {
+  const url = checkUrl(raw, o);
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (isIP(host)) return url;
+  let addresses: string[];
+  try {
+    addresses = await Promise.race([
+      (o.lookup ?? dnsLookup)(host),
+      new Promise<string[]>((_, reject) =>
+        setTimeout(() => reject(new Error('lookup timed out')), o.timeoutMs ?? 3000).unref(),
+      ),
+    ]);
+  } catch {
+    return url;
+  }
+  if (addresses.some((a) => blockedIp(a.toLowerCase()))) {
+    throw new BrowserError('invalid_url', `${host} points at this box, which is not reachable from the browser`);
   }
   return url;
 }

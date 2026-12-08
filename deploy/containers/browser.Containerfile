@@ -39,6 +39,12 @@ RUN apt-get update \
        xvfb x11vnc novnc websockify procps \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf vnc.html /usr/share/novnc/index.html
+# Pages may not load the container's own loopback services (the control server, websockify).
+# They need tokens anyway; this keeps a page from even trying.
+RUN mkdir -p /etc/chromium/policies/managed \
+    && printf '%s\n' \
+      '{ "URLBlocklist": ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"] }' \
+      > /etc/chromium/policies/managed/opentruffle.json
 RUN npm install --global --no-fund --no-audit agent-browser@0.45.0 \
     && npm cache clean --force \
     && agent-browser --version

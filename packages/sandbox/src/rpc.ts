@@ -19,9 +19,27 @@ import { KvError, type KvStore } from './kv.js';
 // notifier and the proactive context sink; `ot.kv` is the tool's own store.
 // ---------------------------------------------------------------------------
 
-/** Nesting depth of `tool_run` → `ot.call_tool('tool_run')` → …; bounded by MAX_TOOL_DEPTH. */
-export const toolDepth = new AsyncLocalStorage<number>();
+/** The self-authored tool invocation a call comes from: its nesting depth and its deadline. */
+export interface ToolScope {
+  /** Nesting depth of `tool_run` → `ot.call_tool('tool_run')` → …; bounded by MAX_TOOL_DEPTH. */
+  depth: number;
+  /** Epoch ms when the invocation is killed; a nested run gets no more than what is left. */
+  deadline: number;
+}
+
+/** Set while a self-authored tool's `ot.call_tool` runs, so a nested `tool_run` sees its parent. */
+export const toolScope = new AsyncLocalStorage<ToolScope>();
 export const MAX_TOOL_DEPTH = 3;
+
+/** `{{secret:key}}` placeholders (browser_type credentials) are for the agent only, never for tools. */
+const SECRET_PLACEHOLDER_RE = /\{\{\s*secret\s*:/i;
+
+function mentionsSecret(v: unknown, depth = 0): boolean {
+  if (typeof v === 'string') return SECRET_PLACEHOLDER_RE.test(v);
+  if (depth > 8 || v === null || typeof v !== 'object') return false;
+  for (const x of Array.isArray(v) ? v : Object.values(v)) if (mentionsSecret(x, depth + 1)) return true;
+  return false;
+}
 
 export const RPC_LIMITS = {
   toolCalls: 100,
@@ -72,11 +90,17 @@ function params<T extends z.ZodType>(schema: T, v: unknown, method: string): z.i
 }
 
 /**
- * RPC handlers for one invocation of tool `name` started by a call with `ctx`, running at nesting
- * `depth` (1 for a tool_run the agent made). Calls the tool makes run at that depth, so a nested
- * `tool_run` sees it through `toolDepth`.
+ * RPC handlers for one invocation of tool `name` started by a call with `ctx`, running in `scope`
+ * (depth 1 for a tool_run the agent made). Calls the tool makes run inside that scope, so a nested
+ * `tool_run` sees its depth and deadline through `toolScope`; they are cancelled with the
+ * invocation's signal, not the outer run's, so nothing the tool started outlives it.
  */
-export function createRpcHandlers(name: string, ctx: ToolCtx, deps: RpcDeps, depth = 1): RpcHandlers {
+export function createRpcHandlers(
+  name: string,
+  ctx: ToolCtx,
+  deps: RpcDeps,
+  scope: ToolScope = { depth: 1, deadline: Number.POSITIVE_INFINITY },
+): RpcHandlers {
   const counts = { tools: 0, notifications: 0, context: 0 };
   const log = deps.log.child({ tool: name, run_id: ctx.runId });
   return {
@@ -85,24 +109,31 @@ export function createRpcHandlers(name: string, ctx: ToolCtx, deps: RpcDeps, dep
       const fn = level === 'error' ? log.error : level === 'warn' || level === 'warning' ? log.warn : log.info;
       fn.call(log, `tool ${name}: ${msg}`);
     },
-    async request(method, raw) {
+    async request(method, raw, signal) {
       switch (method) {
         case 'call_tool': {
           const p = params(CallToolParams, raw, method);
           if (SANDBOX_DENIED_TOOLS.has(p.name)) {
             throw new RpcFault('forbidden', `${p.name} cannot be called from a self-authored tool`);
           }
+          if (/^browser_/.test(p.name) && mentionsSecret(p.args)) {
+            throw new RpcFault(
+              'forbidden',
+              'stored credentials ({{secret:…}}) cannot be used from a self-authored tool; the user signs in through the browser sign-in page',
+            );
+          }
           if (++counts.tools > RPC_LIMITS.toolCalls) {
             throw new RpcFault('limit', `too many tool calls in one run (limit ${RPC_LIMITS.toolCalls})`);
           }
           ctx.progress(`${name} → ${p.name}`);
-          const r = await toolDepth.run(depth, () =>
+          if (signal.aborted) throw new RpcFault('aborted', 'the tool run has ended');
+          const r = await toolScope.run(scope, () =>
             deps.agent.callTool(p.name, p.args, {
               runId: ctx.runId,
               threadId: ctx.threadId,
               trigger: ctx.trigger,
               ...(ctx.cardId ? { cardId: ctx.cardId } : {}),
-              signal: ctx.signal,
+              signal,
             }),
           );
           if ('approval' in r) {

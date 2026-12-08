@@ -5,9 +5,11 @@ import { join } from 'node:path';
 import {
   type BrowserDriver,
   BrowserError,
+  cancelled,
   checkProfile,
   classifyError,
   normaliseRef,
+  originAllowed,
   type PageInfo,
   type RefInfo,
 } from './driver.js';
@@ -27,18 +29,33 @@ export interface CliResult {
   stdout: string;
   stderr: string;
   timedOut?: boolean;
+  /** Killed because the operation's signal aborted. */
+  cancelled?: boolean;
 }
 
-/** Runs the agent-browser binary; injectable for tests. */
-export type CliRunner = (args: string[], o: { env?: Record<string, string>; timeoutMs: number }) => Promise<CliResult>;
+/** Runs the agent-browser binary; injectable for tests. `signal` kills the command. */
+export type CliRunner = (
+  args: string[],
+  o: { env?: Record<string, string>; timeoutMs: number; signal?: AbortSignal },
+) => Promise<CliResult>;
 
 export function nodeCliRunner(bin = 'agent-browser'): CliRunner {
   return (args, o) =>
     new Promise((resolve) => {
+      if (o.signal?.aborted) {
+        resolve({ code: null, stdout: '', stderr: 'cancelled', cancelled: true });
+        return;
+      }
       const child = spawn(bin, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, ...o.env },
       });
+      let wasCancelled = false;
+      const onAbort = () => {
+        wasCancelled = true;
+        child.kill('SIGKILL');
+      };
+      o.signal?.addEventListener('abort', onAbort, { once: true });
       let stdout = '';
       let stderr = '';
       let timedOut = false;
@@ -54,11 +71,19 @@ export function nodeCliRunner(bin = 'agent-browser'): CliRunner {
       }, o.timeoutMs);
       child.once('error', (err) => {
         clearTimeout(t);
+        o.signal?.removeEventListener('abort', onAbort);
         resolve({ code: null, stdout, stderr: `${stderr}${err.message}` });
       });
       child.once('close', (code) => {
         clearTimeout(t);
-        resolve({ code, stdout, stderr, ...(timedOut ? { timedOut } : {}) });
+        o.signal?.removeEventListener('abort', onAbort);
+        resolve({
+          code,
+          stdout,
+          stderr,
+          ...(timedOut ? { timedOut } : {}),
+          ...(wasCancelled ? { cancelled: true } : {}),
+        });
       });
     });
 }
@@ -77,6 +102,11 @@ export interface AgentBrowserDriverOptions {
   display?: string;
   /** Per-command timeout (default 45 s). */
   timeoutMs?: number;
+  /**
+   * Deadline for one whole operation (a click is click + wait + wait for load + url + title),
+   * default 75 s: below the HTTP driver's 90 s, so core gets an answer before it gives up.
+   */
+  operationTimeoutMs?: number;
   /** Pause after a click, submit or select so a navigation it starts can begin (default 300 ms). */
   settleMs?: number;
   /** How long to wait for that navigation's page load before reporting the page (default 15 s). */
@@ -94,6 +124,7 @@ interface Envelope {
 }
 
 function parseEnvelope(r: CliResult, what: string): Record<string, unknown> {
+  if (r.cancelled) throw cancelled();
   if (r.timedOut) throw new BrowserError('timeout', `${what} timed out`);
   const line = r.stdout
     .split('\n')
@@ -127,6 +158,7 @@ const str = (v: unknown) => (typeof v === 'string' ? v : '');
 export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserDriver {
   const run = o.run ?? nodeCliRunner(o.bin);
   const timeoutMs = o.timeoutMs ?? 45_000;
+  const operationTimeoutMs = o.operationTimeoutMs ?? 75_000;
   const settleMs = o.settleMs ?? 300;
   const loadTimeoutMs = o.loadTimeoutMs ?? 15_000;
   const loginMode = new Set<string>();
@@ -147,17 +179,42 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
     return next;
   };
 
-  /** serial() for a validated profile; an invalid profile rejects instead of throwing. */
-  const guarded = <T>(profile: string, fn: () => Promise<T>): Promise<T> => {
+  /**
+   * One operation for a validated profile: queued behind the profile's other commands, skipped
+   * if the caller gave up while it waited, and given its own deadline once it starts. `fn` gets
+   * the signal to pass to every CLI step. An invalid profile rejects instead of throwing.
+   */
+  const guarded = <T>(profile: string, signal: AbortSignal | undefined, fn: (s: AbortSignal) => Promise<T>) => {
     try {
       checkProfile(profile);
     } catch (err) {
       return Promise.reject(err);
     }
-    return serial(profile, fn);
+    return serial(profile, async () => {
+      if (signal?.aborted) throw cancelled();
+      const deadline = AbortSignal.timeout(operationTimeoutMs);
+      const s = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      try {
+        return await fn(s);
+      } catch (err) {
+        if (err instanceof BrowserError && err.code === 'cancelled' && deadline.aborted && !signal?.aborted) {
+          throw new BrowserError(
+            'timeout',
+            `the browser did not finish within ${Math.round(operationTimeoutMs / 1000)} s`,
+          );
+        }
+        throw err;
+      }
+    });
   };
 
-  const cli = async (profile: string, cmd: string[], what = cmd[0]!): Promise<Record<string, unknown>> => {
+  const cli = async (
+    profile: string,
+    cmd: string[],
+    what = cmd[0]!,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> => {
+    if (signal?.aborted) throw cancelled();
     const dir = join(o.profilesDir, profile);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const headed = loginMode.has(profile);
@@ -171,14 +228,16 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
       env.DISPLAY = o.display;
       env.AGENT_BROWSER_NO_XVFB = '1';
     }
-    const data = parseEnvelope(await run(args, { env, timeoutMs }), what);
+    const r = await run(args, { env, timeoutMs, ...(signal ? { signal } : {}) });
+    if (signal?.aborted && !r.cancelled && r.code !== 0) throw cancelled();
+    const data = parseEnvelope(r, what);
     if (cmd[0] !== 'close') open.add(profile);
     return data;
   };
 
-  const page = async (profile: string, known: Partial<PageInfo> = {}): Promise<PageInfo> => {
-    const url = known.url || str((await cli(profile, ['get', 'url'], 'get url')).url);
-    const title = known.title ?? str((await cli(profile, ['get', 'title'], 'get title')).title);
+  const page = async (profile: string, known: Partial<PageInfo> = {}, signal?: AbortSignal): Promise<PageInfo> => {
+    const url = known.url || str((await cli(profile, ['get', 'url'], 'get url', signal)).url);
+    const title = known.title ?? str((await cli(profile, ['get', 'title'], 'get title', signal)).title);
     return { url, title };
   };
 
@@ -186,10 +245,10 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
    * After an action that may navigate: give the navigation a moment to start, then wait for the
    * page to load. A slow page is not an error; the caller reports wherever the browser is.
    */
-  const settle = async (profile: string) => {
+  const settle = async (profile: string, signal?: AbortSignal) => {
     try {
-      if (settleMs > 0) await cli(profile, ['wait', String(settleMs)], 'wait');
-      await cli(profile, ['wait', '--load', 'load', '--timeout', String(loadTimeoutMs)], 'wait for load');
+      if (settleMs > 0) await cli(profile, ['wait', String(settleMs)], 'wait', signal);
+      await cli(profile, ['wait', '--load', 'load', '--timeout', String(loadTimeoutMs)], 'wait for load', signal);
     } catch (err) {
       if (!(err instanceof BrowserError) || err.code !== 'timeout') throw err;
     }
@@ -202,14 +261,14 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
   };
 
   return {
-    open: (profile, url) =>
-      guarded(profile, async () => {
-        const d = await cli(profile, ['open', url], 'open');
-        return page(profile, { url: str(d.url), title: typeof d.title === 'string' ? d.title : undefined });
+    open: (profile, url, oo = {}) =>
+      guarded(profile, oo.signal, async (signal) => {
+        const d = await cli(profile, ['open', url], 'open', signal);
+        return page(profile, { url: str(d.url), title: typeof d.title === 'string' ? d.title : undefined }, signal);
       }),
     snapshot: (profile, so = {}) =>
-      guarded(profile, async () => {
-        const d = await cli(profile, so.interactive ? ['snapshot', '-i'] : ['snapshot', '-c'], 'snapshot');
+      guarded(profile, so.signal, async (signal) => {
+        const d = await cli(profile, so.interactive ? ['snapshot', '-i'] : ['snapshot', '-c'], 'snapshot', signal);
         const refs: Record<string, RefInfo> = {};
         if (d.refs && typeof d.refs === 'object') {
           for (const [k, v] of Object.entries(d.refs as Record<string, unknown>)) {
@@ -220,44 +279,63 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
             };
           }
         }
-        const p = await page(profile, { url: str(d.origin) || undefined });
+        const p = await page(profile, { url: str(d.origin) || undefined }, signal);
         return { ...p, text: str(d.snapshot), refs };
       }),
-    click: (profile, ref) =>
-      guarded(profile, async () => {
-        await cli(profile, ['click', normaliseRef(ref)], 'click');
-        await settle(profile);
-        return page(profile);
+    click: (profile, ref, co = {}) =>
+      guarded(profile, co.signal, async (signal) => {
+        await cli(profile, ['click', normaliseRef(ref)], 'click', signal);
+        await settle(profile, signal);
+        return page(profile, {}, signal);
       }),
     type: (profile, ref, text, to = {}) =>
-      guarded(profile, async () => {
-        // fill = clear then type; `--` keeps text that looks like a flag literal.
-        await cli(profile, ['fill', normaliseRef(ref), '--', text], 'type');
-        if (to.submit) {
-          await cli(profile, ['press', '--', 'Enter'], 'press Enter');
-          await settle(profile);
+      guarded(profile, to.signal, async (signal) => {
+        const target = normaliseRef(ref);
+        if (to.allowedOrigins) {
+          // Same queue slot as the fill: if the page navigates after this check, the ref belongs to
+          // the old document and the fill fails as a stale ref instead of landing on the new page.
+          const here = str((await cli(profile, ['get', 'url'], 'get url', signal)).url);
+          if (!originAllowed(here, to.allowedOrigins)) {
+            let host = here;
+            try {
+              host = new URL(here).host || here;
+            } catch {
+              // keep the raw value
+            }
+            throw new BrowserError(
+              'forbidden',
+              `the stored credentials of this profile are not for ${host || 'this page'}; they are only filled on ${to.allowedOrigins.join(', ')}`,
+            );
+          }
         }
-        return page(profile);
+        // fill = clear then type; `--` keeps text that looks like a flag literal.
+        await cli(profile, ['fill', target, '--', text], 'type', signal);
+        if (to.submit) {
+          await cli(profile, ['press', '--', 'Enter'], 'press Enter', signal);
+          await settle(profile, signal);
+        }
+        return page(profile, {}, signal);
       }),
-    select: (profile, ref, value) =>
-      guarded(profile, async () => {
-        const d = await cli(profile, ['select', normaliseRef(ref), '--', value], 'select');
+    select: (profile, ref, value, so = {}) =>
+      guarded(profile, so.signal, async (signal) => {
+        const d = await cli(profile, ['select', normaliseRef(ref), '--', value], 'select', signal);
         const selected = Array.isArray(d.selected) ? d.selected.map(String) : [value];
-        await settle(profile);
-        return { ...(await page(profile)), selected };
+        await settle(profile, signal);
+        return { ...(await page(profile, {}, signal)), selected };
       }),
     screenshot: (profile, so = {}) =>
-      guarded(profile, async () => {
+      guarded(profile, so.signal, async (signal) => {
         const file = join(shotDir, `${profile}-${process.pid}-${++shotSeq}.png`);
         const args = ['screenshot'];
         if (so.fullPage) args.push('--full');
         args.push(file);
-        const d = await cli(profile, args, 'screenshot');
+        const d = await cli(profile, args, 'screenshot', signal);
         const path = str(d.path) || file;
         try {
           const png = readFileSync(path);
-          return { ...(await page(profile)), png };
+          return { ...(await page(profile, {}, signal)), png };
         } catch (err) {
+          if (err instanceof BrowserError) throw err;
           throw new BrowserError('failed', `screenshot file missing: ${(err as Error).message}`);
         } finally {
           rmSync(path, { force: true });
@@ -265,14 +343,14 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
       }),
     async close(profile) {
       if (profile !== undefined) {
-        await guarded(profile, () => closeOne(profile));
+        await guarded(profile, undefined, () => closeOne(profile));
         return;
       }
       const all = [...new Set([...open, ...loginMode])];
       await Promise.all(all.map((p) => serial(p, () => closeOne(p).catch(() => {}))));
     },
     login: (profile, url) =>
-      guarded(profile, async () => {
+      guarded(profile, undefined, async () => {
         loginMode.add(profile);
         try {
           const d = await cli(profile, url ? ['open', url] : ['open'], 'open (sign-in)');
@@ -283,13 +361,13 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
         }
       }),
     finishLogin: (profile) =>
-      guarded(profile, async () => {
+      guarded(profile, undefined, async () => {
         if (!loginMode.has(profile)) return;
         // Closing flushes cookies to the profile; the next command relaunches headless.
         await closeOne(profile);
       }),
     status: (profile) =>
-      guarded(profile, async () => {
+      guarded(profile, undefined, async () => {
         const base = { profile, open: open.has(profile), login: loginMode.has(profile) };
         if (!base.open) return base;
         try {

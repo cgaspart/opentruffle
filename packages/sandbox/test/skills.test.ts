@@ -1,6 +1,17 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   BUNDLED_SKILLS_DIR,
@@ -121,6 +132,38 @@ describe('bundled site skills', () => {
     }
     expect(createSkillLibrary({ bundledDirs: [BUNDLED_SKILLS_DIR] }).find('amc-tickets')?.source).toBe('bundled');
   });
+});
+
+const packageDir = join(import.meta.dirname, '..');
+const built = existsSync(join(packageDir, 'dist', 'skills.js'));
+
+// The release installs the package with `pnpm deploy --prod`, which copies what `pnpm pack`
+// would publish: the skills must be inside it and found from the compiled module. Needs a build
+// (CI builds before testing).
+describe.skipIf(!built)('bundled site skills in the packed package', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ot-sandbox-pack-'));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('ships skills/sites inside dist and resolves them from the installed copy', async () => {
+    execFileSync('pnpm', ['pack', '--pack-destination', dir], { cwd: packageDir, stdio: 'pipe' });
+    const tarball = readdirSync(dir).find((f) => f.endsWith('.tgz'));
+    expect(tarball).toBeDefined();
+    execFileSync('tar', ['-xzf', join(dir, tarball!), '-C', dir]);
+    const installed = join(dir, 'package');
+    for (const name of ['amc-tickets', 'erewhon-order', 'ubereats-track']) {
+      expect(existsSync(join(installed, 'dist', 'skills', 'sites', name, 'SKILL.md')), name).toBe(true);
+    }
+    const mod = (await import(
+      pathToFileURL(join(installed, 'dist', 'skills.js')).href
+    )) as typeof import('../src/skills.js');
+    expect(mod.BUNDLED_SKILLS_DIR.startsWith(installed)).toBe(true);
+    const lib = mod.createSkillLibrary({ bundledDirs: [mod.BUNDLED_SKILLS_DIR] });
+    expect(lib.find('erewhon-order')?.source).toBe('bundled');
+    expect(lib.read('erewhon-order')?.text).toContain('browser_snapshot');
+  }, 60_000);
 });
 
 describe('sandbox HTTP routes', () => {

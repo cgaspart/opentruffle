@@ -20,7 +20,7 @@
     "src/python"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node --input-type=module -e \"import { cpSync, rmSync } from 'node:fs'; rmSync('dist/skills', { recursive: true, force: true }); cpSync('../../skills/sites', 'dist/skills/sites', { recursive: true, filter: (p) => !/(^|\\/)\\./.test(p.slice('../../skills/sites'.length)) });\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"
   },

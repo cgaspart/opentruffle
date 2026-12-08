@@ -4,7 +4,7 @@ import type { Duplex } from 'node:stream';
 import type { ApiError, Logger } from '@opentruffle/shared';
 import { Hono } from 'hono';
 import { type BrowserDriver, BrowserError, PROFILE_RE } from './driver.js';
-import { checkUrl } from './urls.js';
+import { checkUrlResolved, type HostLookup } from './urls.js';
 
 // ---------------------------------------------------------------------------
 // Sign-in handoff through noVNC (§4.10, A7 `browser_login`, A16): `GET /browser/vnc?profile=x&url=…`
@@ -27,6 +27,7 @@ export interface VncRoutesDeps {
   airgap(): boolean;
   log: Logger;
   fetch?: typeof fetch;
+  lookup?: HostLookup;
 }
 
 const apiError = (code: string, message: string): ApiError => ({ error: { code, message } });
@@ -118,7 +119,9 @@ export function createVncRoutes(d: VncRoutesDeps): Hono {
     let site: string | undefined;
     let error: string | undefined;
     try {
-      const url = raw ? checkUrl(raw, { airgap: d.airgap() }) : undefined;
+      const url = raw
+        ? await checkUrlResolved(raw, { airgap: d.airgap(), ...(d.lookup ? { lookup: d.lookup } : {}) })
+        : undefined;
       site = url?.hostname;
       await d.driver.login(profile, url?.href);
     } catch (err) {
@@ -197,6 +200,12 @@ export interface VncUpgradeOptions {
   path?: string;
   /** Session check; the server passes its cookie/API-key auth. Unauthorised requests get 401. */
   authorize?: (req: IncomingMessage) => boolean | Promise<boolean>;
+  /**
+   * websockify's token for the stream (`vncToken(control token)`): the container's websockify only
+   * connects requests that carry it, so pages inside the browser container cannot attach to the
+   * display. It is added here, on the core side, and never reaches the user's browser.
+   */
+  token?: () => string;
   log?: Logger;
 }
 
@@ -234,8 +243,16 @@ export function createVncUpgradeHandler(o: VncUpgradeOptions) {
         reject('401 Unauthorized');
         return;
       }
+      let upstreamPath = '/websockify';
+      try {
+        if (o.token) upstreamPath += `?${new URLSearchParams({ token: o.token() })}`;
+      } catch (err) {
+        o.log?.warn('noVNC proxy: no stream token', { err });
+        reject('502 Bad Gateway');
+        return;
+      }
       const upstream: Socket = connect(port, target.hostname);
-      const lines = [`GET /websockify HTTP/1.1`, `host: ${target.host}`];
+      const lines = [`GET ${upstreamPath} HTTP/1.1`, `host: ${target.host}`];
       for (const [k, v] of Object.entries(req.headers)) {
         const key = k.toLowerCase();
         if (key === 'host' || key === 'cookie' || key === 'authorization' || v === undefined) continue;

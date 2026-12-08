@@ -16,7 +16,7 @@ import { type InvocationResult, invoke } from './bridge.js';
 import { createSandboxHttp } from './http.js';
 import { createFileKv } from './kv.js';
 import type { CheckOutcome } from './protocol.js';
-import { createRpcHandlers, MAX_TOOL_DEPTH, toolDepth } from './rpc.js';
+import { createRpcHandlers, MAX_TOOL_DEPTH, toolScope } from './rpc.js';
 import { createContainerRunner, SANDBOX_LIMITS, type SandboxRunner } from './runner.js';
 import { BUNDLED_SKILLS_DIR, createSkillLibrary, type SkillLibrary } from './skills.js';
 import {
@@ -74,20 +74,44 @@ export interface SandboxModule extends SandboxApi {
   remove(name: string): boolean;
 }
 
-class Semaphore {
+/** Bounds concurrent sandboxes; a waiter whose signal aborts leaves the queue. */
+export class Semaphore {
   private active = 0;
   private readonly waiting: (() => void)[] = [];
   constructor(private readonly max: number) {}
-  async acquire(): Promise<() => void> {
-    if (this.active >= this.max) await new Promise<void>((r) => this.waiting.push(r));
-    this.active++;
+  /** Resolves with a release function, or null when `signal` aborts first. */
+  async acquire(signal?: AbortSignal): Promise<(() => void) | null> {
+    if (signal?.aborted) return null;
+    if (this.active >= this.max) {
+      const got = await new Promise<boolean>((resolve) => {
+        const wake = () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(true);
+        };
+        const onAbort = () => {
+          const i = this.waiting.indexOf(wake);
+          if (i >= 0) this.waiting.splice(i, 1);
+          resolve(false);
+        };
+        this.waiting.push(wake);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      if (!got) return null;
+    } else {
+      this.active++;
+    }
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      this.active--;
-      this.waiting.shift()?.();
+      const next = this.waiting.shift();
+      // The slot passes straight to the next waiter, so a newcomer cannot take it in between.
+      if (next) next();
+      else this.active--;
     };
+  }
+  get inUse(): number {
+    return this.active;
   }
 }
 
@@ -186,7 +210,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
   };
 
   const check = async (code: string): Promise<CheckOutcome> => {
-    const release = await slots.acquire();
+    const release = (await slots.acquire())!;
     try {
       const r = await invoke({
         runner,
@@ -252,25 +276,37 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
     if (!tool.enabled) return { content: `The tool "${name}" is disabled.`, isError: true };
     const a = validateToolArgs(tool.input_schema, args);
     if (!a.ok) return { content: `Invalid arguments for ${name}: ${a.error}`, isError: true };
-    const depth = (toolDepth.getStore() ?? 0) + 1;
+    const parent = toolScope.getStore();
+    const depth = (parent?.depth ?? 0) + 1;
     if (depth > MAX_TOOL_DEPTH) {
       return { content: `Self-authored tools can nest at most ${MAX_TOOL_DEPTH} deep.`, isError: true };
     }
-    const handlers = createRpcHandlers(
-      name,
-      ctx,
-      {
-        agent: deps.agent,
-        notifier: deps.notifier,
-        sink: deps.sink,
-        kv: createFileKv(join(store.dir(name), 'kv.json')),
-        log,
-      },
-      depth,
-    );
-    const release = await slots.acquire();
+    // A nested run (ot.call_tool('tool_run') from a running tool) does not take a slot: its
+    // parent holds one and waits for it, so waiting here could deadlock once every slot is held
+    // by a parent. Nesting is bounded by MAX_TOOL_DEPTH and each run answers one request at a
+    // time, so at most MAX_TOOL_DEPTH sandboxes run per slot.
+    const release = parent ? () => {} : await slots.acquire(ctx.signal);
+    if (!release) return { content: `${name} was interrupted.`, isError: true };
     let r: InvocationResult;
+    let budgetMs = timeoutMs;
     try {
+      // A nested run gets no more than what is left of its parent's deadline.
+      if (parent) budgetMs = Math.min(timeoutMs, Math.floor(parent.deadline - Date.now()));
+      if (parent && budgetMs < 500) {
+        return { content: `${name} was not started: its parent tool is about to run out of time.`, isError: true };
+      }
+      const handlers = createRpcHandlers(
+        name,
+        ctx,
+        {
+          agent: deps.agent,
+          notifier: deps.notifier,
+          sink: deps.sink,
+          kv: createFileKv(join(store.dir(name), 'kv.json')),
+          log,
+        },
+        { depth, deadline: Date.now() + budgetMs },
+      );
       ctx.progress(`Running ${name}`);
       r = await invoke({
         runner,
@@ -280,10 +316,10 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
           mode: 'run',
           args: a.value,
           context: { tool: name, trigger: ctx.trigger, run_id: ctx.runId, thread_id: ctx.threadId },
-          deadline_s: Math.max(1, Math.ceil(timeoutMs / 1000)),
+          deadline_s: Math.max(1, Math.ceil(budgetMs / 1000)),
         },
         handlers,
-        timeoutMs,
+        timeoutMs: budgetMs,
         signal: ctx.signal,
       });
     } finally {
@@ -296,7 +332,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
       requests: r.requests,
       run_id: ctx.runId,
     });
-    return toolResultFor(name, r, timeoutMs);
+    return toolResultFor(name, r, budgetMs);
   };
 
   const module: SandboxModule = {

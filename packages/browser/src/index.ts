@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, rmSync } from 'node:fs';
+import type { IncomingMessage } from 'node:http';
 import { join, resolve, sep } from 'node:path';
 import {
   type ApiError,
@@ -11,10 +12,11 @@ import {
 } from '@opentruffle/shared';
 import { Hono } from 'hono';
 import { storeAttachment } from './attachments.js';
-import { type BrowserDriver, checkProfile, ensureControlToken, PROFILE_RE } from './driver.js';
+import { type BrowserDriver, checkProfile, ensureControlToken, PROFILE_RE, vncToken } from './driver.js';
 import { createHttpDriver } from './http-driver.js';
 import { browserToolProvider } from './tools.js';
-import { createVncRoutes } from './vnc.js';
+import type { HostLookup } from './urls.js';
+import { createVncRoutes, createVncUpgradeHandler } from './vnc.js';
 
 export * from './agent-browser.js';
 export * from './attachments.js';
@@ -25,7 +27,11 @@ export * from './tools.js';
 export * from './urls.js';
 export * from './vnc.js';
 
-/** Vault record holding credentials for `{{secret:key}}` in browser_type: `browser.<profile>`. */
+/**
+ * Vault record holding credentials for `{{secret:key}}` in browser_type: `browser.<profile>`,
+ * shaped `{ origins: ["https://www.amctheatres.com"], username: "…", password: "…" }`. The values
+ * are only typed into a text field of a page on one of `origins` (see BrowserCredentials).
+ */
 export const browserVaultRef = (profile: string) => `browser.${profile}`;
 /** Control token shared with the ot-browser container, on the profiles volume. */
 export const CONTROL_TOKEN_FILE = '.control-token';
@@ -38,6 +44,8 @@ export interface BrowserOptions {
   /** Default `<data_dir>/blobs/sha256`. */
   blobsDir?: string;
   fetch?: typeof fetch;
+  /** Host name resolution for the URL checks (default: dns.lookup). */
+  lookup?: HostLookup;
 }
 
 export type BrowserModuleDeps = BrowserDeps & BrowserOptions;
@@ -51,6 +59,16 @@ export interface BrowserModule extends BrowserApi {
   profiles(): string[];
   /** Close the profile's browser and delete its data (signs out of every site in it). */
   deleteProfile(profile: string): Promise<boolean>;
+  /** The websockify token of the noVNC stream (derived from the control token). */
+  vncToken(): string;
+  /**
+   * The noVNC WebSocket proxy for the core HTTP server's `upgrade` event, with the stream token
+   * filled in. `authorize` is the server's session check.
+   */
+  upgradeHandler(o: {
+    authorize: (req: IncomingMessage) => boolean | Promise<boolean>;
+    path?: string;
+  }): ReturnType<typeof createVncUpgradeHandler>;
 }
 
 const instances = new WeakMap<EventBus, BrowserModule>();
@@ -66,14 +84,15 @@ export const createBrowser = ((deps: BrowserModuleDeps): BrowserModule => {
   const profilesDir = resolve(deps.profilesDir ?? join(deps.config.data_dir, DATA_SUBDIRS.browserProfiles));
   const blobsDir = deps.blobsDir ?? join(deps.config.data_dir, DATA_SUBDIRS.blobs);
   let token: string | null = null;
+  const controlToken = () => {
+    token ??= ensureControlToken(join(profilesDir, CONTROL_TOKEN_FILE));
+    return token;
+  };
   const driver =
     deps.driver ??
     createHttpDriver({
       baseUrl: deps.config.engines.browser_url,
-      token: () => {
-        token ??= ensureControlToken(join(profilesDir, CONTROL_TOKEN_FILE));
-        return token;
-      },
+      token: controlToken,
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
     });
   const publicBase = deps.config.server.public_url?.replace(/\/+$/, '') ?? '';
@@ -88,6 +107,15 @@ export const createBrowser = ((deps: BrowserModuleDeps): BrowserModule => {
     driver,
     vncUrl,
     loginUrl,
+    vncToken: () => vncToken(controlToken()),
+    upgradeHandler: (u) =>
+      createVncUpgradeHandler({
+        novncUrl: deps.config.engines.novnc_url,
+        authorize: u.authorize,
+        token: () => vncToken(controlToken()),
+        ...(u.path ? { path: u.path } : {}),
+        log,
+      }),
     async close(profile) {
       await driver.close(profile);
     },
@@ -119,6 +147,7 @@ export const createBrowser = ((deps: BrowserModuleDeps): BrowserModule => {
           caption: `Screenshot of ${page.title || page.url}`,
         }),
       secrets: async (profile) => (deps.vault ? deps.vault.get(browserVaultRef(profile)) : null),
+      ...(deps.lookup ? { lookup: deps.lookup } : {}),
     }),
   };
   instances.set(deps.bus, module);
@@ -145,6 +174,7 @@ export function http(deps: BrowserModuleDeps): Hono {
       airgap: () => deps.settings.get('airgap'),
       log: deps.log.child({ pkg: 'browser' }),
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      ...(deps.lookup ? { lookup: deps.lookup } : {}),
     }),
   );
   app.get('/browser/profiles', (c) => c.json({ profiles: browser.profiles() }));

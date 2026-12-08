@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  BRIDGE_LIMITS,
   createProcessRunner,
   type InvokeOptions,
   invoke,
@@ -64,6 +65,7 @@ describe.skipIf(!hasPython)('RPC bridge with the Python runner (process runner)'
       timeoutMs: o.timeoutMs ?? 20_000,
       ...(o.signal ? { signal: o.signal } : {}),
       ...(o.maxLineBytes ? { maxLineBytes: o.maxLineBytes } : {}),
+      ...(o.maxRequests ? { maxRequests: o.maxRequests } : {}),
     });
   };
 
@@ -194,6 +196,123 @@ describe.skipIf(!hasPython)('RPC bridge with the Python runner (process runner)'
   it('refuses oversized protocol lines', async () => {
     const r = await run('def run(args, ot):\n    return "x" * 200000\n', { maxLineBytes: 50_000 });
     expect(r.outcome).toMatchObject({ kind: 'crashed' });
+  });
+
+  it('refuses NaN and Infinity in requests before sending them', async () => {
+    const seen: string[] = [];
+    const r = await run(
+      [
+        'def run(args, ot):',
+        '    try:',
+        '        ot.kv.set("x", float("nan"))',
+        '    except ot.RpcError as e:',
+        '        return [e.code, str(e)]',
+      ].join('\n'),
+      { handlers: { request: async (m) => seen.push(m) } },
+    );
+    expect(r.outcome).toEqual({
+      kind: 'result',
+      value: ['invalid_params', expect.stringContaining('NaN and Infinity cannot be sent')],
+    });
+    expect(seen).toEqual([]);
+  });
+
+  it('answers a request line that is not valid JSON with an error instead of dropping it', async () => {
+    const r = await run(
+      [
+        'import json',
+        'def run(args, ot):',
+        '    ch = ot._channel',
+        '    ch._w.write(\'{"type":"request","id":7,"method":"kv.set","params":{"key":"x","value":NaN}}\\n\')',
+        '    ch._w.flush()',
+        '    return json.loads(ch._r.readline())',
+      ].join('\n'),
+      { timeoutMs: 10_000 },
+    );
+    expect(r.outcome).toEqual({
+      kind: 'result',
+      value: { type: 'response', id: 7, ok: false, error: { code: 'invalid_message', message: expect.any(String) } },
+    });
+  });
+
+  it('reports a result JSON cannot carry, and carries lone surrogates', async () => {
+    const nan = await run('def run(args, ot):\n    return {"x": float("inf")}\n');
+    expect(nan.outcome).toMatchObject({
+      kind: 'error',
+      error: { type: 'ValueError', message: expect.stringContaining('NaN and Infinity') },
+    });
+    const sur = await run('def run(args, ot):\n    return "a\\udc80b"\n');
+    expect(sur.outcome).toEqual({ kind: 'result', value: 'a\udc80b' });
+  });
+
+  it('throttles progress and caps log lines', async () => {
+    const progress: string[] = [];
+    const logs: string[] = [];
+    const r = await run(
+      [
+        'import time',
+        'def run(args, ot):',
+        '    end = time.time() + 0.6',
+        '    i = 0',
+        '    while time.time() < end:',
+        '        ot.progress(f"step {i}")',
+        '        ot.log(f"line {i}")',
+        '        i += 1',
+        '    time.sleep(0.4)',
+        '    return i',
+      ].join('\n'),
+      { handlers: { request: async () => null, progress: (m) => progress.push(m), log: (_l, m) => logs.push(m) } },
+    );
+    expect(r.outcome.kind).toBe('result');
+    const sent = (r.outcome as { value: number }).value;
+    expect(sent).toBeGreaterThan(300);
+    expect(progress.length).toBeGreaterThan(0);
+    expect(progress.length).toBeLessThanOrEqual(8);
+    // The latest update wins.
+    expect(progress.at(-1)).toBe(`step ${sent - 1}`);
+    expect(logs.length).toBe(BRIDGE_LIMITS.maxLogLines + 1);
+    expect(logs.at(-1)).toContain('log limit reached');
+  });
+
+  it('ends an invocation that makes too many requests instead of answering forever', async () => {
+    let answered = 0;
+    const r = await run(['def run(args, ot):', '    while True:', '        ot.kv.get("x")'].join('\n'), {
+      maxRequests: 5,
+      handlers: {
+        request: async () => {
+          answered++;
+          return { found: false };
+        },
+      },
+    });
+    expect(r.outcome).toMatchObject({ kind: 'crashed', reason: expect.stringContaining('too many requests') });
+    expect(answered).toBe(5);
+  });
+
+  it('does not buffer responses without bound for a tool that never reads them', async () => {
+    let answered = 0;
+    const big = 'x'.repeat(256 * 1024);
+    const r = await run(
+      [
+        'import time',
+        'def run(args, ot):',
+        '    for i in range(1, 50):',
+        '        ot._channel.send({"type": "request", "id": i, "method": "kv.get", "params": {"key": "x"}})',
+        '    time.sleep(30)',
+      ].join('\n'),
+      {
+        timeoutMs: 3000,
+        handlers: {
+          request: async () => {
+            answered++;
+            return { found: true, value: big };
+          },
+        },
+      },
+    );
+    expect(r.outcome).toEqual({ kind: 'timeout' });
+    // Answers stop once the pipe is full instead of piling up in core's memory.
+    expect(answered).toBeLessThan(10);
   });
 
   it('reports an interpreter that cannot be started as unavailable', async () => {

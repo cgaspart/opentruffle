@@ -11,8 +11,20 @@ import type { SqlDb } from '@opentruffle/shared';
 //   3. bundled skill folders shipped with opentruffle (`skills/sites/*`: site skills for the browser)
 // ---------------------------------------------------------------------------
 
-/** Bundled site skills in the repository / release tree (`skills/sites`). */
-export const BUNDLED_SKILLS_DIR = fileURLToPath(new URL('../../../skills/sites/', import.meta.url));
+/**
+ * Where the bundled site skills can be, first existing wins:
+ *   - `dist/skills/sites` next to the compiled module: the build copies the repository's
+ *     `skills/sites` there, so it ships with the package (`files: ["dist"]`) and survives
+ *     `pnpm deploy --prod` into `node_modules/@opentruffle/sandbox`.
+ *   - `<repo>/skills/sites` when running from the source checkout (src/ or an unbuilt dist/).
+ */
+export const BUNDLED_SKILLS_CANDIDATES: readonly string[] = [
+  fileURLToPath(new URL('./skills/sites/', import.meta.url)),
+  fileURLToPath(new URL('../../../skills/sites/', import.meta.url)),
+];
+
+/** Bundled site skills (`skills/sites`): shipped inside the package, or the checkout's copy. */
+export const BUNDLED_SKILLS_DIR = BUNDLED_SKILLS_CANDIDATES.find((d) => existsSync(d)) ?? BUNDLED_SKILLS_CANDIDATES[0]!;
 
 export const SKILL_LIMITS = {
   maxChars: 40_000,

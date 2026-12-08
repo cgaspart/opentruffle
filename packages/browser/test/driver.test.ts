@@ -6,11 +6,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   BrowserError,
   checkUrl,
+  checkUrlResolved,
   createAgentBrowserDriver,
   createControlServer,
   createHttpDriver,
   ensureControlToken,
   normaliseRef,
+  originAllowed,
+  vncToken,
 } from '../src/index.js';
 import { fakeCli, PNG, SHOP } from './fake-cli.js';
 
@@ -47,6 +50,45 @@ describe('refs, URLs and the control token', () => {
     expect(() => checkUrl('https://example.com', { airgap: true })).toThrow(/air-gap/);
     expect(checkUrl('http://router.local/', { airgap: true }).hostname).toBe('router.local');
     expect(checkUrl('http://10.0.0.2/', { airgap: true }).hostname).toBe('10.0.0.2');
+  });
+
+  it('resolves host names and refuses those that point at the box', async () => {
+    const lookup = async (host: string) =>
+      host === 'localtest.me' ? ['127.0.0.1'] : host === 'v6.test' ? ['2001:db8::1', '::1'] : ['93.184.216.34'];
+    await expect(checkUrlResolved('http://localtest.me:7306/vnc.html', { airgap: false, lookup })).rejects.toThrow(
+      /points at this box/,
+    );
+    await expect(checkUrlResolved('https://v6.test/', { airgap: false, lookup })).rejects.toThrow(BrowserError);
+    expect((await checkUrlResolved('https://example.com/', { airgap: false, lookup })).host).toBe('example.com');
+    const failing = async () => {
+      throw new Error('ENOTFOUND');
+    };
+    expect((await checkUrlResolved('https://nowhere.test/', { airgap: false, lookup: failing })).host).toBe(
+      'nowhere.test',
+    );
+    await expect(checkUrlResolved('http://127.0.0.1/', { airgap: false, lookup })).rejects.toThrow(BrowserError);
+  });
+
+  it('matches credential sites by exact origin or by https host and subdomains', () => {
+    const sites = ['https://www.amctheatres.com', 'erewhon.com', 'http://192.168.1.5:8080'];
+    expect(originAllowed('https://www.amctheatres.com/login?x=1', sites)).toBe(true);
+    expect(originAllowed('https://amctheatres.com/login', sites)).toBe(false);
+    expect(originAllowed('http://www.amctheatres.com/', sites)).toBe(false);
+    expect(originAllowed('https://shop.erewhon.com/account', sites)).toBe(true);
+    expect(originAllowed('https://erewhon.com.evil.example/', sites)).toBe(false);
+    expect(originAllowed('https://evilerewhon.com/', sites)).toBe(false);
+    expect(originAllowed('http://erewhon.com/', sites)).toBe(false);
+    expect(originAllowed('http://192.168.1.5:8080/x', sites)).toBe(true);
+    expect(originAllowed('http://192.168.1.5:9090/x', sites)).toBe(false);
+    expect(originAllowed('about:blank', sites)).toBe(false);
+    expect(originAllowed('https://x.test/', [])).toBe(false);
+  });
+
+  it('derives a stable noVNC stream token from the control token', () => {
+    expect(vncToken('a'.repeat(64))).toMatch(/^[0-9a-f]{64}$/);
+    expect(vncToken('a'.repeat(64))).toBe(vncToken('a'.repeat(64)));
+    expect(vncToken('a'.repeat(64))).not.toBe(vncToken('b'.repeat(64)));
+    expect(vncToken('a'.repeat(64))).not.toContain('a'.repeat(64));
   });
 
   it('creates the control token once, 0600, and both sides read the same value', () => {
@@ -167,6 +209,84 @@ describe('agent-browser CLI driver', () => {
     cli.setDelay(20);
     await Promise.all([driver.open('p', 'https://shop.example.com/'), driver.click('p', 'e5'), driver.snapshot('p')]);
     expect(cli.calls.map((c) => c.cmd[0])).toEqual(['open', 'click', 'wait', 'wait', 'get', 'get', 'snapshot', 'get']);
+  });
+});
+
+describe('cancellation and deadlines', () => {
+  const make = (o: { operationTimeoutMs?: number } = {}) => {
+    const cli = fakeCli(SHOP);
+    const driver = createAgentBrowserDriver({ profilesDir: join(dir, 'profiles'), run: cli.run, tmpDir: dir, ...o });
+    return { cli, driver };
+  };
+
+  it('skips a queued command whose caller gave up', async () => {
+    const { cli, driver } = make();
+    cli.setDelay(60);
+    const ac = new AbortController();
+    const first = driver.open('p', 'https://shop.example.com/');
+    const queued = driver.click('p', 'e4', { signal: ac.signal });
+    setTimeout(() => ac.abort(), 20);
+    await first;
+    await expect(queued).rejects.toMatchObject({ code: 'cancelled' });
+    expect(cli.calls.map((c) => c.cmd[0])).toEqual(['open']);
+  });
+
+  it('kills the running step and runs no further steps once the caller gives up', async () => {
+    const { cli, driver } = make();
+    await driver.open('p', 'https://shop.example.com/');
+    cli.setDelay(300);
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const click = driver.click('p', 'e5', { signal: ac.signal });
+    setTimeout(() => ac.abort(), 50);
+    await expect(click).rejects.toMatchObject({ code: 'cancelled' });
+    expect(Date.now() - t0).toBeLessThan(250);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(cli.calls.map((c) => c.cmd[0])).toEqual(['open', 'click']);
+  });
+
+  it('gives each operation an overall deadline', async () => {
+    const { cli, driver } = make({ operationTimeoutMs: 150 });
+    await driver.open('p', 'https://shop.example.com/');
+    cli.setDelay(60);
+    await expect(driver.click('p', 'e5')).rejects.toMatchObject({ code: 'timeout' });
+  });
+
+  it('fills credentials only while the page is on an allowed site (checked in the same queue slot)', async () => {
+    const { cli, driver } = make();
+    await driver.open('p', 'https://shop.example.com/');
+    await expect(
+      driver.type('p', 'e2', 'hunter2', { allowedOrigins: ['https://www.amctheatres.com'] }),
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    expect(cli.calls.some((c) => c.cmd[0] === 'fill')).toBe(false);
+    await driver.type('p', 'e2', 'hunter2', { allowedOrigins: ['https://shop.example.com'] });
+    expect(cli.calls.filter((c) => c.cmd[0] === 'fill')).toHaveLength(1);
+  });
+
+  it('the control server cancels the command of a client that disconnected', async () => {
+    const cli = fakeCli(SHOP);
+    const inner = createAgentBrowserDriver({ profilesDir: join(dir, 'p'), run: cli.run, tmpDir: dir });
+    const server = createControlServer({ driver: inner, token: 't' });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const patient = createHttpDriver({ baseUrl: base, token: () => 't' });
+      const impatient = createHttpDriver({ baseUrl: base, token: () => 't', timeoutMs: 100 });
+      await patient.open('shop', 'https://shop.example.com/');
+      cli.setDelay(150);
+      const slow = patient.snapshot('shop');
+      // Core gives up on the click while it is still queued behind the snapshot.
+      await expect(impatient.click('shop', 'e4')).rejects.toMatchObject({ code: 'timeout' });
+      await slow;
+      await new Promise((r) => setTimeout(r, 400));
+      expect(cli.calls.map((c) => c.cmd[0])).not.toContain('click');
+      // A caller's own signal cancels too.
+      const ac = new AbortController();
+      ac.abort();
+      await expect(patient.click('shop', 'e4', { signal: ac.signal })).rejects.toMatchObject({ code: 'cancelled' });
+    } finally {
+      server.close();
+    }
   });
 });
 

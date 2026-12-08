@@ -43,8 +43,19 @@ export function fakeCli(site: Record<string, FakePage>) {
       else break;
     }
     const cmd = all.slice(i);
+    if (o.signal?.aborted) return { code: null, stdout: '', stderr: 'killed', cancelled: true };
     calls.push({ args: all, env: o.env, global, cmd });
-    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+    if (delayMs) {
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, delayMs);
+        o.signal?.addEventListener('abort', () => {
+          clearTimeout(t);
+          r();
+        });
+      });
+    }
+    // Like nodeCliRunner: an aborted command is killed before it does anything.
+    if (o.signal?.aborted) return { code: null, stdout: '', stderr: 'killed', cancelled: true };
     const name = String(global.session);
     const s = sessions.get(name) ?? { url: 'about:blank', values: {}, gen: 0 };
     sessions.set(name, s);

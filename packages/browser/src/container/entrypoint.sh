@@ -7,7 +7,13 @@
 #
 # Ports inside the container: 7305 control server (bearer token), 7306 websockify + noVNC
 # static files. The Quadlet publishes both on loopback only; core proxies the VNC stream
-# behind its own auth. x11vnc listens on 127.0.0.1:5900 inside the container only.
+# behind its own auth.
+#
+# The VNC stream needs a token only core knows: x11vnc listens on a unix socket only (no TCP
+# port a web page in the container's Chromium could reach), and websockify connects a WebSocket
+# to it only when the request carries `?token=<vncToken(control token)>` (TokenFile plugin), which
+# core's /api/browser/vnc/websockify proxy adds after its own auth. Chromium's managed policy
+# also blocks pages from loading the container's loopback addresses.
 set -euo pipefail
 
 : "${DISPLAY:=:99}"
@@ -15,6 +21,7 @@ set -euo pipefail
 : "${OT_NOVNC_PORT:=7306}"
 : "${OT_BROWSER_SCREEN:=1280x900x24}"
 : "${HOME:=/tmp/ot-browser}"
+: "${OT_VNC_DIR:=/tmp/ot-vnc}"
 export DISPLAY HOME OT_BROWSER_PORT
 
 probe() {
@@ -55,9 +62,18 @@ for _ in $(seq 1 100); do
 done
 [[ -S "/tmp/.X11-unix/X${display_num}" ]] || { echo "ot-browser: Xvfb did not start" >&2; exit 1; }
 
-x11vnc -display "$DISPLAY" -localhost -rfbport 5900 -forever -shared -nopw -quiet -noxdamage &
+mkdir -p "$OT_VNC_DIR"
+chmod 0700 "$OT_VNC_DIR"
+vnc_socket="$OT_VNC_DIR/x11vnc.sock"
+vnc_tokens="$OT_VNC_DIR/tokens"
+rm -f "$vnc_socket"
+node /opt/ot-browser/container/main.js vnc-token-file "$vnc_tokens" "$vnc_socket"
+
+# -rfbport 0: no TCP listener at all; the unix socket is reachable only through websockify.
+x11vnc -display "$DISPLAY" -rfbport 0 -unixsock "$vnc_socket" -forever -shared -nopw -quiet -noxdamage &
 pids+=($!)
-websockify --web /usr/share/novnc "0.0.0.0:${OT_NOVNC_PORT}" 127.0.0.1:5900 &
+websockify --web /usr/share/novnc --token-plugin TokenFile --token-source "$vnc_tokens" \
+  "0.0.0.0:${OT_NOVNC_PORT}" &
 pids+=($!)
 node /opt/ot-browser/container/main.js &
 pids+=($!)

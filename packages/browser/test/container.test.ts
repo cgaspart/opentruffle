@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type BrowserDriver, createHttpDriver } from '../src/index.js';
+import { type BrowserDriver, createHttpDriver, vncToken } from '../src/index.js';
 
 // Container tier (§7.1): builds deploy/containers/browser.Containerfile, starts it like the
 // ot-browser Quadlet and drives Chromium through the control server, then checks noVNC and a
@@ -119,4 +120,46 @@ describe.skipIf(!enabled)('browser image (container tier)', () => {
     const health = spawnSync(engine!, ['exec', name, '/usr/local/bin/ot-browser', 'health']);
     expect(health.status).toBe(0);
   }, 180_000);
+
+  it('opens the VNC stream only with the token core derives; x11vnc has no TCP port', async () => {
+    const u = new URL(novnc);
+    const upgrade = (query: string) =>
+      new Promise<string>((resolve) => {
+        const sock = connect(Number(u.port), u.hostname);
+        let out = '';
+        const done = () => {
+          sock.destroy();
+          resolve(out.split('\r\n')[0] ?? '');
+        };
+        sock.setTimeout(5000, done);
+        sock.on('data', (d) => {
+          out += d.toString('latin1');
+          if (out.includes('\r\n')) done();
+        });
+        sock.on('close', done);
+        sock.on('error', done);
+        sock.write(
+          `GET /websockify${query} HTTP/1.1\r\nhost: ${u.host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\nsec-websocket-protocol: binary\r\n\r\n`,
+        );
+      });
+    expect(await upgrade('')).not.toContain('101');
+    expect(await upgrade('?token=wrong')).not.toContain('101');
+    expect(await upgrade(`?token=${vncToken(token)}`)).toContain('101');
+    const tcp = spawnSync(
+      engine!,
+      [
+        'exec',
+        name,
+        'node',
+        '-e',
+        "require('net').connect(5900,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))",
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(tcp.status).toBe(1);
+    const policy = spawnSync(engine!, ['exec', name, 'cat', '/etc/chromium/policies/managed/opentruffle.json'], {
+      encoding: 'utf8',
+    });
+    expect(JSON.parse(policy.stdout).URLBlocklist).toContain('127.0.0.1');
+  }, 60_000);
 });

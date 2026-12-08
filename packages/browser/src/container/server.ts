@@ -12,14 +12,19 @@ import { type BrowserDriver, BrowserError, type BrowserErrorCode, checkProfile }
 //   POST /profiles/:profile/open      {url}    PageInfo
 //   POST /profiles/:profile/snapshot  {interactive?}  Snapshot
 //   POST /profiles/:profile/click     {ref}    PageInfo
-//   POST /profiles/:profile/type      {ref, text, submit?}  PageInfo
+//   POST /profiles/:profile/type      {ref, text, submit?, allowed_origins?}  PageInfo
 //   POST /profiles/:profile/select    {ref, value}  PageInfo & {selected}
 //   POST /profiles/:profile/screenshot {full_page?}  PageInfo & {png_base64}
 //   POST /profiles/:profile/close                {ok}
 //   POST /profiles/:profile/login     {url?}   PageInfo
 //   POST /profiles/:profile/login-finish       {ok}
 //   POST /close-all                            {ok}
-// Errors: {error: {code, message}} with 400 (bad request), 401, 404, 409 (page state), 502, 504.
+// Errors: {error: {code, message}} with 400 (bad request), 401, 403, 404, 409 (page state), 502,
+// 503 (cancelled), 504.
+//
+// A request whose client disconnects (core timed out or the run was interrupted) aborts its
+// command: if it is still queued behind the profile's other commands it never runs, and a
+// running CLI step is killed. So a click core already reported as failed cannot happen later.
 // ---------------------------------------------------------------------------
 
 export interface ControlServerOptions {
@@ -39,6 +44,8 @@ const STATUS: Record<BrowserErrorCode, number> = {
   not_found: 409,
   timeout: 504,
   unauthorized: 401,
+  forbidden: 403,
+  cancelled: 503,
   unavailable: 502,
   failed: 502,
 };
@@ -85,10 +92,25 @@ const reqStr = (b: Record<string, unknown>, k: string): string => {
   return v;
 };
 
+const optStrings = (b: Record<string, unknown>, k: string): string[] | undefined => {
+  const v = b[k];
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v) || v.length > 50 || !v.every((x) => typeof x === 'string' && x.length <= 500)) {
+    throw new BrowserError('invalid_request', `${k} must be a list of strings`);
+  }
+  return v as string[];
+};
+
 export function createControlHandler(o: ControlServerOptions) {
   const { driver } = o;
   const max = o.maxBodyBytes ?? 1024 * 1024;
   return async (req: IncomingMessage, res: ServerResponse) => {
+    // Aborts when the client goes away before the answer is written.
+    const gone = new AbortController();
+    res.once('close', () => {
+      if (!res.writableFinished) gone.abort();
+    });
+    const signal = gone.signal;
     try {
       if (!authorized(req, o.token)) throw new BrowserError('unauthorized', 'missing or wrong control token');
       const url = new URL(req.url ?? '/', 'http://localhost');
@@ -109,21 +131,27 @@ export function createControlHandler(o: ControlServerOptions) {
       const b = await readJson(req, max);
       switch (action) {
         case 'open':
-          return send(res, 200, await driver.open(profile, reqStr(b, 'url')));
+          return send(res, 200, await driver.open(profile, reqStr(b, 'url'), { signal }));
         case 'snapshot':
-          return send(res, 200, await driver.snapshot(profile, { interactive: b.interactive === true }));
+          return send(res, 200, await driver.snapshot(profile, { interactive: b.interactive === true, signal }));
         case 'click':
-          return send(res, 200, await driver.click(profile, reqStr(b, 'ref')));
-        case 'type':
+          return send(res, 200, await driver.click(profile, reqStr(b, 'ref'), { signal }));
+        case 'type': {
+          const allowedOrigins = optStrings(b, 'allowed_origins');
           return send(
             res,
             200,
-            await driver.type(profile, reqStr(b, 'ref'), reqStr(b, 'text'), { submit: b.submit === true }),
+            await driver.type(profile, reqStr(b, 'ref'), reqStr(b, 'text'), {
+              submit: b.submit === true,
+              signal,
+              ...(allowedOrigins ? { allowedOrigins } : {}),
+            }),
           );
+        }
         case 'select':
-          return send(res, 200, await driver.select(profile, reqStr(b, 'ref'), reqStr(b, 'value')));
+          return send(res, 200, await driver.select(profile, reqStr(b, 'ref'), reqStr(b, 'value'), { signal }));
         case 'screenshot': {
-          const shot = await driver.screenshot(profile, { fullPage: b.full_page === true });
+          const shot = await driver.screenshot(profile, { fullPage: b.full_page === true, signal });
           return send(res, 200, { url: shot.url, title: shot.title, png_base64: shot.png.toString('base64') });
         }
         case 'close':
@@ -140,6 +168,7 @@ export function createControlHandler(o: ControlServerOptions) {
     } catch (err) {
       const e =
         err instanceof BrowserError ? err : new BrowserError('failed', (err as Error).message || 'internal error');
+      if (res.destroyed || signal.aborted) return;
       if (!res.headersSent) send(res, STATUS[e.code] ?? 500, { error: { code: e.code, message: e.message } });
       else res.destroy();
     }

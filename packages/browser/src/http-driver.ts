@@ -2,6 +2,7 @@ import {
   type BrowserDriver,
   BrowserError,
   type BrowserErrorCode,
+  cancelled,
   checkProfile,
   type PageInfo,
   type ProfileStatus,
@@ -18,7 +19,11 @@ export interface HttpDriverOptions {
   /** Control token, read lazily (the container may create it after core starts). */
   token: () => string;
   fetch?: typeof fetch;
-  /** Per-request timeout (default 90 s: covers a slow page load plus snapshot). */
+  /**
+   * Per-request timeout (default 90 s). The container gives each operation 75 s once it starts,
+   * so a timeout here means it was queued behind other commands; the request is then closed,
+   * which cancels the queued command instead of letting it run after core gave up.
+   */
   timeoutMs?: number;
 }
 
@@ -32,6 +37,8 @@ const CODES = new Set<BrowserErrorCode>([
   'covered',
   'timeout',
   'unauthorized',
+  'forbidden',
+  'cancelled',
   'unavailable',
   'failed',
 ]);
@@ -41,7 +48,9 @@ export function createHttpDriver(o: HttpDriverOptions): BrowserDriver {
   const base = o.baseUrl.replace(/\/+$/, '');
   const timeoutMs = o.timeoutMs ?? 90_000;
 
-  const call = async <T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> => {
+  const call = async <T>(method: 'GET' | 'POST', path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+    if (signal?.aborted) throw cancelled();
+    const deadline = AbortSignal.timeout(timeoutMs);
     let res: Response;
     try {
       res = await doFetch(`${base}${path}`, {
@@ -51,11 +60,14 @@ export function createHttpDriver(o: HttpDriverOptions): BrowserDriver {
           ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       });
     } catch (err) {
       const e = err as Error;
-      if (e.name === 'TimeoutError') throw new BrowserError('timeout', 'the browser did not answer in time');
+      if (signal?.aborted) throw cancelled();
+      if (e.name === 'TimeoutError' || deadline.aborted) {
+        throw new BrowserError('timeout', 'the browser did not answer in time');
+      }
       if (e instanceof BrowserError) throw e;
       throw new BrowserError('unavailable', `the browser service is not reachable (${e.message})`);
     }
@@ -63,6 +75,8 @@ export function createHttpDriver(o: HttpDriverOptions): BrowserDriver {
     try {
       json = await res.json();
     } catch {
+      if (signal?.aborted) throw cancelled();
+      if (deadline.aborted) throw new BrowserError('timeout', 'the browser did not answer in time');
       json = null;
     }
     if (!res.ok) {
@@ -75,18 +89,31 @@ export function createHttpDriver(o: HttpDriverOptions): BrowserDriver {
   const p = (profile: string, action: string) => `/profiles/${encodeURIComponent(checkProfile(profile))}/${action}`;
 
   return {
-    open: async (profile, url) => call<PageInfo>('POST', p(profile, 'open'), { url }),
+    open: async (profile, url, oo = {}) => call<PageInfo>('POST', p(profile, 'open'), { url }, oo.signal),
     snapshot: async (profile, so = {}) =>
-      call<Snapshot>('POST', p(profile, 'snapshot'), { interactive: so.interactive === true }),
-    click: async (profile, ref) => call<PageInfo>('POST', p(profile, 'click'), { ref }),
+      call<Snapshot>('POST', p(profile, 'snapshot'), { interactive: so.interactive === true }, so.signal),
+    click: async (profile, ref, co = {}) => call<PageInfo>('POST', p(profile, 'click'), { ref }, co.signal),
     type: async (profile, ref, text, to = {}) =>
-      call<PageInfo>('POST', p(profile, 'type'), { ref, text, submit: to.submit === true }),
-    select: async (profile, ref, value) =>
-      call<PageInfo & { selected: string[] }>('POST', p(profile, 'select'), { ref, value }),
+      call<PageInfo>(
+        'POST',
+        p(profile, 'type'),
+        {
+          ref,
+          text,
+          submit: to.submit === true,
+          ...(to.allowedOrigins ? { allowed_origins: to.allowedOrigins } : {}),
+        },
+        to.signal,
+      ),
+    select: async (profile, ref, value, so = {}) =>
+      call<PageInfo & { selected: string[] }>('POST', p(profile, 'select'), { ref, value }, so.signal),
     async screenshot(profile, so = {}) {
-      const r = await call<PageInfo & { png_base64: string }>('POST', p(profile, 'screenshot'), {
-        full_page: so.fullPage === true,
-      });
+      const r = await call<PageInfo & { png_base64: string }>(
+        'POST',
+        p(profile, 'screenshot'),
+        { full_page: so.fullPage === true },
+        so.signal,
+      );
       return { url: r.url, title: r.title, png: Buffer.from(r.png_base64, 'base64') };
     },
     async close(profile) {

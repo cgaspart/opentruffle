@@ -25,8 +25,11 @@ export class RpcFault extends Error {
 }
 
 export interface RpcHandlers {
-  /** Answer one request; throw RpcFault (or any error) to fail it. */
-  request(method: string, params: unknown): Promise<unknown>;
+  /**
+   * Answer one request; throw RpcFault (or any error) to fail it. `signal` fires when the
+   * invocation ends (result, timeout, abort, crash): work started for the request must stop then.
+   */
+  request(method: string, params: unknown, signal: AbortSignal): Promise<unknown>;
   progress?(msg: string): void;
   log?(level: string, msg: string): void;
 }
@@ -64,6 +67,27 @@ export interface InvokeOptions {
 
 const DEFAULT_MAX_LINE = 8 * 1024 * 1024;
 
+/** Limits on the chatter a tool can send besides requests. */
+export const BRIDGE_LIMITS = {
+  /** At most one progress update per this many ms (the latest one wins). */
+  progressIntervalMs: 250,
+  /** Progress updates relayed per invocation. */
+  maxProgress: 500,
+  /** Log lines relayed per invocation. */
+  maxLogLines: 200,
+  /** Log bytes relayed per invocation. */
+  maxLogBytes: 64 * 1024,
+  /** Response bytes core buffers for a tool that is not reading them before giving up. */
+  maxPendingResponseBytes: 32 * 1024 * 1024,
+} as const;
+
+/** A line that did not parse but is shaped like a request: its id, so it can be answered. */
+function requestIdOf(line: string): number | null {
+  if (!/"type"\s*:\s*"request"/.test(line)) return null;
+  const m = /"id"\s*:\s*(\d{1,15})\s*[,}]/.exec(line);
+  return m ? Number(m[1]) : null;
+}
+
 export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
   const started = Date.now();
   const maxLine = o.maxLineBytes ?? DEFAULT_MAX_LINE;
@@ -86,6 +110,9 @@ export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
     };
   }
 
+  // Fires when the invocation ends, so work started for its requests (a nested tool_run, a
+  // tool call waiting on the browser) stops with it.
+  const invocation = new AbortController();
   let settled: InvocationOutcome | null = null;
   let resolveOutcome!: (x: InvocationOutcome) => void;
   const outcome = new Promise<InvocationOutcome>((r) => {
@@ -95,46 +122,105 @@ export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
     if (settled) return;
     settled = x;
     resolveOutcome(x);
+    invocation.abort(new Error(`the tool invocation ended (${x.kind})`));
+  };
+  const crash = (reason: string) => settle({ kind: 'crashed', exit: { code: null, signal: null }, reason });
+
+  /** Write one message; resolves once the pipe can take more (backpressure). */
+  const send = async (m: ResponseMessage | StartMessage): Promise<void> => {
+    if (proc.stdin.writableEnded || proc.stdin.destroyed || settled) return;
+    if (proc.stdin.write(`${JSON.stringify(m)}\n`)) return;
+    if (proc.stdin.writableLength > BRIDGE_LIMITS.maxPendingResponseBytes) {
+      crash('the tool is not reading the responses to its requests');
+      return;
+    }
+    await new Promise<void>((r) => {
+      const done = () => {
+        proc.stdin.off('drain', done);
+        proc.stdin.off('close', done);
+        invocation.signal.removeEventListener('abort', done);
+        r();
+      };
+      proc.stdin.once('drain', done);
+      proc.stdin.once('close', done);
+      invocation.signal.addEventListener('abort', done, { once: true });
+    });
   };
 
-  const send = (m: ResponseMessage | StartMessage) => {
-    if (proc.stdin.writableEnded || proc.stdin.destroyed) return;
-    proc.stdin.write(`${JSON.stringify(m)}\n`);
+  // Progress: at most one update per interval, the latest one wins; capped per invocation.
+  let progressSent = 0;
+  let lastProgressAt = 0;
+  let pendingProgress: string | null = null;
+  let progressTimer: ReturnType<typeof setTimeout> | null = null;
+  const flushProgress = () => {
+    progressTimer = null;
+    if (pendingProgress === null || settled) return;
+    const msg = pendingProgress;
+    pendingProgress = null;
+    lastProgressAt = Date.now();
+    progressSent++;
+    o.handlers.progress?.(msg);
+  };
+  const onProgress = (msg: string) => {
+    if (progressSent >= BRIDGE_LIMITS.maxProgress) return;
+    pendingProgress = msg;
+    const wait = lastProgressAt + BRIDGE_LIMITS.progressIntervalMs - Date.now();
+    if (wait <= 0) flushProgress();
+    else progressTimer ??= setTimeout(flushProgress, wait);
+  };
+
+  // Logs: capped by lines and bytes; one note when the rest is dropped.
+  let logLines = 0;
+  let logBytes = 0;
+  let logCapped = false;
+  const onLog = (level: string, msg: string) => {
+    if (logCapped) return;
+    const bytes = Buffer.byteLength(msg);
+    if (logLines >= BRIDGE_LIMITS.maxLogLines || logBytes + bytes > BRIDGE_LIMITS.maxLogBytes) {
+      logCapped = true;
+      o.handlers.log?.('warn', 'log limit reached; further log lines from this run are dropped');
+      return;
+    }
+    logLines++;
+    logBytes += bytes;
+    o.handlers.log?.(level, msg);
   };
 
   // Requests are answered in order, one at a time.
   let chain: Promise<void> = Promise.resolve();
+  const answer = (work: () => Promise<ResponseMessage>) => {
+    chain = chain.then(async () => {
+      if (settled) return;
+      const response = await work();
+      if (settled) return;
+      await send(response);
+    });
+  };
   const onMessage = (m: OutboundMessage) => {
     switch (m.type) {
       case 'progress':
-        o.handlers.progress?.(m.msg);
+        onProgress(m.msg);
         return;
       case 'log':
-        o.handlers.log?.(m.level ?? 'info', m.msg);
+        onLog(m.level ?? 'info', m.msg);
         return;
       case 'result':
         settle(m.ok ? { kind: 'result', value: m.value } : { kind: 'error', error: m.error });
         return;
       case 'request': {
         requests++;
+        if (requests > maxRequests) {
+          crash(`the tool made too many requests (limit ${maxRequests})`);
+          return;
+        }
         const { id, method, params } = m;
-        chain = chain.then(async () => {
-          if (settled) return;
-          if (requests > maxRequests) {
-            send({
-              type: 'response',
-              id,
-              ok: false,
-              error: { code: 'limit', message: `too many requests (limit ${maxRequests})` },
-            });
-            return;
-          }
+        answer(async () => {
           try {
-            const result = await o.handlers.request(method, params);
-            send({ type: 'response', id, ok: true, result: result ?? null });
+            const result = await o.handlers.request(method, params, invocation.signal);
+            return { type: 'response', id, ok: true, result: result ?? null };
           } catch (err) {
             const code = err instanceof RpcFault ? err.code : 'internal';
-            send({ type: 'response', id, ok: false, error: { code, message: (err as Error).message } });
+            return { type: 'response', id, ok: false, error: { code, message: (err as Error).message } };
           }
         });
         return;
@@ -142,32 +228,60 @@ export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
     }
   };
 
-  // stdout: protocol lines.
+  /** One protocol line. A line that is not valid JSON is answered or reported, never dropped. */
+  const onLine = (line: string) => {
+    if (!line.trim()) return;
+    const msg = parseOutbound(line);
+    if (msg) {
+      onMessage(msg);
+      return;
+    }
+    const id = requestIdOf(line);
+    if (id !== null) {
+      requests++;
+      if (requests > maxRequests) {
+        crash(`the tool made too many requests (limit ${maxRequests})`);
+        return;
+      }
+      answer(async () => ({
+        type: 'response',
+        id,
+        ok: false,
+        error: {
+          code: 'invalid_message',
+          message: 'the request is not valid JSON (NaN, Infinity and lone surrogates cannot be sent)',
+        },
+      }));
+      return;
+    }
+    if (/"type"\s*:\s*"result"/.test(line)) crash('the tool returned a result that is not valid JSON');
+  };
+
+  // stdout: protocol lines. Pending text is kept in parts so long lines cost linear time.
   const decoder = new StringDecoder('utf8');
-  let buf = '';
-  let bufBytes = 0;
+  let parts: string[] = [];
+  let pendingBytes = 0;
   proc.stdout.on('data', (chunk: Buffer) => {
     if (settled) return;
-    bufBytes += chunk.length;
-    buf += decoder.write(chunk);
-    let i = buf.indexOf('\n');
+    const text = decoder.write(chunk);
+    let start = 0;
+    let i = text.indexOf('\n');
     while (i >= 0) {
-      const line = buf.slice(0, i);
-      buf = buf.slice(i + 1);
-      bufBytes = Buffer.byteLength(buf);
-      if (line.trim()) {
-        const msg = parseOutbound(line);
-        if (msg) onMessage(msg);
-      }
-      i = buf.indexOf('\n');
+      const piece = text.slice(start, i);
+      const line = parts.length ? parts.join('') + piece : piece;
+      parts = [];
+      pendingBytes = 0;
+      onLine(line);
+      if (settled) return;
+      start = i + 1;
+      i = text.indexOf('\n', start);
     }
-    if (bufBytes > maxLine) {
-      settle({
-        kind: 'crashed',
-        exit: { code: null, signal: null },
-        reason: `the tool sent a message larger than ${maxLine} bytes`,
-      });
+    if (start < text.length) {
+      const rest = text.slice(start);
+      parts.push(rest);
+      pendingBytes += Buffer.byteLength(rest);
     }
+    if (pendingBytes > maxLine) crash(`the tool sent a message larger than ${maxLine} bytes`);
   });
   proc.stdout.on('error', () => {});
   proc.stderr.on('data', (chunk: Buffer) => {
@@ -187,11 +301,9 @@ export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
     // Let the last stdout chunk and queued responses drain before judging the exit.
     await new Promise((r) => setImmediate(r));
     if (!settled) {
-      const tail = buf.trim();
-      if (tail) {
-        const msg = parseOutbound(tail);
-        if (msg) onMessage(msg);
-      }
+      const tail = (parts.join('') + decoder.end()).trim();
+      parts = [];
+      if (tail) onLine(tail);
     }
     settle({
       kind: 'crashed',
@@ -203,10 +315,11 @@ export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
     });
   });
 
-  send(o.start);
+  void send(o.start);
 
   const result = await outcome;
   clearTimeout(timer);
+  if (progressTimer) clearTimeout(progressTimer);
   o.signal?.removeEventListener('abort', onAbort);
 
   if (result.kind === 'result' || result.kind === 'error') {

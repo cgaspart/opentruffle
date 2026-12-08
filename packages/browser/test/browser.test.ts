@@ -8,11 +8,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   type BrowserDriver,
   type BrowserModule,
+  type BrowserTool,
+  classifyBrowserCall,
   createAgentBrowserDriver,
   createBrowser,
   createVncUpgradeHandler,
   http,
   loginPage,
+  vncToken,
 } from '../src/index.js';
 import { fakeCli, PNG, SHOP } from './fake-cli.js';
 import { ctx, type Harness, harness } from './helpers.js';
@@ -30,7 +33,11 @@ beforeEach(() => {
     run: cli.run,
     tmpDir: h.dataDir,
   });
-  browser = createBrowser({ ...h, driver });
+  browser = createBrowser({
+    ...h,
+    driver,
+    lookup: async (host) => (host.endsWith('.loopback.test') ? ['127.0.0.1'] : ['93.184.216.34']),
+  });
 });
 afterEach(() => h.close());
 
@@ -55,6 +62,7 @@ describe('browser tools', () => {
     expect(ann.browser_select).toEqual({ readOnlyHint: false, destructiveHint: true });
     expect(ann.browser_open).toEqual({ readOnlyHint: true });
     expect(ann.browser_snapshot).toEqual({ readOnlyHint: true });
+    expect(tools.every((t) => typeof (t as BrowserTool).classify === 'function')).toBe(true);
     expect(tool('browser_type').inputSchema).toMatchObject({ required: ['ref', 'text'] });
     expect(browser.provider.id).toBe('browser');
     expect(createBrowser({ ...h, driver })).toBe(browser);
@@ -113,16 +121,86 @@ describe('browser tools', () => {
     expect(r.content).toContain(`saved as attachment ${id}`);
   });
 
-  it('browser_type fills {{secret:key}} from the vault without echoing it', async () => {
+  it('browser_type fills {{secret:key}} from the vault without echoing it, and snapshots hide it', async () => {
     await call('browser_open', { url: 'https://shop.example.com/', profile: 'shop' });
     const missing = await call('browser_type', { ref: 'e2', text: '{{secret:password}}', profile: 'shop' });
     expect(missing.isError).toBe(true);
     expect(missing.content).toContain('No stored credential "password"');
-    await h.vault.put('browser.shop', { password: 'hunter2' });
+    await h.vault.put('browser.shop', { origins: ['https://shop.example.com'], password: 'hunter2' });
+    const noSnapshot = await call('browser_type', { ref: 'e2', text: '{{secret:password}}', profile: 'shop' });
+    expect(noSnapshot.content).toContain('Take a browser_snapshot first');
+    await call('browser_snapshot', { profile: 'shop' });
+    const button = await call('browser_type', { ref: 'e4', text: '{{secret:password}}', profile: 'shop' });
+    expect(button.content).toContain('not a text field');
+    expect(cli.calls.some((c) => c.cmd[0] === 'fill')).toBe(false);
     const r = await call('browser_type', { ref: 'e2', text: 'pw={{secret:password}}', profile: 'shop' });
     expect(r.isError).toBeFalsy();
     expect(JSON.stringify(r)).not.toContain('hunter2');
     expect(cli.calls.find((c) => c.cmd[0] === 'fill')!.cmd.at(-1)).toBe('pw=hunter2');
+    const snap = await call('browser_snapshot', { profile: 'shop' });
+    expect(snap.content).toContain('textbox "Name" [ref=e2]: pw=••••••');
+    expect(JSON.stringify(snap)).not.toContain('hunter2');
+  });
+
+  it('stored credentials are only typed on the sites they belong to', async () => {
+    await h.vault.put('browser.shop', { password: 'hunter2' });
+    await call('browser_open', { url: 'https://shop.example.com/', profile: 'shop' });
+    await call('browser_snapshot', { profile: 'shop' });
+    const unbound = await call('browser_type', { ref: 'e2', text: '{{secret:password}}', profile: 'shop' });
+    expect(unbound.isError).toBe(true);
+    expect(unbound.content).toContain('not tied to a site');
+    // A prompt-injected agent opens another site in the same profile.
+    await h.vault.put('browser.shop', { origins: ['https://www.amctheatres.com', 'amc.example'], password: 'hunter2' });
+    const r = await call('browser_type', { ref: 'e2', text: '{{secret:password}}', profile: 'shop' });
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('not for shop.example.com');
+    expect(cli.calls.some((c) => c.cmd[0] === 'fill')).toBe(false);
+    // Plain text is typed anywhere.
+    expect((await call('browser_type', { ref: 'e2', text: 'Ada', profile: 'shop' })).isError).toBeFalsy();
+  });
+
+  it('refuses host names that resolve to the box itself', async () => {
+    const r = await call('browser_open', { url: 'http://vnc.loopback.test:7306/vnc.html' });
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('points at this box');
+    expect(cli.calls).toEqual([]);
+  });
+
+  it('classify: links and fills are not destructive; submits and buttons are; purchase buttons are payments', async () => {
+    await call('browser_open', { url: 'https://shop.example.com/' });
+    await call('browser_snapshot', {});
+    const classify = (name: string, args: Record<string, unknown>) => (tool(name) as BrowserTool).classify(args);
+    expect(classify('browser_click', { ref: 'e5' })).toEqual({ readOnlyHint: false, destructiveHint: false });
+    expect(classify('browser_click', { ref: 'e4' })).toEqual({
+      readOnlyHint: false,
+      destructiveHint: true,
+      payment: true,
+    });
+    expect(classify('browser_click', { ref: 'e99' })).toEqual({ readOnlyHint: false, destructiveHint: true });
+    expect(classify('browser_type', { ref: 'e2', text: 'x' })).toEqual({ readOnlyHint: false, destructiveHint: false });
+    expect(classify('browser_type', { ref: 'e2', text: 'x', submit: true })).toMatchObject({ destructiveHint: true });
+    expect(classify('browser_select', { ref: 'e3', value: 'Small' })).toMatchObject({ destructiveHint: false });
+    expect(classify('browser_snapshot', {})).toEqual({ readOnlyHint: true });
+    expect(classifyBrowserCall('browser_click', { ref: 'e1' }, { role: 'button', name: 'Next' })).toEqual({
+      readOnlyHint: false,
+      destructiveHint: true,
+    });
+  });
+
+  it('passes the call signal to the driver', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const r = await tool('browser_open').execute({ url: 'https://shop.example.com/' }, { ...ctx(), signal: ac.signal });
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('cancelled');
+    expect(cli.calls).toEqual([]);
+  });
+
+  it('derives the noVNC stream token from the shared control token', () => {
+    const t = browser.vncToken();
+    const control = readFileSync(join(h.dataDir, 'browser-profiles', '.control-token'), 'utf8').trim();
+    expect(t).toBe(vncToken(control));
+    expect(typeof browser.upgradeHandler({ authorize: () => true })).toBe('function');
   });
 
   it('vncUrl, profiles and deleteProfile', async () => {
@@ -166,6 +244,7 @@ describe('noVNC sign-in routes', () => {
       bus: createEventBus({ db: h.db, clock: h.clock, log: h.log }),
       config: { ...h.config, engines: { ...h.config.engines, novnc_url: novncUrl } },
       driver,
+      lookup: async (host: string) => (host === 'localtest.me' ? ['127.0.0.1'] : ['93.184.216.34']),
     };
     return new Hono().route('/api', http(deps));
   };
@@ -196,6 +275,9 @@ describe('noVNC sign-in routes', () => {
     const bad = await app().request('/api/browser/vnc?profile=amc&url=file%3A%2F%2F%2Fetc%2Fpasswd');
     expect(bad.status).toBe(502);
     expect(await bad.text()).toContain('only http and https');
+    const loop = await app().request('/api/browser/vnc?profile=amc&url=http%3A%2F%2Flocaltest.me%3A7306%2F');
+    expect(loop.status).toBe(502);
+    expect(await loop.text()).toContain('points at this box');
     const asset = await app().request('/api/browser/vnc/novnc/vnc.html');
     expect(asset.status).toBe(200);
     expect(await asset.text()).toBe('<html>noVNC</html>');
@@ -241,6 +323,7 @@ describe('noVNC WebSocket proxy', () => {
     const handler = createVncUpgradeHandler({
       novncUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`,
       authorize: () => authorized,
+      token: () => 'tok/en+1',
     });
     core = createHttpServer((_req, res) => res.end());
     core.on('upgrade', (req, socket, head) => {
@@ -279,7 +362,8 @@ describe('noVNC WebSocket proxy', () => {
     const out = await wsRequest('/api/browser/vnc/websockify?profile=amc');
     expect(out).toContain('101 Switching Protocols');
     expect(out).toContain('echo:ping');
-    expect(received).toMatch(/^GET \/websockify HTTP\/1.1\r\n/);
+    // websockify's stream token is added by core; the browser's request never carries it.
+    expect(received).toMatch(/^GET \/websockify\?token=tok%2Fen%2B1 HTTP\/1.1\r\n/);
     expect(received.toLowerCase()).toContain('sec-websocket-key: abc');
     expect(received.toLowerCase()).not.toContain('cookie');
   });
