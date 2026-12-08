@@ -9,8 +9,12 @@ import {
   labelOpacity,
   MAX_CAMERA_RATIO,
   MIN_CAMERA_RATIO,
+  POP_ZOOM_OUT,
+  PUSH_FILL,
   radiusAt,
   shouldPopFocus,
+  usableSide,
+  zoomedChild,
 } from '../../src/views/map/camera.ts';
 import { depthOffsets, depthScale, layoutConstellation, overlaps, tiltFor } from '../../src/views/map/layout.ts';
 import { buildIndex, labelCandidates } from '../../src/views/map/model.ts';
@@ -78,9 +82,62 @@ describe('labelCandidates', () => {
 });
 
 describe('zoom behaviour', () => {
-  it('pops the breadcrumb once the focused cluster is small on screen', () => {
-    expect(shouldPopFocus(300, 800)).toBe(false);
-    expect(shouldPopFocus(100, 800)).toBe(true);
+  it('pops the breadcrumb once zoomed well out past the focus framing', () => {
+    expect(shouldPopFocus(0.1, 0.1)).toBe(false);
+    expect(shouldPopFocus(0.1 * POP_ZOOM_OUT * 0.99, 0.1)).toBe(false);
+    expect(shouldPopFocus(0.1 * POP_ZOOM_OUT * 1.01, 0.1)).toBe(true);
+    // No usable framing: never pop.
+    expect(shouldPopFocus(5, 0)).toBe(false);
+    expect(shouldPopFocus(5, Number.NaN)).toBe(false);
+  });
+
+  it('does not pop a cluster framed into a band shrunk by the answer sheet', () => {
+    // 1440x800 with a ~368px sheet: the framing fills a 252px band. It is still the framing, so
+    // a reduced-motion jump (or the first pan after the flight) must not pop it.
+    const band = { width: 1440, height: 800, top: 72, bottom: 476 };
+    const framedRatio = fitRatio(100, { width: 1440, height: 800 }, { reserved: band.top + band.bottom });
+    expect(usableSide(band)).toBe(252);
+    expect(shouldPopFocus(framedRatio, framedRatio)).toBe(false);
+    expect(shouldPopFocus(framedRatio * 1.3, framedRatio)).toBe(false);
+  });
+
+  it('hands the breadcrumb to a sub-cluster that fills the free band', () => {
+    const band = { width: 1000, height: 800, top: 72, bottom: 100 };
+    const side = usableSide(band);
+    const cx = 500;
+    const cy = 72 + (800 - 172) / 2;
+    expect(zoomedChild([], band)).toBeNull();
+    // Too small.
+    expect(zoomedChild([{ id: 'a', x: cx, y: cy, radiusPx: side * PUSH_FILL * 0.9 }], band)).toBeNull();
+    // Big, but the band centre is outside it.
+    expect(zoomedChild([{ id: 'a', x: cx + side, y: cy, radiusPx: side * 0.5 }], band)).toBeNull();
+    expect(
+      zoomedChild(
+        [
+          { id: 'far', x: cx + 100, y: cy, radiusPx: side * 0.6 },
+          { id: 'near', x: cx - 10, y: cy, radiusPx: side * 0.35 },
+          { id: 'bad', x: cx, y: cy, radiusPx: Number.POSITIVE_INFINITY },
+        ],
+        band,
+      ),
+    ).toBe('near');
+  });
+
+  it('aims at the mouse pointer when there is one', () => {
+    const band = { width: 1000, height: 800, top: 72, bottom: 100 };
+    const kids = [
+      { id: 'centre', x: 500, y: 386, radiusPx: 220 },
+      { id: 'corner', x: 150, y: 150, radiusPx: 220 },
+    ];
+    expect(zoomedChild(kids, band)).toBe('centre');
+    expect(zoomedChild(kids, band, { x: 120, y: 140 })).toBe('corner');
+    expect(zoomedChild(kids, band, { x: 990, y: 790 })).toBeNull();
+  });
+
+  it('pushes well before it would pop again (no flip-flopping)', () => {
+    // A framing fills FOCUS_FILL / 2 of the side; popping happens POP_ZOOM_OUT times further out.
+    expect(PUSH_FILL).toBeGreaterThan(FOCUS_FILL / 2 / POP_ZOOM_OUT);
+    expect(PUSH_FILL).toBeLessThan(FOCUS_FILL / 2);
   });
 
   it('scales constellation cards with the zoom, within limits', () => {

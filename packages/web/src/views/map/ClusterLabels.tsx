@@ -1,6 +1,8 @@
 import { useSigma } from '@react-sigma/core';
+import { motion, useReducedMotion } from 'motion/react';
 import { useEffect, useMemo, useRef } from 'react';
 import { cx } from '../../components/ui/cx';
+import { REVEAL_MS } from './animate';
 import { labelOpacity } from './camera';
 import { childrenOf, clusterColor, labelCandidates, type MapIndex } from './model';
 import { ensureProcessed, forwardWheel, isAlive, screenRadius } from './sigma-camera';
@@ -26,6 +28,7 @@ export function ClusterLabels({
   const candidates = useMemo(() => labelCandidates(index, focusId), [index, focusId]);
   const focusDepth = focusId ? (index.clusters.get(focusId)?.depth ?? -1) : -1;
   const refs = useRef(new Map<string, HTMLButtonElement>());
+  const reduce = useReducedMotion() ?? false;
 
   useEffect(() => {
     const update = () => {
@@ -64,10 +67,14 @@ export function ClusterLabels({
   }, [sigma, candidates, index, focusDepth]);
 
   return (
-    <div
+    <motion.div
       className="pointer-events-none absolute inset-0 z-[1] overflow-hidden"
       data-testid="cluster-labels"
       onWheel={(e) => forwardWheel(sigma, e.nativeEvent)}
+      // The labels settle in as the dots finish spreading into their clusters.
+      initial={reduce ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.35, delay: REVEAL_MS / 1000 - 0.3, ease: 'easeOut' }}
     >
       {candidates.map((c) => {
         const top = c.depth === focusDepth + 1;
@@ -103,6 +110,6 @@ export function ClusterLabels({
           </button>
         );
       })}
-    </div>
+    </motion.div>
   );
 }

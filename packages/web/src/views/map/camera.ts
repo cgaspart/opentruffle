@@ -68,12 +68,71 @@ export function labelOpacity(o: {
   return Math.round(fadeIn * fadeOut * 100) / 100;
 }
 
+/** Zooming out by hand this many times past the focus's framing pops the breadcrumb. */
+export const POP_ZOOM_OUT = 2.4;
+
 /**
- * Whether a manual zoom-out has left the focused cluster behind: once it is small on screen the
- * breadcrumb pops to its parent.
+ * Whether a manual zoom-out has left the focused cluster behind. It compares the camera with the
+ * ratio the focus was framed at, rather than the cluster's size on screen, so the decision does
+ * not depend on the insets (an answer sheet opening or closing) or on the cluster's radius (a
+ * singleton leaf has none).
  */
-export function shouldPopFocus(radiusPx: number, viewportMin: number): boolean {
-  return radiusPx < viewportMin * 0.16;
+export function shouldPopFocus(ratio: number, framedRatio: number): boolean {
+  if (!(framedRatio > 0) || !Number.isFinite(framedRatio) || !Number.isFinite(ratio)) return false;
+  return ratio > framedRatio * POP_ZOOM_OUT;
+}
+
+/**
+ * Share of the usable viewport side a sub-cluster's radius must reach before a manual zoom-in
+ * hands the breadcrumb to it (the framing fills `FOCUS_FILL / 2`, so this is ~77% of a framing).
+ * It sits well above the pop point (`FOCUS_FILL / 2 / POP_ZOOM_OUT` ≈ 0.16) so the two never
+ * fight.
+ */
+export const PUSH_FILL = 0.3;
+
+/** The free part of the viewport (between the breadcrumb and the bottom bar or sheet). */
+export interface Band {
+  width: number;
+  height: number;
+  top: number;
+  bottom: number;
+}
+
+/** Shorter side of the free band, as `fitRatio` measures it. */
+export function usableSide(b: Band): number {
+  return Math.max(1, Math.min(b.width, Math.max(80, b.height - b.top - b.bottom)));
+}
+
+export interface OnScreenCircle {
+  id: string;
+  /** Centre in viewport px. */
+  x: number;
+  y: number;
+  radiusPx: number;
+}
+
+/**
+ * The sub-cluster a manual zoom-in has moved into, if any: one that contains the point the
+ * person is zooming at (the mouse pointer, or the centre of the free band for touch and
+ * keyboard) and fills at least `PUSH_FILL` of the band's shorter side. When several do, the one
+ * whose centre is closest to that point wins.
+ */
+export function zoomedChild(
+  children: readonly OnScreenCircle[],
+  band: Band,
+  at?: { x: number; y: number } | null,
+): string | null {
+  const side = usableSide(band);
+  const ax = at ? at.x : band.width / 2;
+  const ay = at ? at.y : band.top + (band.height - band.top - band.bottom) / 2;
+  let best: { id: string; d: number } | null = null;
+  for (const c of children) {
+    if (!(c.radiusPx >= side * PUSH_FILL) || !Number.isFinite(c.radiusPx)) continue;
+    const d = Math.hypot(c.x - ax, c.y - ay);
+    if (d > c.radiusPx) continue;
+    if (!best || d < best.d) best = { id: c.id, d };
+  }
+  return best?.id ?? null;
 }
 
 /**

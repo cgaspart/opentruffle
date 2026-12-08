@@ -17,7 +17,8 @@ import { MockBackend, type MockOptions } from '../mock/server.ts';
  * side thread like the real `map_query` agent run. Only `import type` from shared, so Node runs
  * it directly with type stripping.
  *
- * Control: `POST /__mock/map` `{empty?: boolean, epoch?: number}` swaps the dataset.
+ * Control: `POST /__mock/map` `{empty?: boolean, epoch?: number, pageSize?: number}` swaps the
+ * dataset; `pageSize` caps the cluster item pages (to exercise `next_cursor` paging).
  */
 
 const DAY = 86_400_000;
@@ -151,6 +152,7 @@ export function mapWorld(now: number, o: { empty?: boolean; epoch?: number } = {
 
 export class MapMockBackend extends MockBackend {
   private world: MapWorld | null = null;
+  private pageSize: number | null = null;
 
   get map(): MapWorld {
     this.world ??= mapWorld(Date.now());
@@ -160,13 +162,19 @@ export class MapMockBackend extends MockBackend {
   override reset(): void {
     super.reset();
     this.world = null;
+    this.pageSize = null;
   }
 
   override async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://mock');
     if (url.pathname === '/__mock/map') {
-      const b = JSON.parse((await this.readBody(req)).toString('utf8') || '{}') as { empty?: boolean; epoch?: number };
+      const b = JSON.parse((await this.readBody(req)).toString('utf8') || '{}') as {
+        empty?: boolean;
+        epoch?: number;
+        pageSize?: number;
+      };
       this.world = mapWorld(Date.now(), b);
+      this.pageSize = b.pageSize ?? null;
       return this.json(res, 200, { ok: true });
     }
     if (!url.pathname.startsWith('/api/map')) return super.handle(req, res);
@@ -265,7 +273,15 @@ export class MapMockBackend extends MockBackend {
       for (let c: MapCluster | undefined = cluster; c; c = clusters.find((x) => x.id === c!.parent_id)) {
         crumbs.unshift({ id: c.id, label: c.label, depth: c.depth });
       }
-      const out: MapClusterItemsResponse = { cluster, breadcrumb: crumbs, items, next_cursor: null };
+      const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') ?? 50), this.pageSize ?? 500));
+      const offset = Math.max(0, Number(url.searchParams.get('cursor') ?? 0) || 0);
+      const end = offset + limit;
+      const out: MapClusterItemsResponse = {
+        cluster,
+        breadcrumb: crumbs,
+        items: items.slice(offset, end),
+        next_cursor: end < items.length ? String(end) : null,
+      };
       return this.json(res, 200, out);
     }
     if (api === '/map/query' && method === 'POST') {

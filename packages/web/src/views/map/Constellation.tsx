@@ -1,15 +1,16 @@
 import type { MapCluster, MapItem } from '@opentruffle/shared';
 import { useSigma } from '@react-sigma/core';
 import { useReducedMotion } from 'motion/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Coordinates } from 'sigma/types';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CameraState, Coordinates } from 'sigma/types';
 import { cx } from '../../components/ui/cx';
 import { Spinner } from '../../components/ui/Spinner';
 import { CONSTELLATION_HIDE_BELOW, constellationScale } from './camera';
+import { useFlights } from './flights';
 import { ItemCard } from './items';
 import { depthOffsets, depthScale, layoutConstellation, type Size, tiltFor } from './layout';
 import { initials } from './model';
-import { circleCameraState, forwardWheel, type Insets, isAlive } from './sigma-camera';
+import { forwardWheel, type Insets, isAlive } from './sigma-camera';
 
 const CARD: Size = { w: 172, h: 108 };
 const CARD_SMALL: Size = { w: 136, h: 92 };
@@ -31,6 +32,13 @@ interface Layout {
   card: Size;
 }
 
+/** The real camera the layout is measured against, captured once it has settled on the cluster. */
+interface Reference {
+  /** The cluster as framed (a rebuild gives a new object, re-framed by a new flight). */
+  cluster: MapCluster;
+  camera: CameraState;
+}
+
 /**
  * Leaf-depth constellation (§5.3 `Constellation`, M3): the cluster's real items as DOM cards,
  * absolutely positioned over the canvas with CSS `translateZ` parallax from each item's `z`.
@@ -45,6 +53,7 @@ export function Constellation({
   insets,
   selectedId,
   onOpen,
+  more,
 }: {
   cluster: MapCluster;
   items: readonly MapItem[];
@@ -54,26 +63,46 @@ export function Constellation({
   insets: Insets;
   selectedId: string | null;
   onOpen: (item: MapItem) => void;
+  /** Next page of the cluster's items, when the server has one and the cap allows it. */
+  more?: { load: () => void; loading: boolean } | null;
 }) {
   const sigma = useSigma();
+  const flights = useFlights();
   const reduce = useReducedMotion();
   const [layout, setLayout] = useState<Layout | null>(null);
   const sceneRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLElement>(null);
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
+  const reference = useRef<Reference | null>(null);
+  const insetsRef = useRef(insets);
+  insetsRef.current = insets;
   const now = useMemo(() => Date.now(), []);
 
   const people = useMemo(() => items.filter((i) => i.item_type === 'person'), [items]);
   const cards = useMemo(() => items.filter((i) => i.item_type !== 'person'), [items]);
 
-  // Lay the cards out for the camera that frames this cluster (recomputed on resize).
+  // Lay the cards out against the camera actually showing the cluster: captured once flights
+  // and zoom gestures have settled, kept while more cards arrive, re-captured on resize. Inset
+  // changes alone (the answer sheet growing) never re-lay the cards: the camera did not move.
   useEffect(() => {
-    const compute = () => {
+    const camera = sigma.getCamera();
+    let pending = true;
+    const compute = (recapture: boolean) => {
       if (!isAlive(sigma)) return;
       const { width, height } = sigma.getDimensions();
       if (width === 0 || height === 0) return;
-      const fit = circleCameraState(sigma, cluster, insets);
-      const at = { cameraState: fit };
+      let ref = reference.current;
+      if (!ref || ref.cluster !== cluster || recapture) {
+        if (flights.flying || camera.isAnimating()) {
+          pending = true;
+          return;
+        }
+        ref = { cluster, camera: camera.getState() };
+        reference.current = ref;
+      }
+      pending = false;
+      const ins = insetsRef.current;
+      const at = { cameraState: ref.camera };
       const center = sigma.graphToViewport({ x: cluster.x, y: cluster.y }, at);
       const card = width < 640 ? CARD_SMALL : CARD;
       const seeds = cards.map((it) => {
@@ -84,23 +113,31 @@ export function Constellation({
       const room = { w: card.w * DEPTH_GROWTH, h: card.h * DEPTH_GROWTH };
       const offsets = layoutConstellation(seeds, room, {
         halfW: width / 2 - 16,
-        halfH: Math.max(card.h, (height - insets.top - insets.bottom) / 2 - 8),
+        halfH: Math.max(card.h, (height - ins.top - ins.bottom) / 2 - 8),
       });
       const pos = new Map<string, Coordinates>();
       for (const [id, o] of offsets) {
         pos.set(id, sigma.viewportToGraph({ x: center.x + o.x, y: center.y + o.y }, at));
       }
-      setLayout({ pos, depth: depthOffsets(cards, DEPTH_RANGE), ratio: fit.ratio, card });
+      setLayout({ pos, depth: depthOffsets(cards, DEPTH_RANGE), ratio: ref.camera.ratio, card });
     };
-    compute();
-    sigma.on('resize', compute);
+    const settle = () => {
+      if (pending) compute(false);
+    };
+    const onResize = () => compute(true);
+    compute(false);
+    camera.on('updated', settle);
+    const offLand = flights.onLand(settle);
+    sigma.on('resize', onResize);
     return () => {
-      sigma.off('resize', compute);
+      camera.off('updated', settle);
+      offLand();
+      sigma.off('resize', onResize);
     };
-  }, [sigma, cluster, cards, insets]);
+  }, [sigma, flights, cluster, cards]);
 
-  // Follow the camera on every frame.
-  useEffect(() => {
+  // Follow the camera on every frame (placed before paint so new cards never flash at 0,0).
+  useLayoutEffect(() => {
     if (!layout) return;
     const update = () => {
       if (!isAlive(sigma)) return;
@@ -169,31 +206,33 @@ export function Constellation({
     >
       <div ref={sceneRef} className="absolute inset-0 [transform-style:preserve-3d]">
         {layout
-          ? cards.map((item) => (
-              <div
-                key={item.id}
-                ref={(el) => {
-                  if (el) cardRefs.current.set(item.id, el);
-                  else cardRefs.current.delete(item.id);
-                }}
-                className="absolute top-0 left-0 [transform-style:preserve-3d] will-change-transform"
-                style={{ width: layout.card.w, height: layout.card.h }}
-              >
-                <button
-                  type="button"
-                  data-testid="constellation-card"
-                  data-item-id={item.id}
-                  onClick={() => onOpen(item)}
-                  aria-label={item.title}
-                  className={cx(
-                    'glass-strong pointer-events-auto block size-full overflow-hidden rounded-[18px] text-left transition-[transform,box-shadow] duration-200 ease-[var(--ease-out-quint)] hover:[transform:translateZ(60px)_scale(1.14)] focus-visible:[transform:translateZ(60px)_scale(1.14)] focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none',
-                    selectedId === item.id && 'ring-2 ring-accent',
-                  )}
+          ? cards
+              .filter((item) => layout.pos.has(item.id))
+              .map((item) => (
+                <div
+                  key={item.id}
+                  ref={(el) => {
+                    if (el) cardRefs.current.set(item.id, el);
+                    else cardRefs.current.delete(item.id);
+                  }}
+                  className="absolute top-0 left-0 [transform-style:preserve-3d] will-change-transform"
+                  style={{ width: layout.card.w, height: layout.card.h }}
                 >
-                  <ItemCard item={item} now={now} />
-                </button>
-              </div>
-            ))
+                  <button
+                    type="button"
+                    data-testid="constellation-card"
+                    data-item-id={item.id}
+                    onClick={() => onOpen(item)}
+                    aria-label={item.title}
+                    className={cx(
+                      'glass-strong pointer-events-auto block size-full overflow-hidden rounded-[18px] text-left transition-[transform,box-shadow] duration-200 ease-[var(--ease-out-quint)] hover:[transform:translateZ(60px)_scale(1.14)] focus-visible:[transform:translateZ(60px)_scale(1.14)] focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none',
+                      selectedId === item.id && 'ring-2 ring-accent',
+                    )}
+                  >
+                    <ItemCard item={item} now={now} />
+                  </button>
+                </div>
+              ))
           : null}
       </div>
 
@@ -233,10 +272,25 @@ export function Constellation({
         </div>
       ) : total > shown && shown > 0 ? (
         <div
-          className="glass absolute left-1/2 -translate-x-1/2 rounded-full px-3 py-1 text-[12.5px] text-ink-2"
+          className="glass pointer-events-auto absolute left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full py-1 pr-1 pl-3 text-[12.5px] text-ink-2"
           style={{ bottom: insets.bottom + 8 }}
+          data-testid="constellation-more"
         >
-          Showing {shown} of {total}. Search to find the rest.
+          <span className={more ? undefined : 'pr-2'}>
+            Showing {shown} of {total}.{more ? null : ' Search to find the rest.'}
+          </span>
+          {more ? (
+            <button
+              type="button"
+              onClick={more.load}
+              disabled={more.loading}
+              data-testid="constellation-show-more"
+              className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 font-medium text-ink hover:bg-glass-strong focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
+            >
+              {more.loading ? <Spinner size={12} /> : null}
+              Show more
+            </button>
+          ) : null}
         </div>
       ) : null}
     </section>

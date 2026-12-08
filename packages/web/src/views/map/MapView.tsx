@@ -12,8 +12,8 @@ import { AnswerSheet } from './AnswerSheet';
 import { Breadcrumb } from './Breadcrumb';
 import { ClusterLabels } from './ClusterLabels';
 import { Constellation } from './Constellation';
-import { useClusterItems, useMapIndex, useMapItems, useMapLiveUpdates, useRecentIds } from './data';
-import { buildGraph, type DisplayState, subtreeIds } from './graph';
+import { useClusterItems, useMapIndex, useMapItems, useMapLiveUpdates, useRecency } from './data';
+import { type DisplayState, subtreeIds } from './graph';
 import { ItemPeek } from './ItemPeek';
 import { MapAskBar } from './MapAskBar';
 import { clusterPath, isLeaf, type MapIndex } from './model';
@@ -142,7 +142,7 @@ export function MapView() {
   const [webgl] = useState(supportsWebGL2);
 
   const indexQ = useMapIndex(view);
-  const recentQ = useRecentIds(view === 'all');
+  const recency = useRecency();
   const index = indexQ.data && indexQ.data.view === view ? indexQ.data : undefined;
   useMapLiveUpdates();
 
@@ -158,15 +158,6 @@ export function MapView() {
     },
     [navigate, view],
   );
-  const setView = useCallback(
-    (v: MapViewName) => {
-      const s = useMapUi.getState();
-      s.clearAsk();
-      s.closePeek();
-      void navigate({ to: '/map', search: mapSearchFor(v, null) });
-    },
-    [navigate],
-  );
 
   const { ask, dismiss, busy } = useMapAsk({
     view,
@@ -174,6 +165,18 @@ export function MapView() {
       if (id !== focusId) go(id);
     },
   });
+
+  const setView = useCallback(
+    (v: MapViewName) => {
+      // The live question, its highlights and any pending item flight belong to this view.
+      dismiss();
+      const s = useMapUi.getState();
+      s.closePeek();
+      s.clearFly();
+      void navigate({ to: '/map', search: mapSearchFor(v, null) });
+    },
+    [navigate, dismiss],
+  );
 
   const peek = useMapUi((s) => s.peek);
   const answer = useMapUi((s) => s.answer);
@@ -189,13 +192,20 @@ export function MapView() {
   // The constellation: a focused leaf cluster's items as cards.
   const constellationId = index && focusId && isLeaf(index, focusId) ? focusId : null;
   const clusterItemsQ = useClusterItems(constellationId);
+  const loadMoreItems = clusterItemsQ.fetchNextPage;
+  const moreItems = useMemo(
+    () =>
+      clusterItemsQ.hasNextPage
+        ? { load: () => void loadMoreItems(), loading: clusterItemsQ.isFetchingNextPage }
+        : null,
+    [clusterItemsQ.hasNextPage, clusterItemsQ.isFetchingNextPage, loadMoreItems],
+  );
   const constellationCluster = constellationId ? index?.clusters.get(constellationId) : undefined;
 
   // Peek details: known from a card or search result, otherwise fetched.
   const peekFetch = useMapItems(peek && !peek.item ? [peek.id] : []);
   const peekItem = peek ? (peek.item ?? peekFetch.data?.find((i) => i.id === peek.id) ?? null) : null;
 
-  const graph = useMemo(() => (index ? buildGraph(index, { recentIds: recentQ.data }) : null), [index, recentQ.data]);
   const display = useMemo<DisplayState>(
     () => ({
       focus: index && focusId ? subtreeIds(index, focusId) : null,
@@ -281,14 +291,14 @@ export function MapView() {
     );
   } else if (index.points.length === 0) {
     body = <EmptyMap index={index} onAllTime={() => setView('all')} />;
-  } else if (!webgl || !graph) {
+  } else if (!webgl) {
     body = <NoCanvas onSearch={openSearch} />;
   } else {
     body = (
       <CanvasBoundary fallback={<NoCanvas onSearch={openSearch} />}>
         <SigmaCanvas
           index={index}
-          graph={graph}
+          recency={recency}
           display={display}
           focusId={focusId}
           insets={insets}
@@ -307,9 +317,11 @@ export function MapView() {
           />
           {constellationCluster ? (
             <Constellation
+              key={constellationCluster.id}
               cluster={constellationCluster}
-              items={clusterItemsQ.data?.items ?? []}
+              items={clusterItemsQ.items}
               loading={clusterItemsQ.isLoading}
+              more={moreItems}
               total={constellationCluster.size}
               insets={insets}
               selectedId={peek?.id ?? null}

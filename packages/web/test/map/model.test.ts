@@ -1,16 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { buildGraph, EMPTY_DISPLAY, pointDisplay, subtreeIds } from '../../src/views/map/graph.ts';
+import { buildGraph, EMPTY_DISPLAY, graphBBox, pointDisplay, subtreeIds } from '../../src/views/map/graph.ts';
 import {
   assignColors,
   basePointSize,
   buildIndex,
   CLUSTER_PALETTE,
-  clusterBox,
   clusterPath,
   crumbsFor,
+  focusCircle,
   initials,
   isLeaf,
   isWithin,
+  MIN_FOCUS_SHARE,
   pointColor,
   pointSize,
   RECENT_MS,
@@ -71,9 +72,24 @@ describe('buildIndex', () => {
     expect(clusterPath(idx, 'a').length).toBeLessThanOrEqual(2);
   });
 
-  it('uses the cluster circle for its box', () => {
-    expect(clusterBox(index, 'home')).toEqual({ minX: 5, minY: -5, maxX: 15, maxY: 5 });
-    expect(clusterBox(index, 'missing')).toBeNull();
+  it('frames a cluster by its circle', () => {
+    expect(focusCircle(index, 'home')).toEqual({ x: 10, y: 0, radius: 5 });
+    expect(focusCircle(index, 'missing')).toBeNull();
+    expect(index.bounds).toEqual({ minX: -12.5, minY: -3.2, maxX: 11, maxY: 2.4 });
+  });
+
+  it('frames a cluster without a radius by its points, never below a floor', () => {
+    const map = sampleMap();
+    map.clusters = map.clusters.map((c) => (c.id === 'home' ? { ...c, radius: 0 } : c));
+    map.clusters.push(cluster({ id: 'solo', parent_id: 'work', depth: 1, x: -4, y: 1, radius: 0, size: 1 }));
+    map.items.push(['i11', -4, 1, 'solo', 'memory']);
+    const idx = buildIndex(map);
+    // Home's points span x 9..11 and y -1..1 around its centre (10, 0).
+    expect(focusCircle(idx, 'home')).toEqual({ x: 10, y: 0, radius: 1 });
+    // A singleton has no extent at all: it gets the floor, a share of the map's size.
+    const solo = focusCircle(idx, 'solo')!;
+    expect(solo.radius).toBeCloseTo((11 - -12.5) * MIN_FOCUS_SHARE);
+    expect(solo.radius).toBeGreaterThan(0);
   });
 });
 
@@ -145,10 +161,35 @@ describe('buildGraph', () => {
     expect(g.getNodeAttribute('i1', 'x')).toBe(-12);
   });
 
-  it('sizes evenly in the Now view', () => {
+  it('ignores Now-view membership in the Now view (everything there is recent)', () => {
     const map = { ...sampleMap(), view: 'now' as const };
     const g = buildGraph(buildIndex(map), { recentIds: new Set(['i7']) });
     expect(g.getNodeAttribute('i7', 'size')).toBe(g.getNodeAttribute('i8', 'size'));
+  });
+
+  it('grades sizes by occurred_at where it is known, in both views', () => {
+    const now = Date.UTC(2026, 11, 8);
+    const occurredAt = new Map([
+      ['i7', now - 3_600_000],
+      ['i8', now - 3 * 86_400_000],
+      ['i9', now - 6 * 86_400_000],
+    ]);
+    for (const view of ['now', 'all'] as const) {
+      const g = buildGraph(buildIndex({ ...sampleMap(), view }), {
+        occurredAt,
+        recentIds: new Set(occurredAt.keys()),
+        now,
+      });
+      const [a, b, c] = ['i7', 'i8', 'i9'].map((id) => g.getNodeAttribute(id, 'size'));
+      expect(a).toBeGreaterThan(b!);
+      expect(b).toBeGreaterThan(c!);
+      expect(c).toBeGreaterThan(g.getNodeAttribute('i1', 'size'));
+    }
+  });
+
+  it('pins the bounding box to the layout', () => {
+    expect(graphBBox(buildIndex(sampleMap()))).toEqual({ x: [-12.5, 11], y: [-3.2, 2.4] });
+    expect(graphBBox(buildIndex({ ...sampleMap(), items: [] }))).toBeNull();
   });
 });
 

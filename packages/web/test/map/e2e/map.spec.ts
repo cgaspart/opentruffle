@@ -186,6 +186,107 @@ test.describe('Map', () => {
     await expect(page.getByTestId('map-empty')).toContainText('Your map is still being drawn.');
   });
 
+  test('zooming in by hand hands the breadcrumb to sub-clusters and opens the constellation', async ({
+    page,
+    mock,
+  }) => {
+    await openMap(page, mock);
+    const entries = await page.evaluate(() => history.length);
+    const zoomInto = async (name: string) => {
+      await expect
+        .poll(
+          async () => {
+            const box = await label(page, name).boundingBox();
+            if (box) await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+            await page.mouse.wheel(0, -400);
+            await page.waitForTimeout(250);
+            return current(page).textContent();
+          },
+          { timeout: 20_000, intervals: [50] },
+        )
+        .toBe(name);
+    };
+    await zoomInto('Spring launch');
+    await expect(page).toHaveURL(/c=launch/);
+    await expect(label(page, 'Press')).toBeVisible();
+    await zoomInto('Press');
+    await expect(page).toHaveURL(/c=press/);
+    await expect(page.getByTestId('constellation')).toHaveAttribute('data-visible', 'true');
+    await expect(page.getByTestId('constellation-card').first()).toBeVisible();
+    // The manual zoom replaced history entries rather than pushing them.
+    expect(await page.evaluate(() => history.length)).toBe(entries);
+  });
+
+  test('switching the view drops a live question', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await page.getByTestId('map-ask-input').fill('what about the press release embargo?');
+    await page.getByTestId('map-ask-send').click();
+    await expect(page).toHaveURL(/c=press/);
+    await page.getByText('Now', { exact: true }).click();
+    await expect(page).toHaveURL(/view=now/);
+    // Let the old run stream to the end: nothing of it comes back.
+    await expect.poll(async () => (await mock.state()).activeRuns.length, { timeout: 10_000 }).toBe(0);
+    await page.waitForTimeout(300);
+    await expect(page.getByTestId('map-answer')).toHaveCount(0);
+    await expect(page.getByTestId('map-view')).toHaveAttribute('data-highlight', '0');
+    await expect(page).not.toHaveURL(/c=/);
+    await expect(current(page)).toHaveText('All');
+  });
+
+  test('the constellation stays laid out when the answer sheet closes', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await page.getByTestId('map-ask-input').fill('what about the press release embargo?');
+    await page.getByTestId('map-ask-send').click();
+    await expect(page.getByTestId('map-answer')).toHaveAttribute('data-phase', 'done');
+    const constellation = page.getByTestId('constellation');
+    await expect(constellation).toHaveAttribute('data-visible', 'true');
+    const card = page.getByTestId('constellation-card').filter({ hasText: 'Press release draft v3' });
+    const before = (await card.boundingBox())!;
+    await page.getByTestId('map-answer-close').click();
+    await expect(page.getByTestId('map-answer')).toHaveCount(0);
+    await page.waitForTimeout(300);
+    await expect(constellation).toHaveAttribute('data-visible', 'true');
+    const after = (await card.boundingBox())!;
+    expect(Math.abs(after.width - before.width)).toBeLessThan(2);
+    expect(Math.abs(after.x - before.x)).toBeLessThan(2);
+  });
+
+  test('a large leaf pages its items on demand', async ({ page, mock }) => {
+    await mock.signIn();
+    await page.request.post('/__mock/map', { data: { pageSize: 3 } });
+    await openMap(page, mock, '/map?c=press');
+    const cards = page.getByTestId('constellation-card');
+    await expect(cards).toHaveCount(2);
+    const more = page.getByTestId('constellation-more');
+    await expect(more).toContainText('Showing 3 of 7');
+    await page.getByTestId('constellation-show-more').click();
+    await expect(cards).toHaveCount(4);
+    await page.getByTestId('constellation-show-more').click();
+    await expect(cards).toHaveCount(5);
+    await expect(more).toHaveCount(0);
+    const reqs = await mock.requests();
+    const pages = reqs.filter((r) => r.path === '/api/map/clusters/press/items');
+    expect(pages.map((r) => (r.body as { cursor?: string }).cursor)).toEqual([undefined, '3', '6']);
+  });
+
+  test('a rebuild moves the dots on the same canvas', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await page.evaluate(() => {
+      (window as unknown as { __mapCanvas: Element | null }).__mapCanvas =
+        document.querySelector('.sigma-container canvas');
+    });
+    await page.request.post('/__mock/map', { data: { epoch: 2 } });
+    await mock.emit('map.updated', { view: 'all', epoch: 2, full: true });
+    await expect(page.getByTestId('map-view')).toHaveAttribute('data-epoch', '2');
+    const same = await page.evaluate(
+      () =>
+        (window as unknown as { __mapCanvas: Element | null }).__mapCanvas ===
+        document.querySelector('.sigma-container canvas'),
+    );
+    expect(same).toBe(true);
+    await expect(label(page, 'Spring launch')).toBeVisible();
+  });
+
   test('works on a phone @mobile', async ({ page, mock }) => {
     await openMap(page, mock);
     await label(page, 'Spring launch').click();

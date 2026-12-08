@@ -1,11 +1,22 @@
 import { SigmaContainer, useSigma } from '@react-sigma/core';
 import { useReducedMotion } from 'motion/react';
-import { type ReactNode, useCallback, useEffect, useMemo, useRef } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Camera } from 'sigma';
 import type { CameraState, SigmaOptions } from 'sigma/types';
-import { flightDuration, MAX_CAMERA_RATIO, MIN_CAMERA_RATIO, shouldPopFocus } from './camera';
-import { type DisplayState, type MapGraph, type PointAttrs, pointDisplay } from './graph';
-import type { MapIndex } from './model';
+import { GraphAnimator, REVEAL_MS, revealOrigin, UPDATE_MS } from './animate';
+import { flightDuration, MAX_CAMERA_RATIO, MIN_CAMERA_RATIO, shouldPopFocus, zoomedChild } from './camera';
+import { FlightContext, FlightTracker, useFlights } from './flights';
+import {
+  createMapGraph,
+  type DisplayState,
+  graphBBox,
+  type MapGraph,
+  type PointAttrs,
+  pointDisplay,
+  pointTargets,
+  type Recency,
+} from './graph';
+import { childrenOf, focusCircle, type MapIndex } from './model';
 import {
   circleCameraState,
   homeCameraState,
@@ -23,7 +34,8 @@ export interface FocusChange {
 
 export interface SigmaCanvasProps {
   index: MapIndex;
-  graph: MapGraph;
+  /** What is known about recency (point sizes). */
+  recency: Recency;
   display: DisplayState;
   focusId: string | null;
   insets: Insets;
@@ -38,12 +50,14 @@ const ITEM_ZOOM = 0.06;
 
 /**
  * The WebGL canvas (§5.3 `SigmaCanvas`): sigma 4 through `@react-sigma/core`, one node per item,
- * coloured by top-level cluster and sized by recency. Overlays (labels, constellation) render as
- * children so they can read the sigma instance.
+ * coloured by top-level cluster and sized by recency. The canvas keeps one graph for its whole
+ * life: new layouts (a rebuild, All time ↔ Now) are tweened into it rather than replacing it, so
+ * the dots move instead of jumping. Overlays (labels, constellation) render as children so they
+ * can read the sigma instance.
  */
 export function SigmaCanvas({
   index,
-  graph,
+  recency,
   display,
   focusId,
   insets,
@@ -54,6 +68,9 @@ export function SigmaCanvas({
 }: SigmaCanvasProps) {
   const displayRef = useRef(display);
   displayRef.current = display;
+  // One graph per canvas: SigmaContainer re-creates sigma whenever the graph prop changes.
+  const [graph] = useState(createMapGraph);
+  const [flights] = useState(() => new FlightTracker());
 
   // Stable options: SigmaContainer re-creates sigma whenever they change.
   const options = useMemo<Partial<SigmaOptions>>(
@@ -89,50 +106,87 @@ export function SigmaCanvas({
       className="relative size-full bg-transparent [&>.sigma-container]:absolute [&>.sigma-container]:inset-0"
       style={{ background: 'transparent' }}
     >
-      <MapController
-        index={index}
-        display={display}
-        focusId={focusId}
-        insets={insets}
-        onFocus={onFocus}
-        onPoint={onPoint}
-        onStage={onStage}
-      />
-      {children}
+      <FlightContext.Provider value={flights}>
+        <MapController
+          graph={graph}
+          index={index}
+          recency={recency}
+          display={display}
+          focusId={focusId}
+          insets={insets}
+          onFocus={onFocus}
+          onPoint={onPoint}
+          onStage={onStage}
+        />
+        {children}
+      </FlightContext.Provider>
     </SigmaContainer>
   );
 }
 
-/** Events, reducer refreshes and the camera director (flies to the breadcrumb focus). */
+/**
+ * Events, reducer refreshes, the point animation and the camera director: flies to the breadcrumb
+ * focus, and keeps the breadcrumb in step with manual zooms (out of the focus pops it, into a
+ * sub-cluster pushes it).
+ */
 function MapController({
+  graph,
   index,
+  recency,
   display,
   focusId,
   insets,
   onFocus,
   onPoint,
   onStage,
-}: Omit<SigmaCanvasProps, 'graph' | 'children'>) {
+}: Omit<SigmaCanvasProps, 'children'> & { graph: MapGraph }) {
   const sigma = useSigma();
+  const flights = useFlights();
   const reduce = useReducedMotion() ?? false;
   const latest = useRef({ index, focusId, insets, onFocus, onPoint, onStage, reduce });
   latest.current = { index, focusId, insets, onFocus, onPoint, onStage, reduce };
-  /** A focus change caused by zooming out by hand: the camera is already where it should be. */
+  /** A focus change caused by zooming by hand: the camera is already where it should be. */
   const skipFlight = useRef<{ id: string | null } | null>(null);
   const firstFlight = useRef(true);
   /**
-   * Bumped by each flight the controller starts; non-zero while one is in the air. Sigma's own
-   * wheel and pinch zooms are animations too, so `camera.isAnimating()` cannot tell them apart.
+   * Camera ratio the focus was framed at (by a flight, or where a manual zoom handed it over).
+   * Manual zooms are measured against it, so the insets in force later do not matter.
    */
-  const flight = useRef(0);
-  const flying = useRef(false);
-  const startFlight = useCallback((camera: Camera, target: CameraState, duration: number) => {
-    const id = ++flight.current;
-    flying.current = true;
-    void camera.animate(target, { duration, easing: 'cubicInOut' }).finally(() => {
-      if (flight.current === id) flying.current = false;
+  const framed = useRef<{ id: string | null; ratio: number } | null>(null);
+  const [animator] = useState(() => new GraphAnimator(graph));
+  useEffect(() => () => animator.dispose(), [animator]);
+
+  const startFlight = useCallback(
+    (camera: Camera, target: CameraState, duration: number) => {
+      const id = flights.start();
+      void camera.animate(target, { duration, easing: 'cubicInOut' }).finally(() => flights.land(id));
+    },
+    [flights],
+  );
+
+  /** Ratio that frames `id` (or the whole map) with the current insets. */
+  const fitFor = useCallback(
+    (idx: MapIndex, id: string | null, ins: Insets): number => {
+      const circle = id ? focusCircle(idx, id) : null;
+      return (circle ? circleCameraState(sigma, circle, ins) : homeCameraState(sigma, ins)).ratio;
+    },
+    [sigma],
+  );
+
+  // Tween the graph to the index's points: a reveal the first time, a move after that. The
+  // bounding box is pinned to the final layout so sigma never rescales mid-animation and camera
+  // targets computed now stay right.
+  useEffect(() => {
+    if (!isAlive(sigma)) return;
+    const first = graph.order === 0;
+    sigma.setCustomBBox(graphBBox(index));
+    animator.sync(pointTargets(index, recency), {
+      duration: latest.current.reduce ? 0 : first ? REVEAL_MS : UPDATE_MS,
+      origin: first ? revealOrigin(index) : undefined,
     });
-  }, []);
+    // Process now (normalisation included): the camera effect below converts coordinates.
+    sigma.refresh();
+  }, [sigma, graph, animator, index, recency]);
 
   // Re-run the node reducer when the emphasis changes (the reducer reads it from a ref).
   // biome-ignore lint/correctness/useExhaustiveDependencies: `display` is the trigger, not an input
@@ -160,45 +214,98 @@ function MapController({
     if (skip && skip.id === focusId) return;
     const camera = sigma.getCamera();
     const { insets: ins, reduce: rm } = latest.current;
-    const c = focusId ? index.clusters.get(focusId) : undefined;
-    const target = c ? circleCameraState(sigma, c, ins) : homeCameraState(sigma, ins);
+    const circle = focusId ? focusCircle(index, focusId) : null;
+    const target = circle ? circleCameraState(sigma, circle, ins) : homeCameraState(sigma, ins);
+    framed.current = { id: focusId, ratio: target.ratio };
     const duration = firstFlight.current ? 0 : flightDuration(camera.ratio, target.ratio, rm);
     firstFlight.current = false;
     if (duration === 0) {
-      flight.current++;
-      flying.current = false;
       camera.cancelAnimation();
       camera.setState(target);
+      flights.land();
     } else {
       startFlight(camera, target, duration);
     }
-  }, [sigma, index, focusId, startFlight]);
+  }, [sigma, index, focusId, startFlight, flights]);
 
-  // Zooming out by hand past the focused cluster pops the breadcrumb.
+  // Where the mouse is over the map (viewport px): wheel zooms aim there, not at the centre.
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerType === 'touch' || !isAlive(sigma)) {
+        pointer.current = null;
+        return;
+      }
+      const r = sigma.getContainer().getBoundingClientRect();
+      const x = e.clientX - r.left;
+      const y = e.clientY - r.top;
+      pointer.current = x >= 0 && y >= 0 && x <= r.width && y <= r.height ? { x, y } : null;
+    };
+    const onLeave = () => {
+      pointer.current = null;
+    };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    document.documentElement.addEventListener('pointerleave', onLeave);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      document.documentElement.removeEventListener('pointerleave', onLeave);
+    };
+  }, [sigma]);
+
+  // Manual zooms move the breadcrumb: out past the focus pops it to the parent, into a
+  // sub-cluster that fills the free band pushes it there (the constellation opens at a leaf).
   useEffect(() => {
     const camera = sigma.getCamera();
+    const moveFocus = (id: string | null, ratio: number) => {
+      skipFlight.current = { id };
+      framed.current = { id, ratio };
+      latest.current.focusId = id;
+      latest.current.onFocus(id, { replace: true });
+    };
     const onUpdate = () => {
-      const { focusId: f, index: idx } = latest.current;
-      if (!f || flying.current || !isAlive(sigma)) return;
-      const c = idx.clusters.get(f);
-      if (!c) return;
+      if (flights.flying || !isAlive(sigma)) return;
+      const { focusId: f, index: idx, insets: ins } = latest.current;
+      if (f !== null && !idx.clusters.has(f)) return;
+      const ratio = camera.ratio;
+      let ref = framed.current;
+      if (!ref || ref.id !== f) {
+        ref = { id: f, ratio: fitFor(idx, f, ins) };
+        framed.current = ref;
+      }
+      if (f !== null && shouldPopFocus(ratio, ref.ratio)) {
+        const parentId = idx.clusters.get(f)?.parent_id ?? null;
+        const parent = parentId !== null && idx.clusters.has(parentId) ? parentId : null;
+        moveFocus(parent, fitFor(idx, parent, ins));
+        return;
+      }
+      if (!(ratio < ref.ratio)) return;
+      const kids = childrenOf(idx, f);
+      if (kids.length === 0) return;
+      const circles = [];
+      for (const k of kids) {
+        const circle = focusCircle(idx, k.id);
+        if (!circle) continue;
+        const p = sigma.graphToViewport(circle);
+        circles.push({ id: k.id, x: p.x, y: p.y, radiusPx: screenRadius(sigma, circle) });
+      }
       const { width, height } = sigma.getDimensions();
-      if (!shouldPopFocus(screenRadius(sigma, c), Math.min(width, height))) return;
-      const parent = c.parent_id !== null && idx.clusters.has(c.parent_id) ? c.parent_id : null;
-      skipFlight.current = { id: parent };
-      latest.current.focusId = parent;
-      latest.current.onFocus(parent, { replace: true });
+      const child = zoomedChild(circles, { width, height, top: ins.top, bottom: ins.bottom }, pointer.current);
+      if (child) moveFocus(child, ratio);
     };
     camera.on('updated', onUpdate);
     return () => {
       camera.off('updated', onUpdate);
     };
-  }, [sigma]);
+  }, [sigma, flights, fitFor]);
 
-  // One-shot flights to an item (search results, "Show on map").
+  // One-shot flights to an item (search results, "Show on map"). The request is consumed, so a
+  // later rebuild or view switch never replays it with stale coordinates.
   const fly = useMapUi((s) => s.fly);
+  const handledFly = useRef(0);
   useEffect(() => {
-    if (!fly || !isAlive(sigma)) return;
+    if (!fly || handledFly.current === fly.nonce || !isAlive(sigma)) return;
+    handledFly.current = fly.nonce;
+    useMapUi.getState().clearFly(fly.nonce);
     const camera = sigma.getCamera();
     const { insets: ins, reduce: rm } = latest.current;
     const target = pointCameraState(sigma, { x: fly.x, y: fly.y }, Math.min(camera.ratio, ITEM_ZOOM), ins);

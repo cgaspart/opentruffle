@@ -38,6 +38,8 @@ interface MapUiState {
   setSearchHighlight(ids: string[]): void;
   draftAsk(text: string): void;
   flyTo(target: FlyTarget): void;
+  /** Marks a one-shot flight as handled (only clears the request with that nonce). */
+  clearFly(nonce?: number): void;
   reset(): void;
 }
 
@@ -68,6 +70,7 @@ export const useMapUi = create<MapUiState>((set) => ({
   setSearchHighlight: (searchHighlight) => set({ searchHighlight }),
   draftAsk: (text) => set({ askDraft: { text, nonce: ++nonce } }),
   flyTo: (target) => set({ fly: { ...target, nonce: ++nonce } }),
+  clearFly: (n) => set((s) => (n === undefined || s.fly?.nonce === n ? { fly: null } : {})),
   reset: () => set(initial),
 }));
 

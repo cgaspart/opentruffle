@@ -43,6 +43,8 @@ export interface MapIndex {
   colorOf: ReadonlyMap<string, string>;
   /** Number of points under each cluster (its whole subtree). */
   pointCount: ReadonlyMap<string, number>;
+  /** Extent of the finite points (null when there are none). */
+  bounds: Box | null;
 }
 
 const bySizeThenId = (a: MapCluster, b: MapCluster) => b.size - a.size || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -121,6 +123,7 @@ export function buildIndex(map: MapResponse): MapIndex {
     topOf,
     colorOf: assignColors(roots.map((r) => r.id)),
     pointCount,
+    bounds: pointsBox(map.items.filter((p) => Number.isFinite(p[1]) && Number.isFinite(p[2]))),
   };
 }
 
@@ -169,7 +172,7 @@ export function clusterColor(index: MapIndex, id: string): string {
   return (top && index.colorOf.get(top)) || UNCLUSTERED_COLOR;
 }
 
-/** Bounding box (graph coordinates) of a cluster: its centre ± radius, or its points' extent. */
+/** Bounding box in graph coordinates. */
 export interface Box {
   minX: number;
   minY: number;
@@ -177,13 +180,55 @@ export interface Box {
   maxY: number;
 }
 
-export function clusterBox(index: MapIndex, id: string): Box | null {
+/** A framed cluster is never smaller than this share of the whole map's extent. */
+export const MIN_FOCUS_SHARE = 0.015;
+
+/**
+ * The circle the camera frames for a cluster. A cluster with no usable radius (a singleton leaf,
+ * or bad data) falls back to its points' extent, and every circle gets a floor relative to the
+ * map's size so the camera never dives to its minimum zoom.
+ */
+export function focusCircle(index: MapIndex, id: string): Circle | null {
+  let cache = circleCache.get(index);
+  if (!cache) {
+    cache = new Map();
+    circleCache.set(index, cache);
+  }
+  if (cache.has(id)) return cache.get(id) ?? null;
+  const out = computeFocusCircle(index, id);
+  cache.set(id, out);
+  return out;
+}
+
+export interface Circle {
+  x: number;
+  y: number;
+  radius: number;
+}
+
+const circleCache = new WeakMap<MapIndex, Map<string, Circle | null>>();
+
+function computeFocusCircle(index: MapIndex, id: string): Circle | null {
   const c = index.clusters.get(id);
   if (!c) return null;
-  if (c.radius > 0 && Number.isFinite(c.radius)) {
-    return { minX: c.x - c.radius, minY: c.y - c.radius, maxX: c.x + c.radius, maxY: c.y + c.radius };
+  let { x, y } = c;
+  let radius = c.radius;
+  if (!(radius > 0) || !Number.isFinite(radius)) {
+    const box = pointsBox(index.points.filter((p) => isWithin(index, p[3], id)));
+    radius = 0;
+    if (box) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        x = (box.minX + box.maxX) / 2;
+        y = (box.minY + box.maxY) / 2;
+      }
+      radius = Math.max(Math.abs(box.maxX - x), Math.abs(x - box.minX), Math.abs(box.maxY - y), Math.abs(y - box.minY));
+    }
   }
-  return pointsBox(index.points.filter((p) => isWithin(index, p[3], id)));
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const all = index.bounds;
+  const extent = all ? Math.max(all.maxX - all.minX, all.maxY - all.minY) : 0;
+  const floor = extent > 0 ? extent * MIN_FOCUS_SHARE : 1;
+  return { x, y, radius: Math.max(radius, floor) };
 }
 
 export function pointsBox(points: readonly MapPoint[]): Box | null {

@@ -28,9 +28,9 @@ const seen = new WeakSet<Sigma>();
 const killed = new WeakSet<Sigma>();
 
 /**
- * Whether a sigma instance can still be used. `SigmaContainer` kills the old instance when the
- * graph changes (All time / Now, a rebuild) before its children's effects see the new one, so
- * every effect checks this first.
+ * Whether a sigma instance can still be used. `SigmaContainer` kills its instance on unmount
+ * (and would on a new graph or options) before its children's effects are cleaned up, so every
+ * effect and event handler checks this first.
  */
 export function isAlive(sigma: Sigma): boolean {
   if (!seen.has(sigma)) {

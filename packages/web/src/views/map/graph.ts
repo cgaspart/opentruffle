@@ -15,30 +15,69 @@ export interface PointAttrs {
 
 export type MapGraph = Graph<PointAttrs>;
 
-export interface GraphOptions {
-  /** Ids of items in the Now view (recent), used to size points by recency. */
+/**
+ * What the client knows about recency. The compact `GET /map` points carry no timestamp
+ * (contract gap: `MapPoint` has no `occurred_at`), so this is assembled from the Now view (which
+ * items are from the last 7 days) and, for as many of those as `useRecency` fetches, their
+ * `occurred_at` from `GET /map/items`.
+ */
+export interface Recency {
+  /** Ids in the Now view (the last 7 days). */
   recentIds?: ReadonlySet<string> | undefined;
+  /** `occurred_at` of recent items, where known. */
+  occurredAt?: ReadonlyMap<string, number> | undefined;
 }
 
-/** Builds the graph sigma renders: points coloured by top-level cluster and sized by recency. */
-export function buildGraph(index: MapIndex, o: GraphOptions = {}): MapGraph {
-  const graph = new Graph<PointAttrs>({ type: 'undirected', multi: false, allowSelfLoops: false });
+export interface GraphOptions extends Recency {
+  now?: number;
+}
+
+export function createMapGraph(): MapGraph {
+  return new Graph<PointAttrs>({ type: 'undirected', multi: false, allowSelfLoops: false });
+}
+
+/**
+ * Recency weight of one point: graded by `occurred_at` when known; otherwise, in the All view,
+ * two steps by Now-view membership. In the Now view membership says nothing (everything is
+ * recent), so points without a timestamp get the neutral weight.
+ */
+export function pointWeight(index: MapIndex, id: string, o: GraphOptions): number {
+  const at = o.occurredAt?.get(id);
+  if (at !== undefined) return recencyWeight({ occurredAt: at, now: o.now ?? Date.now() });
+  if (index.view === 'now') return 0;
+  return recencyWeight({ recent: o.recentIds?.has(id) ?? false });
+}
+
+/** Target attributes of every point: coloured by top-level cluster and sized by recency. */
+export function pointTargets(index: MapIndex, o: GraphOptions = {}): Map<string, PointAttrs> {
+  const out = new Map<string, PointAttrs>();
   const base = basePointSize(index.points.length);
-  // In the Now view everything is recent, so membership says nothing: size evenly.
-  const recent = index.view === 'now' ? undefined : o.recentIds;
+  const now = o.now ?? Date.now();
   for (const [id, x, y, cluster, type] of index.points) {
-    if (!Number.isFinite(x) || !Number.isFinite(y) || graph.hasNode(id)) continue;
-    const weight = recencyWeight({ recent: recent?.has(id) ?? false });
-    graph.addNode(id, {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || out.has(id)) continue;
+    out.set(id, {
       x,
       y,
-      size: pointSize(base, weight),
+      size: pointSize(base, pointWeight(index, id, { ...o, now })),
       color: pointColor(index, cluster),
       cluster,
       type,
     });
   }
+  return out;
+}
+
+/** Builds a graph already at its targets (no animation). */
+export function buildGraph(index: MapIndex, o: GraphOptions = {}): MapGraph {
+  const graph = createMapGraph();
+  for (const [id, attrs] of pointTargets(index, o)) graph.addNode(id, attrs);
   return graph;
+}
+
+/** Sigma's bounding box for the map: fixed to the final layout so animations never rescale it. */
+export function graphBBox(index: MapIndex): { x: [number, number]; y: [number, number] } | null {
+  const b = index.bounds;
+  return b ? { x: [b.minX, b.maxX], y: [b.minY, b.maxY] } : null;
 }
 
 /** Every cluster id in the subtree under `id` (inclusive). */
