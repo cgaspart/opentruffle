@@ -80,12 +80,15 @@ export function layoutConstellation(
     }
   }
 
-  // Scale (about the centroid) so the spread uses ~72% of the bounds.
+  // Scale (about the centroid) so the spread uses ~72% of the bounds. The spread is a high
+  // percentile, not the maximum: one member far from the rest would otherwise squeeze the others
+  // into the middle (they are clamped to the bounds anyway).
   const cx = anchors.reduce((s, p) => s + p.x, 0) / n;
   const cy = anchors.reduce((s, p) => s + p.y, 0) / n;
-  let spread = 0;
-  for (const p of anchors)
-    spread = Math.max(spread, Math.abs(p.x - cx) / (limX || 1), Math.abs(p.y - cy) / (limY || 1));
+  const reach = anchors
+    .map((p) => Math.max(Math.abs(p.x - cx) / (limX || 1), Math.abs(p.y - cy) / (limY || 1)))
+    .sort((a, b) => a - b);
+  const spread = reach[Math.min(n - 1, Math.ceil(n * 0.9) - 1)] ?? 0;
   const scale = spread > 1e-9 ? 0.72 / spread : 1;
   for (const p of anchors) {
     p.x = (p.x - cx) * scale;
@@ -165,6 +168,96 @@ export function layoutConstellation(
     out.set(s.id, pos[i]!);
   });
   return out;
+}
+
+/** Cards never shrink below this share of their size to fit (they would be unreadable). */
+export const MIN_FIT_SCALE = 0.5;
+
+export interface FittedLayout {
+  /** Card centres, relative to the centre of the bounds. */
+  pos: Map<string, Point>;
+  /** Scale the cards are drawn at (1 = full size). */
+  scale: number;
+}
+
+/**
+ * `layoutConstellation`, made to fit: when there are more cards than the bounds hold, the layout
+ * grows past them (to stay overlap-free), so here the whole arrangement (positions and card
+ * size together, which keeps it overlap-free) is shrunk until every card lies inside the bounds.
+ * A crowded leaf packs far tighter as a grid (rows by the map's top-to-bottom order, each row
+ * left to right, so neighbours stay roughly neighbours), so the grid is used when it lets the
+ * cards stay clearly bigger. Below `minScale` nothing shrinks further and the rest is reached by
+ * panning.
+ */
+export function fitConstellation(
+  seeds: readonly CardSeed[],
+  card: Size,
+  bounds: Bounds,
+  o: { gap?: number; iterations?: number; minScale?: number } = {},
+): FittedLayout {
+  const gap = o.gap ?? 12;
+  const minScale = o.minScale ?? MIN_FIT_SCALE;
+  let pos = layoutConstellation(seeds, card, bounds, o);
+  let ex = 0;
+  let ey = 0;
+  for (const p of pos.values()) {
+    ex = Math.max(ex, Math.abs(p.x) + card.w / 2);
+    ey = Math.max(ey, Math.abs(p.y) + card.h / 2);
+  }
+  let fit = Math.min(1, ex > 0 ? bounds.halfW / ex : 1, ey > 0 ? bounds.halfH / ey : 1);
+  if (fit < 1) {
+    const grid = gridConstellation(seeds, card, bounds, gap);
+    if (grid.scale > fit * 1.08) {
+      pos = grid.pos;
+      fit = grid.scale;
+    }
+  }
+  const scale = Math.min(1, Math.max(minScale, fit));
+  if (scale < 1) {
+    for (const p of pos.values()) {
+      p.x *= scale;
+      p.y *= scale;
+    }
+  }
+  return { pos, scale };
+}
+
+/**
+ * Cards in rows (unscaled positions) with the column count that lets them be largest, and the
+ * scale at which that grid fits the bounds.
+ */
+function gridConstellation(
+  seeds: readonly CardSeed[],
+  card: Size,
+  bounds: Bounds,
+  gap: number,
+): { pos: Map<string, Point>; scale: number } {
+  const n = seeds.length;
+  const cw = card.w + gap;
+  const ch = card.h + gap;
+  let cols = 1;
+  let best = 0;
+  for (let c = 1; c <= n; c++) {
+    const rows = Math.ceil(n / c);
+    // The grid spans c·cw − gap by rows·ch − gap (no gap outside the outer cards).
+    const s = Math.min((2 * bounds.halfW) / (c * cw - gap), (2 * bounds.halfH) / (rows * ch - gap));
+    if (s > best + 1e-9) {
+      best = s;
+      cols = c;
+    }
+  }
+  const val = (v: number) => (Number.isFinite(v) ? v : 0);
+  const byId = (a: CardSeed, b: CardSeed) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const order = [...seeds].sort((a, b) => val(a.y) - val(b.y) || val(a.x) - val(b.x) || byId(a, b));
+  const rows = Math.ceil(n / cols);
+  const pos = new Map<string, Point>();
+  for (let r = 0; r < rows; r++) {
+    const row = order.slice(r * cols, r * cols + cols).sort((a, b) => val(a.x) - val(b.x) || byId(a, b));
+    row.forEach((s, k) => {
+      pos.set(s.id, { x: (k - (row.length - 1) / 2) * cw, y: (r - (rows - 1) / 2) * ch });
+    });
+  }
+  return { pos, scale: best };
 }
 
 /** True when two laid-out cards overlap (used by tests and the dev overlay). */

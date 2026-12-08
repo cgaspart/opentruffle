@@ -246,6 +246,26 @@ function computeFocusCircle(index: MapIndex, id: string): Circle | null {
   return { x, y, radius: Math.max(radius, floor) };
 }
 
+const subtreeCache = new WeakMap<MapIndex, Map<string, MapPoint[]>>();
+
+/** The points under a cluster (its whole subtree), with finite coordinates. Cached per index. */
+export function subtreePoints(index: MapIndex, id: string): readonly MapPoint[] {
+  let cache = subtreeCache.get(index);
+  if (!cache) {
+    cache = new Map();
+    for (const p of index.points) {
+      if (p[3] === null || !Number.isFinite(p[1]) || !Number.isFinite(p[2])) continue;
+      for (const c of pathIn(index.clusters, p[3])) {
+        const list = cache.get(c.id);
+        if (list) list.push(p);
+        else cache.set(c.id, [p]);
+      }
+    }
+    subtreeCache.set(index, cache);
+  }
+  return cache.get(id) ?? [];
+}
+
 export function pointsBox(points: readonly MapPoint[]): Box | null {
   if (points.length === 0) return null;
   let minX = Number.POSITIVE_INFINITY;

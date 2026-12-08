@@ -145,7 +145,10 @@ function BoardCollage({ item }: { item: MapItem }) {
 function PeekBody({ item }: { item: MapItem }) {
   const table = parsePreviewTable(item.preview);
   if (table) return <PreviewTableView table={table} className="mt-3" />;
-  if (!item.preview) return null;
+  // The whole text stays (the title may be cut short), unless it is only the title again.
+  if (!item.preview || item.preview.replace(/\s+/g, ' ').trim() === item.title.replace(/\s+/g, ' ').trim()) {
+    return null;
+  }
   return <p className="mt-2 text-[14.5px] leading-relaxed whitespace-pre-line text-ink-2">{item.preview}</p>;
 }
 

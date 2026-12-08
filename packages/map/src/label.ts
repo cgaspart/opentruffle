@@ -76,6 +76,95 @@ export function fallbackLabel(titles: readonly string[], parentLabel?: string | 
   return sanitizeLabel(top.map(titleCase).join(' '));
 }
 
+/** The words of a title that can name a cluster (lowercase, no stopwords, numbers or short words). */
+function nameWords(title: string): string[] {
+  const out = new Set<string>();
+  for (const w of title.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+    if (w.length < 3 || STOPWORDS.has(w) || /^\d+$/.test(w)) continue;
+    out.add(w);
+  }
+  return [...out];
+}
+
+/** A cluster among its siblings (same view, same parent), for `disambiguateLabels`. */
+export interface SiblingLabel {
+  id: string;
+  label: string;
+  size: number;
+  /** Representative titles (closest to the centroid first). */
+  titles: readonly string[];
+}
+
+/**
+ * Sibling clusters must not share a label: the map, the breadcrumb and a screen reader could not
+ * tell them apart. Clusters are labelled one at a time (a model, or the devworld's keyword
+ * scenarios, happily names two clusters of the same topic alike), so duplicates are resolved
+ * here, deterministically: the largest keeps the label and each other one gets the word that
+ * sets its titles apart from its namesakes ("Atlas Team Chat · Onboarding"), or a number when no
+ * word does. Returns the new label of every cluster that changed.
+ */
+export function disambiguateLabels(siblings: readonly SiblingLabel[]): Map<string, string> {
+  const out = new Map<string, string>();
+  const key = (l: string) => l.trim().replace(/\s+/g, ' ').toLowerCase();
+  const taken = new Set(siblings.map((s) => key(s.label)));
+  const groups = new Map<string, SiblingLabel[]>();
+  for (const s of siblings) {
+    const k = key(s.label);
+    const g = groups.get(k);
+    if (g) g.push(s);
+    else groups.set(k, [s]);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => b.size - a.size || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    // Share of each namesake's titles that contain a word.
+    const shares = group.map((s) => {
+      const m = new Map<string, { share: number; first: number }>();
+      const n = Math.max(1, s.titles.length);
+      let order = 0;
+      for (const t of s.titles) {
+        for (const w of nameWords(t)) {
+          const cur = m.get(w);
+          if (cur) cur.share += 1 / n;
+          else m.set(w, { share: 1 / n, first: order++ });
+        }
+      }
+      return m;
+    });
+    for (let i = 1; i < group.length; i++) {
+      const s = group[i]!;
+      const base = s.label.trim();
+      const own = new Set(nameWords(base));
+      const ranked = [...shares[i]!.entries()]
+        .filter(([w]) => !own.has(w))
+        .map(([w, v]) => {
+          let other = 0;
+          shares.forEach((m, j) => {
+            if (j !== i) other = Math.max(other, m.get(w)?.share ?? 0);
+          });
+          return { w, score: v.share - other, share: v.share, first: v.first };
+        })
+        .filter((c) => c.score > 0)
+        .sort((a, b) => b.score - a.score || b.share - a.share || a.first - b.first);
+      let label: string | null = null;
+      for (const c of ranked) {
+        const cand = `${base} · ${titleCase(c.w)}`;
+        if (!taken.has(key(cand))) {
+          label = cand;
+          break;
+        }
+      }
+      for (let n = 2; label === null; n++) {
+        const cand = `${base} (${n})`;
+        if (!taken.has(key(cand))) label = cand;
+      }
+      taken.add(key(label));
+      out.set(s.id, label);
+    }
+  }
+  return out;
+}
+
 export interface LabelRequest {
   titles: readonly string[];
   parentLabel: string | null;

@@ -78,6 +78,12 @@ test.describe('Map: projects and mood boards', () => {
     await expect(done).toBeVisible();
     await expect(page.getByTestId('moodboard-title')).toHaveText('studio softbox mood board');
     await expect(done.getByTestId('moodboard-tile')).toHaveCount(2);
+    // Each image fills its tile (the collage once collapsed to 0px and showed nothing).
+    const heights = await done
+      .getByTestId('moodboard-image')
+      .evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
+    expect(heights).toHaveLength(2);
+    for (const h of heights) expect(h).toBeGreaterThan(40);
 
     // Not on the map until the next redraw: the peek shows it from its own record.
     await page.getByTestId('moodboard-show').click();

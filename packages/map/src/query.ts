@@ -70,11 +70,23 @@ export function focusCluster(hits: readonly { path: string | null; weight: numbe
   return focus;
 }
 
-/** Pick highlights: the best matches within `relative` of the top score, above the floor. */
+/**
+ * The relative cut is measured from this rank (0-based) rather than from the single best match:
+ * one item that merely repeats the question (a past conversation that asked it word for word)
+ * scores near 1 and would otherwise push every real source below the cut, and the camera would
+ * fly to that one conversation's cluster. The reference never drops below `HIGHLIGHT_TOP_SHARE`
+ * of the best score, so a single clear match does not drag weak ones in with it.
+ */
+export const HIGHLIGHT_REFERENCE_RANK = 2;
+export const HIGHLIGHT_TOP_SHARE = 0.7;
+
+/** Pick highlights: the best matches within `relative` of a top score, above the floor. */
 export function selectHighlights(rows: readonly NearestRow[], t: MapTuning): NearestRow[] {
   const top = rows[0]?.sim ?? 0;
   if (top <= t.queryMinCosine) return [];
-  const floor = Math.max(t.queryMinCosine, top * t.queryRelative);
+  const ranked = rows[Math.min(rows.length - 1, HIGHLIGHT_REFERENCE_RANK)]?.sim ?? top;
+  const reference = Math.max(ranked, top * HIGHLIGHT_TOP_SHARE);
+  const floor = Math.max(t.queryMinCosine, reference * t.queryRelative);
   return rows.filter((r) => r.sim >= floor).slice(0, t.queryHighlights);
 }
 

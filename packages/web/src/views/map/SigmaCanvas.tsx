@@ -16,7 +16,7 @@ import {
   pointTargets,
   type Recency,
 } from './graph';
-import { childrenOf, focusCircle, type MapIndex } from './model';
+import { childrenOf, focusCircle, type MapIndex, subtreePoints } from './model';
 import {
   circleCameraState,
   homeCameraState,
@@ -289,7 +289,18 @@ function MapController({
         circles.push({ id: k.id, x: p.x, y: p.y, radiusPx: screenRadius(sigma, circle) });
       }
       const { width, height } = sigma.getDimensions();
-      const child = zoomedChild(circles, { width, height, top: ins.top, bottom: ins.bottom }, pointer.current);
+      // Only a zoom at (or near) a sub-cluster's own dots goes into it, not one at empty space
+      // that happens to lie inside its bounding circle.
+      const near = (id: string, at: { x: number; y: number }, within: number) =>
+        subtreePoints(idx, id).some((p) => {
+          const v = sigma.graphToViewport({ x: p[1], y: p[2] });
+          return (
+            Math.abs(v.x - at.x) <= within &&
+            Math.abs(v.y - at.y) <= within &&
+            Math.hypot(v.x - at.x, v.y - at.y) <= within
+          );
+        });
+      const child = zoomedChild(circles, { width, height, top: ins.top, bottom: ins.bottom }, pointer.current, near);
       if (child) moveFocus(child, ratio);
     };
     camera.on('updated', onUpdate);

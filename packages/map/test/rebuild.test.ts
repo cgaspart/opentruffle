@@ -219,7 +219,11 @@ describe('map rebuild', () => {
     await h.map.rebuildNow({ full: true });
     const relabelled = h.map.repo.clusters('all');
     expect(relabelled.every((c) => c.label_source === 'llm')).toBe(true);
-    expect(relabelled.find((c) => c.id === wedding.id)?.label).toBe('Big Day Plans');
+    // The model named every cluster alike: siblings are told apart, each keeping the model's name.
+    expect(relabelled.find((c) => c.id === wedding.id)?.label).toMatch(/^Big Day Plans\b/);
+    const roots = relabelled.filter((c) => c.parent_id === null).map((c) => c.label);
+    expect(new Set(roots).size).toBe(roots.length);
+    expect(roots).toContain('Big Day Plans');
   });
 
   it('times out a hung label call and falls back to a keyword label', async () => {

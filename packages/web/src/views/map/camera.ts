@@ -77,10 +77,21 @@ export const POP_ZOOM_OUT = 2.4;
  * not depend on the insets (an answer sheet opening or closing) or on the cluster's radius (a
  * singleton leaf has none).
  */
-export function shouldPopFocus(ratio: number, framedRatio: number): boolean {
+export function shouldPopFocus(ratio: number, framedRatio: number, maxRatio: number = MAX_CAMERA_RATIO): boolean {
   if (!(framedRatio > 0) || !Number.isFinite(framedRatio) || !Number.isFinite(ratio)) return false;
-  return ratio > framedRatio * POP_ZOOM_OUT;
+  // The camera cannot zoom out past `maxRatio`, so a focus framed (or handed over by a manual
+  // zoom) at a wide ratio must pop before that limit, or zooming out would never leave it. It
+  // still never pops close to its own framing.
+  const threshold = Math.max(framedRatio * POP_MIN_MARGIN, Math.min(framedRatio * POP_ZOOM_OUT, maxRatio * POP_AT_MAX));
+  if (ratio > threshold) return true;
+  // Zoomed all the way out: whatever the focus, the person has left it.
+  return ratio >= maxRatio * 0.995 && ratio > framedRatio * 1.01;
 }
+
+/** A focus framed wide pops this far out at least (and never at its own framing). */
+export const POP_MIN_MARGIN = 1.15;
+/** Share of the camera's zoom-out limit by which a focus pops at the latest. */
+export const POP_AT_MAX = 0.9;
 
 /**
  * Share of the usable viewport side a sub-cluster's radius must reach before a manual zoom-in
@@ -121,6 +132,7 @@ export function zoomedChild(
   children: readonly OnScreenCircle[],
   band: Band,
   at?: { x: number; y: number } | null,
+  near?: (id: string, at: { x: number; y: number }, within: number) => boolean,
 ): string | null {
   const side = usableSide(band);
   const ax = at ? at.x : band.width / 2;
@@ -130,9 +142,81 @@ export function zoomedChild(
     if (!(c.radiusPx >= side * PUSH_FILL) || !Number.isFinite(c.radiusPx)) continue;
     const d = Math.hypot(c.x - ax, c.y - ay);
     if (d > c.radiusPx) continue;
-    if (!best || d < best.d) best = { id: c.id, d };
+    if (best && d >= best.d) continue;
+    // A circle is only an outline: zooming at empty space inside it is not zooming into it.
+    if (near && !near(c.id, { x: ax, y: ay }, pushReach(c.radiusPx))) continue;
+    best = { id: c.id, d };
   }
   return best?.id ?? null;
+}
+
+/**
+ * How close (viewport px) one of a sub-cluster's points must be to where the person zooms for
+ * the zoom to count as going into it.
+ */
+export const pushReach = (radiusPx: number): number => Math.max(48, radiusPx * 0.7);
+
+/** A cluster label's box on screen: centre and size (px). */
+export interface LabelBox {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Space kept between two labels (px). */
+export const LABEL_GAP = 4;
+
+/** What decides which of two colliding labels stays. */
+export interface LabelRank {
+  id: string;
+  depth: number;
+  size: number;
+  /** Zoom fade (`labelOpacity`). */
+  opacity: number;
+}
+
+/**
+ * Label importance, most important first: the ask's focus cluster, then labels that are fully in
+ * (not fading), then shallower clusters (a top-level label before its sub-clusters'), then
+ * bigger ones; the id breaks ties so the choice is stable from frame to frame.
+ */
+export function compareLabels(a: LabelRank, b: LabelRank, accent: string | null = null): number {
+  if ((a.id === accent) !== (b.id === accent)) return a.id === accent ? -1 : 1;
+  const sa = a.opacity >= 0.5;
+  const sb = b.opacity >= 0.5;
+  if (sa !== sb) return sa ? -1 : 1;
+  return a.depth - b.depth || b.size - a.size || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/**
+ * Label collision handling: labels are placed in the given order (most important first) and one
+ * that would overlap a label already placed is left out, so pills never pile up and a tap always
+ * lands on the label it shows; zooming in spreads the clusters and brings the others back.
+ * Labels are kept inside `area` (the viewport between the breadcrumb row and the Ask bar).
+ * Returns the centre of every placed label; ids not in the result are hidden.
+ */
+export function placeLabels(
+  boxes: readonly LabelBox[],
+  area: { left: number; top: number; right: number; bottom: number },
+  gap: number = LABEL_GAP,
+): Map<string, { x: number; y: number }> {
+  const out = new Map<string, { x: number; y: number }>();
+  const placed: { l: number; t: number; r: number; b: number }[] = [];
+  const fit = (v: number, half: number, lo: number, hi: number) =>
+    hi - lo < 2 * half ? (lo + hi) / 2 : Math.min(hi - half, Math.max(lo + half, v));
+  for (const b of boxes) {
+    if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) continue;
+    const x = fit(b.x, b.w / 2, area.left, area.right);
+    const y = fit(b.y, b.h / 2, area.top, area.bottom);
+    const box = { l: x - b.w / 2, t: y - b.h / 2, r: x + b.w / 2, b: y + b.h / 2 };
+    const hit = placed.some((p) => box.l < p.r + gap && box.r > p.l - gap && box.t < p.b + gap && box.b > p.t - gap);
+    if (hit) continue;
+    placed.push(box);
+    out.set(b.id, { x, y });
+  }
+  return out;
 }
 
 /**
