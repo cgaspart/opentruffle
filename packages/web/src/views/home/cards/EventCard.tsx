@@ -33,9 +33,9 @@ function Avatar({ a }: { a: Attendee }) {
 }
 
 /** Calendar event with time, place, what changed and who is coming (H3 event/attendee rows). */
-export function EventCard({ data, focused }: CardRendererProps<'event'>) {
+export function EventCard({ data, focused, timeZone }: CardRendererProps<'event'>) {
   const now = useNow(30_000);
-  const tile = calendarTile(data.starts_at);
+  const tile = calendarTile(data.starts_at, undefined, timeZone);
   const countdown = eventCountdown(data.starts_at, data.ends_at, now);
   const attendees = data.attendees ?? [];
   const shown = focused ? attendees : attendees.slice(0, PREVIEW_ATTENDEES);
@@ -58,7 +58,7 @@ export function EventCard({ data, focused }: CardRendererProps<'event'>) {
           <p className="font-medium text-[15.5px] leading-snug text-ink">{data.title}</p>
           <p className="mt-0.5 flex items-center gap-1.5 text-[13.5px] text-ink-2">
             <Clock size={13} className="shrink-0" />
-            <span>{formatEventTime(data.starts_at, data.ends_at, now)}</span>
+            <span>{formatEventTime(data.starts_at, data.ends_at, now, undefined, timeZone)}</span>
           </p>
           {data.location ? (
             <p className="mt-0.5 flex items-center gap-1.5 text-[13.5px] text-ink-2">

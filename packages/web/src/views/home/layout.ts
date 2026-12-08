@@ -3,8 +3,11 @@ import type { Card } from '@opentruffle/shared';
 /**
  * Masonry placement for the card canvas (§5.3 CardCanvas). Cards are dealt into columns in
  * score order, each into the currently shortest column, so the most important cards sit in the
- * top row and reading order (left to right, top to bottom) follows priority. Columns are offset
- * vertically by a small stagger so the canvas reads as floating cards rather than a grid.
+ * top row and reading order (left to right, top to bottom) follows priority. After that first
+ * deal a card keeps its column ({@link placeStable}); a later arrival goes to the shortest
+ * column, and since each column is ordered by score, a card that outranks the rest still lands
+ * in the top row. Columns are offset vertically by a small stagger so the canvas reads as
+ * floating cards rather than a grid.
  */
 
 export const COLUMN_GAP = 18;
@@ -88,6 +91,53 @@ export function distribute<T>(items: readonly T[], columns: number, height: (ite
     heights[best]! += height(item) + COLUMN_GAP;
   }
   return out;
+}
+
+/** Which column each placed item is in, for a given column count. */
+export interface Placement {
+  columns: number;
+  byId: ReadonlyMap<string, number>;
+}
+
+/**
+ * {@link distribute}, but stable across changes: items already placed (in `prev`, for the same
+ * column count) stay in their column, and only new items are dealt, each to the column that is
+ * shortest counting everything already in it. Order inside a column still follows input order.
+ *
+ * Moving a card to another column would remount it (each column is its own list), which drops
+ * whatever the person was doing in it (a two-step confirm, a reject note) and replays its entry
+ * animation, so one card arriving, leaving or changing score never moves the others between
+ * columns. Without `prev`, or after the column count changes, everything is dealt afresh, which
+ * gives exactly {@link distribute}'s layout.
+ */
+export function placeStable<T>(
+  items: readonly T[],
+  columns: number,
+  idOf: (item: T) => string,
+  height: (item: T) => number,
+  prev?: Placement,
+): { columns: T[][]; placement: Placement } {
+  const n = Math.max(1, Math.floor(columns));
+  const keep = prev && prev.columns === n ? prev.byId : undefined;
+  const heights = Array.from({ length: n }, (_, i) => staggerFor(i, n));
+  const byId = new Map<string, number>();
+  for (const item of items) {
+    const col = keep?.get(idOf(item));
+    if (col === undefined || col < 0 || col >= n) continue;
+    byId.set(idOf(item), col);
+    heights[col]! += height(item) + COLUMN_GAP;
+  }
+  for (const item of items) {
+    const id = idOf(item);
+    if (byId.has(id)) continue;
+    let best = 0;
+    for (let i = 1; i < n; i++) if (heights[i]! < heights[best]!) best = i;
+    byId.set(id, best);
+    heights[best]! += height(item) + COLUMN_GAP;
+  }
+  const out: T[][] = Array.from({ length: n }, () => []);
+  for (const item of items) out[byId.get(idOf(item))!]!.push(item);
+  return { columns: out, placement: { columns: n, byId } };
 }
 
 /** Deterministic idle-drift timing per card (seconds), so cards never move in lockstep. */

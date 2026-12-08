@@ -10,7 +10,8 @@ import { CARD_RENDERERS, type CardRendererProps } from './cards';
 import { appLabel, isValidTime } from './format';
 import { useNow } from './hooks';
 import { AppBadge, namedIcon } from './icons';
-import { isLive, parseCardData, playerControls } from './model';
+import { bodyRepeatsMarkdown, isLive, parseCardData, playerControls } from './model';
+import { useUserTimeZone } from './zone';
 
 /** Elements inside a card that handle their own clicks (the rest of the card opens it). */
 const INTERACTIVE = 'a,button,input,textarea,select,label,video,audio,[role="alertdialog"],[data-no-open]';
@@ -36,11 +37,11 @@ function LiveBadge() {
   );
 }
 
-function CardTime({ ts, now }: { ts: number; now: number }) {
+function CardTime({ ts, now, timeZone }: { ts: number; now: number; timeZone: string | undefined }) {
   if (!isValidTime(ts)) return null;
   return (
-    <time dateTime={new Date(ts).toISOString()} title={formatSeparator(ts, now)}>
-      {formatRelative(ts, now)}
+    <time dateTime={new Date(ts).toISOString()} title={formatSeparator(ts, now, undefined, timeZone)}>
+      {formatRelative(ts, now, undefined, timeZone)}
     </time>
   );
 }
@@ -112,6 +113,7 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
   const parsed = useMemo(() => parseCardData(card), [card]);
   const runner = useActionRunner(card);
   const now = useNow(30_000, card.live !== null || card.expires_at !== null);
+  const timeZone = useUserTimeZone();
   const live = isLive(card, now);
   const Renderer = CARD_RENDERERS[card.kind] as ComponentType<CardRendererProps<CardKind>>;
   // The player shows its transport controls itself; the shell renders the rest.
@@ -119,6 +121,14 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
   const TextIcon = card.kind === 'text' && parsed.ok ? namedIcon((parsed.data as { icon?: string }).icon) : null;
   const pendingApproval = card.kind === 'approval';
   const source = card.app_id ? appLabel(card.app_id) : null;
+  // A text card's body that only repeats the start of its Markdown (shown right below) is left out.
+  const showBody =
+    !!card.body &&
+    !(
+      card.kind === 'text' &&
+      parsed.ok &&
+      bodyRepeatsMarkdown(card.body, (parsed.data as { markdown?: string }).markdown)
+    );
 
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: a pointer shortcut; the title button is the keyboard path
@@ -150,7 +160,7 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
         <p className="min-w-0 flex-1 truncate text-[12.5px] text-ink-3">
           {source ? <span className="font-medium text-ink-2">{source}</span> : null}
           {source && isValidTime(card.updated_at) ? ' · ' : null}
-          <CardTime ts={card.updated_at} now={now} />
+          <CardTime ts={card.updated_at} now={now} timeZone={timeZone} />
         </p>
         {live ? <LiveBadge /> : null}
         {onDismiss ? (
@@ -188,7 +198,7 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
             card.title
           )}
         </h3>
-        {card.body ? (
+        {showBody ? (
           <p
             className={cx('mt-1 text-[14px] leading-[1.5] whitespace-pre-line text-ink-2', !focused && 'line-clamp-4')}
             data-testid="card-body"
@@ -202,7 +212,7 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
       <div className="relative z-[1] px-4 pt-3 pb-4 empty:hidden">
         {parsed.ok ? (
           <CardBoundary resetKey={card.updated_at} fallback={<InvalidCard kind={card.kind} />}>
-            <Renderer card={card} data={parsed.data} runner={runner} focused={focused} />
+            <Renderer card={card} data={parsed.data} runner={runner} focused={focused} timeZone={timeZone} />
           </CardBoundary>
         ) : (
           <InvalidCard kind={card.kind} />

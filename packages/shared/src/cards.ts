@@ -107,7 +107,17 @@ export const TableCardData = z.object({
       key: z.string(),
       label: z.string(),
       align: z.enum(['left', 'right', 'center']).optional(),
-      format: z.enum(['text', 'number', 'currency', 'percent', 'delta', 'date']).optional(),
+      /**
+       * How numeric cells show (strings are shown as written). `percent` and `delta` take
+       * fractions: 0.034 shows as 3.4% (`delta` adds the sign, +3.4%), so 3.4 would show as 340%.
+       * `currency` uses the row's `currency` (ISO 4217, default USD); `date` takes Unix ms.
+       */
+      format: z
+        .enum(['text', 'number', 'currency', 'percent', 'delta', 'date'])
+        .optional()
+        .describe(
+          'Numeric cell format. percent and delta take fractions (0.034 = 3.4%, delta shows +3.4%); currency uses the row currency (default USD); date takes Unix ms.',
+        ),
     }),
   ),
   rows: z.array(z.record(z.string(), z.unknown())),

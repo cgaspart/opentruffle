@@ -64,11 +64,94 @@ test.describe('home feed', () => {
       expires_at: null,
     });
     await expect(canvasCard(page, 'card_new')).toContainText('She can do 8pm.');
-    // Highest score leads the canvas.
-    await expect(page.getByTestId('home-card').first()).toHaveAttribute('data-card-id', 'card_new');
+    // Highest score sits in the top row: first in its column (the other cards keep their columns).
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          [...document.querySelectorAll('[data-testid="canvas-column"]')].map(
+            (col) => col.querySelector('[data-testid="home-card"]')?.getAttribute('data-card-id') ?? null,
+          ),
+        ),
+      )
+      .toContain('card_new');
 
     await mock.remove('card_money', 'expired');
     await expect(canvasCard(page, 'card_money')).toHaveCount(0);
+  });
+
+  test('a card keeps its column and what you were doing in it when another card arrives', async ({
+    page,
+    home,
+    mock,
+  }) => {
+    await home({ only: ['card_briefing', 'card_coffee', 'card_money'] });
+    await expect(page.getByTestId('card-canvas')).toHaveAttribute('data-columns', '3');
+    const columnOf = (id: string) =>
+      canvasCard(page, id).evaluate((el) =>
+        [...document.querySelectorAll('[data-testid="canvas-column"]')].findIndex((c) => c.contains(el)),
+      );
+    const before = {
+      briefing: await columnOf('card_briefing'),
+      coffee: await columnOf('card_coffee'),
+      money: await columnOf('card_money'),
+    };
+    // Halfway through a two-step confirm…
+    const coffee = canvasCard(page, 'card_coffee');
+    await coffee.getByRole('button', { name: 'Order it' }).click();
+    await expect(coffee.getByTestId('action-confirm')).toBeVisible();
+    const node = await coffee.elementHandle();
+
+    // …a new top card arrives over the event stream (re-dealing every card would move the others).
+    await mock.upsert({
+      id: 'card_arrival',
+      kind: 'text',
+      app_id: null,
+      connection_id: null,
+      title: 'Ada replied about Saturday',
+      body: null,
+      data: { markdown: 'She can do **8pm**.' },
+      actions: [],
+      live: null,
+      priority: 95,
+      score: 99,
+      dedupe_key: 'ada-saturday',
+      thread_id: null,
+      source_context_ids: [],
+      state: 'active',
+      engaged_at: null,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+      expires_at: null,
+    });
+    await expect(canvasCard(page, 'card_arrival')).toBeVisible();
+    expect({
+      briefing: await columnOf('card_briefing'),
+      coffee: await columnOf('card_coffee'),
+      money: await columnOf('card_money'),
+    }).toEqual(before);
+    // The same card, not a fresh copy: the confirm is still open.
+    expect(await node!.evaluate((el) => el.isConnected)).toBe(true);
+    await expect(coffee.getByTestId('action-confirm')).toBeVisible();
+
+    // A card leaving does not move the rest either.
+    await mock.remove('card_briefing', 'expired');
+    await expect(canvasCard(page, 'card_briefing')).toHaveCount(0);
+    expect(await columnOf('card_coffee')).toBe(before.coffee);
+    await expect(coffee.getByTestId('action-confirm')).toBeVisible();
+  });
+
+  test('shows times in the configured time zone, not the browser’s', async ({ page, home }) => {
+    // The browser runs in Lisbon (playwright.config.ts); the user set New York.
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const res = await route.fetch();
+      const settings = (await res.json()) as Record<string, unknown>;
+      await route.fulfill({ response: res, json: { ...settings, timezone: 'America/New_York' } });
+    });
+    await home({ only: ['card_review'], frozen: true });
+    // 14:40 in Lisbon is 9:40 in New York; the review at 15:00 Lisbon time is 10:00 there.
+    await expect(page.getByRole('heading', { level: 1 })).toContainText('Good morning');
+    await expect(canvasCard(page, 'card_review').getByTestId('event-card')).toContainText('Today 10:00 AM – 10:45 AM');
   });
 
   test('dismisses a card', async ({ page, home, mock }) => {

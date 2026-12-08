@@ -3,9 +3,13 @@ import { fileURLToPath } from 'node:url';
 import { createMockLlm, Scenario, type ScenarioInput } from '@opentruffle/mock-llm';
 import { describe, expect, it } from 'vitest';
 import {
+  BRIEFING_DAYS,
+  briefingText,
   devworldScenarios,
   EVENING_EXCHANGES,
+  generateDevworld,
   literalRegex,
+  localDate,
   MAP_LABELS,
   MEDIA,
   PERSONA,
@@ -138,6 +142,73 @@ describe('devworldScenarios', () => {
         ['Parent cluster: Atlas Redesign', '', 'Representative titles:', '- Slack thread in #atlas'].join('\n'),
       ),
     ).toBe('Team Chat');
+  });
+
+  it('writes the morning briefing for every kind of day, not a canned chat answer', async () => {
+    const template = readFileSync(
+      fileURLToPath(new URL('../../proactive/prompts/briefing.md', import.meta.url)),
+      'utf8',
+    );
+    const tz = PERSONA.timezone;
+    const hhmm = (ts: number) =>
+      new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(
+        ts,
+      );
+    const tools = ['memory_search', 'app_call', 'tools_find', 'web_search'].map((name) => ({
+      type: 'function',
+      function: { name, parameters: { type: 'object' } },
+    }));
+    // A week of mornings (Sunday 6 to Saturday 12 December 2026, 08:30 in New York).
+    for (let d = 6; d <= 12; d++) {
+      const now = Date.UTC(2026, 11, d, 13, 30);
+      const world = generateDevworld({ seed: 7, now });
+      const today = localDate(tz, now);
+      const todays = world.events.filter((e) => {
+        const s = localDate(tz, e.start);
+        return s.year === today.year && s.month === today.month && s.day === today.day;
+      });
+      // Every event that can fall on a morning has a briefing that talks about it.
+      for (const e of todays) expect(BRIEFING_DAYS.map((b) => b.title)).toContain(e.title);
+      const vars: Record<string, string> = {
+        user_name: PERSONA.first_name,
+        today: `${new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric' }).format(now)} (2026-12-${String(d).padStart(2, '0')})`,
+        timezone: tz,
+        // What the briefing prompt carries about the user mentions recommendations and restaurants.
+        profile: [
+          ...world.profile.map((p) => `- ${p.key}: ${p.value}`),
+          `- custom instructions: ${world.custom_instructions}`,
+          '- memory: Sam recommended The Donna, an Italian restaurant in Williamsburg.',
+        ].join('\n'),
+        events: todays.length
+          ? todays
+              .map(
+                (e) =>
+                  `- ${hhmm(e.start)}–${hhmm(e.end)} ${e.title}${e.location ? ` @ ${e.location}` : ''} with ${e.attendees.map((a) => a.name).join(', ')}`,
+              )
+              .join('\n')
+          : '(no events found)',
+        feeds: '(no feeds connected: use web_search for news)',
+        items: '- (Home card) Your usual coffee order: Oat flat white, ready to reorder. Want me to book a table?',
+      };
+      const prompt = template.replace(/\{\{(\w+)\}\}/g, (_, k: string) => vars[k] ?? '');
+      const out = await answer(mock, {
+        tools,
+        messages: [
+          { role: 'system', content: `You are ${PERSONA.assistant_name}.` },
+          // The agent hands the briefing prompt over as a context item.
+          {
+            role: 'user',
+            content: `<context purpose="briefing" at="${new Date(now).toISOString()}" id="n:9">\n${prompt}\n</context>`,
+          },
+        ],
+      });
+      const day = BRIEFING_DAYS.find((b) => (todays.length ? b.title === todays[0]!.title : b.title === null))!;
+      expect(out.scenario, `Dec ${d}`).toMatch(/^devworld-briefing-/);
+      expect(out.content).toBe(briefingText(day));
+      expect(out.content).not.toContain('book a table');
+      // The greeting line is what the card shows as its body: plain words.
+      expect(out.content.split('\n')[0]).not.toMatch(/[*_#`[]/);
+    }
   });
 
   it('captions each image as memory’s caption job asks (file name plus the picture)', async () => {

@@ -5,8 +5,9 @@ import { useState } from 'react';
 import { Button, buttonClass } from '../../../components/ui/Button';
 import { cx } from '../../../components/ui/cx';
 import { Spinner } from '../../../components/ui/Spinner';
-import { argPairs, humanizeTool, toolApp } from '../../convo/format';
+import { humanizeTool, toolApp } from '../../convo/format';
 import { useCardApproval, useDecideCardApproval } from '../data';
+import { alreadySays, approvalArgRows } from '../format';
 import { classifyHref } from '../links';
 import type { CardRendererProps } from './types';
 
@@ -43,8 +44,13 @@ export function ApprovalCard({ card, data }: CardRendererProps<'approval'>) {
   const [rejecting, setRejecting] = useState(false);
   const [note, setNote] = useState('');
   const state = approval?.state ?? 'pending';
-  const pairs = approval ? argPairs(approval.args, 6) : [];
+  const pairs = approval ? approvalArgRows(approval.args, 6) : [];
   const app = approval ? toolApp(approval.tool) : null;
+  const toolName = approval ? humanizeTool(approval.tool) : '';
+  // The card's own title and body usually name the tool and give the reason already (the
+  // server writes them from the approval): say each thing once.
+  const showTool = !!approval && !alreadySays(card.title, toolName);
+  const showReason = !!approval?.reason && !alreadySays(card.body, approval.reason);
 
   const review = approval ? null : approvalReview(card);
 
@@ -55,16 +61,28 @@ export function ApprovalCard({ card, data }: CardRendererProps<'approval'>) {
     <div data-testid="approval-card" data-state={state} data-blind={!approval && !recovering}>
       {approval ? (
         <>
-          <p className="text-[14px] font-medium text-ink">
-            {humanizeTool(approval.tool)}
-            {app ? <span className="font-normal text-ink-3"> · {app}</span> : null}
-          </p>
-          {approval.reason ? <p className="mt-0.5 text-[13.5px] text-ink-2">{approval.reason}</p> : null}
+          {showTool ? (
+            <p className="text-[14px] font-medium text-ink" data-testid="approval-card-tool">
+              {toolName}
+              {app ? <span className="font-normal text-ink-3"> · {app}</span> : null}
+            </p>
+          ) : null}
+          {showReason ? (
+            <p className={cx('text-[13.5px] text-ink-2', showTool && 'mt-0.5')} data-testid="approval-card-reason">
+              {approval.reason}
+            </p>
+          ) : null}
           {pairs.length > 0 ? (
-            <dl className="mt-2.5 grid grid-cols-[minmax(72px,auto)_1fr] gap-x-3 gap-y-1 rounded-[16px] bg-accent-soft/60 px-3 py-2.5 text-[13px]">
+            <dl
+              className={cx(
+                'grid grid-cols-[minmax(72px,auto)_1fr] gap-x-3 gap-y-1 rounded-[16px] bg-accent-soft/60 px-3 py-2.5 text-[13px]',
+                (showTool || showReason) && 'mt-2.5',
+              )}
+              data-testid="approval-card-args"
+            >
               {pairs.map(([k, v]) => (
                 <div key={k} className="contents">
-                  <dt className="text-ink-3 capitalize">{k}</dt>
+                  <dt className="text-ink-3">{k}</dt>
                   <dd className="min-w-0 break-words whitespace-pre-wrap text-ink">{v}</dd>
                 </div>
               ))}

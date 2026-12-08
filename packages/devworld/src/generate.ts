@@ -944,11 +944,12 @@ function evenings(rng: Rng, today: LocalDate, count: number, at: At): SeedEvenin
   return out;
 }
 
+/** `change` is the day's move as a fraction (0.0342 = +3.42%), as the table's `delta` format takes it. */
 const WATCHLIST: Record<(typeof SCRIPT.watchlistCard.symbols)[number], { price: number; change: number }> = {
-  AMD: { price: 241.18, change: 3.42 },
-  NVDA: { price: 188.7, change: -1.12 },
-  FGMA: { price: 52.3, change: 0.84 },
-  VTI: { price: 331.05, change: 0.21 },
+  AMD: { price: 241.18, change: 0.0342 },
+  NVDA: { price: 188.7, change: -0.0112 },
+  FGMA: { price: 52.3, change: 0.0084 },
+  VTI: { price: 331.05, change: 0.0021 },
 };
 
 function cards(now: number, dinner: CalendarEvent, countertop: LocalDate, at: At): CardDraft[] {
