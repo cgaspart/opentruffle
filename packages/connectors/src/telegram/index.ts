@@ -19,7 +19,7 @@ export const TELEGRAM_INSTALL_STEPS: InstallStep[] = [
     type: 'secret',
     id: 'bot_token',
     label: 'Bot token from @BotFather',
-    help: 'In Telegram, open @BotFather, send /newbot and follow the prompts, then paste the token it gives you (123456:ABC…). Send your new bot a message so it can reach you. To let it read group messages, add it to the group and use /setprivacy → Disable in @BotFather. The same bot can also deliver notifications (Settings → Notifications).',
+    help: 'In Telegram, open @BotFather, send /newbot and follow the prompts, then paste the token it gives you (123456:ABC…). Send your new bot a message so it can reach you. To let it read group messages, add it to the group and use /setprivacy → Disable in @BotFather.',
   },
   {
     type: 'text',

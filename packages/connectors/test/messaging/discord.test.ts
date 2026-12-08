@@ -25,6 +25,7 @@ const THREAD = '1579326583603200001';
 const BOOKS_GENERAL = '1479166604083200006';
 const DM = '1579578241843200009';
 const ANA = { id: '1466583692083200002', username: 'ana.s', global_name: 'Ana' };
+const OWNER = { id: '1466583692083200004', username: 'dee', global_name: 'Dee' };
 
 let http: MockHttp;
 let dc: FakeDiscord;
@@ -159,11 +160,14 @@ describe('discord background cycle', () => {
     });
     const sink = recordingSink();
     const res = await discordCycle(conn, sink, new AbortController().signal, { ...opts, now: () => NOW + 600_000 });
-    expect(sink.items.map((i) => i.external_id)).toEqual([`${GENERAL}:1579831158374400001`]);
+    // Ana mentioned the bot in #general, so her DM channel with it was looked up and read too.
+    expect(sink.items.map((i) => i.external_id)).toEqual([
+      `${DM}:1579827383500800001`,
+      `${GENERAL}:1579831158374400001`,
+    ]);
     const reads = dc.callsTo('GET', /\/messages$/);
-    expect(reads).toHaveLength(1);
-    expect(reads[0]!.path).toBe(`/channels/${GENERAL}/messages`);
-    expect(reads[0]!.query.get('after')).toBe('1579817317171200001');
+    expect(reads.map((r) => r.path)).toEqual([`/channels/${DM}/messages`, `/channels/${GENERAL}/messages`]);
+    expect(reads[1]!.query.get('after')).toBe('1579817317171200001');
     expect(parseDiscordCursor(res.cursor).channels[GENERAL]).toBe('1579831158374400001');
   });
 
@@ -173,7 +177,8 @@ describe('discord background cycle', () => {
     const sent = await callTool(discordTools(conn, opts), 'send_message', { user: 'ana', text: 'See you at 6?' });
     expect(sent.isError).toBeFalsy();
     const afterSend = parseDiscordCursor(conn.cursorValue());
-    expect(afterSend.dms).toEqual([DM]);
+    expect(afterSend.dms).toContain(DM);
+    expect(afterSend.dmUsers[ANA.id]).toBe(DM);
 
     dc.post(DM, {
       id: '1579831158374400999',
@@ -193,7 +198,99 @@ describe('discord background cycle', () => {
         uris: [`https://discord.com/channels/@me/${DM}/1579831158374400999`],
       }),
     ]);
-    expect(parseDiscordCursor(res.cursor).dms).toEqual([DM]);
+    expect(parseDiscordCursor(res.cursor).dms).toContain(DM);
+  });
+
+  it("reads DMs to the bot from the application's owner without the bot writing first", async () => {
+    dc.w.users.push({ id: OWNER.id, username: OWNER.username, global_name: OWNER.global_name });
+    dc.application = { id: '1466583692083200001', owner: OWNER };
+    const first = await discordCycle(conn, recordingSink(), new AbortController().signal, opts);
+    const c1 = parseDiscordCursor(first.cursor);
+    const ownerDm = c1.dmUsers[OWNER.id]!;
+    expect(ownerDm).toBeDefined();
+    expect(c1.dms).toContain(ownerDm);
+    // Looking the channel up never posts anything.
+    expect(dc.callsTo('POST', `/channels/${ownerDm}/messages`)).toEqual([]);
+
+    conn.cursor.set(first.cursor!);
+    dc.post(ownerDm, {
+      id: '1579831158374400500',
+      type: 0,
+      content: 'remind me about the dentist',
+      author: OWNER,
+      timestamp: '2026-12-08T12:05:00.000000+00:00',
+      mentions: [],
+    });
+    const sink = recordingSink();
+    await discordCycle(conn, sink, new AbortController().signal, { ...opts, now: () => NOW + 600_000 });
+    expect(sink.items.filter((i) => i.external_id!.startsWith(`${ownerDm}:`))).toEqual([
+      expect.objectContaining({
+        external_id: `${ownerDm}:1579831158374400500`,
+        priority: 'high',
+        content: '[Discord · DM with Dee] Dee: remind me about the dentist',
+      }),
+    ]);
+    // The owner lookup is cached for a day.
+    expect(dc.callsTo('GET', '/oauth2/applications/@me')).toHaveLength(1);
+  });
+
+  it('continues a busy channel where it stopped instead of skipping to its newest message', async () => {
+    const first = await discordCycle(conn, recordingSink(), new AbortController().signal, opts);
+    conn.cursor.set(first.cursor!);
+    const base = 1579831158374400000n;
+    for (let i = 1; i <= 250; i++) {
+      dc.post(GENERAL, {
+        id: String(base + BigInt(i) * 4194304n),
+        type: 0,
+        content: `msg ${i}`,
+        author: ANA,
+        timestamp: '2026-12-08T12:05:00.000000+00:00',
+        mentions: [],
+      });
+    }
+    const busy = { ...opts, now: () => NOW + 600_000, maxPagesPerChannel: 2 };
+    const s1 = recordingSink();
+    const r1 = await discordCycle(conn, s1, new AbortController().signal, busy);
+    const general1 = s1.items.filter((i) => i.external_id!.startsWith(`${GENERAL}:`));
+    expect(general1).toHaveLength(200);
+    expect(general1.at(-1)!.content).toContain('msg 200');
+    expect(parseDiscordCursor(r1.cursor).channels[GENERAL]).toBe(String(base + 200n * 4194304n));
+
+    conn.cursor.set(r1.cursor!);
+    const s2 = recordingSink();
+    const r2 = await discordCycle(conn, s2, new AbortController().signal, { ...busy, now: () => NOW + 900_000 });
+    const general2 = s2.items.filter((i) => i.external_id!.startsWith(`${GENERAL}:`));
+    expect(general2.map((i) => i.content.replace(/^.*: /, ''))).toEqual(
+      Array.from({ length: 50 }, (_, k) => `msg ${k + 201}`),
+    );
+    expect(parseDiscordCursor(r2.cursor).channels[GENERAL]).toBe(String(base + 250n * 4194304n));
+  });
+
+  it('skips a channel that keeps failing and still reads the channels after it', async () => {
+    const first = await discordCycle(conn, recordingSink(), new AbortController().signal, opts);
+    conn.cursor.set(first.cursor!);
+    for (const [ch, id] of [
+      [GENERAL, '1579831158374400001'],
+      [ANNOUNCEMENTS, '1579831158374400002'],
+    ] as const) {
+      dc.post(ch, {
+        id,
+        type: 0,
+        content: `news in ${ch}`,
+        author: ANA,
+        timestamp: '2026-12-08T12:05:00.000000+00:00',
+        mentions: [],
+      });
+    }
+    dc.fault(`GET /channels/${GENERAL}/messages`, { status: 500, json: { message: 'boom' } });
+    const sink = recordingSink();
+    const res = await discordCycle(conn, sink, new AbortController().signal, { ...opts, now: () => NOW + 600_000 });
+    expect(res.error).toBeUndefined();
+    expect(sink.items.map((i) => i.external_id)).toContain(`${ANNOUNCEMENTS}:1579831158374400002`);
+    const c = parseDiscordCursor(res.cursor);
+    // #general keeps its cursor and is read again next time.
+    expect(c.channels[GENERAL]).toBe('1579817317171200001');
+    expect(conn.logs.some((l) => l.msg === 'discord: skipping channel')).toBe(true);
   });
 
   it('keeps DMs the send tool records while a cycle runs', async () => {
@@ -298,7 +395,18 @@ describe('discord tools', () => {
     });
     expect(posts[1]!.body).not.toHaveProperty('message_reference');
     expect(res.content).toMatch(/^Sent 2 messages to Makers · #announcements: https:\/\/discord\.com\/channels\//);
-    expect(ctx.progressed).toEqual(['Sending Discord message']);
+    expect(ctx.progressed).toEqual(['Sending Discord message to Makers · #announcements']);
+  });
+
+  it('send_message never re-posts after a 5xx and says the outcome is unknown', async () => {
+    dc.fault(`POST /channels/${ANNOUNCEMENTS}/messages`, { status: 502, json: { message: 'Bad Gateway' } });
+    const res = await callTool(discordTools(conn, { ...opts, retries: 2 }), 'send_message', {
+      channel: ANNOUNCEMENTS,
+      text: 'ship it',
+    });
+    expect(res.isError).toBe(true);
+    expect(res.content).toContain('may or may not have been posted');
+    expect(dc.callsTo('POST', `/channels/${ANNOUNCEMENTS}/messages`)).toHaveLength(1);
   });
 
   it('send_message requires exactly one target', async () => {

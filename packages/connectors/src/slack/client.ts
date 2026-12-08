@@ -1,7 +1,10 @@
 /**
  * Minimal Slack Web API client over the connection's `fetch` (user token, `xoxp-…`).
  * Every method is called as a form-encoded POST, which Slack accepts for all Web API methods.
- * Rate limits (HTTP 429 + Retry-After) and 5xx answers are retried a few times.
+ * Rate limits (HTTP 429 + Retry-After) are retried a few times for every method (Slack did not
+ * process the request). 5xx answers are retried only for methods that are safe to repeat: a 5xx
+ * or a timeout on a write such as `chat.postMessage` does not mean it was not applied, so those
+ * fail with {@link SlackUncertainError} instead of risking a duplicate.
  */
 
 export const SLACK_API_BASE = 'https://slack.com/api';
@@ -16,6 +19,15 @@ export const SLACK_AUTH_ERRORS: ReadonlySet<string> = new Set([
   'no_such_team',
   'team_disabled',
   'two_factor_setup_required',
+]);
+
+/** Methods that must not be repeated blindly after a 5xx or timeout (they may already have happened). */
+export const SLACK_UNSAFE_TO_RETRY: ReadonlySet<string> = new Set([
+  'chat.postMessage',
+  'chat.postEphemeral',
+  'chat.meMessage',
+  'chat.scheduleMessage',
+  'files.completeUploadExternal',
 ]);
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -54,6 +66,18 @@ export class SlackApiError extends Error {
       default:
         return `Slack refused ${this.method}: ${this.code}.`;
     }
+  }
+}
+
+/** A write whose outcome is unknown (5xx or timeout after the request was sent). */
+export class SlackUncertainError extends SlackApiError {
+  constructor(method: string, code: string) {
+    super(method, code);
+    this.name = 'SlackUncertainError';
+  }
+
+  override describe(): string {
+    return `Slack did not confirm ${this.method} (${this.code}): it may or may not have gone through. Check the conversation (read_messages) before trying again, so nothing is sent twice.`;
   }
 }
 
@@ -117,11 +141,17 @@ export class SlackClient {
     this.timeoutMs = o.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
+  /**
+   * Call a Web API method. `retryServerErrors` (default: true unless the method is in
+   * {@link SLACK_UNSAFE_TO_RETRY}) decides whether 5xx answers are retried.
+   */
   async call<T extends object>(
     method: string,
     params: SlackParams = {},
     signal?: AbortSignal,
+    o: { retryServerErrors?: boolean } = {},
   ): Promise<T & SlackResponse> {
+    const retry5xx = o.retryServerErrors ?? !SLACK_UNSAFE_TO_RETRY.has(method);
     const body = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== null) body.set(k, String(v));
@@ -129,15 +159,28 @@ export class SlackClient {
     for (let attempt = 0; ; attempt++) {
       this.calls++;
       const timeout = AbortSignal.timeout(this.timeoutMs);
-      const res = await this.o.fetch(`${this.base}/${method}`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${this.o.token}`,
-          'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
-        },
-        body: body.toString(),
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      });
+      let res: Response;
+      try {
+        res = await this.o.fetch(`${this.base}/${method}`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${this.o.token}`,
+            'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
+          },
+          body: body.toString(),
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        });
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        const code = timeout.aborted ? 'timeout' : 'network_error';
+        if (!retry5xx) throw new SlackUncertainError(method, code);
+        if (timeout.aborted) throw new SlackApiError(method, code);
+        throw err;
+      }
+      if (res.status >= 500 && !retry5xx) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new SlackUncertainError(method, `http_${res.status}`);
+      }
       if (res.status === 429 || res.status >= 500) {
         await res.body?.cancel().catch(() => undefined);
         if (attempt >= this.maxRetries) {

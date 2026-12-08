@@ -319,6 +319,10 @@ describe('telegram helpers', () => {
     expect(resolveChat('@publicgroup', d)).toEqual({ chatId: '@publicgroup' });
     expect(resolveChat('ana lopez', d).chatId).toBe(2);
     expect(() => resolveChat('ana', d)).toThrow(/matches several Telegram chats/);
+    // Writes need an exact name: a unique partial match is only a suggestion.
+    expect(resolveChat('lopez', d).chatId).toBe(2);
+    expect(() => resolveChat('lopez', d, { exact: true })).toThrow(/"lopez" is not an exact match.*Ana Lopez/);
+    expect(resolveChat('ana lopez', d, { exact: true }).chatId).toBe(2);
   });
 
   it('splitMessage prefers paragraph breaks and respects the limit', () => {

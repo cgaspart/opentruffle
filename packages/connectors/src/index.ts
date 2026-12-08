@@ -1,4 +1,21 @@
-// TODO(Chunks 6a-6c (Connectors)): implement @opentruffle/connectors.
-// See docs/superpowers/specs/2026-12-08-opentruffle-design.md §3.1, §3.2 and §8.2.
-// The factory signature this package must export is fixed in @opentruffle/shared (interfaces.ts).
-export {};
+import type { BuiltinApp } from '@opentruffle/shared';
+import { discordApp } from './discord/index.js';
+import { slackApp } from './slack/index.js';
+import { telegramApp } from './telegram/index.js';
+
+// ---------------------------------------------------------------------------
+// @opentruffle/connectors (§3.2): the first-party apps implementing `BuiltinApp` in-process.
+//
+// Registry (§8.2 row 6*): this file is owned by chunk 6c; 6a and 6b each add their imports, their
+// `builtinApps` entries and their export lines here when they merge. These are 6b's (messaging).
+// ---------------------------------------------------------------------------
+
+/** Every built-in app, in catalog order. */
+export const builtinApps: BuiltinApp[] = [slackApp, telegramApp, discordApp];
+
+export * as discord from './discord/index.js';
+export { DISCORD_APP_ID, discordApp } from './discord/index.js';
+export * as slack from './slack/index.js';
+export { SLACK_APP_ID, slackApp } from './slack/index.js';
+export * as telegram from './telegram/index.js';
+export { TELEGRAM_APP_ID, telegramApp } from './telegram/index.js';

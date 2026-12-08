@@ -14,8 +14,16 @@ const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true
 const NO_HISTORY =
   'The Telegram Bot API cannot fetch history: the bot only knows messages it received after it was added to a chat or started by the person.';
 
-/** Resolve a chat reference (id, @username, or a known chat's title / person's name) to a chat id. */
-export function resolveChat(ref: string, d: StoreData): { chatId: number | string; chat?: StoredChat } {
+/**
+ * Resolve a chat reference (id, @username, or a known chat's title / person's name) to a chat id.
+ * Read tools accept a unique partial title match; with `exact` (write tools) partial matches are
+ * only offered as candidates, so "Ana" never reaches "Banana club".
+ */
+export function resolveChat(
+  ref: string,
+  d: StoreData,
+  o: { exact?: boolean } = {},
+): { chatId: number | string; chat?: StoredChat } {
   const q = ref.trim();
   if (/^-?\d+$/.test(q)) {
     const chat = d.chats[q];
@@ -30,7 +38,16 @@ export function resolveChat(ref: string, d: StoreData): { chatId: number | strin
   }
   const needle = q.toLowerCase();
   const exact = chats.filter((c) => c.title.toLowerCase() === needle);
-  const pool = exact.length ? exact : chats.filter((c) => c.title.toLowerCase().includes(needle));
+  const partial = exact.length ? [] : chats.filter((c) => c.title.toLowerCase().includes(needle));
+  if (o.exact && !exact.length && partial.length) {
+    throw new TelegramToolError(
+      `"${ref}" is not an exact match for any Telegram chat, so nothing was sent. Did you mean: ${partial
+        .slice(0, 10)
+        .map((c) => `${chatLabel(c)} (id ${c.id})`)
+        .join('; ')}? Use the chat id, @username or full name.`,
+    );
+  }
+  const pool = exact.length ? exact : partial;
   if (pool.length === 1) return { chatId: pool[0]!.id, chat: pool[0]! };
   if (pool.length > 1) {
     throw new TelegramToolError(
@@ -213,7 +230,7 @@ export function telegramTools(conn: ConnectionCtx, o: TelegramRuntimeOptions = {
     defineTelegramTool(conn, {
       name: 'send_message',
       description:
-        'Send a Telegram message from the bot. `chat` is a chat id, @username or a known chat/person name (the person must have started a chat with the bot). Long text is split into several messages.',
+        'Send a Telegram message from the bot. `chat` is a chat id, @username or the exact name of a known chat/person (the person must have started a chat with the bot). Long text is split into several messages.',
       schema: z.object({
         chat: z.string().min(1),
         text: z.string().min(1).max(20_000),
@@ -223,9 +240,10 @@ export function telegramTools(conn: ConnectionCtx, o: TelegramRuntimeOptions = {
       annotations: { ...WRITE, title: 'Send Telegram message' },
       async run(args, ctx) {
         const d = await store.read();
-        const { chatId } = resolveChat(args.chat, d);
+        const { chatId, chat: known } = resolveChat(args.chat, d, { exact: true });
         const a = await api();
-        ctx.progress('Sending Telegram message');
+        const recipient = known ? chatLabel(known) : String(chatId);
+        ctx.progress(`Sending Telegram message to ${recipient}`);
         const sent: TgMessage[] = [];
         for (const [i, chunk] of splitMessage(args.text).entries()) {
           const msg = (await tgCall(
@@ -267,7 +285,7 @@ export function telegramTools(conn: ConnectionCtx, o: TelegramRuntimeOptions = {
       annotations: { ...WRITE, idempotentHint: true, title: 'React in Telegram' },
       async run(args, ctx) {
         const d = await store.read();
-        const { chatId } = resolveChat(args.chat, d);
+        const { chatId } = resolveChat(args.chat, d, { exact: true });
         const a = await api();
         await tgCall(
           () =>

@@ -3,7 +3,7 @@ import { type DiscordCycleOptions, discordCycle } from './cycle.js';
 import { DISCORD_APP_ID, discordTools } from './tools.js';
 
 export { DiscordBot, DiscordRefError } from './bot.js';
-export { createDiscordRest, DiscordAuthError, snowflakeAt, snowflakeTime } from './client.js';
+export { createDiscordRest, DiscordAuthError, isUncertainWrite, snowflakeAt, snowflakeTime } from './client.js';
 export {
   type DiscordCursorState,
   type DiscordCycleOptions,
@@ -29,6 +29,7 @@ export const DISCORD_INSTALL_STEPS: InstallStep[] = [
       'At https://discord.com/developers/applications create an application, open "Bot", reset and copy the token, and turn on the "Message Content Intent".',
       `Invite the bot to your server from "OAuth2" → URL Generator with the "bot" scope and permissions ${DISCORD_BOT_PERMISSIONS}`,
       '(View Channels, Send Messages, Send Messages in Threads, Add Reactions, Read Message History).',
+      "Direct messages: the bot polls Discord rather than staying connected, and Discord offers no way to list a bot's DMs, so it reads DMs from you (the application owner), from people who mention or reply to it in a server, and from anyone it has messaged first. Other people's DMs to it are not seen.",
     ].join(' '),
   },
   {
@@ -42,7 +43,7 @@ export const DISCORD_INSTALL_STEPS: InstallStep[] = [
   {
     type: 'welcome',
     markdown:
-      "Discord is connected. I'll follow the channels your bot can read and can post or DM through it with your permission.",
+      "Discord is connected. I'll follow the channels your bot can read, plus DMs to it from you, from people who mention or reply to it, and from anyone it has messaged, and can post or DM through it with your permission.",
   },
 ];
 

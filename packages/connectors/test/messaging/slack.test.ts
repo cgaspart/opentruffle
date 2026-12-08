@@ -3,9 +3,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   createSlackApp,
   parseSlackCursor,
+  rememberSlackThread,
   renderSlackText,
   SLACK_APP_ID,
   type SlackCycleOptions,
+  SlackUserCache,
   slackApp,
   slackCycle,
   slackTools,
@@ -36,7 +38,7 @@ beforeEach(() => {
   conn = fakeConn({ appId: SLACK_APP_ID, fetch: http.fetch, secrets: { user_token: 'xoxp-test-token' } });
   const s = instantSleep();
   waits = s.waits;
-  opts = { now: () => NOW, sleep: s.sleep };
+  opts = { now: () => NOW, sleep: s.sleep, userCache: new SlackUserCache() };
 });
 
 afterEach(async () => {
@@ -161,7 +163,17 @@ describe('slack background cycle', () => {
       C0DESIGN: '1796711000.000100',
       C0RANDOM: '1796727000.000100',
     });
-    expect(cursor.threads['C0DESIGN:1796710000.000100']).toEqual({ latest: '1796712000.000300', touched: NOW });
+    expect(cursor.threads['C0DESIGN:1796710000.000100']).toEqual({
+      latest: '1796712000.000300',
+      touched: 1796712000000,
+      checked: NOW,
+      mine: true,
+    });
+    // Every DM message is followed for replies, as is the user's own channel message.
+    expect(cursor.threads['D0MAYA1:1796725000.000100']).toMatchObject({ latest: '1796725000.000100', mine: true });
+    expect(cursor.threads['C0DESIGN:1796711000.000100']).toMatchObject({ mine: true });
+    // A bot's channel message nobody replied to is not.
+    expect(cursor.threads['C0RANDOM:1796727000.000100']).toBeUndefined();
     expect(conn.cursorValue()).toBe(res.cursor);
   });
 
@@ -201,7 +213,184 @@ describe('slack background cycle', () => {
     expect(again.items).toEqual([]);
   });
 
-  it('only watches configured channels (DMs always)', async () => {
+  it('picks up thread replies posted after the cycle that read the parent', async () => {
+    // The user writes in the DM; a cycle reads it; Maya answers in a thread afterwards.
+    slack.post('D0MAYA1', { type: 'message', user: 'U0ME', text: 'Deck is ready', ts: '1796728000.000100' });
+    const first = await slackCycle(conn, recordingSink(), new AbortController().signal, opts);
+    conn.cursor.set(first.cursor!);
+    slack.reply('D0MAYA1', '1796728000.000100', {
+      type: 'message',
+      user: 'U0MAYA',
+      text: '<@U0ME> yes, looks great',
+      ts: '1796729000.000100',
+    });
+    const sink = recordingSink();
+    const res = await slackCycle(conn, sink, new AbortController().signal, { ...opts, now: () => NOW + 300_000 });
+    expect(res.error).toBeUndefined();
+    expect(sink.items).toEqual([
+      expect.objectContaining({
+        external_id: 'T0ACME:D0MAYA1:1796729000.000100',
+        priority: 'high',
+        content: '[Slack · Acme · DM with Maya] Maya (reply in thread "Deck is ready" by Jo): @Jo yes, looks great',
+      }),
+    ]);
+  });
+
+  it('finds mentions in replies under older threads the user was not in (search)', async () => {
+    const first = await slackCycle(conn, recordingSink(), new AbortController().signal, opts);
+    conn.cursor.set(first.cursor!);
+    // The standup message was read with no replies and is not followed.
+    expect(parseSlackCursor(first.cursor).threads['C0RANDOM:1796727000.000100']).toBeUndefined();
+    slack.ws.history.C0RANDOM![0]!.reply_count = 0;
+    slack.reply('C0RANDOM', '1796727000.000100', {
+      type: 'message',
+      user: 'U0SAM',
+      text: 'one more thing',
+      ts: '1796729000.000100',
+    });
+    slack.reply('C0RANDOM', '1796727000.000100', {
+      type: 'message',
+      user: 'U0SAM',
+      text: '<@U0ME> can you take notes?',
+      ts: '1796729100.000100',
+    });
+    const sink = recordingSink();
+    const later = { ...opts, now: () => NOW + 300_000 };
+    const res = await slackCycle(conn, sink, new AbortController().signal, later);
+    expect(res.error).toBeUndefined();
+    expect(slack.callsTo('search.messages').map((c) => c.params.query)).toContain('<@U0ME> after:2026-12-05');
+    expect(sink.items).toEqual([
+      expect.objectContaining({
+        external_id: 'T0ACME:C0RANDOM:1796729100.000100',
+        priority: 'high',
+        content: expect.stringContaining(
+          'Sam Ortiz (reply in thread "Standup in 5 @here" by Standup Bot): @Jo can you',
+        ),
+      }),
+    ]);
+    const c2 = parseSlackCursor(res.cursor);
+    expect(c2.threads['C0RANDOM:1796727000.000100']).toMatchObject({ latest: '1796729100.000100', mine: true });
+    expect(c2.search).toBe('1796729100.000100');
+
+    // Later replies in that thread are followed without another mention.
+    conn.cursor.set(res.cursor!);
+    slack.reply('C0RANDOM', '1796727000.000100', {
+      type: 'message',
+      user: 'U0SAM',
+      text: 'thanks!',
+      ts: '1796729500.000100',
+    });
+    const again = recordingSink();
+    await slackCycle(conn, again, new AbortController().signal, { ...opts, now: () => NOW + 600_000 });
+    expect(again.items.map((i) => [i.external_id, i.priority])).toEqual([
+      ['T0ACME:C0RANDOM:1796729500.000100', 'normal'],
+    ]);
+  });
+
+  it('follows threads the user replied in through the send tool', async () => {
+    const first = await slackCycle(conn, recordingSink(), new AbortController().signal, opts);
+    conn.cursor.set(first.cursor!);
+    slack.ws.history.C0RANDOM![0]!.reply_count = 0;
+    const sent = await callTool(slackTools(conn, opts), 'send_message', {
+      channel: '#random',
+      text: 'I can join',
+      thread_ts: '1796727000.000100',
+    });
+    expect(sent.isError).toBeFalsy();
+    const sentTs = (sent.data as { ts: string }).ts;
+    expect(parseSlackCursor(conn.cursorValue()).threads['C0RANDOM:1796727000.000100']).toMatchObject({
+      latest: sentTs,
+      mine: true,
+    });
+    slack.reply('C0RANDOM', '1796727000.000100', {
+      type: 'message',
+      user: 'U0SAM',
+      text: 'great, see you',
+      ts: `${Number(sentTs.split('.')[0]) + 5}.000100`,
+    });
+    const sink = recordingSink();
+    await slackCycle(conn, sink, new AbortController().signal, { ...opts, now: () => NOW + 300_000 });
+    expect(sink.items.map((i) => [i.content, i.priority])).toEqual([
+      [
+        expect.stringContaining('Sam Ortiz (reply in thread "Standup in 5 @here" by Standup Bot): great, see you'),
+        'normal',
+      ],
+    ]);
+  });
+
+  it('keeps threads the send tool records while a cycle runs', async () => {
+    const sink = {
+      async submit() {
+        rememberSlackThread(conn, 'C0RANDOM', '1796727000.000100', '1796727100.000100');
+      },
+    };
+    const res = await slackCycle(conn, sink, new AbortController().signal, opts);
+    expect(parseSlackCursor(res.cursor).threads['C0RANDOM:1796727000.000100']).toMatchObject({ mine: true });
+  });
+
+  it('makes progress through a conversation with more threads than the budget allows', async () => {
+    slack.ws.conversations.splice(3, 0, { id: 'C0BUSY', name: 'busy', is_member: true } as never);
+    slack.ws.history.C0BUSY = [];
+    for (let i = 0; i < 15; i++) {
+      const ts = `${1796720000 + i * 10}.000100`;
+      slack.post('C0BUSY', { type: 'message', user: 'U0SAM', text: `topic ${i}`, ts });
+      slack.reply('C0BUSY', ts, {
+        type: 'message',
+        user: 'U0MAYA',
+        text: `answer ${i}`,
+        ts: `${1796720005 + i * 10}.000100`,
+      });
+    }
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (let cycle = 0; cycle < 8; cycle++) {
+      conn.cursor.set(cursor ?? '');
+      const sink = recordingSink();
+      const res = await slackCycle(conn, sink, new AbortController().signal, {
+        ...opts,
+        now: () => NOW + cycle * 300_000,
+        maxCallsPerCycle: 14,
+      });
+      expect(res.error).toBeUndefined();
+      seen.push(...sink.items.map((i) => i.external_id!));
+      cursor = res.cursor;
+    }
+    // Nothing was submitted twice, every reply arrived, and the channel after it was reached.
+    expect(new Set(seen).size).toBe(seen.length);
+    for (let i = 0; i < 15; i++) expect(seen).toContain(`T0ACME:C0BUSY:${1796720005 + i * 10}.000100`);
+    expect(seen).toContain('T0ACME:C0RANDOM:1796727000.000100');
+    expect(parseSlackCursor(cursor).conv.C0BUSY).toBe('1796720140.000100');
+  });
+
+  it('skips a conversation whose threads keep failing and reaches the rest', async () => {
+    // Both attempts (maxRetries: 1) of the #design thread fetch fail.
+    slack.fault('conversations.replies', { status: 500, json: {} }, { status: 500, json: {} });
+    const sink = recordingSink();
+    const res = await slackCycle(conn, sink, new AbortController().signal, { ...opts, maxRetries: 1 });
+    expect(res.error).toBeUndefined();
+    expect(sink.items.some((i) => i.external_id === 'T0ACME:C0RANDOM:1796727000.000100')).toBe(true);
+    const c = parseSlackCursor(res.cursor);
+    expect(c.conv.C0DESIGN).toBe('1796711000.000100');
+    expect(c.rr).toBe(0);
+  });
+
+  it('moves past a conversation whose items cannot be stored', async () => {
+    const sink = {
+      items: [] as string[],
+      async submit(item: { external_id?: string }) {
+        if (item.external_id?.includes(':C0DESIGN:')) throw new Error('disk full');
+        this.items.push(item.external_id!);
+      },
+    };
+    const res = await slackCycle(conn, sink, new AbortController().signal, opts);
+    expect(res.error).toBeUndefined();
+    expect(sink.items).toContain('T0ACME:C0RANDOM:1796727000.000100');
+    const c = parseSlackCursor(res.cursor);
+    expect(c.conv.C0DESIGN).toBeUndefined();
+    expect(c.conv.C0RANDOM).toBe('1796727000.000100');
+  });
+
+  it('only watches configured channels (DMs and mentions always)', async () => {
     conn = fakeConn({
       appId: SLACK_APP_ID,
       fetch: http.fetch,
@@ -210,7 +399,19 @@ describe('slack background cycle', () => {
     const sink = recordingSink();
     await slackCycle(conn, sink, new AbortController().signal, opts);
     const channels = new Set(sink.items.map((i) => i.external_id!.split(':')[1]));
-    expect([...channels].sort()).toEqual(['C0RANDOM', 'D0MAYA1', 'G0MPIM1']);
+    expect([...channels].sort()).toEqual(['C0DESIGN', 'C0RANDOM', 'D0MAYA1', 'G0MPIM1']);
+    // From #design only the mention of the user (found by search) and its thread.
+    expect(
+      sink.items
+        .filter((i) => i.external_id!.includes(':C0DESIGN:'))
+        .map((i) => i.external_id)
+        .sort(),
+    ).toEqual([
+      'T0ACME:C0DESIGN:1796710000.000100',
+      'T0ACME:C0DESIGN:1796711500.000200',
+      'T0ACME:C0DESIGN:1796712000.000300',
+    ]);
+    expect(sink.items.find((i) => i.external_id === 'T0ACME:C0DESIGN:1796710000.000100')!.priority).toBe('high');
   });
 
   it('reports invalid tokens as auth failures', async () => {
@@ -265,8 +466,10 @@ describe('slack background cycle', () => {
     slack.post('D0MAYA1', { type: 'message', user: 'U0MAYA', text: 'urgent: call me', ts: '1796729000.000100' });
     slack.calls = [];
     const sink = recordingSink();
-    // auth.test + users.conversations + the two hot DMs (+ one users.info) exhaust the budget.
-    await slackCycle(conn, sink, new AbortController().signal, { ...opts, maxCallsPerCycle: 5 });
+    // auth.test + users.conversations + two searches + the two hot DMs exhaust the budget (Maya's
+    // name is still in the user cache from the first cycle, so no users.info call).
+    await slackCycle(conn, sink, new AbortController().signal, { ...opts, maxCallsPerCycle: 6 });
+    expect(slack.callsTo('users.info')).toEqual([]);
     expect(sink.items.map((i) => i.external_id)).toEqual(['T0ACME:D0MAYA1:1796729000.000100']);
     expect(slack.callsTo('conversations.history').map((c) => c.params.channel)).toEqual(['D0MAYA1', 'G0MPIM1']);
   });
@@ -371,7 +574,7 @@ describe('slack tools', () => {
     const ctx = toolCtx();
     const res = await callTool(tools, 'send_message', { channel: '#design', text: 'On it' }, ctx);
     expect(res.isError).toBeFalsy();
-    expect(ctx.progressed).toEqual(['Sending Slack message']);
+    expect(ctx.progressed).toEqual(['Sending Slack message to #design']);
     expect(slack.callsTo('chat.postMessage')[0]!.params).toMatchObject({ channel: 'C0DESIGN', text: 'On it' });
     expect(res.content).toMatch(
       /^Sent to #design \(ts=\d+\.\d+\): https:\/\/acme\.slack\.com\/archives\/C0DESIGN\/p\d+/,
@@ -394,9 +597,41 @@ describe('slack tools', () => {
   });
 
   it('reports ambiguous people', async () => {
-    const res = await callTool(slackTools(conn, opts), 'send_message', { channel: '@a', text: 'x' });
+    const res = await callTool(slackTools(conn, opts), 'read_messages', { channel: '@a' });
     expect(res.isError).toBe(true);
     expect(res.content).toContain('matches several Slack users');
+  });
+
+  it('send_message refuses partial names instead of guessing a recipient', async () => {
+    const tools = slackTools(conn, opts);
+    // "wong" is a unique partial match for "Lee Wong"; a write needs an exact one.
+    const res = await callTool(tools, 'send_message', { channel: 'wong', text: 'hi' });
+    expect(res.isError).toBe(true);
+    expect(res.content).toContain('"wong" is not an exact match');
+    expect(res.content).toContain('Lee (@lee, U0LEE)');
+    expect(slack.callsTo('conversations.open')).toEqual([]);
+    expect(slack.callsTo('chat.postMessage')).toEqual([]);
+    // Read tools still accept a unique partial match.
+    const read = await callTool(tools, 'read_messages', { channel: 'chen' });
+    expect(read.isError).toBeFalsy();
+    expect(read.content).toContain('DM with Maya');
+  });
+
+  it('send_message never retries a post Slack answered with 5xx', async () => {
+    slack.fault('chat.postMessage', { status: 503, json: {} });
+    const res = await callTool(slackTools(conn, opts), 'send_message', { channel: '#design', text: 'once' });
+    expect(res.isError).toBe(true);
+    expect(res.content).toContain('may or may not have gone through');
+    expect(slack.callsTo('chat.postMessage')).toHaveLength(1);
+    expect(waits).toEqual([]);
+  });
+
+  it('read tools still retry 5xx answers', async () => {
+    slack.fault('conversations.history', { status: 502, json: {} });
+    const res = await callTool(slackTools(conn, opts), 'read_messages', { channel: '#design' });
+    expect(res.isError).toBeFalsy();
+    expect(slack.callsTo('conversations.history')).toHaveLength(2);
+    expect(waits).toEqual([1000]);
   });
 
   it('add_reaction tolerates already_reacted', async () => {

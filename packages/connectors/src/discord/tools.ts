@@ -2,7 +2,15 @@ import type { Citation, ConnectionCtx, Tool } from '@opentruffle/shared';
 import { Routes } from 'discord.js';
 import { z } from 'zod';
 import { type DChannel, DiscordBot, DiscordRefError, DM_TYPES, type DMessage, THREAD_TYPES, userName } from './bot.js';
-import { createDiscordRest, type DiscordRuntimeOptions, dcCall, discordToken, isNoAccess } from './client.js';
+import {
+  createDiscordRest,
+  type DiscordRuntimeOptions,
+  dcCall,
+  describeDiscordError,
+  discordToken,
+  isNoAccess,
+  isUncertainWrite,
+} from './client.js';
 import { parseDiscordCursor, rememberDm } from './cycle.js';
 import { channelLabel, messageText, messageUrl, splitMessage } from './format.js';
 import { type DiscordToolDef, defineDiscordTool } from './tool-kit.js';
@@ -32,7 +40,13 @@ export function discordTools(conn: ConnectionCtx, o: DiscordRuntimeOptions = {})
   let botPromise: Promise<DiscordBot> | undefined;
   const getBot = () => {
     botPromise ??= discordToken(conn)
-      .then((token) => new DiscordBot(createDiscordRest(token, conn.fetch, o)))
+      .then(
+        (token) =>
+          new DiscordBot(
+            createDiscordRest(token, conn.fetch, o),
+            createDiscordRest(token, conn.fetch, { ...o, retries: 0 }),
+          ),
+      )
       .catch((err) => {
         botPromise = undefined;
         throw err;
@@ -59,7 +73,7 @@ export function discordTools(conn: ConnectionCtx, o: DiscordRuntimeOptions = {})
 
     defineTool('list_channels', {
       description:
-        'List the Discord channels and active threads the bot can see (optionally in one server by id or name), plus DMs it has open.',
+        'List the Discord channels and active threads the bot can see (optionally in one server by id or name), plus the DMs it follows (with the app owner, people who addressed it in a server, and people it has messaged; Discord does not let a bot list other DMs).',
       schema: z.object({
         server: z.string().optional(),
         query: z.string().optional().describe('Only channels whose name contains this text'),
@@ -185,32 +199,55 @@ export function discordTools(conn: ConnectionCtx, o: DiscordRuntimeOptions = {})
       annotations: { ...WRITE, title: 'Send Discord message' },
       async run(args, ctx) {
         const bot = await getBot();
-        ctx.progress('Sending Discord message');
         let channel: DChannel;
+        let userId: string | undefined;
         if (args.user) {
           const user = await bot.resolveUser(args.user, ctx.signal);
           channel = await bot.openDm(user.id, ctx.signal);
           channel.recipients ??= [user];
+          userId = user.id;
         } else {
           channel = await bot.resolveChannel(args.channel!, ctx.signal);
         }
-        const sent: DMessage[] = [];
-        for (const [i, chunk] of splitMessage(args.text).entries()) {
-          const body: Record<string, unknown> = { content: chunk, allowed_mentions: { parse: ['users'] } };
-          if (i === 0 && args.reply_to)
-            body.message_reference = { message_id: args.reply_to, fail_if_not_exists: false };
-          sent.push(
-            await dcCall<DMessage>(() =>
-              bot.rest.post(Routes.channelMessages(channel.id), { body, signal: ctx.signal }),
-            ),
-          );
-        }
-        if (DM_TYPES.has(channel.type)) rememberDm(conn, channel.id, sent.at(-1)?.id);
         if (channel.guild_id) await bot.guilds(ctx.signal);
+        const recipient = channelLabel(channel, bot.guildName(channel.guild_id));
+        ctx.progress(`Sending Discord message to ${recipient}`);
+        const parts = splitMessage(args.text);
+        const sent: DMessage[] = [];
+        try {
+          for (const [i, chunk] of parts.entries()) {
+            const body: Record<string, unknown> = { content: chunk, allowed_mentions: { parse: ['users'] } };
+            if (i === 0 && args.reply_to)
+              body.message_reference = { message_id: args.reply_to, fail_if_not_exists: false };
+            // Never retried automatically (bot.writer): a repeated POST could post twice.
+            sent.push(
+              await dcCall<DMessage>(() =>
+                bot.writer.post(Routes.channelMessages(channel.id), { body, signal: ctx.signal }),
+              ),
+            );
+          }
+        } catch (err) {
+          if (sent.length && DM_TYPES.has(channel.type)) rememberDm(conn, channel.id, sent.at(-1)?.id, userId);
+          const done = sent.length ? ` ${sent.length} of ${parts.length} parts were sent before that.` : '';
+          if (isUncertainWrite(err, ctx.signal)) {
+            return {
+              content: `Discord did not confirm the message to ${recipient} (${describeDiscordError(err)}); it may or may not have been posted.${done} Check with read_messages before sending again, so nothing is posted twice.`,
+              isError: true,
+              data: { channel_id: channel.id, recipient, message_ids: sent.map((m) => m.id), uncertain: true },
+            };
+          }
+          if (!sent.length) throw err;
+          return {
+            content: `${describeDiscordError(err)}${done}`,
+            isError: true,
+            data: { channel_id: channel.id, recipient, message_ids: sent.map((m) => m.id) },
+          };
+        }
+        if (DM_TYPES.has(channel.type)) rememberDm(conn, channel.id, sent.at(-1)?.id, userId);
         const urls = sent.map((m) => messageUrl(m, channel.guild_id));
         return {
-          content: `Sent ${sent.length > 1 ? `${sent.length} messages` : 'message'} to ${channelLabel(channel, bot.guildName(channel.guild_id))}: ${urls.join(' ')}`,
-          data: { channel_id: channel.id, message_ids: sent.map((m) => m.id), urls },
+          content: `Sent ${sent.length > 1 ? `${sent.length} messages` : 'message'} to ${recipient}: ${urls.join(' ')}`,
+          data: { channel_id: channel.id, recipient, message_ids: sent.map((m) => m.id), urls },
         };
       },
     }),

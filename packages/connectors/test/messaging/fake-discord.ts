@@ -36,6 +36,8 @@ export class FakeDiscord {
   readonly w: World = fixture<World>('discord/world.json');
   readonly faults = new Map<string, MockReply[]>();
   calls: { method: string; path: string; query: URLSearchParams; body: Record<string, unknown> }[] = [];
+  /** `GET /oauth2/applications/@me` (null → 404, as for a token without that access). */
+  application: { id: string; owner?: { id: string; username: string } } | null = null;
   private seq = 0n;
 
   constructor(http: MockHttp) {
@@ -81,6 +83,9 @@ export class FakeDiscord {
 
     if (key === 'GET /users/@me') return ok(this.w.me);
     if (key === 'GET /users/@me/guilds') return ok(this.w.guilds);
+    if (key === 'GET /oauth2/applications/@me') {
+      return this.application ? ok(this.application) : err(404, 0, '404: Not Found');
+    }
     if (key === 'POST /users/@me/channels') {
       const rid = String(req.params.recipient_id);
       let dm = this.w.dms.find((d) => d.recipients?.[0]?.id === rid);

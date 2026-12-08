@@ -1,6 +1,7 @@
 import type { Citation, ConnectionCtx, Tool } from '@opentruffle/shared';
 import { z } from 'zod';
 import type { SlackConversation, SlackMessage, SlackUser } from './client.js';
+import { rememberSlackThread } from './cycle.js';
 import {
   conversationName,
   isoTime,
@@ -313,7 +314,7 @@ export function slackTools(conn: ConnectionCtx, o: SlackRuntimeOptions = {}): To
     defineSlackTool(conn, {
       name: 'send_message',
       description:
-        'Send a Slack message as the user. `channel` may be an id, "#channel", or a person ("@maya", a name or email) to DM them. Pass `thread_ts` to reply in a thread.',
+        'Send a Slack message as the user. `channel` may be an id, "#channel", or a person (exact "@handle", full name or email) to DM them; partial names are refused with candidates. Pass `thread_ts` to reply in a thread.',
       schema: z.object({
         channel: z.string().min(1),
         text: z.string().min(1).max(MAX_SEND_CHARS),
@@ -326,8 +327,11 @@ export function slackTools(conn: ConnectionCtx, o: SlackRuntimeOptions = {}): To
       annotations: { ...WRITE, title: 'Send Slack message' },
       async run(args, ctx) {
         const ws = await workspace();
-        ctx.progress('Sending Slack message');
-        const channel = await ws.resolveConversation(args.channel, { signal: ctx.signal, openDm: true });
+        const channel = await ws.resolveConversation(args.channel, { signal: ctx.signal, openDm: true, exact: true });
+        if (channel.is_im && channel.user) await ws.dir.user(channel.user, ctx.signal);
+        const recipient = conversationName(channel, ws.dir);
+        ctx.progress(`Sending Slack message to ${recipient}`);
+        // chat.postMessage is never retried on 5xx/timeouts (SlackUncertainError instead).
         const res = await ws.client.call<{ ts: string; channel: string }>(
           'chat.postMessage',
           {
@@ -340,11 +344,13 @@ export function slackTools(conn: ConnectionCtx, o: SlackRuntimeOptions = {}): To
           ctx.signal,
         );
         const auth = await ws.auth(ctx.signal);
-        if (channel.is_im && channel.user) await ws.dir.user(channel.user, ctx.signal);
-        const link = permalink(auth, res.channel ?? channel.id, res.ts, args.thread_ts);
+        const channelId = res.channel ?? channel.id;
+        // Follow the thread (or the new message's future thread) so replies reach the feed.
+        rememberSlackThread(conn, channelId, args.thread_ts ?? res.ts, res.ts);
+        const link = permalink(auth, channelId, res.ts, args.thread_ts);
         return {
-          content: `Sent to ${conversationName(channel, ws.dir)} (ts=${res.ts}): ${link}`,
-          data: { channel: res.channel ?? channel.id, ts: res.ts, permalink: link },
+          content: `Sent to ${recipient}${args.thread_ts ? ' (in thread)' : ''} (ts=${res.ts}): ${link}`,
+          data: { channel: channelId, recipient, ts: res.ts, permalink: link },
         };
       },
     }),
@@ -363,7 +369,7 @@ export function slackTools(conn: ConnectionCtx, o: SlackRuntimeOptions = {}): To
       annotations: { ...WRITE, idempotentHint: true, title: 'React in Slack' },
       async run(args, ctx) {
         const ws = await workspace();
-        const channel = await ws.resolveConversation(args.channel, { signal: ctx.signal });
+        const channel = await ws.resolveConversation(args.channel, { signal: ctx.signal, exact: true });
         try {
           await ws.client.call(
             'reactions.add',

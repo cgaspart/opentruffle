@@ -86,8 +86,12 @@ export class SlackWorkspace {
     return this.allUsers;
   }
 
-  /** Resolve a user from an id, an email, `@handle`, or a display/real name. */
-  async resolveUser(ref: string, signal?: AbortSignal): Promise<SlackUser> {
+  /**
+   * Resolve a user from an id, an email, `@handle`, or a display/real name. Without `exact`, a
+   * unique partial name match is accepted (read tools); with it (write tools) partial matches are
+   * only offered as candidates.
+   */
+  async resolveUser(ref: string, signal?: AbortSignal, o: { exact?: boolean } = {}): Promise<SlackUser> {
     const q = ref.trim().replace(/^<@([^|>]+)(?:\|[^>]*)?>$/, '$1');
     if (USER_ID_RE.test(q)) {
       const u = await this.dir.user(q, signal);
@@ -111,6 +115,7 @@ export class SlackWorkspace {
         n?.toLowerCase().includes(needle),
       ),
     );
+    if (o.exact && partial.length) throw new AmbiguousRefError(ref, partial.slice(0, 10).map(describeUser), true);
     if (partial.length === 1) return partial[0]!;
     if (partial.length > 1) throw new AmbiguousRefError(ref, partial.slice(0, 10).map(describeUser));
     throw new SlackApiError('users.list', 'user_not_found');
@@ -120,10 +125,11 @@ export class SlackWorkspace {
    * Resolve a conversation reference: an id (`C…`, `G…`, `D…`), `#channel`, a channel name,
    * or a person (`@handle`, name, email, `U…`) meaning the DM with them. With `openDm`, a DM that
    * does not exist yet is opened (`conversations.open`), which only a write tool should do.
+   * `exact` (write tools) refuses partial name matches for people.
    */
   async resolveConversation(
     ref: string,
-    o: { signal?: AbortSignal; openDm?: boolean } = {},
+    o: { signal?: AbortSignal; openDm?: boolean; exact?: boolean } = {},
   ): Promise<SlackConversation> {
     const q = ref.trim().replace(/^<#([^|>]+)(?:\|[^>]*)?>$/, '$1');
     const convs = await this.conversations(o.signal);
@@ -143,7 +149,7 @@ export class SlackWorkspace {
       if (byName) return byName;
       if (q.startsWith('#')) throw new SlackApiError('users.conversations', 'channel_not_found');
     }
-    const user = await this.resolveUser(q, o.signal);
+    const user = await this.resolveUser(q, o.signal, { exact: Boolean(o.exact) });
     const dm = convs.find((c) => c.is_im && c.user === user.id);
     if (dm) return dm;
     if (!o.openDm) {
@@ -169,12 +175,17 @@ export class AmbiguousRefError extends SlackApiError {
   constructor(
     readonly ref: string,
     readonly candidates: string[],
+    /** Only partial matches exist and the caller needs an exact one. */
+    readonly inexact = false,
   ) {
     super('resolve', 'ambiguous');
     this.name = 'AmbiguousRefError';
   }
 
   override describe(): string {
+    if (this.inexact) {
+      return `"${this.ref}" is not an exact match for any Slack channel or user, so nothing was sent. Did you mean one of: ${this.candidates.join('; ')}? Use the exact @handle, email or id.`;
+    }
     return `"${this.ref}" matches several Slack users; use one of: ${this.candidates.join('; ')}`;
   }
 }

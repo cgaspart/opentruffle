@@ -17,7 +17,7 @@ export interface DiscordRuntimeOptions {
   api?: string;
   /** Per-request timeout (default 30 s). */
   timeoutMs?: number;
-  /** 5xx / network retries handled by discord.js (default 2). */
+  /** 5xx / network retries handled by discord.js for reads (default 2; message posts are never retried). */
   retries?: number;
 }
 
@@ -61,6 +61,18 @@ export function isNoAccess(err: unknown): boolean {
     err instanceof DiscordAPIError &&
     (err.status === 403 || err.status === 404 || NO_ACCESS_CODES.has(Number(err.code)))
   );
+}
+
+/**
+ * Did a write fail in a way that leaves its outcome unknown (a 5xx, a timeout or a dropped
+ * connection after the request went out), as opposed to a definite refusal or a cancellation?
+ */
+export function isUncertainWrite(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  if (err instanceof HTTPError) return err.status >= 500;
+  if (err instanceof DiscordAPIError || err instanceof RateLimitError || err instanceof DiscordAuthError) return false;
+  const name = (err as Error | undefined)?.name;
+  return name === 'AbortError' || name === 'TimeoutError' || err instanceof TypeError;
 }
 
 /** A sentence for the model describing a failed Discord call. */

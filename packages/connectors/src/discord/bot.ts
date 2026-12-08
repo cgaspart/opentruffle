@@ -67,7 +67,19 @@ export class DiscordBot {
   private readonly channelCache = new Map<string, DChannel[]>();
   private readonly byId = new Map<string, DChannel>();
 
-  constructor(readonly rest: REST) {}
+  /**
+   * `rest` serves reads and idempotent calls (retried on 5xx/timeouts by discord.js); `writer`
+   * (default: `rest`) serves message posts and should be created with `retries: 0`, since a
+   * repeated POST after a 5xx or timeout can post the same message twice.
+   */
+  readonly writer: REST;
+
+  constructor(
+    readonly rest: REST,
+    writer?: REST,
+  ) {
+    this.writer = writer ?? rest;
+  }
 
   async me(signal?: AbortSignal): Promise<DUser> {
     this.meUser ??= await dcCall<DUser>(() => this.rest.get(Routes.user('@me'), { signal }));

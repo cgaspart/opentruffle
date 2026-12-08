@@ -2,9 +2,17 @@ import type { AppManifest, BuiltinApp, InstallStep } from '@opentruffle/shared';
 import { type SlackCycleOptions, slackCycle } from './cycle.js';
 import { SLACK_APP_ID, slackTools } from './tools.js';
 
-export { SLACK_API_BASE, SlackApiError, SlackAuthError, SlackClient } from './client.js';
-export { parseSlackCursor, type SlackCursorState, type SlackCycleOptions, slackCycle, slackPriority } from './cycle.js';
-export { renderSlackText } from './format.js';
+export { SLACK_API_BASE, SlackApiError, SlackAuthError, SlackClient, SlackUncertainError } from './client.js';
+export {
+  parseSlackCursor,
+  rememberSlackThread,
+  type SlackCursorState,
+  type SlackCycleOptions,
+  type SlackThreadState,
+  slackCycle,
+  slackPriority,
+} from './cycle.js';
+export { renderSlackText, SlackUserCache } from './format.js';
 export { SLACK_APP_ID, slackTools } from './tools.js';
 
 /** User token scopes the Slack app needs (read + write as the user). */
@@ -55,7 +63,7 @@ export const SLACK_INSTALL_STEPS: InstallStep[] = [
     id: 'channels',
     label: 'Channels to watch (optional)',
     placeholder: '#general, #design',
-    help: 'Comma-separated channel names or ids to bring into the background feed. Leave empty to watch every channel you are in. DMs and group DMs are always watched.',
+    help: 'Comma-separated channel names or ids to bring into the background feed. Leave empty to watch every channel you are in. DMs, group DMs and mentions of you are always watched.',
     optional: true,
   },
   {

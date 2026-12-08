@@ -37,11 +37,48 @@ export function userDisplayName(u: SlackUser): string {
   return u.profile?.display_name?.trim() || u.profile?.real_name?.trim() || u.real_name?.trim() || u.name || u.id;
 }
 
+/**
+ * Users looked up per workspace, kept across background cycles so `users.info` lookups do not
+ * eat each cycle's call budget. Entries expire after `ttlMs`; at most `maxWorkspaces` workspaces
+ * (least recently used first out) of at most `maxUsers` users each are kept.
+ */
+export class SlackUserCache {
+  private readonly spaces = new Map<string, { created: number; users: Map<string, SlackUser | null> }>();
+
+  constructor(
+    private readonly o: { ttlMs?: number; maxWorkspaces?: number; maxUsers?: number; now?: () => number } = {},
+  ) {}
+
+  /** The user map for one connection's workspace (a fresh one once the old one expired). */
+  forWorkspace(key: string): Map<string, SlackUser | null> {
+    const now = (this.o.now ?? Date.now)();
+    const hit = this.spaces.get(key);
+    this.spaces.delete(key);
+    const space = hit && now - hit.created < (this.o.ttlMs ?? 6 * 3600_000) ? hit : { created: now, users: new Map() };
+    if (space.users.size > (this.o.maxUsers ?? 5000)) space.users.clear();
+    this.spaces.set(key, space);
+    for (const old of this.spaces.keys()) {
+      if (this.spaces.size <= (this.o.maxWorkspaces ?? 32)) break;
+      this.spaces.delete(old);
+    }
+    return space.users;
+  }
+}
+
+/** The process-wide cache the built-in Slack app shares between cycles. */
+export const sharedSlackUserCache = new SlackUserCache();
+
 /** Caches user names for one client (users.info, falling back to the raw id). */
 export class SlackDirectory {
-  private readonly users = new Map<string, SlackUser | null>();
+  private users = new Map<string, SlackUser | null>();
 
   constructor(private readonly client: SlackClient) {}
+
+  /** Use (and fill) a longer-lived user map, keeping what this directory already resolved. */
+  adopt(users: Map<string, SlackUser | null>): void {
+    for (const [id, u] of this.users) if (u || !users.has(id)) users.set(id, u);
+    this.users = users;
+  }
 
   remember(u: SlackUser): void {
     this.users.set(u.id, u);

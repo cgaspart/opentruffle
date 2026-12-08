@@ -59,6 +59,42 @@ export class FakeSlack {
     }
   }
 
+  /**
+   * Evaluate the structured queries the background cycle sends (`<@U>`, `from:<@U>`, `is:thread`,
+   * `after:YYYY-MM-DD`) over history and replies; free-text queries get the fixture's results.
+   */
+  private search(query: string): unknown[] | null {
+    const mention = /(?:^|\s)<@([UW][A-Z0-9]+)>/.exec(query)?.[1];
+    const from = /from:<@([UW][A-Z0-9]+)>/.exec(query)?.[1];
+    if (!mention && !from) return null;
+    const thread = /\bis:thread\b/.test(query);
+    const after = /after:(\d{4}-\d{2}-\d{2})/.exec(query)?.[1];
+    // Slack's after: is exclusive of the named day.
+    const floor = after ? Date.parse(`${after}T00:00:00Z`) / 1000 + 86_400 : 0;
+    const out: { m: Msg; channel: string }[] = [];
+    for (const [channel, msgs] of Object.entries(this.ws.history)) for (const m of msgs) out.push({ m, channel });
+    for (const [key, msgs] of Object.entries(this.ws.replies)) {
+      const channel = key.split(':')[0]!;
+      for (const m of msgs) out.push({ m, channel });
+    }
+    return out
+      .filter(({ m }) => !m.subtype && num(m.ts) >= floor)
+      .filter(({ m }) => !mention || (m.text ?? '').includes(`<@${mention}>`))
+      .filter(({ m }) => !from || m.user === from)
+      .filter(({ m }) => !thread || (m.thread_ts && m.thread_ts !== m.ts))
+      .sort((a, b) => num(b.m.ts) - num(a.m.ts))
+      .map(({ m, channel }) => {
+        const conv = this.ws.conversations.find((c) => c.id === channel);
+        const link = `https://acme.slack.com/archives/${channel}/p${m.ts.replace('.', '')}`;
+        const { thread_ts: threadTs, ...rest } = m;
+        return {
+          ...rest,
+          channel: { id: channel, ...(conv?.name ? { name: conv.name } : {}) },
+          permalink: threadTs && threadTs !== m.ts ? `${link}?thread_ts=${threadTs}&cid=${channel}` : link,
+        };
+      });
+  }
+
   private handle(req: MockRequest): MockReply {
     const method = req.path.replace(/^\/api\//, '');
     const p = req.params as Record<string, string>;
@@ -129,8 +165,11 @@ export class FakeSlack {
       }
       case 'reactions.add':
         return ok({ ok: true });
-      case 'search.messages':
-        return ok({ ok: true, query: p.query, messages: this.ws.search });
+      case 'search.messages': {
+        const structured = this.search(p.query ?? '');
+        if (!structured) return ok({ ok: true, query: p.query, messages: this.ws.search });
+        return ok({ ok: true, query: p.query, messages: { total: structured.length, matches: structured } });
+      }
       default:
         return ok({ ok: false, error: 'unknown_method' });
     }
