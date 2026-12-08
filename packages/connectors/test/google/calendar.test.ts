@@ -42,7 +42,7 @@ afterEach(async () => {
   mocks = [];
 });
 
-function setup(cursor?: string) {
+function setup(cursor?: string, o: { maxPerCycle?: number } = {}) {
   const http = mockHttp();
   mocks.push(http);
   const conn = fakeConn({
@@ -52,7 +52,7 @@ function setup(cursor?: string) {
     ...(cursor ? { cursor } : {}),
   });
   let now = NOW;
-  const app = createGoogleCalendarApp({ retryBaseMs: 1, now: () => now, timeZone: () => 'UTC' });
+  const app = createGoogleCalendarApp({ retryBaseMs: 1, now: () => now, timeZone: () => 'UTC', ...o });
   const pool = http.agent.get(ORIGIN);
   pool
     .intercept({ path: starts(`${BASE}/users/me/calendarList`), method: 'GET' })
@@ -380,6 +380,64 @@ describe('Google Calendar background cycle', () => {
     // External ids are versioned: the same change is never submitted twice, a new one is.
     const ids = sink.items.map((i) => i.external_id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('holds back changes beyond maxPerCycle and tells entering occurrences from new events', async () => {
+    const { pool, app, conn, setNow } = setup(undefined, { maxPerCycle: 2 });
+    const occurrence = (day: string) =>
+      gevent(`standup_202612${day}`, {
+        summary: 'Standup',
+        recurringEventId: 'standup',
+        created: '2025-01-01T00:00:00.000Z',
+        originalStartTime: { dateTime: `2026-12-${day}T09:00:00+01:00` },
+        start: { dateTime: `2026-12-${day}T09:00:00+01:00`, timeZone: 'Europe/Berlin' },
+        end: { dateTime: `2026-12-${day}T09:15:00+01:00`, timeZone: 'Europe/Berlin' },
+      });
+    const listing = (items: unknown[]) => {
+      pool
+        .intercept({ path: starts(`${BASE}/calendars/me%40example.com/events`), method: 'GET' })
+        .reply(200, JSON.stringify({ items }), JSON_HDR);
+      pool
+        .intercept({ path: starts(`${BASE}/calendars/family%40group/events`), method: 'GET' })
+        .reply(200, JSON.stringify({ items: [] }), JSON_HDR);
+    };
+    const sink = memorySink();
+    const signal = new AbortController().signal;
+    const days = ['09', '10', '14', '15', '16'];
+    const heads = () => sink.items.map((i) => `${i.content.split(' (')[0]} ${/"([^"]+)"/.exec(i.content)?.[1]}`);
+
+    listing(days.map(occurrence));
+    let r = await app.background!.cycle(conn, sink, signal);
+    expect(r.items).toBe(2);
+    conn.stored.cursor = r.cursor;
+    listing(days.map(occurrence));
+    r = await app.background!.cycle(conn, sink, signal);
+    expect(r.items).toBe(2);
+    conn.stored.cursor = r.cursor;
+    listing(days.map(occurrence));
+    r = await app.background!.cycle(conn, sink, signal);
+    expect(r.items).toBe(1);
+    conn.stored.cursor = r.cursor;
+    expect(heads()).toEqual(Array(5).fill('Upcoming calendar event Standup'));
+    expect(sink.items.map((i) => i.external_id!.split(':')[1])).toEqual(
+      days.map((d) => `me@example.com|standup_202612${d}`),
+    );
+
+    // A day later the next occurrence enters the window (upcoming); a meeting created in the
+    // meantime is new.
+    setNow(NOW + 86_400_000);
+    listing([
+      ...days.map(occurrence),
+      occurrence('23'),
+      gevent('fresh', {
+        summary: 'Fresh',
+        created: '2026-12-08T12:00:00.000Z',
+        start: { dateTime: '2026-12-22T15:00:00+01:00' },
+        end: { dateTime: '2026-12-22T16:00:00+01:00' },
+      }),
+    ]);
+    r = await app.background!.cycle(conn, sink, signal);
+    expect(heads().slice(5)).toEqual(['New calendar event Fresh', 'Upcoming calendar event Standup']);
   });
 
   it('keeps tracking when an event lookup fails and reports 401s', async () => {

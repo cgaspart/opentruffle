@@ -36,7 +36,7 @@ export interface GoogleCalendarAppOptions extends GoogleClientOptions {
   lookaheadDays?: number;
   /** Calendars watched in the background at most (default 10). */
   maxCalendars?: number;
-  /** Context items per cycle at most (default 100); unchanged events stay tracked. */
+  /** Context items per cycle at most (default 100); further changes are reported by the next cycles. */
   maxPerCycle?: number;
   now?: () => number;
   /** Fallback zone when Google does not report one. */
@@ -374,6 +374,7 @@ async function calendarCycle(
       windowEnd,
       now,
       fallbackTz: tz,
+      limit: o.maxPerCycle ?? 100,
       resolveMissing: async (missing) => {
         const out = new Map<string, CalEvent | null>();
         await mapLimit(missing, 4, async ({ key, snap }) => {
@@ -388,8 +389,7 @@ async function calendarCycle(
         return out;
       },
     });
-    const todo = changes.slice(0, o.maxPerCycle ?? 100);
-    progress.items = await submitChanges(sink, todo, {
+    progress.items = await submitChanges(sink, changes, {
       appId: conn.appId,
       source: source(conn),
       now,

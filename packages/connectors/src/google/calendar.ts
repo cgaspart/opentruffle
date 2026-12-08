@@ -263,6 +263,7 @@ export function gEventToCal(e: GEvent, cal: { id: string; name: string; timeZone
     ...(e.htmlLink ? { url: e.htmlLink } : {}),
     ...(video ? { conferenceUrl: video } : {}),
     ...(e.updated ? { updated: Date.parse(e.updated) } : {}),
+    ...(e.created && Number.isFinite(Date.parse(e.created)) ? { created: Date.parse(e.created) } : {}),
     recurring: !!(e.recurringEventId || e.recurrence?.length),
     ...(self?.responseStatus && !self.organizer ? { selfStatus: RESPONSE[self.responseStatus] } : {}),
     ...(e.originalStartTime ? { instance: e.originalStartTime.dateTime ?? e.originalStartTime.date } : {}),

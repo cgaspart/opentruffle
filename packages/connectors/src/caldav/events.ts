@@ -45,6 +45,8 @@ export interface CalEvent {
   url?: string | undefined;
   conferenceUrl?: string | undefined;
   updated?: number | undefined;
+  /** When the event (or its series) was created, when the provider says (Google `created`, iCal CREATED). */
+  created?: number | undefined;
   recurring: boolean;
   /** The user's own response when they are an attendee. */
   selfStatus?: ResponseStatus | undefined;
@@ -144,6 +146,11 @@ export const CalendarCursor = z.object({
   v: z.literal(1),
   synced_at: z.number(),
   events: z.record(z.string(), EventSnap),
+  /**
+   * End of the look-ahead window every event of which has been reported (events starting later
+   * that show up afterwards entered the window by time passing). Absent in older cursors.
+   */
+  window_end: z.number().optional(),
   /** Per-calendar change markers (CalDAV ctag / sync token). */
   cals: z.record(z.string(), z.string()).optional(),
 });
@@ -256,10 +263,18 @@ export interface ReconcileInput {
    */
   resolveMissing?: (keys: { key: string; snap: EventSnap }[]) => Promise<Map<string, CalEvent | null>>;
   maxResolve?: number;
+  /**
+   * Changes to report at most (earliest first). The cursor keeps the previous state of the rest so
+   * that later cycles report them.
+   */
+  limit?: number;
 }
 
 export interface ReconcileResult {
+  /** Changes to report now. */
   changes: EventChange[];
+  /** Changes held back by `limit`; the cursor makes the next cycle find them again. */
+  deferred: EventChange[];
   cursor: CalendarCursor;
 }
 
@@ -267,8 +282,21 @@ const overlaps = (s: number, e: number, ws: number, we: number) => s < we && e >
 
 /** Compare the listed events with the previous snapshot. */
 export async function reconcile(i: ReconcileInput): Promise<ReconcileResult> {
-  const first = !i.prev;
   const prevEvents = i.prev?.events ?? {};
+  const prevWindowEnd = i.prev
+    ? (i.prev.window_end ?? i.prev.synced_at + (i.windowEnd - i.windowStart))
+    : i.windowStart;
+  /**
+   * An event we have not seen before is `new` when it lies in the window we already watched or was
+   * created since the last sync; otherwise it merely entered the look-ahead window as time passed
+   * (every occurrence of a long-standing recurring meeting does) and is `upcoming`.
+   */
+  const unseenKind = (ev: CalEvent): ChangeKind => {
+    if (!i.prev) return 'upcoming';
+    if (ev.start < prevWindowEnd) return 'new';
+    if (ev.created !== undefined && Number.isFinite(ev.created) && ev.created > i.prev.synced_at) return 'new';
+    return 'upcoming';
+  };
   const next: Record<string, EventSnap> = {};
   const changes: EventChange[] = [];
   const seen = new Set<string>();
@@ -286,7 +314,7 @@ export async function reconcile(i: ReconcileInput): Promise<ReconcileResult> {
     if (!inWindow && !before) continue;
     if (inWindow || before) next[ev.key] = snapOf(ev);
     if (!before) {
-      changes.push({ kind: first ? 'upcoming' : 'new', event: ev, notes: [] });
+      changes.push({ kind: unseenKind(ev), event: ev, notes: [] });
       continue;
     }
     const notes = describeDiff(before, ev);
@@ -329,9 +357,31 @@ export async function reconcile(i: ReconcileInput): Promise<ReconcileResult> {
   }
 
   changes.sort((a, b) => a.event.start - b.event.start);
+  let syncedAt = i.now;
+  let windowEnd = i.windowEnd;
+  let deferred: EventChange[] = [];
+  if (i.limit !== undefined && changes.length > i.limit) {
+    deferred = changes.splice(Math.max(0, i.limit));
+    // Held-back changes keep their previous snapshot (or none), so the next cycle sees them again
+    // as the same kind of change; the sync point stays where everything was reported.
+    for (const c of deferred) {
+      const before = prevEvents[c.event.key];
+      if (before) next[c.event.key] = before;
+      else delete next[c.event.key];
+    }
+    syncedAt = i.prev?.synced_at ?? i.now;
+    windowEnd = prevWindowEnd;
+  }
   return {
     changes,
-    cursor: { v: 1, synced_at: i.now, events: next, ...(i.prev?.cals ? { cals: i.prev.cals } : {}) },
+    deferred,
+    cursor: {
+      v: 1,
+      synced_at: syncedAt,
+      window_end: windowEnd,
+      events: next,
+      ...(i.prev?.cals ? { cals: i.prev.cals } : {}),
+    },
   };
 }
 

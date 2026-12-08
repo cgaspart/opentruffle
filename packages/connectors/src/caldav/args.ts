@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { optionalEmailList, UserInputError } from '../imap/kit.js';
-import { addDays, isDateOnly, isValidTimeZone, parseWhen } from './time.js';
+import { addDays, isDateOnly, isValidTimeZone, parseWhen, wallClock } from './time.js';
 
 // ---------------------------------------------------------------------------
 // Argument schemas and time resolution shared by the Google Calendar and CalDAV tools.
@@ -129,6 +129,12 @@ export function resolveNewTimes(a: NewEventArgs, fallbackTz: string): ResolvedTi
   return { start, end, allDay, timeZone };
 }
 
+/** Days since the epoch of the local date of `ms` in `tz`. */
+function dayNumber(ms: number, tz: string): number {
+  const w = wallClock(ms, tz);
+  return Math.round(Date.UTC(w.year, w.month - 1, w.day) / 86_400_000);
+}
+
 const dayOf = (ms: number, tz: string) =>
   new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(
     new Date(ms),
@@ -145,12 +151,11 @@ export function resolvePatchTimes(
   const allDay = p.all_day ?? (typeof p.start === 'string' ? isDateOnly(p.start) : current.allDay);
   const start = p.start !== undefined ? parseTime(p.start, timeZone, 'start') : current.start;
   if (allDay) {
-    const last =
-      p.end !== undefined
-        ? parseTime(p.end, timeZone, 'end')
-        : current.allDay
-          ? start + (current.end - current.start) - 86_400_000
-          : start;
+    // An all-day event keeps its number of calendar days (not milliseconds: DST days are 23/25 h).
+    const days = current.allDay
+      ? Math.max(1, dayNumber(current.end, current.timeZone) - dayNumber(current.start, current.timeZone))
+      : 1;
+    const last = p.end !== undefined ? parseTime(p.end, timeZone, 'end') : addDays(start, days - 1, timeZone);
     const s = parseTime(dayOf(start, timeZone), timeZone, 'start');
     const e = parseTime(dayOf(addDays(last, 1, timeZone), timeZone), timeZone, 'end');
     return { start: s, end: Math.max(e, addDays(s, 1, timeZone)), allDay, timeZone };
@@ -159,4 +164,19 @@ export function resolvePatchTimes(
   const end = p.end !== undefined ? parseTime(p.end, timeZone, 'end') : start + duration;
   if (end <= start) throw new UserInputError('end must be after start');
   return { start, end, allDay, timeZone };
+}
+
+/**
+ * New times for a whole recurring series: the series keeps the date of its first occurrence and
+ * only takes the time of day and duration of `times` (a model naming a later occurrence's date
+ * must not move the series' anchor and drop the occurrences before it).
+ */
+export function keepSeriesDate(times: ResolvedTimes, seriesStart: number): ResolvedTimes {
+  const shift = dayNumber(times.start, times.timeZone) - dayNumber(seriesStart, times.timeZone);
+  if (!shift) return times;
+  return {
+    ...times,
+    start: addDays(times.start, -shift, times.timeZone),
+    end: addDays(times.end, -shift, times.timeZone),
+  };
 }

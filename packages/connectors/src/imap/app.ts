@@ -377,7 +377,7 @@ async function imapCycle(
       if (idle) {
         const watch = cfg.folders[0] ?? 'INBOX';
         while (!signal.aborted) {
-          const r = await s.waitForMail(watch, o.idleCheckMs ?? 10 * 60_000, signal);
+          const r = await s.waitForMail(watch, o.idleCheckMs ?? 10 * 60_000, signal, state.folders[watch]?.last);
           if (r === 'aborted') break;
           await catchUp();
         }

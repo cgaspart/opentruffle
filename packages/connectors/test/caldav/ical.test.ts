@@ -1,7 +1,9 @@
+import ICAL from 'ical.js';
 import { describe, expect, it } from 'vitest';
-import { buildEvent, eventsOfObject, excludeOccurrence, patchEvent } from '../../src/caldav/ical.js';
-import { isoLocal } from '../../src/caldav/time.js';
+import { buildEvent, eventsOfObject, excludeOccurrence, objectEvent, patchEvent } from '../../src/caldav/ical.js';
+import { isoLocal, tzOffsetMs } from '../../src/caldav/time.js';
 import { matchContacts, parseVCard } from '../../src/caldav/vcard.js';
+import { vtimezoneText } from '../../src/caldav/vtimezone.js';
 import { ics, vevent } from './fake-store.js';
 
 const meta = {
@@ -184,6 +186,174 @@ describe('iCalendar parsing', () => {
       '2026-12-10T10:00:00.000Z',
       '2026-12-24T10:00:00.000Z',
     ]);
+  });
+});
+
+const B = 'Europe/Berlin';
+const weekly = () =>
+  ics(
+    vevent({
+      UID: 'w',
+      'DTSTART;TZID=Europe/Berlin': '20261207T090000',
+      'DTEND;TZID=Europe/Berlin': '20261207T100000',
+      RRULE: 'FREQ=WEEKLY',
+      SUMMARY: 'Weekly',
+      SEQUENCE: '2',
+    }),
+  );
+const vevents = (data: string) => new ICAL.Component(ICAL.parse(data)).getAllSubcomponents('vevent');
+
+describe('iCalendar time zones when writing', () => {
+  it('moves a TZID series in local time, with a VTIMEZONE, so summer occurrences keep their hour', () => {
+    const patched = patchEvent(weekly(), {
+      times: { start: Date.UTC(2026, 11, 7, 8, 30), end: Date.UTC(2026, 11, 7, 9, 30), allDay: false, timeZone: B },
+      now: Date.UTC(2026, 11, 8),
+    });
+    expect(patched).toContain('DTSTART;TZID=Europe/Berlin:20261207T093000\r\n');
+    expect(patched).toContain('DTEND;TZID=Europe/Berlin:20261207T103000\r\n');
+    // RFC 5545: never a TZID together with a UTC ("Z") value.
+    expect(patched).not.toMatch(/TZID=[^:\r\n]*:\d{8}T\d{6}Z/);
+    expect(patched).toContain('BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\n');
+    expect(patched).toContain('RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU');
+    expect(patched).toContain('SEQUENCE:3');
+    // Valid iCalendar: ical.js reads it back, and the generated zone matches Intl.
+    const cal = new ICAL.Component(ICAL.parse(patched));
+    const zone = new ICAL.Timezone(cal.getFirstSubcomponent('vtimezone')!);
+    const summer = ICAL.Time.fromData({ year: 2027, month: 6, day: 7, hour: 9, minute: 30 });
+    expect(zone.utcOffset(summer)).toBe(7200);
+
+    const june = eventsOfObject(patched, { ...meta, fallbackTz: 'UTC' }, Date.UTC(2027, 5, 1), Date.UTC(2027, 5, 8));
+    expect(june.map((e) => isoLocal(e.start, B))).toEqual(['2027-06-07T09:30:00+02:00']);
+    const dec = eventsOfObject(patched, meta, Date.UTC(2026, 11, 7), Date.UTC(2026, 11, 8));
+    expect(dec.map((e) => isoLocal(e.end, B))).toEqual(['2026-12-07T10:30:00+01:00']);
+  });
+
+  it('drops stale TZID and DURATION when an event becomes all-day or UTC', () => {
+    const data = ics(
+      vevent({ UID: 'x', 'DTSTART;TZID=Europe/Berlin': '20260303T090000', DURATION: 'PT1H', SUMMARY: 'x' }),
+    );
+    const allDay = patchEvent(data, {
+      times: { start: Date.UTC(2026, 2, 4, 23), end: Date.UTC(2026, 2, 5, 23), allDay: true, timeZone: B },
+      now: 0,
+    });
+    expect(allDay).toContain('DTSTART;VALUE=DATE:20260305\r\n');
+    expect(allDay).toContain('DTEND;VALUE=DATE:20260306\r\n');
+    expect(allDay).not.toContain('DURATION');
+    expect(allDay).not.toContain('TZID=Europe/Berlin;VALUE=DATE');
+    const utc = patchEvent(data, {
+      times: { start: Date.UTC(2026, 2, 3, 9), end: Date.UTC(2026, 2, 3, 10), allDay: false, timeZone: 'UTC' },
+      now: 0,
+    });
+    expect(utc).toContain('DTSTART:20260303T090000Z\r\n');
+    expect(utc).not.toContain('BEGIN:VTIMEZONE');
+  });
+
+  it('keeps an existing VTIMEZONE and writes new events in their own zone', () => {
+    const withZone = ics(
+      vevent({
+        UID: 'y',
+        'DTSTART;TZID=W. Europe Standard Time': '20261210T100000',
+        'DTEND;TZID=W. Europe Standard Time': '20261210T110000',
+        SUMMARY: 'y',
+      }),
+      WINDOWS_TZ,
+    );
+    const moved = patchEvent(withZone, {
+      times: { start: Date.UTC(2026, 11, 10, 10), end: Date.UTC(2026, 11, 10, 11), allDay: false, timeZone: B },
+      now: 0,
+    });
+    // The old zone stays (it may still be referenced), the new one is added once.
+    expect(moved.match(/BEGIN:VTIMEZONE/g)).toHaveLength(2);
+    const again = patchEvent(moved, { title: 'z', now: 0 });
+    expect(again.match(/BEGIN:VTIMEZONE/g)).toHaveLength(2);
+    const built = buildEvent({
+      uid: 'n',
+      title: 'NY call',
+      start: Date.UTC(2026, 11, 10, 15),
+      end: Date.UTC(2026, 11, 10, 16),
+      allDay: false,
+      timeZone: 'America/New_York',
+      now: 0,
+    });
+    expect(built).toContain('DTSTART;TZID=America/New_York:20261210T100000');
+    expect(built).toContain('TZID:America/New_York');
+    expect(eventsOfObject(built, meta, ...ALL)[0]).toMatchObject({
+      start: Date.UTC(2026, 11, 10, 15),
+      timeZone: 'America/New_York',
+    });
+  });
+
+  it('generates VTIMEZONEs that agree with Intl for years ahead', () => {
+    for (const tz of ['Europe/Berlin', 'America/New_York', 'Australia/Sydney', 'Asia/Tokyo', 'Africa/Casablanca']) {
+      const text = vtimezoneText(tz, Date.UTC(2026, 0, 1))!;
+      const comp = new ICAL.Component(ICAL.parse(`BEGIN:VCALENDAR\r\n${text}END:VCALENDAR`));
+      const zone = new ICAL.Timezone(comp.getFirstSubcomponent('vtimezone')!);
+      for (let y = 2026; y <= 2040; y += 7) {
+        for (let m = 1; m <= 12; m++) {
+          const at = Date.UTC(y, m - 1, 15, 12);
+          const t = ICAL.Time.fromData({ year: y, month: m, day: 15, hour: 12 });
+          // utcOffset() takes a local time; mid-month noon is never near a transition here.
+          expect([tz, y, m, zone.utcOffset(t)]).toEqual([tz, y, m, tzOffsetMs(at, tz) / 1000]);
+        }
+      }
+    }
+    expect(vtimezoneText('UTC', 0)).toBeUndefined();
+    expect(vtimezoneText('Asia/Tokyo', Date.UTC(2026, 0, 1))).toContain('TZOFFSETTO:+0900');
+  });
+});
+
+describe('recurring series without expansion', () => {
+  it('reads the master of an endless series directly, and one occurrence', () => {
+    const data = weekly();
+    const started = performance.now();
+    const master = objectEvent(data, meta)!;
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(master).toMatchObject({
+      recurring: true,
+      start: Date.UTC(2026, 11, 7, 8),
+      key: `${meta.calendarId}|${meta.url}`,
+    });
+    expect(master.instance).toBeUndefined();
+    const occ = objectEvent(data, meta, '2026-12-21T08:00:00.000Z')!;
+    expect(occ).toMatchObject({ start: Date.UTC(2026, 11, 21, 8), instance: '2026-12-21T08:00:00.000Z' });
+    expect(objectEvent(data, meta, '2026-12-22T08:00:00.000Z')).toBeUndefined();
+  });
+
+  it('changes one occurrence through a RECURRENCE-ID override', () => {
+    const data = weekly();
+    // 17 Dec is a Thursday: not an occurrence of this Monday series.
+    expect(() => patchEvent(data, { instance: '2026-12-17T08:00:00.000Z', title: 'x', now: 0, fallbackTz: B })).toThrow(
+      'no such occurrence',
+    );
+
+    const once = patchEvent(data, {
+      instance: '2026-12-14T08:00:00.000Z',
+      title: 'Standup (late)',
+      times: { start: Date.UTC(2026, 11, 14, 10), end: Date.UTC(2026, 11, 14, 11), allDay: false, timeZone: B },
+      now: 0,
+      fallbackTz: B,
+    });
+    const [m, o] = vevents(once);
+    expect(m!.getFirstPropertyValue('summary')).toBe('Weekly');
+    expect(String(m!.getFirstPropertyValue('dtstart'))).toBe('2026-12-07T09:00:00');
+    expect(o!.getFirstProperty('recurrence-id')!.getParameter('tzid')).toBe(B);
+    expect(String(o!.getFirstPropertyValue('recurrence-id'))).toBe('2026-12-14T09:00:00');
+    expect(o!.hasProperty('rrule')).toBe(false);
+    expect(o!.getFirstPropertyValue('sequence')).toBe(3);
+    const evs = eventsOfObject(once, meta, Date.UTC(2026, 11, 7), Date.UTC(2026, 11, 22));
+    expect(evs.map((e) => [e.title, isoLocal(e.start, B)])).toEqual([
+      ['Weekly', '2026-12-07T09:00:00+01:00'],
+      ['Standup (late)', '2026-12-14T11:00:00+01:00'],
+      ['Weekly', '2026-12-21T09:00:00+01:00'],
+    ]);
+    // Patching the same occurrence again edits the existing override.
+    const twice = patchEvent(once, { instance: '2026-12-14T08:00:00.000Z', location: 'Room 2', now: 0, fallbackTz: B });
+    expect(vevents(twice)).toHaveLength(2);
+    expect(objectEvent(twice, meta, '2026-12-14T08:00:00.000Z')).toMatchObject({
+      title: 'Standup (late)',
+      location: 'Room 2',
+      start: Date.UTC(2026, 11, 14, 10),
+    });
   });
 });
 

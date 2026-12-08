@@ -50,9 +50,16 @@ export interface ImapSession {
   setFlags(folder: string, uids: number[], add: string[], remove: string[]): Promise<void>;
   /**
    * Select `folder` and wait (IDLE) until new mail arrives, `maxMs` passes or `signal` aborts.
+   * With `sinceUid` (the highest UID the caller has ingested), mail that arrived before the wait
+   * started (UIDNEXT beyond it) resolves `'exists'` at once.
    * Resolves `'exists'`, `'timeout'` or `'aborted'`; rejects when the connection drops.
    */
-  waitForMail(folder: string, maxMs: number, signal: AbortSignal): Promise<'exists' | 'timeout' | 'aborted'>;
+  waitForMail(
+    folder: string,
+    maxMs: number,
+    signal: AbortSignal,
+    sinceUid?: number,
+  ): Promise<'exists' | 'timeout' | 'aborted'>;
   close(): Promise<void>;
 }
 
@@ -270,7 +277,12 @@ class FlowSession implements ImapSession {
     });
   }
 
-  async waitForMail(folder: string, maxMs: number, signal: AbortSignal): Promise<'exists' | 'timeout' | 'aborted'> {
+  async waitForMail(
+    folder: string,
+    maxMs: number,
+    signal: AbortSignal,
+    sinceUid?: number,
+  ): Promise<'exists' | 'timeout' | 'aborted'> {
     if (signal.aborted) return 'aborted';
     try {
       if (!this.client.mailbox || this.client.mailbox.path !== folder)
@@ -299,10 +311,29 @@ class FlowSession implements ImapSession {
       this.client.on('exists', onExists);
       this.client.on('close', onClose);
       signal.addEventListener('abort', onAbort, { once: true });
-      // imapflow enters IDLE on its own once the connection is quiet; nudge it now.
+      const idle = () => {
+        if (done) return;
+        // imapflow enters IDLE on its own once the connection is quiet; nudge it now.
+        this.client
+          .idle({ whenFree: true })
+          .catch((err: unknown) => this.log?.debug('idle ended', { err: errorMessage(err) }));
+      };
+      if (sinceUid === undefined) {
+        idle();
+        return;
+      }
+      // Mail that arrived after the caller's last search but before the listener was attached
+      // raised its EXISTS with nobody listening: ask the server (with the listener in place now).
       this.client
-        .idle({ whenFree: true })
-        .catch((err: unknown) => this.log?.debug('idle ended', { err: errorMessage(err) }));
+        .status(folder, { uidNext: true })
+        .then((st) => {
+          if (st && typeof st.uidNext === 'number' && st.uidNext - 1 > sinceUid) finish(() => resolve('exists'));
+          else idle();
+        })
+        .catch((err: unknown) => {
+          this.log?.debug('status before idle failed', { err: errorMessage(err) });
+          idle();
+        });
     });
   }
 

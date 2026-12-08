@@ -13,6 +13,7 @@ import {
 import {
   EventPatchArgs,
   FreeTimeArgs,
+  keepSeriesDate,
   ListEventsArgs,
   NewEventArgs,
   resolveNewTimes,
@@ -31,7 +32,7 @@ import {
 } from './client.js';
 import { type CalEvent, CalendarCursor, describeEvent, eventData, reconcile, submitChanges } from './events.js';
 import { freeSlots, slotText } from './freebusy.js';
-import { buildEvent, eventsOfObject, excludeOccurrence, patchEvent } from './ical.js';
+import { buildEvent, eventsOfObject, excludeOccurrence, type ObjectMeta, objectEvent, patchEvent } from './ical.js';
 import { addDays, isoLocal, isValidTimeZone, systemTimeZone } from './time.js';
 import { matchContacts, parseVCard } from './vcard.js';
 
@@ -46,7 +47,7 @@ export interface CaldavAppOptions {
   lookaheadDays?: number;
   /** Re-list a calendar at least this often even when its CTag is unchanged (default 6 h). */
   fullRefreshMs?: number;
-  /** Context items per cycle at most (default 100). */
+  /** Context items per cycle at most (default 100); further changes are reported by the next cycles. */
   maxPerCycle?: number;
   now?: () => number;
   /** The user's zone for floating times and tool input (default: the system zone). */
@@ -89,6 +90,18 @@ function watched(cals: CalendarInfo[], cfg: DavConfig): CalendarInfo[] {
 const calendarOf = (cals: CalendarInfo[], url: string) =>
   [...cals].sort((a, b) => b.url.length - a.url.length).find((c) => url.startsWith(c.url));
 
+const zoneOf = (cal: CalendarInfo, tz: string) => (isValidTimeZone(cal.timeZone) ? cal.timeZone : tz);
+
+function metaOf(obj: CalObject, cal: CalendarInfo, cfg: DavConfig, tz: string): ObjectMeta {
+  return {
+    url: obj.url,
+    calendarId: cal.url,
+    calendarName: cal.name,
+    fallbackTz: zoneOf(cal, tz),
+    ...(cfg.email ? { self: [cfg.email] } : {}),
+  };
+}
+
 function eventsIn(
   objs: CalObject[],
   cal: CalendarInfo,
@@ -98,23 +111,9 @@ function eventsIn(
   to: number,
 ): CalEvent[] {
   const out: CalEvent[] = [];
-  const zone = isValidTimeZone(cal.timeZone) ? cal.timeZone : tz;
   for (const obj of objs) {
     try {
-      out.push(
-        ...eventsOfObject(
-          obj.data,
-          {
-            url: obj.url,
-            calendarId: cal.url,
-            calendarName: cal.name,
-            fallbackTz: zone,
-            ...(cfg.email ? { self: [cfg.email] } : {}),
-          },
-          from,
-          to,
-        ),
-      );
+      out.push(...eventsOfObject(obj.data, metaOf(obj, cal, cfg, tz), from, to));
     } catch {
       // A malformed object must not hide the rest of the calendar.
     }
@@ -135,8 +134,16 @@ function caldavTools(conn: ConnectionCtx, o: CaldavAppOptions): Tool[] {
     if (!obj) throw new ConnectorError(`event ${eventId} not found (deleted?)`, { status: 404 });
     return { cal, obj };
   };
-  const firstEvent = (obj: CalObject, cal: CalendarInfo, cfg: DavConfig) => {
-    const [ev] = eventsIn([obj], cal, cfg, tzOf(), -8.64e15, 8.64e15).slice(0, 1);
+  /** The event of an object (the series itself, not expanded), or one occurrence of it. */
+  const eventOf = (obj: CalObject, cal: CalendarInfo, cfg: DavConfig, instance?: string) => {
+    let ev: CalEvent | undefined;
+    try {
+      ev = objectEvent(obj.data, metaOf(obj, cal, cfg, tzOf()), instance);
+    } catch (err) {
+      throw new ConnectorError(`the calendar object could not be read: ${(err as Error).message}`);
+    }
+    if (!ev && instance !== undefined)
+      throw new UserInputError(`no occurrence ${instance} of ${obj.url} (use the instance from list_events)`);
     if (!ev) throw new ConnectorError('the calendar object holds no event');
     return ev;
   };
@@ -202,7 +209,7 @@ function caldavTools(conn: ConnectionCtx, o: CaldavAppOptions): Tool[] {
       run: (a) =>
         store(async (s, cfg) => {
           const cal = pickCalendar(await s.calendars(), a.calendar, cfg);
-          const t = resolveNewTimes(a, isValidTimeZone(cal.timeZone) ? cal.timeZone : tzOf());
+          const t = resolveNewTimes(a, zoneOf(cal, tzOf()));
           const name = crypto.randomUUID();
           const uid = `${name}@opentruffle`;
           const ics = buildEvent({
@@ -216,21 +223,30 @@ function caldavTools(conn: ConnectionCtx, o: CaldavAppOptions): Tool[] {
             now: now(),
           });
           const created = await s.create(cal, `${name}.ics`, ics);
-          const ev = firstEvent({ url: created.url, etag: created.etag, data: ics }, cal, cfg);
+          const ev = eventOf({ url: created.url, etag: created.etag, data: ics }, cal, cfg);
           return result(`Created event ${created.url}:\n${describeEvent(ev)}`, eventData(ev));
         }),
     }),
     defineTool(conn, {
       name: 'update_event',
       description:
-        'Change an event (id from list_events): title, time (moving the start keeps the duration), location, description or guests. For recurring events the whole series changes.',
-      args: EventPatchArgs.extend({ event_id: z.string().min(1) }),
+        'Change an event (id from list_events): title, time (moving the start keeps the duration), location, description or guests. For a recurring event pass `instance` (from list_events) to change that one occurrence; without it the whole series changes, and a new start/end only changes its time of day and duration (the series keeps its dates).',
+      args: EventPatchArgs.extend({
+        event_id: z.string().min(1),
+        instance: z
+          .string()
+          .optional()
+          .describe('Occurrence of a recurring event to change alone (the instance from list_events)'),
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false },
       run: (a) =>
         store(async (s, cfg) => {
+          if (a.instance !== undefined && Number.isNaN(Date.parse(a.instance)))
+            throw new UserInputError('instance must be the ISO time from list_events');
           const { cal, obj } = await locate(s, a.event_id);
-          const cur = firstEvent(obj, cal, cfg);
-          const times = resolvePatchTimes(a, cur);
+          const cur = eventOf(obj, cal, cfg, a.instance);
+          let times = resolvePatchTimes(a, cur);
+          if (times && cur.recurring && a.instance === undefined) times = keepSeriesDate(times, cur.start);
           if (
             !times &&
             a.title === undefined &&
@@ -241,18 +257,26 @@ function caldavTools(conn: ConnectionCtx, o: CaldavAppOptions): Tool[] {
           ) {
             throw new UserInputError('nothing to change');
           }
-          const ics = patchEvent(obj.data, {
-            title: a.title,
-            times,
-            location: a.location,
-            description: a.description,
-            addAttendees: a.add_attendees?.map(bareAddress),
-            removeAttendees: a.remove_attendees?.map(bareAddress),
-            now: now(),
-          });
+          let ics: string;
+          try {
+            ics = patchEvent(obj.data, {
+              title: a.title,
+              times,
+              location: a.location,
+              description: a.description,
+              addAttendees: a.add_attendees?.map(bareAddress),
+              removeAttendees: a.remove_attendees?.map(bareAddress),
+              instance: a.instance,
+              fallbackTz: zoneOf(cal, tzOf()),
+              now: now(),
+            });
+          } catch (err) {
+            throw new UserInputError((err as Error).message);
+          }
           await s.update(obj, ics);
-          const ev = firstEvent({ ...obj, data: ics }, cal, cfg);
-          return result(`Updated event ${obj.url}:\n${describeEvent(ev)}`, eventData(ev));
+          const ev = eventOf({ ...obj, data: ics }, cal, cfg, a.instance);
+          const what = a.instance ? `the ${a.instance} occurrence of ${obj.url}` : `event ${obj.url}`;
+          return result(`Updated ${what}:\n${describeEvent(ev)}`, eventData(ev));
         }),
     }),
     defineTool(conn, {
@@ -269,12 +293,7 @@ function caldavTools(conn: ConnectionCtx, o: CaldavAppOptions): Tool[] {
               throw new UserInputError('instance must be the ISO time from list_events');
             let ics: string;
             try {
-              ics = excludeOccurrence(
-                obj.data,
-                a.instance,
-                now(),
-                isValidTimeZone(cal.timeZone) ? cal.timeZone : tzOf(),
-              );
+              ics = excludeOccurrence(obj.data, a.instance, now(), zoneOf(cal, tzOf()));
             } catch (err) {
               throw new UserInputError((err as Error).message);
             }
@@ -302,7 +321,7 @@ function caldavTools(conn: ConnectionCtx, o: CaldavAppOptions): Tool[] {
             throw new UserInputError((err as Error).message);
           }
           await s.update(obj, ics);
-          const ev = firstEvent({ ...obj, data: ics }, cal, cfg);
+          const ev = eventOf({ ...obj, data: ics }, cal, cfg);
           return result(`Responded "${a.response}" to "${ev.title}".`, eventData(ev));
         }),
     }),
@@ -400,7 +419,7 @@ async function caldavCycle(
         refreshed.add(c.url);
         markers[c.url] = `${c.ctag ?? ''}|${now}`;
       }
-      const { changes, cursor } = await reconcile({
+      const { changes, deferred, cursor } = await reconcile({
         prev,
         listed,
         refreshed,
@@ -408,6 +427,7 @@ async function caldavCycle(
         windowEnd,
         now,
         fallbackTz: tz,
+        limit: o.maxPerCycle ?? 100,
         resolveMissing: async (missing) => {
           const out = new Map<string, CalEvent | null>();
           for (const { key, snap } of missing) {
@@ -429,7 +449,9 @@ async function caldavCycle(
           return out;
         },
       });
-      progress.items = await submitChanges(sink, changes.slice(0, o.maxPerCycle ?? 100), {
+      // Calendars with held-back changes are listed again next cycle even when their CTag is unchanged.
+      for (const c of deferred) delete markers[c.event.calendarId];
+      progress.items = await submitChanges(sink, changes, {
         appId: conn.appId,
         source: source(conn),
         now,

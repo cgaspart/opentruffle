@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveNewTimes, resolvePatchTimes, resolveWindow } from '../../src/caldav/args.js';
+import { keepSeriesDate, resolveNewTimes, resolvePatchTimes, resolveWindow } from '../../src/caldav/args.js';
 import { freeSlots, mergeIntervals } from '../../src/caldav/freebusy.js';
 import { addDays, humanRange, isoLocal, parseWhen, startOfDay, tzOffsetMs, zonedToMs } from '../../src/caldav/time.js';
 
@@ -88,6 +88,35 @@ describe('event argument resolution', () => {
       '2026-12-13T00:00:00+01:00',
       true,
     ]);
+  });
+
+  it('keeps the number of days of an all-day event across a DST change', () => {
+    // 28–29 Mar 2026 in Berlin: the 29th has 23 hours.
+    const cur = { start: Date.UTC(2026, 2, 27, 23), end: Date.UTC(2026, 2, 29, 22), allDay: true, timeZone: B };
+    const t = resolvePatchTimes({ start: '2026-04-10' }, cur)!;
+    expect([isoLocal(t.start, B), isoLocal(t.end, B)]).toEqual([
+      '2026-04-10T00:00:00+02:00',
+      '2026-04-12T00:00:00+02:00',
+    ]);
+    // And from summer into winter time (24–25 Oct 2026; the 25th has 25 hours).
+    const autumn = { start: Date.UTC(2026, 9, 23, 22), end: Date.UTC(2026, 9, 25, 23), allDay: true, timeZone: B };
+    const back = resolvePatchTimes({ start: '2026-10-01' }, autumn)!;
+    expect([isoLocal(back.start, B), isoLocal(back.end, B)]).toEqual([
+      '2026-10-01T00:00:00+02:00',
+      '2026-10-03T00:00:00+02:00',
+    ]);
+  });
+
+  it('keeps the date of a recurring series and takes only time of day and duration', () => {
+    const seriesStart = Date.UTC(2026, 11, 7, 8); // Mon 7 Dec, 09:00 Berlin
+    const t = { start: Date.UTC(2026, 11, 10, 9), end: Date.UTC(2026, 11, 10, 9, 45), allDay: false, timeZone: B };
+    const k = keepSeriesDate(t, seriesStart);
+    expect([isoLocal(k.start, B), isoLocal(k.end, B)]).toEqual([
+      '2026-12-07T10:00:00+01:00',
+      '2026-12-07T10:45:00+01:00',
+    ]);
+    const same = { ...t, start: Date.UTC(2026, 11, 7, 9), end: Date.UTC(2026, 11, 7, 10) };
+    expect(keepSeriesDate(same, seriesStart)).toBe(same);
   });
 
   it('defaults windows to a week and bounds them', () => {

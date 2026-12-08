@@ -328,6 +328,32 @@ describe('IMAP background cycle', () => {
     expect(imap.closed()).toBe(1);
   });
 
+  it('does not miss mail that arrives between a catch-up and the next IDLE', async () => {
+    const { imap, app, conn } = setup({ idle: true });
+    imap.deliver('INBOX', { subject: 'first' });
+    const inner = memorySink();
+    const ac = new AbortController();
+    let raced = false;
+    // Mail lands while the first message is being handed over: after the catch-up's search, so
+    // its EXISTS fires while nobody is waiting.
+    const sink = {
+      ...inner,
+      async submit(item: Parameters<typeof inner.submit>[0]) {
+        await inner.submit(item);
+        if (!raced) {
+          raced = true;
+          imap.deliver('INBOX', { subject: 'raced' });
+        }
+      },
+    };
+    imap.events.on('waiting', () => setTimeout(() => ac.abort(), 5));
+    const r = await app.background!.cycle(conn, sink, ac.signal);
+    expect(inner.items.map((i) => /Subject: (.*)/.exec(i.content)?.[1])).toEqual(['first', 'raced']);
+    expect(r.items).toBe(2);
+    // The first wait returned at once (UIDNEXT beyond the last ingested UID); the second idled.
+    expect(imap.log.filter((l) => l.startsWith('wait'))).toEqual(['wait INBOX since 1', 'wait INBOX since 2']);
+  });
+
   it('turns login failures into auth failures', async () => {
     const conn = fakeConn({ appId: IMAP_APP_ID, secrets: SECRETS });
     const app = createImapApp({

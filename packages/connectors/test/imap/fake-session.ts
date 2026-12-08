@@ -120,8 +120,13 @@ export function fakeImap(o: { gmail?: boolean } = {}) {
         if (remove.includes('\\Flagged')) m.flagged = false;
       }
     },
-    waitForMail(path, maxMs, signal) {
+    waitForMail(path, maxMs, signal, sinceUid) {
+      log.push(`wait ${path}${sinceUid === undefined ? '' : ` since ${sinceUid}`}`);
       return new Promise((resolve) => {
+        if (sinceUid !== undefined && folder(path).uidNext - 1 > sinceUid) {
+          resolve('exists');
+          return;
+        }
         const done = (r: 'exists' | 'timeout' | 'aborted') => {
           clearTimeout(t);
           events.off('exists', onExists);

@@ -1,6 +1,7 @@
 import ICAL from 'ical.js';
 import type { CalAttendee, CalEvent, EventStatus, ResponseStatus } from './events.js';
-import { isValidTimeZone, zonedToMs } from './time.js';
+import { isValidTimeZone, wallClock, zonedToMs } from './time.js';
+import { vtimezoneText } from './vtimezone.js';
 
 // ---------------------------------------------------------------------------
 // iCalendar (RFC 5545) through ical.js 2.2.1: VEVENT → CalEvent with recurrence expansion and
@@ -111,6 +112,7 @@ function baseEvent(ev: InstanceType<typeof ICAL.Event>, meta: ObjectMeta) {
     statusRaw === 'CANCELLED' ? 'cancelled' : statusRaw === 'TENTATIVE' ? 'tentative' : 'confirmed';
   const modified = (comp.getFirstPropertyValue('last-modified') ??
     comp.getFirstPropertyValue('dtstamp')) as Time | null;
+  const created = comp.getFirstPropertyValue('created') as Time | null;
   const conf = comp.getFirstPropertyValue('conference') ?? comp.getFirstPropertyValue('url');
   return {
     title: ev.summary ?? '',
@@ -123,6 +125,9 @@ function baseEvent(ev: InstanceType<typeof ICAL.Event>, meta: ObjectMeta) {
     ...(modified && typeof modified === 'object' && 'toUnixTime' in modified
       ? { updated: modified.toUnixTime() * 1000 }
       : {}),
+    ...(created && typeof created === 'object' && 'toUnixTime' in created
+      ? { created: created.toUnixTime() * 1000 }
+      : {}),
     ...(typeof conf === 'string' && /^https?:\/\//.test(conf) ? { conferenceUrl: conf } : {}),
   };
 }
@@ -132,6 +137,102 @@ function span(start: Time, end: Time | null, fallbackTz: string) {
   let e = end ? timeToMs(end, fallbackTz) : Number.NaN;
   if (!Number.isFinite(e) || e < s) e = start.isDate ? s + 86_400_000 : s;
   return { start: s, end: e, allDay: start.isDate, timeZone: zoneName(start, fallbackTz) };
+}
+
+interface UidGroup {
+  master?: Component;
+  exceptions: Component[];
+}
+
+/** The VEVENTs of an object by UID: the series master (or single event) and overridden instances. */
+function groupByUid(cal: Component, fallbackUid: string): Map<string, UidGroup> {
+  const byUid = new Map<string, UidGroup>();
+  for (const v of cal.getAllSubcomponents('vevent')) {
+    const uid = String(v.getFirstPropertyValue('uid') ?? fallbackUid);
+    const g = byUid.get(uid) ?? { exceptions: [] };
+    if (v.hasProperty('recurrence-id')) g.exceptions.push(v);
+    else g.master = v;
+    byUid.set(uid, g);
+  }
+  return byUid;
+}
+
+function identity(meta: ObjectMeta, uid: string, multi: boolean) {
+  return {
+    keyBase: multi ? `${meta.calendarId}|${meta.url}|${uid}` : `${meta.calendarId}|${meta.url}`,
+    common: { id: meta.url, uid, calendarId: meta.calendarId, calendarName: meta.calendarName, url: meta.url },
+  };
+}
+
+const MAX_OCCURRENCES = 20_000;
+
+/**
+ * The occurrence of a series whose original start (RECURRENCE-ID) is `instanceMs`, walking the
+ * series only up to that point.
+ */
+function findOccurrence(master: InstanceType<typeof ICAL.Event>, instanceMs: number, fallbackTz: string) {
+  const it = master.iterator();
+  for (let i = 0, next = it.next(); next && i < MAX_OCCURRENCES; i++, next = it.next()) {
+    const t = timeToMs(next, fallbackTz);
+    if (t === instanceMs) return next.clone();
+    if (t > instanceMs) break;
+  }
+  return undefined;
+}
+
+/**
+ * One event of a calendar object without expanding its series: the series master itself (its own
+ * DTSTART/DTEND, `recurring` when it has a rule), or with `instance` (an ISO RECURRENCE-ID from
+ * `eventsOfObject`) that single occurrence, overrides applied.
+ */
+export function objectEvent(data: string, meta: ObjectMeta, instance?: string): CalEvent | undefined {
+  const byUid = groupByUid(parseCalendar(data), meta.url);
+  const multi = byUid.size > 1;
+  const want = instance === undefined ? undefined : Date.parse(instance);
+  for (const [uid, g] of byUid) {
+    const { keyBase, common } = identity(meta, uid, multi);
+    if (want === undefined) {
+      const comp = g.master ?? g.exceptions[0];
+      if (!comp) continue;
+      const ev = new ICAL.Event(comp);
+      return {
+        ...common,
+        ...baseEvent(ev, meta),
+        ...span(ev.startDate, ev.endDate, meta.fallbackTz),
+        recurring: ev.isRecurring() || ev.isRecurrenceException(),
+        key: keyBase,
+      };
+    }
+    if (Number.isNaN(want)) return undefined;
+    const iso = new Date(want).toISOString();
+    for (const x of g.exceptions) {
+      const ev = new ICAL.Event(x);
+      if (timeToMs(ev.recurrenceId, meta.fallbackTz) !== want) continue;
+      return {
+        ...common,
+        ...baseEvent(ev, meta),
+        ...span(ev.startDate, ev.endDate, meta.fallbackTz),
+        recurring: true,
+        key: `${keyBase}|${iso}`,
+        instance: iso,
+      };
+    }
+    if (!g.master) continue;
+    const master = new ICAL.Event(g.master);
+    if (!master.isRecurring()) continue;
+    const hit = findOccurrence(master, want, meta.fallbackTz);
+    if (!hit) continue;
+    const d = master.getOccurrenceDetails(hit);
+    return {
+      ...common,
+      ...baseEvent(d.item, meta),
+      ...span(d.startDate, d.endDate, meta.fallbackTz),
+      recurring: true,
+      key: `${keyBase}|${iso}`,
+      instance: iso,
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -145,21 +246,11 @@ export function eventsOfObject(
   to: number,
   o: { maxOccurrences?: number } = {},
 ): CalEvent[] {
-  const comp = parseCalendar(data);
-  const vevents = comp.getAllSubcomponents('vevent');
-  const byUid = new Map<string, { master?: Component; exceptions: Component[] }>();
-  for (const v of vevents) {
-    const uid = String(v.getFirstPropertyValue('uid') ?? meta.url);
-    const g = byUid.get(uid) ?? { exceptions: [] };
-    if (v.hasProperty('recurrence-id')) g.exceptions.push(v);
-    else g.master = v;
-    byUid.set(uid, g);
-  }
+  const byUid = groupByUid(parseCalendar(data), meta.url);
   const multi = byUid.size > 1;
   const out: CalEvent[] = [];
   for (const [uid, g] of byUid) {
-    const keyBase = multi ? `${meta.calendarId}|${meta.url}|${uid}` : `${meta.calendarId}|${meta.url}`;
-    const common = { id: meta.url, uid, calendarId: meta.calendarId, calendarName: meta.calendarName, url: meta.url };
+    const { keyBase, common } = identity(meta, uid, multi);
     const push = (
       ev: Omit<CalEvent, 'key' | 'id' | 'uid' | 'calendarId' | 'calendarName' | 'url'>,
       instance?: string,
@@ -177,7 +268,7 @@ export function eventsOfObject(
       for (const x of g.exceptions) master.relateException(x);
       if (master.isRecurring()) {
         const it = master.iterator();
-        const max = o.maxOccurrences ?? 20_000;
+        const max = o.maxOccurrences ?? MAX_OCCURRENCES;
         for (let i = 0, next = it.next(); next && i < max; i++, next = it.next()) {
           const d = master.getOccurrenceDetails(next);
           const t = span(d.startDate, d.endDate, meta.fallbackTz);
@@ -220,23 +311,60 @@ export interface NewEvent {
   now: number;
 }
 
-function icalTime(ms: number, allDay: boolean, tz: string): Time {
+const isUtcZone = (tz: string) => tz === 'UTC' || tz === 'Etc/UTC' || tz === 'Etc/GMT' || tz === 'GMT';
+
+/**
+ * A DTSTART/DTEND property for `ms`: a DATE for all-day events (the local day in `tz`), a UTC
+ * DATE-TIME for UTC, otherwise the wall-clock time in `tz` with `TZID=<tz>` (RFC 5545 §3.3.5
+ * form 3), so recurring series keep their local time across daylight-saving changes.
+ */
+function timeProperty(name: string, ms: number, allDay: boolean, tz: string) {
+  const p = new ICAL.Property(name);
   if (allDay) {
-    const d = new Intl.DateTimeFormat('en-CA', {
-      timeZone: tz,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date(ms));
-    return ICAL.Time.fromDateString(d);
+    const w = wallClock(ms, tz);
+    p.setValue(ICAL.Time.fromData({ year: w.year, month: w.month, day: w.day, isDate: true }));
+    return p;
   }
-  return ICAL.Time.fromJSDate(new Date(ms), true);
+  if (isUtcZone(tz)) {
+    p.setValue(ICAL.Time.fromJSDate(new Date(ms), true));
+    return p;
+  }
+  const w = wallClock(ms, tz);
+  p.setValue(
+    ICAL.Time.fromData({
+      year: w.year,
+      month: w.month,
+      day: w.day,
+      hour: w.hour,
+      minute: w.minute,
+      second: w.second,
+      isDate: false,
+    }),
+  );
+  p.setParameter('tzid', tz);
+  return p;
 }
 
-function setTimes(v: Component, start: number, end: number, allDay: boolean, tz: string) {
+/** Add a VTIMEZONE for `tz` unless the calendar already defines one. */
+function ensureTimezone(cal: Component, tz: string, fromMs: number) {
+  if (isUtcZone(tz)) return;
+  const have = cal.getAllSubcomponents('vtimezone').some((z) => String(z.getFirstPropertyValue('tzid')) === tz);
+  if (have) return;
+  const text = vtimezoneText(tz, fromMs);
+  if (text)
+    cal.addSubcomponent(
+      new ICAL.Component(ICAL.parse(`BEGIN:VCALENDAR\r\n${text}END:VCALENDAR`)).getFirstSubcomponent('vtimezone')!,
+    );
+}
+
+/** Replace DTSTART/DTEND (dropping DURATION and any stale TZID/VALUE parameters). */
+function setTimes(cal: Component, v: Component, start: number, end: number, allDay: boolean, tz: string) {
+  v.removeAllProperties('dtstart');
+  v.removeAllProperties('dtend');
   v.removeAllProperties('duration');
-  v.updatePropertyWithValue('dtstart', icalTime(start, allDay, tz));
-  v.updatePropertyWithValue('dtend', icalTime(end, allDay, tz));
+  v.addProperty(timeProperty('dtstart', start, allDay, tz));
+  v.addProperty(timeProperty('dtend', end, allDay, tz));
+  if (!allDay) ensureTimezone(cal, tz, start);
 }
 
 function addAttendee(v: Component, email: string) {
@@ -250,7 +378,7 @@ function addAttendee(v: Component, email: string) {
 
 const stamp = (ms: number) => ICAL.Time.fromJSDate(new Date(ms), true);
 
-/** A VCALENDAR with one VEVENT (times in UTC, all-day events as dates). */
+/** A VCALENDAR with one VEVENT (times in the event's zone with a VTIMEZONE, all-day events as dates). */
 export function buildEvent(e: NewEvent): string {
   const cal = new ICAL.Component(['vcalendar', [], []]);
   cal.updatePropertyWithValue('prodid', '-//opentruffle//connectors//EN');
@@ -262,7 +390,7 @@ export function buildEvent(e: NewEvent): string {
   v.updatePropertyWithValue('created', stamp(e.now));
   v.updatePropertyWithValue('last-modified', stamp(e.now));
   v.updatePropertyWithValue('summary', e.title);
-  setTimes(v, e.start, e.end, e.allDay, e.timeZone);
+  setTimes(cal, v, e.start, e.end, e.allDay, e.timeZone);
   if (e.location) v.updatePropertyWithValue('location', e.location);
   if (e.description) v.updatePropertyWithValue('description', e.description);
   v.updatePropertyWithValue('sequence', 0);
@@ -283,15 +411,75 @@ export interface EventPatch {
   removeAttendees?: string[] | undefined;
   /** Set the PARTSTAT of these attendee addresses (RSVP). */
   respond?: { emails: readonly string[]; status: ResponseStatus } | undefined;
+  /**
+   * Change only this occurrence of a recurring series (ISO RECURRENCE-ID from `eventsOfObject`):
+   * the patch goes to its override VEVENT, which is created from the master when missing.
+   */
+  instance?: string | undefined;
+  /** Zone for floating times when matching `instance` (default UTC). */
+  fallbackTz?: string | undefined;
   now: number;
 }
 
-/** Apply a patch to the series master (or the only VEVENT) of an object. */
+/** Properties of a series master that an overridden instance does not carry over. */
+const SERIES_ONLY = new Set(['rrule', 'rdate', 'exdate', 'exrule', 'dtstart', 'dtend', 'recurrence-id']);
+
+const cloneProperty = (p: InstanceType<typeof ICAL.Property>) =>
+  new ICAL.Property(JSON.parse(JSON.stringify(p.toJSON())) as unknown[]);
+
+/**
+ * The override VEVENT (RECURRENCE-ID) of one occurrence of the series `masterComp`, creating it
+ * from the master's properties and the occurrence's own times when the object has none yet.
+ */
+function overrideFor(cal: Component, masterComp: Component, instanceMs: number, fallbackTz: string): Component {
+  for (const x of cal.getAllSubcomponents('vevent')) {
+    const rid = x.getFirstPropertyValue('recurrence-id') as Time | null;
+    if (rid && timeToMs(rid, fallbackTz) === instanceMs) return x;
+  }
+  const master = new ICAL.Event(masterComp);
+  const hit = master.isRecurring() ? findOccurrence(master, instanceMs, fallbackTz) : undefined;
+  if (!hit) throw new Error('no such occurrence');
+  const d = master.getOccurrenceDetails(hit);
+  const o = new ICAL.Component('vevent');
+  for (const p of masterComp.getAllProperties()) if (!SERIES_ONLY.has(p.name)) o.addProperty(cloneProperty(p));
+  // RECURRENCE-ID, DTSTART and DTEND take the master DTSTART's form (its TZID, or UTC/floating):
+  // ical.js computes the occurrence's end in the start's zone.
+  const tzid = masterComp.getFirstProperty('dtstart')?.getParameter('tzid');
+  const timed = (name: string, value: Time) => {
+    const prop = new ICAL.Property(name);
+    prop.setValue(value);
+    if (tzid && !value.isDate) prop.setParameter('tzid', String(tzid));
+    return prop;
+  };
+  o.addProperty(timed('recurrence-id', hit));
+  o.addProperty(timed('dtstart', d.startDate));
+  if (masterComp.hasProperty('dtend') || !masterComp.hasProperty('duration')) o.addProperty(timed('dtend', d.endDate));
+  cal.addSubcomponent(o);
+  return o;
+}
+
+/** Apply a patch to the series master (or the only VEVENT) of an object, or to one occurrence. */
 export function patchEvent(data: string, p: EventPatch): string {
   const cal = parseCalendar(data);
   const vevents = cal.getAllSubcomponents('vevent');
-  const v = vevents.find((x) => !x.hasProperty('recurrence-id')) ?? vevents[0];
-  if (!v) throw new Error('the calendar object has no event');
+  const master = vevents.find((x) => !x.hasProperty('recurrence-id')) ?? vevents[0];
+  if (!master) throw new Error('the calendar object has no event');
+  let v = master;
+  if (p.instance !== undefined) {
+    const ms = Date.parse(p.instance);
+    if (Number.isNaN(ms)) throw new Error('instance must be the ISO time from list_events');
+    if (master.hasProperty('recurrence-id')) {
+      // Only overridden instances are stored here: patch the matching one.
+      const hit = vevents.find((x) => {
+        const rid = x.getFirstPropertyValue('recurrence-id') as Time | null;
+        return rid && timeToMs(rid, p.fallbackTz ?? 'UTC') === ms;
+      });
+      if (!hit) throw new Error('no such occurrence');
+      v = hit;
+    } else {
+      v = overrideFor(cal, master, ms, p.fallbackTz ?? 'UTC');
+    }
+  }
   if (p.title !== undefined) v.updatePropertyWithValue('summary', p.title);
   const text = (name: string, val: string | undefined) => {
     if (val === undefined) return;
@@ -300,7 +488,7 @@ export function patchEvent(data: string, p: EventPatch): string {
   };
   text('location', p.location);
   text('description', p.description);
-  if (p.times) setTimes(v, p.times.start, p.times.end, p.times.allDay, p.times.timeZone);
+  if (p.times) setTimes(cal, v, p.times.start, p.times.end, p.times.allDay, p.times.timeZone);
   if (p.removeAttendees?.length) {
     const drop = new Set(p.removeAttendees.map((x) => x.toLowerCase()));
     for (const a of v.getAllProperties('attendee'))
@@ -313,7 +501,7 @@ export function patchEvent(data: string, p: EventPatch): string {
   if (p.respond) {
     const mine = new Set(p.respond.emails.map((x) => x.toLowerCase()));
     let found = false;
-    for (const x of vevents) {
+    for (const x of cal.getAllSubcomponents('vevent')) {
       for (const a of x.getAllProperties('attendee')) {
         if (!mine.has(mailto(a.getFirstValue()).toLowerCase())) continue;
         a.setParameter('partstat', TO_PARTSTAT[p.respond.status]);
@@ -341,17 +529,7 @@ export function excludeOccurrence(data: string, instanceIso: string, now: number
     const rid = x.getFirstPropertyValue('recurrence-id') as Time | null;
     if (rid && timeToMs(rid, fallbackTz) === ms) cal.removeSubcomponent(x);
   }
-  const master = new ICAL.Event(masterComp);
-  const it = master.iterator();
-  let hit: Time | undefined;
-  for (let i = 0, next = it.next(); next && i < 20_000; i++, next = it.next()) {
-    const t = timeToMs(next, fallbackTz);
-    if (t === ms) {
-      hit = next.clone();
-      break;
-    }
-    if (t > ms) break;
-  }
+  const hit = findOccurrence(new ICAL.Event(masterComp), ms, fallbackTz);
   if (!hit) throw new Error('no such occurrence');
   const prop = masterComp.addPropertyWithValue('exdate', hit);
   const tzid = masterComp.getFirstProperty('dtstart')?.getParameter('tzid');
