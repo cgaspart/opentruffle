@@ -1,0 +1,163 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { isLanHost, normalizeBoxUrl } from '../src/commands/auth.js';
+import { EXIT } from '../src/exit.js';
+import { type FakeCore, ot, startFakeCore, type TestEnv, testEnv } from './helpers.js';
+
+let core: FakeCore | undefined;
+let t: TestEnv | undefined;
+afterEach(async () => {
+  await core?.close();
+  t?.cleanup();
+  core = undefined;
+  t = undefined;
+});
+
+const key = (id: string, k: string) => ({
+  id,
+  label: 'ot CLI (testhost)',
+  scopes: ['api', 'admin', 'infer', 'mcp'],
+  prefix: k.slice(0, 8),
+  created_at: 1,
+  last_used_at: null,
+  revoked_at: null,
+  key: k,
+});
+
+async function box() {
+  let minted = 0;
+  core = await startFakeCore({
+    apiKey: 'otk_minted_1',
+    handlers: {
+      'GET /auth/status': (r) => ({
+        json: {
+          setup_complete: true,
+          authenticated: r.headers.authorization === 'Bearer otk_minted_1',
+          device_id: null,
+        },
+      }),
+      'POST /auth/login': (r) =>
+        (r.body as { passphrase: string }).passphrase === 'correct horse'
+          ? {
+              json: { session: { device_id: 'dev-1', expires_at: 2_000_000_000_000 } },
+              headers: { 'set-cookie': 'ot_session=abc; HttpOnly; Path=/' },
+            }
+          : { status: 401, json: { error: { code: 'bad_passphrase', message: 'wrong passphrase' } } },
+      'POST /api-keys': () => ({ status: 201, json: key(`key-${++minted}`, 'otk_minted_1') }),
+      'POST /auth/logout': () => ({ json: { ok: true } }),
+      'DELETE /api-keys/:id': () => ({ json: { ok: true } }),
+    },
+  });
+  return core;
+}
+
+describe('normalizeBoxUrl', () => {
+  it('maps hosts to the LAN port and loopback to core', () => {
+    expect(normalizeBoxUrl('opentruffle.local')).toBe('https://opentruffle.local:7443');
+    expect(normalizeBoxUrl('box.tail1234.ts.net:443')).toBe('https://box.tail1234.ts.net:443');
+    expect(normalizeBoxUrl('localhost')).toBe('http://localhost:7300');
+    expect(normalizeBoxUrl('192.168.1.5:7300')).toBe('http://192.168.1.5:7300');
+    expect(normalizeBoxUrl('https://x.example/')).toBe('https://x.example');
+    expect(normalizeBoxUrl('unix:/run/ot.sock')).toBe('unix:/run/ot.sock');
+    expect(() => normalizeBoxUrl('ftp://x')).toThrow(/scheme/);
+  });
+
+  it('only auto-trusts the local CA for LAN hosts', () => {
+    for (const h of [
+      'opentruffle.local',
+      'localhost',
+      '127.0.0.1',
+      '10.0.0.4',
+      '172.20.1.1',
+      '192.168.1.5',
+      '100.101.1.2',
+      '[::1]',
+      'fd12::1',
+    ]) {
+      expect(isLanHost(h), h).toBe(true);
+    }
+    for (const h of ['box.tail1234.ts.net', 'example.com', '8.8.8.8', '172.32.0.1', '2001:db8::1']) {
+      expect(isLanHost(h), h).toBe(false);
+    }
+  });
+});
+
+describe('ot login / whoami / logout', () => {
+  it('signs in, mints a key, stores it 0600 and signs the session out', async () => {
+    const core = await box();
+    t = testEnv({ env: { OT_URL: core.url }, answers: ['correct horse'] });
+    const r = await ot(t, 'login', '--json');
+    expect(r.code).toBe(0);
+    expect(r.json()).toMatchObject({ ok: true, url: core.url, key_id: 'key-1' });
+    const file = join(t.dir, 'cli.json');
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({
+      url: core.url,
+      api_key: 'otk_minted_1',
+      key_id: 'key-1',
+    });
+    expect(core.callsTo('POST /api-keys')[0]!.body).toEqual({
+      label: 'ot CLI (testhost)',
+      scopes: ['api', 'admin', 'infer', 'mcp'],
+    });
+    expect(core.callsTo('POST /api-keys')[0]!.headers.cookie).toBe('ot_session=abc');
+    expect(core.callsTo('POST /auth/logout')).toHaveLength(1);
+    expect(core.callsTo('POST /auth/login')[0]!.body).toMatchObject({ device_name: 'ot CLI on testhost' });
+
+    // The stored key is used from now on, without OT_URL.
+    const env2 = { ...t.deps.env };
+    delete env2.OT_URL;
+    t.deps.env = env2;
+    const w = await ot(t, 'whoami', '--json');
+    expect(w.code).toBe(0);
+    expect(w.json()).toMatchObject({ url: core.url, authenticated: true, key_id: 'key-1' });
+
+    const out = await ot(t, 'logout', '--json');
+    expect(out.json()).toMatchObject({ ok: true, revoked: true });
+    expect(core.callsTo('DELETE /api-keys/:id')[0]!.params.id).toBe('key-1');
+    expect(existsSync(file)).toBe(false);
+    expect((await ot(t, 'whoami')).code).toBe(EXIT.auth);
+  });
+
+  it('exits 3 on a wrong passphrase and 2 without a terminal', async () => {
+    const core = await box();
+    t = testEnv({ env: { OT_URL: core.url }, answers: ['wrong'] });
+    const r = await ot(t, 'login');
+    expect(r.code).toBe(EXIT.auth);
+    expect(r.err).toMatch(/wrong passphrase/);
+    const t2 = testEnv({ env: { OT_URL: core.url } });
+    expect((await ot(t2, 'login')).code).toBe(EXIT.usage);
+    t2.cleanup();
+  });
+
+  it('accepts an existing key on stdin', async () => {
+    const core = await box();
+    t = testEnv({ stdin: 'otk_minted_1\n' });
+    const r = await ot(t, 'login', core.url, '--api-key-stdin');
+    expect(r.code).toBe(0);
+    expect(JSON.parse(readFileSync(join(t.dir, 'cli.json'), 'utf8'))).toMatchObject({ api_key: 'otk_minted_1' });
+    expect(core.callsTo('POST /auth/login')).toHaveLength(0);
+
+    const bad = testEnv({ stdin: 'nope' });
+    expect((await ot(bad, 'login', core.url, '--api-key-stdin')).code).toBe(EXIT.auth);
+    bad.cleanup();
+  });
+
+  it('never sends a stored key to another host', async () => {
+    const core = await box();
+    t = testEnv({ stdin: 'otk_minted_1' });
+    await ot(t, 'login', core.url, '--api-key-stdin');
+    const other = await startFakeCore({ handlers: {} });
+    const r = await ot(t, 'convo', '--url', other.url, 'hello');
+    expect(r.code).toBe(EXIT.auth);
+    expect(other.calls).toHaveLength(0);
+    await other.close();
+  });
+
+  it('connect probes the box first and reports an unreachable one as 75', async () => {
+    t = testEnv({ answers: ['x'] });
+    const r = await ot(t, 'connect', '127.0.0.1:1', '--json');
+    expect(r.code).toBe(EXIT.tempfail);
+  });
+});

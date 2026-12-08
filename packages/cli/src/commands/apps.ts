@@ -1,0 +1,451 @@
+import { resolve } from 'node:path';
+import type { PermissionLevel, ScheduleSpec } from '@opentruffle/shared';
+import { type Args, bool, type Command, intOption, list, requirePositional, str } from '../command.js';
+import type { Ctx } from '../context.js';
+import { CliError, EXIT, UsageError } from '../exit.js';
+import { table, truncate } from '../output.js';
+import { checkAppDir, findTemplate, installRequestFor, planSteps, scaffoldApp } from './apps-local.js';
+import { driveSession, parseAnswers, parseFileAnswers, reportSession, type SessionInputs } from './install-session.js';
+
+const ANSWER_OPTIONS = {
+  answer: { type: 'string', multiple: true, value: '<id=value>', description: 'answer an install step field' },
+  'answers-file': { type: 'string', value: '<file.json>', description: 'answers as a JSON object {id: value}' },
+  file: { type: 'string', multiple: true, value: '<step=path>', description: 'file for a `files` install step' },
+  'sign-in-timeout': {
+    type: 'string',
+    value: '<seconds>',
+    description: 'wait this long for OAuth/device/browser sign-ins (default 600)',
+  },
+} as const satisfies Command['options'];
+
+function sessionInputs(ctx: Ctx, a: Args): SessionInputs {
+  return {
+    answers: parseAnswers(ctx, list(a, 'answer'), str(a, 'answers-file')),
+    files: parseFileAnswers(list(a, 'file')),
+    signInTimeoutMs: (intOption(a, 'sign-in-timeout', { min: 1 }) ?? 600) * 1000,
+    pollMs: 2000,
+  };
+}
+
+/** Whether core runs on this machine (a local path is only meaningful to a local core). */
+function coreIsLocal(baseUrl: string): boolean {
+  if (baseUrl.startsWith('unix:')) return true;
+  try {
+    const h = new URL(baseUrl).hostname.replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h === '::1' || /^127\./.test(h);
+  } catch {
+    return false;
+  }
+}
+
+async function runValidate(ctx: Ctx, a: Args): Promise<number> {
+  const dir = resolve(ctx.deps.cwd, a.positionals[0] ?? '.');
+  const check = await checkAppDir(dir);
+  const ok = check.problems.length === 0;
+  if (ctx.json) {
+    ctx.printJson({
+      ok,
+      dir,
+      manifest_file: check.manifestFile,
+      manifest: check.manifest,
+      problems: check.problems,
+      warnings: check.warnings,
+    });
+  } else {
+    if (check.manifest) ctx.out(`${check.manifest.name} (${check.manifest.bundle_id} ${check.manifest.version})`);
+    for (const p of check.problems) ctx.out(`  ✗ ${p}`);
+    for (const w of check.warnings) ctx.out(`  ! ${w}`);
+    ctx.out(ok ? 'manifest is valid' : `${check.problems.length} problem(s)`);
+  }
+  return ok ? EXIT.ok : EXIT.error;
+}
+
+async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
+  const source = a.positionals[0] ?? '.';
+  const label = str(a, 'label');
+  const { request, localDir } = await installRequestFor(source, {
+    cwd: ctx.deps.cwd,
+    ...(str(a, 'kind') ? { kind: str(a, 'kind')! } : {}),
+    ...(label ? { label } : {}),
+  });
+  const inputs = sessionInputs(ctx, a);
+  const problems: string[] = [];
+  const warnings: string[] = [];
+  let check: Awaited<ReturnType<typeof checkAppDir>> | null = null;
+  if (localDir) {
+    check = await checkAppDir(localDir);
+    problems.push(...check.problems);
+    warnings.push(...check.warnings);
+    // The API has no route to upload an app bundle (contract gap: e.g. `POST /apps/install` with a
+    // tarball), so core would read `localDir` from its own disk: wrong or missing on a remote box.
+    if (!coreIsLocal(ctx.baseUrl())) {
+      problems.push(
+        `core at ${ctx.baseUrl()} is not on this machine and cannot read ${localDir}: run the deploy on the box itself (core at http://127.0.0.1:7300), or push the app to git / an OCI registry and deploy that URL`,
+      );
+    }
+  }
+  const steps = check?.manifest
+    ? planSteps(check.manifest.install_steps, inputs.answers, inputs.files, {
+        interactive: ctx.interactive && !bool(a, 'dry-run'),
+        cwd: ctx.deps.cwd,
+      })
+    : [];
+  for (const s of steps) if (s.problem) problems.push(`install step ${s.id}: ${s.problem}`);
+
+  if (bool(a, 'dry-run')) {
+    const m = check?.manifest;
+    const plan = {
+      dry_run: true,
+      ok: problems.length === 0,
+      request,
+      manifest: m
+        ? {
+            bundle_id: m.bundle_id,
+            name: m.name,
+            version: m.version,
+            description: m.description,
+            image: m.image ?? null,
+            build: m.build ?? null,
+            foreground: m.foreground ?? null,
+            foreground_command: check?.foregroundCommand ?? null,
+            background: m.background ?? null,
+            remote_mcp: m.remote_mcp ?? null,
+            permissions_default: m.permissions_default,
+            requires_internet: m.requires_internet,
+            network_egress: m.network?.egress ?? [],
+          }
+        : null,
+      steps,
+      problems,
+      warnings,
+    };
+    if (ctx.json) ctx.printJson(plan);
+    else {
+      ctx.out(`Dry run: would POST /api/apps/install ${JSON.stringify(request)} to ${ctx.baseUrl()}`);
+      if (m) {
+        ctx.out(`  app        ${m.name} (${m.bundle_id} ${m.version})`);
+        const runs = [
+          m.image ? `image ${m.image}` : m.build ? `build ${m.build.containerfile}` : null,
+          m.foreground ? `tools over MCP :${m.foreground.mcp.port}${m.foreground.mcp.path}` : null,
+          m.background ? `background cycle (${describeSchedule(m.background.default_schedule)})` : null,
+          m.remote_mcp ? `remote MCP ${m.remote_mcp.url}` : null,
+        ].filter(Boolean);
+        ctx.out(`  runs       ${runs.join('; ') || '-'}`);
+        ctx.out(`  permission ${m.permissions_default}${m.requires_internet ? '' : ', works offline'}`);
+        if (steps.length) {
+          ctx.out('  install steps:');
+          for (const s of steps)
+            ctx.out(
+              `    ${s.id.padEnd(16)} ${s.type.padEnd(13)} ${s.readiness.padEnd(8)} ${s.label}${s.problem ? `  ✗ ${s.problem}` : ''}`,
+            );
+        }
+      } else if (!localDir) {
+        ctx.out('  the manifest is fetched by core from the source; nothing to check locally');
+      }
+      for (const p of problems) ctx.out(`  ✗ ${p}`);
+      for (const w of warnings) ctx.out(`  ! ${w}`);
+      ctx.out(
+        problems.length
+          ? `${problems.length} problem(s); nothing was deployed`
+          : 'ready to deploy (nothing was changed)',
+      );
+    }
+    return problems.length ? EXIT.error : EXIT.ok;
+  }
+
+  if (problems.length) {
+    for (const p of problems) ctx.err(`✗ ${p}`);
+    throw new CliError(`not deploying: ${problems.length} problem(s) (see \`ot apps validate\`)`);
+  }
+  for (const w of warnings) ctx.err(`! ${w}`);
+  const client = ctx.client();
+  const session = await client.call('POST /apps/install', { body: request });
+  if (!ctx.json) ctx.err(`installing ${session.app_id} (session ${session.id})…`);
+  const done = await driveSession(ctx, client, session, inputs);
+  return reportSession(ctx, done, 'installed');
+}
+
+function describeSchedule(s: ScheduleSpec): string {
+  switch (s.kind) {
+    case 'interval':
+      return `every ${s.every}`;
+    case 'always':
+      return 'always running';
+    case 'times':
+      return `at ${s.run_times.join(', ')}`;
+    case 'once':
+      return `once at ${new Date(s.at).toISOString()}`;
+    case 'cron':
+      return `cron ${s.expr}`;
+  }
+}
+
+export const appsCommand: Command = {
+  name: 'apps',
+  summary: 'build, validate, deploy and manage apps',
+  subcommands: [
+    {
+      name: 'list',
+      summary: 'installed apps',
+      maxPositionals: 0,
+      async run(ctx) {
+        const { apps } = await ctx.client().call('GET /apps');
+        if (ctx.json) ctx.printJson({ apps });
+        else
+          ctx.out(
+            table(
+              apps.map((x) => [
+                x.id,
+                x.name,
+                x.version,
+                x.source,
+                x.enabled ? 'enabled' : 'disabled',
+                x.connection_count ?? '',
+              ]),
+              ['ID', 'NAME', 'VERSION', 'SOURCE', 'STATE', 'CONNECTIONS'],
+            ),
+          );
+        return EXIT.ok;
+      },
+    },
+    {
+      name: 'catalog',
+      summary: 'search the app catalog',
+      usage: '[<query...>]',
+      async run(ctx, a) {
+        const q = a.positionals.join(' ').trim();
+        const { apps } = await ctx.client().call('GET /apps/catalog', { query: q ? { q } : {} });
+        if (ctx.json) ctx.printJson({ apps });
+        else
+          ctx.out(
+            table(
+              apps.map((x) => [
+                x.bundle_id,
+                x.name,
+                x.version,
+                x.installed ? 'installed' : '',
+                truncate(x.description, 60),
+              ]),
+              ['BUNDLE ID', 'NAME', 'VERSION', '', 'DESCRIPTION'],
+            ),
+          );
+        return EXIT.ok;
+      },
+    },
+    {
+      name: 'create',
+      summary: 'scaffold a new app from the Python template',
+      usage: '<dir>',
+      maxPositionals: 1,
+      options: {
+        name: { type: 'string', value: '<name>', description: 'display name (default: from the directory)' },
+        'bundle-id': { type: 'string', value: '<id>', description: 'reverse-DNS bundle id (default dev.local.<slug>)' },
+        description: { type: 'string', value: '<text>', description: 'one-line description' },
+        template: { type: 'string', value: '<dir>', description: 'template directory (default templates/app-python)' },
+      },
+      async run(ctx, a) {
+        const target = resolve(ctx.deps.cwd, requirePositional(a, 0, 'target directory'));
+        const res = scaffoldApp({
+          target,
+          template: findTemplate(ctx.env, str(a, 'template') ? resolve(ctx.deps.cwd, str(a, 'template')!) : undefined),
+          ...(str(a, 'name') ? { name: str(a, 'name')! } : {}),
+          ...(str(a, 'bundle-id') ? { bundleId: str(a, 'bundle-id')! } : {}),
+          ...(str(a, 'description') ? { description: str(a, 'description')! } : {}),
+        });
+        const check = await checkAppDir(target);
+        if (check.problems.length) throw new CliError(`the scaffold does not validate: ${check.problems.join('; ')}`);
+        if (ctx.json) ctx.printJson({ ok: true, ...res });
+        else {
+          ctx.out(`created ${res.name} (${res.bundleId}) in ${res.dir}`);
+          ctx.out('next: edit opentruffle.app.yaml and the tools, then');
+          ctx.out(`  ot apps validate ${a.positionals[0]}`);
+          ctx.out(`  ot apps deploy ${a.positionals[0]} --dry-run`);
+        }
+        return EXIT.ok;
+      },
+    },
+    {
+      name: 'validate',
+      summary: "check an app directory's manifest and files",
+      usage: '[<dir>]',
+      maxPositionals: 1,
+      run: runValidate,
+    },
+    {
+      name: 'deploy',
+      summary: 'install an app (local dir, git URL, OCI image, remote MCP URL or catalog id)',
+      usage: '[<source>]',
+      maxPositionals: 1,
+      description: `The source defaults to the current directory. A local directory is validated first and
+sent as an absolute path, which core reads from its own disk, so it is refused unless core
+runs on this machine (loopback URL or unix socket): run it on the box, or deploy a git / OCI source.
+--dry-run validates and prints the plan (request, manifest, install steps and which answers
+are still missing) without contacting core; it exits 1 when deploying would fail.
+
+Examples:
+  ot apps deploy ./my-app --dry-run --json
+  ot apps deploy ./my-app --answer name=Ada
+  ot apps deploy https://github.com/me/whoop-app.git --label personal`,
+      options: {
+        'dry-run': { type: 'boolean', short: 'n', description: 'validate and show the plan; change nothing' },
+        kind: {
+          type: 'string',
+          value: '<kind>',
+          description: 'catalog, git, oci, remote_mcp or local (default: detected)',
+        },
+        label: { type: 'string', value: '<label>', description: 'label of the first connection' },
+        ...ANSWER_OPTIONS,
+      },
+      run: runDeploy,
+    },
+    {
+      name: 'remove',
+      summary: 'uninstall an app',
+      usage: '<app-id>',
+      maxPositionals: 1,
+      options: {
+        'purge-data': { type: 'boolean', description: "also delete the data the app's connections brought in" },
+        yes: { type: 'boolean', short: 'y', description: 'do not ask for confirmation' },
+      },
+      async run(ctx, a) {
+        const id = requirePositional(a, 0, 'app id');
+        if (!bool(a, 'yes')) {
+          const answer = await ctx.io.prompt(
+            `Uninstall ${id}${bool(a, 'purge-data') ? ' and delete its data' : ''}? [y/N] `,
+          );
+          if (answer === null) throw new UsageError('confirm with --yes');
+          if (!/^y(es)?$/i.test(answer.trim())) return EXIT.error;
+        }
+        await ctx.client().call('DELETE /apps/:id', { params: { id }, query: { purge_data: bool(a, 'purge-data') } });
+        if (ctx.json) ctx.printJson({ ok: true });
+        else ctx.out(`removed ${id}`);
+        return EXIT.ok;
+      },
+    },
+  ],
+};
+
+const PERMISSIONS: readonly PermissionLevel[] = ['default', 'read_only', 'read_write', 'auto_review'];
+
+export const connectionsCommand: Command = {
+  name: 'connections',
+  summary: "manage apps' connections (accounts)",
+  subcommands: [
+    {
+      name: 'list',
+      summary: 'connections of every app, or of one',
+      usage: '[<app-id>]',
+      maxPositionals: 1,
+      async run(ctx, a) {
+        const client = ctx.client();
+        const ids = a.positionals[0] ? [a.positionals[0]] : (await client.call('GET /apps')).apps.map((x) => x.id);
+        const connections = [];
+        for (const id of ids)
+          connections.push(...(await client.call('GET /apps/:id/connections', { params: { id } })).connections);
+        if (ctx.json) ctx.printJson({ connections });
+        else
+          ctx.out(
+            table(
+              connections.map((c) => [c.id, c.app_id, c.label, c.account_hint, c.permission, c.status]),
+              ['ID', 'APP', 'LABEL', 'ACCOUNT', 'PERMISSION', 'STATUS'],
+            ),
+          );
+        return EXIT.ok;
+      },
+    },
+    {
+      name: 'add',
+      summary: 'add a connection (another account) to an installed app',
+      usage: '<app-id>',
+      maxPositionals: 1,
+      options: { label: { type: 'string', value: '<label>', description: 'connection label' }, ...ANSWER_OPTIONS },
+      async run(ctx, a) {
+        const id = requirePositional(a, 0, 'app id');
+        const client = ctx.client();
+        const label = str(a, 'label');
+        const session = await client.call('POST /apps/:id/connections', {
+          params: { id },
+          body: label ? { label } : {},
+        });
+        return reportSession(ctx, await driveSession(ctx, client, session, sessionInputs(ctx, a)), 'connected');
+      },
+    },
+    {
+      name: 'set',
+      summary: "change a connection's label, permission or review notes",
+      usage: '<connection-id>',
+      maxPositionals: 1,
+      options: {
+        label: { type: 'string', value: '<label>', description: 'new label' },
+        permission: { type: 'string', value: '<level>', description: PERMISSIONS.join(', ') },
+        'review-notes': { type: 'string', value: '<text>', description: 'notes for the auto-reviewer ("" clears)' },
+        'allow-proactive-writes': {
+          type: 'string',
+          value: '<true|false>',
+          description: 'let proactive runs use write tools',
+        },
+      },
+      async run(ctx, a) {
+        const id = requirePositional(a, 0, 'connection id');
+        const permission = str(a, 'permission');
+        if (permission && !PERMISSIONS.includes(permission as PermissionLevel)) {
+          throw new UsageError(`--permission must be one of ${PERMISSIONS.join(', ')}`);
+        }
+        const apw = str(a, 'allow-proactive-writes');
+        if (apw !== undefined && apw !== 'true' && apw !== 'false')
+          throw new UsageError('--allow-proactive-writes takes true or false');
+        const notes = str(a, 'review-notes');
+        const body = {
+          ...(str(a, 'label') ? { label: str(a, 'label')! } : {}),
+          ...(permission ? { permission: permission as PermissionLevel } : {}),
+          ...(notes !== undefined ? { review_notes: notes === '' ? null : notes } : {}),
+          ...(apw !== undefined ? { allow_proactive_writes: apw === 'true' } : {}),
+        };
+        if (!Object.keys(body).length) throw new UsageError('nothing to change (see --help)');
+        const c = await ctx.client().call('PATCH /connections/:id', { params: { id }, body });
+        if (ctx.json) ctx.printJson({ connection: c });
+        else ctx.out(`${c.id}: ${c.label}, ${c.permission}, ${c.status}`);
+        return EXIT.ok;
+      },
+    },
+    {
+      name: 'reconnect',
+      summary: 'sign a connection in again',
+      usage: '<connection-id>',
+      maxPositionals: 1,
+      options: ANSWER_OPTIONS,
+      async run(ctx, a) {
+        const id = requirePositional(a, 0, 'connection id');
+        const client = ctx.client();
+        const session = await client.call('POST /connections/:id/reconnect', { params: { id } });
+        return reportSession(ctx, await driveSession(ctx, client, session, sessionInputs(ctx, a)), 'reconnected');
+      },
+    },
+    {
+      name: 'remove',
+      summary: 'revoke a connection (its data stays unless --purge-data)',
+      usage: '<connection-id>',
+      maxPositionals: 1,
+      options: {
+        'purge-data': { type: 'boolean', description: 'also delete the data this connection brought in' },
+        yes: { type: 'boolean', short: 'y', description: 'do not ask for confirmation' },
+      },
+      async run(ctx, a) {
+        const id = requirePositional(a, 0, 'connection id');
+        if (!bool(a, 'yes')) {
+          const answer = await ctx.io.prompt(
+            `Remove connection ${id}${bool(a, 'purge-data') ? ' and its data' : ''}? [y/N] `,
+          );
+          if (answer === null) throw new UsageError('confirm with --yes');
+          if (!/^y(es)?$/i.test(answer.trim())) return EXIT.error;
+        }
+        await ctx
+          .client()
+          .call('DELETE /connections/:id', { params: { id }, query: { purge_data: bool(a, 'purge-data') } });
+        if (ctx.json) ctx.printJson({ ok: true });
+        else ctx.out(`removed ${id}`);
+        return EXIT.ok;
+      },
+    },
+  ],
+};
