@@ -1,0 +1,200 @@
+import { routes, type SettingsRepo, type SqlDb } from '@opentruffle/shared';
+import { type Context, Hono } from 'hono';
+import {
+  type AuthEnv,
+  type AuthServices,
+  clearSessionCookie,
+  deviceNameFromUserAgent,
+  PasskeyError,
+  type Principal,
+  type RelyingParty,
+  sessionCookie,
+} from '../auth/index.js';
+import { HttpError, isSecureRequest, readJson, readParams, requestOrigin } from '../http-util.js';
+import { audit } from '../state.js';
+
+export interface AuthRoutesDeps {
+  db: SqlDb;
+  auth: AuthServices;
+  settings: SettingsRepo;
+  now: () => number;
+}
+
+const R = routes;
+
+/** The relying party for a WebAuthn ceremony: the host the PWA was opened on. */
+function relyingParty(c: Context): RelyingParty {
+  const origin = requestOrigin(c);
+  return { rpID: new URL(origin).hostname, origin };
+}
+
+function requireSession(p: Principal): Extract<Principal, { kind: 'session' }> {
+  if (p.kind !== 'session') throw new HttpError(403, 'session_required', 'sign in from the app to do this');
+  return p;
+}
+
+/** `/auth/*` (§3.4 Auth and devices; D7: passphrase + passkeys + recovery codes). */
+export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
+  const app = new Hono<AuthEnv>();
+  const { auth } = d;
+
+  /** Start a session (and a device unless the caller is already signed in on one) and set the cookie. */
+  const signIn = (c: Context<AuthEnv>, o: { deviceId?: string | null; deviceName?: string | undefined }) => {
+    const ua = c.req.header('user-agent') ?? null;
+    const current = c.get('principal');
+    let deviceId = o.deviceId && auth.sessions.device(o.deviceId) ? o.deviceId : null;
+    if (!deviceId && current.kind === 'session') deviceId = current.deviceId;
+    if (!deviceId) deviceId = auth.sessions.createDevice(o.deviceName?.trim() || deviceNameFromUserAgent(ua), ua).id;
+    if (current.kind === 'session') auth.sessions.revoke(current.token);
+    const { token, info } = auth.sessions.create(deviceId);
+    c.header(
+      'set-cookie',
+      sessionCookie(token, { expiresAt: info.expires_at, now: d.now(), secure: isSecureRequest(c) }),
+    );
+    return info;
+  };
+
+  app.get(R['GET /auth/status'].path, (c) => {
+    const p = c.get('principal');
+    return c.json({
+      setup_complete: auth.passphrase.exists(),
+      authenticated: p.kind !== 'anonymous',
+      device_id: p.kind === 'session' ? p.deviceId : null,
+    });
+  });
+
+  app.post(R['POST /auth/setup'].path, async (c) => {
+    const body = await readJson(c, R['POST /auth/setup'].body);
+    if (auth.passphrase.exists())
+      throw new HttpError(409, 'already_setup', 'this box is already set up; sign in instead');
+    await auth.passphrase.set(body.passphrase);
+    const patch: Parameters<SettingsRepo['patch']>[0] = {};
+    if (body.user_name !== undefined) patch.user_name = body.user_name;
+    if (body.assistant_name) patch.assistant_name = body.assistant_name;
+    if (body.timezone) {
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: body.timezone });
+        patch.timezone = body.timezone;
+      } catch {
+        throw new HttpError(400, 'invalid_timezone', `unknown time zone: ${body.timezone}`);
+      }
+    }
+    if (Object.keys(patch).length) d.settings.patch(patch);
+    const recovery_codes = auth.recovery.regenerate();
+    const session = signIn(c, { deviceName: body.device_name });
+    audit(d.db, { now: d.now }, 'user', 'auth.setup', session.device_id);
+    return c.json({ session, recovery_codes }, 201);
+  });
+
+  app.post(R['POST /auth/login'].path, async (c) => {
+    const body = await readJson(c, R['POST /auth/login'].body);
+    if (!(await auth.passphrase.verify(body.passphrase))) {
+      audit(d.db, { now: d.now }, 'anonymous', 'auth.login_failed', null);
+      throw new HttpError(401, 'invalid_credentials', 'wrong passphrase');
+    }
+    const session = signIn(c, { deviceName: body.device_name });
+    audit(d.db, { now: d.now }, 'user', 'auth.login', session.device_id);
+    return c.json({ session });
+  });
+
+  app.post(R['POST /auth/passkey/register/options'].path, async (c) => {
+    const body = await readJson(c, R['POST /auth/passkey/register/options'].body);
+    const p = requireSession(c.get('principal'));
+    const options = await auth.passkeys.registrationOptions(relyingParty(c), {
+      deviceId: p.deviceId,
+      ...(body.label ? { label: body.label } : {}),
+    });
+    return c.json(options);
+  });
+
+  app.post(R['POST /auth/passkey/register/verify'].path, async (c) => {
+    const body = await readJson(c, R['POST /auth/passkey/register/verify'].body);
+    const p = requireSession(c.get('principal'));
+    try {
+      const r = await auth.passkeys.verifyRegistration(relyingParty(c), body.response, {
+        deviceId: p.deviceId,
+        ...(body.label ? { label: body.label } : {}),
+      });
+      if (r.verified) audit(d.db, { now: d.now }, 'user', 'auth.passkey_registered', r.credentialId);
+      return c.json({ verified: r.verified, ...(r.credentialId ? { credential_id: r.credentialId } : {}) });
+    } catch (err) {
+      if (err instanceof PasskeyError) throw new HttpError(400, 'passkey_invalid', err.message);
+      throw err;
+    }
+  });
+
+  app.post(R['POST /auth/passkey/login/options'].path, async (c) => {
+    await readJson(c, R['POST /auth/passkey/login/options'].body);
+    if (auth.passkeys.count() === 0) throw new HttpError(404, 'no_passkeys', 'no passkey is registered');
+    return c.json(await auth.passkeys.authenticationOptions(relyingParty(c)));
+  });
+
+  app.post(R['POST /auth/passkey/login/verify'].path, async (c) => {
+    const body = await readJson(c, R['POST /auth/passkey/login/verify'].body);
+    let r: Awaited<ReturnType<typeof auth.passkeys.verifyAuthentication>>;
+    try {
+      r = await auth.passkeys.verifyAuthentication(relyingParty(c), body.response);
+    } catch (err) {
+      if (err instanceof PasskeyError) throw new HttpError(401, 'passkey_invalid', err.message);
+      throw err;
+    }
+    if (!r.verified) {
+      audit(d.db, { now: d.now }, 'anonymous', 'auth.passkey_failed', null);
+      throw new HttpError(401, 'passkey_invalid', 'passkey not recognised');
+    }
+    const session = signIn(c, { deviceId: r.deviceId ?? null, deviceName: body.device_name });
+    audit(d.db, { now: d.now }, 'user', 'auth.passkey_login', r.credentialId);
+    return c.json({ verified: true, session, ...(r.credentialId ? { credential_id: r.credentialId } : {}) });
+  });
+
+  app.post(R['POST /auth/recovery'].path, async (c) => {
+    const body = await readJson(c, R['POST /auth/recovery'].body);
+    if (!auth.recovery.consume(body.code)) {
+      audit(d.db, { now: d.now }, 'anonymous', 'auth.recovery_failed', null);
+      throw new HttpError(401, 'invalid_recovery_code', 'that recovery code is not valid');
+    }
+    await auth.passphrase.set(body.new_passphrase);
+    // Whoever lost the passphrase may have lost a device too: sign everything else out.
+    auth.sessions.revokeAllExcept(null);
+    const recovery_codes = auth.recovery.regenerate();
+    const session = signIn(c, { deviceName: body.device_name });
+    audit(d.db, { now: d.now }, 'user', 'auth.recovered', session.device_id);
+    return c.json({ session, recovery_codes });
+  });
+
+  app.post(R['POST /auth/logout'].path, (c) => {
+    const p = c.get('principal');
+    if (p.kind === 'session') auth.sessions.revoke(p.token);
+    c.header('set-cookie', clearSessionCookie(isSecureRequest(c)));
+    return c.json({ ok: true as const });
+  });
+
+  app.post(R['POST /auth/passphrase'].path, async (c) => {
+    const body = await readJson(c, R['POST /auth/passphrase'].body);
+    const p = c.get('principal');
+    if (!(await auth.passphrase.verify(body.current))) {
+      throw new HttpError(403, 'invalid_credentials', 'the current passphrase is wrong');
+    }
+    await auth.passphrase.set(body.new);
+    auth.sessions.revokeAllExcept(p.kind === 'session' ? p.sessionId : null);
+    audit(d.db, { now: d.now }, 'user', 'auth.passphrase_changed', null);
+    return c.json({ ok: true as const });
+  });
+
+  app.get(R['GET /auth/passkeys'].path, (c) => c.json({ passkeys: auth.passkeys.list() }));
+
+  app.delete(R['DELETE /auth/passkeys/:id'].path, (c) => {
+    const { id } = readParams(c, R['DELETE /auth/passkeys/:id'].params);
+    if (!auth.passkeys.remove(id)) throw new HttpError(404, 'not_found', 'no such passkey');
+    audit(d.db, { now: d.now }, 'user', 'auth.passkey_removed', id);
+    return c.json({ ok: true as const });
+  });
+
+  app.post(R['POST /auth/recovery-codes'].path, (c) => {
+    const recovery_codes = auth.recovery.regenerate();
+    audit(d.db, { now: d.now }, 'user', 'auth.recovery_codes_regenerated', null);
+    return c.json({ recovery_codes });
+  });
+
+  return app;
+}

@@ -1,0 +1,116 @@
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import type { MiddlewareHandler } from 'hono';
+
+const TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.gif': 'image/gif',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.wav': 'audio/wav',
+};
+
+/**
+ * The PWA build: `$OT_WEB_DIR`, the release layout (`<release>/web/app` next to `server/`), or the
+ * workspace build (`packages/web/dist/app`). Null when none has an index.html.
+ */
+export function findWebDir(env: Record<string, string | undefined> = process.env): string | null {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    env.OT_WEB_DIR,
+    // release: <release>/server/app/dist/static.js -> <release>/web/app
+    resolve(here, '../../../web/app'),
+    resolve(here, '../../web/app'),
+    // workspace: packages/server/{src,dist} -> packages/web/dist/app
+    resolve(here, '../../web/dist/app'),
+  ].filter((p): p is string => !!p);
+  return candidates.find((p) => existsSync(join(p, 'index.html'))) ?? null;
+}
+
+/** Paths that never fall back to index.html. */
+const NOT_SPA = /^\/(api|v1|if2|mcp)(\/|$)/;
+
+/** A security baseline for the app shell (the PWA loads only same-origin code). */
+const SHELL_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'same-origin',
+  'x-frame-options': 'DENY',
+  'permissions-policy': 'camera=(), geolocation=(), microphone=(self)',
+};
+
+/**
+ * Static PWA serving with SPA fallback: hashed `/assets/*` are immutable, the shell and service
+ * worker are always revalidated, unknown non-API paths get index.html.
+ */
+export function serveStatic(root: string): MiddlewareHandler {
+  const base = resolve(root);
+  const indexPath = join(base, 'index.html');
+  let index: Buffer | null = null;
+  const shell = () => {
+    index ??= readFileSync(indexPath);
+    return index;
+  };
+  return async (c, next) => {
+    if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return next();
+    const path = c.req.path;
+    if (NOT_SPA.test(path)) return next();
+    let rel: string;
+    try {
+      rel = decodeURIComponent(path);
+    } catch {
+      return next();
+    }
+    const file = normalize(join(base, rel));
+    if (file !== base && !file.startsWith(base + sep)) return c.text('Not found', 404);
+    let st: ReturnType<typeof statSync> | undefined;
+    try {
+      st = statSync(file);
+    } catch {
+      st = undefined;
+    }
+    if (st?.isFile() && !rel.split('/').some((s) => s.startsWith('.') && s.length > 1)) {
+      const ext = extname(file).toLowerCase();
+      const immutable = rel.startsWith('/assets/');
+      const noCache = ext === '.html' || /\/(sw|service-worker)\.js$/.test(rel) || ext === '.webmanifest';
+      const headers: Record<string, string> = {
+        'content-type': TYPES[ext] ?? 'application/octet-stream',
+        'content-length': String(st.size),
+        'cache-control': immutable
+          ? 'public, max-age=31536000, immutable'
+          : noCache
+            ? 'no-cache'
+            : 'public, max-age=3600',
+        ...(ext === '.html' ? SHELL_HEADERS : { 'x-content-type-options': 'nosniff' }),
+        ...(rel.endsWith('/sw.js') ? { 'service-worker-allowed': '/' } : {}),
+      };
+      if (c.req.method === 'HEAD') return new Response(null, { headers });
+      return new Response(Readable.toWeb(createReadStream(file)) as ReadableStream, { headers });
+    }
+    // A missing file with an extension is a real 404 (a stale asset), not a client route.
+    if (extname(rel) && extname(rel) !== '.html') return c.text('Not found', 404);
+    const body = shell();
+    return new Response(c.req.method === 'HEAD' ? null : new Uint8Array(body), {
+      headers: { 'content-type': TYPES['.html'] as string, 'cache-control': 'no-cache', ...SHELL_HEADERS },
+    });
+  };
+}

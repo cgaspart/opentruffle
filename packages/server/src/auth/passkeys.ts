@@ -1,0 +1,246 @@
+import { randomBytes } from 'node:crypto';
+import type { Clock, Passkey, SqlDb } from '@opentruffle/shared';
+import {
+  type AuthenticationResponseJSON,
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  type RegistrationResponseJSON,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+} from '@simplewebauthn/server';
+import type { ServerState } from '../state.js';
+
+/** A WebAuthn ceremony has this long to complete. */
+export const CHALLENGE_TTL_MS = 5 * 60_000;
+const MAX_PENDING = 64;
+
+export class PasskeyError extends Error {
+  override name = 'PasskeyError';
+}
+
+interface PasskeyRow {
+  id: string;
+  label: string | null;
+  device_id: string | null;
+  public_key: Buffer;
+  sign_count: number | null;
+  transports: string | null;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+interface Pending {
+  kind: 'register' | 'login';
+  expiresAt: number;
+  rpID: string;
+  deviceId?: string;
+  label?: string;
+}
+
+/** Where a ceremony runs: the RP ID is the host name the PWA was opened on; the origin is checked exactly. */
+export interface RelyingParty {
+  rpID: string;
+  origin: string;
+}
+
+/**
+ * Passkeys (D7) with @simplewebauthn/server. One user per box; each passkey remembers the device
+ * that registered it. Challenges are single-use and kept in memory (a restart cancels ceremonies
+ * in flight, which the PWA simply retries).
+ */
+export class PasskeyService {
+  private readonly pending = new Map<string, Pending>();
+
+  constructor(
+    private readonly db: SqlDb,
+    private readonly clock: Clock,
+    private readonly state: ServerState,
+    private readonly rpName: () => string,
+  ) {}
+
+  private userId(): Uint8Array<ArrayBuffer> {
+    let id = this.state.get<string>('webauthn.user_id');
+    if (!id) {
+      id = randomBytes(16).toString('base64url');
+      this.state.set('webauthn.user_id', id);
+    }
+    return new Uint8Array(Buffer.from(id, 'base64url'));
+  }
+
+  private rows(): PasskeyRow[] {
+    return this.db
+      .prepare<PasskeyRow>(
+        "SELECT id, label, device_id, public_key, sign_count, transports, created_at, last_used_at FROM credentials WHERE kind = 'passkey' AND revoked_at IS NULL ORDER BY created_at",
+      )
+      .all();
+  }
+
+  count(): number {
+    return this.rows().length;
+  }
+
+  list(): Passkey[] {
+    return this.rows().map((r) => ({
+      id: r.id,
+      label: r.label,
+      device_id: r.device_id,
+      created_at: r.created_at,
+      last_used_at: r.last_used_at,
+    }));
+  }
+
+  remove(id: string): boolean {
+    return (
+      this.db
+        .prepare("UPDATE credentials SET revoked_at = ? WHERE kind = 'passkey' AND id = ? AND revoked_at IS NULL")
+        .run(this.clock.now(), id).changes > 0
+    );
+  }
+
+  private remember(challenge: string, p: Pending) {
+    const now = this.clock.now();
+    for (const [k, v] of this.pending) if (v.expiresAt <= now) this.pending.delete(k);
+    while (this.pending.size >= MAX_PENDING) {
+      const oldest = this.pending.keys().next().value;
+      if (oldest === undefined) break;
+      this.pending.delete(oldest);
+    }
+    this.pending.set(challenge, p);
+  }
+
+  /** Single-use challenge check for simplewebauthn's expectedChallenge callback. */
+  private take(kind: Pending['kind'], rpID: string) {
+    let found: Pending | undefined;
+    const check = (challenge: string) => {
+      const p = this.pending.get(challenge);
+      this.pending.delete(challenge);
+      if (!p || p.kind !== kind || p.rpID !== rpID || p.expiresAt <= this.clock.now()) return false;
+      found = p;
+      return true;
+    };
+    return { check, found: () => found };
+  }
+
+  async registrationOptions(rp: RelyingParty, o: { deviceId: string; label?: string }) {
+    const options = await generateRegistrationOptions({
+      rpName: this.rpName(),
+      rpID: rp.rpID,
+      userName: 'owner',
+      userDisplayName: this.rpName(),
+      userID: this.userId(),
+      attestationType: 'none',
+      excludeCredentials: this.rows().map((r) => ({
+        id: r.id,
+        ...(r.transports ? { transports: JSON.parse(r.transports) as string[] } : {}),
+      })),
+      authenticatorSelection: { residentKey: 'preferred', userVerification: 'preferred' },
+    });
+    this.remember(options.challenge, {
+      kind: 'register',
+      expiresAt: this.clock.now() + CHALLENGE_TTL_MS,
+      rpID: rp.rpID,
+      deviceId: o.deviceId,
+      ...(o.label ? { label: o.label } : {}),
+    });
+    return options;
+  }
+
+  async verifyRegistration(
+    rp: RelyingParty,
+    response: unknown,
+    o: { deviceId: string; label?: string },
+  ): Promise<{ verified: boolean; credentialId?: string }> {
+    const t = this.take('register', rp.rpID);
+    let result: Awaited<ReturnType<typeof verifyRegistrationResponse>>;
+    try {
+      result = await verifyRegistrationResponse({
+        response: response as RegistrationResponseJSON,
+        expectedChallenge: t.check,
+        expectedOrigin: rp.origin,
+        expectedRPID: rp.rpID,
+        requireUserVerification: false,
+      });
+    } catch (err) {
+      throw new PasskeyError((err as Error).message);
+    }
+    if (!result.verified) return { verified: false };
+    const pending = t.found();
+    if (pending?.deviceId && pending.deviceId !== o.deviceId)
+      throw new PasskeyError('ceremony started on another device');
+    const cred = result.registrationInfo.credential;
+    const now = this.clock.now();
+    this.db
+      .prepare(
+        `INSERT INTO credentials(id, kind, label, public_key, sign_count, device_id, transports, created_at)
+         VALUES (?, 'passkey', ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET public_key = excluded.public_key, sign_count = excluded.sign_count,
+           label = excluded.label, device_id = excluded.device_id, transports = excluded.transports, revoked_at = NULL`,
+      )
+      .run(
+        cred.id,
+        o.label ?? pending?.label ?? null,
+        Buffer.from(cred.publicKey),
+        cred.counter,
+        o.deviceId,
+        cred.transports ? JSON.stringify(cred.transports) : null,
+        now,
+      );
+    return { verified: true, credentialId: cred.id };
+  }
+
+  async authenticationOptions(rp: RelyingParty) {
+    const options = await generateAuthenticationOptions({
+      rpID: rp.rpID,
+      allowCredentials: this.rows().map((r) => ({
+        id: r.id,
+        ...(r.transports ? { transports: JSON.parse(r.transports) as string[] } : {}),
+      })),
+      userVerification: 'preferred',
+    });
+    this.remember(options.challenge, { kind: 'login', expiresAt: this.clock.now() + CHALLENGE_TTL_MS, rpID: rp.rpID });
+    return options;
+  }
+
+  /** Verify an assertion; returns the passkey's credential id (and its device) when accepted. */
+  async verifyAuthentication(
+    rp: RelyingParty,
+    response: unknown,
+  ): Promise<{ verified: boolean; credentialId?: string; deviceId?: string | null }> {
+    const r = response as Partial<AuthenticationResponseJSON>;
+    const row = typeof r.id === 'string' ? this.rows().find((x) => x.id === r.id) : undefined;
+    const t = this.take('login', rp.rpID);
+    if (!row) {
+      // Consume the challenge anyway so it cannot be replayed with another credential.
+      try {
+        const clientData = JSON.parse(Buffer.from(String(r.response?.clientDataJSON ?? ''), 'base64url').toString());
+        if (typeof clientData.challenge === 'string') t.check(clientData.challenge);
+      } catch {
+        // malformed response
+      }
+      return { verified: false };
+    }
+    let result: Awaited<ReturnType<typeof verifyAuthenticationResponse>>;
+    try {
+      result = await verifyAuthenticationResponse({
+        response: response as AuthenticationResponseJSON,
+        expectedChallenge: t.check,
+        expectedOrigin: rp.origin,
+        expectedRPID: rp.rpID,
+        credential: {
+          id: row.id,
+          publicKey: new Uint8Array(row.public_key),
+          counter: row.sign_count ?? 0,
+          ...(row.transports ? { transports: JSON.parse(row.transports) as string[] } : {}),
+        },
+        requireUserVerification: false,
+      });
+    } catch (err) {
+      throw new PasskeyError((err as Error).message);
+    }
+    if (!result.verified) return { verified: false };
+    this.db
+      .prepare('UPDATE credentials SET sign_count = ?, last_used_at = ? WHERE id = ?')
+      .run(result.authenticationInfo.newCounter, this.clock.now(), row.id);
+    return { verified: true, credentialId: row.id, deviceId: row.device_id };
+  }
+}

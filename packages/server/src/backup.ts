@@ -1,0 +1,166 @@
+import { randomBytes } from 'node:crypto';
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createZstdCompress, constants as zc } from 'node:zlib';
+import {
+  type BackupResult,
+  type Clock,
+  DATA_SUBDIRS,
+  type ExportResult,
+  type Logger,
+  type SqlDb,
+} from '@opentruffle/shared';
+import { filesUnder, writeTarZst } from './tar.js';
+
+/** Backups kept per kind (§6.4: keep 7). */
+export const BACKUP_KEEP = 7;
+const EXPORT_KEEP = 3;
+const DOWNLOAD_TTL_MS = 3600_000;
+
+export interface BackupDeps {
+  db: SqlDb;
+  dataDir: string;
+  clock: Clock;
+  log: Logger;
+}
+
+const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const stamp = (ms: number) =>
+  new Date(ms)
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z');
+
+/** `VACUUM INTO` a consistent copy of the live database (safe while core keeps writing). */
+function snapshot(db: SqlDb, path: string) {
+  rmSync(path, { force: true });
+  db.exec(`VACUUM INTO '${path.replaceAll("'", "''")}'`);
+}
+
+/** Keep the newest `keep` files in `dir` whose names match `re`. */
+function rotate(dir: string, re: RegExp, keep: number) {
+  const files = readdirSync(dir)
+    .filter((f) => re.test(f))
+    .map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs }))
+    .sort((a, b) => b.t - a.t || b.f.localeCompare(a.f));
+  for (const { f } of files.slice(keep)) rmSync(join(dir, f), { force: true });
+}
+
+/**
+ * The nightly backup (JOB_TYPES.backup, 03:30) and `POST /system/backup`, in the installer's
+ * layout (deploy/lib/backup.sh) so `install.sh restore` reads either:
+ *   backups/opentruffle-<date>.sqlite.zst        VACUUM INTO snapshot
+ *   backups/opentruffle-<date>.extras.tar.zst    adapters/ and vault/
+ */
+export async function runBackup(d: BackupDeps): Promise<BackupResult> {
+  const dir = join(d.dataDir, DATA_SUBDIRS.backups);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const now = d.clock.now();
+  const name = `opentruffle-${day(now)}`;
+  const tmp = join(dir, `.${name}.${randomBytes(4).toString('hex')}.sqlite`);
+  const dbOut = join(dir, `${name}.sqlite.zst`);
+  const extrasOut = join(dir, `${name}.extras.tar.zst`);
+  try {
+    snapshot(d.db, tmp);
+    const partial = `${dbOut}.partial`;
+    await pipeline(
+      createReadStream(tmp),
+      createZstdCompress({ params: { [zc.ZSTD_c_compressionLevel]: 6 } }),
+      createWriteStream(partial, { mode: 0o600 }),
+    );
+    renameSync(partial, dbOut);
+  } finally {
+    rmSync(tmp, { force: true });
+    rmSync(`${dbOut}.partial`, { force: true });
+  }
+  await writeTarZst(extrasOut, [
+    ...filesUnder(join(d.dataDir, DATA_SUBDIRS.adapters), 'adapters'),
+    ...filesUnder(join(d.dataDir, 'vault'), 'vault'),
+  ]);
+  rotate(dir, /^opentruffle-\d{4}-\d{2}-\d{2}\.sqlite\.zst$/, BACKUP_KEEP);
+  rotate(dir, /^opentruffle-\d{4}-\d{2}-\d{2}\.extras\.tar\.zst$/, BACKUP_KEEP);
+  const bytes = statSync(dbOut).size + statSync(extrasOut).size;
+  d.log.info('backup written', { path: dbOut, bytes });
+  return { path: dbOut, bytes, created_at: now };
+}
+
+/** One-time download links for data exports. */
+export class ExportDownloads {
+  private readonly links = new Map<string, { path: string; expiresAt: number }>();
+  constructor(private readonly clock: Clock) {}
+
+  issue(path: string): string {
+    const now = this.clock.now();
+    for (const [k, v] of this.links) if (v.expiresAt <= now) this.links.delete(k);
+    const token = randomBytes(24).toString('base64url');
+    this.links.set(token, { path, expiresAt: now + DOWNLOAD_TTL_MS });
+    return token;
+  }
+
+  /** The file for a token (consumed). */
+  take(token: string): string | null {
+    const hit = this.links.get(token);
+    this.links.delete(token);
+    if (!hit || hit.expiresAt <= this.clock.now() || !existsSync(hit.path)) return null;
+    return hit.path;
+  }
+}
+
+/**
+ * The export download route under /api (outside the contract, which only gives `download_url`, a
+ * path relative to /api like every other route path).
+ */
+export const EXPORT_DOWNLOAD_PREFIX = '/system/exports/';
+
+/**
+ * `POST /system/export` (Settings → Privacy): the user's data as one tarball. It holds a database
+ * snapshot, attachments, Dream lessons and adapters, self-authored tools and skills. Secrets (the
+ * vault), models and app installs are left out.
+ */
+export async function runExport(d: BackupDeps & { downloads: ExportDownloads }): Promise<ExportResult> {
+  const dir = join(d.dataDir, 'exports');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const now = d.clock.now();
+  const out = join(dir, `opentruffle-export-${stamp(now)}.tar.zst`);
+  const tmp = join(dir, `.export-${randomBytes(4).toString('hex')}.sqlite`);
+  try {
+    snapshot(d.db, tmp);
+    const st = statSync(tmp);
+    await writeTarZst(out, [
+      { name: 'opentruffle-export/db/opentruffle.sqlite', path: tmp, size: st.size, mtime: now },
+      ...filesUnder(join(d.dataDir, DATA_SUBDIRS.blobs), 'opentruffle-export/blobs/sha256'),
+      ...filesUnder(join(d.dataDir, DATA_SUBDIRS.dream), 'opentruffle-export/dream'),
+      ...filesUnder(join(d.dataDir, DATA_SUBDIRS.adapters), 'opentruffle-export/adapters'),
+      ...filesUnder(join(d.dataDir, DATA_SUBDIRS.tools), 'opentruffle-export/tools'),
+      ...filesUnder(join(d.dataDir, DATA_SUBDIRS.skills), 'opentruffle-export/skills'),
+      {
+        name: 'opentruffle-export/README.txt',
+        data: Buffer.from(
+          'opentruffle data export\n\ndb/opentruffle.sqlite  the SQLite database (conversations, memory, cards, settings)\nblobs/sha256/           attachments by content hash\ndream/, adapters/       Dream lessons, datasets and LoRA adapters\ntools/, skills/         self-authored tools and skills\n\nSecrets (the vault) and model weights are not included.\n',
+        ),
+        mtime: now,
+      },
+    ]);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+  rotate(dir, /^opentruffle-export-.*\.tar\.zst$/, EXPORT_KEEP);
+  const bytes = statSync(out).size;
+  d.log.info('data export written', { path: out, bytes });
+  return {
+    path: out,
+    bytes,
+    created_at: now,
+    download_url: `${EXPORT_DOWNLOAD_PREFIX}${d.downloads.issue(out)}`,
+  };
+}
