@@ -1,0 +1,1 @@
+Rewrite the user's message below as a generic assistant-style paraphrase: keep exactly the same meaning and request, but use neutral, standard wording with none of the writer's personal phrasing, abbreviations, punctuation habits or tone. Reply with the rewritten message only.
