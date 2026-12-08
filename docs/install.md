@@ -268,9 +268,14 @@ Settings, the next boot therefore starts the right engines.
 ### Tailscale (recommended)
 
 The installer installs Tailscale and makes `opentruffle` its operator. Then
-you sign in from onboarding (or with `tailscale up`). Core publishes itself
-with `tailscale serve`, which gives HTTPS on your tailnet with a valid
-certificate, so the PWA can be installed and receive push notifications.
+you sign in from onboarding or Settings → Remote access (or with
+`tailscale up`). Core publishes itself with `tailscale serve`, which gives
+HTTPS on your tailnet with a valid certificate, so the PWA can be installed
+and receive push notifications. A sign-in that finishes after the switch was
+turned on is picked up by the status poll and by a reconcile every 30
+seconds (and at boot), which puts `serve` in place; an existing `serve`
+configuration that already proxies to core is left alone. `ot remote on`
+and `ot remote status` do the same from the shell.
 
 ### LAN fallback
 
@@ -285,18 +290,27 @@ IPv4 addresses, so trusting it cannot expose your other sites.
 To set it up on a device:
 
 1. Copy `/etc/opentruffle/tls/ca.crt` from the box, or download it from
-   Settings → Remote access on a device that is already signed in.
+   Settings → Remote access on a device that is already signed in. That page
+   shows the CA's SHA-256 fingerprint, and `ot status` on the box prints it
+   without a sign-in; compare the two before you trust the file.
 2. Trust it on the device. On iOS: Settings → General → About → Certificate
    Trust Settings.
 3. Open the URL.
 
+For the CLI on another computer, `ot connect opentruffle.local
+--ca-fingerprint <sha256>` (or `ot login https://opentruffle.local:7443
+--ca-fingerprint <sha256>`) fetches the CA, keeps it only when its
+fingerprint matches, and signs in. `--fetch-ca` instead shows the fingerprint
+and asks you to confirm it.
+
 The server certificate is valid for 825 days, which is Apple's limit. It
 names `opentruffle.local`, the host's own `.local` name and every LAN
 address. It is reissued within a minute of a change to the machine's LAN
-addresses, and you can renew it with `sudo install.sh lan-cert`. Core loads the
-certificate when it starts, so it serves a reissued certificate after its next
-restart. Until then `https://opentruffle.local:7443` keeps working, and only
-URLs that use the new IP address directly show a warning.
+addresses, and you can renew it with `sudo install.sh lan-cert`. Core serves
+the new certificate without a restart: `opentruffle-lan-mdns.service` asks it
+to reload over the control socket (`POST /tls/reload`), and core also checks
+the files every 30 seconds, so a missed request only delays the switch. A
+certificate core cannot load is refused and the previous one stays in use.
 
 ## Air-gap mode
 
@@ -334,10 +348,17 @@ is on.
 
 ## Updates
 
-Core checks GitHub Releases daily and shows **Update available**. When you
-choose Apply, core downloads the release into
-`/var/lib/opentruffle/updates/<v>/` and starts `opentruffle-update.service`
-(polkit permits this). The service runs `install.sh update --apply-staged`.
+Core checks GitHub Releases once a day when **Check for updates** is on
+(Settings → Privacy → Internet; off by default, never in air-gap mode).
+**Check now** in Settings → System (or `ot update check`) asks right away,
+even with daily checks off. When a newer release exists, core downloads it
+into `/var/lib/opentruffle/updates/<v>/` in the background, with a
+"Downloading" Home card and a notification, and announces it again when it is
+staged. **Install and restart** (or **Download and install**, which downloads
+first, or `ot update apply`) starts `opentruffle-update.service` (polkit
+permits this). The service runs `install.sh update --apply-staged`.
+`ot update status` shows what the last check found, the download and the last
+update's outcome; Settings → System shows the same.
 
 The update then proceeds as follows:
 
@@ -365,7 +386,9 @@ release symlink, Node.js, the images and the database, and the previous
 release's installer puts back its units, trainer image pin and launch
 environment. Then it restarts. The result is in
 `updates/last-result.json`:
-`{"ok", "from", "to", "error", "dream_doctor": "passed"|"failed"|"skipped"|null, "finished_at"}`.
+`{"ok", "from", "to", "error", "dream_doctor": "passed"|"failed"|"skipped"|null, "finished_at"}`,
+which Settings → System and `ot update status` show as the last update (or
+the rollback).
 
 From the shell:
 
@@ -393,22 +416,30 @@ can be downloaded again.
 
 ### Restore
 
-`ot restore` puts a backup back. It runs on the box, as root or as
-`opentruffle`, because core cannot replace its own open database:
+`ot restore` puts a backup back:
 
 ```sh
-ot restore --list                   # the backups on this box, newest first
-sudo ot restore latest              # the newest nightly or manual backup
-sudo ot restore 2026-12-01          # by date
-sudo ot restore 2026-12-01 --extras # also adapters/ and vault/ from the .extras.tar.zst
-sudo ot restore /path/to/opentruffle-2026-12-01.sqlite.zst
+ot restore --list                   # the backups on the box, newest first
+ot restore latest                   # the newest nightly or manual backup
+ot restore 2026-12-01               # by date
+ot restore 2026-12-01 --extras      # also adapters/ and vault/ from the .extras.tar.zst
+sudo ot restore /path/to/opentruffle-2026-12-01.sqlite.zst   # a file: always on the box
 ```
 
-It asks for confirmation (`-y` skips it), stops core, keeps the current
-database as `db/opentruffle.sqlite.pre-restore-<timestamp>` (with its WAL),
-decompresses the snapshot into place and starts core again (`--no-start`
-leaves it stopped). Changes made after the backup are set aside in that
-`pre-restore` file, not lost.
+It asks for confirmation (`-y` skips it). When core is reachable and the CLI
+is signed in (with the `admin` scope, which `ot login` gives by default), the
+restore goes through core and works from any computer: core decompresses the
+backup, checks that it is an intact database, stages it and restarts; the
+restarted core swaps it in before it opens the database. `ot restore` reports
+success only once the restarted core confirms it applied that backup.
+
+When core is down, or with `--local`, `--no-start` or a file path, it runs on
+the box as root or as `opentruffle`: it stops core, puts the snapshot in
+place and starts core again (`--no-start` leaves it stopped).
+
+Either way the current database is kept as
+`db/opentruffle.sqlite.pre-restore-<timestamp>` (with its WAL). Changes made
+after the backup are set aside in that `pre-restore` file, not lost.
 
 Without the CLI, the same by hand:
 
@@ -457,6 +488,9 @@ models again.
 | Core is unhealthy | `journalctl --user -M opentruffle@ -u opentruffle-core -n 200`, then `ot doctor` |
 | A step failed midway | Fix the cause and rerun `install.sh`. It resumes. Add `-v` for debug output. |
 | See everything without changing anything | `sudo bash install.sh --dry-run` |
+| LAN address shows a certificate warning | Check that the device trusts the CA (compare its fingerprint with `ot status`). After an address change, `journalctl -u opentruffle-lan-mdns` shows the reissue; `sudo install.sh lan-cert` renews by hand. |
+| Videos are never captioned | Core extracts keyframes and audio with `ffmpeg`, which the installer does not install: `sudo apt install ffmpeg` on Ubuntu, or `ffmpeg` from RPM Fusion on Fedora (Fedora's own `ffmpeg-free` cannot decode H.264 video), then restart core. |
+| Low disk space warning | Settings → System → Storage and `ot doctor` warn under 50 GiB free in `/var/lib/opentruffle` and fail under 5 GiB. Remove unused models or old exports. |
 
 ## For developers
 
@@ -478,8 +512,8 @@ The test tiers of the workspace (spec §7.1) are root scripts:
 | Command | Runs on | What it covers |
 | --- | --- | --- |
 | `pnpm test` | macOS, Linux | Every package's unit tests (vitest), the integration suites included |
-| `pnpm test:int` | macOS, Linux | Only the integration suites: server, apps and proactive composed with `mock-llm` |
-| `pnpm test:e2e` | macOS, Linux | Builds, starts the devworld stack and runs the Playwright journeys (needs `pnpm exec playwright install chromium webkit`) |
+| `pnpm test:int` | macOS, Linux | Only the integration suites (server, proactive, sandbox and messaging connectors) composed with `mock-llm` |
+| `pnpm test:e2e` | macOS, Linux | Builds, starts the devworld stack (`packages/devworld/e2e/stack.ts`: the real server, `mock-llm` and the built PWA, seeded with a fictional persona) and runs the Playwright journeys in `tests/e2e` (needs `pnpm exec playwright install chromium webkit` and Node 22.18 or newer) |
 | `pnpm test:containers` | Linux with rootless Podman and Docker | The container tier: the PodmanRunner with a real app image (its MCP port unpublished, reached through the relay, also after every app stopped), sandbox and browser images, the app template, GreenMail and Radicale |
 | `pnpm test:real` | Any machine with a model server | The engine contract suite against a real OpenAI-compatible server: `OT_ENGINE=llamacpp OT_ENGINE_URL=http://127.0.0.1:8080 pnpm test:real` (add `OT_EMBED_URL` for embeddings) |
 | `pnpm test:hw` | The installed Strix Halo box | `deploy/test/hw.sh`: the contract suite against the running engines; `ot doctor` (benchmark, memory, tool-call canary) into a scratch directory; the new prefill and decode rates against the installer's baseline (`engines/benchmark.json`, fails more than `OT_HW_PERF_TOLERANCE`, default 10, percent slower); the LoRA hot-swap of every adapter llama-server loaded (`POST /lora-adapters`, each read back and served, scales restored); and the Dream smoke test, which loads an adapter into llama-server and restarts the engines (`OT_HW_DREAM=0` skips it) |

@@ -19,7 +19,8 @@ behaviour. Where this document and the code differ, the code and the contracts i
 - [10. Inference and engine profiles](#10-inference-and-engine-profiles)
 - [11. Clients and APIs](#11-clients-and-apis)
 - [12. Security and privacy](#12-security-and-privacy)
-- [13. Testing without the hardware](#13-testing-without-the-hardware)
+- [13. Operations](#13-operations)
+- [14. Testing without the hardware](#14-testing-without-the-hardware)
 
 ## 1. Processes on the box
 
@@ -56,7 +57,10 @@ flowchart TB
 - **Core** (`packages/server`, started by `opentruffle-core.service`) is one Node process that
   holds every module. It serves the API, Server-Sent Events, the built PWA, the OpenAI-compatible
   `/v1` API and the MCP server on `127.0.0.1:7300`. It also serves HTTPS on `:7443` for the LAN
-  when the local CA certificate exists.
+  when the installer's certificate exists. When the mDNS helper reissues that certificate for new
+  addresses, core swaps it in without a restart: the helper asks over the control socket
+  (`POST /tls/reload`), and core also watches the files every 30 seconds
+  (`packages/server/src/listen.ts`).
 - **Engines** run as Podman Quadlets under the `opentruffle` user, bound to loopback only, because
   llama-server and Gufo have no meaningful authentication. Core's engine supervisor starts and
   stops them with `systemctl --user` and writes each engine's command line to
@@ -86,6 +90,7 @@ The repository is a pnpm workspace. Each package under `packages/` has one job:
 | Engines | `inference` (chat, embedding and rerank clients, supervisor, profiles, model registry, frontier providers), `mock-llm` |
 | Domain | `agent`, `memory`, `proactive`, `apps`, `connectors`, `browser`, `sandbox`, `speech`, `map`, `dream`, `notify`, `ambient` |
 | Surfaces | `server` (HTTP, auth, composition), `cli` (`ot`), `web` (the PWA) |
+| Testing | `devworld` (the seeded demo persona and the end-to-end stack, see [section 14](#14-testing-without-the-hardware)) |
 
 ```mermaid
 flowchart LR
@@ -201,15 +206,36 @@ sequenceDiagram
   131K), the oldest unsummarised turns (about 40K tokens) become a summary node with
   `covers_from`/`covers_to` and node anchors. Nothing is deleted: `history_expand` and
   `history_read` bring the originals back. Summaries are themselves summarised past 16K tokens.
+- **Prompts for the user** (`user-actions.ts`): when a tool needs something only you can do
+  (finish an app's setup, sign in again), it returns a `user_action`. The agent turns the action
+  chip into a node with `pending_user_response` set, which the PWA renders with the matching
+  button. Apps reports the end of an install session, a reconnect or a removal back through the
+  composition root, and the node settles.
+- **Long-context jobs** (`long-jobs.ts`, the `long_context_job` tool, `/api/long-jobs`): material
+  too large to read piecewise (whole documents, a thread's raw history) is gathered and sent to
+  the core model in one request, and the answer is posted back into the asking thread as a
+  context node, with a push. A job that fits one slot runs on the worker slot. A larger one
+  restarts `ot-llm-core` in long-context mode (`packages/inference/src/long-context.ts`: a 1M
+  context for the job plus the other slots' usual share, `--kv-unified`, about 24 GB of extra KV
+  cache that the supervisor admits), after running turns finish, and restores the normal launch
+  afterwards; a marker file restores it if core dies mid-job. One job runs at a time, jobs wait
+  while Dream holds the engines, and the long mode needs a llama.cpp profile (`standard` or
+  `lean`). Jobs are rows in `long_jobs`, so they survive a restart.
 
 ## 5. Memory
 
 `packages/memory` implements Layer 2 of the learning system.
 
 **Indexing.** Messages (user, assistant, and tool results over 200 characters), context items,
-memories, entity summaries, extracted documents and image captions are split into 512-token chunks
-with 64 tokens of overlap, stored in `chunks` and `chunks_fts`, and embedded in batches by a
-`memory.embed` job.
+memories, entity summaries, extracted documents and image and video captions are split into
+512-token chunks with 64 tokens of overlap, stored in `chunks` and `chunks_fts`, and embedded in
+batches by a `memory.embed` job.
+
+**Captions** (`captions.ts`, `video.ts`): a low-priority job on slot 3 captions each image
+attachment with the core model's vision. A video is captioned from four keyframes, and its audio
+track is transcribed when speech-to-text is available; the whole transcript is indexed so a
+half-remembered line finds the clip, and the first keyframe becomes its poster. Keyframes and
+audio are extracted with `ffmpeg` from `PATH`, which the installer does not install.
 
 **Retrieval** (`retrieve.ts`, `graph.ts`, `temporal.ts`, `rerank.ts`):
 
@@ -266,6 +292,13 @@ script gate can skip a run without calling the model. System automations (mornin
 meeting prep, weekly review, map rebuilds, backups, update checks, card curation) are ordinary
 schedules owned by `system`.
 
+The **morning briefing** (`briefing.ts`, `feeds.ts`) reads the calendar, runs web searches and
+calls `feeds_recent` on every connection of the built-in "RSS & Atom feeds" app
+(`packages/connectors/src/feeds`: RSS 2.0 and 1.0, Atom, JSON Feed, autodiscovery, conditional
+requests). The same app's hourly cycle ingests new posts, so triage can surface them between
+briefings. **Meeting prep** (`meeting-prep.ts`) writes an event card before meetings with
+attendees, with a "Join to take notes" link that opens the PWA's one-tap meeting start.
+
 ## 7. Apps, tools and permissions
 
 **Apps** (`packages/apps`) are described by an `opentruffle.app.yaml` manifest (see
@@ -283,6 +316,16 @@ schedules owned by `system`.
   metadata documents or DCR).
 - **Built-in connectors** (`packages/connectors`) implement the same `BuiltinApp` interface
   in-process, without a container.
+- **Sources and redeploys** (`installer.ts`, `bundle-upload.ts`, `redeploy.ts`): an app installs
+  from the catalog, a git URL, an OCI image, a remote MCP URL, a local directory on the box, or a
+  bundle that `ot apps deploy` packs and uploads (`POST /api/apps/bundles`) when core runs on
+  another machine. An installed app can be redeployed in place (`POST /api/apps/update`): the
+  manifests are compared, the update is refused with the reasons when it needs install answers
+  the connections never gave, and a failed swap rolls back. Connections, secrets, schedules and
+  data stay.
+- **Removal keeps data** (`purge.ts`): uninstalling an app or removing a connection leaves what
+  it brought in (context items, the nodes and cards made from them, Map items) until you delete
+  it explicitly (`DELETE /api/connections/:id/data`, `DELETE /api/apps/:id/data`).
 
 **Every tool call passes the permission gate** (`packages/agent/src/tools/gate.ts`):
 
@@ -302,7 +345,11 @@ learn what you do not want.
 
 **Browser and sandbox.** `packages/browser` drives agent-browser with Chromium in the
 `ot-browser` container. Each site gets a persistent profile, and you sign in yourself through
-noVNC, proxied and authenticated at `/api/browser/vnc`. `packages/sandbox` runs
+noVNC, proxied and authenticated at `/api/browser/vnc`. Signing in is not a licence to browse:
+once a profile holds a sign-in, the browser tools only open sites you granted for that profile
+(`site-grants.ts`, Settings → Browser); profiles nobody signed in to browse anonymously. Browser
+tools classify each call (`Tool.classify`): following links and filling fields are ordinary
+writes, submits are destructive, and purchase buttons count as payments for the gate. `packages/sandbox` runs
 self-authored Python tools (`tools/<name>/tool.py`) in a throwaway container with a 60 s timeout
 and 1 GB of memory. Tools reach other tools only through an RPC bridge that goes back through the
 permission gate, and never see raw credentials.
@@ -322,6 +369,13 @@ permission gate, and never see raw credentials.
 - **Labels** (`label.ts`) are written by the core model for new or changed clusters only.
 - **Query** (`query.ts`) embeds the question, highlights the nearest items and the densest
   cluster, and starts an agent run that answers with citations.
+- **Projects and mood boards** (`projects.ts`, `moodboards.ts`): `project_create` gathers the
+  items closest to one sentence and files them into a project entity after you confirm.
+  `moodboard_create` collects the saved images that fit a description (by caption, from matching
+  conversations and threads, and from the project), keeps one board per project or title, and
+  shows it as a Map item and a `moodboard` Home card. Both are also in the Map's Create panel.
+- **Rich items** (`tables.ts`): CSV, TSV and pipe-table documents get a table preview, and images,
+  videos and boards carry their media so the constellation can draw them.
 
 The map is rebuilt incrementally every 6 hours and fully at night. The `now` view clusters the
 last 7 days separately.
@@ -411,7 +465,7 @@ The same command lines are generated by the supervisor and by the installer
 | MCP server `/mcp` (streamable HTTP, stateless) | `server/src/mcp.ts` | API key, scope `mcp` |
 | iOS Shortcuts `/api/shortcuts/*` | `server/src/shortcuts.ts` | API key, scope `shortcuts` |
 | PWA | `packages/web`, served by `server/src/static.ts` | Session cookie |
-| CLI | `packages/cli` (`ot`) | API key stored by `ot login` |
+| CLI | `packages/cli` (`ot`) | API key stored by `ot login` (scopes `api`, `admin`, `infer` and `mcp` by default) |
 
 The **PWA** is React 19 with Vite, Tailwind 4, TanStack Router and Query, Zustand, Motion and
 sigma.js. One SSE connection feeds a normalised event store that patches the query caches. The
@@ -424,7 +478,15 @@ payloads, which also work on iOS without a service worker.
   (WebAuthn), 10 single-use recovery codes, sliding sessions in an HttpOnly cookie, and API keys
   with scopes (`infer`, `mcp`, `shortcuts`, `api`, `admin`). Cookie-authenticated writes must come
   from the PWA's own origin. Requests are rate limited per client, with a tight budget on the
-  sign-in routes. Being on the tailnet is not enough: every request is authenticated.
+  sign-in routes. Being on the tailnet is not enough: every request is authenticated. Routes
+  that manage credentials or replace the database (passphrase, passkeys, recovery codes, API
+  keys, secrets, factory reset, restore) take a browser session or an `admin` key, never a plain
+  `api` key.
+- **LAN trust bootstrap.** The LAN CA is name-constrained to `.local` names, `localhost` and
+  private addresses. `GET /api/system/lan/ca.crt` serves it without a sign-in, but clients never
+  trust it for having downloaded it: they pin it by its SHA-256 fingerprint, which Settings →
+  Remote access shows and `ot status` prints on the box. `ot login --ca-fingerprint` (or
+  `--fetch-ca` with a confirmation on the terminal) keeps only that one certificate.
 - **Loopback only.** Engines, SearXNG and the browser listen on `127.0.0.1` only. App containers
   run on the `ot-apps` Podman network. On Linux their MCP port is not published: core relays it
   from the rootless network namespace through a Unix socket, fronted by a 127.0.0.1 proxy that
@@ -444,7 +506,30 @@ payloads, which also work on iOS without a service worker.
   minisign. Images are pinned by digest and Node by sha256. The app catalog index is also
   verified with minisign.
 
-## 13. Testing without the hardware
+## 13. Operations
+
+- **Updates** (`packages/server/src/updates.ts`): the daily release check is opt-in and never
+  runs in air-gap mode; "Check now" asks even when daily checks are off. A newer release is
+  downloaded and staged in the background with a "Downloading" Home card and a push, and "apply"
+  starts `opentruffle-update.service` through polkit, which verifies the minisign signature as
+  root, swaps the release and rolls back on failure. The outcome (`updates/last-result.json`)
+  shows in Settings → System and `ot update status`.
+- **Backups and restore** (`backup.ts`, `restore.ts`): a nightly `VACUUM INTO` snapshot plus an
+  archive of adapters and the vault, 7 of each kept. Core cannot replace the database it has
+  open, so `POST /api/system/restore` checks the snapshot (`PRAGMA quick_check`), stages it and
+  exits; systemd starts core again, and the staged copy is swapped in before the database opens.
+  The previous database is kept as `opentruffle.sqlite.pre-restore-<ts>`, and the outcome is
+  served as `last_restore` so `ot restore` can confirm it took. With core down, `ot restore` does
+  the same swap on the box itself.
+- **Device status** (`system.ts`): engine health, free space under the data directory
+  (`GET /api/system/storage`; low under 50 GiB, critical under 5 GiB, the same thresholds as
+  `ot doctor`), and task-completion latency (p50, p90 and p99 of the finished runs of the last
+  7 days per trigger), in Settings → System and `ot status`.
+- **Remote access**: core runs `tailscale up` and `tailscale serve` for the owner's switch. A
+  first sign-in that finishes after the switch answered is picked up by the status poll and a
+  30-second reconcile (also at boot), which puts `serve` in place.
+
+## 14. Testing without the hardware
 
 No part of the test suite needs a Strix Halo box. Everything hardware-bound sits behind an
 interface with a fake:
@@ -470,5 +555,10 @@ devworld (`packages/devworld`): a deterministic persona with months of email, Sl
 chats, memories, Home cards, media and two past Dream nights, generated from a fixed seed. Desktop
 Chromium runs every journey and WebKit with an iPhone profile runs the ones tagged `@mobile`.
 
+The same stack (`packages/devworld/e2e/stack.ts`) doubles as a demo:
+`pnpm --filter @opentruffle/devworld stack` serves the seeded box on port 7480 (see the
+[README](../README.md#the-devworld-demo-a-seeded-box)).
+
 Hardware verification (performance baselines, the Dream smoke test, the memory budget, LoRA
-hot-swap) is still to be done on a real box. See the [project status](../README.md#project-status).
+hot-swap) has a script, `pnpm test:hw` (`deploy/test/hw.sh`), but it has not been run on a real
+box yet. See the [project status](../README.md#project-status).

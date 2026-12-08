@@ -34,9 +34,10 @@ When the installer finishes it prints two addresses and a QR code:
   certificate authority, so first copy `/etc/opentruffle/tls/ca.crt` from the box to the device
   and trust it. On iOS, open the file to install the profile, then turn on full trust in
   Settings → General → About → Certificate Trust Settings. Once you are signed in somewhere, the
-  certificate can also be downloaded from Settings → Remote access. The CA can only sign `.local`
-  names, `localhost` and private IP addresses, so trusting it does not put your other sites at
-  risk.
+  certificate can also be downloaded from Settings → Remote access, which shows its SHA-256
+  fingerprint next to it; `ot status` on the box prints the same fingerprint, so you can check
+  that the certificate you trust is the box's. The CA can only sign `.local` names, `localhost`
+  and private IP addresses, so trusting it does not put your other sites at risk.
 
 Onboarding walks you through these steps:
 
@@ -83,11 +84,18 @@ older turns are summarised, and the assistant can still open the originals when 
   the current answer. **Steer** injects it into the answer in progress, which is useful for
   "actually, make it vegetarian". **Stop** interrupts the answer.
 - **Thinking and tools.** The assistant's thinking summary and its tool calls appear collapsed
-  above each answer. Action chips such as "Booking a table for 7pm" show live progress.
+  above each answer, each with its app's icon. Action chips such as "Booking a table for 7pm"
+  show live progress.
+- **Setup and sign-in in the conversation.** When the assistant installs an app for you, or an
+  account needs signing in again, the step appears right in the conversation: open the sign-in
+  page, continue the setup, reconnect or start again. The assistant carries on once it is done.
 - **Sources.** When an answer draws on memory or past conversations, a Sources chip lists them.
   Tap one to see the quoted source.
-- **Attachments.** Paste or drop images and files. Images are read with the model's vision. PDF,
-  DOCX and text files are extracted so the assistant can read them.
+- **Attachments.** Paste or drop images, videos and files. Images are read with the model's
+  vision. PDF, DOCX and text files are extracted so the assistant can read them. Videos are
+  described from a few frames and their soundtrack, so you can find one later from a vague
+  description ("the clip where we talk about the tiles"). Video descriptions need `ffmpeg` on the
+  box, which the installer does not add.
 - **Long jobs.** For material too long to read piece by piece, such as a whole book, a bundle of
   contracts or months of a conversation, ask for it to be read in one pass. The assistant starts
   a long job and keeps chatting with you; the answer appears in the same conversation (with a
@@ -99,7 +107,8 @@ older turns are summarised, and the assistant can still open the originals when 
 - **Approvals.** When the assistant wants to do something that writes (send a message, buy
   something, change a calendar), you see an approval card in the conversation and get a push
   notification. Approve or reject it; when you reject, you can add a note on what you wanted
-  instead. The assistant learns from rejections.
+  instead. The assistant learns from rejections. From a terminal, `ot approvals list` shows what
+  is waiting, and `ot approvals approve|reject <id>` decides.
 - **Search.** Use the search button in the conversation header, or Search in the quick menu, to
   find any message. Matches are highlighted and you can jump to them.
 - **Drafts** stay in the composer when you switch screens.
@@ -121,10 +130,17 @@ bar.
   with and which you dismiss, and adjusts.
 - Cards expire on their own. At most 12 are shown at once.
 
-Some cards come from built-in automations: the **morning briefing** (08:30 by default; change it
-in Settings → Schedules), **meeting prep** shortly before calendar events with attendees, a
-summary after you connect a new account, and suggestions from the weekly review when it spots
-something you do by hand repeatedly.
+Some cards come from built-in automations:
+
+- The **morning briefing** (08:30 by default; change it in Settings → Schedules) covers your day,
+  the news you follow and anything that needs you. Add the RSS, Atom or JSON feeds it should read
+  under **Settings → Schedules → Morning briefing → Feeds** (a website address works too: the box
+  finds its feed). Each feed is an account of the built-in "RSS & Atom feeds" app, which also
+  checks for new posts every hour so an interesting one can reach Home before the next briefing.
+- **Meeting prep** shortly before calendar events with attendees. Its **Join to take notes**
+  button starts meeting notes for that event with one tap.
+- A summary after you connect a new account, and suggestions from the weekly review when it spots
+  something you do by hand repeatedly.
 
 ## 5. Map
 
@@ -133,15 +149,20 @@ projects, events and images) as dots grouped into labelled islands.
 
 - **Zoom** into an island to see its sub-clusters. The breadcrumb at the top shows where you are;
   tap a level to go back up.
-- At the deepest level the dots become a **constellation** of real items. Hover or tap an item to
-  enlarge it and peek inside.
+- At the deepest level the dots become a **constellation** of real items: pictures, video
+  stills, documents (spreadsheets show as small tables), messages, people and mood boards. Hover
+  or tap an item to enlarge it and peek inside; videos play in the peek.
 - **All time / Now** switches between everything and the last 7 days.
 - **Search** lists matches across all items.
 - **Ask the map** a question such as "What was I working on last week?". It highlights the
   matching items, flies to the most relevant island and answers with citations. The microphone
   works here too.
-- In Convo you can ask the assistant to **start a project** from one sentence ("start a project
-  for the kitchen renovation"). It gathers related items, asks you to confirm and links them.
+- **Create** (the `+` button at the top of the Map) has two tabs. **Project** turns one sentence
+  ("the kitchen renovation") into a project: the matching items light up on the map, and **File**
+  puts them in it. **Mood board** builds a board from the saved images that fit a description
+  ("warm wood and green tiles"); the board appears on the Map and as a card on Home. You can
+  also ask for either in Convo ("start a project for the kitchen renovation", "make a mood board
+  of the Lisbon photos").
 
 The map is rebuilt every few hours and fully every night, so new things appear with a delay.
 
@@ -160,6 +181,7 @@ Open **Settings → Memory** to see and edit all of it:
 - **Profile**: add, edit or remove entries.
 - **Memories**: search, filter by tag (with autocomplete), edit or forget. "Show history" shows
   earlier versions: when something changes, the old version is kept with the period it was true.
+  With history on, **True on** picks a date and shows the memories as they stood that day.
 - **Insights**: edit or retire them. Each one shows what caused it.
 - **Entities**: the people, projects and places it knows, with their aliases.
 
@@ -209,8 +231,8 @@ change. Reinstall the evaluation pack with `sudo install.sh --redo evals`.
 
 - **Built-in apps**: Gmail and Google Calendar (with Contacts), any IMAP/SMTP mailbox, CalDAV and
   CardDAV, Slack, Telegram, Discord, Spotify, Notion, GitHub, Home Assistant, a Files/Obsidian
-  folder, Alpha Vantage, arXiv, the Internet Archive, Mercury (business banking, with an API
-  token) and eBay (search and item details, with a developer keyset).
+  folder, Alpha Vantage, arXiv, the Internet Archive, RSS & Atom feeds, Mercury (business
+  banking, with an API token) and eBay (search and item details, with a developer keyset).
 - **Unofficial** (in Settings → Apps and Settings → Tools) marks integrations that are not made
   or endorsed by the service they connect to: the bundled site skills, such as Robinhood, Kalshi,
   Booking.com, Uber and AMC, which drive the website in the box browser, and apps whose author
@@ -223,8 +245,16 @@ change. Reinstall the evaluation pack with `sudo install.sh --redo evals`.
   also ask in Convo ("install the Whoop app"); installs always need your approval. The curated
   catalog will appear here once its index is published.
 - **Several accounts per app.** Each account (connection) can be renamed, signed in again or
-  removed. Removing an account keeps what the assistant already learned from it, unless you also
-  choose to delete its data.
+  removed. Removing an account or an app keeps what the assistant already learned from it, unless
+  you also choose to delete its data.
+- **Delete data** on an account removes what it brought in (messages, events, the Home cards and
+  Map items made from them) while it stays connected. **Data from removed apps** lists what
+  removed apps and accounts left behind, so you can delete it later. Facts the assistant took
+  straight into memory from such an item cannot be traced back to it and stay; edit them in
+  Settings → Memory.
+- **Updates.** Apps from a container image or the catalog update themselves daily. An app you
+  deployed yourself can be updated in place with **Update** (see
+  [Using the box from other tools](#16-using-the-box-from-other-tools)).
 
 The Google apps need an OAuth client that you create in Google Cloud. Publish the app there:
 Google expires sign-ins after 7 days for apps left in "Testing". Gmail can use an IMAP app
@@ -313,12 +343,16 @@ theme and dim it at night. **LEDs off** in the quick menu turns it off for now.
 
 **Settings → Remote access**:
 
-- **Tailscale** (recommended): sign in with the link shown, then turn on remote access. The box
-  gets an HTTPS address on your tailnet (`https://<name>.ts.net`) that works anywhere, with a
-  valid certificate, so the PWA installs and push notifications work. Nothing is exposed to the
-  public internet. You can point it at a self-hosted Headscale server with **Login server**.
+- **Tailscale** (recommended): turn on remote access and sign in with the link shown. The
+  switch stays on while you sign in, and the box finishes the setup as soon as the sign-in goes
+  through, even if that is later. The box gets an HTTPS address on your tailnet
+  (`https://<name>.ts.net`) that works anywhere, with a valid certificate, so the PWA installs and
+  push notifications work. Nothing is exposed to the public internet. You can point it at a
+  self-hosted Headscale server with **Login server**.
 - **Home network**: the LAN address `https://opentruffle.local:7443`, which needs the local CA on
-  each device (see [First run](#1-first-run)).
+  each device (see [First run](#1-first-run)). This panel offers the certificate for download and
+  shows its fingerprint. When the box's network address changes, it gets a new certificate within
+  about a minute, without a restart.
 
 You still sign in on every device: being on the tailnet is not enough.
 
@@ -340,8 +374,8 @@ You still sign in on every device: being on the tailnet is not enough.
 
 ## 14. Models and performance
 
-**Settings → Models** shows the engines, their speed, memory use, slots, and how long tasks take
-to finish. It is also where you switch the **profile**:
+**Settings → Models** shows the engines, their speed, memory use and slots. It is also where you
+switch the **profile**:
 
 | Profile | What it runs | Dream |
 | --- | --- | --- |
@@ -351,30 +385,45 @@ to finish. It is also where you switch the **profile**:
 | `max` | Qwen3.8-Flash-Next on Gufo: the largest model, using almost all memory | Off |
 
 A switch checks that the model files are present and fit in memory, and switches back if the new
-engines fail to start. `max` needs its own download (`ot models pull --profile max`).
+engines fail to start. `max` needs its own download (`ot models pull --profile max`). Long-context
+jobs larger than a normal conversation need `standard` or `lean`.
 
 ## 15. Updates, backups and reset
 
 **Settings → System**:
 
-- **Updates**: shows the current version, a **Check now** button and, when a new signed release
-  is out, **Download and install** (or **Install and restart** once it is downloaded). Daily
-  automatic checks are turned on in **Settings → Privacy → Internet → Check for updates**.
-  Installing backs up the database first and rolls back automatically if the new version does
-  not come up.
+- **Updates**: shows the current version, a **Check now** button (it works even with daily
+  checks off) and, when a new signed release is out, **Download and install** (or **Install and
+  restart** once it is downloaded). Daily automatic checks are turned on in **Settings → Privacy
+  → Internet → Check for updates**; when one finds a release, the box downloads it in the
+  background and tells you with a Home card and a notification. Installing backs up the database
+  first and rolls back automatically if the new version does not come up. The outcome of the last
+  update, a rollback included, stays on this page (and in `ot update status`).
+- **Long-context jobs**: the recent long jobs, with a way to cancel one.
+- **Storage**: free space for the box's data. It warns under 50 GiB and turns critical under
+  5 GiB, because Dream, backups and model downloads need room.
+- **Time to finish**: how long finished tasks took over the last 7 days (p50, p90 and p99), for
+  each kind of trigger (your messages, Home cards, schedules, background work and so on).
+  `ot status` shows it too.
 - **Backup**: the box backs up every night at 03:30 and keeps the last 7. **Back up now** takes
   one immediately. Models are not backed up; they can be downloaded again.
 - **Logs**: the recent log, for troubleshooting.
 - **Factory reset**: erases all data and restarts into onboarding. You can keep the downloaded
   models to avoid downloading them again.
 
-Restoring a backup and resetting from the shell are described in [install.md](install.md#backups).
+To restore a backup, run `ot restore latest` (or a date) from any computer where `ot` is signed
+in: the box restarts with the backup and keeps the current database aside. Restoring and
+resetting from the shell are described in [install.md](install.md#backups).
 
 ## 16. Using the box from other tools
 
 - **The `ot` command line** is installed on the box. Run `ot login` once, then for example
   `ot convo "what's on my calendar tomorrow?"`, `ot status` or `ot doctor`. `ot help` lists
-  everything. From another machine, `ot scan` finds boxes on the LAN.
+  everything. From another machine, `ot scan` finds boxes on the LAN, and
+  `ot connect opentruffle.local --ca-fingerprint <sha256>` signs in over the LAN after checking
+  the box's certificate against the fingerprint from Settings → Remote access (or use
+  `--fetch-ca` to see it and confirm). `ot infer` talks to the model directly, with images
+  (`--attach`).
 - **API keys**: create them in **Settings → Account → API keys** with only the scopes you need:
   `infer` (the OpenAI-compatible API), `mcp` (the MCP server), `shortcuts`, `api` (the full
   HTTP API) or `admin`.
@@ -409,6 +458,9 @@ needs setup answers the accounts never gave, it offers **Reinstall** instead.
 | A Dream made things worse | Open the Dream screen and use **Roll back to this** on an earlier night, or **Reset to base**. |
 | No notifications on iPhone | Notifications only work from the Home Screen app, after allowing them there. Check quiet hours. |
 | Voice does not work | Allow the microphone for the app; check Settings → Audio. |
+| "Meeting notes are not supported in this browser" | That browser records only MP4 audio. Use Chrome, Edge, Firefox or a newer Safari. |
+| Videos are never described or found | The box needs `ffmpeg`, which the installer does not add (see the [install troubleshooting](install.md#troubleshooting)). |
+| Settings → System says storage is low | Delete the model files of profiles you do not use (`ot models list` shows them) or old exports, or add disk space. Dream, backups and updates need room. |
 
 For problems with the installation itself, see the troubleshooting table in
 [install.md](install.md#troubleshooting).

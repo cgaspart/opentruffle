@@ -34,7 +34,7 @@ Key facts for agents:
 - `ot apps list|catalog|create|validate|deploy [--dry-run] [--update|--replace]|remove`; `ot connections list|add|set|reconnect|remove`
 - `ot load all|skills|examples [--agent claude|codex|all] [--project] [--dry-run]`: install these agent skills into Claude Code / Codex and copy the example apps
 - `ot status`, `ot doctor [--no-benchmark] [--out-dir d]`, `ot models pull|list|verify`, `ot profile [name] [--wait]`, `ot airgap on|off|status`, `ot remote on|off|status`
-- `ot backup`, `ot restore <file|date|latest> [--extras]`, `ot reset [--all]`, `ot update check|apply`, `ot logs`, `ot settings get|set`, `ot keys list|create|revoke`, `ot devices list|remove|clear-other` (alias `ot users`)
+- `ot backup`, `ot restore <file|date|latest> [--extras]`, `ot reset [--all]`, `ot update check|status|download|apply`, `ot logs`, `ot settings get|set`, `ot keys list|create|revoke`, `ot devices list|remove|clear-other` (alias `ot users`)
 - `ot dream status|run-now|wake|activate <id|base>|doctor`
 - `ot help <command>`, `ot help exit-codes`
 

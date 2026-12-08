@@ -7,8 +7,10 @@ description: Operate an opentruffle box with the `ot` CLI - status, `ot doctor` 
 
 Most commands talk to core over its HTTP API (the local control channel is
 `http://127.0.0.1:7300` on the box). A few must run **on the box** because they touch files or
-units directly: `ot doctor`, `ot models`, `ot dream doctor` and `ot restore`. Run those as the
-service user, `sudo -u opentruffle ot …`. Run `ot restore` as root or as the service user.
+units directly: `ot doctor`, `ot models` and `ot dream doctor --local`. Run those as the
+service user, `sudo -u opentruffle ot …`. `ot restore` goes through core when core is reachable
+and the CLI is signed in with the `admin` scope; otherwise it runs on the box as root or as the
+service user.
 
 ## Health
 
@@ -77,22 +79,27 @@ explicit request.
 
 ```sh
 ot backup --json                         # snapshot now → <data>/backups/opentruffle-<date>.sqlite.zst
-ot restore --list --json                 # on the box
-sudo ot restore latest --yes             # or a date (2026-12-01) or a path
-sudo ot restore 2026-12-01 --extras --yes  # also adapters/ and vault/
+ot restore --list --json                 # the box's backups, newest first
+ot restore latest --yes                  # or a date (2026-12-01)
+ot restore 2026-12-01 --extras --yes     # also adapters/ and vault/
+sudo ot restore /path/to/backup.sqlite.zst --yes   # a file path, --local or core down: on the box
 ```
 
-`ot restore` decompresses and checks the snapshot, stops `opentruffle-core`, keeps the current
-database as `db/opentruffle.sqlite.pre-restore-<timestamp>` (with its WAL), puts the backup in
-place, and starts core again. It waits until core answers. If anything fails, it puts the previous database
-back. It discards everything since the backup, so restore only when the user asks for it.
+Through core, `ot restore` asks core to check and stage the snapshot; core restarts and swaps it
+in before it opens the database, and the command succeeds only once the restarted core confirms
+it applied that backup. On the box (core down, `--local`, `--no-start` or a file path) it stops
+`opentruffle-core`, puts the backup in place and starts core again. Either way the current
+database is kept as `db/opentruffle.sqlite.pre-restore-<timestamp>` (with its WAL). It discards
+everything since the backup from the live database, so restore only when the user asks for it.
 
 ## Factory reset, updates
 
 ```sh
 ot reset --yes [--all]      # erase all data; --all also deletes the models. Only on explicit request.
-ot update check --json
-ot update apply --json      # signed release; rolls back on failure
+ot update check --json      # asks now, even with daily checks off
+ot update status --json     # last check, download, last update's outcome (rollbacks too)
+ot update download --json   # stage the release in the background
+ot update apply --json      # signed release; downloads first if needed; rolls back on failure
 ```
 
 ## Keys, devices, settings

@@ -215,6 +215,26 @@ OT_CONFIG_NAME=Ada python -m hello_app cycle      # prints JSONL
 OT_MCP_HOST=127.0.0.1 OT_MCP_PORT=8080 python -m hello_app serve
 ```
 
+To build and ship one with the `ot` CLI:
+
+```sh
+ot apps create ./hello-app --name "Hello"   # scaffold from templates/app-python
+ot apps validate ./hello-app                # manifest and files
+ot apps deploy ./hello-app --dry-run        # the plan: request, install steps, missing answers
+ot apps deploy ./hello-app --answer name=Ada
+ot apps deploy ./hello-app --update         # redeploy in place, keeping connections and data
+ot apps deploy ./hello-app --replace --yes  # uninstall (data kept) and install again
+```
+
+A local directory is installed from core's own disk when core runs on the same machine; against
+a box elsewhere, `ot apps deploy` packs the directory and uploads it (`POST /api/apps/bundles`,
+or `--upload` to force it). Uploaded code is treated like a git checkout: outside dev mode it
+runs in a container, so it needs a `build` or an `image`. `--update` keeps the app's
+connections, sign-ins, permissions, schedules and data, and is refused when the new manifest adds
+or changes install steps the existing connections cannot answer; use `--replace` then.
+Settings → Apps → **Update** does the same from the PWA. `ot load examples` copies complete
+example apps to start from.
+
 ## 4. OAuth, secrets and the vault
 
 - **Remote MCP servers.** Install a remote server by its URL. opentruffle probes it unauthenticated. On a 401, it:
