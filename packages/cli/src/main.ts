@@ -5,6 +5,7 @@ import { approvalsCommand, convoCommand } from './commands/convo.js';
 import { doctorCommand } from './commands/doctor.js';
 import { dreamCommand } from './commands/dream.js';
 import { inferCommand } from './commands/infer.js';
+import { loadCommand } from './commands/load.js';
 import { modelsCommand } from './commands/models.js';
 import { restoreCommand } from './commands/restore.js';
 import { scanCommand } from './commands/scan.js';
@@ -31,6 +32,7 @@ export const COMMAND_GROUPS: { title: string; commands: Command[] }[] = [
     title: 'Use',
     commands: [convoCommand, approvalsCommand, inferCommand, appsCommand, connectionsCommand, dreamCommand],
   },
+  { title: 'Coding agents', commands: [loadCommand] },
   {
     title: 'Operate',
     commands: [
@@ -83,7 +85,8 @@ export function rootHelp(version: string): string {
     '',
     EXIT_CODE_HELP,
     '',
-    'Docs for coding agents: docs/agent-skills/ and docs/llms.txt.',
+    'Coding agents: `ot load all` installs the agent skills (Claude Code, Codex) and example apps;',
+    'see also docs/agent-skills/ and docs/llms.txt.',
   );
   return `${lines.join('\n')}\n`;
 }

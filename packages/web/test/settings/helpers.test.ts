@@ -338,6 +338,7 @@ describe('section registry', () => {
       'remote',
       'privacy',
       'ambient',
+      'developers',
       'system',
     ]) {
       expect(findSection(id)?.id).toBe(id);

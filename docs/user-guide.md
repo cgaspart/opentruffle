@@ -363,7 +363,12 @@ Restoring a backup and resetting from the shell are described in [install.md](in
   approval for an action, the reply ends with "Open the app to approve."
 
 Ready-made instructions for coding agents are in [agent-skills/](agent-skills/README.md) and
-[llms.txt](llms.txt).
+[llms.txt](llms.txt). `ot load all` installs them as skills for Claude Code and Codex and copies
+the example apps; **Settings → Coding agents** shows the commands with your box's address.
+
+An app you deployed yourself can be updated in place from **Settings → Apps → Update** (or
+`ot apps deploy <dir> --update`): it keeps its accounts and what it learned. When the new version
+needs setup answers the accounts never gave, it offers **Reinstall** instead.
 
 ## 17. When something goes wrong
 

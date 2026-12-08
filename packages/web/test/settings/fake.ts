@@ -529,6 +529,72 @@ export class SettingsBackend extends MockBackend {
         this.advance(s, 1);
         this.json(res, 200, s.session);
       }),
+      // Redeploys (package routes of @opentruffle/apps, outside the shared table).
+      r('GET', '/apps/:id/update', ({ res, m }) => {
+        const app = this.st.apps.find((a) => a.id === decodeURIComponent(m[1]!));
+        if (!app) return this.err(res, 404, 'not_found', 'app not installed');
+        const fixed = app.source === 'builtin' || app.source === 'remote_mcp';
+        this.json(res, 200, {
+          app_id: app.id,
+          updatable: !fixed,
+          reason: fixed ? `${app.name} is built in and updates with opentruffle` : null,
+          source: fixed ? null : `ghcr.io/example/${app.id}:latest`,
+          kind: fixed ? null : 'oci',
+          runner: fixed ? null : 'podman',
+        });
+      }),
+      r('POST', '/apps/update', ({ res, body }) => {
+        const app = this.st.apps.find((a) => a.id === body.app_id);
+        if (!app) return this.err(res, 404, 'not_found', `${String(body.app_id)} is not installed`);
+        const source = String(body.source ?? `ghcr.io/example/${app.id}:latest`);
+        const blockers = source.includes('needs-setup')
+          ? ['new install step "workspace" (text) needs input the installed connections do not have']
+          : [];
+        const next = '1.3.0';
+        const connections = this.st.connections.filter((c) => c.app_id === app.id).length;
+        const result = {
+          app_id: app.id,
+          dry_run: Boolean(body.dry_run),
+          applied: false,
+          from_version: app.version,
+          to_version: next,
+          source,
+          changes:
+            app.version === next
+              ? []
+              : [
+                  { field: 'version', from: app.version, to: next },
+                  ...(blockers.length
+                    ? [
+                        {
+                          field: 'install_steps',
+                          from: { removed: [] },
+                          to: { added: ['text:workspace'], changed: [] },
+                        },
+                      ]
+                    : []),
+                ],
+          blockers,
+          connections,
+        };
+        if (body.dry_run) return this.json(res, 200, result);
+        if (blockers.length)
+          return this.json(res, 409, {
+            error: {
+              code: 'conflict',
+              message: 'cannot update in place; redeploy with --replace',
+              details: { blockers, changes: result.changes },
+            },
+          });
+        const updated = {
+          ...app,
+          version: next,
+          manifest: { ...app.manifest, version: next },
+          updated_at: Date.now(),
+        };
+        this.st.apps = this.st.apps.map((a) => (a.id === app.id ? updated : a));
+        this.json(res, 200, { ...result, applied: true, tools: 4, app: updated });
+      }),
       r('DELETE', '/apps/:id', ({ res, m }) => {
         const id = decodeURIComponent(m[1]!);
         if (!this.st.apps.some((a) => a.id === id)) return this.err(res, 404, 'not_found', 'No such app.');

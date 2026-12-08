@@ -1,7 +1,7 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
 import { openaiRoutes } from '@opentruffle/shared';
-import { type Args, bool, type Command, intOption, numberOption, str } from '../command.js';
+import { type Args, bool, type Command, intOption, list, numberOption, str } from '../command.js';
 import type { Ctx } from '../context.js';
 import { CliError, EXIT, errorMessage, isAbortError, UsageError } from '../exit.js';
 import { type ApiClient, apiError } from '../http/client.js';
@@ -15,9 +15,12 @@ import { readBody } from '../http/transport.js';
  * model the box's own MCP tools (`/mcp`), which the CLI then runs in a loop.
  */
 
+/** A part of a multimodal user message (OpenAI shape, as llama-server and Gufo take it). */
+export type ContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | null;
+  content: string | ContentPart[] | null;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
   reasoning_content?: string;
@@ -47,6 +50,93 @@ export interface InferSettings {
 }
 
 const MAX_TOOL_ROUNDS = 8;
+
+// ---------------------------------------------------------------------------
+// Image input (`--attach`, `/attach`): images go to the engine inline as data: URLs (the if2
+// API takes jpeg, png and bmp; the engine's decoder also reads gif). Remote http(s) URLs are
+// passed through for the engine to fetch.
+// ---------------------------------------------------------------------------
+
+/** Largest image sent inline (before base64). */
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+/** Most images one message may carry. */
+export const MAX_IMAGES_PER_MESSAGE = 8;
+
+export interface ImageAttachment {
+  /** What the user named (file name or URL), for listings. */
+  name: string;
+  mime: string | null;
+  bytes: number | null;
+  /** `data:<mime>;base64,…` or the http(s) URL. */
+  url: string;
+}
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** The image type from its first bytes (extensions lie); null when it is not a supported image. */
+export function sniffImageMime(data: Buffer): string | null {
+  if (data.length >= 8 && data.subarray(0, 8).equals(PNG_MAGIC)) return 'image/png';
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg';
+  if (data.length >= 6 && /^GIF8[79]a$/.test(data.subarray(0, 6).toString('latin1'))) return 'image/gif';
+  if (data.length >= 26 && data[0] === 0x42 && data[1] === 0x4d) return 'image/bmp';
+  return null;
+}
+
+const MIB = 1024 * 1024;
+
+/** Read an image file (or take an http(s) / data: URL) for a user message. */
+export function loadImage(cwd: string, ref: string, home?: string): ImageAttachment {
+  const r = ref.trim();
+  if (!r) throw new UsageError('missing image path or URL');
+  if (/^https?:\/\//i.test(r)) {
+    if (!URL.canParse(r)) throw new UsageError(`not a valid URL: ${r}`);
+    return { name: r, mime: null, bytes: null, url: r };
+  }
+  if (/^data:/i.test(r)) {
+    const m = /^data:(image\/(?:png|jpeg|gif|bmp));base64,([A-Za-z0-9+/=]+)$/i.exec(r);
+    if (!m) throw new UsageError('a data: URL must be a base64 png, jpeg, gif or bmp image');
+    const bytes = Math.floor((m[2]!.length * 3) / 4);
+    if (bytes > MAX_IMAGE_BYTES) throw new UsageError(`the image is larger than ${MAX_IMAGE_BYTES / MIB} MiB`);
+    return { name: 'data URL', mime: m[1]!.toLowerCase(), bytes, url: r };
+  }
+  const path = resolve(cwd, home ? r.replace(/^~(?=\/)/, home) : r);
+  let data: Buffer;
+  try {
+    const st = statSync(path);
+    if (!st.isFile()) throw new Error('not a file');
+    if (st.size > MAX_IMAGE_BYTES) {
+      throw new CliError(
+        `${r} is ${(st.size / MIB).toFixed(1)} MiB; images are limited to ${MAX_IMAGE_BYTES / MIB} MiB`,
+        EXIT.usage,
+      );
+    }
+    data = readFileSync(path);
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    throw new CliError(`cannot read ${r}: ${errorMessage(err)}`, EXIT.usage);
+  }
+  const mime = sniffImageMime(data);
+  if (!mime) throw new CliError(`${r} is not a png, jpeg, gif or bmp image`, EXIT.usage);
+  return { name: basename(path), mime, bytes: data.length, url: `data:${mime};base64,${data.toString('base64')}` };
+}
+
+/** A user message: plain text, or text plus image parts. */
+export function userMessage(text: string, images: readonly ImageAttachment[]): ChatMessage {
+  if (!images.length) return { role: 'user', content: text };
+  if (images.length > MAX_IMAGES_PER_MESSAGE) {
+    throw new UsageError(`at most ${MAX_IMAGES_PER_MESSAGE} images per message`);
+  }
+  return {
+    role: 'user',
+    content: [
+      ...(text ? [{ type: 'text' as const, text }] : []),
+      ...images.map((i) => ({ type: 'image_url' as const, image_url: { url: i.url } })),
+    ],
+  };
+}
+
+export const describeImage = (i: ImageAttachment): string =>
+  `${i.name}${i.mime ? ` (${i.mime}${i.bytes !== null ? `, ${Math.max(1, Math.round(i.bytes / 1024))} KiB` : ''})` : ''}`;
 const CHAT_PATH = openaiRoutes['POST /v1/chat/completions'].path;
 
 interface StreamChunk {
@@ -282,13 +372,18 @@ async function connectMcp(
 }
 
 const REPL_HELP = `Commands:
-  /help              this help
-  /reset             forget the conversation (keeps the system prompt)
-  /system [text]     show or set the system prompt (resets the conversation)
-  /reasoning on|off  turn reasoning on or off (default: the server's)
-  /model [id]        show or set the model
-  /mcp [on|off]      list the box's MCP tools, or give them to the model
-  /exit              quit (or Ctrl-D)
+  /help                 this help
+  /attach <file|url>    add an image (png, jpeg, gif, bmp) to your next message
+  /attach               list the images waiting for your next message
+  /detach               drop them
+  /reset                forget the conversation (keeps the system prompt)
+  /system [text]        show or set the system prompt (resets the conversation)
+  /reasoning on|off     turn reasoning on or off (default: the server's)
+  /model [id]           show or set the model
+  /temperature [t|off]  show or set the sampling temperature
+  /max-tokens [n|off]   show or set the answer length limit
+  /mcp [on|off]         list the box's MCP tools, or give them to the model
+  /exit                 quit (or Ctrl-D)
 Ctrl-C stops the current answer.`;
 
 async function repl(ctx: Ctx, client: ApiClient, a: Args): Promise<number> {
@@ -299,6 +394,8 @@ async function repl(ctx: Ctx, client: ApiClient, a: Args): Promise<number> {
   let tools: McpTool[] = [];
   if (bool(a, 'mcp')) ({ mcp, tools } = await connectMcp(ctx, client));
   const showReasoning = bool(a, 'show-reasoning');
+  let pending: ImageAttachment[] = list(a, 'attach').map((f) => loadImage(ctx.deps.cwd, f, ctx.env.HOME));
+  if (pending.length) ctx.err(`${pending.length} image(s) will go with your first message`);
   ctx.err(
     `Connected to ${client.origin}${CHAT_PATH}${mcp ? ` with ${tools.length} MCP tools` : ''}. /help for commands, Ctrl-D to quit.`,
   );
@@ -335,6 +432,34 @@ async function repl(ctx: Ctx, client: ApiClient, a: Args): Promise<number> {
         } else if (cmd === 'model') {
           if (arg) s.model = arg;
           ctx.err(`model ${s.model ?? '(server default)'}`);
+        } else if (cmd === 'attach') {
+          if (arg) {
+            if (pending.length >= MAX_IMAGES_PER_MESSAGE)
+              throw new UsageError(`at most ${MAX_IMAGES_PER_MESSAGE} images per message`);
+            const img = loadImage(ctx.deps.cwd, arg, ctx.env.HOME);
+            pending.push(img);
+            ctx.err(`attached ${describeImage(img)}; it goes with your next message`);
+          } else if (!pending.length) ctx.err('no images attached (/attach <file|url>)');
+          else for (const i of pending) ctx.err(`  ${describeImage(i)}`);
+        } else if (cmd === 'detach') {
+          ctx.err(pending.length ? `dropped ${pending.length} image(s)` : 'no images attached');
+          pending = [];
+        } else if (cmd === 'temperature' || cmd === 'temp') {
+          if (arg === 'off') delete s.temperature;
+          else if (arg) {
+            const t = Number(arg);
+            if (!Number.isFinite(t) || t < 0) throw new UsageError('/temperature takes a number ≥ 0 or off');
+            s.temperature = t;
+          }
+          ctx.err(`temperature ${s.temperature ?? '(server default)'}`);
+        } else if (cmd === 'max-tokens') {
+          if (arg === 'off') delete s.maxTokens;
+          else if (arg) {
+            if (!/^\d+$/.test(arg) || Number(arg) < 1)
+              throw new UsageError('/max-tokens takes a positive integer or off');
+            s.maxTokens = Number(arg);
+          }
+          ctx.err(`max tokens ${s.maxTokens ?? '(server default)'}`);
         } else if (cmd === 'mcp') {
           if (arg === 'off') {
             mcp = null;
@@ -353,7 +478,9 @@ async function repl(ctx: Ctx, client: ApiClient, a: Args): Promise<number> {
         } else ctx.err(`unknown command /${cmd} (try /help)`);
         continue;
       }
-      messages.push({ role: 'user', content: input });
+      const images = pending;
+      pending = [];
+      messages.push(userMessage(input, images));
       const before = messages.length;
       let wroteText = false;
       let turnSignal: AbortSignal | undefined;
@@ -377,13 +504,13 @@ async function repl(ctx: Ctx, client: ApiClient, a: Args): Promise<number> {
         if (wroteText) ctx.out();
       } catch (err) {
         if (wroteText) ctx.out();
+        // Drop the unanswered turn so the next question starts clean; its images stay attached.
+        messages.splice(before - 1);
+        pending = [...images, ...pending];
         if (turnSignal?.aborted || isAbortError(err)) {
-          // Drop the unanswered turn so the next question starts clean.
-          messages.splice(before - 1);
-          ctx.err('stopped');
+          ctx.err(`stopped${images.length ? ` (${images.length} image(s) still attached)` : ''}`);
           continue;
         }
-        messages.splice(before - 1);
         throw err;
       }
     } catch (err) {
@@ -399,7 +526,7 @@ export const inferCommand: Command = {
   summary: 'chat with the model directly over /v1 (no agent, no memory); REPL or one-shot',
   usage: '[prompt...]',
   description: `Without a prompt (and with a terminal) starts a REPL; /mcp lists the box's MCP tools and
-/mcp on lets the model call them. A prompt argument or piped stdin is one-shot. stdin is
+/mcp on lets the model call them; /attach adds an image to the next message. A prompt argument or piped stdin is one-shot. stdin is
 read only when no prompt argument is given, or with --stdin (then appended to the prompt).
 Needs an API key with scope infer (and mcp for --mcp).
 
@@ -407,7 +534,8 @@ Examples:
   ot infer "translate to German: good morning"
   git diff | ot infer --system "review this diff" --json
   git diff | ot infer --stdin "summarise this diff in one line"
-  ot infer --mcp "what is on my home screen?"`,
+  ot infer --mcp "what is on my home screen?"
+  ot infer --attach receipt.jpg "what did I pay for parking?"`,
   options: {
     model: { type: 'string', value: '<id>', description: 'model id (default: the server default)' },
     system: { type: 'string', value: '<text>', description: 'system prompt' },
@@ -420,6 +548,12 @@ Examples:
     'no-stream': { type: 'boolean', description: 'wait for the whole answer' },
     timeout: { type: 'string', value: '<seconds>', description: 'give up after this long (one-shot)' },
     stdin: { type: 'boolean', description: 'append stdin to the prompt argument' },
+    attach: {
+      type: 'string',
+      multiple: true,
+      value: '<file|url>',
+      description: 'send an image (png, jpeg, gif, bmp; up to 20 MiB) with the prompt',
+    },
   },
   async run(ctx, a) {
     const client = ctx.client();
@@ -436,9 +570,10 @@ Examples:
     const s = settingsFrom(ctx, a);
     const system = systemPrompt(ctx, a);
     const timeout = intOption(a, 'timeout', { min: 1 });
+    const images = list(a, 'attach').map((f) => loadImage(ctx.deps.cwd, f, ctx.env.HOME));
     const messages: ChatMessage[] = [
       ...(system ? [{ role: 'system' as const, content: system }] : []),
-      { role: 'user', content: prompt },
+      userMessage(prompt, images),
     ];
     const started = ctx.deps.now();
     const timedOut = Symbol('timeout');
@@ -485,6 +620,7 @@ Examples:
           finish_reason: r.finish_reason,
           tool_calls: r.tool_calls,
           tools_run: r.tools_run,
+          images: images.map((i) => ({ name: i.name, mime: i.mime, bytes: i.bytes })),
           usage: r.usage,
           wall_ms: ctx.deps.now() - started,
         });

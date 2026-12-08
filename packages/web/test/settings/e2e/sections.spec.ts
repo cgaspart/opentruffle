@@ -15,6 +15,7 @@ const SECTIONS: [id: string, title: string, ready: string][] = [
   ['remote', 'Remote access', 'remote'],
   ['privacy', 'Privacy', 'airgap'],
   ['ambient', 'Ambient light', 'ambient-light'],
+  ['developers', 'Coding agents', 'agent-skills'],
   ['system', 'System', 'updates'],
 ];
 
