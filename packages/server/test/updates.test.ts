@@ -128,7 +128,7 @@ describe('Updates', () => {
     expect(cards).toHaveLength(2);
   });
 
-  it('announces once when the first download fails and a later check stages it', async () => {
+  it('replaces the downloading card when the download fails, and a later check stages it', async () => {
     const u = updates();
     failDownloads = 1;
     await expect(u.check()).rejects.toThrow(/HTTP 504/);
@@ -138,16 +138,53 @@ describe('Updates', () => {
     expect(u.info()).toMatchObject({ latest: '1.1.0', available: true, downloaded: false });
     expect(u.status()).toMatchObject({ downloading: false, download_error: expect.stringMatching(/HTTP 504/) });
 
+    // The "Downloading" card is replaced: the download failed and can be retried.
+    expect(cards.map((c) => [c.dedupe_key, c.title])).toEqual([
+      ['system-update', 'Downloading opentruffle 1.1.0'],
+      ['system-update', 'Could not download opentruffle 1.1.0'],
+    ]);
+    expect(cards[1]?.actions).toEqual([
+      expect.objectContaining({ type: 'navigate', href: '/settings/system#updates' }),
+    ]);
+
     const info = await u.check();
     expect(info).toMatchObject({ latest: '1.1.0', downloaded: true });
     expect(u.status().download_error).toBeNull();
     await new Promise((r) => setTimeout(r, 0));
-    // The retry does not announce the download again, only that it is ready.
-    expect(notes).toHaveLength(2);
-    expect(notes[1]).toMatchObject({ title: 'opentruffle 1.1.0 is ready', body: 'Apply it from Settings → System.' });
+    // The retry announces the download again, then that it is ready.
+    expect(notes.map((n) => n.title)).toEqual([
+      'Downloading opentruffle 1.1.0',
+      'Downloading opentruffle 1.1.0',
+      'opentruffle 1.1.0 is ready',
+    ]);
+    expect(notes[2]).toMatchObject({ body: 'Apply it from Settings → System.' });
+    expect(cards.at(-1)?.title).toBe('opentruffle 1.1.0 is ready');
     await u.check();
     await new Promise((r) => setTimeout(r, 0));
-    expect(notes).toHaveLength(2);
+    expect(notes).toHaveLength(3);
+  });
+
+  it('"Check now" answers once the release is recorded and downloads in the background', async () => {
+    const u = updates({ check: false });
+    const r = await u.checkNow();
+    expect(r).toMatchObject({ latest: '1.1.0', available: true, downloading: true, downloading_version: '1.1.0' });
+    await u.settled();
+    await new Promise((res) => setTimeout(res, 0));
+    expect(u.status()).toMatchObject({ downloaded: true, downloading: false });
+    expect(notes.map((n) => n.title)).toEqual(['Downloading opentruffle 1.1.0', 'opentruffle 1.1.0 is ready']);
+    // Already staged: nothing to download.
+    expect(await u.checkNow()).toMatchObject({ downloaded: true, downloading: false });
+
+    // A release without assets is announced as available (applied with the installer).
+    release = { tag_name: 'v1.2.0', body: 'Even faster.' };
+    expect(await u.checkNow()).toMatchObject({ latest: '1.2.0', downloading: true });
+    await u.settled();
+    await new Promise((res) => setTimeout(res, 0));
+    expect(u.status()).toMatchObject({ downloaded: false, download_error: expect.stringMatching(/no linux-x64/) });
+    expect(notes.at(-1)?.title).toBe('opentruffle 1.2.0 is ready');
+    expect(cards.at(-1)?.title).toBe('opentruffle 1.2.0 is ready');
+    settings.set('airgap', true);
+    await expect(u.checkNow()).rejects.toMatchObject({ code: 'airgap' });
   });
 
   it('lets the owner turn the check off even when the toml turned it on', async () => {

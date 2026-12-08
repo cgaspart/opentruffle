@@ -84,17 +84,21 @@ test.describe('remote access and the home network', () => {
 });
 
 test.describe('updates', () => {
-  test('"Check now" asks the box to check, and "Download and install" downloads first', async ({
-    page,
-    fake,
-    settings,
-  }) => {
+  test('"Check now" answers at once and shows the download it started', async ({ page, fake, settings }) => {
     await settings('/settings/system');
     const panel = page.getByTestId('updates');
     await expect(panel).toContainText('Version 0.2.0 is available');
     await panel.getByRole('button', { name: 'Check now' }).click();
     await expect.poll(async () => (await requestsTo(fake, 'POST', '/system/updates/check')).length).toBe(1);
+    await expect(panel.getByTestId('update-downloading')).toContainText('Downloading…');
+    await expect(panel.getByRole('button', { name: 'Install and restart' })).toBeVisible({ timeout: 15_000 });
+    expect((await fake.state()).updates).toMatchObject({ downloaded: true, applied: false });
+  });
 
+  test('"Download and install" downloads first', async ({ page, fake, settings }) => {
+    await settings('/settings/system');
+    const panel = page.getByTestId('updates');
+    await expect(panel).toContainText('Version 0.2.0 is available');
     await panel.getByRole('button', { name: 'Download and install' }).click();
     await expect(panel.getByTestId('update-downloading')).toContainText('Downloading, then installing');
     // The panel polls while it downloads, then the update unit starts.

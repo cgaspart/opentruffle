@@ -97,6 +97,11 @@ export class SystemError extends Error {
   }
 }
 
+/** How often core runs `tailscale up` to revive a stopped or signed-out node while the switch is on. */
+export const REMOTE_REVIVE_MS = 30_000;
+/** How long a sign-in link from `tailscale up` is shown when `tailscale status` has none. */
+const LOGIN_URL_TTL_MS = 10 * 60_000;
+
 /** Installer-owned paths (deploy/lib, deploy/systemd). */
 export const AIRGAP_STATUS_FILE = '/run/opentruffle-airgap/status.json';
 export const airgapMarker = (dataDir: string) => join(dataDir, 'airgap.on');
@@ -492,6 +497,13 @@ export class SystemService {
   private serveInflight: Promise<boolean> | null = null;
   private lastServeError: string | null = null;
   private remoteTimer: ReturnType<typeof setInterval> | null = null;
+  /** Bumped when the owner turns remote access off: a serve started before it discards itself. */
+  private remoteGen = 0;
+  /** The last `tailscale up` core ran (setRemote or a revive), for the revive rate limit. */
+  private lastUpAt: number | null = null;
+  private upInflight: Promise<void> | null = null;
+  /** The sign-in link the last `tailscale up` printed (status --json may not carry it). */
+  private pendingLogin: { url: string; at: number } | null = null;
 
   private serveTarget(): string {
     return this.d.serveTarget ?? `http://127.0.0.1:${this.d.config.server.port}`;
@@ -504,15 +516,21 @@ export class SystemService {
    */
   private ensureServe(): Promise<boolean> {
     if (this.serving) return Promise.resolve(true);
-    this.serveInflight ??= this.applyServe().finally(() => {
+    this.serveInflight ??= this.applyServe(this.remoteGen).finally(() => {
       this.serveInflight = null;
     });
     return this.serveInflight;
   }
 
-  private async applyServe(): Promise<boolean> {
+  /** The owner still wants remote access, and nobody turned it off since `gen`. */
+  private remoteWanted(gen: number): boolean {
+    return gen === this.remoteGen && this.d.settings.get('remote').enabled && !this.d.settings.get('airgap');
+  }
+
+  private async applyServe(gen: number): Promise<boolean> {
     const target = this.serveTarget();
     const st = await this.d.run('tailscale', ['serve', 'status', '--json'], { timeoutMs: 15_000 });
+    if (!this.remoteWanted(gen)) return false;
     if (st.code === 0 && servesTarget(st.stdout, target)) {
       this.serving = true;
       this.lastServeError = null;
@@ -525,10 +543,61 @@ export class SystemService {
       this.d.log.warn('tailscale serve failed', { detail: this.lastServeError });
       return false;
     }
+    if (!this.remoteWanted(gen)) {
+      // Turned off while `serve` ran: undo it rather than serve the box against the switch.
+      const reset = await this.d.run('tailscale', ['serve', 'reset'], { timeoutMs: 30_000 });
+      if (reset.code !== 0)
+        this.d.log.warn('tailscale serve reset failed', {
+          detail: commandError('tailscale', ['serve', 'reset'], reset),
+        });
+      return false;
+    }
     this.d.log.info('remote access is served on the tailnet', { target });
     this.serving = true;
     this.lastServeError = null;
     return true;
+  }
+
+  /**
+   * The switch is on but the node is stopped (`tailscale down`, tailscaled started with
+   * WantRunning=false) or needs a sign-in without a link (an expired node key): run
+   * `tailscale up` in the background, at most once per REMOTE_REVIVE_MS, to bring the node back
+   * or get a fresh sign-in link. The next status read shows the outcome.
+   */
+  private reviveRemote(): void {
+    const now = this.d.clock.now();
+    if (this.upInflight || (this.lastUpAt !== null && now - this.lastUpAt < REMOTE_REVIVE_MS)) return;
+    this.lastUpAt = now;
+    const gen = this.remoteGen;
+    const login = this.d.settings.get('remote').login_server ?? undefined;
+    this.upInflight = this.tailscaleUp(login)
+      .then((authUrl) => {
+        if (authUrl && gen === this.remoteGen) this.pendingLogin = { url: authUrl, at: this.d.clock.now() };
+      })
+      .catch((err) => this.d.log.warn('tailscale up failed', { err }))
+      .finally(() => {
+        this.upInflight = null;
+      });
+  }
+
+  /** `tailscale up --json`: returns once there is an auth URL (or the node is up); that URL. */
+  private async tailscaleUp(login: string | undefined): Promise<string | null> {
+    this.lastUpAt = this.d.clock.now();
+    const args = ['up', '--json', '--timeout=20s', ...(login ? [`--login-server=${login}`] : [])];
+    const r = await this.d.run('tailscale', args, { timeoutMs: 30_000 });
+    if (r.code !== 0 && r.code !== 127)
+      this.d.log.warn('tailscale up failed', { detail: commandError('tailscale', args, r) });
+    try {
+      return (JSON.parse(r.stdout) as { AuthURL?: string }).AuthURL || null;
+    } catch {
+      return /https:\/\/\S+/.exec(`${r.stdout}\n${r.stderr}`)?.[0] ?? null;
+    }
+  }
+
+  /** The sign-in link from the last `tailscale up`, while it is fresh. */
+  private pendingLoginUrl(): string | null {
+    const p = this.pendingLogin;
+    return p && this.d.clock.now() - p.at < LOGIN_URL_TTL_MS ? p.url : null;
   }
 
   /**
@@ -569,6 +638,9 @@ export class SystemService {
       if (/logged out|NeedsLogin/i.test(`${r.stdout}${r.stderr}`)) state = 'needs_login';
     }
     if (state !== 'running') this.serving = false;
+    if (state === 'running') this.pendingLogin = null;
+    else loginUrl ??= this.pendingLoginUrl();
+    if (wanted && (state === 'stopped' || (state === 'needs_login' && !loginUrl))) this.reviveRemote();
     let url: string | null = null;
     if (wanted && state === 'running' && dnsUrl && (await this.ensureServe())) url = dnsUrl;
     this.remoteUrlCache = url;
@@ -592,6 +664,11 @@ export class SystemService {
     const before = this.d.settings.get('remote');
     const login = loginServer ?? before.login_server ?? undefined;
     if (!on) {
+      // A serve started before this discards itself (applyServe); wait for one in flight so the
+      // reset below runs after it.
+      this.remoteGen++;
+      this.pendingLogin = null;
+      await this.serveInflight?.catch(() => false);
       const r = await this.d.run('tailscale', ['serve', 'reset'], { timeoutMs: 30_000 });
       if (r.code !== 0 && r.code !== 127)
         throw new SystemError(502, 'tailscale_failed', commandError('tailscale', ['serve', 'reset'], r));
@@ -609,14 +686,9 @@ export class SystemService {
     }
     let authUrl: string | null = null;
     if (!running) {
-      // `up --json` returns once there is an auth URL (or the node is up).
-      const args = ['up', '--json', '--timeout=20s', ...(login ? [`--login-server=${login}`] : [])];
-      const r = await this.d.run('tailscale', args, { timeoutMs: 30_000 });
-      try {
-        authUrl = (JSON.parse(r.stdout) as { AuthURL?: string }).AuthURL || null;
-      } catch {
-        authUrl = /https:\/\/\S+/.exec(`${r.stdout}\n${r.stderr}`)?.[0] ?? null;
-      }
+      await this.upInflight;
+      authUrl = await this.tailscaleUp(login);
+      this.pendingLogin = authUrl ? { url: authUrl, at: this.d.clock.now() } : null;
     }
     // Saved before the sign-in finishes: remoteStatus (polled by Settings) and the background
     // reconcile put `tailscale serve` in place as soon as the node runs.

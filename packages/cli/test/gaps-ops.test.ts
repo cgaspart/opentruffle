@@ -229,7 +229,9 @@ describe('deleting what a connection brought in (O10)', () => {
     expect(core!.callsTo('DELETE /connections/:id')[0]!.query.get('purge_data')).toBe('false');
 
     const f = await ot(t!, 'connections', 'forget', 'conn-1', '--yes');
-    expect(f.out.trim()).toBe('deleted 12 items from conn-1');
+    expect(f.out.trim()).toBe(
+      'deleted 12 items from conn-1\nfacts already learned from it stay in memory (remove them in Settings → Memory)',
+    );
     const g = await ot(t!, 'apps', 'forget', 'dev.opentruffle.gmail', '--yes', '--json');
     expect(g.json()).toEqual({ ok: true, deleted: 1 });
     expect(deleted).toEqual(['/api/connections/conn-1/data', '/api/apps/dev.opentruffle.gmail/data']);

@@ -51,10 +51,14 @@ async function confirmed(ctx: Ctx, a: Args, question: string): Promise<boolean> 
 async function forget(ctx: Ctx, a: Args, kind: 'connection' | 'app'): Promise<number> {
   const id = requirePositional(a, 0, kind === 'app' ? 'app id' : 'connection id');
   const what = kind === 'app' ? `everything ${id} brought in` : `everything connection ${id} brought in`;
-  if (!(await confirmed(ctx, a, `Delete ${what}? It stays connected (if it still is). [y/N] `))) return EXIT.error;
+  const question = `Delete ${what}, with its Bulletin posts and Home cards? It stays connected (if it still is); facts already learned from it stay in memory. [y/N] `;
+  if (!(await confirmed(ctx, a, question))) return EXIT.error;
   const r = await ctx.client().extra(kind === 'app' ? EXTRA.appData(id) : EXTRA.connectionData(id), PurgeResult);
   if (ctx.json) ctx.printJson(r);
-  else ctx.out(`deleted ${r.deleted} item${r.deleted === 1 ? '' : 's'} from ${id}`);
+  else {
+    ctx.out(`deleted ${r.deleted} item${r.deleted === 1 ? '' : 's'} from ${id}`);
+    ctx.out('facts already learned from it stay in memory (remove them in Settings → Memory)');
+  }
   return EXIT.ok;
 }
 

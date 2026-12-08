@@ -318,6 +318,12 @@ export class Updates {
           this.downloadError = err.message;
           this.applyAfterDownload = false;
           this.d.log.warn('update download failed', { version: latest, err: err.message });
+          // A release without assets never said it was downloading; a failed download did: replace
+          // that Home card, and let the next attempt announce again.
+          if (!(err instanceof UpdateError && err.code === 'no_assets')) {
+            this.d.state.delete(ANNOUNCED_DOWNLOAD_KEY);
+            this.announceDownloadFailed(latest, err.message);
+          }
           throw err;
         },
       ),
@@ -363,6 +369,31 @@ export class Updates {
     const after = this.info();
     this.announceOnce(after);
     return after;
+  }
+
+  /**
+   * "Check now" (`POST /system/updates/check`, `ot update check`): ask GitHub even with the daily
+   * check off (never in air-gap) and answer as soon as the release is recorded. A newer release is
+   * downloaded in the background, as "Download" does, so status() shows `downloading` and a
+   * failed download lands in `download_error` instead of failing the check.
+   */
+  async checkNow(): Promise<UpdateStatus> {
+    if (this.d.settings.get('airgap')) throw new UpdateError('airgap', 'update checks are off in air-gap mode');
+    let found: Awaited<ReturnType<Updates['refresh']>>;
+    try {
+      found = await this.refresh();
+    } catch (err) {
+      throw new UpdateError('check_failed', `the release check failed: ${(err as Error).message}`);
+    }
+    const { rel, latest } = found;
+    const info = this.info();
+    if (info.available && rel && latest && this.canDownload() && this.staged() !== latest) {
+      if (this.inflight?.version !== latest) this.downloadError = null;
+      this.followDownload(this.stage(rel, latest));
+    } else {
+      this.announceOnce(info);
+    }
+    return this.status();
   }
 
   /**
@@ -420,9 +451,33 @@ export class Updates {
           this.d.log.warn('update apply after download failed', { err: (err as Error).message });
         }
       })
-      .catch(() => {
-        // recorded by stage() as download_error
+      .catch((err: unknown) => {
+        // Recorded by stage() as download_error. A release without assets is still announced as
+        // available: it is applied with the installer.
+        if (err instanceof UpdateError && err.code === 'no_assets') this.announceOnce(this.info());
       });
+  }
+
+  /** Replace the "Downloading" Home card: the download stopped, and the owner can retry it. */
+  private announceDownloadFailed(version: string, error: string) {
+    const title = `Could not download opentruffle ${version}`;
+    const body = 'Retry the download from Settings → System.';
+    try {
+      this.d.cards?.()?.upsert({
+        kind: 'text',
+        title,
+        body,
+        data: { markdown: `**${title}**\n\n${body}\n\n\`${error.slice(0, 300)}\`` },
+        actions: [
+          { type: 'navigate', id: 'open', label: 'Open Settings', href: '/settings/system#updates', style: 'primary' },
+        ],
+        priority: 30,
+        dedupe_key: 'system-update',
+        source_context_ids: [],
+      });
+    } catch (err) {
+      this.d.log.warn('update announcement failed', { err });
+    }
   }
 
   private async announceDownloading(version: string) {

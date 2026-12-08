@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { migrationSources } from '../src/core.js';
 import {
   airgapMarker,
+  REMOTE_REVIVE_MS,
   readProfileRecord,
   type StatFs,
   SystemError,
@@ -269,6 +270,124 @@ describe('SystemService', () => {
 
       settings.set('remote', { enabled: true, login_server: null });
       expect(await sys.remoteStatus()).toMatchObject({ on: true, tailscale: 'running', url: null });
+    });
+
+    it('brings a stopped node back up while the switch is on, at most once per interval', async () => {
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Stopped') });
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'up', { stdout: '{}' });
+      const sys = service({ systemd: true });
+      // Off: a stopped node is left alone.
+      expect(await sys.remoteStatus()).toMatchObject({ on: false, tailscale: 'stopped' });
+      expect(run.calls.some((c) => c.args[0] === 'up')).toBe(false);
+
+      settings.set('remote', { enabled: true, login_server: 'https://hs.example' });
+      expect(await sys.remoteStatus()).toMatchObject({ on: true, tailscale: 'stopped', url: null });
+      await until(() => run.calls.some((c) => c.args[0] === 'up'));
+      expect(run.calls.find((c) => c.args[0] === 'up')?.args).toEqual([
+        'up',
+        '--json',
+        '--timeout=20s',
+        '--login-server=https://hs.example',
+      ]);
+      const ups = () => run.calls.filter((c) => c.args[0] === 'up').length;
+      await new Promise((r) => setTimeout(r, 0));
+      await sys.remoteStatus();
+      await sys.reconcileRemote();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(ups()).toBe(1);
+      clock.advance(REMOTE_REVIVE_MS);
+      await sys.remoteStatus();
+      await until(() => ups() === 2);
+
+      // The node is back: it is served, and no more `up`.
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', {});
+      clock.advance(REMOTE_REVIVE_MS);
+      expect(await sys.remoteStatus()).toMatchObject({ tailscale: 'running', url: 'https://box.tail1234.ts.net' });
+      expect(ups()).toBe(2);
+    });
+
+    it('gets a fresh sign-in link when the node needs a sign-in and has none (expired key)', async () => {
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('NeedsLogin') });
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'up', {
+        stdout: JSON.stringify({ AuthURL: 'https://login.tailscale.com/a/again' }),
+      });
+      const sys = service({ systemd: true });
+      settings.set('remote', { enabled: true, login_server: null });
+      expect(await sys.remoteStatus()).toMatchObject({ on: true, tailscale: 'needs_login', login_url: null });
+      await until(async () => (await sys.remoteStatus()).login_url === 'https://login.tailscale.com/a/again');
+      expect(run.calls.filter((c) => c.args[0] === 'up')).toHaveLength(1);
+      // Turning it off forgets the link.
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', {});
+      expect(await sys.setRemote(false)).toMatchObject({ on: false, login_url: null });
+    });
+
+    it('does not leave the box served when the switch goes off while `tailscale serve` runs', async () => {
+      const base = run;
+      let release!: () => void;
+      const hold = new Promise<void>((r) => {
+        release = r;
+      });
+      run = Object.assign(
+        (async (cmd, args, o) => {
+          if (cmd === 'tailscale' && args[0] === 'serve' && args[1] === '--bg') {
+            base.calls.push({ cmd, args: [...args] });
+            await hold;
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          return base(cmd, args, o);
+        }) as FakeRunner,
+        { calls: base.calls, on: base.on },
+      );
+      base.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
+      base.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', { stdout: '{}' });
+      const sys = service({ systemd: true });
+      settings.set('remote', { enabled: true, login_server: null });
+      const polling = sys.remoteStatus();
+      await until(() => base.calls.some((c) => c.args[1] === '--bg'));
+      const off = sys.setRemote(false);
+      await new Promise((r) => setTimeout(r, 10));
+      // The reset waits for the serve in flight.
+      expect(base.calls.some((c) => c.args.join(' ') === 'serve reset')).toBe(false);
+      release();
+      expect((await polling).url).toBeNull();
+      expect(await off).toMatchObject({ on: false, url: null });
+      const lines = base.calls.map((c) => c.args.join(' '));
+      expect(lines.lastIndexOf('serve reset')).toBeGreaterThan(
+        lines.indexOf('serve --bg --https=443 http://127.0.0.1:7300'),
+      );
+      expect((await sys.status()).remote).toEqual({ on: false, url: null });
+    });
+
+    it('discards a serve that starts after the switch went off', async () => {
+      const base = run;
+      base.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
+      base.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', { stdout: '{}' });
+      // The first status read is slow; the owner turns remote access off meanwhile.
+      let release!: () => void;
+      const hold = new Promise<void>((r) => {
+        release = r;
+      });
+      let held = false;
+      run = Object.assign(
+        (async (cmd, args, o) => {
+          const r = await base(cmd, args, o);
+          if (!held && cmd === 'tailscale' && args[0] === 'status') {
+            held = true;
+            await hold;
+          }
+          return r;
+        }) as FakeRunner,
+        { calls: base.calls, on: base.on },
+      );
+      const sys = service({ systemd: true });
+      settings.set('remote', { enabled: true, login_server: null });
+      const polling = sys.remoteStatus();
+      await until(() => held);
+      await sys.setRemote(false);
+      release();
+      expect((await polling).url).toBeNull();
+      expect(base.calls.some((c) => c.args[1] === '--bg')).toBe(false);
     });
 
     it.skipIf(!hasOpenssl)('reports the LAN address and the CA fingerprint', async () => {

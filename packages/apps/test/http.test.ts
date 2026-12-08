@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { BuiltinApp, CatalogIndex, Connection, InstallSession } from '@opentruffle/shared';
 import type { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -196,6 +198,150 @@ describe('apps HTTP routes', () => {
       expect(items('app_id = ?', 'dev.opentruffle.builtin.todo')).toBe(0);
       expect(items('app_id = ?', 'dev.other')).toBe(1);
       expect((await call('DELETE', '/apps/dev.nothing/data')).status).toBe(404);
+    });
+
+    it('deletes the copies the box made: Bulletin nodes, cards, map items, links; retires memories', async () => {
+      const conn = await installTodo();
+      await submit(conn, 'Milk is low', 'm1');
+      await submit(conn, 'Eggs are low', 'm2');
+      const [a, b] = h.db
+        .prepare('SELECT id FROM context_items WHERE connection_id = ? ORDER BY external_id')
+        .all(conn.id)
+        .map((r) => (r as { id: string }).id) as [string, string];
+      h.db
+        .prepare(
+          "INSERT INTO context_items(id, app_id, connection_id, external_id, content, ingested_at) VALUES ('keep', 'dev.other', NULL, 'k', 'kept', 1)",
+        )
+        .run();
+      // Triage posted item a to Bulletin; the node and both items are searchable.
+      const node = Number(
+        h.db
+          .prepare(
+            "INSERT INTO nodes(thread_id, role, kind, content, source_app, created_at) VALUES (-1, 'context', 'context_item', 'Milk is low', 'todo', 1)",
+          )
+          .run().lastInsertRowid,
+      );
+      const other = Number(
+        h.db
+          .prepare(
+            "INSERT INTO nodes(thread_id, role, kind, content, created_at) VALUES (0, 'user', 'message', 'hi', 1)",
+          )
+          .run().lastInsertRowid,
+      );
+      h.db.prepare('UPDATE context_items SET node_id = ? WHERE id = ?').run(node, a);
+      const chunk = h.db.prepare('INSERT INTO chunks(owner_type, owner_id, seq, text) VALUES (?, ?, 0, ?)');
+      chunk.run('node', String(node), 'Milk is low');
+      chunk.run('context_item', a, 'Milk is low');
+      chunk.run('context_item', b, 'Eggs are low');
+      chunk.run('context_item', 'keep', 'kept');
+      chunk.run('node', String(other), 'hi');
+      // A Home card citing item b (open on Home), and an old one citing a.
+      const card = h.cards.upsert({
+        kind: 'text',
+        title: 'Eggs',
+        dedupe_key: 'eggs',
+        source_context_ids: [b],
+      } as never);
+      const cardRow = h.db.prepare(
+        "INSERT INTO cards(id, kind, title, dedupe_key, source_context_ids, state, created_at, updated_at) VALUES (?, 'text', ?, ?, ?, ?, 1, 1)",
+      );
+      cardRow.run(card.id, 'Eggs', 'eggs', JSON.stringify([b]), 'active');
+      cardRow.run('old', 'Milk', 'milk', JSON.stringify([a, 'keep']), 'dismissed');
+      cardRow.run('unrelated', 'Hi', 'hi', JSON.stringify(['keep']), 'active');
+      // Memories: one learned only from the Bulletin node, one also from a chat message.
+      const memory = h.db.prepare(
+        "INSERT INTO memories(id, text, source_node_ids, created_by, created_at, updated_at) VALUES (?, ?, ?, 'agent', 1, 1)",
+      );
+      memory.run('m-only', 'Milk runs low often', JSON.stringify([node]));
+      memory.run('m-mixed', 'Says hi', JSON.stringify([node, other]));
+      h.db
+        .prepare(
+          "INSERT INTO entity_links(entity_id, target_type, target_id, rel) VALUES ('e1', 'context_item', ?, 'mentions')",
+        )
+        .run(a);
+      h.db
+        .prepare(
+          "INSERT INTO entity_links(entity_id, target_type, target_id, rel) VALUES ('e1', 'node', ?, 'mentions')",
+        )
+        .run(String(node));
+      h.db.exec(
+        "CREATE TABLE map_item_owners(owner_type TEXT NOT NULL, owner_id TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY(owner_type, owner_id, item_id)); CREATE TABLE map_state(view TEXT PRIMARY KEY, epoch INTEGER NOT NULL, built_at INTEGER NOT NULL, full INTEGER NOT NULL DEFAULT 0, items INTEGER NOT NULL DEFAULT 0, clusters INTEGER NOT NULL DEFAULT 0); INSERT INTO map_state(view, epoch, built_at) VALUES ('all', 7, 1)",
+      );
+      const mapItem = h.db.prepare(
+        "INSERT INTO map_items(id, item_type, item_id, title, epoch) VALUES (?, 'conversation', ?, ?, 7)",
+      );
+      mapItem.run('ctx:1', 'k1', 'Groceries');
+      mapItem.run('ctx:2', 'k2', 'Kept');
+      const owner = h.db.prepare(
+        "INSERT INTO map_item_owners(owner_type, owner_id, item_id) VALUES ('context_item', ?, ?)",
+      );
+      owner.run(a, 'ctx:1');
+      owner.run(b, 'ctx:1');
+      owner.run('keep', 'ctx:2');
+      h.events.length = 0;
+
+      expect((await call('DELETE', `/connections/${conn.id}/data`)).body).toEqual({ ok: true, deleted: 2 });
+      const count = (sql: string, ...args: unknown[]) => (h.db.prepare(sql).get(...args) as { n: number }).n;
+      expect(count('SELECT COUNT(*) AS n FROM nodes WHERE id = ?', node)).toBe(0);
+      expect(count('SELECT COUNT(*) AS n FROM nodes WHERE id = ?', other)).toBe(1);
+      expect(
+        h.db
+          .prepare('SELECT owner_type, owner_id FROM chunks ORDER BY owner_type')
+          .all()
+          .map((r) => Object.values(r as object).join(':')),
+      ).toEqual(['context_item:keep', `node:${other}`]);
+      expect(h.cards.active().map((c) => c.id)).toEqual([]);
+      expect(h.db.prepare('SELECT id FROM cards ORDER BY id').all()).toEqual([{ id: 'unrelated' }]);
+      expect(
+        h.db.prepare('SELECT id, retired_at IS NOT NULL AS retired, retire_reason FROM memories ORDER BY id').all(),
+      ).toEqual([
+        { id: 'm-mixed', retired: 0, retire_reason: null },
+        { id: 'm-only', retired: 1, retire_reason: 'source deleted' },
+      ]);
+      expect(count('SELECT COUNT(*) AS n FROM entity_links')).toBe(0);
+      expect(h.db.prepare('SELECT id FROM map_items').all()).toEqual([{ id: 'ctx:2' }]);
+      expect(h.db.prepare('SELECT item_id FROM map_item_owners').all()).toEqual([{ item_id: 'ctx:2' }]);
+      expect(items('1 = 1')).toBe(1);
+      expect(h.events.map((e) => [e.type, e.payload])).toEqual([
+        ['memory.changed', { entity: 'memory', op: 'retire', id: 'm-only', cause: 'source deleted' }],
+        ['map.updated', { view: 'all', epoch: 7, full: false }],
+      ]);
+      expect(count("SELECT COUNT(*) AS n FROM jobs WHERE type = 'map.rebuild'")).toBe(1);
+    });
+
+    it('removes an uninstalled app’s files once its last data is deleted, and lists file-only leftovers', async () => {
+      const appDir = join(m.runtime.appsDir, 'dev.opentruffle.builtin.todo');
+      const conn = await installTodo();
+      await submit(conn, 'Milk is low', 'm1');
+      expect((await call('DELETE', '/apps/dev.opentruffle.builtin.todo')).body).toEqual({ ok: true });
+      expect(existsSync(join(appDir, 'manifest.yaml'))).toBe(true);
+      // The leftover is listed by connection; deleting it takes the app's files too.
+      const sources = (await call('GET', '/apps/data')).body.sources as { connection_id: string | null }[];
+      expect(sources.map((x) => x.connection_id)).toEqual([conn.id]);
+      expect((await call('DELETE', `/connections/${conn.id}/data`)).body).toEqual({ ok: true, deleted: 1 });
+      expect(existsSync(appDir)).toBe(false);
+      expect((await call('GET', '/apps/data')).body.sources).toEqual([]);
+
+      // Uninstalled with nothing brought in: its files are still a source to delete.
+      await installTodo();
+      expect((await call('DELETE', '/apps/dev.opentruffle.builtin.todo')).body).toEqual({ ok: true });
+      expect(existsSync(join(appDir, 'manifest.yaml'))).toBe(true);
+      expect((await call('GET', '/apps/data')).body.sources).toEqual([
+        {
+          app_id: 'dev.opentruffle.builtin.todo',
+          app_name: 'Todo',
+          connection_id: null,
+          label: null,
+          items: 0,
+          first_at: null,
+          last_at: null,
+          status: 'removed',
+        },
+      ]);
+      expect((await call('DELETE', '/apps/dev.opentruffle.builtin.todo/data')).body).toEqual({ ok: true, deleted: 0 });
+      expect(existsSync(appDir)).toBe(false);
+      expect((await call('GET', '/apps/data')).body.sources).toEqual([]);
+      expect((await call('DELETE', '/apps/dev.opentruffle.builtin.todo/data')).status).toBe(404);
     });
 
     it('purging on removal still deletes at once', async () => {

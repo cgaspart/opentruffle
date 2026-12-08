@@ -45,8 +45,12 @@ describe('system routes: updates and storage', () => {
     await b.close();
   });
 
-  it('"Check now" asks GitHub even with automatic checks off, then installs in one click', async () => {
-    const rf = releaseFetch();
+  it('"Check now" asks GitHub even with automatic checks off, answers before the download, then installs in one click', async () => {
+    let release!: () => void;
+    const hold = new Promise<void>((r) => {
+      release = r;
+    });
+    const rf = releaseFetch({ hold });
     b = await boot({ start: { fetch: rf.fetch, updates: { apiBase: API, download: true } } });
     b.run.on((cmd) => cmd === 'systemctl', {});
     const c = await signedIn(b.url);
@@ -56,10 +60,21 @@ describe('system routes: updates and storage', () => {
     expect(UpdateInfo.safeParse(before.body).success).toBe(true);
     expect(before.body).toMatchObject({ enabled: false, latest: null, downloading: false, can_download: true });
 
+    // The download is held: the check still answers, saying it is downloading.
     const checked = await c.req('POST', `/api${SYSTEM_EXTRA_ROUTES.updatesCheck.path}`);
     expect(checked.status).toBe(200);
-    expect(checked.body).toMatchObject({ latest: '9.9.0', available: true, downloaded: true, enabled: false });
+    expect(checked.body).toMatchObject({
+      latest: '9.9.0',
+      available: true,
+      downloaded: false,
+      downloading: true,
+      downloading_version: '9.9.0',
+      enabled: false,
+    });
     expect(rf.calls[0]).toBe(`${API}/repos/opentruffle/opentruffle/releases/latest`);
+    release();
+    await until(async () => (await c.req('GET', '/api/system/updates')).body.downloaded === true);
+    expect((await c.req('GET', '/api/system/updates')).body).toMatchObject({ downloading: false });
 
     const applied = await c.req('POST', '/api/system/updates/apply');
     expect(applied.status).toBe(202);
@@ -149,6 +164,34 @@ describe('system routes: updates and storage', () => {
     );
     expect(r.status).toBe(502);
     expect(r.body.error).toMatchObject({ code: 'check_failed', message: expect.stringContaining('HTTP 403') });
+  });
+
+  it('"Check now" succeeds when the download fails, and records the download error', async () => {
+    const failing = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith(API)) return Response.json(RELEASE);
+      if (url.startsWith('https://dl.example/')) return new Response('bad gateway', { status: 502 });
+      return globalThis.fetch(input, init);
+    }) as typeof fetch;
+    b = await boot({ start: { fetch: failing, updates: { apiBase: API, download: true } } });
+    const c = await signedIn(b.url);
+    const r = await c.req('POST', `/api${SYSTEM_EXTRA_ROUTES.updatesCheck.path}`);
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ latest: '9.9.0', available: true });
+    await until(async () => {
+      const u = (await c.req('GET', '/api/system/updates')).body;
+      return u.downloading === false && typeof u.download_error === 'string';
+    });
+    expect((await c.req('GET', '/api/system/updates')).body).toMatchObject({
+      downloaded: false,
+      download_error: expect.stringContaining('HTTP 502'),
+    });
+    // The Home card says the download failed, not that it is still downloading.
+    await until(() =>
+      b.ot.core.proactive.cards
+        .active()
+        .some((x) => x.dedupe_key === 'system-update' && x.title === 'Could not download opentruffle 9.9.0'),
+    );
   });
 
   it('reports free disk space under the data directory', async () => {

@@ -131,15 +131,13 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
 
   // "Check now" (Settings → System, `ot update check`): asks GitHub even when the daily check is
   // off, since the owner asked; never in air-gap.
+  // A newer release then downloads in the background (the answer says `downloading`).
   app.post(SYSTEM_EXTRA_ROUTES.updatesCheck.path, async (c) => {
-    if (d.settings.get('airgap')) throw new HttpError(409, 'airgap', 'update checks are off in air-gap mode');
     try {
-      await d.updates.check({ force: true });
+      return c.json(await d.updates.checkNow());
     } catch (err) {
-      if (err instanceof UpdateError) rethrow(err);
-      throw new HttpError(502, 'check_failed', `the release check failed: ${(err as Error).message}`);
+      rethrow(err);
     }
-    return c.json(d.updates.status());
   });
 
   app.post(SYSTEM_EXTRA_ROUTES.updatesDownload.path, async (c) => {

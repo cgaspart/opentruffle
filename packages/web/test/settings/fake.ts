@@ -815,10 +815,13 @@ export class SettingsBackend extends MockBackend {
         if (this.st.updates.downloading && --this.st.downloadPolls <= 0) this.finishDownload();
         this.json(res, 200, this.updatesView());
       }),
-      // "Check now": asks for the latest release even with automatic checks off.
+      // "Check now": asks for the latest release even with automatic checks off, and answers at
+      // once; where the box downloads releases, a newer one starts downloading in the background.
       r('POST', '/system/updates/check', ({ res }) => {
         if (this.st.settings.airgap) return this.err(res, 409, 'airgap', 'update checks are off in air-gap mode');
         this.st.updates = { ...this.st.updates, checked_at: Date.now() };
+        const u = this.st.updates;
+        if (u.available && u.can_download && !u.downloaded && !u.downloading) this.startDownload(false);
         this.json(res, 200, this.updatesView());
       }),
       r('POST', '/system/updates/download', ({ res }) => {

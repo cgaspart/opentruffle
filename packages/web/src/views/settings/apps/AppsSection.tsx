@@ -96,6 +96,9 @@ export type Forget =
 
 export const itemsLabel = (n: number) => `${n} ${n === 1 ? 'item' : 'items'}`;
 
+/** Facts reflected straight from an item cannot be traced back to it, so deleting data keeps them. */
+export const MEMORY_STAYS = 'Facts already learned from it stay in Memory, where you can remove them.';
+
 function ConnectionRow({
   c,
   global,
@@ -530,7 +533,9 @@ function ForgetDialog({ target, onClose }: { target: Forget | null; onClose: () 
     mutationFn: (t: Forget) =>
       api.extra(t.kind === 'connection' ? EXTRA.connectionData(t.id) : EXTRA.appData(t.id), PurgeResult),
     onSuccess: (r, t) => {
-      toast.success(`Deleted ${itemsLabel(r.deleted)}`, { body: `Nothing from ${t.name} is left on the box.` });
+      toast.success(r.deleted ? `Deleted ${itemsLabel(r.deleted)}` : 'Deleted', {
+        body: `What ${t.name} brought in is gone from the box, with its Bulletin posts and Home cards. ${MEMORY_STAYS}`,
+      });
       void qc.invalidateQueries({ queryKey: sk.dataSources });
       onClose();
     },
@@ -544,7 +549,7 @@ function ForgetDialog({ target, onClose }: { target: Forget | null; onClose: () 
       title={target ? `Delete what ${target.name} brought in?` : ''}
       body={
         target
-          ? `${itemsLabel(target.items)} it shared with the box are deleted. This cannot be undone.${live ? ' The account stays connected and keeps bringing in new things.' : ''}`
+          ? `${target.items ? `${itemsLabel(target.items)} it shared with the box are deleted, with their Bulletin posts and Home cards.` : 'Its leftover settings and files are deleted.'} ${MEMORY_STAYS} This cannot be undone.${live ? ' The account stays connected and keeps bringing in new things.' : ''}`
           : ''
       }
       confirmLabel="Delete data"
@@ -577,7 +582,7 @@ function LeftoverData({ sources, onForget }: { sources: DataSource[]; onForget: 
               <div className="min-w-0">
                 <div className="text-[14.5px] font-medium text-ink">{name}</div>
                 <div className="text-[13px] text-ink-3">
-                  {itemsLabel(x.items)}
+                  {x.items ? itemsLabel(x.items) : 'Settings and files only'}
                   {x.last_at ? ` · last ${formatWhen(x.last_at)}` : ''}
                 </div>
               </div>

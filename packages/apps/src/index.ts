@@ -45,6 +45,7 @@ import { type ContextSocketServer, createAppsHttp, createContextSocketServer, ty
 import { createInstaller, InstallError, type Installer } from './installer.js';
 import { createMcpPool, type McpPool } from './mcp-manager.js';
 import { OAuthError } from './oauth.js';
+import { executePurge, hasTable, leftoverAppDirs, type PurgeScope, planPurge } from './purge.js';
 import { type Exec, nodeExec } from './runners/exec.js';
 import { CONTAINER_CONTEXT_SOCKET, createPodmanRunner, type PodmanRunner } from './runners/podman.js';
 import { createProcessRunner } from './runners/process.js';
@@ -344,46 +345,54 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   registerUpdateJob(rt, updater);
   ensureUpdateSchedule(rt);
 
-  /** Delete what a source contributed (context items and their search chunks); the count deleted. */
-  const purgeContext = (appId: string | null, connectionId?: string): number => {
-    const conds: string[] = [];
-    const args: string[] = [];
-    if (appId !== null) {
-      conds.push('app_id = ?');
-      args.push(appId);
-    }
-    if (connectionId) {
-      conds.push('connection_id = ?');
-      args.push(connectionId);
-    }
-    if (!conds.length) return 0;
-    const where = conds.join(' AND ');
+  /**
+   * Delete what a source contributed and every copy the box made of it (purge.ts): context items,
+   * their search chunks, the Bulletin nodes triage made, cards citing them, context-map items and
+   * entity links; memories citing only those nodes are retired. The count of items deleted.
+   */
+  const purgeContext = (scope: PurgeScope): number => {
+    const plan = planPurge(deps.db, scope);
+    if (!plan) return 0;
     try {
-      return deps.db.transaction(() => {
-        const ids = deps.db
-          .prepare<{ id: string }>(`SELECT id FROM context_items WHERE ${where}`)
-          .all(...args)
-          .map((r) => r.id);
-        for (const id of ids) {
-          const chunks = deps.db
-            .prepare<{ id: number }>("SELECT id FROM chunks WHERE owner_type = 'context_item' AND owner_id = ?")
-            .all(id);
-          for (const ch of chunks) {
-            try {
-              deps.db.prepare('DELETE FROM chunks_vec WHERE rowid = ?').run(ch.id);
-            } catch {
-              // sqlite-vec not loaded: nothing was embedded
-            }
-          }
-          deps.db.prepare("DELETE FROM chunks WHERE owner_type = 'context_item' AND owner_id = ?").run(id);
+      for (const c of plan.cards) {
+        if (!c.active) continue;
+        try {
+          deps.cards.remove(c.id); // card.removed for open Home screens
+        } catch (err) {
+          log.warn('could not remove a card of purged data', { card: c.id, err: String(err) });
         }
-        deps.db.prepare(`DELETE FROM context_items WHERE ${where}`).run(...args);
-        return ids.length;
-      })();
+      }
+      const r = deps.db.transaction(() => executePurge(deps.db, plan, deps.clock.now()))();
+      for (const id of r.retiredMemories)
+        deps.bus.emit('memory.changed', { entity: 'memory', op: 'retire', id, cause: 'source deleted' });
+      if (r.mapItems > 0) {
+        const views = hasTable(deps.db, 'map_state')
+          ? deps.db.prepare<{ view: 'all' | 'now'; epoch: number }>('SELECT view, epoch FROM map_state').all()
+          : [];
+        for (const v of views) deps.bus.emit('map.updated', { view: v.view, epoch: v.epoch, full: false });
+        deps.jobs.enqueue(JOB_TYPES.mapRebuild, { full: false }, { dedupeKey: 'map.rebuild', priority: 20 });
+      }
+      log.info('context purged', {
+        app: scope.appId,
+        connection: scope.connectionId,
+        items: r.items,
+        nodes: r.nodes,
+        cards: r.cards,
+        map_items: r.mapItems,
+        retired_memories: r.retiredMemories.length,
+      });
+      return r.items;
     } catch (err) {
-      log.warn('could not purge context items', { app: appId, connection: connectionId, err: String(err) });
+      log.warn('could not purge context items', { app: scope.appId, connection: scope.connectionId, err: String(err) });
       throw err;
     }
+  };
+
+  /** An uninstalled app's directory goes once nothing it brought in is left in the database. */
+  const dropLeftoverAppDir = (appId: string) => {
+    if (repo.app(appId)) return;
+    const left = deps.db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM context_items WHERE app_id = ?').get(appId);
+    if (!left?.n) rmSync(join(rt.appsDir, appId), { recursive: true, force: true });
   };
 
   /** Every source of context on the box, removed apps and connections included (O10). */
@@ -394,7 +403,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
          FROM context_items GROUP BY app_id, connection_id ORDER BY app_id, connection_id`,
       )
       .all();
-    return rows.map((r) => {
+    const sources: DataSource[] = rows.map((r) => {
       const app = repo.app(r.app_id);
       const conn = r.connection_id ? repo.connection(r.connection_id) : undefined;
       const live = r.connection_id ? conn !== undefined : app !== undefined;
@@ -409,6 +418,22 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
         status: live ? 'connected' : 'removed',
       };
     });
+    // Uninstalled apps whose files (settings, data) are all that is left.
+    const listed = new Set(sources.map((x) => x.app_id));
+    for (const d of leftoverAppDirs(rt.appsDir, (id) => repo.app(id) !== undefined)) {
+      if (listed.has(d.id)) continue;
+      sources.push({
+        app_id: d.id,
+        app_name: d.name,
+        connection_id: null,
+        label: null,
+        items: 0,
+        first_at: null,
+        last_at: null,
+        status: 'removed',
+      });
+    }
+    return sources;
   };
 
   /**
@@ -426,8 +451,11 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
           ?.app_id ??
         null;
       if (!conn && appId === null) return { deleted: 0, found: false };
-      const deleted = purgeContext(appId, id);
-      if (!conn && appId) rmSync(join(rt.appsDir, appId, 'data', 'connections', id), { recursive: true, force: true });
+      const deleted = purgeContext({ appId, connectionId: id, sourceGone: !conn });
+      if (!conn && appId) {
+        rmSync(join(rt.appsDir, appId, 'data', 'connections', id), { recursive: true, force: true });
+        dropLeftoverAppDir(appId);
+      }
       repo.audit('user', 'app.connection_purge', id, { app_id: appId, deleted, connected: !!conn });
       log.info('connection data deleted', { connection: id, app: appId, deleted });
       return { deleted, found: true };
@@ -435,8 +463,9 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     const appId = target.appId;
     const installed = repo.app(appId) !== undefined;
     const has = deps.db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM context_items WHERE app_id = ?').get(appId);
-    if (!installed && !has?.n) return { deleted: 0, found: false };
-    const deleted = purgeContext(appId);
+    const leftover = !installed && leftoverAppDirs(rt.appsDir, () => false).some((d) => d.id === appId);
+    if (!installed && !has?.n && !leftover) return { deleted: 0, found: false };
+    const deleted = purgeContext({ appId, sourceGone: !installed });
     if (!installed) rmSync(join(rt.appsDir, appId), { recursive: true, force: true });
     repo.audit('user', 'app.data_purge', appId, { deleted, installed });
     log.info('app data deleted', { app: appId, deleted });
@@ -456,7 +485,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     repo.deleteConnection(id);
     if (o.purgeData) {
       try {
-        purgeContext(conn.app_id, id);
+        purgeContext({ appId: conn.app_id, connectionId: id, sourceGone: true });
       } catch {
         // logged; the connection is gone either way, and its data can be deleted later (purgeData)
       }
@@ -480,7 +509,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     repo.deleteApp(appId);
     if (o.purgeData) {
       try {
-        purgeContext(appId);
+        purgeContext({ appId, sourceGone: true });
       } catch {
         // logged; the app is gone either way, and its data can be deleted later (purgeData)
       }

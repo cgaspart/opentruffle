@@ -24,6 +24,8 @@ export const TAILSCALE_LABEL: Record<RemoteStatus['tailscale'], { label: string;
 export function remotePollInterval(r: RemoteStatus | undefined): number | false {
   if (!r?.on) return false;
   if (r.tailscale === 'needs_login') return 2500;
+  // Core brings a stopped node back up while the switch is on: watch it come back.
+  if (r.tailscale === 'stopped') return 5000;
   if (r.tailscale === 'running' && !r.url) return 2500;
   return false;
 }
