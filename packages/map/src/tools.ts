@@ -1,0 +1,166 @@
+/**
+ * Map tools (§4.2): `map_query(q)` (read-only: highlights and the focus cluster, as text with item
+ * ids) and `project_create(name, query)` (M8: gathers items, asks for confirmation, files them).
+ */
+import {
+  BUILTIN_TOOL_ARGS,
+  type Citation,
+  type MapItem,
+  type MapItemType,
+  type Tool,
+  type ToolProvider,
+  type ToolResult,
+} from '@opentruffle/shared';
+import { z } from 'zod';
+import { errorMessage, truncate } from './context.js';
+import type { Projects } from './projects.js';
+import { describeItem, type QueryEngine } from './query.js';
+import type { Repo } from './repo.js';
+
+export interface MapToolDeps {
+  query: QueryEngine;
+  projects: Projects;
+  repo: Repo;
+}
+
+const schema = (s: z.ZodType) => z.toJSONSchema(s, { io: 'input' }) as Record<string, unknown>;
+
+/** `project_create` also accepts the confirmed `item_ids` (the confirmation card's action). */
+export const ProjectCreateArgs = BUILTIN_TOOL_ARGS.project_create.extend({
+  item_ids: z
+    .array(z.string().min(1))
+    .max(500)
+    .optional()
+    .describe('Map item ids to file (from a previous project_create proposal); omit to propose candidates.'),
+});
+
+function parse<S extends z.ZodType>(
+  s: S,
+  args: unknown,
+): { ok: true; data: z.infer<S> } | { ok: false; res: ToolResult } {
+  const r = s.safeParse(args);
+  if (r.success) return { ok: true, data: r.data };
+  return { ok: false, res: { content: `invalid arguments: ${z.prettifyError(r.error)}`, isError: true } };
+}
+
+/** Chunk owner type for citations of an item. */
+const OWNER_TYPE: Partial<Record<MapItemType, string>> = {
+  document: 'attachment',
+  attachment: 'attachment',
+  image: 'attachment',
+  memory: 'memory',
+  person: 'entity',
+  project: 'entity',
+  entity: 'entity',
+  calendar_event: 'context_item',
+  context_thread: 'context_item',
+  conversation: 'node',
+};
+
+function citation(item: MapItem, repo: Repo): Citation {
+  const owners = repo.ownersOf(item.id);
+  const owner = owners[0];
+  const ownerType = owner?.type === 'caption' || owner?.type === 'document' ? 'attachment' : owner?.type;
+  return {
+    owner_type: ownerType ?? OWNER_TYPE[item.item_type] ?? item.item_type,
+    owner_id: owner?.id ?? item.item_id,
+    title: item.title,
+    ...(item.preview ? { quote: truncate(item.preview, 200) } : {}),
+    ...(item.occurred_at ? { occurred_at: item.occurred_at } : {}),
+    ...(item.item_type === 'conversation' && /^\d+$/.test(item.item_id) && item.id.startsWith('thr:')
+      ? { thread_id: Number(item.item_id) }
+      : {}),
+  };
+}
+
+export function mapTools(d: MapToolDeps): Tool[] {
+  const mapQuery: Tool = {
+    name: 'map_query',
+    description:
+      "Ask the knowledge Map: finds the user's items (documents, images, conversations, email and chat threads, " +
+      'memories, people, projects, calendar events) closest to a question and the cluster they sit in. Returns ' +
+      'item ids, titles, dates and previews; use history_search for message-level detail.',
+    inputSchema: schema(BUILTIN_TOOL_ARGS.map_query),
+    annotations: { readOnlyHint: true },
+    async execute(args, ctx) {
+      const p = parse(BUILTIN_TOOL_ARGS.map_query, args);
+      if (!p.ok) return p.res;
+      const q = p.data.q.trim();
+      if (!q) return { content: 'q must not be empty', isError: true };
+      ctx.progress('Searching the Map');
+      const h = await d.query.highlight(q, 'all', ctx.signal);
+      if (ctx.signal.aborted) return { content: 'aborted', isError: true };
+      const focus = h.focus_cluster_id ? d.repo.cluster(h.focus_cluster_id) : null;
+      const data = {
+        highlight_ids: h.highlights.map((x) => x.item.id),
+        focus_cluster_id: h.focus_cluster_id,
+        answer_run_id: null,
+        focus_label: focus?.label ?? null,
+        items: h.highlights.map((x) => ({ ...x.item, score: Math.round(x.score * 1000) / 1000 })),
+      };
+      if (h.highlights.length === 0) return { content: 'The Map has no items matching that.', data };
+      const breadcrumb = focus ? d.repo.breadcrumb(focus.id).map((c) => c.label) : [];
+      const lines = [
+        breadcrumb.length ? `Focus cluster: ${breadcrumb.join(' › ')}` : 'No single cluster dominates.',
+        ...h.highlights.map((x) => `- ${describeItem(x.item)}`),
+      ];
+      return {
+        content: lines.join('\n'),
+        data,
+        citations: h.highlights.slice(0, 8).map((x) => citation(x.item, d.repo)),
+      };
+    },
+  };
+
+  const projectCreate: Tool = {
+    name: 'project_create',
+    description:
+      'Start a project from one sentence: creates (or reuses) the project entity and gathers the related Map items. ' +
+      'Without item_ids it proposes the candidates and puts a confirmation card on Home; call again with ' +
+      'item_ids (after the user agrees) to file exactly those items into the project.',
+    inputSchema: schema(ProjectCreateArgs),
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    async execute(args, ctx) {
+      const p = parse(ProjectCreateArgs, args);
+      if (!p.ok) return p.res;
+      if (!p.data.name.trim() || !p.data.query.trim()) {
+        return { content: 'name and query must not be empty', isError: true };
+      }
+      ctx.progress(p.data.item_ids ? `Filing items into ${p.data.name}` : `Gathering items for ${p.data.name}`);
+      try {
+        const r = await d.projects.create({
+          name: p.data.name,
+          query: p.data.query,
+          ...(p.data.item_ids ? { item_ids: p.data.item_ids } : {}),
+        });
+        const data = {
+          entity_id: r.entity_id,
+          candidate_item_ids: r.candidate_item_ids,
+          card_id: r.card_id,
+          filed: r.filed,
+        };
+        const head = `${r.created ? 'Created' : 'Using'} project "${p.data.name.trim()}" [entity:${r.entity_id}].`;
+        if (p.data.item_ids) {
+          return { content: `${head} Filed ${r.filed} of ${p.data.item_ids.length} items into it.`, data };
+        }
+        if (r.candidates.length === 0) {
+          return { content: `${head} No related items were found on the Map yet.`, data };
+        }
+        const list = r.candidates.slice(0, 20).map((c) => `- ${describeItem(c)}`);
+        const tail = r.card_id
+          ? 'A confirmation card is on Home. If the user agrees here, call project_create again with these item_ids.'
+          : `Filed ${r.filed} items.`;
+        return { content: [head, `Candidates (${r.candidates.length}):`, ...list, tail].join('\n'), data };
+      } catch (err) {
+        return { content: `project_create failed: ${errorMessage(err)}`, isError: true };
+      }
+    },
+  };
+
+  return [mapQuery, projectCreate];
+}
+
+export function mapToolProvider(d: MapToolDeps): ToolProvider {
+  const list = mapTools(d);
+  return { id: 'map', tools: () => list };
+}
