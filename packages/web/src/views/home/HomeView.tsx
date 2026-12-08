@@ -1,0 +1,185 @@
+import type { Card, Settings } from '@opentruffle/shared';
+import { ArrowClockwise } from '@phosphor-icons/react';
+import { useNavigate, useRouter, useSearch } from '@tanstack/react-router';
+import { AnimatePresence } from 'motion/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSettings } from '../../lib/auth';
+import { useEvent } from '../../lib/events';
+import { errorMessage, toast } from '../../lib/toast';
+import { CardCanvas } from './CardCanvas';
+import { CardFocus } from './CardFocus';
+import { engageCard, useDismissCard, useHomeCards, useHomeLiveUpdates } from './data';
+import { useNow } from './hooks';
+import { CANVAS_MAX } from './layout';
+import { removalPhrase, visibleCards } from './model';
+import './home.css';
+
+function greeting(now: number): string {
+  const h = new Date(now).getHours();
+  if (h >= 5 && h < 12) return 'Good morning';
+  if (h >= 12 && h < 17) return 'Good afternoon';
+  if (h >= 17 && h < 22) return 'Good evening';
+  return 'Hello';
+}
+
+function Greeting({ now }: { now: number }) {
+  const { data } = useSettings();
+  const user = (data as Settings | undefined)?.user_name?.trim();
+  const date = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(now);
+  return (
+    <header className="mb-6 px-1 sm:mb-8">
+      <p className="text-[12.5px] font-medium tracking-[0.04em] text-ink-3 uppercase">{date}</p>
+      <h1 className="mt-1 font-serif text-[30px] leading-[1.1] tracking-[-0.015em] text-ink sm:text-[34px]">
+        {greeting(now)}
+        {user ? `, ${user}` : ''}
+      </h1>
+    </header>
+  );
+}
+
+function Skeleton() {
+  const heights = [220, 160, 280, 180, 240, 150];
+  return (
+    <div
+      className="flex w-full items-start gap-[18px]"
+      role="status"
+      aria-busy="true"
+      aria-label="Loading Home"
+      data-testid="home-loading"
+    >
+      {[0, 1, 2].map((col) => (
+        <div
+          key={col}
+          className="flex min-w-0 flex-1 flex-col gap-[18px] max-[619px]:[&:nth-child(n+2)]:hidden max-[959px]:[&:nth-child(3)]:hidden"
+          style={{ paddingTop: [0, 46, 18][col] }}
+        >
+          {heights.slice(col * 2, col * 2 + 2).map((h) => (
+            <div
+              key={h}
+              className="glass animate-pulse rounded-[26px] opacity-60 motion-reduce:animate-none"
+              style={{ height: h }}
+            />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Home (§1.1, §5.3): the proactive feed as floating cards on the canvas. Opening a card lifts it
+ * into a focus layer with its own Ask bar (`/?card=<id>` so Back closes it and links can open
+ * one). With no cards, Home is just the canvas and the shell's Ask bar.
+ */
+export function HomeView() {
+  useHomeLiveUpdates();
+  const q = useHomeCards();
+  const dismiss = useDismissCard();
+  const navigate = useNavigate();
+  const router = useRouter();
+  const search = useSearch({ strict: false }) as { card?: string };
+  const focusId = search.card ?? null;
+  const now = useNow(60_000);
+  const cards = useMemo(() => visibleCards(q.data ?? [], now), [q.data, now]);
+
+  // The focused card stays on screen if it leaves Home while open (its thread is still useful).
+  const [snapshot, setSnapshot] = useState<Card | null>(null);
+  const [removed, setRemoved] = useState<{ id: string; note: string } | null>(null);
+  const live = focusId ? (cards.find((c) => c.id === focusId) ?? null) : null;
+  useEffect(() => {
+    if (live) setSnapshot(live);
+  }, [live]);
+  const focused = live ?? (snapshot && snapshot.id === focusId ? snapshot : null);
+
+  useEvent('card.removed', (e) => {
+    if (e.payload.id === focusId) setRemoved({ id: e.payload.id, note: removalPhrase(e.payload.reason) });
+  });
+  useEffect(() => {
+    if (focusId && live) engageCard(focusId);
+  }, [focusId, live]);
+
+  // Whether the open card was pushed from here (so closing can simply go Back).
+  const pushed = useRef(false);
+  const open = useCallback(
+    (card: Card) => {
+      pushed.current = true;
+      setSnapshot(card);
+      setRemoved(null);
+      void navigate({ to: '/', search: { card: card.id } });
+    },
+    [navigate],
+  );
+  const close = useCallback(() => {
+    if (pushed.current) {
+      pushed.current = false;
+      router.history.back();
+    } else {
+      void navigate({ to: '/', search: {}, replace: true });
+    }
+  }, [navigate, router]);
+
+  // A deep link to a card that is not (or no longer) on Home.
+  useEffect(() => {
+    if (!focusId || !q.isSuccess || focused) return;
+    toast.info('That card is no longer on Home');
+    void navigate({ to: '/', search: {}, replace: true });
+  }, [focusId, q.isSuccess, focused, navigate]);
+
+  const onDismiss = useCallback(
+    (card: Card) => {
+      dismiss.mutate(card.id);
+      if (card.id === focusId) close();
+    },
+    [dismiss.mutate, focusId, close],
+  );
+
+  const empty = q.isSuccess && cards.length === 0;
+
+  return (
+    <main
+      className="safe-top mx-auto min-h-dvh w-full px-3 pt-6 pb-40 sm:px-6 sm:pt-10"
+      style={{ maxWidth: CANVAS_MAX + 48 }}
+      data-testid="home"
+      data-state={q.isLoading ? 'loading' : q.isError && !q.data ? 'error' : empty ? 'empty' : 'ready'}
+    >
+      {empty ? (
+        // Empty state: only the canvas and the Ask bar (H2).
+        <h1 className="sr-only">Home. Nothing needs you right now.</h1>
+      ) : q.isError && !q.data ? (
+        <div className="flex min-h-[60dvh] items-center justify-center">
+          <div className="glass-strong flex max-w-sm flex-col items-start gap-2 rounded-[24px] p-5" role="alert">
+            <h1 className="font-serif text-[22px] leading-tight text-ink">Home did not load</h1>
+            <p className="text-[14px] text-ink-2">{errorMessage(q.error)}</p>
+            <button
+              type="button"
+              onClick={() => void q.refetch()}
+              className="mt-1 inline-flex items-center gap-1.5 font-medium text-[14px] text-accent hover:underline"
+            >
+              <ArrowClockwise size={14} weight="bold" /> Try again
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <Greeting now={now} />
+          {q.isLoading ? (
+            <Skeleton />
+          ) : (
+            <CardCanvas cards={cards} focusedId={focused?.id ?? null} onOpen={open} onDismiss={onDismiss} />
+          )}
+        </>
+      )}
+      <AnimatePresence>
+        {focused ? (
+          <CardFocus
+            key={focused.id}
+            card={focused}
+            removedNote={removed?.id === focused.id ? removed.note : null}
+            onClose={close}
+            onDismiss={onDismiss}
+          />
+        ) : null}
+      </AnimatePresence>
+    </main>
+  );
+}

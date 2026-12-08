@@ -1,0 +1,103 @@
+/*
+ * Home canvas motion (§5.3): cards float with a gentle idle drift, live cards pulse. Everything
+ * here stops under prefers-reduced-motion.
+ */
+
+.ot-drift {
+  animation: ot-card-drift var(--drift-dur, 9s) ease-in-out var(--drift-delay, 0s) infinite alternate;
+  will-change: transform;
+}
+.ot-drift:hover,
+.ot-drift:focus-within {
+  animation-play-state: paused;
+}
+@keyframes ot-card-drift {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(var(--drift-x, 0px), var(--drift-y, -4px), 0);
+  }
+}
+
+.ot-live-dot {
+  animation: ot-live-dot 1.6s ease-in-out infinite;
+}
+@keyframes ot-live-dot {
+  50% {
+    opacity: 0.4;
+    transform: scale(0.75);
+  }
+}
+
+/* A light sweep along a live progress bar. */
+.ot-live-fill {
+  position: relative;
+  overflow: hidden;
+}
+.ot-live-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.55), transparent);
+  transform: translateX(-100%);
+  animation: ot-live-sweep 2.2s ease-in-out infinite;
+}
+@keyframes ot-live-sweep {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* Now-playing equaliser. */
+.ot-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.ot-bars > span {
+  width: 3px;
+  height: 30%;
+  border-radius: 1px;
+  background: var(--accent);
+  transform-origin: bottom;
+}
+.ot-bars.is-playing > span {
+  animation: ot-bar 0.9s ease-in-out infinite alternate;
+}
+.ot-bars.is-playing > span:nth-child(1) {
+  height: 100%;
+  animation-delay: -0.3s;
+}
+.ot-bars.is-playing > span:nth-child(2) {
+  height: 100%;
+  animation-delay: -0.7s;
+}
+.ot-bars.is-playing > span:nth-child(3) {
+  height: 100%;
+  animation-delay: -0.1s;
+}
+@keyframes ot-bar {
+  from {
+    transform: scaleY(0.25);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ot-drift,
+  .ot-live-dot,
+  .ot-live-fill::after,
+  .ot-bars > span {
+    /* biome-ignore lint/complexity/noImportantStyles: reduced motion must beat the card animations */
+    animation: none !important;
+  }
+  .ot-bars.is-playing > span:nth-child(2) {
+    height: 60%;
+  }
+}
