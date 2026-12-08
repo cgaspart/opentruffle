@@ -130,6 +130,19 @@ EOF
   run "$DEPLOY_DIR/lib/engines.sh" boot
   [ "$status" -eq 0 ]
   grep -qx 'systemctl --user start --no-block ot-llm-core.service' "$STUB_LOG"
+  # With the reranker model, the reranker starts with a profile that uses it.
+  mkdir -p "$OT_DATA/models/rerank"
+  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  : >"$STUB_LOG"
+  run "$DEPLOY_DIR/lib/engines.sh" boot
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  grep -qx 'systemctl --user start --no-block ot-llm-core.service ot-llm-rerank.service' "$STUB_LOG"
+  # ... but not in lean (switched in Settings: the core engine runs the Q4 quant).
+  write_test_manifest
+  ot_engines_write_launch_env lean >/dev/null 2>&1
+  : >"$STUB_LOG"
+  run "$DEPLOY_DIR/lib/engines.sh" boot
+  grep -qx 'systemctl --user start --no-block ot-llm-core.service' "$STUB_LOG"
   run "$DEPLOY_DIR/lib/engines.sh" record ot-browser
   [ "$status" -eq 1 ]
   run "$DEPLOY_DIR/lib/engines.sh" bogus

@@ -111,18 +111,37 @@ setup() {
   [ -z "$(ot_state_get kernel_reboot_boot_id)" ]
 }
 
-@test "profile: refuses while core runs unless --force, then switches with core stopped" {
-  [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
+# An installed system for `install.sh profile`: units, config, a release
+# manifest with both engine images, a manifest of models and a fake CLI.
+profile_fixture() {
+  ot_load_all
   ot_stub systemctl podman
-  export OT_TEST_CORE_ACTIVE=1
+  export OT_TEST_CORE_ACTIVE=1 OT_TEST_HF=1
   STUB_BODY_systemctl='[[ "$*" == *is-active* ]] && { [ "$OT_TEST_CORE_ACTIVE" = 1 ]; exit $?; }; exit 0'
   export STUB_BODY_systemctl
-  mkdir -p "$OT_OPT/current" "$OT_DATA/engines" "$OT_OPT/node/bin"
-  jq -n --arg d "sha256:$(printf '0%.0s' {1..64})" \
-    '{images: {"llama-vulkan": {ref: "ghcr.io/opentruffle/llama-vulkan:b1", digest: $d}}}' >"$OT_OPT/current/release-manifest.json"
+  ot_dirs_ensure
+  ot_units_install "$DEPLOY_DIR" >/dev/null 2>&1
+  ot_config_write standard true "" 0
+  write_test_manifest
+  mkdir -p "$OT_OPT/current" "$OT_OPT/node/bin"
+  jq -n --arg d "sha256:$(printf '0%.0s' {1..64})" --arg g "sha256:$(printf '1%.0s' {1..64})" \
+    '{images: {"llama-vulkan": {ref: "ghcr.io/opentruffle/llama-vulkan:b1", digest: $d},
+               "gufo": {ref: "ghcr.io/opentruffle/gufo:1", digest: $g}}}' >"$OT_OPT/current/release-manifest.json"
   # `ot models pull` (the CLI runs on the release's Node): log it like a stub.
   printf '#!/bin/sh\necho "node $*" >>"$STUB_LOG"\n' >"$OT_OPT/node/bin/node"
   chmod +x "$OT_OPT/node/bin/node"
+  # The reranker model is already there (no Hub access in tests).
+  mkdir -p "$OT_DATA/models/rerank"
+  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  ot_profile_apply standard >/dev/null 2>&1
+  : >"$STUB_LOG"
+}
+
+line_of() { grep -n -- "$1" "$STUB_LOG" | head -n 1 | cut -d: -f1; }
+
+@test "profile: refuses while core runs unless --force, then switches with core stopped" {
+  [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
+  profile_fixture
   run "$DEPLOY_DIR/install.sh" profile lean
   [ "$status" -eq 1 ]
   [[ "$output" == *"Settings"*"--force"* ]]
@@ -131,13 +150,41 @@ setup() {
   run "$DEPLOY_DIR/install.sh" --no-dream profile lean --force
   [ "$status" -eq 0 ] || { echo "$output"; false; }
   grep -q "stop opentruffle-core.service" "$STUB_LOG"
+  # lean: ot-llm-core restarted with the Q4 launch environment, Gufo and the
+  # reranker stopped, embeddings (environment unchanged) left alone.
   grep -q "restart --no-block ot-llm-core.service" "$STUB_LOG"
-  grep -q "stop ot-gufo.service" "$STUB_LOG"
-  grep -q "restart opentruffle-core.service" "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ stop ot-gufo.service" "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ stop ot-llm-rerank.service" "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-llm-embed.service" "$STUB_LOG"
+  run ! grep -q "restart --no-block ot-llm-embed" "$STUB_LOG"
+  # Core ran before, so it is started again.
+  grep -qx "systemctl --user -M $OT_USER@ start opentruffle-core.service" "$STUB_LOG"
   grep -qx 'profile = "lean"' "$OT_CONFIG_FILE"
+  [ "$(cat "$OT_DATA/engines/profile")" = lean ]
   [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-llm-core ]
+  [ "$(ot_active_profile)" = lean ]
   # The models are pulled before core is stopped.
-  [ "$(grep -n 'models pull' "$STUB_LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -n 'stop opentruffle-core.service' "$STUB_LOG" | cut -d: -f1)" ]
+  [ "$(line_of 'models pull')" -lt "$(line_of 'stop opentruffle-core.service')" ]
+}
+
+@test "profile: the old chat engine is stopped before the new one starts; a stopped core stays stopped" {
+  [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
+  profile_fixture
+  export OT_TEST_CORE_ACTIVE=0
+  run "$DEPLOY_DIR/install.sh" --no-dream profile max
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(line_of 'stop ot-llm-core.service')" -lt "$(line_of 'restart --no-block ot-gufo.service')" ]
+  grep -qx "systemctl --user -M $OT_USER@ stop ot-llm-rerank.service" "$STUB_LOG" # off in max
+  run ! grep -q "opentruffle-core.service" <(grep -v is-active "$STUB_LOG")
+  [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-gufo ]
+  [ "$(ot_active_profile)" = max ]
+  # Back to standard: Gufo stopped first, then ot-llm-core and the reranker.
+  : >"$STUB_LOG"
+  run "$DEPLOY_DIR/install.sh" --no-dream profile standard
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(line_of 'stop ot-gufo.service')" -lt "$(line_of 'ot-llm-core.service')" ]
+  grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-llm-rerank.service" "$STUB_LOG"
+  [ "$(ot_toml_get engines rerank_url)" = http://127.0.0.1:7307 ]
 }
 
 @test "operations that change the system refuse to run unprivileged" {

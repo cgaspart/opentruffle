@@ -1,15 +1,17 @@
-# opentruffle: start the chat engine at boot (spec §2.4). systemd *user* unit
-# for the `opentruffle` user, installed to ~opentruffle/.config/systemd/user/
-# and enabled by install.sh.
+# opentruffle: start the chat engine (and the optional reranker) at boot
+# (spec §2.4). systemd *user* unit for the `opentruffle` user, installed to
+# ~opentruffle/.config/systemd/user/ and enabled by install.sh.
 #
 # ot-llm-core (standard, lean) and ot-gufo (turbo, max) have no [Install]
 # section. Each records itself in /var/lib/opentruffle/engines/chat-engine once
 # it is healthy, whoever started it (core's supervisor on a profile switch from
-# Settings, or install.sh), and this unit starts the recorded one. Embeddings
-# (ot-llm-embed) start at boot through their own [Install] section.
+# Settings, or install.sh), and this unit starts the recorded one, plus
+# ot-llm-rerank when the active profile (standard, turbo) uses it and its model
+# is installed. Embeddings (ot-llm-embed) start at boot through their own
+# [Install] section.
 
 [Unit]
-Description=opentruffle chat engine at boot
+Description=opentruffle chat engine and reranker at boot
 Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
 After=podman.socket
 

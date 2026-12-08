@@ -63,16 +63,17 @@ ENV PATH=/opt/llama/bin:$PATH \
     LLAMA_ARG_HOST=0.0.0.0
 # Every flag of the engine launch environment (coreEngineArgs/embedEngineArgs
 # in packages/inference/src/llamacpp.ts, mirrored by deploy/lib/engines.sh and
-# deploy/engines/llama-*.env, which ot-llm-{core,embed}.container run) must exist.
+# deploy/engines/llama-*.env, which ot-llm-{core,embed,rerank}.container run)
+# must exist.
 RUN help=$(llama-server --help 2>&1) \
     && for flag in --host --port --alias --model --mmproj --override-tensor --n-gpu-layers --flash-attn \
          --no-mmap --jinja --ctx-size --parallel --batch-size --ubatch-size --spec-type --spec-draft-n-max \
          --cache-reuse --slot-save-path --reasoning-format --metrics --slots --lora --lora-init-without-apply \
-         --embedding --pooling; do \
+         --embedding --pooling --reranking; do \
          printf '%s\n' "$help" | grep -q -- "$flag" || { echo "llama-server ${LLAMA_CPP_TAG} lacks $flag" >&2; exit 1; }; \
        done \
     && printf '%s\n' "$help" | grep -q 'draft-mtp' || { echo "llama-server ${LLAMA_CPP_TAG} lacks --spec-type draft-mtp" >&2; exit 1; }
-EXPOSE 7301 7302
+EXPOSE 7301 7302 7307
 HEALTHCHECK NONE
 ENTRYPOINT ["/opt/llama/bin/llama-server"]
 CMD ["--help"]

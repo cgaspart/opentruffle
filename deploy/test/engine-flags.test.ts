@@ -43,6 +43,7 @@ import {
   type OtConfigInput,
   PATHS,
   PORTS,
+  RERANK_ENGINE_DEFAULTS,
   SLOT_COUNT,
 } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -350,6 +351,70 @@ describe('ot-gufo quadlet, gufo.env and ot-gufo-serve', () => {
   });
 });
 
+describe('ot-llm-rerank quadlet and llama-rerank.env', () => {
+  const rerank = engine('ot-llm-rerank.container', 'llama-rerank.env');
+  const model = `/models/rerank/${RERANK_ENGINE_DEFAULTS.filename}`;
+
+  it('runs the §2.4 reranker command line with RERANK_ENGINE_DEFAULTS', () => {
+    expect(rerank.container.Exec).toEqual(['$OT_ENGINE_ARGS']);
+    expect(rerank.args).toEqual([
+      '--host',
+      '0.0.0.0',
+      '--port',
+      String(PORTS.llmRerank),
+      '--alias',
+      RERANK_ENGINE_DEFAULTS.alias,
+      '-m',
+      model,
+      '--reranking',
+      '--pooling',
+      RERANK_ENGINE_DEFAULTS.pooling,
+      '-ngl',
+      '999',
+      '-fa',
+      'on',
+      '-c',
+      String(RERANK_ENGINE_DEFAULTS.ctx),
+      '-np',
+      String(RERANK_ENGINE_DEFAULTS.parallel),
+      '-b',
+      String(RERANK_ENGINE_DEFAULTS.batch),
+      '-ub',
+      String(RERANK_ENGINE_DEFAULTS.batch),
+    ]);
+  });
+
+  it('the installer generates the same command line and model location', () => {
+    const out = bash(
+      'source lib/common.sh; source lib/engines.sh; ot_rerank_engine_args; printf "%s\\n" "$OT_RERANK_HF_REPO" "$OT_RERANK_FILE" "$OT_PORT_LLM_RERANK"',
+    );
+    const lines = out.trim().split('\n');
+    expect(lines.slice(0, -3)).toEqual(rerank.args);
+    expect(lines.slice(-3)).toEqual([
+      RERANK_ENGINE_DEFAULTS.hfRepo,
+      RERANK_ENGINE_DEFAULTS.filename,
+      String(PORTS.llmRerank),
+    ]);
+  });
+
+  it('serves on loopback only, from the llama-vulkan image, skipped until the model is there', () => {
+    expect(rerank.container.ContainerName).toEqual(['ot-llm-rerank']);
+    expect(rerank.container.Image).toEqual(['localhost/opentruffle/llama-vulkan:current']);
+    expect(rerank.container.PublishPort).toEqual([`127.0.0.1:${PORTS.llmRerank}:${PORTS.llmRerank}`]);
+    expect(rerank.container.Volume).toEqual([`${PATHS.dataDir}/${DATA_SUBDIRS.models}:/models:ro`]);
+    expect(rerank.container.HealthCmd?.[0]).toContain(`http://127.0.0.1:${PORTS.llmRerank}/health`);
+    expect(rerank.unit.Unit?.ConditionPathExists).toEqual([`${PATHS.dataDir}/${DATA_SUBDIRS.models}${model.slice(7)}`]);
+    // Started per profile by the installer and opentruffle-engines.service, never on its own.
+    expect(rerank.unit.Install).toBeUndefined();
+    expect(rerank.unit.Service?.EnvironmentFile).toEqual(['%h/.config/opentruffle/engines/llama-rerank.env']);
+  });
+
+  it('the llama-vulkan image build checks the reranker flags', () => {
+    const containerfile = read('containers/llama-vulkan.Containerfile');
+    for (const f of ['--reranking', '--pooling']) expect(containerfile).toContain(f);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // The supervisor's launch environment through the Quadlets, and the installer's
 // generator against the supervisor's.
@@ -630,7 +695,7 @@ describe('other units', () => {
     expect(svc.MemoryMax).toEqual(['12G']);
   });
 
-  it('opentruffle-engines.service starts the recorded chat engine at boot', () => {
+  it('opentruffle-engines.service starts the recorded chat engine (and the reranker) at boot', () => {
     const unit = parseUnit(read('systemd/opentruffle-engines.service'));
     expect(unit.Service?.Type).toEqual(['oneshot']);
     expect(unit.Service?.ExecStart).toEqual([`${PATHS.optRoot}/current/deploy/lib/engines.sh boot`]);
@@ -683,7 +748,7 @@ describe('other units', () => {
 describe('installer constants', () => {
   it('common.sh and engines.sh defaults match PATHS and PORTS', () => {
     const out = bash(
-      'source lib/common.sh; source lib/engines.sh; printf "%s\\n" "$OT_OPT" "$OT_ETC" "$OT_DATA" "$OT_CONFIG_FILE" "$OT_VAULT_CRED" "$OT_PORT_CORE" "$OT_PORT_LAN" "$OT_PORT_LLM_CORE" "$OT_PORT_LLM_EMBED" "$OT_PORT_GUFO"',
+      'source lib/common.sh; source lib/engines.sh; printf "%s\\n" "$OT_OPT" "$OT_ETC" "$OT_DATA" "$OT_CONFIG_FILE" "$OT_VAULT_CRED" "$OT_PORT_CORE" "$OT_PORT_LAN" "$OT_PORT_LLM_CORE" "$OT_PORT_LLM_EMBED" "$OT_PORT_GUFO" "$OT_PORT_LLM_RERANK"',
     );
     expect(out.trim().split('\n')).toEqual([
       PATHS.optRoot,
@@ -696,6 +761,7 @@ describe('installer constants', () => {
       String(PORTS.llmCore),
       String(PORTS.llmEmbed),
       String(PORTS.gufo),
+      String(PORTS.llmRerank),
     ]);
   });
 

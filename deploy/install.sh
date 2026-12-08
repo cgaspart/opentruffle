@@ -191,7 +191,7 @@ Commands:
                           restarts core (when running) so Settings follows
   profile NAME            Switch the engine profile: standard, lean, turbo or max.
                           While core runs, switch in Settings → Engines instead
-                          (or add --force to stop core and switch from here)
+                          (or add --force to stop core, switch, and start it again)
   lan-cert                Create or renew the LAN CA and server certificate
 
 Options:
@@ -304,11 +304,12 @@ ot_parse_args() {
 ot_cmd_status() {
   ot_info "release: $(ot_current_version || echo 'not installed')"
   ot_info "node:    $(ot_node_installed_version || echo 'not installed')"
-  ot_info "profile: $(ot_config_profile)"
+  ot_info "profile: $(ot_active_profile 2>/dev/null || ot_config_profile)"
   ot_info "install state ($OT_STATE_FILE):"
   local state line
-  state=$(ot__state_text)
-  if [[ -n "$state" ]]; then
+  if ! state=$(ot__state_text 2>/dev/null); then
+    ot_info "  (not readable; run as root)"
+  elif [[ -n "$state" ]]; then
     while IFS= read -r line; do printf '  %s\n' "$line" >&2; done <<<"$state"
   else
     ot_info "  (none)"
@@ -366,8 +367,9 @@ ot_cmd_airgap() {
 # (Settings → Engines: its supervisor checks the model files and the memory
 # budget, swaps the engines, persists the profile and rolls back on failure),
 # and there is no authenticated local channel to ask it from here. So with
-# core running this refuses unless --force, which stops core for the switch;
-# core then starts with opentruffle.toml naming the new profile.
+# core running this refuses unless --force, which stops core for the switch.
+# The profile is recorded in /var/lib/opentruffle/engines/profile and
+# opentruffle.toml; core is started again only if it ran before.
 ot_cmd_profile() {
   ot_require_root
   local profile=${OT_SUBARGS[0]:-}
@@ -380,26 +382,21 @@ ot_cmd_profile() {
   local dream=1
   ot_dream_enabled || dream=0
   # Downloads first, while everything keeps running.
-  ot_images_ensure "$OT_OPT/current/release-manifest.json" "$profile"
+  ot_images_ensure "$OT_OPT/current/release-manifest.json"
   ot_models_pull "$profile" "$dream"
 
   if [[ $running == 1 ]]; then
     ot_info "stopping core for the profile switch"
     ot_user_systemctl stop opentruffle-core.service
   fi
-  ot_config_write "$profile" "$(ot_lan_enabled)" '' 1
   ot_profile_apply "$profile"
-  local u keep k
-  for u in ot-llm-core ot-llm-embed ot-gufo; do
-    keep=0
-    while read -r k; do [[ "$k" == "$u" ]] && keep=1; done < <(ot_engine_units_for_profile "$profile")
-    if [[ $keep == 1 ]]; then
-      ot_user_systemctl restart --no-block "$u.service"
-    else
-      ot_user_systemctl stop "$u.service" || true
-    fi
-  done
-  ot_user_systemctl restart opentruffle-core.service
+  ot_rerank_config_sync
+  # The old profile's engines are stopped (and waited for) before the new
+  # chat engine starts: never two chat engines in memory at once.
+  ot_engines_switch "$profile"
+  if [[ $running == 1 ]]; then
+    ot_user_systemctl start opentruffle-core.service
+  fi
   ot_ok "profile $profile active"
 }
 

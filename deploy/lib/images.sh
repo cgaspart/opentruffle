@@ -11,14 +11,14 @@
 
 OT_LOCAL_IMAGE_PREFIX=localhost/opentruffle
 
-# Images pulled at install time for PROFILE. dream-trainer is pulled lazily by
-# core on the first Dream night (the toml carries its pinned reference).
-ot_images_for_profile() {
-  local profile=$1
-  printf '%s\n' llama-vulkan searxng browser sandbox
-  case "$profile" in
-    turbo | max) printf '%s\n' gufo ;;
-  esac
+# Images pulled (and snapshotted for rollback) at install and on every update,
+# whatever the profile: a switch in Settings → Engines must find the Gufo
+# image (ot-gufo uses localhost/opentruffle/gufo:current with Pull=never, and
+# core never pulls engine images), and a release's images are pinned and
+# tested together (§6.4). dream-trainer is pulled lazily by core on the first
+# Dream night (the toml carries its pinned reference).
+ot_release_images() {
+  printf '%s\n' llama-vulkan gufo searxng browser sandbox
 }
 
 # Print "name ref digest" for every image in MANIFEST.
@@ -67,13 +67,13 @@ ot_image_pull_and_tag() {
   ot_ok "image $name -> $pinned"
 }
 
-# Pull every image PROFILE needs from MANIFEST.
+# Pull every release image from MANIFEST.
 ot_images_ensure() {
-  local manifest=$1 profile=$2 name ref digest wanted
+  local manifest=$1 name ref digest wanted
   if ot_is_dry_run && [[ ! -r "$manifest" ]]; then
     while read -r wanted; do
       printf '+ podman pull <%s@digest from release-manifest.json> && podman tag ... %s\n' "$wanted" "$(ot_local_image "$wanted")"
-    done < <(ot_images_for_profile "$profile")
+    done < <(ot_release_images)
     return 0
   fi
   [[ -r "$manifest" ]] || ot_die "release manifest not found: $manifest"
@@ -94,7 +94,7 @@ ot_images_ensure() {
     fi
     read -r ref digest <<<"${have[$wanted]}"
     ot_image_pull_and_tag "$wanted" "$ref" "$digest"
-  done < <(ot_images_for_profile "$profile")
+  done < <(ot_release_images)
 }
 
 # Pinned reference for NAME from MANIFEST (e.g. the lazily pulled dream-trainer).

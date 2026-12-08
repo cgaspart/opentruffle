@@ -62,16 +62,16 @@ The installer runs these steps in order. Progress is recorded in
 | --- | --- | --- |
 | 1 | preflight | Hardware, kernel, firmware, BIOS carve-out and disk checks |
 | 2 | packages | Podman, passt, avahi, nftables, minisign, Mesa Vulkan, Tailscale (pinned) |
-| 3 | user | Creates the `opentruffle` system user, sets up subuid/subgid, adds it to `render`/`video` and enables linger. Creates `/var/lib/opentruffle` (mode 0700). |
+| 3 | user | Creates the `opentruffle` system user, sets up subuid/subgid, adds it to `render`/`video` and enables linger. Creates `/var/lib/opentruffle` (mode 0700) and hands the install state over to the user with it. |
 | 4 | kernel | Sets `amd_iommu=off ttm.pages_limit=29360128`. Ubuntu gets a GRUB drop-in (the installer stops if `/etc/default/grub` or another drop-in sets the conflicting IOMMU option or `amdgpu.gttsize`); Fedora uses `grubby` on every boot entry (`grubby` is required). |
 | 5 | power | Selects the performance power profile when `powerprofilesctl` is available |
 | 6 | runtime | Installs the release (`/opt/opentruffle/current`), Node.js 26 (verified by sha256), and `/usr/local/bin/ot` |
 | 7 | config | Writes `/etc/opentruffle/opentruffle.toml`, creates the vault and VAPID keys with `systemd-creds`, and sets up the LAN CA and certificate |
-| 8 | images | Pulls the engine and tool images by digest into the service user's rootless Podman |
-| 9 | models | Runs `ot models pull` for the profile. It resumes and verifies sha256. |
-| 10 | units | Installs the Quadlets, the systemd user and root units, the polkit rule and the Avahi service, and writes the engine launch environment for the profile |
-| 11 | start | Starts the engines and core, enables Tailscale with `opentruffle` as operator, and enables mDNS |
-| 12 | doctor | Runs `ot doctor` (lowering the core context to 393216 when the benchmark measures more than 16 GB of KV cache and compute), plus `ot dream doctor` (the Dream smoke test) |
+| 8 | images | Pulls every image of the release by digest into the service user's rootless Podman: `llama-vulkan` and `gufo` (whatever the profile, so a later switch in Settings finds both), `searxng`, `browser` and `sandbox`. `dream-trainer` is pulled by core on the first Dream night. |
+| 9 | models | Runs `ot models pull --profile P` (plus `--include-dream-base` for the Dream checkpoint). It resumes and verifies sha256. Then downloads the optional reranker model (see below). |
+| 10 | units | Installs the Quadlets, the systemd user and root units, the polkit rule and the Avahi service, writes the engine launch environment for the profile and records the profile |
+| 11 | start | Stops the engines the profile does not use, then starts its engines and core, enables Tailscale with `opentruffle` as operator, and enables mDNS |
+| 12 | doctor | Runs `ot doctor` (lowering the core context to 393216 when the benchmark measures more than 16 GB of KV cache and compute; a missing measurement is reported as a warning), plus `ot dream doctor` (the Dream smoke test) |
 | 13 | finish | Prints the onboarding URLs and a QR code for the LAN address |
 
 ### Exit code 10: reboot, then run again
@@ -114,23 +114,67 @@ Exit codes: 0 success, 1 failure, 2 usage error, 10 reboot required.
 
 ### Profiles
 
-| Profile | Chat engine | Embeddings |
-| --- | --- | --- |
-| `standard` | llama.cpp Vulkan (`ot-llm-core`, port 7301), UD-Q6_K_XL core model | llama.cpp (`ot-llm-embed`, port 7302) |
-| `lean` | llama.cpp Vulkan, UD-Q4_K_XL core model (36 GB instead of 52 GB) | llama.cpp |
-| `turbo` | Gufo on ROCm (`ot-gufo`, port 7303), `qwen4-35b-a3b` | llama.cpp |
-| `max` | Gufo on ROCm, `qwen3.8-flash-next` | llama.cpp |
+| Profile | Chat engine | Embeddings | Reranker |
+| --- | --- | --- | --- |
+| `standard` | llama.cpp Vulkan (`ot-llm-core`, port 7301), UD-Q6_K_XL core model | llama.cpp (`ot-llm-embed`, port 7302) | `ot-llm-rerank` (port 7307) |
+| `lean` | llama.cpp Vulkan, UD-Q4_K_XL core model (36 GB instead of 52 GB) | llama.cpp | off |
+| `turbo` | Gufo on ROCm (`ot-gufo`, port 7303), `qwen4-35b-a3b` | llama.cpp | `ot-llm-rerank` |
+| `max` | Gufo on ROCm, `qwen3.8-flash-next` | llama.cpp | off (memory) |
 
 Switch profiles later in **Settings → Engines**. Core checks that the models
 are downloaded and fit in memory, swaps the engines, remembers the profile
-and rolls back if the new engines do not come up.
+and rolls back if the new engines do not come up. Every release image (Gufo
+included) is already pulled at install, so a switch to `turbo` or `max` does
+not depend on how the machine was installed. `max` needs its own model files
+(`ot models pull --profile max`).
 
 From the shell, `sudo install.sh profile turbo` works while core is stopped.
 While core is running it refuses and points you to Settings, because the shell
 has no way to ask core to switch. `sudo install.sh profile turbo --force` stops
-core, pulls any missing images and models first, writes the profile to
-`opentruffle.toml`, rewrites the engine launch environment, swaps the engines
-and starts core again.
+core, pulls any missing images and models first, records the profile, rewrites
+the engine launch environment, stops the engines the new profile does not use
+(and waits for them, so two chat engines never share memory), starts the new
+ones and starts core again. Without `--force` (core stopped), core stays
+stopped.
+
+### The active profile
+
+The profile in `opentruffle.toml` is only where an install starts. A switch in
+Settings is persisted by core, which cannot write that root-owned file, so the
+installer works out the profile the engines actually run, in this order:
+
+1. The chat engine recorded in `/var/lib/opentruffle/engines/chat-engine`
+   (written by the engine when it comes up healthy) and the launch
+   environment it was started with (`OT_GUFO_MODEL` tells turbo from max, the
+   core quant tells standard from lean).
+2. `/var/lib/opentruffle/engines/profile`, which the installer writes whenever
+   it sets a profile (install, `install.sh profile`, reset).
+3. `profile` in `opentruffle.toml`.
+
+Rerunning `install.sh`, updates, rollbacks and factory resets all follow
+that profile, and the installer syncs `profile` in `opentruffle.toml` to it
+when it sets one. Core's supervisor is meant to write
+`engines/profile` on every successful switch and to read it at start; until
+it does, a `install.sh profile --force` switch is picked up by core from
+`opentruffle.toml` only if core has no profile of its own saved.
+
+### Reranker
+
+The optional cross-encoder reranker (`mxbai-rerank-large-v2` Q8_0, about
+1.6 GB) runs as `ot-llm-rerank` (`llama-server --reranking`, loopback port
+7307) in the `standard` and `turbo` profiles. The installer downloads its model
+in the models step: it resolves `mradermacher/mxbai-rerank-large-v2-GGUF` to a
+commit, downloads the file as `opentruffle` with resume into
+`/var/lib/opentruffle/models/rerank/`, and keeps it only if its sha256 matches
+the Hub's. Then it sets `[engines] rerank_url = "http://127.0.0.1:7307"` in
+`opentruffle.toml`. In air-gap mode, or if the download fails, the install goes
+on without it and memory retrieval falls back to RRF + MMR; rerun
+`sudo install.sh --redo models` to try again.
+
+Core's supervisor does not manage the reranker: the installer starts and stops
+it with the profile, and `opentruffle-engines.service` starts it at boot when
+the active profile uses it. After a switch in Settings it follows the new
+profile at the next boot.
 
 ## What gets installed where
 
@@ -142,9 +186,9 @@ and starts core again.
 | `/etc/opentruffle/vault.cred`, `vapid.cred` | Keys sealed with `systemd-creds` (TPM2 when available) |
 | `/etc/opentruffle/tls/` | LAN CA and server certificate |
 | `/var/lib/opentruffle/` | Data: database, models, adapters, backups and so on. Mode 0700, owned by `opentruffle`. |
-| `~opentruffle/.config/containers/systemd/` | Quadlets: `ot-llm-core`, `ot-llm-embed`, `ot-gufo` and the `ot-apps` network |
+| `~opentruffle/.config/containers/systemd/` | Quadlets: `ot-llm-core`, `ot-llm-embed`, `ot-llm-rerank`, `ot-gufo` and the `ot-apps` network |
 | `~opentruffle/.config/systemd/user/opentruffle-core.service` | Core, as a systemd user unit |
-| `~opentruffle/.config/systemd/user/opentruffle-engines.service` | Starts the chat engine at boot (see below) |
+| `~opentruffle/.config/systemd/user/opentruffle-engines.service` | Starts the chat engine and the reranker at boot (see below) |
 | `/etc/systemd/system/opentruffle-*.service` | Root helpers: air-gap, air-gap status, LAN mDNS, update, reset |
 | `/etc/polkit-1/rules.d/50-opentruffle.rules` | Lets `opentruffle` start exactly those helpers |
 | `/etc/opentruffle/installed-files` | What the installer installed, so an update can remove files a release dropped |
@@ -171,12 +215,14 @@ same way at install, on a profile switch from the shell, after an update
 The packaged defaults in `~opentruffle/.config/opentruffle/engines/*.env`
 load first, so an engine still starts with the default command line (standard
 profile) when no launch environment exists. Each release replaces them.
+`ot-llm-rerank` runs its packaged `llama-rerank.env` only.
 
 `ot-llm-embed` starts at boot in every profile. The chat engine, `ot-llm-core`
 or `ot-gufo`, records itself in `/var/lib/opentruffle/engines/chat-engine`
 each time it comes up healthy, whoever started it, and
-`opentruffle-engines.service` starts the recorded one at boot. After a
-profile switch from Settings, the next boot therefore starts the right engine.
+`opentruffle-engines.service` starts the recorded one at boot, plus
+`ot-llm-rerank` when the active profile uses it. After a profile switch from
+Settings, the next boot therefore starts the right engines.
 
 ## Remote access
 
@@ -252,20 +298,24 @@ choose Apply, core downloads the release into
 
 The update then proceeds as follows:
 
-1. Copies the download to a root-only directory and verifies the minisign
-   signature there. A bad signature changes nothing.
+1. Copies the download (read as `opentruffle`, which owns it) to a root-only
+   directory and verifies the minisign signature there. A bad signature
+   changes nothing.
 2. Backs up the database with `VACUUM INTO` (`backups/pre-update-*.sqlite.zst`).
-3. Keeps the running images tagged `:previous`.
-4. Runs the **new** release's installer, which pulls its images by digest,
-   installs its Node.js, switches `current`, installs its units, pins its Dream
-   trainer image (`[dream] trainer_image`) and rewrites the engine launch
-   environment.
-5. Restarts the engines whose image or unit definitions changed, then restarts
-   core.
+3. Keeps every release image (Gufo included) tagged `:previous`.
+4. Runs the **new** release's installer, which pulls all its images by
+   digest, installs its Node.js, switches `current`, installs its units, pins
+   its Dream trainer image (`[dream] trainer_image`) and rewrites the engine
+   launch environment for the active profile. It does not change which chat
+   engine starts at boot.
+5. Restarts the engines whose image or unit definitions changed, with
+   `try-restart`: only engines that run are restarted, so an update never
+   starts an engine (for example `ot-llm-core` while `ot-gufo` serves turbo).
+   Then it restarts core.
 6. Waits up to 5 minutes for core to answer `/api/auth/status`.
-7. Runs `ot dream doctor` (the Dream smoke test) on the standard and lean
-   profiles with Dream on. A failure does not fail the update: Dream switches
-   to insights-only mode.
+7. Runs `ot dream doctor` (the Dream smoke test) when the active profile is
+   standard or lean and Dream is on. A failure does not fail the update: Dream
+   switches to insights-only mode.
 
 If any step before the health check fails, it rolls back: it restores the
 release symlink, Node.js, the images and the database, and the previous
@@ -316,8 +366,8 @@ state in both modes. It regenerates the vault key and restarts core into
 onboarding.
 
 A reset keeps the configuration file, the TLS material, the releases and the
-images. With `keep-models`, the profile's engines come back with a fresh
-launch environment. After `--mode all`, no chat engine is started (also not
+images. With `keep-models`, the active profile's engines (also one chosen in
+Settings) come back with a fresh launch environment. After `--mode all`, no chat engine is started (also not
 at boot) until `sudo /opt/opentruffle/current/deploy/install.sh` downloads the
 models again.
 
@@ -332,7 +382,9 @@ models again.
 | `preflight`: firmware 20251125 | Upgrade linux-firmware, or downgrade it if no newer version exists. That release hangs the GPU. |
 | `preflight`: UMA carve-out too large | Lower the BIOS UMA frame buffer to 512 MB. |
 | Engines do not start | `sudo systemctl --user -M opentruffle@ status ot-llm-core` and `journalctl --user -M opentruffle@ -u ot-llm-core`. The command line is in `/var/lib/opentruffle/engines/ot-llm-core.env`. |
-| Wrong chat engine after a reboot | `cat /var/lib/opentruffle/engines/chat-engine`. Switch the profile in Settings, or rerun `install.sh`. |
+| Wrong chat engine after a reboot | `cat /var/lib/opentruffle/engines/chat-engine` and `sudo install.sh status` (shows the active profile). Switch the profile in Settings, or rerun `install.sh` (it keeps the active profile). |
+| No reranker | `ls /var/lib/opentruffle/models/rerank/`, `grep rerank_url /etc/opentruffle/opentruffle.toml`; download it with `sudo install.sh --redo models`. It does not run in `lean` and `max`. |
+| `ot doctor` left no KV + compute measurement | The core context stays at 524288. Run `ot doctor` and check `/var/lib/opentruffle/engines/benchmark.json`. |
 | Quadlet errors | `sudo -u opentruffle /usr/libexec/podman/quadlet -dryrun -user` |
 | Core is unhealthy | `journalctl --user -M opentruffle@ -u opentruffle-core -n 200`, then `ot doctor` |
 | A step failed midway | Fix the cause and rerun `install.sh`. It resumes. Add `-v` for debug output. |

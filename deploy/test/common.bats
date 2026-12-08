@@ -60,6 +60,30 @@ setup() {
   [[ "$output" != *topsecret* ]]
 }
 
+@test "ot_write_file never reads through a link the service user planted (container tier)" {
+  ot_test_service_user
+  ot_load user
+  ot_dirs_ensure
+  secret="$BATS_TEST_TMPDIR/root-only"
+  printf 'same\n' >"$secret"
+  chmod 0600 "$secret"
+  ln -s "$secret" "$OT_DATA/engines/x.env"
+  printf 'same\n' >"$BATS_TEST_TMPDIR/same"
+  # Root comparing through the link would find "same" and leave the link; as
+  # the user it cannot read it, so the file is (re)written as the user's own.
+  ot_write_file "$OT_DATA/engines/x.env" 0644 ottest ottest <"$BATS_TEST_TMPDIR/same"
+  [ "$OT_WRITE_CHANGED" = 1 ]
+  [ ! -L "$OT_DATA/engines/x.env" ]
+  [ "$(stat -c %U "$OT_DATA/engines/x.env")" = ottest ]
+  [ "$(cat "$secret")" = same ]
+  # Unchanged content and metadata, compared as the user: a no-op.
+  ot_write_file "$OT_DATA/engines/x.env" 0644 ottest ottest <"$BATS_TEST_TMPDIR/same"
+  [ "$OT_WRITE_CHANGED" = 0 ]
+  ot_write_file "$OT_DATA/engines/x.env" 0640 ottest ottest <"$BATS_TEST_TMPDIR/same"
+  [ "$OT_WRITE_CHANGED" = 1 ]
+  [ "$(stat -c %a "$OT_DATA/engines/x.env")" = 640 ]
+}
+
 @test "state file: set, get, overwrite, clear; dry-run does not write" {
   [ -z "$(ot_state_get packages)" ]
   ot_state_set packages "done"
@@ -77,6 +101,14 @@ setup() {
   [ "$output" = "+ state models=done" ]
   OT_DRY_RUN=0
   [ -z "$(ot_state_get models)" ]
+  # A link planted in place of the state file is ignored and replaced.
+  rm "$OT_STATE_FILE"
+  echo 'kernel=forged' >"$TEST_ROOT/elsewhere"
+  ln -s "$TEST_ROOT/elsewhere" "$OT_STATE_FILE"
+  [ -z "$(ot_state_get kernel 2>/dev/null)" ]
+  ot_state_set kernel "done" 2>/dev/null
+  [ ! -L "$OT_STATE_FILE" ]
+  [ "$(cat "$TEST_ROOT/elsewhere")" = 'kernel=forged' ]
 }
 
 @test "env files: get handles comments, quotes and last-assignment-wins" {

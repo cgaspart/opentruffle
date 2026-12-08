@@ -29,9 +29,21 @@
 # (the supervisor on a profile switch from Settings, or the installer) keeps
 # the boot choice right; opentruffle-engines.service starts it at boot.
 #
+# The active profile (ot_active_profile) is what the engines run, not what
+# opentruffle.toml says: core persists a switch from Settings → Engines itself
+# and cannot write the root-owned toml. It is derived from the recorded chat
+# engine and the launch environment it was started with, then from
+# /var/lib/opentruffle/engines/profile (written by the installer; core is to
+# write it on every switch, see docs/install.md), then from the toml.
+#
+# The optional reranker ot-llm-rerank (§2.4: standard and turbo, not lean) is
+# not managed by core's supervisor; it runs from its packaged environment
+# (llama-rerank.env) and is started here at boot and by the installer.
+#
 # Entry points (user units):
 #   engines.sh record UNIT   remember UNIT as the chat engine to start at boot
 #   engines.sh boot          start the recorded chat engine (no-op without one)
+#                            and the reranker when the active profile uses it
 
 # Model layout (packages/inference/src/profiles.ts).
 OT_CORE_MODEL_DIR=core/Qwen4-35B-A3B
@@ -50,6 +62,7 @@ OT_CONTAINER_SLOT_CACHE=/cache/slots
 OT_PORT_LLM_CORE=7301
 OT_PORT_LLM_EMBED=7302
 OT_PORT_GUFO=7303
+OT_PORT_LLM_RERANK=7307
 
 # CORE_ENGINE_DEFAULTS / EMBED_ENGINE_DEFAULTS (packages/shared/src/config.ts).
 OT_CORE_ALIAS=core
@@ -68,12 +81,27 @@ OT_EMBED_POOLING=last
 OT_EMBED_CTX=32768
 OT_EMBED_PARALLEL=4
 OT_EMBED_BATCH=8192
+# RERANK_ENGINE_DEFAULTS (packages/shared/src/config.ts).
+OT_RERANK_ALIAS=rerank
+OT_RERANK_HF_REPO=mradermacher/mxbai-rerank-large-v2-GGUF
+OT_RERANK_FILE=mxbai-rerank-large-v2.Q8_0.gguf
+OT_RERANK_POOLING=rank
+OT_RERANK_CTX=8192
+OT_RERANK_PARALLEL=2
+OT_RERANK_BATCH=4096
 
 OT_CHAT_ENGINE_UNITS=(ot-llm-core ot-gufo)
 
 ot_engines_dir() { printf '%s/engines' "$OT_DATA"; }
 ot_engine_launch_env_file() { printf '%s/engines/%s.env' "$OT_DATA" "$1"; }
 ot_chat_engine_record() { printf '%s/engines/chat-engine' "$OT_DATA"; }
+ot_profile_record() { printf '%s/engines/profile' "$OT_DATA"; }
+# The reranker model (models-relative, §2.3).
+ot_rerank_model_rel() { printf 'rerank/%s' "$OT_RERANK_FILE"; }
+ot_rerank_model_file() { printf '%s/models/%s' "$OT_DATA" "$(ot_rerank_model_rel)"; }
+
+# Launch environment files ot_engines_write_launch_env changed (unit -> 1|0).
+declare -gA OT_LAUNCH_ENV_CHANGED=()
 
 # --- profiles (PROFILES in packages/inference/src/profiles.ts) ---------------
 
@@ -84,6 +112,28 @@ ot_engine_units_for_profile() {
     turbo | max) printf '%s\n' ot-gufo ot-llm-embed ;;
     *) return 1 ;;
   esac
+}
+
+# Whether PROFILE runs the optional reranker (§2.1, §2.4: standard and turbo;
+# off in lean, and in max, whose 65-95 GB model leaves no room for it).
+ot_profile_wants_rerank() {
+  case "$1" in
+    standard | turbo) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether the reranker model is downloaded (a stat, not a read).
+ot_rerank_model_present() { [[ -f "$(ot_rerank_model_file)" ]]; }
+
+# The units that run in PROFILE on this install: its engines plus the
+# reranker when the profile uses it and its model is there.
+ot_profile_units() {
+  local profile=$1
+  ot_engine_units_for_profile "$profile" || return 1
+  if ot_profile_wants_rerank "$profile" && ot_rerank_model_present; then
+    printf '%s\n' ot-llm-rerank
+  fi
 }
 
 # The unit serving chat in PROFILE.
@@ -321,6 +371,14 @@ ot_embed_engine_args() {
     -c "$OT_EMBED_CTX" -np "$OT_EMBED_PARALLEL" -b "$OT_EMBED_BATCH" -ub "$OT_EMBED_BATCH"
 }
 
+# The reranker llama-server argv (§2.4), one word per line.
+ot_rerank_engine_args() {
+  printf '%s\n' --host 0.0.0.0 --port "$OT_PORT_LLM_RERANK" --alias "$OT_RERANK_ALIAS" \
+    -m "$OT_CONTAINER_MODELS/$(ot_rerank_model_rel)" \
+    --reranking --pooling "$OT_RERANK_POOLING" -ngl 999 -fa on \
+    -c "$OT_RERANK_CTX" -np "$OT_RERANK_PARALLEL" -b "$OT_RERANK_BATCH" -ub "$OT_RERANK_BATCH"
+}
+
 # Print the launch env file for UNIT under PROFILE. MANIFEST is the manifest
 # JSON text (may be empty); PREVIOUS the current env file text of UNIT (keeps
 # the Dream adapters the supervisor set).
@@ -386,11 +444,16 @@ ot_engines_write_launch_env() {
       ot_models_rel_path "$rel" >/dev/null || ot_die "model manifest path outside $OT_DATA/models: $rel"
     done < <(jq -r '.files[]?.local_path // empty' <<<"$manifest")
   fi
+  local text
   for unit in ot-llm-core ot-llm-embed ot-gufo; do
     file=$(ot_engine_launch_env_file "$unit")
-    previous=$(ot_user_cat "$file" 2>/dev/null || true)
-    ot_engine_launch_env_render "$unit" "$profile" "$manifest" "$previous" |
-      ot_write_file "$file" 0640 "$OT_USER" "$OT_USER" || ot_die "cannot write the launch environment $file"
+    previous=$(ot_user_read_small "$file" || true)
+    text=$(ot_engine_launch_env_render "$unit" "$profile" "$manifest" "$previous") ||
+      ot_die "cannot render the launch environment of $unit"
+    # Not in a pipeline: OT_WRITE_CHANGED must reach this shell.
+    ot_write_file "$file" 0640 "$OT_USER" "$OT_USER" < <(printf '%s\n' "$text") ||
+      ot_die "cannot write the launch environment $file"
+    OT_LAUNCH_ENV_CHANGED[$unit]=$OT_WRITE_CHANGED
   done
   ot_ok "engine launch environment written for the $profile profile"
 }
@@ -405,10 +468,75 @@ ot_chat_engine_set() {
 
 ot_chat_engine_get() {
   local unit
-  [[ -r "$(ot_chat_engine_record)" ]] || return 1
-  unit=$(head -c 64 "$(ot_chat_engine_record)" | head -n 1 | tr -d '[:space:]')
+  unit=$(ot_user_read_small "$(ot_chat_engine_record)" 64) || return 1
+  unit=$(head -n 1 <<<"$unit" | tr -d '[:space:]')
   [[ " ${OT_CHAT_ENGINE_UNITS[*]} " == *" $unit "* ]] || return 1
   printf '%s' "$unit"
+}
+
+# --- the active profile ---------------------------------------------------------
+
+# The profile the chat engine last came up healthy with: the recorded chat
+# engine and the launch environment it was started with (written by core's
+# supervisor on a switch from Settings, or by the installer). Fails when that
+# cannot be told.
+ot_profile_from_engines() {
+  local unit text value
+  unit=$(ot_chat_engine_get) || return 1
+  text=$(ot_user_read_small "$(ot_engine_launch_env_file "$unit")") || return 1
+  case "$unit" in
+    ot-gufo)
+      value=$(ot_env_text_get "$text" OT_GUFO_MODEL) || return 1
+      case "$value" in
+        "$OT_GUFO_MODEL_MAX") printf 'max' ;;
+        "$OT_GUFO_MODEL_TURBO") printf 'turbo' ;;
+        *) return 1 ;;
+      esac
+      ;;
+    ot-llm-core)
+      value=$(ot_env_text_get "$text" OT_ENGINE_ARGS) || return 1
+      case "$value" in
+        *"/$(ot_profile_core_quant lean)/"*) printf 'lean' ;;
+        *"/$(ot_profile_core_quant standard)/"*) printf 'standard' ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# The profile recorded in engines/profile, if valid.
+ot_profile_record_get() {
+  local p
+  p=$(ot_user_read_small "$(ot_profile_record)" 64) || return 1
+  p=$(head -n 1 <<<"$p" | tr -d '[:space:]')
+  ot_valid_profile "$p" || return 1
+  printf '%s' "$p"
+}
+
+# The engine profile in effect (see the header): what the engines run, then
+# engines/profile, then opentruffle.toml.
+ot_active_profile() {
+  local p
+  if p=$(ot_profile_from_engines) && ot_valid_profile "$p"; then
+    printf '%s' "$p"
+  elif p=$(ot_profile_record_get); then
+    printf '%s' "$p"
+  else
+    ot_config_profile
+  fi
+}
+
+# Record PROFILE as the active one: engines/profile, and the profile key of
+# opentruffle.toml (core's fallback) when it names another.
+ot_profile_persist() {
+  local profile=$1
+  ot_valid_profile "$profile" || ot_die "unknown profile '$profile'"
+  printf '%s\n' "$profile" | ot_write_file "$(ot_profile_record)" 0644 "$OT_USER" "$OT_USER" ||
+    ot_die "cannot record the profile in $(ot_profile_record)"
+  if [[ -f "$OT_CONFIG_FILE" && "$(ot_config_profile)" != "$profile" ]]; then
+    ot_config_update '' profile "\"$profile\""
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
@@ -416,17 +544,29 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   _ot_lib=$(dirname "$(readlink -f "$0")")
   # shellcheck source=deploy/lib/common.sh
   source "$_ot_lib/common.sh"
+  # shellcheck source=deploy/lib/config.sh
+  source "$_ot_lib/config.sh"
   case "${1:-}" in
     record)
       [[ -n "${2:-}" ]] || ot_die "usage: engines.sh record UNIT"
       ot_chat_engine_set "$2"
       ;;
     boot)
+      units=()
       if unit=$(ot_chat_engine_get); then
-        ot_info "starting the chat engine $unit"
-        exec systemctl --user start --no-block "$unit.service"
+        units+=("$unit.service")
+      else
+        ot_info "no chat engine recorded in $(ot_chat_engine_record)"
       fi
-      ot_info "no chat engine recorded in $(ot_chat_engine_record); nothing to start"
+      if profile=$(ot_active_profile) && ot_profile_wants_rerank "$profile" && ot_rerank_model_present; then
+        units+=(ot-llm-rerank.service)
+      fi
+      if ((${#units[@]} == 0)); then
+        ot_info "nothing to start"
+        exit 0
+      fi
+      ot_info "starting ${units[*]}"
+      exec systemctl --user start --no-block "${units[@]}"
       ;;
     *) ot_die "usage: engines.sh record UNIT | engines.sh boot" ;;
   esac

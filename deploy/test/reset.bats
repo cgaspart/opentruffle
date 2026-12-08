@@ -76,6 +76,28 @@ setup() {
   grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-gufo.service" "$STUB_LOG"
 }
 
+@test "a reset keeps the profile switched in Settings, not the toml's" {
+  ot_engines_write_launch_env turbo >/dev/null 2>&1
+  ot_chat_engine_set ot-gufo
+  mkdir -p "$OT_DATA/models/rerank"
+  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  run ot_factory_reset keep-models
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-gufo ]
+  [ "$(cat "$OT_DATA/engines/profile")" = turbo ]
+  grep -qx 'profile = "turbo"' "$OT_CONFIG_FILE"
+  grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-gufo.service" "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-llm-rerank.service" "$STUB_LOG"
+  run ! grep -q 'start --no-block ot-llm-core.service' "$STUB_LOG"
+  [ "$(ot_toml_get engines rerank_url)" = http://127.0.0.1:7307 ]
+  # --mode all deletes the reranker model too: core stops expecting it.
+  run ot_factory_reset all
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  run ot_toml_get engines rerank_url
+  [ "$status" -eq 1 ]
+  [ "$(cat "$OT_DATA/engines/profile")" = turbo ]
+}
+
 @test "unknown modes and unexpected data directories are refused" {
   run ot_factory_reset everything
   [ "$status" -eq 1 ]

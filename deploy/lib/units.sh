@@ -130,18 +130,63 @@ ot_units_remove_stale() {
   done <"$list"
 }
 
-# Make PROFILE's engines the ones that run (§2.4): its chat engine is the one
-# opentruffle-engines.service starts at boot, and every engine's launch
-# environment follows the profile and the model manifest. Markers from older
-# releases (Condition*= files the supervisor never maintained) are removed.
+# Make PROFILE the active profile (§2.4): its chat engine is the one
+# opentruffle-engines.service starts at boot, every engine's launch
+# environment follows the profile and the model manifest, and the profile is
+# recorded (engines/profile, opentruffle.toml). Only for a profile chosen here
+# (install, `install.sh profile`, reset); updates rewrite the launch
+# environment alone (ot_units_reinstall) and leave the boot record to the
+# engines. Markers from older releases (Condition*= files the supervisor never
+# maintained) are removed.
 ot_profile_apply() {
-  local profile=$1 marker
+  local profile=$1
   ot_valid_profile "$profile" || ot_die "unknown profile '$profile' (standard|lean|turbo|max)"
+  ot_profile_markers_remove
+  ot_chat_engine_set "$(ot_profile_chat_unit "$profile")"
+  ot_engines_write_launch_env "$profile"
+  ot_profile_persist "$profile"
+}
+
+ot_profile_markers_remove() {
+  local marker
   for marker in ot-llm-core.disabled ot-gufo.enabled ot-llm-embed.disabled; do
     ot_rm_file "$(ot_engines_dir)/$marker"
   done
-  ot_chat_engine_set "$(ot_profile_chat_unit "$profile")"
-  ot_engines_write_launch_env "$profile"
+}
+
+# Every engine unit the installer starts or stops, chat engines first.
+OT_ENGINE_UNITS=(ot-gufo ot-llm-core ot-llm-rerank ot-llm-embed)
+
+# Bring the engines to PROFILE without ever running two chat engines at once
+# (§2.6 memory budget): first stop (and wait for) every engine PROFILE does
+# not run, then start its units. A unit whose launch environment changed
+# (OT_LAUNCH_ENV_CHANGED, from ot_engines_write_launch_env) is restarted; one
+# that already runs with an unchanged environment is left alone.
+ot_engines_switch() {
+  local profile=$1 u k keep
+  local wanted=()
+  mapfile -t wanted < <(ot_profile_units "$profile")
+  for u in "${OT_ENGINE_UNITS[@]}"; do
+    keep=0
+    for k in "${wanted[@]}"; do [[ "$k" == "$u" ]] && keep=1; done
+    [[ $keep == 1 ]] && continue
+    ot_unit_has_quadlet "$u" || continue
+    ot_user_systemctl stop "$u.service" || ot_warn "could not stop $u"
+  done
+  for u in "${OT_ENGINE_UNITS[@]}"; do
+    keep=0
+    for k in "${wanted[@]}"; do [[ "$k" == "$u" ]] && keep=1; done
+    [[ $keep == 1 ]] || continue
+    if ! ot_unit_has_quadlet "$u"; then
+      ot_warn "$u.container is not installed; skipping"
+      continue
+    fi
+    if [[ "${OT_LAUNCH_ENV_CHANGED[$u]:-0}" == 1 ]]; then
+      ot_user_systemctl restart --no-block "$u.service"
+    else
+      ot_user_systemctl start --no-block "$u.service"
+    fi
+  done
 }
 
 # Whether core runs right now (a real probe, also in dry-run mode).
@@ -173,22 +218,18 @@ ot_units_start() {
 
   # User side (§6.1 step 11). Quadlet units are generated, so they are started,
   # not enabled: ot-llm-embed (and the tool containers) start at boot through
-  # their [Install] section; the chat engine through opentruffle-engines.service.
+  # their [Install] section; the chat engine and the reranker through
+  # opentruffle-engines.service.
   ot_user_systemctl daemon-reload
   ot_user_systemctl enable --now podman.socket
-  local engines=()
-  mapfile -t engines < <(ot_engine_units_for_profile "$profile")
-  for u in "${engines[@]}" ot-searxng ot-browser; do
+  ot_engines_switch "$profile"
+  for u in ot-searxng ot-browser; do
     if ot_unit_has_quadlet "$u"; then
       ot_user_systemctl start --no-block "$u.service"
     else
       ot_warn "$u.container is not installed; skipping"
     fi
   done
-  case "$profile" in
-    standard | lean) ot_user_systemctl stop ot-gufo.service || true ;;
-    turbo | max) ot_user_systemctl stop ot-llm-core.service || true ;;
-  esac
   ot_user_systemctl restart opentruffle-core.service
 }
 

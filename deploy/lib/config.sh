@@ -88,6 +88,18 @@ ot_toml_set() {
   '
 }
 
+# Remove KEY from table SECTION ('' is the root table) of the TOML text on stdin.
+ot_toml_unset() {
+  local section=$1 key=$2
+  [[ "$key" =~ ^[A-Za-z0-9_-]+$ && "$section" =~ ^[A-Za-z0-9_.-]*$ ]] || ot_die "invalid TOML key '$section.$key'"
+  awk -v sec="$section" -v k="$key" '
+    BEGIN { cur = "" }
+    /^[[:space:]]*\[/ { line = $0; sub(/^[[:space:]]*\[[[:space:]]*/, "", line); sub(/[[:space:]]*\].*$/, "", line); cur = line; print; next }
+    cur == sec && $0 ~ ("^[[:space:]]*" k "[[:space:]]*=") { next }
+    { print }
+  '
+}
+
 # Set a root-table key (before the first [section]) in TOML text from stdin.
 ot_toml_set_root_key() { ot_toml_set '' "$1" "$2"; }
 
@@ -115,6 +127,15 @@ ot_config_update() {
   local section=$1 key=$2 value=$3 updated
   [[ -f "$OT_CONFIG_FILE" ]] || ot_die "no $OT_CONFIG_FILE to update"
   updated=$(ot_toml_set "$section" "$key" "$value" <"$OT_CONFIG_FILE") || ot_die "cannot update $OT_CONFIG_FILE"
+  printf '%s\n' "$updated" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
+}
+
+# Remove SECTION.KEY from the config file (no-op when it is not set).
+ot_config_unset() {
+  local section=$1 key=$2 updated
+  [[ -f "$OT_CONFIG_FILE" ]] || return 0
+  ot_toml_get "$section" "$key" >/dev/null 2>&1 || return 0
+  updated=$(ot_toml_unset "$section" "$key" <"$OT_CONFIG_FILE") || ot_die "cannot update $OT_CONFIG_FILE"
   printf '%s\n' "$updated" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
 }
 
@@ -157,7 +178,9 @@ ot_config_pin_trainer_image() {
   ot_config_set_trainer_image "$ref"
 }
 
-# Profile from the existing config (or the default).
+# Profile named in the existing config (or the default). This is only the
+# seed: a switch in Settings → Engines is persisted by core, which cannot write
+# this file; ot_active_profile (engines.sh) is what the installer acts on.
 ot_config_profile() {
   local p
   p=$(ot_toml_get '' profile 2>/dev/null || true)

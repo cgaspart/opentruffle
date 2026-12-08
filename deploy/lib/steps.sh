@@ -45,8 +45,8 @@ ot_options_resolve() {
       [[ "$v" == 0 || "$v" == 1 ]] && printf -v "$var" '%s' "$v"
     fi
   done
-  # The profile only matters until opentruffle.toml exists; after that the
-  # config (or a later `install.sh profile`) is authoritative.
+  # The remembered profile only matters until opentruffle.toml exists; after
+  # that the active profile (what the engines run; see ot_active_profile) is.
   if [[ "$OT_PROFILE_EXPLICIT" == 1 ]]; then
     [[ "$save" == 1 ]] && ot_state_set opt_profile "$OT_PROFILE"
   elif [[ ! -f "$OT_CONFIG_FILE" ]]; then
@@ -56,11 +56,13 @@ ot_options_resolve() {
   return 0
 }
 
+# --profile (given or remembered for a new install), else the profile the
+# engines run now: a rerun after a switch in Settings → Engines keeps it.
 ot_effective_profile() {
   if [[ -n "$OT_PROFILE" ]]; then
     printf '%s' "$OT_PROFILE"
   else
-    ot_config_profile
+    ot_active_profile
   fi
 }
 
@@ -197,7 +199,7 @@ ot_step_config() {
 
 ot_step_images() {
   ot_podman_check
-  ot_images_ensure "$(ot_release_manifest)" "$(ot_effective_profile)"
+  ot_images_ensure "$(ot_release_manifest)"
 }
 
 ot_step_models() {
@@ -208,8 +210,10 @@ ot_step_models() {
 
 ot_step_units() {
   ot_units_install "$(ot_units_source)"
-  # Boot chat engine and launch environment (model paths from the manifest).
+  # Boot chat engine, launch environment (model paths from the manifest) and
+  # the recorded profile; the reranker URL when its model is there.
   ot_profile_apply "$(ot_effective_profile)"
+  ot_rerank_config_sync
 }
 
 ot_step_start() {
@@ -234,15 +238,26 @@ ot_step_doctor() {
 # root-owned opentruffle.toml, so it reports its measurement in
 # /var/lib/opentruffle/engines/benchmark.json ({"kv_compute_bytes": N}) and
 # the installer sets [engines] ctx_total, which the supervisor and the launch
-# environment use for -c.
+# environment use for -c. That file and its schema are not in packages/shared
+# yet (a contract gap, see docs/install.md), so a missing or unreadable result
+# is reported, not silently skipped.
 ot_benchmark_apply() {
-  local profile=$1 json kv ctx
-  json=$(ot_user_cat "$(ot_engines_dir)/benchmark.json" 2>/dev/null) || {
-    ot_debug "no benchmark.json from ot doctor; keeping the core context"
+  local profile=$1 json kv ctx file
+  file="$(ot_engines_dir)/benchmark.json"
+  if ot_is_dry_run; then
+    printf '+ read %s and lower [engines] ctx_total to %s above %s bytes of KV + compute\n' \
+      "$file" "$OT_CORE_CTX_TOTAL_REDUCED" "$OT_CORE_KV_BUDGET_BYTES"
+    return 0
+  fi
+  json=$(ot_user_read_small "$file") || {
+    ot_warn "ot doctor left no KV + compute measurement in $file; the core context stays at $(ot__engines_int ctx_total "$OT_CORE_CTX_TOTAL") (check: ot doctor)"
     return 0
   }
   kv=$(jq -r '.kv_compute_bytes // empty | floor' <<<"$json" 2>/dev/null || true)
-  [[ "$kv" =~ ^[0-9]+$ ]] || return 0
+  [[ "$kv" =~ ^[0-9]+$ ]] || {
+    ot_warn "$file has no valid kv_compute_bytes; the core context is unchanged"
+    return 0
+  }
   ctx=$(ot__engines_int ctx_total "$OT_CORE_CTX_TOTAL")
   if ((kv <= OT_CORE_KV_BUDGET_BYTES)); then
     ot_ok "core KV + compute: $((kv / 1024 / 1024)) MiB (within the $((OT_CORE_KV_BUDGET_BYTES / 1024 / 1024 / 1024)) GiB budget)"
@@ -256,7 +271,7 @@ ot_benchmark_apply() {
   ot_config_update engines ctx_total "$OT_CORE_CTX_TOTAL_REDUCED"
   ot_engines_write_launch_env "$profile"
   if [[ "$(ot_profile_chat_unit "$profile")" == ot-llm-core ]]; then
-    ot_user_systemctl restart --no-block ot-llm-core.service
+    ot_user_systemctl try-restart --no-block ot-llm-core.service
   fi
 }
 

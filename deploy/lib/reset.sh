@@ -17,10 +17,13 @@ ot_factory_reset() {
   local what="all conversations, memories, apps, adapters and settings"
   [[ "$mode" == all ]] && what+=" and the downloaded models"
   ot_confirm "Factory reset erases $what. Continue?" n || ot_die "reset cancelled"
+  # The profile the engines run (perhaps switched in Settings), read before
+  # engines/ is wiped.
+  profile=$(ot_active_profile)
 
   ot_heading "stopping units"
   ot_user_systemctl stop opentruffle-core.service ot-llm-core.service ot-llm-embed.service \
-    ot-gufo.service ot-searxng.service ot-browser.service || true
+    ot-llm-rerank.service ot-gufo.service ot-searxng.service ot-browser.service || true
   local ids
   ids=$(ot_probe_as_user podman ps -aq --filter network=ot-apps 2>/dev/null || true)
   if [[ -n "$ids" ]]; then
@@ -49,17 +52,18 @@ ot_factory_reset() {
   ot_heading "regenerating the vault key"
   ot_vault_key_ensure 1
 
-  # The engine launch environment and the boot chat engine were wiped with
-  # engines/. With the models kept, the profile's engines come back as before;
-  # without them no chat engine is recorded, so none starts at boot until the
-  # installer has downloaded the models again.
-  profile=$(ot_config_profile)
+  # The engine launch environment, the boot chat engine and the recorded
+  # profile were wiped with engines/. With the models kept, the profile's
+  # engines come back as before; without them no chat engine is recorded, so
+  # none starts at boot until the installer has downloaded the models again.
   if [[ "$mode" == keep-models ]]; then
     ot_profile_apply "$profile"
   else
     ot_state_clear models
     ot_engines_write_launch_env "$profile"
+    ot_profile_persist "$profile"
   fi
+  ot_rerank_config_sync
 
   ot_heading "restarting"
   local u
@@ -68,7 +72,7 @@ ot_factory_reset() {
   else
     while read -r u; do
       ot_user_systemctl start --no-block "$u.service" || true
-    done < <(ot_engine_units_for_profile "$profile")
+    done < <(ot_profile_units "$profile")
   fi
   ot_user_systemctl start --no-block ot-searxng.service ot-browser.service || true
   ot_user_systemctl start opentruffle-core.service

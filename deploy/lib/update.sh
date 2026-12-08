@@ -19,10 +19,18 @@
 # installer), database, images and Node. The outcome is written to
 # /var/lib/opentruffle/updates/last-result.json.
 #
+# Everything follows the ACTIVE profile (ot_active_profile: what the engines
+# run, which a switch in Settings changes without touching opentruffle.toml).
+# An update never changes which engines run: engines are restarted with
+# try-restart (running ones only), and the boot chat engine record is left to
+# the engines.
+#
 # `install.sh __update-install VERSION PROFILE NODE_VERSION` is an interface
 # between releases: an older installer calls a newer one with these arguments.
 
 : "${OT_UPDATE_HEALTH_TIMEOUT:=300}"
+# Upper bound for a release tarball copied out of the service user's directory.
+: "${OT_UPDATE_MAX_BYTES:=$((8 * 1024 * 1024 * 1024))}"
 
 ot_update_dir() { printf '%s/updates' "$OT_DATA"; }
 ot_update_staged_file() { printf '%s/staged' "$(ot_update_dir)"; }
@@ -60,7 +68,7 @@ ot_update_result() {
 # Units to restart when an image changes.
 ot_units_for_image() {
   case "$1" in
-    llama-vulkan) printf '%s\n' ot-llm-core ot-llm-embed ;;
+    llama-vulkan) printf '%s\n' ot-llm-core ot-llm-embed ot-llm-rerank ;;
     gufo) printf '%s\n' ot-gufo ;;
     searxng) printf '%s\n' ot-searxng ;;
     browser) printf '%s\n' ot-browser ;;
@@ -69,38 +77,45 @@ ot_units_for_image() {
 
 # Fingerprint of the installed Quadlets, the packaged engine env files and the
 # engine launch environment (comments ignored, so a file rewritten with the
-# same settings by another writer does not count as a change).
+# same settings by another writer does not count as a change). The files are
+# the service user's: they are read as that user, and only so much of each.
 ot_units_fingerprint() {
   local f
   for f in "$(ot_quadlet_dir)"/* "$(ot_engine_env_dir)"/* "$(ot_engines_dir)"/*.env; do
     [[ -f "$f" ]] || continue
     printf '%s\n' "$f"
-    grep -v '^[[:space:]]*#' "$f" 2>/dev/null | LC_ALL=C sort || true
+    ot_user_read_small "$f" 1048576 | grep -v '^[[:space:]]*#' | LC_ALL=C sort || true
   done | ot_sha256 /dev/stdin
 }
 
-# Restart engines whose image or unit definitions changed, then core.
+# Units an update may restart, chat engines first.
+OT_UPDATE_UNITS=(ot-gufo ot-llm-core ot-llm-rerank ot-llm-embed ot-searxng ot-browser)
+
+# Restart the units whose definitions (UNITS_CHANGED=1) or images changed,
+# then core. try-restart only restarts units that run: an update never starts
+# an engine (for example ot-llm-core while ot-gufo serves turbo), so it never
+# loads a second chat engine past the supervisor's memory admission.
 ot_update_restart() {
-  local profile=$1 units_changed=$2
-  shift 2
+  local units_changed=$1
+  shift
   local -A restart=()
-  local u img
+  local u img list=()
   if [[ "$units_changed" == 1 ]]; then
-    while read -r u; do restart[$u]=1; done < <(ot_engine_units_for_profile "$profile")
+    for u in "${OT_UPDATE_UNITS[@]}"; do restart[$u]=1; done
   fi
   for img in "$@"; do
     while read -r u; do
       [[ -n "$u" ]] && restart[$u]=1
     done < <(ot_units_for_image "$img")
   done
-  local active=()
-  mapfile -t active < <(ot_engine_units_for_profile "$profile")
-  active+=(ot-searxng ot-browser)
-  for u in "${active[@]}"; do
+  for u in "${OT_UPDATE_UNITS[@]}"; do
     [[ -n "${restart[$u]:-}" ]] || continue
     ot_unit_has_quadlet "$u" || continue
-    ot_user_systemctl restart --no-block "$u.service" || ot_warn "could not restart $u"
+    list+=("$u.service")
   done
+  if ((${#list[@]} > 0)); then
+    ot_user_systemctl try-restart --no-block "${list[@]}" || ot_warn "could not restart ${list[*]}"
+  fi
   ot_user_systemctl restart opentruffle-core.service
 }
 
@@ -127,6 +142,22 @@ ot_update_dream_doctor() {
   fi
 }
 
+# Copy SRC to DST (root's), reading SRC as the service user inside its
+# directories; fails when SRC is missing, not a regular file or over MAX bytes.
+ot__update_copy() {
+  local src=$1 dst=$2 max=$3 size
+  [[ -f "$src" && ! -L "$src" ]] || return 1
+  (
+    set -o pipefail
+    ot_user_cat "$src" | head -c "$((max + 1))" >"$dst"
+  ) || return 1
+  size=$(stat -c %s "$dst") || return 1
+  ((size <= max)) || {
+    ot_err "$src is larger than $max bytes"
+    return 1
+  }
+}
+
 # Apply VERSION from TARBALL (verified here). Returns 1 after a rollback.
 ot_update_apply() {
   local version=$1 src=$2
@@ -149,8 +180,16 @@ ot_update_apply() {
   else
     work=$(mktemp -d /var/tmp/opentruffle-update.XXXXXX)
     tarball="$work/$(ot_release_asset_name "$version")"
-    cat -- "$src" >"$tarball" || ot_die "cannot read $src"
-    cat -- "$src.minisig" >"$tarball.minisig" || ot_die "cannot read $src.minisig"
+    # Read as the service user when it staged them (root only writes into its
+    # private directory), bounded so a link to an endless file cannot fill it.
+    ot__update_copy "$src" "$tarball" "$OT_UPDATE_MAX_BYTES" || {
+      rm -rf "$work"
+      ot_die "cannot read $src"
+    }
+    ot__update_copy "$src.minisig" "$tarball.minisig" 65536 || {
+      rm -rf "$work"
+      ot_die "cannot read $src.minisig"
+    }
   fi
   ot_minisign_verify "$tarball" "$tarball.minisig"
   ot_release_extract "$version" "$tarball"
@@ -158,8 +197,8 @@ ot_update_apply() {
 
   local new_manifest profile images=() backup='' prev_node new_node fp_before fp_after installer
   new_manifest="$(ot_release_dir "$version")/release-manifest.json"
-  profile=$(ot_config_profile)
-  mapfile -t images < <(ot_images_for_profile "$profile")
+  profile=$(ot_active_profile)
+  mapfile -t images < <(ot_release_images)
 
   ot_heading "update $prev -> $version"
   if [[ -f "$(ot_db_path)" ]] || ot_is_dry_run; then
@@ -193,7 +232,7 @@ ot_update_apply() {
     fp_after=$(ot_units_fingerprint)
     local changed=()
     mapfile -t changed < <(ot_images_changed "${images[@]}")
-    ot_update_restart "$profile" "$([[ "$fp_before" != "$fp_after" ]] && echo 1 || echo 0)" "${changed[@]}" ||
+    ot_update_restart "$([[ "$fp_before" != "$fp_after" ]] && echo 1 || echo 0)" "${changed[@]}" ||
       failure="restarting units failed"
   fi
   if [[ -z "$failure" ]]; then
@@ -237,7 +276,7 @@ ot_update_rollback() {
   # The previous release's installer puts back its own units, trainer image
   # pin and engine launch environment.
   "$OT_SELF" __units-install "$profile" || ot_err "reinstalling the previous units failed"
-  ot_update_restart "$profile" 1 "$@" || true
+  ot_update_restart 1 "$@" || true
   if ot_wait_core_healthy "$OT_UPDATE_HEALTH_TIMEOUT"; then
     ot_ok "rolled back to ${prev:-the previous release}"
   else
@@ -246,13 +285,20 @@ ot_update_rollback() {
 }
 
 # Child-process phase of ot_update_apply, run by the NEW release's installer
-# (install.sh __update-install VERSION PROFILE NODE_VERSION).
+# (install.sh __update-install VERSION PROFILE NODE_VERSION). PROFILE is what
+# the calling (older) installer took for the active profile; this release's
+# own reading of the engines wins when it differs.
 ot_update_install_phase() {
-  local version=$1 profile=$2 node=${3:-} manifest
+  local version=$1 profile=$2 node=${3:-} manifest active
   ot_valid_release_version "$version" || ot_die "invalid version '$version'"
   ot_valid_profile "$profile" || ot_die "invalid profile '$profile'"
+  active=$(ot_active_profile)
+  if [[ "$active" != "$profile" ]]; then
+    ot_warn "the engines run the $active profile (the caller passed $profile); keeping $active"
+    profile=$active
+  fi
   manifest="$(ot_release_dir "$version")/release-manifest.json"
-  ot_images_ensure "$manifest" "$profile"
+  ot_images_ensure "$manifest"
   [[ -z "$node" ]] || ot_node_install "$node" "$manifest"
   ot_user_systemctl stop opentruffle-core.service
   ot_release_activate "$version" >/dev/null
@@ -262,12 +308,15 @@ ot_update_install_phase() {
 # Install the active release's units and re-pin what the release pins: its
 # Quadlets and helpers, the Dream trainer image, and the engine launch
 # environment for PROFILE (new engine flags ship with releases, §6.4). Used
-# by updates and, from the previous release, by rollbacks.
+# by updates and, from the previous release, by rollbacks. Which chat engine
+# starts at boot is not touched: the engines record that themselves.
 ot_units_reinstall() {
   local profile=$1
+  ot_valid_profile "$profile" || ot_die "invalid profile '$profile'"
   ot_units_install "$OT_OPT/current/deploy"
   ot_config_pin_trainer_image "$OT_OPT/current/release-manifest.json"
-  ot_profile_apply "$profile"
+  ot_profile_markers_remove
+  ot_engines_write_launch_env "$profile"
 }
 
 ot_update_apply_staged() {

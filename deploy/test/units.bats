@@ -12,10 +12,10 @@ setup() {
 
 @test "units install puts every file where systemd and Quadlet look for it" {
   ot_units_install "$DEPLOY_DIR"
-  for f in ot-llm-core.container ot-llm-embed.container ot-gufo.container ot-apps.network; do
+  for f in ot-llm-core.container ot-llm-embed.container ot-gufo.container ot-llm-rerank.container ot-apps.network; do
     cmp "$DEPLOY_DIR/quadlets/$f" "$OT_HOME/.config/containers/systemd/$f"
   done
-  for f in llama-core.env llama-embed.env gufo.env; do
+  for f in llama-core.env llama-embed.env llama-rerank.env gufo.env; do
     cmp "$DEPLOY_DIR/engines/$f" "$OT_HOME/.config/opentruffle/engines/$f"
   done
   [ ! -e "$OT_HOME/.config/opentruffle/engines/versions.env" ]
@@ -77,6 +77,16 @@ setup() {
   [ "$(ot_engine_units_for_profile max | tr '\n' ' ')" = "ot-gufo ot-llm-embed " ]
   run ot_engine_units_for_profile huge
   [ "$status" -eq 1 ]
+  # The reranker: standard and turbo, once its model is there.
+  ot_profile_wants_rerank standard && ot_profile_wants_rerank turbo
+  run ! ot_profile_wants_rerank lean
+  run ! ot_profile_wants_rerank max
+  [ "$(ot_profile_units standard | tr '\n' ' ')" = "ot-llm-core ot-llm-embed " ]
+  mkdir -p "$OT_DATA/models/rerank"
+  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  [ "$(ot_profile_units standard | tr '\n' ' ')" = "ot-llm-core ot-llm-embed ot-llm-rerank " ]
+  [ "$(ot_profile_units turbo | tr '\n' ' ')" = "ot-gufo ot-llm-embed ot-llm-rerank " ]
+  [ "$(ot_profile_units lean | tr '\n' ' ')" = "ot-llm-core ot-llm-embed " ]
 }
 
 @test "the boot chat engine and the launch environment follow the profile; old markers go" {
@@ -105,6 +115,69 @@ setup() {
   [ "$status" -eq 1 ]
 }
 
+@test "the profile is recorded for core and in opentruffle.toml" {
+  ot_dirs_ensure
+  write_test_manifest
+  ot_config_write standard true "" 0
+  ot_profile_apply turbo
+  [ "$(cat "$OT_DATA/engines/profile")" = turbo ]
+  [ "$(stat -c '%U %a' "$OT_DATA/engines/profile")" = "$OT_USER 644" ]
+  grep -qx 'profile = "turbo"' "$OT_CONFIG_FILE"
+  [ "$(ot_active_profile)" = turbo ]
+}
+
+@test "the active profile is what the engines run, not what opentruffle.toml says" {
+  ot_dirs_ensure
+  write_test_manifest
+  ot_config_write standard true "" 0
+  # Nothing recorded yet: the toml.
+  [ "$(ot_active_profile)" = standard ]
+  # Core's supervisor switched in Settings (it cannot write the toml): the
+  # chat engine records itself and runs with the profile's launch environment.
+  for p in turbo max lean standard; do
+    ot_engines_write_launch_env "$p" >/dev/null 2>&1
+    ot_chat_engine_set "$(ot_profile_chat_unit "$p")"
+    [ "$(ot_active_profile)" = "$p" ] || { echo "$p: $(ot_active_profile)"; false; }
+  done
+  grep -qx 'profile = "standard"' "$OT_CONFIG_FILE"
+  # A stale engines/profile loses against the running engines...
+  echo lean >"$OT_DATA/engines/profile"
+  ot_engines_write_launch_env max >/dev/null 2>&1
+  ot_chat_engine_set ot-gufo
+  [ "$(ot_active_profile)" = max ]
+  # ...and is used when the engines cannot tell (no launch environment).
+  rm "$OT_DATA/engines/ot-gufo.env"
+  [ "$(ot_active_profile)" = lean ]
+  echo bogus >"$OT_DATA/engines/profile"
+  [ "$(ot_active_profile)" = standard ]
+}
+
+@test "engine switch: the other profile's engines stop (waited for) before the new ones start" {
+  ot_dirs_ensure
+  ot_units_install "$DEPLOY_DIR"
+  write_test_manifest
+  ot_profile_apply standard >/dev/null 2>&1
+  ot_profile_apply max >/dev/null 2>&1
+  : >"$STUB_LOG"
+  ot_engines_switch max
+  run stub_calls
+  expected=(
+    "systemctl --user -M $OT_USER@ stop ot-llm-core.service"
+    "systemctl --user -M $OT_USER@ stop ot-llm-rerank.service"
+    "systemctl --user -M $OT_USER@ restart --no-block ot-gufo.service"
+    "systemctl --user -M $OT_USER@ start --no-block ot-llm-embed.service"
+  )
+  [ "${#lines[@]}" -eq "${#expected[@]}" ] || { echo "$output"; false; }
+  for i in "${!expected[@]}"; do
+    [ "${lines[$i]}" = "${expected[$i]}" ]
+  done
+  # Same profile again: nothing changed, nothing is restarted.
+  ot_profile_apply max >/dev/null 2>&1
+  : >"$STUB_LOG"
+  ot_engines_switch max
+  run ! grep -q restart "$STUB_LOG"
+}
+
 @test "start: root helpers, tailscale operator, then user units in order" {
   ot_dirs_ensure
   ot_units_install "$DEPLOY_DIR"
@@ -121,9 +194,10 @@ setup() {
     "tailscale set --operator=$OT_USER"
     "systemctl --user -M $OT_USER@ daemon-reload"
     "systemctl --user -M $OT_USER@ enable --now podman.socket"
+    "systemctl --user -M $OT_USER@ stop ot-gufo.service"
+    "systemctl --user -M $OT_USER@ stop ot-llm-rerank.service"
     "systemctl --user -M $OT_USER@ start --no-block ot-llm-core.service"
     "systemctl --user -M $OT_USER@ start --no-block ot-llm-embed.service"
-    "systemctl --user -M $OT_USER@ stop ot-gufo.service"
     "systemctl --user -M $OT_USER@ restart opentruffle-core.service"
   )
   [ "${#lines[@]}" -eq "${#expected[@]}" ]
@@ -144,6 +218,20 @@ setup() {
   grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-gufo.service" "$STUB_LOG"
   grep -qx "systemctl --user -M $OT_USER@ stop ot-llm-core.service" "$STUB_LOG"
   run ! grep -q 'avahi-daemon' "$STUB_LOG"
+}
+
+@test "start: the reranker runs in standard and turbo once its model is there" {
+  ot_dirs_ensure
+  ot_units_install "$DEPLOY_DIR"
+  mkdir -p "$OT_DATA/models/rerank"
+  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  : >"$STUB_LOG"
+  ot_units_start turbo true
+  grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-llm-rerank.service" "$STUB_LOG"
+  : >"$STUB_LOG"
+  ot_units_start lean true
+  grep -qx "systemctl --user -M $OT_USER@ stop ot-llm-rerank.service" "$STUB_LOG"
+  run ! grep -q "start --no-block ot-llm-rerank" "$STUB_LOG"
 }
 
 @test "core health wait succeeds when /api/auth/status answers and times out otherwise" {

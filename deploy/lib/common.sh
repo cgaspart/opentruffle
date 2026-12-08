@@ -185,6 +185,17 @@ ot_user_cat() {
   fi
 }
 
+# Print at most MAX bytes (default 64 KiB) of FILE, read like ot_user_cat:
+# small records and env files the service user may have replaced with a link
+# to something that never ends.
+ot_user_read_small() {
+  local file=$1 max=${2:-65536}
+  (
+    set -o pipefail
+    ot_user_cat "$file" 2>/dev/null | head -c "$max"
+  )
+}
+
 # Remove FILE (not a directory), as the service user inside its directories.
 ot_rm_file() {
   local file=$1
@@ -208,6 +219,11 @@ ot_user_systemctl() {
 # Write stdin to PATH atomically with MODE and OWNER:GROUP. No-op (and returns
 # 0) when content and metadata already match. Sets OT_WRITE_CHANGED=1|0.
 # Options before PATH: --secret (never print content in dry-run).
+#
+# Inside the service user's directories everything (the no-op comparison
+# included) runs as that user: root never opens a path the user controls, so a
+# link it planted (to a root-only file, or to one that never ends such as
+# /proc/kmsg) cannot make root read it or hang.
 OT_WRITE_CHANGED=0
 ot_write_file() {
   local secret=0
@@ -216,11 +232,18 @@ ot_write_file() {
     shift
   fi
   local path=$1 mode=${2:-0644} owner=${3:-root} group=${4:-${3:-root}}
-  local content
+  local content as_user=0
   content=$(cat; printf x)
   content=${content%x}
   OT_WRITE_CHANGED=0
-  if [[ -f "$path" ]] && ot__same_content "$path" "$content" && ot__same_meta "$path" "$mode" "$owner" "$group"; then
+  if ot__as_user_for "$path"; then
+    as_user=1
+    [[ "$owner" == "$OT_USER" ]] || ot_die "refusing to write a $owner-owned file inside $OT_USER's directories: $path"
+    if ot__user_same_file "$path" "$content" "$mode" "$group"; then
+      ot_debug "unchanged: $path"
+      return 0
+    fi
+  elif [[ -f "$path" ]] && ot__same_content "$path" "$content" && ot__same_meta "$path" "$mode" "$owner" "$group"; then
     ot_debug "unchanged: $path"
     return 0
   fi
@@ -235,8 +258,7 @@ ot_write_file() {
     fi
     return 0
   fi
-  if ot__as_user_for "$path"; then
-    [[ "$owner" == "$OT_USER" ]] || ot_die "refusing to write a $owner-owned file inside $OT_USER's directories: $path"
+  if [[ $as_user == 1 ]]; then
     # shellcheck disable=SC2016 # expanded by the inner shell
     printf '%s' "$content" | ot__user_exec sh -c '
       umask 077
@@ -258,6 +280,17 @@ ot_write_file() {
     chown "$owner:$group" "$tmp"
   fi
   mv -f "$tmp" "$path"
+}
+
+# Whether PATH (inside the service user's directories) is a regular file, not
+# a link, with CONTENT, MODE and owner $OT_USER:GROUP, checked as that user.
+ot__user_same_file() {
+  local path=$1 content=$2 mode=$3 group=$4
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  { printf '%s' "$content" 2>/dev/null || true; } | ot__user_exec sh -c '
+    [ -f "$1" ] && [ ! -L "$1" ] || exit 1
+    [ "$(stat -c "%a %U %G" -- "$1")" = "$2" ] || exit 1
+    cmp -s - "$1"' sh "$path" "$(printf '%o' "$((8#$mode))") $OT_USER $group" 2>/dev/null
 }
 
 ot__same_content() {
@@ -321,15 +354,42 @@ ot_symlink_swap() {
 # ---------------------------------------------------------------------------
 
 # The state file's lines, read as the service user once it owns $OT_DATA (a
-# link it planted there never makes root read another file into it).
+# link it planted there never makes root read another file into it). Fails
+# (instead of printing nothing) when the file exists but cannot be read, so a
+# failed read never turns into a rewrite that drops every recorded step.
 ot__state_text() {
-  [[ -e "$OT_STATE_FILE" || -L "$OT_STATE_FILE" ]] || return 0
-  ot_user_cat "$OT_STATE_FILE" 2>/dev/null | grep -E '^[A-Za-z0-9_]+=' || true
+  local text
+  if [[ -L "$OT_STATE_FILE" ]]; then
+    # Never written by the installer (it replaces files, it does not link
+    # them): a link the service user planted. Ignored; the next write replaces it.
+    ot_warn "ignoring $OT_STATE_FILE: it is a symbolic link"
+    return 0
+  fi
+  [[ -e "$OT_STATE_FILE" ]] || return 0
+  text=$(
+    set -o pipefail
+    ot_user_cat "$OT_STATE_FILE" | head -c 1048576
+  ) || {
+    ot_err "cannot read the install state $OT_STATE_FILE"
+    return 1
+  }
+  grep -E '^[A-Za-z0-9_]+=' <<<"$text" || true
 }
 
 ot_state_get() {
-  local step=$1
-  ot__state_text | sed -n "s/^${step}=//p" | tail -n 1
+  local step=$1 text
+  text=$(ot__state_text) || ot_die "cannot read the install state $OT_STATE_FILE"
+  sed -n "s/^${step}=//p" <<<"$text" | tail -n 1
+}
+
+# Rewrite the state file with STEP set to STATUS, or (STATUS empty) removed.
+ot__state_write() {
+  local step=$1 status=$2 text
+  text=$(ot__state_text) || ot_die "cannot read the install state $OT_STATE_FILE; not rewriting it"
+  {
+    grep -v -e "^${step}=" -e '^$' <<<"$text" || true
+    [[ -z "$status" ]] || printf '%s=%s\n' "$step" "$status"
+  } | ot_write_file "$OT_STATE_FILE" 0600 "$(ot__state_owner)" || ot_die "cannot record install state in $OT_STATE_FILE"
 }
 
 ot_state_set() {
@@ -338,27 +398,42 @@ ot_state_set() {
     printf '+ state %s=%s\n' "$step" "$status"
     return 0
   fi
-  {
-    ot__state_text | grep -v "^${step}=" || true
-    printf '%s=%s\n' "$step" "$status"
-  } | ot_write_file "$OT_STATE_FILE" 0600 "$(ot__state_owner)" || ot_die "cannot record install state in $OT_STATE_FILE"
+  [[ -n "$status" ]] || ot_die "empty install state for $step"
+  ot__state_write "$step" "$status"
 }
 
 ot_state_clear() {
-  local step=$1
-  [[ -n "$(ot_state_get "$step")" ]] || return 0
+  local step=$1 current
+  current=$(ot_state_get "$step") || ot_die "cannot read the install state $OT_STATE_FILE"
+  [[ -n "$current" ]] || return 0
   if ot_is_dry_run; then
     printf '+ state %s=<cleared>\n' "$step"
     return 0
   fi
-  { ot__state_text | grep -v "^${step}=" || true; } | ot_write_file "$OT_STATE_FILE" 0600 "$(ot__state_owner)" ||
-    ot_die "cannot record install state in $OT_STATE_FILE"
+  ot__state_write "$step" ''
 }
 
 # The state file lives in $OT_DATA: root's until the user step, the service
 # user's afterwards (see ot_user_territory).
 ot__state_owner() {
   if ot__as_user_for "$OT_STATE_FILE"; then printf '%s' "$OT_USER"; else id -un; fi
+}
+
+# Hand a root-owned state file to the service user along with $OT_DATA (the
+# user step): it was written by root before the user existed, and from then
+# on it is read and written as the user, which could not read a root-owned
+# 0600 file. chown -h never follows a link swapped in meanwhile, and a file
+# with other hard links (protected_hardlinks forbids the user to make them to
+# files it does not own) is refused.
+ot_state_handover() {
+  local f=$OT_STATE_FILE
+  [[ "$f" == "$OT_DATA"/* ]] || return 0
+  [[ -f "$f" && ! -L "$f" ]] || return 0
+  [[ "$(id -u)" == 0 ]] || return 0
+  id -u "$OT_USER" >/dev/null 2>&1 || return 0
+  [[ "$(stat -c %U "$f")" != "$OT_USER" ]] || return 0
+  [[ "$(stat -c %h "$f")" == 1 ]] || ot_die "refusing to hand $f over to $OT_USER: it has other hard links"
+  ot_run chown -h "$OT_USER:$OT_USER" "$f"
 }
 
 # ---------------------------------------------------------------------------

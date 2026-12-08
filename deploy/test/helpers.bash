@@ -33,6 +33,23 @@ ot_test_root() {
   mkdir -p "$OT_HOME" "$OT_OPT/releases" "$OT_ETC" "$OT_DATA"
 }
 
+# Use a real, unprivileged service user (container tier, as root): the code
+# paths that drop to the user only run when OT_USER is not the caller. Makes
+# the test root traversable for it; $OT_DATA stays root's until the test (or
+# ot_dirs_ensure) hands it over.
+ot_test_service_user() {
+  [ "${OT_TEST_SYSTEM:-0}" = 1 ] || skip "set OT_TEST_SYSTEM=1 (container tier) to run"
+  [ "$(id -u)" = 0 ] || skip "needs root"
+  id -u ottest >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ottest
+  local d=$OT_DATA
+  while [[ "$d" != / ]]; do
+    chmod a+x "$d"
+    d=$(dirname "$d")
+  done
+  chmod a+x "$(dirname "$OT_HOME")"
+  OT_USER=ottest
+}
+
 # Source library files: ot_load common preflight ...
 ot_load() {
   local f
@@ -130,16 +147,18 @@ ot_test_release() {
   printf '%s\n' "$version" >"$stage/VERSION"
   printf 'console.log("server %s")\n' "$version" >"$stage/server/main.js"
   printf 'console.log("cli %s")\n' "$version" >"$stage/cli/ot.js"
-  local d1 d2 d3 d4
+  local d1 d2 d3 d4 d5
   d1="sha256:$(printf 'llama-%s' "$version" | sha256sum | cut -c1-64)"
   d2="sha256:$(printf 'searxng-%s' "$version" | sha256sum | cut -c1-64)"
   d3="sha256:$(printf 'browser-%s' "$version" | sha256sum | cut -c1-64)"
   d4="sha256:$(printf 'sandbox-%s' "$version" | sha256sum | cut -c1-64)"
-  jq -n --arg v "$version" --arg d1 "$d1" --arg d2 "$d2" --arg d3 "$d3" --arg d4 "$d4" '{
+  d5="sha256:$(printf 'gufo-%s' "$version" | sha256sum | cut -c1-64)"
+  jq -n --arg v "$version" --arg d1 "$d1" --arg d2 "$d2" --arg d3 "$d3" --arg d4 "$d4" --arg d5 "$d5" '{
     version: $v,
     node: { version: "26.14.0", sha256: ("0" * 64) },
     images: {
       "llama-vulkan": { ref: "ghcr.io/opentruffle/llama-vulkan:b9658", digest: $d1 },
+      "gufo": { ref: "ghcr.io/opentruffle/gufo:0.40.0", digest: $d5 },
       "searxng": { ref: "docker.io/searxng/searxng:2026.12.1", digest: $d2 },
       "browser": { ref: "ghcr.io/opentruffle/browser:1", digest: $d3 },
       "sandbox": { ref: "ghcr.io/opentruffle/sandbox:1", digest: $d4 }
