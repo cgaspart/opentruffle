@@ -32,6 +32,11 @@ export interface AppsConvoPort {
   installEnded(s: Pick<InstallSession, 'id' | 'app_id' | 'connection_id' | 'status' | 'error'>): void;
   /** A connection needs the user to sign in again (A5): tell them in Convo. */
   needsSignIn(req: UserActionRequest): void;
+  /**
+   * A connection that needed a new sign-in works again without a reconnect (a call or background
+   * cycle that was already in flight succeeded): its sign-in prompts stop waiting.
+   */
+  signedIn(o: { appId: string; connectionId: string }): void;
   /** A connection, or the whole app when `connectionId` is absent, was removed. */
   removed(o: { appId: string; connectionId?: string | null }): void;
 }

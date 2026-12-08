@@ -138,6 +138,8 @@ export async function recordAuthOk(rt: AppsRuntime, connectionId: string): Promi
   if (conn.status === 'needs_auth') {
     const card = rt.deps.cards.active().find((c) => c.dedupe_key === signInCardKey(connectionId));
     if (card) rt.deps.cards.remove(card.id);
+    // The Convo sign-in prompts reflect the connection's state like the card (C5, A5).
+    notifyConvo(rt, (c) => c.signedIn({ appId: conn.app_id, connectionId }));
     rt.repo.audit('system', 'app.auth_restored', connectionId, { app_id: conn.app_id });
   }
 }

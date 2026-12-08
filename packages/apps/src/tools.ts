@@ -294,9 +294,15 @@ function signInResult(app: App, conn: Connection, content: string, detail?: stri
   };
 }
 
+/**
+ * Does the connection need a new sign-in now? A single 401 or refused refresh can be transient:
+ * only once A5 tripped (three in a row) does a failed call ask the user to sign in again.
+ */
+const needsAuth = (rt: AppsRuntime, conn: Connection) => rt.repo.connection(conn.id)?.status === 'needs_auth';
+
 /** A built-in tool failed and its connection now needs sign-in (A5 tripped): add the prompt. */
 function withSignInPrompt(rt: AppsRuntime, app: App, conn: Connection, res: ToolResult): ToolResult {
-  if (!res.isError || rt.repo.connection(conn.id)?.status !== 'needs_auth') return res;
+  if (!res.isError || !needsAuth(rt, conn)) return res;
   const prompt = signInRequest({ appId: app.id, appName: app.name, connection: conn });
   const data =
     res.data && typeof res.data === 'object' && !Array.isArray(res.data)
@@ -344,7 +350,8 @@ export async function callAppTool(
       // A revoked refresh token surfaces from ctx.secret('access_token'): count it (A5).
       if (isRejectedRefresh(err)) {
         await rt.authFailed(conn.id, err.message);
-        return signInResult(app, conn, `${app.name} (${conn.label}) could not sign in: ${err.message}`, err.message);
+        const msg = `${app.name} (${conn.label}) could not sign in: ${err.message}`;
+        return needsAuth(rt, conn) ? signInResult(app, conn, msg, err.message) : errorResult(msg);
       }
       if ((err as Error).name === 'AbortError' || ctx.signal.aborted) return errorResult('cancelled');
       return errorResult(`${entry.name} failed: ${(err as Error).message}`);
@@ -366,7 +373,8 @@ export async function callAppTool(
   } catch (err) {
     if (err instanceof McpAuthError) {
       await rt.authFailed(conn.id, err.message);
-      return signInResult(app, conn, `${app.name} rejected our credentials: ${err.message}`, err.message);
+      const msg = `${app.name} rejected our credentials: ${err.message}`;
+      return needsAuth(rt, conn) ? signInResult(app, conn, msg, err.message) : errorResult(msg);
     }
     if ((err as Error).name === 'AbortError' || ctx.signal.aborted) return errorResult('cancelled');
     if (err instanceof McpUnavailableError) return errorResult(err.message);

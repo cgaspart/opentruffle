@@ -1471,7 +1471,10 @@ export class RunManager {
       signal,
       progress,
     };
-    return runTool(resolved.tool, resolved.args, ctx);
+    const tool = resolved.tool;
+    return this.d.userActions
+      ? this.d.userActions.runCall(st.thread.id, () => runTool(tool, resolved.args, ctx))
+      : runTool(tool, resolved.args, ctx);
   }
 
   private writeResult(
@@ -1512,10 +1515,12 @@ export class RunManager {
    * (`data.user_action`: finish an app setup, sign in) leaves the chip waiting with
    * `pending_user_response` set instead (C5), until apps reports the outcome.
    */
-  private settleAction(actionId: number | undefined, result: ToolResult, progress?: string): void {
-    const req = actionId !== undefined && this.d.userActions ? userActionOf(result.data) : null;
+  private settleAction(threadId: number, actionId: number | undefined, result: ToolResult, progress?: string): void {
+    const req = this.d.userActions ? userActionOf(result.data) : null;
     if (req && actionId !== undefined && this.d.userActions?.attach(actionId, req)) return;
     this.finishAction(actionId, result.isError !== true, progress);
+    // No chip to turn into the prompt: the user still has to be asked.
+    if (req) this.d.userActions?.request(threadId, req);
   }
 
   private onToolEnd(
@@ -1532,7 +1537,7 @@ export class RunManager {
       blocked: o.blocked,
       ...(resolved?.appId ? { qualified: resolved.name } : {}),
     });
-    this.settleAction(st.actions.get(call.id), result, st.progress.get(call.id));
+    this.settleAction(st.thread.id, st.actions.get(call.id), result, st.progress.get(call.id));
     if (result.citations?.length) st.citations.push(...result.citations);
   }
 
@@ -1636,7 +1641,7 @@ export class RunManager {
         durationMs: Math.round(performance.now() - started),
         ...(resolved.appId ? { qualified: resolved.name } : {}),
       });
-      this.settleAction(action?.id, result, st.progress.get(callId));
+      this.settleAction(st.thread.id, action?.id, result, st.progress.get(callId));
       if (result.citations?.length) st.citations.push(...result.citations);
       if (st.exec.controller.signal.aborted) return 'done';
     }
@@ -1957,9 +1962,12 @@ export class RunManager {
       };
       let result: ToolResult;
       try {
-        result = resolved.tool
-          ? await runTool(resolved.tool, resolved.args, ctx)
-          : { content: 'tool unavailable', isError: true };
+        const tool = resolved.tool;
+        result = !tool
+          ? { content: 'tool unavailable', isError: true }
+          : this.d.userActions && this.d.threads.get(threadId)
+            ? await this.d.userActions.runCall(threadId, () => runTool(tool, resolved.args, ctx))
+            : await runTool(tool, resolved.args, ctx);
       } finally {
         cancel();
       }
@@ -2064,7 +2072,11 @@ export class RunManager {
       return { approval: linked };
     }
     if (!resolved.tool) return { content: `Tool ${resolved.name} is not available.`, isError: true };
-    const result = await runTool(resolved.tool, resolved.args, ctx);
+    const tool = resolved.tool;
+    // The result goes back to the caller, not into Convo: prompts it raises are posted as usual.
+    const result = this.d.userActions
+      ? await this.d.userActions.runCall(null, () => runTool(tool, resolved.args, ctx))
+      : await runTool(tool, resolved.args, ctx);
     audit(this.d.db, this.d.clock, {
       actor: `agent:${c.runId}`,
       action: 'tool.call',

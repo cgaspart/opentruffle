@@ -50,6 +50,17 @@ const scenarios = [
   },
 ];
 
+const signInReq = (): UserActionRequest => ({
+  type: 'oauth',
+  app_id: 'com.notion.mcp',
+  app_name: 'Notion',
+  connection_id: 'conn-1',
+  install_session_id: null,
+  prompt_type: null,
+  title: 'Sign in to Notion again',
+  detail: 'Work: token revoked. Sign in again so I can keep using it.',
+});
+
 async function runInstall(prompt: unknown): Promise<Node> {
   h = await harness({ scenarios });
   h.agent.registerProvider(provider('test', [installTool(prompt)]));
@@ -113,10 +124,45 @@ describe('pending user actions (C5)', () => {
     expect(userAction(failed)).toMatchObject({ state: 'error', error: 'the server refused the token' });
   });
 
-  it('settles setup prompts for an app once any session installs it (app.installed)', async () => {
+  it('settles sessionless prompts for an app once any session installs it (app.installed)', async () => {
     const action = await runInstall(setupPrompt());
+    const side = h!.agent.createThread({ kind: 'side', title: 'Other' });
+    const loose = h!.agent.userActions.request(
+      side.id,
+      setupPrompt({ install_session_id: null, connection_id: null }),
+    )!;
     h!.bus.emit('app.installed', { app_id: 'com.notion.mcp', version: '1.0.0', connection_id: 'conn-9' });
-    expect(userAction(h!.agent.nodes.get(action.id))).toMatchObject({ state: 'done' });
+    expect(userAction(h!.agent.nodes.get(loose.id))).toMatchObject({ state: 'done' });
+    // A prompt whose own install session still waits for the user is not touched.
+    expect(userAction(h!.agent.nodes.get(action.id))).toMatchObject({ state: 'pending' });
+  });
+
+  it('leaves a prompt whose own session is still live when another session for the app finishes', async () => {
+    h = await harness();
+    const work = h.agent.userActions.request(MAIN, setupPrompt({ install_session_id: 'S1', connection_id: 'conn-1' }))!;
+    const signIn = h.agent.userActions.request(MAIN, {
+      ...setupPrompt({ type: 'oauth', install_session_id: null, connection_id: 'conn-1' }),
+      title: 'Sign in to Notion again',
+    })!;
+    // S2 (Settings) finishes for the same app and connection.
+    h.agent.userActions.installEnded({
+      id: 'S2',
+      app_id: 'com.notion.mcp',
+      connection_id: 'conn-1',
+      status: 'done',
+      error: null,
+    });
+    expect(userAction(h.agent.nodes.get(work.id))).toMatchObject({ state: 'pending', install_session_id: 'S1' });
+    expect(userAction(h.agent.nodes.get(signIn.id))).toMatchObject({ state: 'done' });
+    // S1 ends on its own.
+    h.agent.userActions.installEnded({
+      id: 'S1',
+      app_id: 'com.notion.mcp',
+      connection_id: 'conn-1',
+      status: 'done',
+      error: null,
+    });
+    expect(userAction(h.agent.nodes.get(work.id))).toMatchObject({ state: 'done' });
   });
 
   it('ignores a malformed request and finishes the chip as usual', async () => {
@@ -173,6 +219,35 @@ describe('pending user actions (C5)', () => {
     expect(userAction(h.agent.nodes.get(pending[0]!.id))).toMatchObject({ state: 'done' });
   });
 
+  it('settles sign-in prompts when the connection works again without a reconnect', async () => {
+    h = await harness();
+    const base = { app_name: 'Notion', install_session_id: null, prompt_type: null, title: 'Sign in' };
+    const a = h.agent.userActions.request(MAIN, { ...base, type: 'oauth', app_id: 'a.b', connection_id: 'c1' })!;
+    const b = h.agent.userActions.request(MAIN, { ...base, type: 'oauth', app_id: 'a.b', connection_id: 'c2' })!;
+    h.agent.userActions.signedIn({ appId: 'a.b', connectionId: 'c1' });
+    const done = h.agent.nodes.get(a.id)!;
+    expect(done.pending_user_response).toBe(false);
+    expect(done.data).toMatchObject({ status: 'ok', progress: 'Connected' });
+    expect(userAction(done)).toMatchObject({ state: 'done' });
+    expect(h.agent.userActions.pending().map((n) => n.id)).toEqual([b.id]);
+  });
+
+  it('records a chip as asked again when a newer prompt for the same thing is already below it', async () => {
+    h = await harness();
+    const req = signInReq();
+    const chip = h.agent.nodes.insert(MAIN, {
+      role: 'event',
+      kind: 'action',
+      content: 'notion_search',
+      data: { label: 'notion_search', status: 'running', tool: 'notion_search' },
+    });
+    const newer = h.agent.userActions.request(MAIN, req)!;
+    const attached = h.agent.userActions.attach(chip.id, userActionOf({ user_action: req })!)!;
+    expect(userAction(attached)).toMatchObject({ state: 'superseded' });
+    expect(attached.pending_user_response).toBe(false);
+    expect(h.agent.userActions.pending().map((n) => n.id)).toEqual([newer.id]);
+  });
+
   it('cancels prompts for a removed connection or app', async () => {
     h = await harness();
     const base = { app_name: 'Notion', install_session_id: null, prompt_type: null, title: 'Sign in' };
@@ -202,6 +277,88 @@ describe('pending user actions (C5)', () => {
     const [prompt] = h.agent.userActions.pending();
     expect(prompt).toMatchObject({ thread_id: MAIN, run_id: null, pending_user_response: true });
     expect(prompt!.data).toMatchObject({ label: 'test_install (approved)', tool: 'test_install' });
+  });
+
+  describe('a call that trips A5', () => {
+    /** A tool whose call makes apps report the connection (needsSignIn) before it returns. */
+    function tripTool(carry: boolean): Tool {
+      return {
+        name: 'test_signin',
+        description: 'Calls an app whose sign-in stopped working',
+        inputSchema: schema({ q: { type: 'string' } }),
+        annotations: { readOnlyHint: true },
+        async execute() {
+          await Promise.resolve();
+          h!.agent.userActions.needsSignIn(signInReq());
+          await new Promise((r) => setTimeout(r, 5));
+          return {
+            content: 'Notion rejected our credentials',
+            isError: true,
+            ...(carry ? { data: { user_action: signInReq() } } : { data: { code: 401 } }),
+          };
+        },
+      };
+    }
+    const tripScenarios = [
+      {
+        name: 'call',
+        match: { last_user_regex: 'search', has_tool_result: false },
+        steps: [{ tool_call: { name: 'test_signin', args: { q: 'x' } } }],
+      },
+      {
+        name: 'reply',
+        match: { last_user_regex: 'search', has_tool_result: true, last_tool_name: 'test_signin' },
+        steps: [{ text: 'Notion needs you to sign in again.' }],
+      },
+    ];
+
+    async function run(threadId: number, carry: boolean) {
+      h = await harness({ scenarios: tripScenarios });
+      h.agent.registerProvider(provider('test', [tripTool(carry)]));
+      const target = threadId === MAIN ? MAIN : h.agent.createThread({ kind: 'side', title: 'Side' }).id;
+      const { runId } = await h.agent.send(target, { text: 'search notion' });
+      const out = await h.agent.waitRun(runId, { timeoutMs: 5000 });
+      expect(out.run.status).toBe('ok');
+      return { target, runId, chip: out.nodes.find((n) => n.kind === 'action')! };
+    }
+
+    it('in Main: the run chip is the only prompt, with no stray node splitting the reply', async () => {
+      const { runId, chip } = await run(MAIN, true);
+      const pending = h!.agent.userActions.pending();
+      expect(pending.map((n) => n.id)).toEqual([chip.id]);
+      expect(pending[0]).toMatchObject({ run_id: runId, pending_user_response: true });
+      expect(userAction(pending[0])).toMatchObject({ state: 'pending', connection_id: 'conn-1' });
+      const strays = h!.agent.nodes.query("SELECT * FROM nodes WHERE kind = 'action' AND run_id IS NULL");
+      expect(strays).toEqual([]);
+    });
+
+    it('in Main: a result that does not carry the prompt gets it on its chip', async () => {
+      const { chip } = await run(MAIN, false);
+      const pending = h!.agent.userActions.pending();
+      expect(pending.map((n) => n.id)).toEqual([chip.id]);
+      expect(userAction(pending[0])).toMatchObject({ type: 'oauth', connection_id: 'conn-1', state: 'pending' });
+      const result = h!.agent.nodes.query("SELECT * FROM nodes WHERE kind = 'tool_result'")[0]!;
+      expect(result.data).toMatchObject({ result: { code: 401, user_action: { connection_id: 'conn-1' } } });
+    });
+
+    it('in another thread: Main is told as well', async () => {
+      const { target, chip } = await run(-1, true);
+      const inThread = h!.agent.userActions.pending({ threadId: target });
+      expect(inThread.map((n) => n.id)).toEqual([chip.id]);
+      const inMain = h!.agent.userActions.pending({ threadId: MAIN });
+      expect(inMain).toHaveLength(1);
+      expect(inMain[0]).toMatchObject({ run_id: null, content: 'Sign in to Notion again' });
+    });
+
+    it('from code (AgentApi.callTool): the prompt is posted in Main', async () => {
+      h = await harness();
+      h.agent.registerProvider(provider('test', [tripTool(true)]));
+      const res = await h.agent.callTool('test_signin', { q: 'x' }, { runId: 'r', threadId: MAIN, trigger: 'user' });
+      expect('approval' in res).toBe(false);
+      const inMain = h.agent.userActions.pending({ threadId: MAIN });
+      expect(inMain).toHaveLength(1);
+      expect(inMain[0]).toMatchObject({ run_id: null, content: 'Sign in to Notion again' });
+    });
   });
 
   it('parses requests defensively', () => {

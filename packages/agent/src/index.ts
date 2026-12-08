@@ -124,7 +124,7 @@ export interface Agent extends AgentModule {
   readonly dynamic: DynamicTools;
   /**
    * Pending sign-in/setup prompts in Convo (C5). Also the AppsConvoPort the composition root hands
-   * to apps (`installEnded`, `needsSignIn`, `removed`).
+   * to apps (`installEnded`, `needsSignIn`, `signedIn`, `removed`).
    */
   readonly userActions: UserActions;
   /** The 'agent' tool provider (tools_find, app_call, history_*, context_message, threads_list, attachment_read, doc_extract). */
@@ -236,8 +236,13 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   // prompts waiting for it; failures and cancellations come through AppsConvoPort.installEnded.
   const offInstalled = bus.on('app.installed', (e) => {
     try {
-      if (e.payload.connection_id) userActions.resolve({ connectionId: e.payload.connection_id }, { state: 'done' });
-      userActions.resolve({ appId: e.payload.app_id, type: 'setup' }, { state: 'done' });
+      // Only prompts that wait on no install session: one whose own session still waits for the
+      // user (another account being added) settles when that session ends.
+      const done = { state: 'done' } as const;
+      if (e.payload.connection_id) {
+        userActions.resolve({ connectionId: e.payload.connection_id, sessionless: true }, done);
+      }
+      userActions.resolve({ appId: e.payload.app_id, type: 'setup', sessionless: true }, done);
     } catch (err) {
       log.warn('could not resolve user actions after an install', { app: e.payload.app_id, err: String(err) });
     }

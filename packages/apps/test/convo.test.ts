@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   type AppsConvoPort,
   type AppsModule,
+  OAuthError,
   setupRequest,
   signInRequest,
   tools,
@@ -16,12 +17,14 @@ function recordingPort() {
     [];
   const signIns: UserActionRequest[] = [];
   const removed: { appId: string; connectionId?: string | null }[] = [];
+  const signedIn: { appId: string; connectionId: string }[] = [];
   const port: AppsConvoPort = {
     installEnded: (s) => void ended.push({ ...s }),
     needsSignIn: (r) => void signIns.push(r),
+    signedIn: (o) => void signedIn.push(o),
     removed: (o) => void removed.push(o),
   };
-  return { port, ended, signIns, removed };
+  return { port, ended, signIns, signedIn, removed };
 }
 
 let m: AppsModule;
@@ -54,6 +57,15 @@ const weather: BuiltinApp = {
       async execute() {
         for (let i = 0; i < 3; i++) await box.m!.runtime.authFailed(conn.connectionId, 'grant revoked');
         return { content: 'the service refused the token', isError: true, data: { code: 401 } };
+      },
+    },
+    {
+      name: 'refused',
+      description: 'The token refresh is refused once',
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: true },
+      async execute() {
+        throw new OAuthError('invalid_grant: token expired', 'invalid_grant', 400);
       },
     },
   ],
@@ -178,6 +190,42 @@ describe('Convo prompts from apps (C5)', () => {
     expect(rec.signIns).toHaveLength(1);
   });
 
+  it('does not ask for a sign-in on a single refused refresh while the connection is still ok', async () => {
+    const id = await install();
+    const res = await m.callTool('weather.home.refused', {}, toolCtx());
+    expect(m.repo.connection(id)!.status).toBe('ok');
+    expect(res).toEqual({
+      isError: true,
+      content: 'Weather (Home) could not sign in: invalid_grant: token expired',
+    });
+    expect(rec.signIns).toEqual([]);
+
+    // The third refusal in a row trips A5: now the call carries the prompt.
+    await m.callTool('weather.home.refused', {}, toolCtx());
+    const third = await m.callTool('weather.home.refused', {}, toolCtx());
+    expect(m.repo.connection(id)!.status).toBe('needs_auth');
+    expect(third).toMatchObject({
+      isError: true,
+      data: { user_action: { type: 'oauth', connection_id: id, title: 'Sign in to Weather again' } },
+    });
+    expect(rec.signIns).toHaveLength(1);
+  });
+
+  it('reports a connection that works again without a reconnect, like the Home card', async () => {
+    const id = await install();
+    await m.callTool('weather.home.revoked', {}, toolCtx());
+    expect(m.repo.connection(id)!.status).toBe('needs_auth');
+    expect(rec.signedIn).toEqual([]);
+    // A call or background cycle that was already in flight succeeds.
+    await m.runtime.authOk(id);
+    expect(m.repo.connection(id)!.status).toBe('ok');
+    expect(rec.signedIn).toEqual([{ appId: 'dev.opentruffle.test.weather', connectionId: id }]);
+    // A connection that was never paused reports nothing.
+    await m.runtime.authFailed(id, 'blip');
+    await m.runtime.authOk(id);
+    expect(rec.signedIn).toHaveLength(1);
+  });
+
   it('reports removed connections and uninstalled apps', async () => {
     const a = await install('Home');
     await install('Cabin');
@@ -194,7 +242,7 @@ describe('Convo prompts from apps (C5)', () => {
     const boom = () => {
       throw new Error('agent unavailable');
     };
-    m = apps(h, { convo: { installEnded: boom, needsSignIn: boom, removed: boom } });
+    m = apps(h, { convo: { installEnded: boom, needsSignIn: boom, signedIn: boom, removed: boom } });
     box.m = m;
     const id = await install();
     expect(m.repo.connection(id)).toBeDefined();
