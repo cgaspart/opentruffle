@@ -64,6 +64,22 @@ describe('dates', () => {
     expect(nextWindowLine(null)).toBeNull();
   });
 
+  it('says when the next dream is in the box’s time zone, whatever the device’s zone', () => {
+    // The box is in New York with a 01:00–07:00 window; the device is in Manila (13 h ahead).
+    // 2026-12-09T06:00Z is 1:00 AM in New York and 2:00 PM in Manila.
+    const next = Date.UTC(2026, 11, 9, 6, 0);
+    const nyEvening = Date.UTC(2026, 11, 9, 2, 30); // Dec 8, 9:30 PM in New York
+    expect(nextWindowLine(next, nyEvening, 'en-US', 'America/New_York')).toBe('Next dream tonight at 1:00 AM');
+    expect(nextWindowLine(next, nyEvening, 'en-US', 'Asia/Manila')).toBe('Next dream today at 2:00 PM');
+    // Two days out: the weekday is the box's.
+    expect(nextWindowLine(Date.UTC(2026, 11, 11, 6, 0), nyEvening, 'en-US', 'America/New_York')).toBe(
+      'Next dream Friday at 1:00 AM',
+    );
+    // An unknown zone falls back to the device's zone rather than throwing.
+    expect(nextWindowLine(next, nyEvening, 'en-US', 'Not/AZone')).toBe(nextWindowLine(next, nyEvening, 'en-US'));
+    expect(backByLine({ back_by: next }, 'en-US', 'America/New_York')).toBe('Dreaming — back by 1:00 AM');
+  });
+
   it('shows when the core is back while training', () => {
     expect(backByLine({ back_by: new Date(2026, 11, 9, 5, 40).getTime() }, 'en-GB')).toBe('Dreaming — back by 5:40');
     expect(backByLine({ back_by: null })).toBeNull();

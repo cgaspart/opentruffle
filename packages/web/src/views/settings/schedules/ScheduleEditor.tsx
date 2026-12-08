@@ -7,6 +7,7 @@ import { cx } from '../../../components/ui/cx';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
 import { api } from '../../../lib/api';
+import { useBoxTimeZone } from '../../../lib/auth';
 import { useThreads } from '../../../lib/convo';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk } from '../data';
@@ -153,13 +154,15 @@ export function ScheduleEditor({
   const onceId = useId();
   const cronId = useId();
   const gateId = useId();
-  const [d, setD] = useState<ScheduleDraft>(() => emptyDraft());
+  // A one-off's date and time are entered and shown in the box's zone, like every other schedule time.
+  const timeZone = useBoxTimeZone();
+  const [d, setD] = useState<ScheduleDraft>(() => emptyDraft(Date.now(), timeZone));
   const [touched, setTouched] = useState(false);
   useEffect(() => {
     if (!open) return;
-    setD(schedule ? draftFromSchedule(schedule) : emptyDraft());
+    setD(schedule ? draftFromSchedule(schedule, Date.now(), timeZone) : emptyDraft(Date.now(), timeZone));
     setTouched(false);
-  }, [open, schedule]);
+  }, [open, schedule, timeZone]);
 
   const set = <K extends keyof ScheduleDraft>(k: K, v: ScheduleDraft[K]) => setD((cur) => ({ ...cur, [k]: v }));
   const errors: DraftErrors = useMemo(() => validateDraft(d), [d]);
@@ -168,7 +171,7 @@ export function ScheduleEditor({
   const preview = useMemo(() => {
     const e = validateDraft(d);
     if (e.every || e.window || e.days || e.runTimes || e.onceAt || e.cron) return null;
-    return describeSpec(specFromDraft(d));
+    return describeSpec(specFromDraft(d), undefined, d.timeZone);
   }, [d]);
 
   const save = useMutation({
@@ -181,7 +184,9 @@ export function ScheduleEditor({
         list ? (list.some((x) => x.id === s.id) ? list.map((x) => (x.id === s.id ? s : x)) : [...list, s]) : list,
       );
       void qc.invalidateQueries({ queryKey: sk.schedules });
-      toast.success(schedule ? 'Schedule saved' : 'Schedule created', { body: describeSpec(s.spec) });
+      toast.success(schedule ? 'Schedule saved' : 'Schedule created', {
+        body: describeSpec(s.spec, undefined, timeZone),
+      });
       onClose();
     },
     onError: (e) => toast.error('Schedule not saved', { body: errorMessage(e) }),

@@ -10,7 +10,7 @@ import {
   type EvalResult,
   type LessonCategory,
 } from '@opentruffle/shared';
-import { formatClock } from '../../lib/time';
+import { calendarDaysBetween, formatClock, safeZone, zonedParts } from '../../lib/time';
 import { adapterDepths } from './palette';
 
 /** Copy and view models for the Dream tab (§5.3 Dream). Pure, so it is unit tested directly. */
@@ -220,28 +220,30 @@ export function canRunNow(status: DreamStatus): boolean {
   return !isInProgress(s) && s !== 'awaiting_review';
 }
 
-/** "Dreaming — back by 05:40" while the core model is offline (§4.7.1). */
-export function backByLine(status: Pick<DreamStatus, 'back_by'>, locale?: string): string | null {
-  return status.back_by ? `Dreaming — back by ${formatClock(status.back_by, locale)}` : null;
+/** "Dreaming — back by 05:40" while the core model is offline (§4.7.1), in the box's zone. */
+export function backByLine(status: Pick<DreamStatus, 'back_by'>, locale?: string, timeZone?: string): string | null {
+  return status.back_by ? `Dreaming — back by ${formatClock(status.back_by, locale, timeZone)}` : null;
 }
 
 /**
  * "Next dream tonight at 1:00 AM". A window that opens in the small hours of the next calendar
- * day is still "tonight" from the evening before.
+ * day is still "tonight" from the evening before. `timeZone` is the box's zone
+ * (Settings.timezone): the dream window is box-local, so the clock and the day words are too.
  */
-export function nextWindowLine(next: number | null, now: number = Date.now(), locale?: string): string | null {
+export function nextWindowLine(
+  next: number | null,
+  now: number = Date.now(),
+  locale?: string,
+  timeZone?: string,
+): string | null {
   if (next === null) return null;
-  const clock = formatClock(next, locale);
-  const startOf = (t: number) => {
-    const d = new Date(t);
-    d.setHours(0, 0, 0, 0);
-    return d.getTime();
-  };
-  const days = Math.round((startOf(next) - startOf(now)) / 86_400_000);
-  const hour = new Date(next).getHours();
+  const zone = safeZone(timeZone);
+  const clock = formatClock(next, locale, zone);
+  const days = calendarDaysBetween(now, next, zone);
+  const hour = zonedParts(next, zone).hour;
   if (days <= 0) return `Next dream ${hour >= 18 ? 'tonight' : 'today'} at ${clock}`;
   if (days === 1) return `Next dream ${hour < 6 ? 'tonight' : 'tomorrow'} at ${clock}`;
-  const day = new Intl.DateTimeFormat(locale, { weekday: 'long' }).format(next);
+  const day = new Intl.DateTimeFormat(locale, { weekday: 'long', timeZone: zone }).format(next);
   return `Next dream ${day} at ${clock}`;
 }
 

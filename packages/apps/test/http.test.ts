@@ -190,14 +190,25 @@ describe('apps HTTP routes', () => {
       expect((await call('DELETE', '/apps/dev.opentruffle.builtin.todo')).body).toEqual({ ok: true });
       expect(items('app_id = ?', 'dev.opentruffle.builtin.todo')).toBe(1);
       const sources = (await call('GET', '/apps/data')).body.sources as { app_id: string; app_name: string | null }[];
+      // The removed app keeps its name (from the manifest it left behind), never its bare id.
       expect(sources.map((x) => [x.app_id, x.app_name])).toEqual([
-        ['dev.opentruffle.builtin.todo', null],
+        ['dev.opentruffle.builtin.todo', 'Todo'],
         ['dev.other', null],
       ]);
       expect((await call('DELETE', '/apps/dev.opentruffle.builtin.todo/data')).body).toEqual({ ok: true, deleted: 1 });
       expect(items('app_id = ?', 'dev.opentruffle.builtin.todo')).toBe(0);
       expect(items('app_id = ?', 'dev.other')).toBe(1);
       expect((await call('DELETE', '/apps/dev.nothing/data')).status).toBe(404);
+    });
+
+    it('names a removed built-in app by its manifest even when it left no files', async () => {
+      h.db
+        .prepare(
+          "INSERT INTO context_items(id, app_id, connection_id, external_id, content, ingested_at) VALUES ('t1', 'dev.opentruffle.builtin.todo', NULL, 'x', 'Milk', 1)",
+        )
+        .run();
+      const sources = (await call('GET', '/apps/data')).body.sources as { app_id: string; app_name: string | null }[];
+      expect(sources).toMatchObject([{ app_id: 'dev.opentruffle.builtin.todo', app_name: 'Todo', status: 'removed' }]);
     });
 
     it('deletes the copies the box made: Bulletin nodes, cards, map items, links; retires memories', async () => {

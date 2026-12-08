@@ -8,6 +8,7 @@ import type {
   ScheduleUpdate,
   Weekday,
 } from '@opentruffle/shared';
+import { calendarDaysBetween, formatClock, safeZone, zonedParts, zonedTime } from '../../../lib/time';
 
 /**
  * The schedule builder's model (Settings → Schedules, §1.5 A3/A19). A `ScheduleDraft` is what the
@@ -49,8 +50,10 @@ export interface ScheduleDraft {
   /** Allowed days; all seven (or none) means every day. */
   days: Weekday[];
   runTimes: string[];
-  /** `YYYY-MM-DDTHH:MM` in local time (an `<input type="datetime-local">` value). */
+  /** `YYYY-MM-DDTHH:MM` wall-clock time in `timeZone` (an `<input type="datetime-local">` value). */
   onceAt: string;
+  /** The box's zone that `onceAt` is written in (Settings.timezone); undefined is the device's. */
+  timeZone?: string;
   cron: string;
   restartBackoff: string;
   /** What runs: an assistant prompt, or (for app/system schedules) the action left as it was. */
@@ -114,8 +117,11 @@ function joinWords(items: string[]): string {
   return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
-/** "Every 15 minutes, 08:00–22:00, on weekdays" and friends. */
-export function describeSpec(spec: ScheduleSpec, locale?: string): string {
+/**
+ * "Every 15 minutes, 08:00–22:00, on weekdays" and friends. `HH:MM` times are box-local as
+ * written; a one-off's instant is shown in the box's `timeZone` to match them.
+ */
+export function describeSpec(spec: ScheduleSpec, locale?: string, timeZone?: string): string {
   const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
   switch (spec.kind) {
     case 'interval': {
@@ -131,7 +137,7 @@ export function describeSpec(spec: ScheduleSpec, locale?: string): string {
       return `At ${joinWords(times)} ${days}`;
     }
     case 'once':
-      return `Once, ${new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(spec.at)}`;
+      return `Once, ${new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short', timeZone: safeZone(timeZone) }).format(spec.at)}`;
     case 'cron': {
       const days = describeDays(spec.allowed_days, spec.forbidden_days);
       return `Cron ${spec.expr}${days !== 'every day' ? `, ${days}` : ''}`;
@@ -154,22 +160,22 @@ export function describeAction(action: ScheduleAction): string {
   }
 }
 
-/** `Date` → `YYYY-MM-DDTHH:MM` in local time. */
-export function toLocalInput(ts: number): string {
-  const d = new Date(ts);
+/** Epoch ms → `YYYY-MM-DDTHH:MM` wall-clock time in `timeZone` (the device's zone when omitted). */
+export function toLocalInput(ts: number, timeZone?: string): string {
+  const p = zonedParts(ts, timeZone);
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${p.year}-${pad(p.month)}-${pad(p.day)}T${pad(p.hour)}:${pad(p.minute)}`;
 }
 
-/** `YYYY-MM-DDTHH:MM` (local) → epoch ms, or null if it does not parse. */
-export function fromLocalInput(s: string): number | null {
+/** `YYYY-MM-DDTHH:MM` (wall clock in `timeZone`) → epoch ms, or null if it does not parse. */
+export function fromLocalInput(s: string, timeZone?: string): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(s);
   if (!m) return null;
-  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]));
-  return Number.isNaN(d.getTime()) ? null : d.getTime();
+  const ts = zonedTime(Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), timeZone);
+  return Number.isNaN(ts) ? null : ts;
 }
 
-export function emptyDraft(now: number = Date.now()): ScheduleDraft {
+export function emptyDraft(now: number = Date.now(), timeZone?: string): ScheduleDraft {
   const inAnHour = Math.ceil((now + 3_600_000) / 3_600_000) * 3_600_000;
   return {
     name: '',
@@ -182,7 +188,8 @@ export function emptyDraft(now: number = Date.now()): ScheduleDraft {
     windowEnd: '22:00',
     days: [...WEEKDAYS],
     runTimes: ['09:00'],
-    onceAt: toLocalInput(inAnHour),
+    onceAt: toLocalInput(inAnHour, timeZone),
+    ...(safeZone(timeZone) ? { timeZone: safeZone(timeZone) } : {}),
     cron: '0 9 * * 1-5',
     restartBackoff: '30s',
     actionKind: 'prompt',
@@ -193,8 +200,8 @@ export function emptyDraft(now: number = Date.now()): ScheduleDraft {
   };
 }
 
-export function draftFromSchedule(s: Schedule, now: number = Date.now()): ScheduleDraft {
-  const d = emptyDraft(now);
+export function draftFromSchedule(s: Schedule, now: number = Date.now(), timeZone?: string): ScheduleDraft {
+  const d = emptyDraft(now, timeZone);
   d.name = s.name;
   d.enabled = s.enabled;
   d.gateTool = s.gate_tool ?? '';
@@ -212,7 +219,7 @@ export function draftFromSchedule(s: Schedule, now: number = Date.now()): Schedu
     }
   }
   if (spec.kind === 'times') d.runTimes = [...spec.run_times].sort();
-  if (spec.kind === 'once') d.onceAt = toLocalInput(spec.at);
+  if (spec.kind === 'once') d.onceAt = toLocalInput(spec.at, d.timeZone);
   if (spec.kind === 'cron') d.cron = spec.expr;
   if (spec.kind === 'always' && spec.restart_backoff) d.restartBackoff = spec.restart_backoff;
   if (spec.kind === 'interval' || spec.kind === 'times' || spec.kind === 'cron') {
@@ -259,7 +266,7 @@ export function validateDraft(d: ScheduleDraft, now: number = Date.now()): Draft
     else if (!d.runTimes.every((t) => TIME_RE.test(t))) e.runTimes = 'Use times like 09:00.';
   }
   if (d.kind === 'once') {
-    const at = fromLocalInput(d.onceAt);
+    const at = fromLocalInput(d.onceAt, d.timeZone);
     if (at === null) e.onceAt = 'Pick a date and time.';
     else if (at <= now) e.onceAt = 'Pick a time in the future.';
   }
@@ -285,7 +292,7 @@ export function specFromDraft(d: ScheduleDraft): ScheduleSpec {
     case 'times':
       return { kind: 'times', run_times: [...new Set(d.runTimes)].sort(), ...dayFilter(d.days) };
     case 'once':
-      return { kind: 'once', at: fromLocalInput(d.onceAt) ?? Date.now() };
+      return { kind: 'once', at: fromLocalInput(d.onceAt, d.timeZone) ?? Date.now() };
     case 'cron':
       return { kind: 'cron', expr: d.cron.trim().replace(/\s+/g, ' '), ...dayFilter(d.days) };
     case 'always':
@@ -341,26 +348,25 @@ export function sortSchedules(list: readonly Schedule[], by: ScheduleSort): Sche
 
 // --- display -----------------------------------------------------------------------------------
 
-const DAY_MS = 86_400_000;
-function dayStart(ts: number): number {
-  const d = new Date(ts);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
-}
-
-/** "Today 9:00 AM", "Tomorrow 7:30 AM", "Yesterday 6:10 PM", "Mon, Dec 8 8:00 AM". */
-export function formatWhen(ts: number, now: number = Date.now(), locale?: string): string {
-  const clock = new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }).format(ts);
-  const days = Math.round((dayStart(ts) - dayStart(now)) / DAY_MS);
+/**
+ * "Today 9:00 AM", "Tomorrow 7:30 AM", "Yesterday 6:10 PM", "Mon, Dec 8 8:00 AM". Pass the box's
+ * `timeZone` (Settings.timezone): schedules run in it, so "At 00:30 every day" must read 12:30 AM
+ * even on a device set to another zone.
+ */
+export function formatWhen(ts: number, now: number = Date.now(), locale?: string, timeZone?: string): string {
+  const zone = safeZone(timeZone);
+  const clock = formatClock(ts, locale, zone);
+  const days = calendarDaysBetween(now, ts, zone);
   if (days === 0) return `Today ${clock}`;
   if (days === 1) return `Tomorrow ${clock}`;
   if (days === -1) return `Yesterday ${clock}`;
-  const sameYear = new Date(ts).getFullYear() === new Date(now).getFullYear();
+  const sameYear = zonedParts(ts, zone).year === zonedParts(now, zone).year;
   const date = new Intl.DateTimeFormat(locale, {
     ...(Math.abs(days) < 7 ? { weekday: 'short' as const } : {}),
     month: 'short',
     day: 'numeric',
     ...(sameYear ? {} : { year: 'numeric' as const }),
+    timeZone: zone,
   }).format(ts);
   return `${date} ${clock}`;
 }

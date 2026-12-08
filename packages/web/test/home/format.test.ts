@@ -107,6 +107,11 @@ describe('labels', () => {
     expect(appLabel('spotify')).toBe('Spotify');
     expect(appLabel('github')).toBe('GitHub');
     expect(appLabel('home_assistant')).toBe('Home assistant');
+    // Bundle ids are named by their last part, never shown raw.
+    expect(appLabel('dev.opentruffle.gmail')).toBe('Gmail');
+    expect(appLabel('dev.opentruffle.gcal')).toBe('Google Calendar');
+    expect(appLabel('gcal')).toBe('Google Calendar');
+    expect(appLabel('slack')).toBe('Slack');
   });
 });
 

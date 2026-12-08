@@ -8,6 +8,7 @@ import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
 import { Spinner } from '../../../components/ui/Spinner';
 import { api } from '../../../lib/api';
+import { useBoxTimeZone } from '../../../lib/auth';
 import { clearAllDrafts } from '../../../lib/drafts';
 import { forgetEventCursor } from '../../../lib/events';
 import { longJobDetail, longJobEngineText, longJobOpen, longJobStatusText } from '../../../lib/long-job-text';
@@ -46,9 +47,12 @@ export function updatesPollInterval(u: UpdateInfo | undefined): number | false {
 }
 
 /** The last update's outcome for people, or null when there was none. */
-export function lastUpdateLine(r: UpdateLastResult | null | undefined): { tone: Tone; text: string } | null {
+export function lastUpdateLine(
+  r: UpdateLastResult | null | undefined,
+  timeZone?: string,
+): { tone: Tone; text: string } | null {
   if (!r) return null;
-  const when = formatWhen(r.finished_at);
+  const when = formatWhen(r.finished_at, Date.now(), undefined, timeZone);
   if (r.ok) {
     return {
       tone: r.dream_doctor === 'failed' ? 'warn' : 'go',
@@ -63,6 +67,7 @@ export function lastUpdateLine(r: UpdateLastResult | null | undefined): { tone: 
 
 function UpdatesPanel() {
   const qc = useQueryClient();
+  const tz = useBoxTimeZone();
   const query = useQuery({
     queryKey: sk.updates,
     queryFn: ({ signal }) => api.call('GET /system/updates', { signal }),
@@ -114,7 +119,7 @@ function UpdatesPanel() {
     >
       <Loaded query={query} label="Checking">
         {(u: UpdateInfo) => {
-          const last = lastUpdateLine(u.last_result);
+          const last = lastUpdateLine(u.last_result, tz);
           const canDownload = u.can_download !== false;
           return (
             <div className="flex flex-col gap-3">
@@ -122,7 +127,7 @@ function UpdatesPanel() {
                 label={u.available && u.latest ? `Version ${u.latest} is available` : `Up to date · ${u.current}`}
                 hint={
                   u.checked_at
-                    ? `Checked ${formatWhen(u.checked_at)}${u.enabled ? '' : ' · automatic checks are off (Privacy)'}`
+                    ? `Checked ${formatWhen(u.checked_at, Date.now(), undefined, tz)}${u.enabled ? '' : ' · automatic checks are off (Privacy)'}`
                     : u.enabled
                       ? 'Not checked yet.'
                       : 'Automatic checks are off. Turn them on under Privacy, or check now.'
@@ -200,6 +205,7 @@ function UpdatesPanel() {
 /** Long-context jobs (§1.4 L4): what the 1M-token mode can do, and the recent jobs. */
 function LongJobsPanel() {
   const qc = useQueryClient();
+  const tz = useBoxTimeZone();
   const query = useQuery({
     queryKey: sk.longJobs,
     queryFn: ({ signal }) => api.call('GET /long-jobs', { query: { limit: 10 }, signal }),
@@ -231,7 +237,11 @@ function LongJobsPanel() {
                   <li key={j.id}>
                     <Row
                       label={j.title}
-                      hint={[longJobStatusText(j), formatWhen(j.created_at), longJobDetail(j)]
+                      hint={[
+                        longJobStatusText(j),
+                        formatWhen(j.created_at, Date.now(), undefined, tz),
+                        longJobDetail(j),
+                      ]
                         .filter(Boolean)
                         .join(' · ')}
                     >
@@ -259,6 +269,7 @@ function LongJobsPanel() {
 }
 
 function BackupPanel() {
+  const tz = useBoxTimeZone();
   const [last, setLast] = useState<BackupResult | null>(null);
   const run = useMutation({
     mutationFn: () => api.call('POST /system/backup'),
@@ -278,7 +289,7 @@ function BackupPanel() {
         label="Back up now"
         hint={
           last
-            ? `${formatBytesShort(last.bytes)} · ${formatWhen(last.created_at)} · ${last.path}`
+            ? `${formatBytesShort(last.bytes)} · ${formatWhen(last.created_at, Date.now(), undefined, tz)} · ${last.path}`
             : 'Nightly backups also run on their own.'
         }
       >

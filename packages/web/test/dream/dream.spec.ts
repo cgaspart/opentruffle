@@ -36,8 +36,8 @@ test.describe('Dream', () => {
     await expect(gallery.getByRole('button', { name: /not kept$/ })).toHaveCount(1);
     await expect(page.getByTestId('latest-summary')).toHaveText(/write to Priya the way you do/);
     await expect(page.getByTestId('pending-count')).toHaveText('3 lessons gathered for the next dream.');
-    // The mock computes the window in its own time zone; the page formats it in the browser's.
-    await expect(page.getByText(/^Next dream (tonight|today|tomorrow) at /)).toBeVisible();
+    // The mock box runs in Lisbon (its Settings.timezone); the page shows the window in that zone.
+    await expect(page.getByText(/^Next dream (tonight|today|tomorrow) at 1:00\sAM$/)).toBeVisible();
     await expect(page.getByTestId('dream-mode-banner')).toHaveCount(0);
   });
 
@@ -250,5 +250,17 @@ test.describe('Dream', () => {
     const box = await sheet.boundingBox();
     const viewport = page.viewportSize();
     expect(box && viewport && box.y + box.height).toBeGreaterThan((viewport?.height ?? 0) * 0.8);
+  });
+});
+
+test.describe('Dream away from the box’s time zone', () => {
+  // The box (and its 01:00–07:00 window) is in Lisbon; this device is in Manila, 8 hours ahead.
+  test.use({ timezoneId: 'Asia/Manila' });
+
+  test('shows the next dream and the window in the box’s time, so they agree @mobile', async ({ page, mock }) => {
+    await openDream(page, mock);
+    const now = page.getByTestId('dream-now');
+    await expect(now.getByText(/^Next dream (tonight|today|tomorrow) at 1:00\sAM$/)).toBeVisible();
+    await expect(now.getByText(/^I dream between 1:00\sAM and 7:00\sAM /)).toBeVisible();
   });
 });

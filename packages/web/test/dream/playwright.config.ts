@@ -35,7 +35,8 @@ export default defineConfig({
     command: process.env.E2E_SKIP_BUILD ? 'node test/dream/dev.ts' : 'pnpm build && node test/dream/dev.ts',
     cwd: pkgDir,
     url: `http://127.0.0.1:${PORT}/__mock/state`,
-    env: { MOCK_STATIC: '1', MOCK_PORT: String(PORT), MOCK_TOKEN_MS: '12' },
+    // The fake box runs in its own zone (Settings.timezone, Europe/Lisbon), whatever the host's.
+    env: { MOCK_STATIC: '1', MOCK_PORT: String(PORT), MOCK_TOKEN_MS: '12', TZ: 'Europe/Lisbon' },
     reuseExistingServer: !process.env.CI,
     timeout: 180_000,
     stdout: 'pipe',
