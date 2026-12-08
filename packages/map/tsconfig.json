@@ -3,7 +3,8 @@
   "compilerOptions": {
     "rootDir": ".",
     "noEmit": true,
-    "customConditions": ["@opentruffle/source"]
+    "customConditions": ["@opentruffle/source"],
+    "rewriteRelativeImportExtensions": true
   },
   "include": ["src", "test"]
 }
