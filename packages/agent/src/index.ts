@@ -1,4 +1,290 @@
-// TODO(Chunk 2 (Agent runtime)): implement @opentruffle/agent.
-// See docs/superpowers/specs/2026-12-08-opentruffle-design.md §3.1, §3.2 and §8.2.
-// The factory signature this package must export is fixed in @opentruffle/shared (interfaces.ts).
-export {};
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { newId as kernelNewId, RetryAfterError } from '@opentruffle/kernel';
+import {
+  type AgentDeps,
+  type AgentModule,
+  type Approval,
+  type CreateAgent,
+  type EventBus,
+  JOB_TYPES,
+  type Thread,
+  type ToolProvider,
+} from '@opentruffle/shared';
+import type { Hono } from 'hono';
+import { ApprovalStore } from './approvals.js';
+import { AttachmentStore } from './attachments.js';
+import { type CompactionLimits, Compactor } from './compaction.js';
+import { ContextAssembler, chatTemplateKwargs } from './context.js';
+import { DynamicTools } from './dynamic-tools.js';
+import { createAgentHttp } from './http.js';
+import { NodeStore } from './nodes.js';
+import { type RunLimits, RunManager } from './run-manager.js';
+import { RunStore } from './runs.js';
+import { createPiRuntime } from './runtime/pi.js';
+import type { AgentRuntime } from './runtime/types.js';
+import { Search } from './search.js';
+import { SlotManager } from './slots.js';
+import { ThreadStore } from './threads.js';
+import { attachmentTools } from './tools/builtin/attachments.js';
+import { historyTools } from './tools/builtin/history.js';
+import { threadTools } from './tools/builtin/threads.js';
+import { type AgentGate, createPermissionGate } from './tools/gate.js';
+import { Registry } from './tools/registry.js';
+import { createReviewer } from './tools/reviewer.js';
+import type { AgentLimitValues } from './util.js';
+
+export { ApprovalError, ApprovalStore } from './approvals.js';
+export { AttachmentStore, guessMime, MAX_ATTACHMENT_BYTES, parsePages } from './attachments.js';
+export { Compactor, transcriptLine } from './compaction.js';
+export { ContextAssembler, chatTemplateKwargs, estimateRequestTokens, renderSystem } from './context.js';
+export { DynamicTools, inlinedFunctionName, jsonSchemaOf, ToolCallError } from './dynamic-tools.js';
+export { byRenderKey, NodeStore, renderKey } from './nodes.js';
+export { actionLabel, RunManager } from './run-manager.js';
+export { ACTIVE_RUN_STATUSES, type AgentStepManifest, RunStore } from './runs.js';
+export { createPiRuntime, validateArgs } from './runtime/pi.js';
+export type * from './runtime/types.js';
+export { ftsQuery, highlight, Search } from './search.js';
+export { PREEMPTIBLE_TRIGGERS, SlotManager, slotForThread, TRIGGER_PRIORITY } from './slots.js';
+export { isBuiltinThread, ThreadError, ThreadStore } from './threads.js';
+export { type AgentGate, audit, bareToolName, evaluateGate, isWriteCall, paymentAmountUsd } from './tools/gate.js';
+export { Registry, toToolSpec } from './tools/registry.js';
+export { createReviewer, threadExcerpt } from './tools/reviewer.js';
+export { AgentError, type AgentLimitValues, canonicalJson, estimateTokens, isFenceLost } from './util.js';
+
+/** Directory of the agent's migrations (range 0100–0199). */
+export const AGENT_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
+export const agentMigrationSource = (): { owner: 'agent'; dir: string } => ({
+  owner: 'agent',
+  dir: AGENT_MIGRATIONS_DIR,
+});
+
+const prompt = (name: string): string => readFileSync(new URL(`../prompts/${name}`, import.meta.url), 'utf8');
+
+export type AgentLimits = AgentLimitValues;
+
+/** Options beyond the AgentDeps contract (tests and the composition root may set them). */
+export interface AgentOptions {
+  /** The agent loop implementation (default: pi). */
+  runtime?: AgentRuntime;
+  limits?: Partial<RunLimits & CompactionLimits & Pick<AgentLimits, 'profileCapTokens' | 'globalInsightsCapTokens'>>;
+  newId?: () => string;
+  /** Mark runs interrupted by a restart fence-lost and resume queued runs (default true). */
+  recover?: boolean;
+  /** How often a run held back by Dream training re-checks (default 15 s). */
+  dreamPollMs?: number;
+}
+
+export type AgentFactoryDeps = AgentDeps & AgentOptions;
+
+/** The agent module plus what its HTTP routes and the composition root use. */
+export interface Agent extends AgentModule {
+  readonly tools: Registry;
+  readonly gate: AgentGate;
+  readonly threads: ThreadStore;
+  readonly nodes: NodeStore;
+  readonly runs: RunStore;
+  readonly approvals: ApprovalStore;
+  readonly attachments: AttachmentStore;
+  readonly search: Search;
+  readonly assembler: ContextAssembler;
+  readonly compactor: Compactor;
+  readonly manager: RunManager;
+  readonly dynamic: DynamicTools;
+  /** The 'agent' tool provider (tools_find, app_call, history_*, context_message, threads_list, attachment_read, doc_extract). */
+  readonly provider: ToolProvider;
+  decideApproval(id: string, decision: 'approve' | 'reject', note?: string): Approval;
+  /** POST /threads (side thread). */
+  createSide(input: { parent_node_id?: number; title?: string }): Thread;
+  /** Abort executing runs and wait for them to settle. */
+  stop(): Promise<void>;
+  /** Resolves when no run is executing. */
+  whenIdle(): Promise<void>;
+}
+
+/** One agent per event bus: createAgent, http and tools share it. */
+const instances = new WeakMap<EventBus, Agent>();
+
+/**
+ * The agent runtime (§4.1–§4.5): threads, nodes, runs, context assembly, compaction, the tool
+ * registry and permission gate, behind pi. Registers the `agent.compact` job handler and its
+ * own tool provider ('agent').
+ */
+export const createAgent = ((deps: AgentFactoryDeps): Agent => {
+  const existing = instances.get(deps.bus);
+  if (existing) return existing;
+
+  const log = deps.log.child({ pkg: 'agent' });
+  const { db, bus, clock, settings } = deps;
+  const newId = deps.newId ?? (() => kernelNewId());
+  let manager: RunManager | undefined;
+
+  const nodes = new NodeStore(db, clock, bus);
+  const threads = new ThreadStore(db, clock, bus, (id) => manager?.isRunning(id) ?? false);
+  const runs = new RunStore(db, clock, bus);
+  const approvals = new ApprovalStore(db, clock, bus);
+  const registry = new Registry(settings, log);
+  const attachments = new AttachmentStore(db, clock, deps.blobsDir, log);
+  const dynamic = new DynamicTools(db, clock, log, registry, () => deps.apps);
+  const search = new Search(db);
+  const assembler = new ContextAssembler({
+    nodes,
+    runs,
+    threads,
+    registry,
+    settings,
+    clock,
+    log,
+    ...(deps.memory ? { memory: deps.memory } : {}),
+    attachments,
+    inlined: dynamic,
+    systemTemplate: prompt('system.md'),
+    ...(deps.limits ? { limits: deps.limits } : {}),
+  });
+  const reviewer = createReviewer({
+    chat: deps.chat,
+    nodes,
+    clock,
+    log,
+    ...(deps.memory ? { memory: deps.memory } : {}),
+    prompt: prompt('reviewer.md'),
+  });
+  const gate = createPermissionGate({ db, clock, settings, log, reviewer });
+  const slots = new SlotManager(deps.chat, log);
+  const compactor = new Compactor({
+    nodes,
+    threads,
+    assembler,
+    dynamic,
+    chat: deps.chat,
+    slots,
+    clock,
+    log,
+    prompt: prompt('compaction.md'),
+    ...(deps.limits ? { limits: deps.limits } : {}),
+  });
+  const mgr = new RunManager({
+    db,
+    bus,
+    jobs: deps.jobs,
+    clock,
+    log,
+    settings,
+    chat: deps.chat,
+    runtime: deps.runtime ?? createPiRuntime(),
+    nodes,
+    threads,
+    runs,
+    approvals,
+    assembler,
+    registry,
+    dynamic,
+    gate,
+    slots,
+    compactor,
+    ...(deps.memory ? { memory: deps.memory } : {}),
+    ...(deps.retriever ? { retriever: deps.retriever } : {}),
+    ...(deps.notifier ? { notifier: deps.notifier } : {}),
+    ...(deps.dream ? { dream: deps.dream } : {}),
+    newId,
+    ...(deps.limits ? { limits: deps.limits } : {}),
+    ...(deps.dreamPollMs !== undefined ? { dreamPollMs: deps.dreamPollMs } : {}),
+  });
+  manager = mgr;
+
+  const provider: ToolProvider = {
+    id: 'agent',
+    tools: () => [
+      ...dynamic.metaTools(),
+      ...historyTools({ nodes, threads, search }),
+      ...threadTools({ threads, appendNode: (t, n) => mgr.appendNode(t, n) }),
+      ...attachmentTools(attachments),
+    ],
+  };
+  registry.registerProvider(provider);
+
+  deps.jobs.register(
+    JOB_TYPES.compaction,
+    async (payload: { thread_id?: number }, ctx) => {
+      const threadId = Number(payload?.thread_id);
+      if (!Number.isInteger(threadId) || !threads.get(threadId)) return { skipped: 'thread not found' };
+      if (mgr.isRunning(threadId)) throw new RetryAfterError('a run is active on the thread', 15_000);
+      if (!compactor.needs(threads.require(threadId))) return { skipped: 'below the trigger' };
+      return compactor.compact(threadId, ctx.signal);
+    },
+    { concurrency: 1 },
+  );
+
+  const createSide = (input: { parent_node_id?: number; title?: string }): Thread =>
+    threads.create(
+      {
+        kind: 'side',
+        ...(input.parent_node_id !== undefined ? { parent_node_id: input.parent_node_id } : {}),
+        ...(input.title !== undefined ? { title: input.title } : {}),
+      },
+      dynamic.topTools(),
+    );
+
+  const agent: Agent = {
+    tools: registry,
+    gate,
+    threads,
+    nodes,
+    runs,
+    approvals,
+    attachments,
+    search,
+    assembler,
+    compactor,
+    manager: mgr,
+    dynamic,
+    provider,
+    send: (threadId, msg) => mgr.send(threadId, msg),
+    startRun: (threadId, trigger, seed) => mgr.startRun(threadId, trigger, seed),
+    interrupt: (threadId) => mgr.interrupt(threadId),
+    appendNode: (threadId, node) => mgr.appendNode(threadId, node),
+    registerProvider: (p) => registry.registerProvider(p),
+    createThread: (t) => threads.create(t, dynamic.topTools()),
+    findThread: (q) => threads.find(q),
+    callTool: (name, args, ctx) => mgr.callTool(name, args, ctx),
+    waitRun: (runId, o) => mgr.waitRun(runId, o),
+    async reconstructPrompt(runId, step, override) {
+      const r = assembler.reconstruct(runId, step, override);
+      return {
+        messages: r.messages,
+        tools: r.tools,
+        completion: r.completion,
+        chatTemplateKwargs: chatTemplateKwargs(r.reasoning),
+      };
+    },
+    notePresence: (p) => mgr.notePresence(p),
+    decideApproval: (id, decision, note) => mgr.decide(id, decision, note),
+    createSide,
+    stop: () => mgr.stop(),
+    whenIdle: () => mgr.whenIdle(),
+  };
+  instances.set(bus, agent);
+  if (deps.recover !== false) mgr.recover();
+  return agent;
+}) satisfies CreateAgent;
+
+/** The agent's HTTP routes (threads, nodes, messages, approvals, search, attachments, run events). */
+export function http(deps: AgentFactoryDeps): Hono {
+  const agent = createAgent(deps);
+  return createAgentHttp({
+    bus: deps.bus,
+    log: deps.log.child({ pkg: 'agent' }),
+    threads: agent.threads,
+    nodes: agent.nodes,
+    runs: agent.runs,
+    manager: agent.manager,
+    attachments: agent.attachments,
+    search: agent.search,
+    createSide: agent.createSide,
+  });
+}
+
+/** The 'agent' tool provider (already registered on the agent's own registry). */
+export function tools(deps: AgentFactoryDeps): ToolProvider {
+  return createAgent(deps).provider;
+}

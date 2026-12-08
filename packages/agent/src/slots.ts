@@ -1,0 +1,184 @@
+import {
+  type ChatEngine,
+  type Logger,
+  type RunTrigger,
+  SLOTS,
+  type SlotId,
+  type Thread,
+  type ThreadKind,
+} from '@opentruffle/shared';
+import { errorMessage } from './util.js';
+
+/** Engine slot per thread kind (§2.4, §4.1); `threads.slot_hint` overrides. */
+const KIND_SLOT: Record<ThreadKind, SlotId> = {
+  main: SLOTS.main,
+  bulletin: SLOTS.bulletin,
+  side: SLOTS.side,
+  card: SLOTS.side,
+  meeting: SLOTS.side,
+  automation: SLOTS.worker,
+  system: SLOTS.worker,
+};
+
+export function slotForThread(t: Pick<Thread, 'kind' | 'slot_hint'>): SlotId {
+  return t.slot_hint ?? KIND_SLOT[t.kind];
+}
+
+/** Scheduling priority per trigger: a waiting run with a higher priority gets the slot first. */
+export const TRIGGER_PRIORITY: Record<RunTrigger, number> = {
+  user: 100,
+  api: 90,
+  card: 85,
+  proactive: 60,
+  schedule: 50,
+  worker: 20,
+  dream: 10,
+};
+
+/** Background work that a higher-priority run may preempt (it is retried, §4.1). */
+export const PREEMPTIBLE_TRIGGERS: readonly RunTrigger[] = ['worker', 'dream'];
+
+export interface SlotLease {
+  readonly slot: SlotId;
+  release(): void;
+}
+
+interface Holder {
+  id: number;
+  priority: number;
+  preemptible: boolean;
+  preempt?: () => void;
+}
+
+interface Waiter extends Holder {
+  seq: number;
+  grant(lease: SlotLease): void;
+  fail(err: unknown): void;
+}
+
+export class SlotAbortedError extends Error {
+  override name = 'SlotAbortedError';
+}
+
+/**
+ * Exclusive leases over the four engine slots (§2.4): one request sequence per slot at a time,
+ * waiting requests ordered by priority then arrival. A waiting request with a higher priority
+ * preempts a preemptible holder (worker/dream on slot 3). Slot 2 is shared by side, card and
+ * meeting threads: when its thread changes, the outgoing thread's KV cache is saved and the
+ * incoming one's restored (LRU of saved names), so switching back does not re-prefill.
+ */
+export class SlotManager {
+  private readonly holders = new Map<SlotId, Holder>();
+  private readonly queues = new Map<SlotId, Waiter[]>();
+  private seq = 0;
+  /** Thread currently resident in the shared slot. */
+  private resident: number | null = null;
+  /** Saved thread caches of the shared slot, least recently used first. */
+  private readonly saved: number[] = [];
+
+  constructor(
+    private readonly chat: ChatEngine,
+    private readonly log: Logger,
+    private readonly maxSaved = 16,
+  ) {}
+
+  busy(slot: SlotId): boolean {
+    return this.holders.has(slot);
+  }
+
+  acquire(
+    slot: SlotId,
+    o: { priority: number; preemptible: boolean; signal?: AbortSignal; preempt?: () => void },
+  ): Promise<SlotLease> {
+    if (o.signal?.aborted) return Promise.reject(new SlotAbortedError('aborted while waiting for a slot'));
+    const id = ++this.seq;
+    return new Promise<SlotLease>((resolve, reject) => {
+      const waiter: Waiter = {
+        id,
+        seq: id,
+        priority: o.priority,
+        preemptible: o.preemptible,
+        ...(o.preempt ? { preempt: o.preempt } : {}),
+        grant: resolve,
+        fail: reject,
+      };
+      const q = this.queues.get(slot) ?? [];
+      q.push(waiter);
+      q.sort((a, b) => b.priority - a.priority || a.seq - b.seq);
+      this.queues.set(slot, q);
+      const onAbort = () => {
+        const list = this.queues.get(slot) ?? [];
+        const i = list.indexOf(waiter);
+        if (i >= 0) {
+          list.splice(i, 1);
+          reject(new SlotAbortedError('aborted while waiting for a slot'));
+        }
+      };
+      o.signal?.addEventListener('abort', onAbort, { once: true });
+      const holder = this.holders.get(slot);
+      if (holder?.preemptible && holder.priority < o.priority && holder.preempt) {
+        this.log.info('preempting background work on slot', { slot, priority: o.priority });
+        holder.preempt();
+      }
+      this.pump(slot);
+    });
+  }
+
+  private pump(slot: SlotId): void {
+    if (this.holders.has(slot)) return;
+    const q = this.queues.get(slot);
+    const next = q?.shift();
+    if (!next) return;
+    this.holders.set(slot, next);
+    let released = false;
+    next.grant({
+      slot,
+      release: () => {
+        if (released) return;
+        released = true;
+        if (this.holders.get(slot) === next) this.holders.delete(slot);
+        this.pump(slot);
+      },
+    });
+  }
+
+  /**
+   * Make `threadId`'s KV cache resident in the shared slot (save the previous resident, restore
+   * this thread's save if one exists). Failures only cost a cold prefill, so they are logged.
+   */
+  async prepareShared(slot: SlotId, threadId: number): Promise<void> {
+    if (slot !== SLOTS.side || this.resident === threadId) return;
+    const prev = this.resident;
+    if (prev !== null) {
+      try {
+        await this.chat.saveSlot(slot, `thread-${prev}`);
+        this.touch(prev);
+      } catch (err) {
+        this.log.warn('slot save failed', { slot, thread: prev, err: errorMessage(err) });
+      }
+    }
+    if (this.saved.includes(threadId)) {
+      try {
+        await this.chat.restoreSlot(slot, `thread-${threadId}`);
+        this.touch(threadId);
+      } catch (err) {
+        this.log.warn('slot restore failed', { slot, thread: threadId, err: errorMessage(err) });
+      }
+    }
+    this.resident = threadId;
+  }
+
+  private touch(threadId: number): void {
+    const i = this.saved.indexOf(threadId);
+    if (i >= 0) this.saved.splice(i, 1);
+    this.saved.push(threadId);
+    while (this.saved.length > this.maxSaved) this.saved.shift();
+  }
+
+  /** Forget a thread (hard reset): its saved cache must not be restored. */
+  forget(threadId: number): void {
+    const i = this.saved.indexOf(threadId);
+    if (i >= 0) this.saved.splice(i, 1);
+    if (this.resident === threadId) this.resident = null;
+  }
+}
