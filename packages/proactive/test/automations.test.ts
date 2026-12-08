@@ -312,6 +312,8 @@ describe('meeting prep', () => {
     expect(h.retriever.searches[0]).toContain('Sync with Ana with Ana');
     await settle();
     expect(h.notifier.sent).toHaveLength(1);
+    // The push opens the card on Home (the PWA serves Home at `/`).
+    expect(h.notifier.sent[0]!.link).toBe(`/?card=${encodeURIComponent(card.id)}`);
     expect((await h.p.meetingPrep.run()).prepared).toHaveLength(0);
     // Rescheduled → prepared again.
     list[0] = ev({ starts_at: T0 + 15 * MIN });

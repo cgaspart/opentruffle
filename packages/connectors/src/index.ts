@@ -4,6 +4,7 @@ import { archive } from './archive/index.js';
 import { arxiv } from './arxiv/index.js';
 import { caldavApp } from './caldav/index.js';
 import { discordApp } from './discord/index.js';
+import { feeds } from './feeds/index.js';
 import { files } from './files/index.js';
 import { github } from './github/index.js';
 import { googleApps } from './google/index.js';
@@ -39,6 +40,7 @@ export const builtinApps: BuiltinApp[] = [
   alphavantage,
   arxiv,
   archive,
+  feeds,
 ];
 
 /** The web_search / web_fetch ToolProvider (§3.1 `tools(deps)`; provider "connectors/web" in §4.2). */
@@ -52,6 +54,15 @@ export { ARXIV_BUNDLE_ID, arxiv } from './arxiv/index.js';
 export { caldavApp, createCaldavApp } from './caldav/index.js';
 export * as discord from './discord/index.js';
 export { DISCORD_APP_ID, discordApp } from './discord/index.js';
+export * as feedsConnector from './feeds/index.js';
+export {
+  FEEDS_BUNDLE_ID,
+  FEEDS_RECENT_TOOL,
+  type FeedItemRecord,
+  type FeedsRecentResult,
+  feeds,
+  parseFeed,
+} from './feeds/index.js';
 export { FILES_BUNDLE_ID, files } from './files/index.js';
 export { GITHUB_BUNDLE_ID, github } from './github/index.js';
 export { createGmailApp, createGoogleCalendarApp, gmailApp, googleApps, googleCalendarApp } from './google/index.js';

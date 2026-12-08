@@ -11,15 +11,17 @@ import {
   threadInfo,
   userTimeZone,
 } from './context.js';
+import type { FeedHeadline, FeedsSource } from './feeds.js';
 import { renderPrompt } from './prompts.js';
 import { DAY, endOfLocalDay, humanDay, isoLocalDay, localHHMM, MINUTE, startOfLocalDay, truncate } from './util.js';
 
 /**
  * Morning briefing (H11, §4.8 system automation, default 08:30 from `settings.briefing`): a run in
  * the hidden "Morning briefing" automation thread (trigger 'schedule') that gets today's
- * calendar, recent items needing attention and the user's profile, may use web_search/web_fetch
- * and app tools for news and feeds, and answers with the briefing. Its answer becomes a Home
- * text card for the day (`briefing:<date>`), expiring at local midnight.
+ * calendar, the last day's headlines from the user's RSS/Atom subscriptions (FeedsSource: the
+ * built-in feeds app), recent items needing attention and the user's profile, may use
+ * web_search/web_fetch and app tools for more news, and answers with the briefing. Its answer
+ * becomes a Home text card for the day (`briefing:<date>`), expiring at local midnight.
  */
 
 export const BRIEFING_WAIT_MS = 15 * MINUTE;
@@ -28,6 +30,8 @@ export const briefingCardKey = (day: string) => `briefing:${day}`;
 
 export interface BriefingReport {
   skipped?: string;
+  /** Feed headlines handed to the run. */
+  headlines?: number;
   card_id?: string;
   run_id?: string;
 }
@@ -37,7 +41,34 @@ export interface Briefing {
   job(payload: unknown, jctx: JobCtx): Promise<BriefingReport>;
 }
 
-export function createBriefing(ctx: ProactiveContext, cards: CardRepo, events: EventsSource): Briefing {
+/** How many feed headlines the briefing prompt carries. */
+export const BRIEFING_MAX_HEADLINES = 25;
+
+/** The `{{feeds}}` block of the briefing prompt. */
+export function headlineLines(
+  r: { headlines: FeedHeadline[]; sources: number; failures: string[] },
+  zone: string,
+): string {
+  if (r.sources === 0) return '(no feeds connected: use web_search for news)';
+  const lines = r.headlines
+    .slice(0, BRIEFING_MAX_HEADLINES)
+    .map(
+      (h) =>
+        `- [${h.feed}] ${h.title}${h.published !== undefined ? ` (${localHHMM(h.published, zone)})` : ''}${
+          h.url ? ` <${h.url}>` : ''
+        }${h.summary ? `: ${truncate(h.summary, 200)}` : ''}`,
+    );
+  if (!lines.length) lines.push('(nothing new in the last day)');
+  if (r.failures.length) lines.push(`(unreadable feeds: ${truncate(r.failures.join('; '), 300)})`);
+  return lines.join('\n');
+}
+
+export function createBriefing(
+  ctx: ProactiveContext,
+  cards: CardRepo,
+  events: EventsSource,
+  feeds: FeedsSource,
+): Briefing {
   const { agent, clock, db, settings } = ctx;
 
   const thread = (): number => {
@@ -78,6 +109,14 @@ export function createBriefing(ctx: ProactiveContext, cards: CardRepo, events: E
       if (existing && !o.force) return { skipped: 'already briefed today', card_id: existing.id };
 
       const today = await events.between(startOfLocalDay(now, zone), endOfLocalDay(now, zone));
+      let news: { headlines: FeedHeadline[]; sources: number; failures: string[] };
+      try {
+        news = await feeds.recent(now - DAY, o.signal ? { signal: o.signal } : {});
+      } catch (err) {
+        // Feeds are one input among several: a briefing without them beats none.
+        ctx.log.warn('briefing feeds failed', { err: String(err) });
+        news = { headlines: [], sources: 1, failures: [String(err)] };
+      }
       const eventLines = today.length
         ? today
             .map((e) => {
@@ -100,13 +139,14 @@ export function createBriefing(ctx: ProactiveContext, cards: CardRepo, events: E
         profile: profileText(ctx),
         events: eventLines,
         items: attentionItems(now - DAY),
+        feeds: headlineLines(news, zone),
       });
       const runId = await agent.startRun(thread(), 'schedule', [
         {
           role: 'context',
           kind: 'context_item',
           content: prompt,
-          data: { purpose: 'briefing', day },
+          data: { purpose: 'briefing', day, headlines: Math.min(news.headlines.length, BRIEFING_MAX_HEADLINES) },
           occurred_at: now,
         },
       ]);
@@ -137,7 +177,11 @@ export function createBriefing(ctx: ProactiveContext, cards: CardRepo, events: E
         },
         { urgency: 'normal' },
       );
-      return { card_id: card.id, run_id: runId };
+      return {
+        card_id: card.id,
+        run_id: runId,
+        headlines: Math.min(news.headlines.length, BRIEFING_MAX_HEADLINES),
+      };
     },
 
     async job(payload, jctx) {

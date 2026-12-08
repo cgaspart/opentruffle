@@ -50,6 +50,15 @@ export interface ActiveMeeting {
 
 export type MeetingPhase = 'idle' | 'starting' | 'recording' | 'paused' | 'ending';
 
+/**
+ * What a meeting is about, sent with `POST /meetings` (MeetingCreate): the meeting-prep card's
+ * "Join to take notes" passes the calendar event's title and id so the notes are tied to it.
+ */
+export interface MeetingStartMeta {
+  title?: string;
+  calendar_event_id?: string;
+}
+
 export class MeetingUnsupportedError extends Error {
   constructor() {
     super(
@@ -65,7 +74,10 @@ export interface MeetingDeps {
   /** Must start capture synchronously enough to keep the click's user activation (tab sharing). */
   acquire(mode: MeetingMode, onEnded: () => void): Promise<AudioSource>;
   record(source: AudioSource, onChunk: (b: Blob) => void): Promise<Recording>;
-  create(mode: MeetingMode): Promise<{ id: string; thread_id: number | null; started_at: number }>;
+  create(
+    mode: MeetingMode,
+    meta?: MeetingStartMeta,
+  ): Promise<{ id: string; thread_id: number | null; started_at: number }>;
   upload(id: string, seq: number, chunk: Blob): Promise<MeetingAudioAck>;
   end(id: string): Promise<void>;
   load(): ActiveMeeting | null;
@@ -83,7 +95,7 @@ export interface MeetingState {
   /** Live transcript from the box's `MeetingAudioAck.partial`s. */
   transcript: string;
   /** Create a meeting and start recording it. Call from the click handler (tab sharing). */
-  start(mode: MeetingMode): Promise<ActiveMeeting>;
+  start(mode: MeetingMode, meta?: MeetingStartMeta): Promise<ActiveMeeting>;
   /** Resume after Pause, or start a new recorder for a restored meeting. */
   record(): Promise<void>;
   pause(): void;
@@ -193,7 +205,7 @@ export function createMeetingStore(deps: MeetingDeps): UseBoundStore<StoreApi<Me
       phase: restored ? 'paused' : 'idle',
       transcript: '',
 
-      start: async (mode) => {
+      start: async (mode, meta) => {
         const s = get();
         if (s.meeting || s.phase !== 'idle') throw new Error('Meeting notes are already running. End them first.');
         if (!deps.supported()) throw new MeetingUnsupportedError();
@@ -209,7 +221,7 @@ export function createMeetingStore(deps: MeetingDeps): UseBoundStore<StoreApi<Me
         }
         let created: Awaited<ReturnType<MeetingDeps['create']>>;
         try {
-          created = await deps.create(mode);
+          created = await deps.create(mode, meta);
         } catch (e) {
           source.release();
           set({ phase: 'idle' });
@@ -372,8 +384,12 @@ const browserDeps: MeetingDeps = {
   acquire: (mode, onEnded) => (mode === 'online' ? acquireOnline(onEnded) : openMic({ deviceId: micDeviceId() })),
   record: (source, onChunk) =>
     startRecording({ source, onChunk, timeslice: MEETING_CHUNK_MS, mimeCandidates: MEETING_MIMES }),
-  create: async (mode) => {
-    const m = await api.call('POST /meetings', { body: { mode } });
+  create: async (mode, meta) => {
+    const title = meta?.title?.trim();
+    const eventId = meta?.calendar_event_id?.trim();
+    const m = await api.call('POST /meetings', {
+      body: { mode, ...(title ? { title } : {}), ...(eventId ? { calendar_event_id: eventId } : {}) },
+    });
     return { id: m.id, thread_id: m.thread_id, started_at: m.started_at };
   },
   upload: (id, seq, chunk) =>

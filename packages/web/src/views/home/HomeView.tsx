@@ -11,6 +11,8 @@ import { CardFocus } from './CardFocus';
 import { engageCard, useDismissCard, useHomeCards, useHomeLiveUpdates } from './data';
 import { useNow } from './hooks';
 import { CANVAS_MAX } from './layout';
+import { MeetingStartDialog } from './MeetingStartDialog';
+import { parseMeetingStart, withoutMeetingStart } from './meeting-link';
 import { removalPhrase, visibleCards } from './model';
 import './home.css';
 
@@ -77,8 +79,13 @@ export function HomeView() {
   const dismiss = useDismissCard();
   const navigate = useNavigate();
   const router = useRouter();
-  const search = useSearch({ strict: false }) as { card?: string };
+  const search = useSearch({ strict: false }) as Record<string, unknown> & { card?: string };
   const focusId = search.card ?? null;
+  const meetingStart = useMemo(() => parseMeetingStart(search), [search]);
+  const closeMeetingStart = useCallback(
+    () => void navigate({ to: '/', search: withoutMeetingStart(search), replace: true }),
+    [navigate, search],
+  );
   const now = useNow(60_000);
   const cards = useMemo(() => visibleCards(q.data ?? [], now), [q.data, now]);
 
@@ -180,6 +187,7 @@ export function HomeView() {
           />
         ) : null}
       </AnimatePresence>
+      <MeetingStartDialog request={meetingStart} onClose={closeMeetingStart} />
     </main>
   );
 }
