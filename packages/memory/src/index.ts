@@ -18,7 +18,7 @@ import {
   type ToolProvider,
 } from '@opentruffle/shared';
 import type { Hono } from 'hono';
-import { type Captioner, createCaptioner } from './captions.js';
+import { type Captioner, createCaptioner, type VideoCaptionDeps } from './captions.js';
 import type { MemoryContext } from './context.js';
 import { createEntities, type Entities } from './entities.js';
 import { createMemoryHttp } from './http.js';
@@ -32,6 +32,7 @@ import { createRerankEngine } from './rerank.js';
 import { createRetrieval, type Retrieval } from './retrieve.js';
 import { createSweeper, type Sweeper } from './sweeper.js';
 import { memoryToolProvider } from './tools.js';
+import { ffmpegVideoAnalyzer } from './video.js';
 import { createWeeklyReview, type WeeklyReview } from './weekly-review.js';
 import { createWriter, type Writer } from './writer.js';
 import { createMemoryWrites } from './writes.js';
@@ -56,6 +57,7 @@ export * from './sweeper.js';
 export * from './temporal.js';
 export * from './tools.js';
 export * from './trust.js';
+export * from './video.js';
 export * from './weekly-review.js';
 export * from './writer.js';
 export * from './writes.js';
@@ -93,6 +95,11 @@ export interface MemoryOptions {
   autoRerank?: boolean;
   /** Blob reader for image captions (default: the content-addressed blob store under data_dir). */
   readBlob?: (sha256: string) => Promise<Buffer>;
+  /**
+   * Video captions: keyframes (default analyser: ffmpeg/ffprobe on PATH; `analyzer: null` turns
+   * video captions off), speech-to-text for the audio track and the poster writer (both lazy).
+   */
+  video?: VideoCaptionDeps;
 }
 
 export type MemoryModuleDeps = MemoryDeps & MemoryOptions;
@@ -153,7 +160,10 @@ function buildModule(deps: MemoryModuleDeps): MemoryModuleFull {
     entities,
     selfSchedule: deps.scheduleWeeklyReview === true,
   });
-  const captioner = createCaptioner(ctx, indexer, deps.readBlob);
+  const captioner = createCaptioner(ctx, indexer, deps.readBlob, {
+    ...deps.video,
+    analyzer: deps.video?.analyzer === undefined ? ffmpegVideoAnalyzer() : deps.video.analyzer,
+  });
   const toolProvider = memoryToolProvider({ repo, insights, retrieval, writer });
   entities.ensureAliases();
   const writes = createMemoryWrites(ctx, writer, entities);

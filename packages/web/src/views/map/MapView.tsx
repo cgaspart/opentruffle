@@ -1,5 +1,5 @@
 import type { MapItem, MapView as MapViewName } from '@opentruffle/shared';
-import { ArrowClockwise, MagnifyingGlass } from '@phosphor-icons/react';
+import { ArrowClockwise, MagnifyingGlass, Plus } from '@phosphor-icons/react';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { AnimatePresence } from 'motion/react';
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -12,6 +12,8 @@ import { AnswerSheet } from './AnswerSheet';
 import { Breadcrumb } from './Breadcrumb';
 import { ClusterLabels } from './ClusterLabels';
 import { Constellation } from './Constellation';
+import { CreatePanel } from './CreatePanel';
+import { moodboardAsItem, moodboardIdOf, useMoodboard } from './create';
 import { useClusterItems, useMapIndex, useMapItems, useMapLiveUpdates, useRecency } from './data';
 import { type DisplayState, subtreeIds } from './graph';
 import { ItemPeek } from './ItemPeek';
@@ -19,7 +21,7 @@ import { MapAskBar } from './MapAskBar';
 import { clusterPath, isLeaf, type MapIndex } from './model';
 import { SearchPanel } from './SearchPanel';
 import { SigmaCanvas } from './SigmaCanvas';
-import { type MapSearch, mapSearchFor } from './search';
+import { type MapIntent, type MapSearch, mapIntent, mapSearchFor } from './search';
 import type { Insets } from './sigma-camera';
 import { activeHighlight, useMapUi } from './store';
 import { TimeToggle } from './TimeToggle';
@@ -159,6 +161,31 @@ export function MapView() {
     [navigate, view],
   );
 
+  // One-shot intents from links (`q`, `project`, `item`): applied once, then dropped from the URL
+  // so Back and a reload don't replay them.
+  const intentKey = useMemo(() => {
+    const i = mapIntent(search);
+    return i ? JSON.stringify(i) : null;
+  }, [search]);
+  const appliedIntent = useRef<string | null>(null);
+  useEffect(() => {
+    if (!intentKey) {
+      appliedIntent.current = null;
+      return;
+    }
+    if (appliedIntent.current === intentKey) return;
+    appliedIntent.current = intentKey;
+    const intent = JSON.parse(intentKey) as MapIntent;
+    const s = useMapUi.getState();
+    if (intent.kind === 'project') s.openCreate('project', { name: intent.name, query: intent.query });
+    else if (intent.kind === 'item') s.openPeek(intent.id);
+    else {
+      s.setSearchOpen(true);
+      s.setSearchQuery(intent.query);
+    }
+    void navigate({ to: '/map', search: mapSearchFor(view, search.c ?? null), replace: true });
+  }, [intentKey, navigate, view, search.c]);
+
   const { ask, dismiss, busy } = useMapAsk({
     view,
     onFocus: (id) => {
@@ -184,9 +211,11 @@ export function MapView() {
   const askHighlight = useMapUi((s) => s.askHighlight);
   const searchOpen = useMapUi((s) => s.searchOpen);
   const searchHighlight = useMapUi((s) => s.searchHighlight);
+  const create = useMapUi((s) => s.create);
+  const projectHighlight = useMapUi((s) => s.projectHighlight);
   const highlight = useMemo(
-    () => activeHighlight({ askHighlight, searchHighlight, searchOpen }),
-    [askHighlight, searchHighlight, searchOpen],
+    () => activeHighlight({ askHighlight, searchHighlight, searchOpen, projectHighlight }),
+    [askHighlight, searchHighlight, searchOpen, projectHighlight],
   );
 
   // The constellation: a focused leaf cluster's items as cards.
@@ -204,7 +233,13 @@ export function MapView() {
 
   // Peek details: known from a card or search result, otherwise fetched.
   const peekFetch = useMapItems(peek && !peek.item ? [peek.id] : []);
-  const peekItem = peek ? (peek.item ?? peekFetch.data?.find((i) => i.id === peek.id) ?? null) : null;
+  // A new mood board peeks from its own record until the next redraw puts it on the map.
+  const peekBoard = useMoodboard(peek && !peek.item ? moodboardIdOf(peek.id) : null);
+  const peekItem = peek
+    ? (peek.item ??
+      peekFetch.data?.find((i) => i.id === peek.id) ??
+      (peekBoard.data ? moodboardAsItem(peekBoard.data) : null))
+    : null;
 
   const display = useMemo<DisplayState>(
     () => ({
@@ -260,6 +295,7 @@ export function MapView() {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if (s.searchOpen) s.setSearchOpen(false);
+      else if (s.create) s.closeCreate();
       else if (s.peek) s.closePeek();
       else if (s.answer) dismiss();
       else if (!typing && focusId) {
@@ -360,6 +396,19 @@ export function MapView() {
             >
               <MagnifyingGlass size={18} weight="bold" />
             </IconButton>
+            <IconButton
+              label="Start a project or mood board"
+              tone="glass"
+              onClick={() => {
+                const s = useMapUi.getState();
+                if (s.create) s.closeCreate();
+                else s.openCreate('project', { query: s.searchQuery });
+              }}
+              pressed={!!create}
+              data-testid="map-create-open"
+            >
+              <Plus size={18} weight="bold" />
+            </IconButton>
           </div>
         </div>
 
@@ -369,11 +418,18 @@ export function MapView() {
         >
           <AnimatePresence>
             {searchOpen ? <SearchPanel key="search" view={view} onPick={onPick} /> : null}
-            {peek && !searchOpen ? (
+            {create && !searchOpen ? (
+              <CreatePanel
+                key="create"
+                state={create}
+                onShowBoard={(board) => useMapUi.getState().openPeek(board.item_id)}
+              />
+            ) : null}
+            {peek && !searchOpen && !create ? (
               <ItemPeek
                 key={`peek:${peek.id}`}
                 item={peekItem}
-                loading={peekFetch.isLoading}
+                loading={peekFetch.isLoading || peekBoard.isLoading}
                 error={peekFetch.isError ? errorMessage(peekFetch.error) : null}
                 onClose={() => useMapUi.getState().closePeek()}
                 onAsk={(item) => useMapUi.getState().draftAsk(`What do you know about “${item.title}”?`)}

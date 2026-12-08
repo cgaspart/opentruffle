@@ -1,6 +1,7 @@
 /**
  * Map tools (§4.2): `map_query(q)` (read-only: highlights and the focus cluster, as text with item
- * ids) and `project_create(name, query)` (M8: gathers items, asks for confirmation, files them).
+ * ids), `project_create(name, query)` (M8: gathers items, asks for confirmation, files them) and
+ * `moodboard_create(query?, title?, project?, attachment_ids?)` (M8: a mood board from saved images).
  */
 import {
   BUILTIN_TOOL_ARGS,
@@ -13,6 +14,7 @@ import {
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { errorMessage, truncate } from './context.js';
+import type { Moodboards } from './moodboards.js';
 import type { Projects } from './projects.js';
 import { describeItem, type QueryEngine } from './query.js';
 import type { Repo } from './repo.js';
@@ -21,7 +23,36 @@ export interface MapToolDeps {
   query: QueryEngine;
   projects: Projects;
   repo: Repo;
+  moodboards: Moodboards;
 }
+
+/**
+ * `moodboard_create` arguments. The shared stable toolset (BUILTIN_TOOL_ARGS) has no mood board
+ * tool, so the schema lives here.
+ */
+export const MoodboardCreateArgs = z
+  .object({
+    query: z
+      .string()
+      .max(500)
+      .optional()
+      .describe('What the board is about, in the user’s words (e.g. "autumn shoot, warm film tones").'),
+    title: z.string().max(120).optional().describe('Board title; defaults to "<subject> mood board".'),
+    project: z
+      .string()
+      .max(200)
+      .optional()
+      .describe('A project name or entity id: its filed images join the board, which becomes its board.'),
+    attachment_ids: z
+      .array(z.string().regex(/^[a-f0-9]{64}$/))
+      .max(48)
+      .optional()
+      .describe('Exact saved images (attachment ids) to put on the board.'),
+    layout: z.enum(['grid', 'collage']).optional(),
+  })
+  .refine((a) => !!a.query?.trim() || !!a.project?.trim() || (a.attachment_ids?.length ?? 0) > 0, {
+    message: 'give a query, a project or attachment_ids',
+  });
 
 const schema = (s: z.ZodType) => z.toJSONSchema(s, { io: 'input' }) as Record<string, unknown>;
 
@@ -168,7 +199,43 @@ export function mapTools(d: MapToolDeps): Tool[] {
     },
   };
 
-  return [mapQuery, projectCreate];
+  const moodboardCreate: Tool = {
+    name: 'moodboard_create',
+    description:
+      "Build a mood board from the user's saved images (uploads, screenshots, pictures saved from apps): " +
+      'gathers the images that fit a description (or a project, or exact attachment ids), saves the board ' +
+      'on the Map and shows it as a card on Home. Asking again with the same title or project refreshes it.',
+    inputSchema: schema(MoodboardCreateArgs),
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    async execute(args, ctx) {
+      const p = parse(MoodboardCreateArgs, args);
+      if (!p.ok) return p.res;
+      ctx.progress(p.data.project ? `Collecting images for ${p.data.project}` : 'Collecting saved images');
+      try {
+        const r = await d.moodboards.build({
+          ...(p.data.query ? { query: p.data.query } : {}),
+          ...(p.data.title ? { title: p.data.title } : {}),
+          ...(p.data.project ? { project: p.data.project } : {}),
+          ...(p.data.attachment_ids ? { attachment_ids: p.data.attachment_ids } : {}),
+          ...(p.data.layout ? { layout: p.data.layout } : {}),
+        });
+        if (!r.ok) {
+          return { content: r.message, data: { moodboard: null, reason: r.reason, attachment_ids: r.attachment_ids } };
+        }
+        const b = r.board;
+        return {
+          content:
+            `${r.created ? 'Made' : 'Updated'} the mood board "${b.title}" [moodboard:${b.id}] with ` +
+            `${b.attachment_ids.length} saved images${b.card_id ? '; it is on Home' : ''} and on the Map.`,
+          data: { moodboard: b, card_id: b.card_id },
+        };
+      } catch (err) {
+        return { content: `moodboard_create failed: ${errorMessage(err)}`, isError: true };
+      }
+    },
+  };
+
+  return [mapQuery, projectCreate, moodboardCreate];
 }
 
 export function mapToolProvider(d: MapToolDeps): ToolProvider {
