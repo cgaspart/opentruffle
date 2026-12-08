@@ -1,6 +1,7 @@
 import {
   AGENT_LIMITS,
   type Approval,
+  type ApprovalDraft,
   type BusEvent,
   type CallToolCtx,
   type CallToolResult,
@@ -9,6 +10,7 @@ import {
   type ChatRequest,
   type Citation,
   type Clock,
+  CORE_ENGINE_DEFAULTS,
   type DreamApi,
   type EventBus,
   JOB_TYPES,
@@ -38,6 +40,7 @@ import {
   TERMINAL_RUN_STATUSES,
   THREAD_IDS,
   type Thread,
+  type Tool,
   type ToolCtx,
   type ToolResult,
   type ToolSpec,
@@ -46,6 +49,7 @@ import type { ApprovalStore } from './approvals.js';
 import type { Compactor } from './compaction.js';
 import type { ContextAssembler, Prefix } from './context.js';
 import { type DynamicTools, ToolCallError } from './dynamic-tools.js';
+import type { LinkUnfurler } from './link-previews.js';
 import type { NodeInsert, NodeStore } from './nodes.js';
 import { ACTIVE_RUN_STATUSES, type RunStore } from './runs.js';
 import { validateArgs } from './runtime/pi.js';
@@ -62,12 +66,36 @@ import type { ThreadStore } from './threads.js';
 import type { AgentGate } from './tools/gate.js';
 import { audit } from './tools/gate.js';
 import type { Registry } from './tools/registry.js';
-import { AgentError, type AgentLimitValues, errorMessage, estimateTokens, isFenceLost, truncate } from './util.js';
+import {
+  AgentError,
+  type AgentLimitValues,
+  errorMessage,
+  estimateTokens,
+  isFenceLost,
+  truncate,
+  words,
+} from './util.js';
 
 export type RunLimits = Pick<
   AgentLimitValues,
   'maxSteps' | 'wallClockMs' | 'reflectDebounceMs' | 'recallBudgetTokens' | 'bulletinDigestMax'
->;
+> & {
+  /**
+   * Largest request (estimated tokens) sent to the engine: the slot's context minus room for
+   * the answer. A thread above it is compacted before its run starts; a step above it fails
+   * with a clear error instead of an engine rejection.
+   */
+  contextLimitTokens: number;
+  /** How long a fence-lost retry waits for the engine to become healthy before trying anyway. */
+  engineWaitMs: number;
+};
+
+/** Tokens kept free in a slot for the answer (and the estimate's error) above the prompt. */
+export const ANSWER_RESERVE_TOKENS = 8192;
+/** Default request limit: one core slot's context (§2.4) minus the answer reserve. */
+export const DEFAULT_CONTEXT_LIMIT_TOKENS = CORE_ENGINE_DEFAULTS.ctxPerSlot - ANSWER_RESERVE_TOKENS;
+/** Job priority of `agent.compact`. */
+export const COMPACTION_JOB_PRIORITY = 40;
 
 export interface RunManagerDeps {
   db: SqlDb;
@@ -92,6 +120,8 @@ export interface RunManagerDeps {
   retriever?: Retriever;
   notifier?: Notifier;
   dream?: () => Pick<DreamApi, 'status' | 'wake' | 'noteActivity'>;
+  /** Link previews for stored messages (C6, C14). */
+  unfurler?: LinkUnfurler;
   newId: () => string;
   limits?: Partial<RunLimits>;
   /** How often a run waiting for Dream checks whether training finished. */
@@ -105,6 +135,8 @@ interface Exec {
   threadId: number;
   controller: AbortController;
   reason?: AbortReason;
+  /** Parked, but every approval was decided before it parked: resume right after this execution. */
+  resume?: boolean;
 }
 
 interface StepState {
@@ -170,6 +202,90 @@ export function actionLabel(name: string, args: unknown): string {
 const describeArgs = (args: unknown): string => truncate(JSON.stringify(args ?? {}), 400, '…');
 
 /**
+ * `promise`, or a rejection as soon as `signal` aborts. Interrupt, the wall clock and preemption
+ * only abort the signal; a tool that ignores it (a stuck MCP call, I/O without a signal) must not
+ * keep the run, its slot lease and the thread busy forever. The tool may keep running in the
+ * background; its late result is dropped.
+ */
+export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  const reason = () => {
+    const r: unknown = signal.reason;
+    return new Error(`Tool aborted: ${r instanceof Error ? r.message : String(r ?? 'aborted')}`);
+  };
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(reason());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(reason());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
+/** A recalled item's source, kept on the recall context node (`data.sources`). */
+export interface RecallSource {
+  owner_type: string;
+  owner_id: string;
+  text: string;
+  citation: Citation;
+}
+
+const STOP = new Set(
+  'the and for are but not you your with that this have from they will would there their what when where which who about into than then them were been being also just over only some such very more most other does did'.split(
+    ' ',
+  ),
+);
+const contentWords = (s: string): Set<string> => new Set(words(s).filter((w) => w.length > 3 && !STOP.has(w)));
+
+/**
+ * The recalled sources an answer actually used (§4.4 item 8 → C6 citations): those it cites by
+ * anchor (`[m:<id>]`, `[n:<id>]`, …), else those whose distinctive words it
+ * repeats (at least 3 of them and 40% of the source's, or every word of a short source).
+ */
+export function usedRecallCitations(sources: readonly RecallSource[], answer: string): Citation[] {
+  if (sources.length === 0 || !answer.trim()) return [];
+  const cited = sources.filter((s) => {
+    const id = s.owner_id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\[[a-z_]{1,16}:${id}\\]`, 'i').test(answer);
+  });
+  if (cited.length > 0) return cited.map((s) => s.citation);
+  const said = contentWords(answer);
+  return sources
+    .filter((s) => {
+      const w = contentWords(s.text);
+      if (w.size === 0) return false;
+      let hit = 0;
+      for (const x of w) if (said.has(x)) hit++;
+      return w.size <= 3 ? hit === w.size : hit >= 3 && hit / w.size >= 0.4;
+    })
+    .map((s) => s.citation);
+}
+
+/** Execute a tool: thrown errors and aborts become error results the model (or caller) sees. */
+async function runTool(tool: Tool, args: unknown, ctx: ToolCtx): Promise<ToolResult> {
+  try {
+    return await untilAborted(
+      Promise.resolve().then(() => tool.execute(args, ctx)),
+      ctx.signal,
+    );
+  } catch (err) {
+    const msg = errorMessage(err);
+    return { content: msg.startsWith('Tool aborted') ? msg : `Tool failed: ${msg}`, isError: true };
+  }
+}
+
+/**
  * Run lifecycle (§4.1): one active run per thread, slot leases, the tool loop behind
  * AgentRuntime, steering and queueing, approvals parking and resume, interrupt, the wall clock,
  * fence-lost retry and the after-run work (reflect, compaction, read markers, titles).
@@ -194,6 +310,8 @@ export class RunManager {
       reflectDebounceMs: d.limits?.reflectDebounceMs ?? AGENT_LIMITS.reflectDebounceMs,
       recallBudgetTokens: d.limits?.recallBudgetTokens ?? AGENT_LIMITS.recallBudgetTokens,
       bulletinDigestMax: d.limits?.bulletinDigestMax ?? AGENT_LIMITS.bulletinDigestMax,
+      contextLimitTokens: d.limits?.contextLimitTokens ?? DEFAULT_CONTEXT_LIMIT_TOKENS,
+      engineWaitMs: d.limits?.engineWaitMs ?? 5 * 60_000,
     };
   }
 
@@ -299,6 +417,7 @@ export class RunManager {
     };
     if (busy) {
       const node = this.d.nodes.insert(threadId, { ...base, status: 'pending' });
+      this.d.unfurler?.unfurl(node);
       if (msg.mode === 'steer') {
         return { nodeId: node.id, runId: exec?.runId ?? parked!.id };
       }
@@ -308,6 +427,7 @@ export class RunManager {
     }
     const node = this.d.nodes.insert(threadId, base);
     this.index(node);
+    this.d.unfurler?.unfurl(node);
     const run = this.queuedRun(threadId, 'user');
     this.d.threads.emitUpdated(threadId);
     this.kick(threadId);
@@ -333,6 +453,7 @@ export class RunManager {
       ins.status === undefined && (ins.role === 'user' || ins.role === 'context') && this.isBusy(threadId);
     const node = this.d.nodes.insert(threadId, deferred ? { ...ins, status: 'pending' } : ins);
     if (!deferred && node.role === 'user' && node.kind === 'message') this.index(node);
+    this.d.unfurler?.unfurl(node);
     return node.id;
   }
 
@@ -494,6 +615,11 @@ export class RunManager {
       });
       if (retry) this.d.log.info('retrying fence-lost run', { run: run.id, retry: retry.id });
     }
+    // Parked runs whose approvals were all decided (the decision raced the park, or the process
+    // stopped before resuming): resume them, or they would wait forever.
+    for (const run of this.d.runs.byStatus(['interaction_required'])) {
+      if (this.d.approvals.forRun(run.id, 'pending').length === 0) void this.execute(run.id, true);
+    }
     const threads = new Set(this.d.runs.byStatus(['queued']).map((r) => r.thread_id));
     for (const t of threads) this.kick(t);
   }
@@ -531,12 +657,17 @@ export class RunManager {
         this.waitForDream(run0, training.backBy);
         return;
       }
+      // A fence-lost retry: the engine restarts (crash, model reload) far slower than the
+      // client's own retries, so wait until it is healthy instead of failing the only retry.
+      if (!resume && this.d.runs.retryOf(runId)) await this.waitForEngine(exec.controller.signal);
+      if (!resume) await this.compactBeforeRun(thread, run0.trigger, exec.controller.signal);
       const slot = slotForThread(thread);
       lease = await this.d.slots.acquire(slot, {
         priority: TRIGGER_PRIORITY[run0.trigger],
         preemptible: PREEMPTIBLE_TRIGGERS.includes(run0.trigger),
         signal: exec.controller.signal,
         preempt: () => this.abortExec(exec, 'preempt'),
+        owner: runId,
       });
       await this.d.slots.prepareShared(slot, threadId);
       await this.restoreAfterCompaction(thread, slot);
@@ -595,11 +726,13 @@ export class RunManager {
         () => this.abortExec(exec, 'timeout'),
         Math.max(0, this.limits.wallClockMs - used),
       );
-      if (resume) await this.resolveParked(state);
+      const reparked = resume ? (await this.resolveParked(state)) === 'parked' : false;
       const remaining = this.limits.maxSteps - state.nextStep;
       let outcome: RuntimeOutcome;
       if (exec.controller.signal.aborted) {
         outcome = { kind: 'aborted', steps: 0 };
+      } else if (reparked) {
+        outcome = { kind: 'parked', steps: 0 };
       } else if (remaining <= 0) {
         outcome = { kind: 'max_steps', steps: 0 };
       } else {
@@ -614,6 +747,7 @@ export class RunManager {
           beforeToolCall: (call) => this.beforeToolCall(state, call),
           onToolStart: (call) => this.onToolStart(state, call),
           onToolProgress: (call, msg) => this.onToolProgress(state, call, msg),
+          onToolDeferred: (call) => this.onToolDeferred(state, call),
           onToolEnd: (call, result, o) => this.onToolEnd(state, call, result, o),
           pollSteering: async () => this.deliverPending(threadId, 'steer') > 0,
           pollFollowUp: async () => this.deliverPending(threadId, 'steer') > 0,
@@ -627,8 +761,84 @@ export class RunManager {
       lease?.release();
       if (this.executing.get(threadId) === exec) this.executing.delete(threadId);
       for (const fn of [...this.idle]) fn();
-      if (!held) this.kick(threadId);
+      if (exec.resume && !this.stopped) void this.execute(runId, true);
+      else if (!held) this.kick(threadId);
     }
+  }
+
+  /**
+   * Wait (bounded) until the engine reports healthy. Returns at once when it already is; gives
+   * up after `engineWaitMs` and lets the request fail normally. Aborts with the run.
+   */
+  private async waitForEngine(signal: AbortSignal): Promise<void> {
+    const deadline = this.d.clock.now() + this.limits.engineWaitMs;
+    let delay = 1000;
+    for (;;) {
+      let status: string;
+      try {
+        status = (await this.d.chat.health()).status;
+      } catch (err) {
+        status = `unreachable (${errorMessage(err)})`;
+      }
+      if (status === 'ok') return;
+      if (signal.aborted) throw signal.reason ?? new Error('the run was aborted');
+      if (this.d.clock.now() >= deadline) {
+        this.d.log.warn('engine still not healthy; retrying the run anyway', { status });
+        return;
+      }
+      this.d.log.info('waiting for the engine before retrying a fence-lost run', { status });
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          cancel();
+          reject(signal.reason ?? new Error('the run was aborted'));
+        };
+        const cancel = this.d.clock.setTimeout(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, delay);
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      delay = Math.min(delay * 2, 10_000);
+    }
+  }
+
+  /**
+   * §4.5 before a run: a thread above the request limit (tool results added between runs,
+   * Bulletin ingest, a long previous run) is compacted now, at this run's priority, or every
+   * request would be rejected; a thread only above the trigger gets the background job.
+   */
+  private async compactBeforeRun(thread: Thread, trigger: RunTrigger, signal: AbortSignal): Promise<void> {
+    let tokens: number;
+    try {
+      tokens = this.d.assembler.activeTokens(thread);
+    } catch (err) {
+      this.d.log.warn('context size check failed', { thread: thread.id, err: errorMessage(err) });
+      return;
+    }
+    if (tokens <= this.d.compactor.triggerTokens) return;
+    if (tokens <= this.limits.contextLimitTokens) {
+      this.enqueueCompaction(thread.id);
+      return;
+    }
+    this.d.log.info('context over the request limit; compacting before the run', {
+      thread: thread.id,
+      tokens,
+      limit: this.limits.contextLimitTokens,
+    });
+    try {
+      await this.d.compactor.compactWhileNeeded(thread.id, signal, { priority: TRIGGER_PRIORITY[trigger] });
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.d.log.warn('compaction before the run failed', { thread: thread.id, err: errorMessage(err) });
+    }
+  }
+
+  private enqueueCompaction(threadId: number): void {
+    this.d.jobs.enqueue(
+      JOB_TYPES.compaction,
+      { thread_id: threadId },
+      { dedupeKey: `${JOB_TYPES.compaction}:${threadId}`, priority: COMPACTION_JOB_PRIORITY },
+    );
   }
 
   /** An exception outside the runtime (slot wait aborted, store failure). */
@@ -720,12 +930,23 @@ export class RunManager {
         const pack = await this.d.memory.recallFor(thread.id, u.content, this.limits.recallBudgetTokens);
         if (pack.text.trim()) {
           memoryIds = pack.memory_ids;
+          // Sources of the recalled items, for the answer's citations (C6 "Sources" chip).
+          const sources = [...pack.memories, ...pack.history].map((it) => ({
+            owner_type: it.owner.type,
+            owner_id: it.owner.id,
+            text: truncate(it.text.replace(/\s+/g, ' ').trim(), 400, '…'),
+            citation: it.citation,
+          }));
           ids.push(
             this.d.nodes.insert(thread.id, {
               role: 'context',
               kind: 'context_item',
               content: pack.text,
-              data: { purpose: 'recall', memory_ids: pack.memory_ids },
+              data: {
+                purpose: 'recall',
+                memory_ids: pack.memory_ids,
+                ...(sources.length ? { sources: sources as unknown as JsonObject[] } : {}),
+              },
               reply_to: u.id,
               run_id: run.id,
               tokens: pack.tokens,
@@ -852,6 +1073,15 @@ export class RunManager {
       adapterId: st.adapterId,
       ...(st.reasoning ? { reasoning: st.reasoning } : {}),
     });
+    if (plan.tokens > this.limits.contextLimitTokens) {
+      // The engine would reject it; fail with a clear message instead. The terminal-status hook
+      // queues compaction, and the next run compacts before it starts.
+      st.nextStep--;
+      throw new AgentError(
+        'invalid',
+        `the conversation is too long for the model (about ${plan.tokens} tokens, limit ${this.limits.contextLimitTokens}); it is being compacted, send the message again in a moment`,
+      );
+    }
     this.d.runs.insertStep(st.run.id, step, plan.manifest);
     st.cur = { step, calls: new Map(), ids: [] };
     return { step, request: plan.request, slot: st.slot };
@@ -1008,6 +1238,8 @@ export class RunManager {
         call.args,
         this.d.threads.state(st.thread.id).inlined_tools,
       );
+      // §4.2: app_call validates against the indexed schema before the permission gate.
+      resolved = this.d.dynamic.validated(resolved);
     } catch (err) {
       if (err instanceof ToolCallError) return { kind: 'block', reason: err.message };
       throw err;
@@ -1032,7 +1264,19 @@ export class RunManager {
       return { kind: 'allow' };
     }
     if (decision === 'deny') return { kind: 'block', reason: g.rule.reason };
-    const approval = this.d.approvals.create(this.d.newId(), decision.approve, {
+    this.createRunApproval(st, call.id, resolved, decision.approve, st.actions.get(call.id));
+    return { kind: 'park' };
+  }
+
+  /** An approval for a call of a run (row, approval node, event, notification). */
+  private createRunApproval(
+    st: RunState,
+    callId: string,
+    resolved: ResolvedToolCall,
+    draft: ApprovalDraft,
+    actionId: number | undefined,
+  ): Approval {
+    const approval = this.d.approvals.create(this.d.newId(), draft, {
       runId: st.run.id,
       threadId: st.thread.id,
     });
@@ -1040,16 +1284,23 @@ export class RunManager {
       role: 'event',
       kind: 'approval',
       content: `${resolved.name}(${describeArgs(resolved.args)}) — ${approval.reason ?? 'needs approval'}`,
-      data: { approval_id: approval.id, tool_call_id: call.id, tool: resolved.name, state: 'pending' },
+      data: { approval_id: approval.id, tool_call_id: callId, tool: resolved.name, state: 'pending' },
       run_id: st.run.id,
       pending_user_response: true,
     });
     const linked = this.d.approvals.setNode(approval.id, node.id);
     this.d.approvals.emitCreated(linked);
-    const action = st.actions.get(call.id);
-    if (action !== undefined) this.d.nodes.patchData(action, { progress: 'Waiting for your approval' });
+    if (actionId !== undefined) this.d.nodes.patchData(actionId, { progress: 'Waiting for your approval' });
     this.notifyApproval(linked, resolved.name, node.id);
-    return { kind: 'park' };
+    return linked;
+  }
+
+  /** A later call of a batch with a parked call: it waits (in order) for that decision. */
+  private onToolDeferred(st: RunState, call: RuntimeToolCall): void {
+    const action = st.actions.get(call.id);
+    if (action !== undefined) this.d.nodes.patchData(action, { progress: 'Waiting for an earlier approval' });
+    const callNode = st.callNodes.get(call.id);
+    if (callNode !== undefined) this.d.nodes.patchData(callNode, { deferred: true }, null);
   }
 
   private notifyApproval(a: Approval, tool: string, nodeId: number | null): void {
@@ -1059,12 +1310,23 @@ export class RunManager {
         title: 'Approval needed',
         body: `${tool}: ${a.reason ?? 'the assistant wants to run this action'}`,
         urgency: 'high',
-        ...(a.thread_id !== null
-          ? { link: `/convo?thread=${a.thread_id}${nodeId !== null ? `&node=${nodeId}` : ''}` }
-          : {}),
+        link: this.approvalLink(a, nodeId),
         tag: `approval:${a.id}`,
       })
       .catch((err: unknown) => this.d.log.warn('approval notification failed', { err: errorMessage(err) }));
+  }
+
+  /**
+   * Where an approval notification opens. Convo threads link to the approval node; approvals of
+   * hidden threads (Bulletin, System, automations) cannot be opened in Convo, so they link to
+   * their card on Home, or to Home where approval cards live.
+   */
+  private approvalLink(a: Approval, nodeId: number | null): string {
+    const thread = a.thread_id !== null ? this.d.threads.get(a.thread_id) : undefined;
+    const visible = thread !== undefined && !thread.hidden && thread.kind !== 'bulletin' && thread.kind !== 'system';
+    if (visible) return `/convo?thread=${thread.id}${nodeId !== null ? `&node=${nodeId}` : ''}`;
+    if (a.card_id) return `/home?card=${encodeURIComponent(a.card_id)}`;
+    return '/home';
   }
 
   private onToolStart(st: RunState, call: RuntimeToolCall): void {
@@ -1104,11 +1366,7 @@ export class RunManager {
       signal,
       progress,
     };
-    try {
-      return await resolved.tool.execute(resolved.args, ctx);
-    } catch (err) {
-      return { content: `Tool failed: ${errorMessage(err)}`, isError: true };
-    }
+    return runTool(resolved.tool, resolved.args, ctx);
   }
 
   private writeResult(
@@ -1160,27 +1418,32 @@ export class RunManager {
     if (result.citations?.length) st.citations.push(...result.citations);
   }
 
-  /** Execute or reject the calls a parked run was waiting on (resume after the decision). */
-  private async resolveParked(st: RunState): Promise<void> {
+  /**
+   * Resume after the decisions: settle the run's open calls in call order. Approved calls run,
+   * rejected or expired ones get their result, and calls deferred behind them go through the
+   * gate now (allow → run, deny → blocked, approve → park again and stop). Once a call was
+   * rejected or expired, the calls deferred behind it are not executed: they may depend on it.
+   */
+  private async resolveParked(st: RunState): Promise<'done' | 'parked'> {
     const inlined = this.d.threads.state(st.thread.id).inlined_tools;
+    const byCall = new Map<string, Approval>();
     for (const a of this.d.approvals.forRun(st.run.id)) {
-      if (a.state === 'pending' || a.node_id === null) continue;
-      const approvalNode = this.d.nodes.get(a.node_id);
-      const callId = approvalNode?.data?.tool_call_id;
+      if (a.node_id === null) continue;
+      const callId = this.d.nodes.get(a.node_id)?.data?.tool_call_id;
+      if (typeof callId === 'string') byCall.set(callId, a);
+    }
+    const open = this.d.nodes.query(
+      `SELECT c.* FROM nodes c WHERE c.run_id = ? AND c.kind = 'tool_call' AND c.status = 'ok'
+         AND NOT EXISTS (SELECT 1 FROM nodes r WHERE r.run_id = c.run_id AND r.kind = 'tool_result'
+           AND json_extract(r.data, '$.tool_call_id') = json_extract(c.data, '$.tool_call_id'))
+       ORDER BY c.id`,
+      st.run.id,
+    );
+    let cancelled: string | null = null;
+    for (const callNode of open) {
+      const callId = callNode.data?.tool_call_id;
       if (typeof callId !== 'string') continue;
-      const done = this.d.db
-        .prepare(
-          "SELECT 1 FROM nodes WHERE run_id = ? AND kind = 'tool_result' AND json_extract(data, '$.tool_call_id') = ?",
-        )
-        .get(st.run.id, callId);
-      if (done) continue;
-      const callNode = this.d.nodes.query(
-        "SELECT * FROM nodes WHERE run_id = ? AND kind = 'tool_call' AND json_extract(data, '$.tool_call_id') = ?",
-        st.run.id,
-        callId,
-      )[0];
-      if (!callNode) continue;
-      const name = String(callNode.data?.name ?? a.tool);
+      const name = String(callNode.data?.name ?? 'tool');
       const step = typeof callNode.data?.step === 'number' ? callNode.data.step : undefined;
       const action = this.d.nodes.query(
         "SELECT * FROM nodes WHERE run_id = ? AND kind = 'action' AND json_extract(data, '$.tool_call_id') = ?",
@@ -1188,44 +1451,70 @@ export class RunManager {
         callId,
       )[0];
       const where = { threadId: st.thread.id, runId: st.run.id, step };
-      if (a.state !== 'approved') {
+      const a = byCall.get(callId);
+      if (a?.state === 'pending') return 'parked';
+      if (cancelled !== null) {
+        this.writeResult(where, callId, name, { content: `Not executed: ${cancelled}.`, isError: true }, {});
+        this.finishAction(action?.id, false, 'Cancelled');
+        continue;
+      }
+      if (a && a.state !== 'approved') {
         const text =
           a.state === 'rejected'
             ? `user rejected${a.note ? `: ${a.note}` : ''}`
             : 'the approval expired before a decision';
         this.writeResult(where, callId, name, { content: text, isError: true }, {});
         this.finishAction(action?.id, false, a.state === 'rejected' ? 'Rejected' : 'Expired');
+        cancelled = `an earlier call in the same step (${a.tool}) was ${a.state === 'rejected' ? 'rejected by the user' : 'not approved in time'}; call it again if it is still needed`;
         continue;
       }
       const call: RuntimeToolCall = { id: callId, name, args: callNode.data?.args ?? {} };
-      let result: ToolResult;
-      const started = performance.now();
+      if (action) st.actions.set(callId, action.id);
+      let resolved: ResolvedToolCall;
       try {
         const spec = st.tools.find((t) => t.function.name === name);
         const args = spec ? validateArgs(name, spec.function.parameters, call.args) : call.args;
-        const resolved = this.d.dynamic.resolve(callId, name, args, inlined);
-        st.resolved.set(callId, resolved);
-        if (action) st.actions.set(callId, action.id);
-        result = await this.executeCall(st, callId, st.exec.controller.signal, (msg) =>
-          this.onToolProgress(st, call, msg),
-        );
+        resolved = this.d.dynamic.validated(this.d.dynamic.resolve(callId, name, args, inlined));
+      } catch (err) {
+        this.writeResult(where, callId, name, { content: `Tool failed: ${errorMessage(err)}`, isError: true }, {});
+        this.finishAction(action?.id, false);
+        continue;
+      }
+      if (!a) {
+        // Deferred behind an earlier approval: the gate decides now.
+        const g = await this.d.gate.explain(resolved, this.toolCtx(st, resolved, call));
+        if (g.decision === 'deny') {
+          this.writeResult(where, callId, name, { content: g.rule.reason, isError: true }, { blocked: true });
+          this.finishAction(action?.id, false);
+          continue;
+        }
+        if (g.decision !== 'allow') {
+          this.createRunApproval(st, callId, resolved, g.decision.approve, action?.id);
+          return 'parked';
+        }
+      }
+      st.resolved.set(callId, resolved);
+      const started = performance.now();
+      const result = await this.executeCall(st, callId, st.exec.controller.signal, (msg) =>
+        this.onToolProgress(st, call, msg),
+      );
+      if (a) {
         audit(this.d.db, this.d.clock, {
           actor: 'user',
           action: 'tool.approved',
           target: resolved.name,
           details: { approval_id: a.id, run_id: st.run.id, is_error: result.isError === true },
         });
-      } catch (err) {
-        result = { content: `Tool failed: ${errorMessage(err)}`, isError: true };
       }
-      const resolved = st.resolved.get(callId);
       this.writeResult(where, callId, name, result, {
         durationMs: Math.round(performance.now() - started),
-        ...(resolved?.appId ? { qualified: resolved.name } : {}),
+        ...(resolved.appId ? { qualified: resolved.name } : {}),
       });
       this.finishAction(action?.id, result.isError !== true, st.progress.get(callId));
       if (result.citations?.length) st.citations.push(...result.citations);
+      if (st.exec.controller.signal.aborted) return 'done';
     }
+    return 'done';
   }
 
   /** Complete tool calls of a run that never got a result get one, so the context stays valid. */
@@ -1278,6 +1567,9 @@ export class RunManager {
     if (outcome.kind === 'parked') {
       this.d.runs.update(runId, { status: 'interaction_required', metrics });
       this.d.threads.emitUpdated(st.thread.id);
+      // The approval was created (and notified) before the batch finished; a decision made in
+      // that window found the run still 'running' and did not resume it. Resume now instead.
+      if (this.d.approvals.forRun(runId, 'pending').length === 0) exec.resume = true;
       return;
     }
     if (outcome.kind === 'aborted' && exec.reason === 'preempt') {
@@ -1327,14 +1619,19 @@ export class RunManager {
   }
 
   private attachCitations(st: RunState): void {
-    if (st.citations.length === 0) return;
     const last = this.d.nodes.query(
       "SELECT * FROM nodes WHERE run_id = ? AND role = 'assistant' AND kind = 'message' AND status = 'ok' ORDER BY id DESC LIMIT 1",
       st.run.id,
     )[0];
     if (!last) return;
+    const recalled = this.d.nodes
+      .getMany(st.contextNodeIds)
+      .filter((n) => n.data?.purpose === 'recall')
+      .flatMap((n) => (Array.isArray(n.data?.sources) ? (n.data.sources as unknown as RecallSource[]) : []));
+    const all = [...st.citations, ...usedRecallCitations(recalled, last.content)];
+    if (all.length === 0) return;
     const seen = new Set<string>();
-    const citations = st.citations.filter((c) => {
+    const citations = all.filter((c) => {
       const k = `${c.owner_type}:${c.owner_id}`;
       if (seen.has(k)) return false;
       seen.add(k);
@@ -1343,8 +1640,9 @@ export class RunManager {
     this.d.nodes.patchData(last.id, { citations: citations as unknown as JsonObject[] });
   }
 
-  /** After a run reached a terminal status: leftover input, thread event. */
+  /** After a run reached a terminal status (any): leftover input, compaction check, thread event. */
   private afterTerminal(threadId: number): void {
+    this.checkCompaction(threadId);
     const pend = this.d.nodes.pending(threadId);
     if (pend.some((n) => n.role === 'user')) {
       this.queuedRun(threadId, 'user');
@@ -1352,6 +1650,19 @@ export class RunManager {
       this.deliverPending(threadId, 'all');
     }
     this.d.threads.emitUpdated(threadId);
+  }
+
+  /**
+   * §4.5 trigger, checked after every terminal status (an engine rejection of an oversized
+   * context ends runs with 'error', and compaction is what fixes it).
+   */
+  private checkCompaction(threadId: number): void {
+    try {
+      const thread = this.d.threads.get(threadId);
+      if (thread && this.d.compactor.needs(thread)) this.enqueueCompaction(threadId);
+    } catch (err) {
+      this.d.log.warn('compaction check failed', { thread: threadId, err: errorMessage(err) });
+    }
   }
 
   private index(n: Node): void {
@@ -1385,17 +1696,8 @@ export class RunManager {
         },
       );
     }
-    try {
-      if (this.d.compactor.needs(this.d.threads.require(threadId))) {
-        this.d.jobs.enqueue(
-          JOB_TYPES.compaction,
-          { thread_id: threadId },
-          { dedupeKey: `${JOB_TYPES.compaction}:${threadId}`, priority: 40 },
-        );
-      }
-    } catch (err) {
-      this.d.log.warn('compaction check failed', { thread: threadId, err: errorMessage(err) });
-    }
+    const final = runNodes.at(-1);
+    if (final) this.d.unfurler?.unfurl(final);
     if (this.viewing(threadId)) this.d.threads.markRead(threadId);
     const thread = this.d.threads.require(threadId);
     if ((thread.kind === 'side' || thread.kind === 'card') && !thread.title) {
@@ -1457,22 +1759,28 @@ export class RunManager {
       return;
     }
     const threadId = pending?.ctx.threadId ?? a.thread_id ?? THREAD_IDS.system;
+    // No run owns this call: bound it by the run wall clock so a stuck tool cannot hang forever.
+    const ac = new AbortController();
+    const cancel = this.d.clock.setTimeout(
+      () => ac.abort(new Error(`time limit (${Math.round(this.limits.wallClockMs / 1000)} s) reached`)),
+      this.limits.wallClockMs,
+    );
     const ctx: ToolCtx = {
       runId: pending?.ctx.runId ?? `approval:${a.id}`,
       threadId,
       trigger: pending?.ctx.trigger ?? 'user',
       ...(resolved.connection ? { connectionId: resolved.connection.id } : {}),
       ...(a.card_id ? { cardId: a.card_id } : {}),
-      signal: new AbortController().signal,
+      signal: ac.signal,
       progress: () => {},
     };
     let result: ToolResult;
     try {
       result = resolved.tool
-        ? await resolved.tool.execute(resolved.args, ctx)
+        ? await runTool(resolved.tool, resolved.args, ctx)
         : { content: 'tool unavailable', isError: true };
-    } catch (err) {
-      result = { content: `Tool failed: ${errorMessage(err)}`, isError: true };
+    } finally {
+      cancel();
     }
     audit(this.d.db, this.d.clock, {
       actor: 'user',
@@ -1501,12 +1809,19 @@ export class RunManager {
       if (err instanceof ToolCallError) return { content: err.message, isError: true };
       throw err;
     }
-    if (!resolved.appId && resolved.tool) {
-      try {
-        resolved = { ...resolved, args: validateArgs(resolved.name, resolved.tool.inputSchema, resolved.args) };
-      } catch (err) {
-        return { content: `Invalid arguments for ${resolved.name}: ${errorMessage(err)}`, isError: true };
-      }
+    // Validate before the gate (§4.2), so invalid arguments never create an approval.
+    try {
+      resolved = resolved.appId
+        ? this.d.dynamic.validated(resolved)
+        : resolved.tool
+          ? { ...resolved, args: validateArgs(resolved.name, resolved.tool.inputSchema, resolved.args) }
+          : resolved;
+    } catch (err) {
+      const msg = errorMessage(err);
+      return {
+        content: msg.startsWith('Invalid arguments') ? msg : `Invalid arguments for ${resolved.name}: ${msg}`,
+        isError: true,
+      };
     }
     const connectionId = resolved.connection?.id ?? c.connectionId;
     const ctx: ToolCtx = {
@@ -1553,12 +1868,7 @@ export class RunManager {
       return { approval: linked };
     }
     if (!resolved.tool) return { content: `Tool ${resolved.name} is not available.`, isError: true };
-    let result: ToolResult;
-    try {
-      result = await resolved.tool.execute(resolved.args, ctx);
-    } catch (err) {
-      result = { content: `Tool failed: ${errorMessage(err)}`, isError: true };
-    }
+    const result = await runTool(resolved.tool, resolved.args, ctx);
     audit(this.d.db, this.d.clock, {
       actor: `agent:${c.runId}`,
       action: 'tool.call',

@@ -25,6 +25,7 @@ import {
   type MemoryApi,
   type Notifier,
   OtConfig,
+  type Retriever,
   type Settings,
   type SettingsRepo,
   type SqlDb,
@@ -53,6 +54,7 @@ export interface HarnessOptions extends AgentOptions {
   tokensPerSecond?: number;
   settings?: Partial<Settings>;
   memory?: MemoryApi;
+  retriever?: Retriever;
   apps?: AppsApi;
   notifier?: Notifier;
   dream?: () => Pick<DreamApi, 'status' | 'wake' | 'noteActivity'>;
@@ -90,6 +92,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
     blobsDir,
     newId: () => ids(),
     ...(o.memory ? { memory: o.memory } : {}),
+    ...(o.retriever ? { retriever: o.retriever } : {}),
     ...(o.apps ? { apps: o.apps } : {}),
     ...(o.notifier ? { notifier: o.notifier } : {}),
     ...(o.dream ? { dream: o.dream } : {}),

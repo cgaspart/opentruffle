@@ -169,9 +169,46 @@ describe('slot leases', () => {
     await slots.prepareShared(2, 11);
     await slots.prepareShared(2, 10);
     await slots.prepareShared(2, 10);
-    expect(chat.saves).toEqual(['thread-10', 'thread-11']);
-    expect(chat.restores).toEqual(['thread-10']);
+    expect(chat.saves).toEqual(['side-0', 'side-1']);
+    expect(chat.restores).toEqual(['side-0']);
     await slots.prepareShared(0, 99);
     expect(chat.saves).toHaveLength(2);
+  });
+
+  it('reuses a bounded pool of save names so slot files do not pile up', async () => {
+    const saves: string[] = [];
+    const restores: string[] = [];
+    const c = {
+      async saveSlot(_s: number, name: string) {
+        saves.push(name);
+      },
+      async restoreSlot(_s: number, name: string) {
+        restores.push(name);
+        return true;
+      },
+    };
+    const slots = new SlotManager(c as unknown as ChatEngine, nullLogger, 2);
+    for (const t of [1, 2, 3, 4, 5, 6]) await slots.prepareShared(2, t);
+    expect(new Set(saves).size).toBe(2);
+    expect(restores).toEqual([]);
+    // 5 was saved most recently and is restored from its pooled name; 1 was evicted (cold).
+    await slots.prepareShared(2, 5);
+    expect(restores).toHaveLength(1);
+    expect(saves.at(-2)).toBe(restores[0]);
+    restores.length = 0;
+    await slots.prepareShared(2, 1);
+    expect(restores).toEqual([]);
+    slots.forget(5);
+    await slots.prepareShared(2, 5);
+    expect(restores).toEqual([]);
+    expect(new Set(saves).size).toBe(2);
+  });
+
+  it('reports the owner of a lease', async () => {
+    const slots = new SlotManager(chat as unknown as ChatEngine, nullLogger);
+    const l = await slots.acquire(3, { priority: 20, preemptible: true, owner: 'run-1' });
+    expect(slots.heldBy(3)).toBe('run-1');
+    l.release();
+    expect(slots.heldBy(3)).toBeUndefined();
   });
 });

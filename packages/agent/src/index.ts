@@ -5,9 +5,11 @@ import {
   type AgentDeps,
   type AgentModule,
   type Approval,
+  CORE_ENGINE_DEFAULTS,
   type CreateAgent,
   type EventBus,
   JOB_TYPES,
+  type Node,
   type Thread,
   type ToolProvider,
 } from '@opentruffle/shared';
@@ -18,8 +20,9 @@ import { type CompactionLimits, Compactor } from './compaction.js';
 import { ContextAssembler, chatTemplateKwargs } from './context.js';
 import { DynamicTools } from './dynamic-tools.js';
 import { createAgentHttp } from './http.js';
+import { LinkUnfurler } from './link-previews.js';
 import { NodeStore } from './nodes.js';
-import { type RunLimits, RunManager } from './run-manager.js';
+import { ANSWER_RESERVE_TOKENS, COMPACTION_JOB_PRIORITY, type RunLimits, RunManager } from './run-manager.js';
 import { RunStore } from './runs.js';
 import { createPiRuntime } from './runtime/pi.js';
 import type { AgentRuntime } from './runtime/types.js';
@@ -32,15 +35,23 @@ import { threadTools } from './tools/builtin/threads.js';
 import { type AgentGate, createPermissionGate } from './tools/gate.js';
 import { Registry } from './tools/registry.js';
 import { createReviewer } from './tools/reviewer.js';
-import type { AgentLimitValues } from './util.js';
+import { type AgentLimitValues, truncate } from './util.js';
 
 export { ApprovalError, ApprovalStore } from './approvals.js';
 export { AttachmentStore, guessMime, MAX_ATTACHMENT_BYTES, parsePages } from './attachments.js';
-export { Compactor, transcriptLine } from './compaction.js';
-export { ContextAssembler, chatTemplateKwargs, estimateRequestTokens, renderSystem } from './context.js';
+export { type CompactOptions, Compactor, MAIN_COMPACTED_SLOT_NAME, transcriptLine } from './compaction.js';
+export {
+  ContextAssembler,
+  chatTemplateKwargs,
+  estimateRequestTokens,
+  renderSystem,
+  toolCallArguments,
+} from './context.js';
 export { DynamicTools, inlinedFunctionName, jsonSchemaOf, ToolCallError } from './dynamic-tools.js';
+export { blobServePolicy } from './http.js';
+export { extractUrls, LinkUnfurler, previewFromFetch } from './link-previews.js';
 export { byRenderKey, NodeStore, renderKey } from './nodes.js';
-export { actionLabel, RunManager } from './run-manager.js';
+export { actionLabel, type RecallSource, RunManager, untilAborted, usedRecallCitations } from './run-manager.js';
 export { ACTIVE_RUN_STATUSES, type AgentStepManifest, RunStore } from './runs.js';
 export { createPiRuntime, validateArgs } from './runtime/pi.js';
 export type * from './runtime/types.js';
@@ -102,6 +113,31 @@ export interface Agent extends AgentModule {
   whenIdle(): Promise<void>;
 }
 
+/** Messages before the branch point included as lead-in, and the excerpt's size. */
+const BRANCH_LEAD_IN = 4;
+const BRANCH_MAX_CHARS = 6000;
+
+/** The branch-point context of a side thread: a short lead-in plus the message it branched off. */
+export function branchContext(nodes: NodeStore, parent: Node): string {
+  const lead = nodes
+    .query(
+      `SELECT * FROM nodes WHERE thread_id = ? AND id < ? AND kind = 'message' AND role IN ('user', 'assistant')
+         AND status IN ('ok', 'interrupted') ORDER BY id DESC LIMIT ?`,
+      parent.thread_id,
+      parent.id,
+      BRANCH_LEAD_IN,
+    )
+    .reverse();
+  const line = (n: Node, max: number) =>
+    `${n.role === 'user' ? 'User' : 'Assistant'}: ${truncate(n.content.trim(), max, '…')}`;
+  const body = parent.content.trim();
+  if (!body) return '';
+  const parts: string[] = [];
+  if (lead.length) parts.push(`Earlier in that conversation:\n${lead.map((n) => line(n, 600)).join('\n')}`);
+  parts.push(`The message the user branched off [n:${parent.id}]:\n${line(parent, 4000)}`);
+  return truncate(`This side chat branches off another conversation.\n\n${parts.join('\n\n')}`, BRANCH_MAX_CHARS, '…');
+}
+
 /** One agent per event bus: createAgent, http and tools share it. */
 const instances = new WeakMap<EventBus, Agent>();
 
@@ -124,7 +160,10 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   const runs = new RunStore(db, clock, bus);
   const approvals = new ApprovalStore(db, clock, bus);
   const registry = new Registry(settings, log);
-  const attachments = new AttachmentStore(db, clock, deps.blobsDir, log);
+  const attachments = new AttachmentStore(db, clock, deps.blobsDir, log, {
+    ...(deps.retriever ? { retriever: deps.retriever } : {}),
+    jobs: deps.jobs,
+  });
   const dynamic = new DynamicTools(db, clock, log, registry, () => deps.apps);
   const search = new Search(db);
   const assembler = new ContextAssembler({
@@ -141,16 +180,17 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     systemTemplate: prompt('system.md'),
     ...(deps.limits ? { limits: deps.limits } : {}),
   });
+  const slots = new SlotManager(deps.chat, log);
   const reviewer = createReviewer({
     chat: deps.chat,
     nodes,
     clock,
     log,
+    slots,
     ...(deps.memory ? { memory: deps.memory } : {}),
     prompt: prompt('reviewer.md'),
   });
   const gate = createPermissionGate({ db, clock, settings, log, reviewer });
-  const slots = new SlotManager(deps.chat, log);
   const compactor = new Compactor({
     nodes,
     threads,
@@ -163,6 +203,17 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     prompt: prompt('compaction.md'),
     ...(deps.limits ? { limits: deps.limits } : {}),
   });
+  const unfurler = new LinkUnfurler({ nodes, registry, settings, log });
+  // The request limit follows the engine's real per-slot context (ctx_total / parallel, §2.4).
+  const engines = deps.config?.engines;
+  const slotCtx =
+    engines && engines.parallel > 0
+      ? Math.floor(engines.ctx_total / engines.parallel)
+      : CORE_ENGINE_DEFAULTS.ctxPerSlot;
+  const runLimits: Partial<RunLimits> = {
+    contextLimitTokens: Math.max(8192, slotCtx - ANSWER_RESERVE_TOKENS),
+    ...(deps.limits ?? {}),
+  };
   const mgr = new RunManager({
     db,
     bus,
@@ -186,8 +237,9 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     ...(deps.retriever ? { retriever: deps.retriever } : {}),
     ...(deps.notifier ? { notifier: deps.notifier } : {}),
     ...(deps.dream ? { dream: deps.dream } : {}),
+    unfurler,
     newId,
-    ...(deps.limits ? { limits: deps.limits } : {}),
+    limits: runLimits,
     ...(deps.dreamPollMs !== undefined ? { dreamPollMs: deps.dreamPollMs } : {}),
   });
   manager = mgr;
@@ -210,19 +262,53 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       if (!Number.isInteger(threadId) || !threads.get(threadId)) return { skipped: 'thread not found' };
       if (mgr.isRunning(threadId)) throw new RetryAfterError('a run is active on the thread', 15_000);
       if (!compactor.needs(threads.require(threadId))) return { skipped: 'below the trigger' };
-      return compactor.compact(threadId, ctx.signal);
+      const rounds = await compactor.compactWhileNeeded(threadId, ctx.signal);
+      const progressed = rounds.some((r) => r.summaryId !== null || r.recompactedId !== null);
+      // Still above the trigger after the round budget: continue in a follow-up job.
+      if (progressed && compactor.needs(threads.require(threadId))) {
+        deps.jobs.enqueue(
+          JOB_TYPES.compaction,
+          { thread_id: threadId },
+          { dedupeKey: `${JOB_TYPES.compaction}:${threadId}`, priority: COMPACTION_JOB_PRIORITY },
+        );
+      }
+      return {
+        rounds: rounds.length,
+        summary_ids: rounds.flatMap((r) => [r.summaryId, r.recompactedId].filter((x): x is number => x !== null)),
+      };
     },
     { concurrency: 1 },
   );
 
+  /**
+   * C2: a thread branched off a message starts with that message (and a short excerpt before it)
+   * as a context node, so its first turn knows what the side chat is about.
+   */
+  const seedBranch = (thread: Thread): Thread => {
+    if (thread.parent_node_id === null) return thread;
+    const parent = nodes.get(thread.parent_node_id);
+    if (!parent) return thread;
+    const text = branchContext(nodes, parent);
+    if (!text) return thread;
+    nodes.insert(thread.id, {
+      role: 'context',
+      kind: 'context_item',
+      content: text,
+      data: { purpose: 'branch', from_thread_id: parent.thread_id, source_node_id: parent.id },
+    });
+    return threads.require(thread.id);
+  };
+
   const createSide = (input: { parent_node_id?: number; title?: string }): Thread =>
-    threads.create(
-      {
-        kind: 'side',
-        ...(input.parent_node_id !== undefined ? { parent_node_id: input.parent_node_id } : {}),
-        ...(input.title !== undefined ? { title: input.title } : {}),
-      },
-      dynamic.topTools(),
+    seedBranch(
+      threads.create(
+        {
+          kind: 'side',
+          ...(input.parent_node_id !== undefined ? { parent_node_id: input.parent_node_id } : {}),
+          ...(input.title !== undefined ? { title: input.title } : {}),
+        },
+        dynamic.topTools(),
+      ),
     );
 
   const agent: Agent = {
@@ -244,7 +330,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     interrupt: (threadId) => mgr.interrupt(threadId),
     appendNode: (threadId, node) => mgr.appendNode(threadId, node),
     registerProvider: (p) => registry.registerProvider(p),
-    createThread: (t) => threads.create(t, dynamic.topTools()),
+    createThread: (t) => seedBranch(threads.create(t, dynamic.topTools())),
     findThread: (q) => threads.find(q),
     callTool: (name, args, ctx) => mgr.callTool(name, args, ctx),
     waitRun: (runId, o) => mgr.waitRun(runId, o),
@@ -260,7 +346,10 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     notePresence: (p) => mgr.notePresence(p),
     decideApproval: (id, decision, note) => mgr.decide(id, decision, note),
     createSide,
-    stop: () => mgr.stop(),
+    async stop() {
+      await mgr.stop();
+      await unfurler.idle();
+    },
     whenIdle: () => mgr.whenIdle(),
   };
   instances.set(bus, agent);

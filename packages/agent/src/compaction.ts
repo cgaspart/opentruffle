@@ -12,7 +12,7 @@ import {
 import type { ContextAssembler } from './context.js';
 import type { DynamicTools } from './dynamic-tools.js';
 import { byRenderKey, type NodeStore, renderKey } from './nodes.js';
-import { type SlotManager, TRIGGER_PRIORITY } from './slots.js';
+import { type SlotLease, type SlotManager, TRIGGER_PRIORITY } from './slots.js';
 import type { ThreadStore } from './threads.js';
 import { type AgentLimitValues, estimateTokens, MESSAGE_OVERHEAD_TOKENS, truncate } from './util.js';
 
@@ -40,6 +40,14 @@ export interface CompactionResult {
   summaryId: number | null;
   /** A level-2+ summary written because the summaries grew past the re-compaction threshold. */
   recompactedId: number | null;
+}
+
+/** Slot-save name of Main's warmed post-compaction context (§4.5). */
+export const MAIN_COMPACTED_SLOT_NAME = 'main-compacted';
+
+export interface CompactOptions {
+  /** Slot-3 lease priority (default: background worker). A run compacting inline passes its own. */
+  priority?: number;
 }
 
 const nodeTokens = (n: Node): number => estimateTokens(n.content) + MESSAGE_OVERHEAD_TOKENS;
@@ -79,6 +87,11 @@ export class Compactor {
       compactionChunkTokens: d.limits?.compactionChunkTokens ?? AGENT_LIMITS.compactionChunkTokens,
       summaryRecompactTokens: d.limits?.summaryRecompactTokens ?? AGENT_LIMITS.summaryRecompactTokens,
     };
+  }
+
+  /** Active-context size above which a thread is compacted. */
+  get triggerTokens(): number {
+    return this.limits.compactionTriggerTokens;
   }
 
   needs(thread: Thread): boolean {
@@ -125,14 +138,73 @@ export class Compactor {
     return bestTurn || bestSafe || firstSafe;
   }
 
+  /** Per-thread serialisation: the job and a run's inline compaction never summarise the same span twice. */
+  private readonly locks = new Map<number, Promise<unknown>>();
+
+  private locked<T>(threadId: number, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(threadId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.catch(() => undefined);
+    this.locks.set(threadId, tail);
+    void tail.then(() => {
+      if (this.locks.get(threadId) === tail) this.locks.delete(threadId);
+    });
+    return next;
+  }
+
   /** Compact a thread once (level 1, then level 2 if the summaries grew too large). */
-  async compact(threadId: number, signal?: AbortSignal): Promise<CompactionResult> {
-    const thread = this.d.threads.require(threadId);
-    const lease = await this.d.slots.acquire(SLOTS.worker, {
-      priority: TRIGGER_PRIORITY.worker,
-      preemptible: true,
+  async compact(threadId: number, signal?: AbortSignal, o: CompactOptions = {}): Promise<CompactionResult> {
+    return this.locked(threadId, async () => {
+      const result = await this.compactOnce(threadId, signal, o);
+      if (result.summaryId !== null || result.recompactedId !== null) await this.afterCompaction(threadId, signal, o);
+      return result;
+    });
+  }
+
+  /**
+   * Compact until the thread is below the trigger (each round summarises one ~40K chunk), at most
+   * `maxRounds` rounds, stopping early when a round can make no progress (only the newest turn
+   * is left raw). Main is warmed once at the end.
+   */
+  async compactWhileNeeded(
+    threadId: number,
+    signal?: AbortSignal,
+    o: CompactOptions & { maxRounds?: number } = {},
+  ): Promise<CompactionResult[]> {
+    return this.locked(threadId, async () => {
+      const out: CompactionResult[] = [];
+      const max = o.maxRounds ?? 8;
+      for (let i = 0; i < max; i++) {
+        const thread = this.d.threads.get(threadId);
+        if (!thread || !this.needs(thread)) break;
+        const r = await this.compactOnce(threadId, signal, o);
+        out.push(r);
+        if (r.summaryId === null && r.recompactedId === null) break;
+      }
+      if (out.some((r) => r.summaryId !== null || r.recompactedId !== null)) {
+        await this.afterCompaction(threadId, signal, o);
+      }
+      return out;
+    });
+  }
+
+  private async lease(signal: AbortSignal | undefined, o: CompactOptions): Promise<SlotLease> {
+    const priority = o.priority ?? TRIGGER_PRIORITY.worker;
+    return this.d.slots.acquire(SLOTS.worker, {
+      priority,
+      preemptible: priority <= TRIGGER_PRIORITY.worker,
       ...(signal ? { signal } : {}),
     });
+  }
+
+  /** One round; the slot-3 lease is held per round so urgent slot-3 work can run in between. */
+  private async compactOnce(
+    threadId: number,
+    signal: AbortSignal | undefined,
+    o: CompactOptions,
+  ): Promise<CompactionResult> {
+    this.d.threads.require(threadId);
+    const lease = await this.lease(signal, o);
     try {
       const result: CompactionResult = { summaryId: null, recompactedId: null };
       const win = this.d.assembler.window(threadId);
@@ -172,12 +244,19 @@ export class Compactor {
         result.recompactedId = node.id;
         this.d.log.info('re-compacted summaries', { thread: threadId, summary: node.id, level });
       }
-      if (result.summaryId !== null || result.recompactedId !== null) {
-        // §4.2: inlined tools are refreshed only at compaction boundaries.
-        this.d.threads.setState(threadId, { inlined_tools: this.d.dynamic.topTools() });
-        if (thread.id === THREAD_IDS.main) await this.warmMain(thread, signal);
-      }
       return result;
+    } finally {
+      lease.release();
+    }
+  }
+
+  /** §4.2: inlined tools are refreshed only at compaction boundaries; Main is warmed for restore. */
+  private async afterCompaction(threadId: number, signal: AbortSignal | undefined, o: CompactOptions): Promise<void> {
+    this.d.threads.setState(threadId, { inlined_tools: this.d.dynamic.topTools() });
+    if (threadId !== THREAD_IDS.main) return;
+    const lease = await this.lease(signal, o);
+    try {
+      await this.warmMain(this.d.threads.require(threadId), signal);
     } finally {
       lease.release();
     }
@@ -214,7 +293,8 @@ export class Compactor {
         { messages, tools: this.d.assembler.tools(thread), max_tokens: 1, temperature: 0 },
         { slot: SLOTS.worker, ...(signal ? { signal } : {}) },
       );
-      const name = `main-compacted-${this.d.clock.now()}`;
+      // One fixed name, overwritten by every compaction: each save is a full KV cache (GBs).
+      const name = MAIN_COMPACTED_SLOT_NAME;
       await this.d.chat.saveSlot(SLOTS.worker, name);
       this.d.threads.setState(thread.id, { slot_restore: name });
     } catch (err) {

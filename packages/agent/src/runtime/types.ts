@@ -78,7 +78,13 @@ export interface RuntimeRunInput {
   beforeToolCall(call: RuntimeToolCall): Promise<ToolGateDecision>;
   onToolStart(call: RuntimeToolCall): Promise<void> | void;
   onToolProgress(call: RuntimeToolCall, msg: string): void;
-  /** A call finished (executed, blocked, or failed validation). Not called for parked calls. */
+  /**
+   * A later call of a batch in which an earlier call parked: it is not executed now and gets no
+   * result; the caller runs (or cancels) it in order once the earlier approval is decided.
+   * Writes in a batch therefore never overtake an approval they may depend on.
+   */
+  onToolDeferred?(call: RuntimeToolCall): Promise<void> | void;
+  /** A call finished (executed, blocked, or failed validation). Not called for parked or deferred calls. */
   onToolEnd(
     call: RuntimeToolCall,
     result: ToolResult,

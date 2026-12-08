@@ -2,7 +2,7 @@ import { nullLogger } from '@opentruffle/kernel';
 import { type AttachmentMeta, type Node, OtConfig, THREAD_IDS, type Thread } from '@opentruffle/shared';
 import type { Hono } from 'hono';
 import { afterEach, describe, expect, it } from 'vitest';
-import { http } from '../src/index.js';
+import { blobServePolicy, http, parsePages } from '../src/index.js';
 import { highlight } from '../src/search.js';
 import { type Harness, harness, makeDocx, makePdf } from './helpers.js';
 
@@ -170,6 +170,24 @@ describe('search (C13)', () => {
   });
 });
 
+describe('parsePages', () => {
+  it('parses ranges and clamps huge ones without iterating them', () => {
+    expect(parsePages(undefined, 3)).toEqual([1, 2, 3]);
+    expect(parsePages('3-1, 5', 4)).toEqual([1, 2, 3]);
+    const t0 = performance.now();
+    expect(parsePages('1-99999999999', 3)).toEqual([1, 2, 3]);
+    expect(parsePages('99999999990-99999999999', 3)).toEqual([]);
+    expect(performance.now() - t0).toBeLessThan(50);
+    expect(() => parsePages('x', 3)).toThrow(/invalid page range/);
+  });
+
+  it('serves blobs by an allowlist', () => {
+    expect(blobServePolicy('text/html').contentType).toBe('text/plain; charset=utf-8');
+    expect(blobServePolicy('application/pdf')).toMatchObject({ inline: true });
+    expect(blobServePolicy('application/x-msdownload')).toMatchObject({ inline: false });
+  });
+});
+
 describe('attachments (C11)', () => {
   async function upload(files: { name: string; type: string; bytes: Uint8Array }[]) {
     const form = new FormData();
@@ -206,7 +224,7 @@ describe('attachments (C11)', () => {
 
     const blob = await app.request(`/attachments/${txt.id}`);
     expect(blob.status).toBe(200);
-    expect(blob.headers.get('content-type')).toBe('text/plain');
+    expect(blob.headers.get('content-type')).toBe('text/plain; charset=utf-8');
     expect(await blob.text()).toBe('plain notes here');
     expect((await app.request(`/attachments/${png.id}/thumb`)).status).toBe(200);
     expect((await app.request(`/attachments/${txt.id}/thumb`)).status).toBe(404);
@@ -233,6 +251,59 @@ describe('attachments (C11)', () => {
     expect(parts[0]!.text).toContain('<attachment id="');
     expect(parts[0]!.text).toContain('Quarterly report page one');
     expect(parts[1]!.image_url!.url).toMatch(/^data:image\/png;base64,/);
+  });
+
+  it('indexes extracted documents and queues image captions', async () => {
+    const indexed: { owner: { type: string; id: string }; text: string }[] = [];
+    const h = await setup({
+      retriever: { search: async () => [], index: (owner, text) => void indexed.push({ owner, text }) },
+    });
+    const res = await upload([
+      { name: 'report.pdf', type: 'application/pdf', bytes: makePdf(['Quarterly report page one']) },
+      { name: 'pic.png', type: 'image/png', bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 9]) },
+    ]);
+    const [pdf, png] = ((await res.json()) as { attachments: AttachmentMeta[] }).attachments as [
+      AttachmentMeta,
+      AttachmentMeta,
+    ];
+    expect(indexed).toHaveLength(1);
+    expect(indexed[0]!.owner).toEqual({ type: 'document', id: pdf.id });
+    expect(indexed[0]!.text).toContain('report.pdf');
+    expect(indexed[0]!.text).toContain('Quarterly report page one');
+    const jobs = h.jobs.list({ type: 'memory.caption' });
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.payload).toEqual({ attachment_id: png.id });
+    // re-uploading the same image does not queue a second caption job
+    await upload([{ name: 'pic.png', type: 'image/png', bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 9]) }]);
+    expect(h.jobs.list({ type: 'memory.caption' })).toHaveLength(1);
+  });
+
+  it('never serves active content inline from the app origin', async () => {
+    await setup();
+    const res = await upload([
+      { name: 'evil.html', type: 'text/html', bytes: new TextEncoder().encode('<script>alert(1)</script>') },
+      { name: 'evil.svg', type: 'image/svg+xml', bytes: new TextEncoder().encode('<svg onload="alert(1)"/>') },
+      { name: 'blob.bin', type: 'application/x-whatever', bytes: new Uint8Array([1, 2, 3]) },
+      { name: 'pic.png', type: 'image/png', bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 7]) },
+    ]);
+    const [html, svg, bin, png] = ((await res.json()) as { attachments: AttachmentMeta[] }).attachments as [
+      AttachmentMeta,
+      AttachmentMeta,
+      AttachmentMeta,
+      AttachmentMeta,
+    ];
+    for (const a of [html, svg]) {
+      const r = await app.request(`/attachments/${a.id}`);
+      expect(r.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+      expect(r.headers.get('content-security-policy')).toMatch(/sandbox/);
+    }
+    const b = await app.request(`/attachments/${bin.id}`);
+    expect(b.headers.get('content-type')).toBe('application/octet-stream');
+    expect(b.headers.get('content-disposition')).toMatch(/^attachment/);
+    const p = await app.request(`/attachments/${png.id}`);
+    expect(p.headers.get('content-type')).toBe('image/png');
+    expect(p.headers.get('content-disposition')).toMatch(/^inline/);
+    expect(p.headers.get('content-security-policy')).toMatch(/sandbox/);
   });
 });
 

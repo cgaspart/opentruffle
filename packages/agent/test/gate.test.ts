@@ -149,6 +149,30 @@ describe('permission gate decision table (§4.3)', () => {
     expect(paymentAmountUsd({ order: { total: 12.5 } })).toBe(12.5);
   });
 
+  it('auto-pay reads an amount only when it is unambiguous', () => {
+    const pay = (args: unknown) => app('shop.me.checkout', { payment: true }, 'default', { args });
+    // a unit price with a quantity is not the total
+    expect(paymentAmountUsd({ price: 5, quantity: 100 })).toBeNull();
+    expect(evaluateGate(pay({ price: 5, quantity: 100 }), 'user', inputs('read_write', 10)).kind).toBe('approve');
+    expect(paymentAmountUsd({ price: 5, quantity: 1 })).toBe(5);
+    // negative, zero and non-finite amounts
+    expect(paymentAmountUsd({ amount: -1000 })).toBeNull();
+    expect(paymentAmountUsd({ order: { amount: -5 } })).toBeNull();
+    expect(paymentAmountUsd({ amount: 0 })).toBeNull();
+    expect(evaluateGate(pay({ amount: -1000 }), 'user', inputs('read_write', 10)).kind).toBe('approve');
+    // minor units (cents) are never read as dollars
+    expect(paymentAmountUsd({ amount: 500, amount_cents: 500 })).toBeNull();
+    expect(paymentAmountUsd({ unit_amount: 500 })).toBeNull();
+    // conflicting amounts, line items, unparseable strings
+    expect(paymentAmountUsd({ amount: 3, total: 300 })).toBeNull();
+    expect(paymentAmountUsd({ amount: 3, total: 3 })).toBe(3);
+    expect(paymentAmountUsd({ total: 3, items: [{ sku: 'a', price: 300 }] })).toBeNull();
+    expect(paymentAmountUsd({ amount: '1,000' })).toBeNull();
+    expect(paymentAmountUsd({ amount: 3, currency: 'usd' })).toBe(3);
+    expect(paymentAmountUsd({ amount: 3, currency: 'EUR' })).toBeNull();
+    expect(paymentAmountUsd({ order: { amount: 3 }, fee: { amount: 50 } })).toBeNull();
+  });
+
   it('ask_frontier needs approval per use unless the policy allows it', () => {
     const call = builtin('ask_frontier', { readOnlyHint: true });
     expect(evaluateGate(call, 'user', { ...inputs('read_write'), frontierApproval: 'per_use' }).kind).toBe('approve');

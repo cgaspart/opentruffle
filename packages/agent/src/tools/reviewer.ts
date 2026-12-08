@@ -11,6 +11,7 @@ import {
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import type { NodeStore } from '../nodes.js';
+import { PREEMPTIBLE_TRIGGERS, type SlotLease, type SlotManager, TRIGGER_PRIORITY } from '../slots.js';
 import { parseJson, truncate } from '../util.js';
 import type { Reviewer } from './gate.js';
 
@@ -22,6 +23,11 @@ export interface ReviewerDeps {
   clock: Clock;
   log: Logger;
   memory?: MemoryApi;
+  /**
+   * Slot leases (§4.1): the reviewer runs on slot 3 under the same exclusive-slot and preemption
+   * rules as compaction and worker runs. Without it (unit tests) requests go out unleased.
+   */
+  slots?: SlotManager;
   /** prompts/reviewer.md */
   prompt: string;
 }
@@ -73,21 +79,37 @@ export function createReviewer(deps: ReviewerDeps): Reviewer {
         thread_excerpt: threadExcerpt(deps.nodes, ctx.threadId),
         insights,
       };
-      const res = await deps.chat.complete(
-        {
-          messages: [
-            { role: 'system', content: deps.prompt },
-            { role: 'user', content: JSON.stringify(payload, null, 2) },
-          ],
-          response_format: {
-            type: 'json_schema',
-            json_schema: { name: 'reviewer_verdict', schema: VERDICT_SCHEMA, strict: true },
+      // Lease slot 3 at the calling run's priority (preempting background worker/dream holders),
+      // unless that run itself holds slot 3 (automation/system threads), which would deadlock.
+      let lease: SlotLease | undefined;
+      if (deps.slots && deps.slots.heldBy(SLOTS.worker) !== ctx.runId) {
+        lease = await deps.slots.acquire(SLOTS.worker, {
+          priority: TRIGGER_PRIORITY[ctx.trigger],
+          preemptible: PREEMPTIBLE_TRIGGERS.includes(ctx.trigger),
+          signal: ctx.signal,
+          owner: `review:${ctx.runId}`,
+        });
+      }
+      let res: Awaited<ReturnType<ChatEngine['complete']>>;
+      try {
+        res = await deps.chat.complete(
+          {
+            messages: [
+              { role: 'system', content: deps.prompt },
+              { role: 'user', content: JSON.stringify(payload, null, 2) },
+            ],
+            response_format: {
+              type: 'json_schema',
+              json_schema: { name: 'reviewer_verdict', schema: VERDICT_SCHEMA, strict: true },
+            },
+            reasoning: { effort: 'low' },
+            temperature: 0,
           },
-          reasoning: { effort: 'low' },
-          temperature: 0,
-        },
-        { slot: SLOTS.worker, signal: ctx.signal },
-      );
+          { slot: SLOTS.worker, signal: ctx.signal },
+        );
+      } finally {
+        lease?.release();
+      }
       const raw = res.json ?? parseJson<unknown>(res.text, null);
       const parsed = ReviewerVerdict.safeParse(raw);
       if (!parsed.success) {

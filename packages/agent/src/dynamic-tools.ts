@@ -241,6 +241,21 @@ export class DynamicTools implements InlinedToolSource {
     return { callId, name, args, annotations: { ...tool.annotations }, tool };
   }
 
+  /**
+   * §4.2 app_call order: validate the arguments against the indexed schema *before* the
+   * permission gate, so invalid calls never create an approval. Returns the call with validated
+   * (coerced) arguments; throws ToolCallError with the validation message. Built-ins pass
+   * through (the runtime validates them against the toolset before the gate).
+   */
+  validated(r: ResolvedToolCall): ResolvedToolCall {
+    if (!r.appId || !r.tool) return r;
+    try {
+      return { ...r, args: validateArgs(r.name, r.tool.inputSchema, r.args) };
+    } catch (err) {
+      throw new ToolCallError(`Invalid arguments for ${r.name}: ${(err as Error).message}`);
+    }
+  }
+
   // --- meta tools -----------------------------------------------------------------------
 
   find(query: string, app?: string, limit = 8): string {

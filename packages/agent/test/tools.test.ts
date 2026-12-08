@@ -146,6 +146,24 @@ describe('app tools through tools_find and app_call (§4.2)', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('validates app arguments before the gate, so invalid calls never create an approval', async () => {
+    const calls: { name: string; args: unknown; ctx: ToolCtx }[] = [];
+    h = await harness({ apps: appsStub(calls), settings: { global_permission: 'read_write' } });
+    seedApp(h.db);
+    const ctx = { runId: 'p1', threadId: MAIN, trigger: 'proactive' as const };
+    const bad = await h.agent.callTool('app_call', { tool: 'gmail.work.send_email', args: { to: 'ana' } }, ctx);
+    expect(bad).toMatchObject({ isError: true });
+    expect('content' in bad && bad.content).toMatch(/Invalid arguments for gmail.work.send_email/);
+    expect(h.db.prepare('SELECT COUNT(*) AS n FROM approvals').get()).toEqual({ n: 0 });
+    const good = await h.agent.callTool(
+      'app_call',
+      { tool: 'gmail.work.send_email', args: { to: 'ana', body: 'hi' } },
+      ctx,
+    );
+    expect('approval' in good).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
   it('inlines the most used app tools into new threads and calls them by function name', async () => {
     const calls: { name: string; args: unknown; ctx: ToolCtx }[] = [];
     h = await harness({ apps: appsStub(calls) });

@@ -48,6 +48,8 @@ interface Holder {
   priority: number;
   preemptible: boolean;
   preempt?: () => void;
+  /** Who holds the lease (a run id), so work on behalf of that run can reuse it. */
+  owner?: string;
 }
 
 interface Waiter extends Holder {
@@ -65,7 +67,8 @@ export class SlotAbortedError extends Error {
  * waiting requests ordered by priority then arrival. A waiting request with a higher priority
  * preempts a preemptible holder (worker/dream on slot 3). Slot 2 is shared by side, card and
  * meeting threads: when its thread changes, the outgoing thread's KV cache is saved and the
- * incoming one's restored (LRU of saved names), so switching back does not re-prefill.
+ * incoming one's restored (LRU over a fixed pool of save names), so switching back does not
+ * re-prefill and the engine never accumulates more than `maxSaved` save files.
  */
 export class SlotManager {
   private readonly holders = new Map<SlotId, Holder>();
@@ -75,6 +78,14 @@ export class SlotManager {
   private resident: number | null = null;
   /** Saved thread caches of the shared slot, least recently used first. */
   private readonly saved: number[] = [];
+  /**
+   * Slot-save file name per thread. Names come from a fixed pool of `maxSaved` (`side-<k>`) and
+   * are reused when a thread is evicted, so the engine's slot-save directory holds at most
+   * `maxSaved` files for the shared slot (each is a full KV cache, several GB at long contexts).
+   */
+  private readonly names = new Map<number, string>();
+  private readonly freeNames: string[] = [];
+  private nameCount = 0;
 
   constructor(
     private readonly chat: ChatEngine,
@@ -86,9 +97,14 @@ export class SlotManager {
     return this.holders.has(slot);
   }
 
+  /** The owner tag of the slot's current lease holder, if it gave one. */
+  heldBy(slot: SlotId): string | undefined {
+    return this.holders.get(slot)?.owner;
+  }
+
   acquire(
     slot: SlotId,
-    o: { priority: number; preemptible: boolean; signal?: AbortSignal; preempt?: () => void },
+    o: { priority: number; preemptible: boolean; signal?: AbortSignal; preempt?: () => void; owner?: string },
   ): Promise<SlotLease> {
     if (o.signal?.aborted) return Promise.reject(new SlotAbortedError('aborted while waiting for a slot'));
     const id = ++this.seq;
@@ -99,6 +115,7 @@ export class SlotManager {
         priority: o.priority,
         preemptible: o.preemptible,
         ...(o.preempt ? { preempt: o.preempt } : {}),
+        ...(o.owner !== undefined ? { owner: o.owner } : {}),
         grant: resolve,
         fail: reject,
       };
@@ -150,16 +167,19 @@ export class SlotManager {
     if (slot !== SLOTS.side || this.resident === threadId) return;
     const prev = this.resident;
     if (prev !== null) {
+      const name = this.nameFor(prev);
       try {
-        await this.chat.saveSlot(slot, `thread-${prev}`);
+        await this.chat.saveSlot(slot, name);
         this.touch(prev);
       } catch (err) {
         this.log.warn('slot save failed', { slot, thread: prev, err: errorMessage(err) });
+        this.drop(prev);
       }
     }
-    if (this.saved.includes(threadId)) {
+    const name = this.names.get(threadId);
+    if (name !== undefined && this.saved.includes(threadId)) {
       try {
-        await this.chat.restoreSlot(slot, `thread-${threadId}`);
+        await this.chat.restoreSlot(slot, name);
         this.touch(threadId);
       } catch (err) {
         this.log.warn('slot restore failed', { slot, thread: threadId, err: errorMessage(err) });
@@ -168,17 +188,46 @@ export class SlotManager {
     this.resident = threadId;
   }
 
+  /** The thread's save name, allocated from the pool (evicting the least recently used save). */
+  private nameFor(threadId: number): string {
+    const have = this.names.get(threadId);
+    if (have !== undefined) return have;
+    let name = this.freeNames.pop();
+    if (name === undefined && this.nameCount < this.maxSaved) name = `side-${this.nameCount++}`;
+    if (name === undefined) {
+      const victim = this.saved.find((t) => t !== this.resident) ?? this.saved[0];
+      if (victim === undefined) {
+        // Every pooled name belongs to a thread without a save (failed saves): reuse the oldest.
+        const [oldest, n] = this.names.entries().next().value as [number, string];
+        this.names.delete(oldest);
+        name = n;
+      } else {
+        name = this.names.get(victim)!;
+        this.drop(victim, false);
+      }
+    }
+    this.names.set(threadId, name);
+    return name;
+  }
+
   private touch(threadId: number): void {
     const i = this.saved.indexOf(threadId);
     if (i >= 0) this.saved.splice(i, 1);
     this.saved.push(threadId);
-    while (this.saved.length > this.maxSaved) this.saved.shift();
+  }
+
+  /** Forget a thread's save; its pooled name is freed (or handed over when `free` is false). */
+  private drop(threadId: number, free = true): void {
+    const i = this.saved.indexOf(threadId);
+    if (i >= 0) this.saved.splice(i, 1);
+    const name = this.names.get(threadId);
+    this.names.delete(threadId);
+    if (free && name !== undefined) this.freeNames.push(name);
   }
 
   /** Forget a thread (hard reset): its saved cache must not be restored. */
   forget(threadId: number): void {
-    const i = this.saved.indexOf(threadId);
-    if (i >= 0) this.saved.splice(i, 1);
+    this.drop(threadId);
     if (this.resident === threadId) this.resident = null;
   }
 }

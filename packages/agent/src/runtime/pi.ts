@@ -37,8 +37,10 @@ import type { AgentRuntime, PreparedStep, RuntimeOutcome, RuntimeRunInput, Runti
  *   stream instead of pi-ai's HTTP providers, so slots, LoRA scales and fence detection stay in
  *   `inference`.
  *
- * Approval parking blocks the call with `terminate` and ends the turn (`finishTurn`); the caller
- * resumes the run later through a fresh `run()` once the approval is decided.
+ * Approval parking blocks the call with `terminate` and ends the turn (`finishTurn`); later calls
+ * of the same batch are deferred (blocked without a result). The caller resumes the run later
+ * through a fresh `run()` once the approval is decided, after running the parked and deferred
+ * calls in order.
  */
 export function createPiRuntime(): AgentRuntime {
   return { name: 'pi', run: runWithPi };
@@ -298,6 +300,13 @@ async function runWithPi(input: RuntimeRunInput): Promise<RuntimeOutcome> {
     beforeToolCall: async ({ toolCall, args }) => {
       const call: RuntimeToolCall = { id: toolCall.id, name: toolCall.name, args };
       calls.set(toolCall.id, call);
+      if (parked) {
+        // pi prepares and executes every remaining call of the batch; once one call waits for
+        // approval, later ones must not run ahead of it (they may depend on it).
+        parkedIds.add(toolCall.id);
+        await input.onToolDeferred?.(call);
+        return { block: true, reason: 'Waiting for the approval of an earlier call.', terminate: true };
+      }
       const d = await input.beforeToolCall(call);
       if (d.kind === 'allow') return undefined;
       if (d.kind === 'block') {

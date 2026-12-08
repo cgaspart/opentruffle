@@ -114,6 +114,45 @@ function eventRunId(e: BusEvent): string | null | undefined {
   }
 }
 
+/** Raster images, audio and video a browser renders passively (no script, no active content). */
+const PASSIVE_INLINE = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/heic',
+  'image/heif',
+  'image/bmp',
+  'audio/webm',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/aac',
+  'audio/flac',
+  'video/mp4',
+  'video/webm',
+  'text/plain',
+]);
+/** Text-like types shown as plain text rather than rendered (HTML, SVG, XML, JSON, Markdown…). */
+const AS_TEXT = /^(text\/|application\/(json|xml|x-yaml|yaml|javascript|x-sh|sql)$|image\/svg\+xml$)/;
+const BLOB_CSP = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+
+/**
+ * How an uploaded blob is served (stored XSS defence): passive types inline under a sandbox CSP,
+ * PDF inline (rendered by the browser's isolated viewer), text-like active types (HTML, SVG…) as
+ * text/plain, and everything else as a download.
+ */
+export function blobServePolicy(mime: string): { contentType: string; inline: boolean; csp: string | null } {
+  const m = mime.split(';')[0]!.trim().toLowerCase();
+  if (m === 'text/plain') return { contentType: 'text/plain; charset=utf-8', inline: true, csp: BLOB_CSP };
+  if (PASSIVE_INLINE.has(m)) return { contentType: m, inline: true, csp: BLOB_CSP };
+  if (m === 'application/pdf') return { contentType: m, inline: true, csp: null };
+  if (AS_TEXT.test(m)) return { contentType: 'text/plain; charset=utf-8', inline: true, csp: BLOB_CSP };
+  return { contentType: 'application/octet-stream', inline: false, csp: BLOB_CSP };
+}
+
 /** The agent's routes (`shared/api.ts`, owner 'agent'), mounted by the server under `/api`. */
 export function createAgentHttp(d: AgentHttpDeps): Hono {
   const app = new Hono();
@@ -292,13 +331,22 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
   const serveBlob = (id: string, mime: string, filename: string | null): Response => {
     const bytes = d.attachments.read(id);
     if (!bytes) throw new HttpError(404, 'not_found', `attachment ${id} has no stored content`);
+    const policy = blobServePolicy(mime);
     const headers: Record<string, string> = {
-      'content-type': mime,
+      'content-type': policy.contentType,
       'content-length': String(bytes.byteLength),
       'cache-control': 'private, max-age=31536000, immutable',
       'x-content-type-options': 'nosniff',
+      'cross-origin-resource-policy': 'same-origin',
     };
-    if (filename) headers['content-disposition'] = `inline; filename*=UTF-8''${encodeURIComponent(filename)}`;
+    // Uploads are untrusted: nothing served from the app origin may run script there.
+    if (policy.csp) headers['content-security-policy'] = policy.csp;
+    const name = filename ? `; filename*=UTF-8''${encodeURIComponent(filename)}` : '';
+    if (policy.inline) {
+      if (name) headers['content-disposition'] = `inline${name}`;
+    } else {
+      headers['content-disposition'] = `attachment${name}`;
+    }
     return new Response(new Uint8Array(bytes), { status: 200, headers });
   };
   {

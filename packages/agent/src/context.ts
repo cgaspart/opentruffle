@@ -447,7 +447,7 @@ export class ContextAssembler {
           (c): ToolCall => ({
             id: String(c.data?.tool_call_id ?? `call_${c.id}`),
             type: 'function',
-            function: { name: String(c.data?.name ?? 'unknown'), arguments: c.content || '{}' },
+            function: { name: String(c.data?.name ?? 'unknown'), arguments: toolCallArguments(c) },
           }),
         );
       }
@@ -584,10 +584,28 @@ export class ContextAssembler {
       msg.tool_calls = calls.map((c) => ({
         id: String(c.data?.tool_call_id ?? `call_${c.id}`),
         type: 'function' as const,
-        function: { name: String(c.data?.name ?? 'unknown'), arguments: c.content || '{}' },
+        function: { name: String(c.data?.name ?? 'unknown'), arguments: toolCallArguments(c) },
       }));
     }
     return msg;
+  }
+}
+
+/**
+ * The `arguments` string of a stored tool call as sent back to the engine. llama-server parses
+ * assistant tool-call arguments as JSON for templates that need objects (Qwen family), so one
+ * malformed call would fail every later request on the thread: the raw text is kept only when
+ * it is a JSON object, otherwise the call is replayed with `{}` (its result already carries the
+ * argument error the model saw).
+ */
+export function toolCallArguments(c: Pick<Node, 'content'>): string {
+  const raw = c.content.trim();
+  if (!raw) return '{}';
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return v && typeof v === 'object' && !Array.isArray(v) ? c.content : '{}';
+  } catch {
+    return '{}';
   }
 }
 

@@ -38,31 +38,71 @@ export function bareToolName(name: string): string {
   return parts.length >= 3 ? parts.slice(2).join('.') : name;
 }
 
-/** Best-effort payment amount in USD from tool arguments; null when unknown or not USD. */
+const AMOUNT_KEYS = ['amount_usd', 'amount', 'total', 'total_usd', 'price', 'price_usd', 'cost', 'cost_usd'];
+/** Multipliers: an amount next to one of these is a unit price, not the total. */
+const QUANTITY_KEYS = ['quantity', 'qty', 'count', 'units', 'unit_count', 'number_of_items', 'num_items', 'seats'];
+/** Minor-unit fields (Stripe-style cents): the major-unit reading would be 100× too small. */
+const MINOR_UNIT_KEY = /(cents|minor|^unit_amount$|_in_cents$|_minor_units?$)/i;
+
+function amountValue(v: unknown): number | null | 'invalid' {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 'invalid';
+  if (typeof v === 'string') {
+    const m = /^\s*(?:US)?\$?\s*(\d+(?:\.\d{1,2})?)\s*(?:usd)?\s*$/i.exec(v);
+    return m ? Number(m[1]) : 'invalid';
+  }
+  if (v === undefined || v === null) return null;
+  return 'invalid';
+}
+
+/**
+ * The payment amount in USD from tool arguments, only when it is unambiguous; null otherwise
+ * (and the call then needs approval). Unambiguous means: exactly one positive, finite amount
+ * anywhere in the arguments (up to four levels deep; repeated keys must agree), no quantity
+ * multiplier other than 1, no line-item arrays, no minor-unit (cents) fields and no currency
+ * other than USD. Real money moves on this answer, so any doubt returns null.
+ */
 export function paymentAmountUsd(args: unknown): number | null {
-  if (!args || typeof args !== 'object') return null;
-  const scan = (o: Record<string, unknown>, depth: number): number | null => {
-    const currency = o.currency;
-    if (typeof currency === 'string' && currency.trim().toUpperCase() !== 'USD') return null;
-    for (const key of ['amount_usd', 'amount', 'total', 'price', 'cost']) {
-      const v = o[key];
-      if (typeof v === 'number' && Number.isFinite(v)) return v;
-      if (typeof v === 'string') {
-        const m = /^\s*(?:US)?\$?\s*(\d+(?:[.,]\d{1,2})?)\s*(?:usd)?\s*$/i.exec(v);
-        if (m) return Number(m[1]!.replace(',', '.'));
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  const amounts: number[] = [];
+  let ambiguous = false;
+  const scan = (o: Record<string, unknown>, depth: number): void => {
+    for (const [key, v] of Object.entries(o)) {
+      const k = key.toLowerCase();
+      if (k === 'currency' || k === 'currency_code') {
+        if (typeof v !== 'string' || v.trim().toUpperCase() !== 'USD') ambiguous = true;
+        continue;
+      }
+      if (MINOR_UNIT_KEY.test(k)) {
+        ambiguous = true;
+        continue;
+      }
+      if (QUANTITY_KEYS.includes(k)) {
+        if (v !== 1 && v !== '1') ambiguous = true;
+        continue;
+      }
+      if (AMOUNT_KEYS.includes(k)) {
+        const n = amountValue(v);
+        if (n === 'invalid') ambiguous = true;
+        else if (n !== null) amounts.push(n);
+        continue;
+      }
+      if (Array.isArray(v)) {
+        // Line items, split payments, multiple recipients: never auto-pay.
+        if (v.some((x) => x !== null && typeof x === 'object')) ambiguous = true;
+        continue;
+      }
+      if (v && typeof v === 'object') {
+        if (depth > 0) scan(v as Record<string, unknown>, depth - 1);
+        else ambiguous = true;
       }
     }
-    if (depth > 0) {
-      for (const v of Object.values(o)) {
-        if (v && typeof v === 'object' && !Array.isArray(v)) {
-          const found = scan(v as Record<string, unknown>, depth - 1);
-          if (found !== null) return found;
-        }
-      }
-    }
-    return null;
   };
-  return scan(args as Record<string, unknown>, 1);
+  scan(args as Record<string, unknown>, 4);
+  if (ambiguous || amounts.length === 0) return null;
+  const first = amounts[0]!;
+  if (amounts.some((a) => a !== first)) return null;
+  if (!(first > 0) || !Number.isFinite(first)) return null;
+  return first;
 }
 
 /** Whether a call writes (§4.3 `isWrite`). Built-ins without a connection are gated only when destructive. */

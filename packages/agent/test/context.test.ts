@@ -218,7 +218,7 @@ describe('compaction (§4.5) and history_expand', () => {
     expect(compactReq.slot).toBe(3);
     expect(JSON.stringify(compactReq.body.messages[1])).toContain(`[n:${userIds[0]}] user: Message number 0`);
     // Main was warmed and saved for restore on slot 0.
-    expect(h.agent.threads.state(MAIN).slot_restore).toMatch(/^main-compacted-/);
+    expect(h.agent.threads.state(MAIN).slot_restore).toBe('main-compacted');
 
     // Next turn: summaries + only the raw nodes after covers_to.
     const before = h.mock.requests.length;
