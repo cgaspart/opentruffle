@@ -459,6 +459,13 @@ interface with a fake:
 
 The inference contract suite (`packages/inference/test/contract.ts`) runs the same assertions
 against `mock-llm` in CI and against a real llama-server when `OT_ENGINE_URL` is set, so the mock
-cannot drift from the engine unnoticed. Hardware verification (performance baselines, the Dream
-smoke test, the memory budget, LoRA hot-swap) is still to be done on a real box. See the
-[project status](../README.md#project-status).
+cannot drift from the engine unnoticed.
+
+The cross-view end-to-end suite (`tests/e2e`, `pnpm test:e2e`) runs Playwright against the real
+server with every package composed, `mock-llm` and the built PWA. The box is seeded with the
+devworld (`packages/devworld`): a deterministic persona with months of email, Slack, calendar,
+chats, memories, Home cards, media and two past Dream nights, generated from a fixed seed. Desktop
+Chromium runs every journey and WebKit with an iPhone profile runs the ones tagged `@mobile`.
+
+Hardware verification (performance baselines, the Dream smoke test, the memory budget, LoRA
+hot-swap) is still to be done on a real box. See the [project status](../README.md#project-status).

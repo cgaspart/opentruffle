@@ -200,8 +200,6 @@ Every item below exists in the code on `main`. Paths point at where it lives.
 
 ### Not built yet
 
-- `packages/devworld` (the seeded demo persona) and the cross-view end-to-end suite under
-  `tests/e2e` are placeholders.
 - Planned for v1.x or later (spec §1): a Tauri tray app, iMessage (BlueBubbles) and WhatsApp
   bridges, OpenRGB lighting, importing Truffle app manifests, scaffolding apps from Convo,
   "rebase dreams" onto a new base model, native iOS widgets, and a bot that joins online meetings.
@@ -446,7 +444,7 @@ packages/
   server/        Composition root, auth, SSE, static PWA, /v1, /mcp, system routes, updates, backups
   cli/           The `ot` command line
   web/           React 19 PWA (Vite, Tailwind 4, TanStack Router and Query, Motion, sigma.js)
-  devworld/      Placeholder for the seeded demo world
+  devworld/      Seeded demo persona (Sam) and the stack launcher for the cross-view E2E suite
 python/dream-trainer/  ot_dream: QLoRA self-distillation, likelihood evals, GGUF export (PyTorch, PEFT)
 sdk/python/            opentruffle_app: Python SDK for apps
 templates/app-python/  App template used by `ot apps create`
@@ -458,19 +456,20 @@ docs/                  User guide, architecture, install, app SDK, agent skills,
 
 ## Development
 
-| Command                                                 | What it does                                                                                              |
-| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `pnpm dev`                                              | The full stack on mock engines (see above)                                                                |
-| `pnpm test`                                             | Every package's Vitest suite (sources resolved directly, no build needed)                                 |
-| `pnpm typecheck`                                        | `tsc --noEmit` in every package                                                                           |
-| `pnpm build`                                            | Build every package, including the PWA                                                                    |
-| `pnpm lint` / `pnpm lint:fix`                           | Biome lint and format check / auto-fix                                                                    |
-| `pnpm --filter @opentruffle/server test:int`            | The server integration suite (all modules + mock-llm)                                                     |
-| `pnpm --filter @opentruffle/web test:e2e`               | Playwright suites for the PWA (also `test:e2e:home`, `:map`, `:dream`, `:settings`)                       |
-| `pnpm --filter @opentruffle/connectors test:containers` | Connector tests against containerised mail and calendar servers (needs Docker)                            |
-| `OT_ENGINE_URL=http://127.0.0.1:7301 pnpm test`         | Also runs the inference contract suite against a real llama-server                                        |
-| `cd python/dream-trainer && uv run pytest`              | Dream trainer tests on CPU                                                                                |
-| `deploy/test/run.sh all`                                | shellcheck, bats in Ubuntu and Fedora containers, `--dry-run` installs, engine-flag checks (needs Docker) |
+| Command                                                 | What it does                                                                                                                                                                   |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pnpm dev`                                              | The full stack on mock engines (see above)                                                                                                                                     |
+| `pnpm test`                                             | Every package's Vitest suite (sources resolved directly, no build needed)                                                                                                      |
+| `pnpm typecheck`                                        | `tsc --noEmit` in every package                                                                                                                                                |
+| `pnpm build`                                            | Build every package, including the PWA                                                                                                                                         |
+| `pnpm lint` / `pnpm lint:fix`                           | Biome lint and format check / auto-fix                                                                                                                                         |
+| `pnpm --filter @opentruffle/server test:int`            | The server integration suite (all modules + mock-llm)                                                                                                                          |
+| `pnpm --filter @opentruffle/web test:e2e`               | Playwright suites for the PWA (also `test:e2e:home`, `:map`, `:dream`, `:settings`)                                                                                            |
+| `pnpm test:e2e`                                         | Builds, then runs the cross-view Playwright journeys in `tests/e2e` against the real server seeded with the devworld (run `pnpm exec playwright install chromium webkit` once) |
+| `pnpm --filter @opentruffle/connectors test:containers` | Connector tests against containerised mail and calendar servers (needs Docker)                                                                                                 |
+| `OT_ENGINE_URL=http://127.0.0.1:7301 pnpm test`         | Also runs the inference contract suite against a real llama-server                                                                                                             |
+| `cd python/dream-trainer && uv run pytest`              | Dream trainer tests on CPU                                                                                                                                                     |
+| `deploy/test/run.sh all`                                | shellcheck, bats in Ubuntu and Fedora containers, `--dry-run` installs, engine-flag checks (needs Docker)                                                                      |
 
 CI (`.github/workflows/ci.yml`) runs lint, typecheck, build and tests on Ubuntu and macOS with
 Node 22 and 26. `images.yml` builds the container images and runs the deploy tests;
