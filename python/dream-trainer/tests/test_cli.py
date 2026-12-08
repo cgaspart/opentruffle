@@ -325,15 +325,22 @@ def test_synthetic_records_are_valid_dataset_lines(schemas: dict[str, Any]) -> N
 
 def test_synthetic_lessons_fill_the_configured_length(tokenizer: Any) -> None:
     from ot_dream.config import DATASET_RECORD
-    from ot_dream.data import prepare
+    from ot_dream.data import lesson_text, prepare
 
     recs = [DATASET_RECORD.validate_python(r) for r in synthetic_records(DOCTOR_SEQ)]
     data = prepare(recs, tokenizer, DOCTOR_SEQ, 4)
     assert data.skipped == []
     assert {len(ex.student.input_ids) for ex in data.train_lessons} == {DOCTOR_SEQ}
-    # Left truncation dropped history only: the completion is still scored whole.
+    assert {len(ex.teacher.input_ids) for ex in data.train_lessons} == {DOCTOR_SEQ}
+    # Truncation dropped history only: the completion is still scored whole ...
     text = tokenizer.decode(list(data.train_lessons[0].student.scored_ids))
     assert text.endswith("an hour before it starts.<|im_end|>")
+    # ... and the teacher keeps its lesson, so the smoke test distils from a real teacher.
+    for ex, rec in zip(data.train_lessons, [r for r in recs if r.type == "lesson" and r.split == "train"], strict=True):
+        teacher = tokenizer.decode(list(ex.teacher.input_ids))
+        assert teacher.startswith("<|im_start|>system\nYou are a helpful assistant.\n<lesson>")
+        assert f"<lesson>{lesson_text(rec)}</lesson>" in teacher
+        assert "Note 0:" not in teacher  # the earlier turns were dropped whole
 
 
 def _doctor(tiny_base: Path, work: Path, emitter: Emitter | None = None, **kw: Any) -> Any:

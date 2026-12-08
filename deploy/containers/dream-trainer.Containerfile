@@ -15,6 +15,9 @@
 # Run (the orchestrator does this; spec §4.7.3). The image has no entrypoint: the command names the
 # program, exactly as in the spec. The eval pack built by scripts/build-evals-pack.py must be mounted
 # at /evals; without it the trainer refuses to produce an adapter the gate cannot check.
+# CONTRACT GAP (reported for the orchestrator, chunk 10a): the spec's command lacks the
+# `-v <data>/evals:/evals:ro` mount and `--group-add keep-groups`; the launcher must add both. The pack
+# is host data (<data>/evals, spec §3 layout), deliberately not baked into the image.
 #   podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups --memory 96g \
 #     -v models/core-hf:/base:ro -v dream/<night>:/work -v adapters:/adapters -v evals:/evals:ro \
 #     ot-dream-trainer ot-dream run --config /work/config.json

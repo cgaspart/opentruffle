@@ -199,3 +199,67 @@ def test_abortable_raises_on_the_main_thread_only() -> None:
     stop = StopFlags()
     stop.request("outside")  # no abortable phase: just a flag
     assert stop() and stop.reason == "outside"
+
+
+def test_abort_is_not_swallowed_by_except_exception() -> None:
+    """Libraries that catch ``Exception`` around each step of a load (transformers' conversion-error
+    wrapper) must not swallow the abort, nor turn it into a failure of their own."""
+    stop = StopFlags()
+    reached: list[int] = []
+
+    def library_load() -> None:
+        errors = []
+        for i in range(3):
+            try:
+                if i == 1:
+                    stop.request("received SIGTERM")
+                reached.append(i)
+            except Exception as e:  # pragma: no cover - the abort is a BaseException
+                errors.append(e)
+        if errors:  # pragma: no cover
+            raise RuntimeError("We encountered some issues during automatic conversion of the weights")
+
+    phase = stop.abortable("while loading the base model")
+    with pytest.raises(Interrupted, match="received SIGTERM while loading the base model") as info, phase:
+        library_load()
+    assert reached == [0] and info.value.saved is None
+
+
+def test_an_error_escaping_a_stopped_phase_is_the_stop() -> None:
+    stop = StopFlags()
+
+    def from_thread() -> None:
+        stop.request("memory usage 91.0 GiB reached 95% of the 96.0 GiB limit")
+
+    with pytest.raises(Interrupted, match=r"memory usage .* while loading") as info, stop.abortable("while loading"):
+        t = threading.Thread(target=from_thread)
+        t.start()
+        t.join()
+        raise RuntimeError("We encountered some issues during automatic conversion of the weights")
+    assert isinstance(info.value.__cause__, RuntimeError)
+    # Without a stop request an error is an error.
+    with pytest.raises(RuntimeError, match="conversion"), StopFlags().abortable("while loading"):
+        raise RuntimeError("conversion")
+
+
+def test_sigterm_aborts_the_real_nf4_load(tiny_base: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stop inside transformers' quantise op (run under ``log_conversion_errors``) aborts the load."""
+    from ot_dream.quant import Nf4Experts
+
+    stop = StopFlags()
+    calls = {"n": 0}
+    original = Nf4Experts.quantize_
+
+    def quantize_(self: Any, name: str, weight: torch.Tensor) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            stop.request("received SIGTERM")
+        return original(self, name, weight)
+
+    monkeypatch.setattr(Nf4Experts, "quantize_", quantize_)
+    monkeypatch.setenv("OT_DREAM_DTYPE", "bf16")
+    phase = stop.abortable("while loading the base model")
+    with pytest.raises(Interrupted, match="received SIGTERM while loading the base model") as info, phase:
+        load_base_model(str(tiny_base), torch.device("cpu"), quantize=True)
+    assert calls["n"] == 1  # aborted at the first expert tensor, not after the whole load
+    assert info.value.saved is None

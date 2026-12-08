@@ -58,7 +58,11 @@ def setup_logging(log_file: Path | None = None, level: int = logging.INFO) -> No
 
 
 def install_sigterm(stop: StopFlags) -> dict[int, object]:
-    """Route SIGTERM/SIGINT to a cooperative stop; returns the previous handlers."""
+    """Route SIGTERM/SIGINT to a cooperative stop; returns the previous handlers.
+
+    The memory watchdog wakes the main thread through the same handler (``stop.wake_signal``), so a
+    trip during model loading aborts the load like a SIGTERM would.
+    """
 
     def handler(signum: int, _frame: FrameType | None) -> None:
         stop.request(f"received {signal.Signals(signum).name}")
@@ -66,6 +70,7 @@ def install_sigterm(stop: StopFlags) -> dict[int, object]:
     previous: dict[int, object] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):
         previous[sig] = signal.signal(sig, handler)
+    stop.wake_signal = signal.SIGTERM
     return previous
 
 
@@ -181,11 +186,15 @@ def _cmd_validate(args: argparse.Namespace, out: IO[str]) -> int:
 
 def _guarded(fn: Callable[[], object], emitter: Emitter) -> int:
     from .teacher import Interrupted
+    from .train import AbortPhase
 
     try:
         fn()
     except Interrupted as e:
         emitter.error(f"interrupted: {e.describe()}", fatal=True)
+        return EXIT_SIGTERM
+    except AbortPhase as e:  # only if the abort landed on the edge of its phase; normally converted there
+        emitter.error(f"interrupted: stop requested {e.where}; nothing was saved", fatal=True)
         return EXIT_SIGTERM
     except Exception as e:
         log.exception("trainer failed")

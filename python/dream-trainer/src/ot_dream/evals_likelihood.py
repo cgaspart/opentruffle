@@ -317,8 +317,10 @@ def paired_bootstrap_se(
     if n < 2 or resamples < 2:
         return 0.0
     idx = rng.integers(0, n, size=(resamples, n))
-    deltas = _aggregate_batch(measure, *cand, idx) - _aggregate_batch(measure, *best, idx)
-    return float(np.std(deltas, ddof=1))
+    # A diverged item makes the SE non-finite; the caller handles that (fail closed), no warning needed.
+    with np.errstate(invalid="ignore", over="ignore"):
+        deltas = _aggregate_batch(measure, *cand, idx) - _aggregate_batch(measure, *best, idx)
+        return float(np.std(deltas, ddof=1))
 
 
 def regression_delta(measure: Measure, best_value: float) -> float:

@@ -9,17 +9,25 @@ from __future__ import annotations
 
 import io
 import json
+import math
+import signal
+import time
 from pathlib import Path
 from typing import Any
 
 import jsonschema
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import load_file
 
 from conftest import FAKE_LLAMA_CPP, FIXTURES, write_night
+from ot_dream import cli, pipeline
 from ot_dream.config import AnchorRecord, load_config, load_dataset
-from ot_dream.pipeline import RunError, RunOptions, run, with_bundled_anchors
+from ot_dream.data import TokenSeq
+from ot_dream.evals_likelihood import EvalTask, Scores, Unit
+from ot_dream.memory_guard import MemoryWatchdog
+from ot_dream.pipeline import NONFINITE_SENTINEL, RunError, RunOptions, run, with_bundled_anchors
 from ot_dream.protocol import Emitter
 from ot_dream.teacher import Interrupted, TeacherCache
 from ot_dream.train import StopFlags
@@ -29,7 +37,7 @@ from pack_fixture import SMALL_N
 def _run(config: Path, buf: io.StringIO | None = None, **kw: Any) -> tuple[Any, list[dict[str, Any]]]:
     buf = buf if buf is not None else io.StringIO()
     kw.setdefault("llama_cpp_dir", str(FAKE_LLAMA_CPP))
-    opts = RunOptions(watchdog=False, **kw)
+    opts = RunOptions(watchdog=None, **kw)
     out = run(load_config(config), Emitter(buf), opts)
     return out, _lines(buf)
 
@@ -299,3 +307,95 @@ def test_dataset_without_train_lessons_is_fatal(tiny_base: Path, tmp_path: Path)
     ds.write_text("\n".join(keep) + "\n")
     with pytest.raises(RunError, match="no trainable lessons"):
         _run(cfg)
+
+
+def test_memory_watchdog_trip_aborts_a_slow_model_load(tiny_base: Path, tmp_path: Path) -> None:
+    """The watchdog runs during the load and a trip there aborts it at once (spec §2.6, §9)."""
+    cfg = write_night(tmp_path, tiny_base, pack=None, export={"gguf": False})
+    usage = {"bytes": 10}
+    dogs: list[MemoryWatchdog] = []
+    loader = {"started": False, "finished": False}
+
+    def watchdog(on_trip: Any) -> MemoryWatchdog:
+        dog = MemoryWatchdog(
+            interval_s=0.01,
+            usage_reader=lambda: usage["bytes"],
+            limit_reader=lambda: 100,
+            available_reader=lambda: None,
+            on_trip=on_trip,
+        )
+        dogs.append(dog)
+        return dog
+
+    def slow_loader(_base: str, _device: torch.device, _quantize: bool) -> Any:
+        loader["started"] = True
+        usage["bytes"] = 99  # bf16 shards + page cache: past 95% of the limit
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            time.sleep(0.005)
+        loader["finished"] = True
+        raise AssertionError("the load was not aborted")
+
+    stop = StopFlags()
+    previous = cli.install_sigterm(stop)
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(Interrupted, match=r"memory usage .* while loading the base model") as info:
+            run(
+                load_config(cfg),
+                Emitter(io.StringIO()),
+                RunOptions(run_evals=False, stop=stop, watchdog=watchdog, load_model=slow_loader),
+            )
+    finally:
+        for sig, h in previous.items():
+            signal.signal(sig, h)  # type: ignore[arg-type]
+    assert loader["started"] and not loader["finished"]
+    assert time.monotonic() - t0 < 20
+    assert info.value.saved is None
+    assert dogs and dogs[0].tripped.is_set() and dogs[0]._stop.is_set()  # stopped with the run
+
+
+def _eval_task(metric: str, n: int) -> EvalTask:
+    units = [Unit(f"{metric}-{i}", (TokenSeq((1, 2, 3), 1),)) for i in range(n)]
+    return EvalTask(metric, "likelihood", "text", "ppl", False, units=units)
+
+
+def _fake_scores(per_adapter: dict[str | None, dict[str, np.ndarray]]) -> Any:
+    def score(_model: Any, tasks: list[EvalTask], adapter: str | None, _progress: Any, _stop: Any) -> dict[str, Scores]:
+        return {t.metric: Scores(per_adapter[adapter][t.metric], np.ones(len(t.units))) for t in tasks}
+
+    return score
+
+
+def test_a_non_finite_candidate_is_a_regression(
+    tiny_base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    n = 8
+    finite = np.full(n, -1.0)
+    diverged = finite.copy()
+    diverged[3] = -math.inf  # one item with zero probability: perplexity is inf
+    scores: dict[str | None, dict[str, np.ndarray]] = {
+        pipeline.CANDIDATE: {"needle_16k_ll": diverged, "flores_ppl": finite, "wikitext_ppl": finite * 2},
+        "best": {"needle_16k_ll": finite, "flores_ppl": diverged, "wikitext_ppl": finite * 2},
+    }
+    monkeypatch.setattr(pipeline, "score_tasks", _fake_scores(scores))
+    cfg = load_config(write_night(tmp_path, tiny_base, pack=None))
+    buf = io.StringIO()
+    tasks = [_eval_task(m, n) for m in ("needle_16k_ll", "flores_ppl", "wikitext_ppl")]
+    evals = pipeline._run_evals(None, tasks, "best", cfg, Emitter(buf), StopFlags(), time.time, math.inf)
+
+    by_metric = {r.metric: r for r in evals.likelihood}
+    # The candidate diverged: reported, finite, regressed.
+    needle = by_metric["needle_16k_ll"]
+    assert needle.regressed and not needle.improved
+    assert needle.candidate == NONFINITE_SENTINEL and math.isfinite(needle.delta) and needle.delta > 0
+    assert math.isclose(needle.best, math.e)
+    json.dumps(evals.model_dump(mode="json"), allow_nan=False)  # valid JSON for the gate
+    # The best diverged: the candidate cannot be judged against it; skipped (absent = reject at the gate).
+    assert "flores_ppl" not in by_metric
+    assert not by_metric["wikitext_ppl"].regressed
+    errors = [line["message"] for line in _lines(buf) if line["type"] == "error"]
+    assert any("needle_16k_ll" in m and "regressed" in m for m in errors)
+    assert any("flores_ppl skipped" in m for m in errors)
+    evals_lines = [line["result"]["metric"] for line in _lines(buf) if line["type"] == "eval"]
+    assert evals_lines == ["needle_16k_ll", "wikitext_ppl"]

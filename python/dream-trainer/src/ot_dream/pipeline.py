@@ -8,10 +8,15 @@ metrics.json}`` (``metrics.json`` written last marks a complete adapter), ``/wor
 ``/work/teacher_topk.safetensors``, ``/work/train.log`` and the JSONL stream on stdout.
 
 Fail-closed rules: an unusable eval pack is fatal (the gate must be able to check every regression
-metric); metrics that are skipped (deadline, no scorable items, non-finite results) are announced
-with a non-fatal ``error`` line each and are absent from ``evals.json``.
+metric). A candidate whose value is not finite (NaN/inf perplexity or log-likelihood) while the best's
+is, is the worst regression there is: it is written to ``evals.json`` with ``regressed=true`` and a
+finite sentinel value (:data:`NONFINITE_SENTINEL`) plus a non-fatal ``error`` line. Metrics that cannot
+be judged at all (deadline, no scorable items, a non-finite *best*) are announced with a non-fatal
+``error`` line each and are absent from ``evals.json``; the gate must treat an absent metric as a
+reject (contract gap: ``TrainerEvalsFile`` does not list the expected metrics).
 
-Stopping (Wake / memory watchdog): loading the model aborts at once, the teacher pre-pass keeps the
+Stopping (Wake / memory watchdog): the watchdog runs from the model load to the end of the export.
+Loading the model aborts at once (a watchdog trip wakes the main thread), the teacher pre-pass keeps the
 entries computed so far, training checkpoints, and a stop during the evals or the GGUF conversion
 keeps the finished training (the checkpoint is marked ``trained``). The same config run again
 resumes from whatever was saved.
@@ -21,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import time
 from collections.abc import Callable
@@ -80,6 +86,10 @@ from .train import Checkpointer, StopFlags, Trainer, TrainPlan, TrainResult, eva
 
 log = logging.getLogger("ot_dream.pipeline")
 
+#: Stands in for a non-finite candidate value (JSON has no NaN/inf): ±1e30, on the losing side of the
+#: metric's direction, so every reader sees a regression while sums and ratios stay finite.
+NONFINITE_SENTINEL = 1e30
+
 #: Seconds kept free at the end of the run for the GGUF conversion and writing the outputs.
 EXPORT_RESERVE_S = 300.0
 SAVE_RESERVE_S = 60.0
@@ -91,6 +101,13 @@ class RunError(RuntimeError):
     """A fatal, explained failure of the trainer run."""
 
 
+WatchdogFactory = Callable[[Callable[[str], None]], memory_guard.MemoryWatchdog]
+
+
+def default_watchdog(on_trip: Callable[[str], None]) -> memory_guard.MemoryWatchdog:
+    return memory_guard.MemoryWatchdog(on_trip=on_trip)
+
+
 @dataclass
 class RunOptions:
     max_steps: int | None = None
@@ -100,7 +117,8 @@ class RunOptions:
     convert_runner: Runner = subprocess_runner
     stop: StopFlags = field(default_factory=StopFlags)
     clock: Callable[[], float] = time.time
-    watchdog: bool = True
+    #: Builds the memory watchdog from the stop callback it must call on a trip; None disables it.
+    watchdog: WatchdogFactory | None = default_watchdog
     load_model: Callable[[str, torch.device, bool], Any] = load_base_model
 
 
@@ -172,9 +190,18 @@ def plan_eval_tasks(cfg: TrainerConfig, tokenizer: Any, data: PreparedData, emit
         except PackError as e:
             raise RunError(
                 f"likelihood evals unavailable: {e}. Without them the gate cannot check for regressions; "
-                f"mount the built eval pack at {cfg.evals.pack_dir}"
+                f"mount the built eval pack at {cfg.evals.pack_dir} "
+                f"(podman run ... -v <data>/evals:{cfg.evals.pack_dir}:ro)"
             ) from e
     return tasks
+
+
+def nonfinite_regression(r: EvalResult) -> EvalResult:
+    """Fail closed on a candidate that diverged on a metric: a finite, maximally bad stand-in, regressed."""
+    worst = -NONFINITE_SENTINEL if r.higher_is_better else NONFINITE_SENTINEL
+    return r.model_copy(
+        update={"candidate": worst, "delta": worst - r.best, "se": 0.0, "regressed": True, "improved": False}
+    )
 
 
 def _run_evals(
@@ -209,6 +236,15 @@ def _run_evals(
         done += len(task.units)
         for r in compare([task], cand, best, cfg.evals.bootstrap, cfg.seed):
             if not result_is_finite(r):
+                if math.isfinite(r.best) and not math.isfinite(r.candidate):
+                    r = nonfinite_regression(r)
+                    emitter.error(
+                        f"eval {r.metric}: the candidate's value is not finite (best={r.best}); reported as regressed",
+                        fatal=False,
+                    )
+                    emitter.eval(r)
+                    results.append(r)
+                    continue
                 emitter.error(
                     f"eval {r.metric} skipped: non-finite result (candidate={r.candidate}, best={r.best}, se={r.se})",
                     fatal=False,
@@ -267,30 +303,32 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
     tasks: list[EvalTask] = plan_eval_tasks(cfg, tokenizer, data, emitter) if opts.run_evals else []
     eval_tokens = 2 * sum(t.tokens for t in tasks)
 
-    # -- model ---------------------------------------------------------------------------------
-    emitter.progress("teacher", 0.0, "loading the base model")
-    with stop.abortable("while loading the base model"):
-        model = opts.load_model(str(base_dir), device, quantize)
-    targets = resolve_for_model(model, cfg.lora.target_regex)
-    log.info("LoRA targets: %d modules %s", len(targets), targets.groups)
-    emitter.metric("lora_targets", len(targets))
-    model = enable_checkpointing(model, quantize)
-    model = attach_candidate(
-        model, list(targets.names), cfg.lora.r, cfg.lora.alpha, cfg.lora.dropout, cfg.init_adapter_dir
-    )
-    alpha = float(model.peft_config[CANDIDATE].lora_alpha)
-    stop.check("after loading the base model")
-
     fp = fingerprint(data.train_lessons, cfg.loss.topk, cfg.teacher_adapter_dir, str(base_dir))
     run_key = f"{cfg.night}|{cfg.output_adapter_id}|{fp}"
     checkpointer = Checkpointer(work / "checkpoint", run_key)
     trained_note = "trained adapter kept (checkpoint marked trained); a rerun resumes at the evals"
 
-    watchdog = memory_guard.MemoryWatchdog() if opts.watchdog else None
+    # The watchdog covers the load too: bf16 tensors quantised on the fly and the page cache filling
+    # from /base make it the riskiest phase. A trip there aborts the load (StopFlags.wake_signal).
+    watchdog = opts.watchdog(stop.request) if opts.watchdog is not None else None
     if watchdog is not None:
         watchdog.start()
         stop.extra.append(lambda: watchdog.reason if watchdog.tripped.is_set() else None)
     try:
+        # -- model -----------------------------------------------------------------------------
+        emitter.progress("teacher", 0.0, "loading the base model")
+        with stop.abortable("while loading the base model"):
+            model = opts.load_model(str(base_dir), device, quantize)
+        targets = resolve_for_model(model, cfg.lora.target_regex)
+        log.info("LoRA targets: %d modules %s", len(targets), targets.groups)
+        emitter.metric("lora_targets", len(targets))
+        model = enable_checkpointing(model, quantize)
+        model = attach_candidate(
+            model, list(targets.names), cfg.lora.r, cfg.lora.alpha, cfg.lora.dropout, cfg.init_adapter_dir
+        )
+        alpha = float(model.peft_config[CANDIDATE].lora_alpha)
+        stop.check("after loading the base model")
+
         previous = checkpointer.peek()
         if previous is not None and previous.get("trained"):
             # -- training already finished in an interrupted run -----------------------------------
@@ -321,28 +359,28 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
             except Interrupted as e:
                 raise Interrupted(e.reason, trained_note) from e
             write_json(work / "evals.json", evals.model_dump(mode="json"))
+
+        # -- export ----------------------------------------------------------------------------
+        gguf_path: str | None = None
+        if cfg.export.gguf:
+            stop.check("before the GGUF conversion", trained_note)
+            emitter.progress("converting", 0.0, "convert_lora_to_gguf")
+            try:
+                exported = convert_adapter(
+                    out_dir,
+                    base_dir,
+                    expected_alpha=alpha,
+                    llama_cpp=opts.llama_cpp_dir,
+                    runner=opts.convert_runner,
+                    should_stop=stop,
+                )
+            except Interrupted as e:
+                raise Interrupted(e.reason, trained_note) from e
+            gguf_path = str(exported.gguf_path)
+            emitter.progress("converting", 100.0, exported.gguf_path.name)
     finally:
         if watchdog is not None:
             watchdog.stop()
-
-    # -- export --------------------------------------------------------------------------------
-    gguf_path: str | None = None
-    if cfg.export.gguf:
-        stop.check("before the GGUF conversion", trained_note)
-        emitter.progress("converting", 0.0, "convert_lora_to_gguf")
-        try:
-            exported = convert_adapter(
-                out_dir,
-                base_dir,
-                expected_alpha=alpha,
-                llama_cpp=opts.llama_cpp_dir,
-                runner=opts.convert_runner,
-                should_stop=stop,
-            )
-        except Interrupted as e:
-            raise Interrupted(e.reason, trained_note) from e
-        gguf_path = str(exported.gguf_path)
-        emitter.progress("converting", 100.0, exported.gguf_path.name)
 
     metrics = TrainerMetricsFile(
         schema_version=1,

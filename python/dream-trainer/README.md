@@ -33,12 +33,33 @@ stdout carries only the protocol; logs go to stderr and `/work/train.log`.
 
 The eval pack is required: without it (or with a corrupt or incomplete pack) `run` fails before
 training with `likelihood evals unavailable: ...`, because the gate could not check the candidate for
-regressions. A metric listed explicitly in `evals.metrics` but missing from the pack, a metric with no
-scorable item, and a non-finite result are reported as non-fatal `error` lines and left out of
+regressions. A candidate value that is not finite (NaN/inf perplexity or log-likelihood) while the
+best's is finite is the worst regression: it is written to `evals.json` with `regressed: true`,
+`candidate: ±1e30` (on the losing side) and `se: 0`, plus a non-fatal `error` line. A metric listed
+explicitly in `evals.metrics` but missing from the pack, a metric with no scorable item, a metric cut
+by the deadline and a non-finite _best_ value are reported as non-fatal `error` lines and left out of
 `evals.json`; the gate must treat any expected metric that is absent as a reason to reject. Metrics
 scored on fewer than 5 paired items are reported with `improved: false, regressed: false` (and a note).
 When `dataset.jsonl` has no `source: "bundled"` anchors, the pack's `anchors.jsonl` (generic chat and
 tool trajectories, disjoint from the eval items) is used for anchor replay.
+
+Over-long conversations are fitted into `optim.max_seq_len` without touching the system section
+(system prompt, `<lesson>`, insights and the tool definitions): earlier exchanges are dropped whole,
+oldest first, then the oldest assistant/tool turns after the last user message, and only then the
+oldest text of the last user message. The student prompt drops exactly what its teacher prompt
+dropped. A lesson whose `<lesson>` block still cannot fit next to the completion is skipped (reported
+in the non-fatal "records could not be scored" line).
+
+### Contract gaps
+
+- The spec's run command (§4.7.3) lacks the eval pack mount and, under rootless podman, the device
+  groups: the orchestrator must add `-v <data>/evals:/evals:ro` (the `TrainerConfig.evals.pack_dir`
+  default) and `--group-add keep-groups`, or every night fails with `likelihood evals unavailable`.
+  The pack is host data (`<data>/evals/`, built by `scripts/build-evals-pack.py` from pinned dataset
+  revisions), not part of the image.
+- `TrainerEvalsFile` does not list the metrics the trainer was asked for, so a metric that could not
+  be judged is simply absent. The gate must reject a candidate when any of the 15 likelihood and 3
+  personalization metrics (or the ones named in `evals.metrics`) is missing from `evals.json`.
 
 ## Command line
 
@@ -96,9 +117,10 @@ bf16 (`ot_dream/quant.py`). Embeddings (including Qwen4's n-gram tables), the LM
 the vision tower and the MTP head stay bf16; a post-load audit fails the run if anything else is
 still 16-bit. Frozen weights are never upcast to fp32. Before loading, the peak is estimated from the
 checkpoint's shard headers (NF4 vs kept parameters, plus 12 GiB for activations and optimizer) and
-checked against the cgroup limit and `MemAvailable`. During the run a watchdog trips like a SIGTERM
-when the cgroup working set (`memory.current` minus the reclaimable page cache) plus the GPU
-allocator's reservations reach 95% of the limit, or when `MemAvailable` drops below 2 GiB.
+checked against the cgroup limit and `MemAvailable`. From the model load to the end of the export a
+watchdog trips like a SIGTERM (during the load it aborts at once, mid-tensor) when the cgroup working
+set (`memory.current` minus the reclaimable page cache) plus the GPU allocator's reservations reach
+95% of the limit, or when `MemAvailable` drops below 2 GiB.
 
 ## Container
 

@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import _thread
 import json
 import logging
 import math
@@ -59,12 +60,29 @@ class NonFiniteError(RuntimeError):
     """Training diverged: repeated non-finite losses or gradients."""
 
 
+class AbortPhase(BaseException):
+    """Raised by a stop request inside :meth:`StopFlags.abortable`; converted to :class:`Interrupted` there.
+
+    A ``BaseException`` (like ``KeyboardInterrupt``) on purpose: transformers wraps every weight
+    conversion and quantisation op of ``from_pretrained`` in ``except Exception`` (it logs the error,
+    skips the parameter and keeps loading), which would swallow an ordinary exception and let the
+    whole ~100 GB load run to the end.
+    """
+
+    def __init__(self, where: str) -> None:
+        super().__init__(where)
+        self.where = where
+
+
 class StopFlags:
     """Cooperative stop: SIGTERM handler, memory watchdog and tests set it.
 
     Most phases poll it between units of work. Inside :meth:`abortable` (model loading, where there is
     nothing to save and no safe point to poll) a request made on the main thread, which is where
-    signal handlers run, raises :class:`Interrupted` immediately instead.
+    signal handlers run, raises at once instead. A request from another thread (the memory watchdog)
+    during an abortable phase wakes the main thread through ``wake_signal``: the CLI sets it to the
+    signal its handler is installed for, and :func:`_thread.interrupt_main` then runs that handler on
+    the main thread, which re-enters :meth:`request` there and aborts the phase.
     """
 
     def __init__(self) -> None:
@@ -72,15 +90,23 @@ class StopFlags:
         self.reason: str | None = None
         self.extra: list[Callable[[], str | None]] = []
         self._abortable: str | None = None
+        #: Signal whose Python handler calls :meth:`request` (set by ``cli.install_sigterm``).
+        self.wake_signal: int | None = None
 
     def request(self, reason: str) -> None:
         if not self._event.is_set():
             self.reason = reason
             self._event.set()
         where = self._abortable
-        if where is not None and threading.current_thread() is threading.main_thread():
+        if where is None:
+            return
+        if threading.current_thread() is threading.main_thread():
             self._abortable = None
-            raise Interrupted(f"{self.reason} {where}")
+            raise AbortPhase(where)
+        if self.wake_signal is not None:
+            # Simulates the signal on the main thread (no real signal is sent): its handler runs at the
+            # next bytecode boundary and raises there. A no-op when the handler is not a Python one.
+            _thread.interrupt_main(self.wake_signal)
 
     def __call__(self) -> bool:
         if self._event.is_set():
@@ -92,18 +118,34 @@ class StopFlags:
                 return True
         return False
 
+    def interrupted(self, where: str, saved: str | None = None) -> Interrupted:
+        return Interrupted(f"{self.reason or 'stop requested'} {where}", saved)
+
     def check(self, where: str, saved: str | None = None) -> None:
         """Raise :class:`Interrupted` if a stop was requested."""
         if self():
-            raise Interrupted(f"{self.reason or 'stop requested'} {where}", saved)
+            raise self.interrupted(where, saved)
 
     @contextmanager
     def abortable(self, where: str) -> Iterator[None]:
-        """A phase that a stop request aborts at once (nothing to save)."""
+        """A phase that a stop request aborts at once (nothing to save).
+
+        Whatever escapes the phase once a stop was requested becomes :class:`Interrupted`: a library
+        may turn the abort into an error of its own (transformers reports skipped parameters as a
+        ``RuntimeError`` at the end of the load), and that is still the stop, not a failure.
+        """
         self.check(where)
-        self._abortable = where
         try:
+            self._abortable = where
             yield
+        except Interrupted:
+            raise
+        except AbortPhase as e:
+            raise self.interrupted(e.where) from None
+        except (Exception, KeyboardInterrupt) as e:
+            if self._event.is_set():
+                raise self.interrupted(where) from e
+            raise
         finally:
             self._abortable = None
         self.check(where)
@@ -434,7 +476,7 @@ class Trainer:
     def _interrupt(self, planned: int) -> Interrupted:
         self.optimizer.zero_grad(set_to_none=True)
         saved = self._checkpoint(planned)
-        return Interrupted(f"{self.stop.reason or 'stop requested'} during training", saved)
+        return self.stop.interrupted("during training", saved)
 
     # -- loop --------------------------------------------------------------------------------
 

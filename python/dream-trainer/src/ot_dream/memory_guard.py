@@ -281,11 +281,13 @@ def check_budget(
 
 
 class MemoryWatchdog:
-    """Polls memory; sets ``tripped`` when the working set exceeds ``threshold`` of the cgroup limit
-    or the host's available memory drops below ``min_available``.
+    """Polls memory; sets ``tripped`` (and calls ``on_trip`` with the reason, from the watchdog thread)
+    when the working set exceeds ``threshold`` of the cgroup limit or the host's available memory drops
+    below ``min_available``.
 
-    The run treats a trip like a SIGTERM: it saves what it can and stops instead of letting the box run
-    out of unified memory.
+    The run treats a trip like a SIGTERM: ``on_trip`` is its ``StopFlags.request``, so it saves what it
+    can and stops instead of letting the box run out of unified memory, and a trip while the model is
+    loading aborts the load at once.
     """
 
     def __init__(
@@ -296,6 +298,7 @@ class MemoryWatchdog:
         limit_reader: Callable[[], int | None] = cgroup_limit_bytes,
         available_reader: Callable[[], int | None] = available_bytes,
         min_available: int = MIN_AVAILABLE_BYTES,
+        on_trip: Callable[[str], None] | None = None,
     ) -> None:
         self.threshold = threshold
         self.interval_s = interval_s
@@ -303,6 +306,7 @@ class MemoryWatchdog:
         self._limit = limit_reader
         self._available = available_reader
         self.min_available = min_available
+        self.on_trip = on_trip
         self._stop = threading.Event()
         self.tripped = threading.Event()
         self.reason: str | None = None
@@ -330,6 +334,8 @@ class MemoryWatchdog:
         while not self._stop.wait(self.interval_s):
             if self.check_once():
                 log.warning("%s", self.reason)
+                if self.on_trip is not None and self.reason is not None:
+                    self.on_trip(self.reason)
                 return
 
     def start(self) -> MemoryWatchdog:

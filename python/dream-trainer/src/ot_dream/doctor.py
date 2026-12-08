@@ -49,7 +49,7 @@ CHAT_TIMEOUT_S = 120.0
 #: The night's training sequence length (``optim.max_seq_len`` default).
 DEFAULT_MAX_SEQ_LEN = OptimSettings().max_seq_len
 #: Characters of filler context per token of ``max_seq_len``: comfortably more than any tokenizer
-#: needs, so left truncation always cuts the synthetic sequences to exactly ``max_seq_len``.
+#: needs, so truncation always cuts the synthetic sequences to exactly ``max_seq_len``.
 FILLER_CHARS_PER_TOKEN = 8
 
 _TOPICS = [
@@ -70,29 +70,38 @@ _FILLER = (
 
 
 def _history(max_seq_len: int | None) -> list[dict[str, Any]]:
-    """Earlier turns long enough that the rendered lesson overflows ``max_seq_len`` (then left-truncated)."""
+    """Earlier turns, a few of them: truncation drops these whole (oldest first)."""
     if not max_seq_len:
         return []
-    chars = max_seq_len * FILLER_CHARS_PER_TOKEN
     turns: list[dict[str, Any]] = []
-    i = 0
-    while sum(len(t["content"]) for t in turns) < chars:
-        turns.append({"role": "user", "content": f"Note {i}: " + _FILLER * 20})
+    for i in range(3):
+        turns.append({"role": "user", "content": f"Note {i}: " + _FILLER * 4})
         turns.append({"role": "assistant", "content": f"Noted ({i})."})
-        i += 1
     return turns
+
+
+def _pasted(max_seq_len: int | None) -> str:
+    """Notes pasted into the final user message, long enough that the rendered lesson overflows
+    ``max_seq_len`` even after every earlier turn is dropped; the oldest of this text is then cut, so
+    each sequence is exactly ``max_seq_len`` tokens and the system section (the lesson) is kept."""
+    if not max_seq_len:
+        return ""
+    chars = max_seq_len * FILLER_CHARS_PER_TOKEN
+    return (_FILLER * (chars // len(_FILLER) + 1)) + "\n\n"
 
 
 def synthetic_records(max_seq_len: int | None = None) -> list[dict[str, Any]]:
     """A small but well-formed ``dataset.jsonl``: lessons in both splits plus anchors.
 
     With ``max_seq_len`` the training lessons carry enough earlier conversation that every training
-    sequence is exactly ``max_seq_len`` tokens after left truncation (the completion is kept whole).
+    sequence is exactly ``max_seq_len`` tokens after truncation (the completion and the teacher's
+    lesson are kept whole).
     """
     history = _history(max_seq_len)
+    pasted = _pasted(max_seq_len)
     records: list[dict[str, Any]] = []
     for i, (event, when, lesson) in enumerate(_TOPICS):
-        user = {"role": "user", "content": f"When is {event}?"}
+        user = {"role": "user", "content": f"{pasted}When is {event}?"}
         completion = {
             "role": "assistant",
             "content": f"{event[0].upper()}{event[1:]} is on {when}. I have added it to your calendar "
@@ -121,7 +130,10 @@ def synthetic_records(max_seq_len: int | None = None) -> list[dict[str, Any]]:
                 "type": "anchor",
                 "id": f"doctor-anchor-{i}",
                 "source": "bundled",
-                "prompt": [*history, {"role": "user", "content": f"Count from {i} to {i + 9}, separated by commas."}],
+                "prompt": [
+                    *history,
+                    {"role": "user", "content": f"{pasted}Count from {i} to {i + 9}, separated by commas."},
+                ],
                 "completion": {"role": "assistant", "content": ", ".join(str(n) for n in range(i, i + 10)) + "."},
             }
         )
