@@ -11,14 +11,14 @@ import {
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { audit, type MemoryContext, stateGet, stateSet } from './context.js';
-import { type Entities, isStrongAlias, normalizeAlias } from './entities.js';
+import { type Entities, isStrongAlias, namesCompatible, normalizeAlias } from './entities.js';
 import type { Insights } from './insights.js';
 import { completeJson } from './llm.js';
 import { renderPrompt } from './prompts.js';
 import type { Repo } from './repo.js';
 import { zonedMidnight, zonedParts } from './temporal.js';
 import { INTERNAL_TOOLS } from './trust.js';
-import { batches, contentWords, isoDay, parseJson, placeholders, truncate, uniq } from './util.js';
+import { batches, contentWords, cosine, isoDay, parseJson, placeholders, truncate, uniq } from './util.js';
 
 /**
  * Weekly review (§4.6, L11; Sunday 02:00 before Dream): pages through profile, memories,
@@ -219,29 +219,75 @@ export function createWeeklyReview(d: {
   }
 
   const activeSql = 'retired_at IS NULL AND (valid_to IS NULL OR valid_to > ?)';
+  const trustedActiveSql = `${activeSql} AND trust != 'external' AND NOT EXISTS (SELECT 1 FROM json_each(tags) WHERE json_each.value = 'needs_review')`;
+
+  function initialCompatible(a: string, b: string): boolean {
+    const A = normalizeAlias(a).split(/\s+/).filter(Boolean);
+    const B = normalizeAlias(b).split(/\s+/).filter(Boolean);
+    if (A.length < 2 || A.length !== B.length) return false;
+    let exactFull = 0;
+    for (let i = 0; i < A.length; i++) {
+      const x = A[i]!.replace(/\.$/, '');
+      const y = B[i]!.replace(/\.$/, '');
+      if (x === y) {
+        if (x.length >= 2) exactFull++;
+      } else if (!((x.length === 1 && y.startsWith(x)) || (y.length === 1 && x.startsWith(y)))) {
+        return false;
+      }
+    }
+    return exactFull >= 1;
+  }
+
+  /** Gate LLM-proposed entity merges on name/alias/embedding compatibility so unrelated entities never merge. */
+  function canMergeEntities(a: Entity, b: Entity): boolean {
+    if (a.kind !== b.kind || a.id === b.id) return false;
+    if (namesCompatible(a.name, b.name) || initialCompatible(a.name, b.name)) return true;
+    const strongA = new Set([a.name, ...a.aliases].map(normalizeAlias).filter((x) => isStrongAlias(x)));
+    const strongB = new Set([b.name, ...b.aliases].map(normalizeAlias).filter((x) => isStrongAlias(x)));
+    for (const x of strongA) {
+      if (strongB.has(x) || namesCompatible(x, b.name) || initialCompatible(x, b.name)) return true;
+    }
+    for (const y of strongB) {
+      if (namesCompatible(a.name, y) || initialCompatible(a.name, y)) return true;
+    }
+    const va = entities.embedding(a.id);
+    const vb = entities.embedding(b.id);
+    return !!(va && vb && cosine(va, vb) >= 0.78);
+  }
 
   /** Newest active memories linked to these entities (excluding `exclude`). */
-  function linkedMemories(entityIds: string[], exclude: Set<string>, limit = CONTEXT_SIZE): Memory[] {
+  function linkedMemories(
+    entityIds: string[],
+    exclude: Set<string>,
+    limit = CONTEXT_SIZE,
+    trustedOnly = true,
+  ): Memory[] {
     if (entityIds.length === 0) return [];
+    const now = ctx.clock.now();
+    const trustSql = trustedOnly
+      ? " AND m.trust != 'external' AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = 'needs_review')"
+      : '';
     const ids = batches(uniq(entityIds), 500).flatMap((part) =>
       db
         .prepare<{ id: string }>(
           `SELECT DISTINCT l.target_id AS id FROM entity_links l JOIN memories m ON m.id = l.target_id
-           WHERE l.target_type = 'memory' AND l.entity_id IN (${placeholders(part.length)}) AND m.retired_at IS NULL
+           WHERE l.target_type = 'memory' AND l.entity_id IN (${placeholders(part.length)})
+             AND m.retired_at IS NULL AND (m.valid_to IS NULL OR m.valid_to > ?)${trustSql}
            ORDER BY m.created_at DESC LIMIT 60`,
         )
-        .all(...part)
+        .all(...part, now)
         .map((x) => x.id),
     );
     return repo.memoriesByIds(uniq(ids).filter((id) => !exclude.has(id))).slice(0, limit);
   }
 
   /** Newest active memories sharing content words with `texts` (best overlap first). */
-  function relatedByWords(texts: string[], exclude: Set<string>, limit = CONTEXT_SIZE): Memory[] {
+  function relatedByWords(texts: string[], exclude: Set<string>, limit = CONTEXT_SIZE, trustedOnly = true): Memory[] {
     const want = new Set(texts.flatMap((t) => contentWords(t)).filter((w) => w.length > 2));
+    const sql = trustedOnly ? trustedActiveSql : activeSql;
     const recent = db
       .prepare<{ id: string; text: string }>(
-        `SELECT id, text FROM memories WHERE ${activeSql} ORDER BY created_at DESC, id DESC LIMIT 400`,
+        `SELECT id, text FROM memories WHERE ${sql} ORDER BY created_at DESC, id DESC LIMIT 400`,
       )
       .all(ctx.clock.now())
       .filter((m) => !exclude.has(m.id));
@@ -254,11 +300,12 @@ export function createWeeklyReview(d: {
   }
 
   /** Pad a context list with the newest active memories. */
-  function padNewest(related: Memory[], exclude: Set<string>, limit = CONTEXT_SIZE): Memory[] {
+  function padNewest(related: Memory[], exclude: Set<string>, limit = CONTEXT_SIZE, trustedOnly = true): Memory[] {
     if (related.length >= limit / 2) return related;
     const have = new Set(related.map((m) => m.id));
+    const sql = trustedOnly ? trustedActiveSql : activeSql;
     const newest = db
-      .prepare<{ id: string }>(`SELECT id FROM memories WHERE ${activeSql} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .prepare<{ id: string }>(`SELECT id FROM memories WHERE ${sql} ORDER BY created_at DESC, id DESC LIMIT ?`)
       .all(ctx.clock.now(), limit + exclude.size)
       .map((x) => x.id)
       .filter((id) => !exclude.has(id) && !have.has(id));
@@ -346,6 +393,16 @@ export function createWeeklyReview(d: {
         } else {
           const i = insights.get(x.id);
           if (!i || i.retired_at !== null) continue;
+          const userEdited = db
+            .prepare<{ n: number }>(
+              "SELECT 1 AS n FROM insight_changes WHERE insight_id = ? AND cause_kind = 'user_edit' LIMIT 1",
+            )
+            .get(i.id);
+          if (userEdited) {
+            r.skipped_user_trust++;
+            audit(ctx, 'review.skip_user_trust', `insight:${i.id}`, { reason: x.reason });
+            continue;
+          }
           insights.retire(i.id, { kind: 'review' });
           r.retired.insight++;
         }
@@ -355,6 +412,10 @@ export function createWeeklyReview(d: {
         const a = entities.get(mm.keep);
         const b = entities.get(mm.merge);
         if (!a || !b || a.kind !== b.kind || a.id === b.id) continue;
+        if (!canMergeEntities(a, b)) {
+          audit(ctx, 'review.merge_blocked', a.id, { merge: b.id, reason: mm.reason ?? null });
+          continue;
+        }
         entities.merge(a.id, b.id, 'review: duplicate');
         r.merged_entities++;
       }
@@ -440,19 +501,24 @@ export function createWeeklyReview(d: {
     }
   }
 
-  /** Entities whose linked memories changed after their summary was written. */
+  /** Entities whose trusted linked memories changed after their summary was written. */
   async function refreshSummaries(r: WeeklyReviewReport, signal?: AbortSignal): Promise<void> {
+    const now = ctx.clock.now();
     const stale = db
       .prepare<{ id: string }>(
         `SELECT e.id FROM entities e WHERE EXISTS (
            SELECT 1 FROM entity_links l JOIN memories m ON m.id = l.target_id
-           WHERE l.entity_id = e.id AND l.target_type = 'memory' AND m.retired_at IS NULL
+           WHERE l.entity_id = e.id AND l.target_type = 'memory'
+             AND (l.valid_to IS NULL OR l.valid_to > ?)
+             AND m.retired_at IS NULL AND (m.valid_to IS NULL OR m.valid_to > ?)
+             AND m.trust != 'external'
+             AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = 'needs_review')
              AND (e.summary IS NULL OR m.updated_at > e.updated_at))
          ORDER BY e.updated_at ASC LIMIT ?`,
       )
-      .all(MAX_SUMMARIES)
+      .all(now, now, MAX_SUMMARIES)
       .map((x) => x.id);
-    const system = renderPrompt(ctx.prompts['entity-summary'], { today: isoDay(ctx.clock.now()) });
+    const system = renderPrompt(ctx.prompts['entity-summary'], { today: isoDay(now) });
     for (const part of batches(stale, 10)) {
       if (signal?.aborted) break;
       const blocks = part.flatMap((id) => {
@@ -461,13 +527,20 @@ export function createWeeklyReview(d: {
         const memIds = uniq(
           entities
             .linksOf(id)
-            .filter((l) => l.target_type === 'memory' && l.valid_to === null)
+            .filter((l) => l.target_type === 'memory' && (l.valid_to === null || l.valid_to > now))
             .map((l) => l.target_id),
         );
         const mems = repo
           .memoriesByIds(memIds)
-          .filter((m) => m.retired_at === null)
+          .filter(
+            (m) =>
+              m.retired_at === null &&
+              (m.valid_to == null || m.valid_to > now) &&
+              m.trust !== 'external' &&
+              !m.tags.includes('needs_review'),
+          )
           .slice(0, 15);
+        if (mems.length === 0) return [];
         return [
           `### [${e.id}] ${e.name} (${e.kind})${e.aliases.length ? ` aka ${e.aliases.join(', ')}` : ''}\n${
             e.summary ? `Current summary: ${e.summary}\n` : ''

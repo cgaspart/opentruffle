@@ -7,6 +7,7 @@ import {
   type JSONSchema,
   type Logger,
   type ResolvedToolCall,
+  type SettingsRepo,
   type SqlDb,
   type Tool,
   type ToolAnnotations,
@@ -17,7 +18,7 @@ import { z } from 'zod';
 import type { InlinedToolSource } from './context.js';
 import { validateArgs } from './runtime/pi.js';
 import type { Registry } from './tools/registry.js';
-import { lexicalScore, parseJson, truncate } from './util.js';
+import { lexicalScore, parseJson, parseJsonObject, sha256, truncate } from './util.js';
 
 interface ToolIndexRow {
   qualified_name: string;
@@ -54,10 +55,9 @@ const rowToEntry = (r: ToolIndexRow): ToolIndexEntry => ({
 
 /** Engine function name of an inlined app tool: `gmail.work.search` → `gmail__work__search`. */
 export function inlinedFunctionName(qualified: string): string {
-  return qualified
-    .replace(/\./g, '__')
-    .replace(/[^a-zA-Z0-9_-]/g, '_')
-    .slice(0, 64);
+  const clean = qualified.replace(/\./g, '__').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (clean.length <= 64) return clean;
+  return `${clean.slice(0, 55)}_${sha256(qualified).slice(0, 8)}`;
 }
 
 /** JSON Schema (input mode, so defaulted fields stay optional) for a zod schema. */
@@ -86,7 +86,42 @@ export class DynamicTools implements InlinedToolSource {
     private readonly log: Logger,
     private readonly registry: Registry,
     private readonly apps: () => AppsApi | undefined,
+    private readonly settings?: SettingsRepo,
   ) {}
+
+  private isAirgap(): boolean {
+    if (this.settings) return this.settings.get('airgap');
+    const row = this.db.prepare<{ value: string }>("SELECT value FROM settings WHERE key = 'airgap'").get();
+    return row?.value === 'true';
+  }
+
+  private unavailableReason(e: ToolIndexEntry): string | null {
+    const app = this.db
+      .prepare<{ enabled: number; source: string; manifest: string }>(
+        'SELECT enabled, source, manifest FROM apps WHERE id = ?',
+      )
+      .get(e.app_id);
+    if (app) {
+      if (app.enabled === 0) return `App "${e.app_id}" is disabled.`;
+      if (this.isAirgap()) {
+        const manifest = parseJsonObject(app.manifest);
+        if (app.source === 'remote_mcp' || manifest?.requires_internet === true) {
+          return `App "${e.app_id}" requires the internet and air-gap mode is on.`;
+        }
+      }
+    }
+    if (e.connection_id) {
+      const conn = this.db
+        .prepare<{ status: string }>('SELECT status FROM connections WHERE id = ?')
+        .get(e.connection_id);
+      if (conn && conn.status === 'disabled') return `Connection "${e.connection_id}" is disabled.`;
+    }
+    return null;
+  }
+
+  private isAvailable(e: ToolIndexEntry): boolean {
+    return this.unavailableReason(e) === null;
+  }
 
   entry(qualified: string): ToolIndexEntry | undefined {
     const r = this.db.prepare<ToolIndexRow>('SELECT * FROM tool_index WHERE qualified_name = ?').get(qualified);
@@ -104,14 +139,20 @@ export class DynamicTools implements InlinedToolSource {
   resolveAppTool(ref: string): ToolIndexEntry | undefined {
     const exact = this.entry(ref);
     if (exact) return exact;
-    const parts = ref.split('.');
     const all = this.entries();
-    const matches =
-      parts.length === 2
-        ? all.filter((e) => e.app_id === parts[0] && e.name === parts[1])
-        : parts.length === 1
-          ? all.filter((e) => e.name === ref)
-          : [];
+    const lastDot = ref.lastIndexOf('.');
+    let matches: ToolIndexEntry[];
+    if (lastDot < 0) {
+      matches = all.filter((e) => e.name === ref);
+    } else {
+      const appRef = ref.slice(0, lastDot);
+      const toolRef = ref.slice(lastDot + 1);
+      matches = all.filter(
+        (e) =>
+          e.name === toolRef &&
+          (e.app_id === appRef || e.qualified_name.split('.')[0] === appRef || e.app_id.split('.').at(-1) === appRef),
+      );
+    }
     return matches.length === 1 ? matches[0] : undefined;
   }
 
@@ -141,19 +182,26 @@ export class DynamicTools implements InlinedToolSource {
       .all(this.clock.now() - sinceMs, limit * 2);
     return rows
       .map((r) => r.q)
-      .filter((q) => this.entry(q) !== undefined)
+      .filter((q) => {
+        const e = this.entry(q);
+        return e !== undefined && this.isAvailable(e);
+      })
       .slice(0, limit);
   }
 
   specs(qualifiedNames: readonly string[]): ToolSpec[] {
     const out: ToolSpec[] = [];
+    const seen = new Set<string>();
     for (const q of qualifiedNames) {
       const e = this.entry(q);
       if (!e) continue;
+      const fnName = inlinedFunctionName(q);
+      if (seen.has(fnName)) continue;
+      seen.add(fnName);
       out.push({
         type: 'function',
         function: {
-          name: inlinedFunctionName(q),
+          name: fnName,
           description: `[${e.qualified_name}] ${e.description}`,
           parameters: e.input_schema,
         },
@@ -196,6 +244,8 @@ export class DynamicTools implements InlinedToolSource {
   }
 
   private resolvedApp(callId: string, e: ToolIndexEntry, args: unknown): ResolvedToolCall {
+    const why = this.unavailableReason(e);
+    if (why) throw new ToolCallError(why);
     const conn = this.connection(e.connection_id);
     return {
       callId,
@@ -263,6 +313,7 @@ export class DynamicTools implements InlinedToolSource {
     const appFilter = app?.trim().toLowerCase();
     const candidates: { score: number; text: string }[] = [];
     for (const e of this.entries()) {
+      if (!this.isAvailable(e)) continue;
       if (
         appFilter &&
         !e.app_id.toLowerCase().startsWith(appFilter) &&

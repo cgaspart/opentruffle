@@ -17,6 +17,12 @@ const WAVE_FORMAT_PCM = 1;
 const WAVE_FORMAT_IEEE_FLOAT = 3;
 const WAVE_FORMAT_EXTENSIBLE = 0xfffe;
 
+const MIN_WAV_SAMPLE_RATE = 4_000;
+const MAX_WAV_SAMPLE_RATE = 384_000;
+const MAX_WAV_CHANNELS = 16;
+
+const sanitizeFloat = (v: number): number => (Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0);
+
 const ascii = (b: Uint8Array, at: number, n: number): string => String.fromCharCode(...b.subarray(at, at + n));
 
 /** True when the bytes start with a RIFF/WAVE header. */
@@ -57,7 +63,14 @@ export function parseWav(buf: Uint8Array): { format: WavFormat; data: Uint8Array
       if (!okBits.includes(bitsPerSample)) {
         throw new AudioDecodeError(`unsupported WAV sample size ${bitsPerSample} bits (${encoding})`);
       }
-      if (channels < 1 || sampleRate < 1) throw new AudioDecodeError('invalid WAV channel count or sample rate');
+      if (channels < 1 || channels > MAX_WAV_CHANNELS) {
+        throw new AudioDecodeError(`invalid WAV channel count ${channels} (expected 1..${MAX_WAV_CHANNELS})`);
+      }
+      if (sampleRate < MIN_WAV_SAMPLE_RATE || sampleRate > MAX_WAV_SAMPLE_RATE) {
+        throw new AudioDecodeError(
+          `invalid WAV sample rate ${sampleRate} Hz (expected ${MIN_WAV_SAMPLE_RATE}..${MAX_WAV_SAMPLE_RATE})`,
+        );
+      }
       format = { sampleRate, channels, bitsPerSample, encoding };
     } else if (id === 'data') {
       data = buf.subarray(body, body + size);
@@ -91,7 +104,9 @@ export function decodeWav(buf: Uint8Array): PcmAudio & { format: WavFormat } {
 
 function sampleReader(f: WavFormat, dv: DataView): (at: number) => number {
   if (f.encoding === 'float') {
-    return f.bitsPerSample === 32 ? (at) => dv.getFloat32(at, true) : (at) => dv.getFloat64(at, true);
+    return f.bitsPerSample === 32
+      ? (at) => sanitizeFloat(dv.getFloat32(at, true))
+      : (at) => sanitizeFloat(dv.getFloat64(at, true));
   }
   switch (f.bitsPerSample) {
     case 8:
@@ -112,7 +127,7 @@ function sampleReader(f: WavFormat, dv: DataView): (at: number) => number {
 export function floatToInt16(samples: Float32Array): Int16Array {
   const out = new Int16Array(samples.length);
   for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]!));
+    const s = sanitizeFloat(samples[i]!);
     out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
   }
   return out;

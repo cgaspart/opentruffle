@@ -83,6 +83,9 @@ export interface TranscriberOptions {
   segmentation?: SegmentationOptions;
 }
 
+/** Minimum sample count to transcribe at 16 kHz (10 ms); shorter clips cannot carry speech and abort ONNX fbank. */
+const MIN_STT_SAMPLES = 160;
+
 /** Speech-to-text over 16 kHz mono PCM. */
 export class Transcriber {
   constructor(
@@ -93,7 +96,7 @@ export class Transcriber {
 
   /** One recogniser pass over `samples`, which start at absolute sample `startSample`. */
   async segment(samples: Float32Array, startSample: number): Promise<{ segments: TranscriptSegment[]; lang: string }> {
-    if (!samples.length) return { segments: [], lang: '' };
+    if (samples.length < MIN_STT_SAMPLES) return { segments: [], lang: '' };
     const raw = await this.engine.transcribe(samples);
     return {
       segments: segmentsFromResult(raw, ms(startSample), ms(samples.length), this.o.segmentation),

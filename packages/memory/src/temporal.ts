@@ -72,7 +72,7 @@ const HISTORICAL_CUES =
   /\b(used to|previously|formerly|originally|back then|at the time|in the past|history|historical|changed?|changes|earlier|former|prior|(?<!how )old|before|until|anymore|any more|no longer)\b/;
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
-function formatter(tz: string): Intl.DateTimeFormat {
+function tryFormatter(tz: string): Intl.DateTimeFormat {
   let f = formatters.get(tz);
   if (!f) {
     f = new Intl.DateTimeFormat('en-US', {
@@ -90,13 +90,17 @@ function formatter(tz: string): Intl.DateTimeFormat {
   return f;
 }
 
-function validTz(tz: string): string {
+export function validTz(tz: string): string {
   try {
-    formatter(tz);
+    tryFormatter(tz);
     return tz;
   } catch {
     return 'UTC';
   }
+}
+
+function formatter(tz: string): Intl.DateTimeFormat {
+  return tryFormatter(validTz(tz));
 }
 
 /** Offset (ms) of `tz` at instant `ts`: local wall time minus UTC. */
@@ -198,6 +202,117 @@ export function parseTemporal(query: string, now: number, timezone = 'UTC'): Tem
     }
   };
 
+  // Explicit ranges first ("from X to/through/until Y", "between X and Y") so single-date rules
+  // never collapse them into conflicting bounds.
+  interface Endpoint {
+    start: number;
+    end: number;
+    kind: 'iso' | 'month' | 'year' | 'rel' | 'weekday';
+    explicitYear: boolean;
+    year?: number;
+    month?: number;
+    day?: number;
+    bareNameMonth?: boolean;
+  }
+  const parseEndpoint = (raw: string, yearHint?: number): Endpoint | null => {
+    const s = raw.trim();
+    const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s);
+    if (iso) {
+      const y = Number(iso[1]);
+      const mo = Number(iso[2]);
+      const d = Number(iso[3]);
+      if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+      return {
+        start: zonedMidnight(y, mo, d, tz),
+        end: zonedMidnight(y, mo, d + 1, tz),
+        kind: 'iso',
+        explicitYear: true,
+        year: y,
+      };
+    }
+    if (/^(?:19|20)\d{2}$/.test(s)) {
+      const y = Number(s);
+      return {
+        start: zonedMidnight(y, 1, 1, tz),
+        end: zonedMidnight(y + 1, 1, 1, tz),
+        kind: 'year',
+        explicitYear: true,
+        year: y,
+      };
+    }
+    if (s === 'today') return { start: startToday, end: now + 1, kind: 'rel', explicitYear: false };
+    if (s === 'yesterday') return { start: addDays(today, -1, tz), end: startToday, kind: 'rel', explicitYear: false };
+    const wdIdx = WEEKDAYS.indexOf(s);
+    if (wdIdx >= 0) {
+      const back = (today.wd - wdIdx + 7) % 7;
+      return {
+        start: addDays(today, -back, tz),
+        end: addDays(today, -back + 1, tz),
+        kind: 'weekday',
+        explicitYear: false,
+      };
+    }
+    const mon = new RegExp(`^(${MONTH_RE})\\.?(?:\\s+(\\d{1,2})(?:st|nd|rd|th)?)?(?:,?\\s+(\\d{4}))?$`).exec(s);
+    if (mon) {
+      const word = mon[1]!;
+      const day = mon[2] ? Number(mon[2]) : undefined;
+      const year = mon[3] ? Number(mon[3]) : undefined;
+      const mi = monthIndex(word);
+      if (mi < 0) return null;
+      let y = year ?? yearHint ?? today.y;
+      if (day !== undefined) {
+        if (day < 1 || day > 31) return null;
+        if (year === undefined && yearHint === undefined && zonedMidnight(y, mi + 1, day, tz) > now) y -= 1;
+        return {
+          start: zonedMidnight(y, mi + 1, day, tz),
+          end: zonedMidnight(y, mi + 1, day + 1, tz),
+          kind: 'month',
+          explicitYear: year !== undefined,
+          year: y,
+          month: mi + 1,
+          day,
+        };
+      }
+      if (year === undefined && yearHint === undefined && mi + 1 > today.m) y -= 1;
+      return {
+        start: zonedMidnight(y, mi + 1, 1, tz),
+        end: zonedMidnight(y, mi + 2, 1, tz),
+        kind: 'month',
+        explicitYear: year !== undefined,
+        year: y,
+        month: mi + 1,
+        bareNameMonth: NAME_LIKE_MONTHS.has(word),
+      };
+    }
+    return null;
+  };
+  const DATE_ATOM = `(?:\\d{4}-\\d{1,2}-\\d{1,2}|(?:${MONTH_RE})\\b\\.?(?:\\s+\\d{1,2}(?:st|nd|rd|th)?\\b)?(?:,?\\s+\\d{4})?|(?:19|20)\\d{2}|today|yesterday|${WEEKDAYS.join('|')})`;
+  const handleRange = (m: RegExpExecArray): Bound | null => {
+    const rawA = m[1]!;
+    const rawB = m[2]!;
+    const b = parseEndpoint(rawB);
+    if (!b) return null;
+    if (b.bareNameMonth && sameLength) {
+      const at = (m.index ?? 0) + m[0].length;
+      if (/^\s+\p{Lu}/u.test(query.slice(at))) return null;
+    }
+    let a = parseEndpoint(rawA, b.explicitYear ? b.year : undefined);
+    if (!a) return null;
+    if (a.start >= b.end) {
+      if (a.kind === 'month' && !a.explicitYear && a.year !== undefined) {
+        a = parseEndpoint(rawA, a.year - 1);
+      } else if (a.kind === 'weekday') {
+        const wdIdx = WEEKDAYS.indexOf(rawA.trim());
+        const back = ((today.wd - wdIdx + 7) % 7) + 7;
+        a = { ...a, start: addDays(today, -back, tz), end: addDays(today, -back + 1, tz) };
+      }
+    }
+    if (!a || a.start >= b.end) return null;
+    return { from: a.start, to: b.end - 1 };
+  };
+  take(new RegExp(`\\bfrom\\s+(${DATE_ATOM})\\s+(?:to|through|thru|until|till)\\s+(${DATE_ATOM})\\b`), handleRange);
+  take(new RegExp(`\\bbetween\\s+(${DATE_ATOM})\\s+and\\s+(${DATE_ATOM})\\b`), handleRange);
+
   // ISO dates.
   take(new RegExp(`${PREFIX}\\b(\\d{4})-(\\d{1,2})-(\\d{1,2})\\b`), (m) => {
     const y = Number(m[2]);
@@ -211,18 +326,25 @@ export function parseTemporal(query: string, now: number, timezone = 'UTC'): Tem
   take(new RegExp(`${PREFIX}\\b${NUM_RE}\\s+(day|week|month|year)s?\\s+ago\\b`), (m) => {
     const n = parseCount(m[2]!);
     const unit = m[3]!;
-    const center = now - n * UNIT_MS[unit]!;
     if (unit === 'day') {
-      const s = startOfDay(center, tz);
-      return applyPrefix(m[1], s, s + DAY);
+      return applyPrefix(m[1], addDays(today, -n, tz), addDays(today, -n + 1, tz));
     }
+    const center = now - n * UNIT_MS[unit]!;
     const half = UNIT_MS[unit]! / 2;
-    return applyPrefix(m[1], startOfDay(center - half, tz), startOfDay(center + half, tz) + DAY);
+    const endParts = zonedParts(center + half, tz);
+    return applyPrefix(m[1], startOfDay(center - half, tz), addDays(endParts, 1, tz));
   });
   // last/past N units.
   take(new RegExp(`\\b(?:last|past|previous|recent)\\s+${NUM_RE}\\s+(day|week|month|year)s?\\b`), (m) => {
     const n = parseCount(m[1]!);
-    return { from: startOfDay(now - n * UNIT_MS[m[2]!]!, tz), to: now };
+    const unit = m[2]!;
+    const from =
+      unit === 'day'
+        ? addDays(today, -n, tz)
+        : unit === 'week'
+          ? addDays(today, -n * 7, tz)
+          : startOfDay(now - n * UNIT_MS[unit]!, tz);
+    return { from, to: now };
   });
   // today / yesterday.
   take(new RegExp(`${PREFIX}\\b(today|yesterday|tonight|this morning|this evening)\\b`), (m) => {
@@ -234,7 +356,8 @@ export function parseTemporal(query: string, now: number, timezone = 'UTC'): Tem
     // Most recent Saturday strictly before today (or today if it is Sunday → yesterday).
     const back = today.wd === 6 ? 7 : today.wd + 1;
     const sat = addDays(today, -back, tz);
-    return { from: sat, to: sat + 2 * DAY - 1 };
+    const mon = addDays(today, -back + 2, tz);
+    return { from: sat, to: mon - 1 };
   });
   // this/last/past week|month|year.
   take(new RegExp(`${PREFIX}\\b(this|last|past|previous)\\s+(week|month|year)\\b`), (m) => {
@@ -312,7 +435,8 @@ export function parseTemporal(query: string, now: number, timezone = 'UTC'): Tem
     let back = (today.wd - wd + 7) % 7;
     if (m[2] === 'last' && back === 0) back = 7;
     const s = addDays(today, -back, tz);
-    return applyPrefix(m[1], s, s + DAY);
+    const e = addDays(today, -back + 1, tz);
+    return applyPrefix(m[1], s, e);
   });
 
   const out: TemporalQuery = { historical: false, matched, stripped: query };

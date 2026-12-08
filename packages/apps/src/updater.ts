@@ -4,7 +4,7 @@ import { AppManifest, type AppManifestParsed, JOB_TYPES, type JobCtx } from '@op
 import { stringify as toYaml } from 'yaml';
 import type { Catalog } from './catalog.js';
 import type { AppsRuntime } from './connections.js';
-import { imageRepository } from './manifest.js';
+import { imageRepository, isValidOciRef, SHA256_DIGEST_RE } from './manifest.js';
 import { installSkills } from './skills.js';
 import { discoverTools } from './tools.js';
 
@@ -89,20 +89,32 @@ export function createUpdater(rt: AppsRuntime, catalog: Catalog): Updater {
         if (o.signal?.aborted) break;
         const runtime = rt.repo.runtime(app.id);
         if (app.source !== 'container' || runtime?.runner !== 'podman' || !runtime.source_ref) continue;
+        const strategy = runtime.install_config.update_strategy;
+        if (strategy === 'none') continue;
         try {
-          const entry = /^[a-z0-9]+(\.[a-z0-9-]+)+$/.test(runtime.source_ref)
-            ? await catalog.find(runtime.source_ref)
-            : undefined;
-          if (entry && !entry.builtin) {
+          const isCatalogId = strategy === 'catalog' || /^[a-z0-9]+(\.[a-z0-9-]+)+$/.test(runtime.source_ref);
+          if (isCatalogId) {
+            const entry = await catalog.find(runtime.source_ref);
+            // Never fall through from a catalog bundle id to `podman.pull()` when offline or delisted.
+            if (!entry || entry.builtin) continue;
             rt.repo.markChecked(app.id, entry.digest ?? null);
-            if (!entry.digest || entry.digest === app.image_digest) continue;
+            if (
+              !entry.digest ||
+              !SHA256_DIGEST_RE.test(entry.digest) ||
+              entry.digest === app.image_digest ||
+              entry.digest === runtime.latest_digest
+            ) {
+              continue;
+            }
             if (o.apply === false) {
               out.push({ app_id: app.id, from: app.image_digest, to: entry.digest, version: entry.version });
               continue;
             }
             const loaded = await catalog.manifest(entry);
-            const info = await podman.pull(loaded.manifest.image!, o.signal ? { signal: o.signal } : {});
-            const digest = info.digest ?? entry.digest;
+            await podman.pull(loaded.manifest.image!, o.signal ? { signal: o.signal } : {});
+            // Record the catalog's pinned digest (may be a multi-arch manifest list digest) so
+            // comparing `entry.digest === app.image_digest` next run does not loop daily.
+            const digest = entry.digest;
             out.push(
               await apply(app.id, {
                 imageRef: `${imageRepository(loaded.manifest.image!)}@${digest}`,
@@ -112,8 +124,17 @@ export function createUpdater(rt: AppsRuntime, catalog: Catalog): Updater {
             );
             continue;
           }
+          // Skip locally built images, local paths, git URLs, digest-pinned refs, and non-OCI refs.
+          if (
+            runtime.image_ref?.startsWith('localhost/ot-app-') ||
+            runtime.source_ref.startsWith('localhost/ot-app-') ||
+            runtime.source_ref.includes('@sha256:') ||
+            /^(file:\/\/|\/|\.\.?\/|~\/|git\+|git@|ssh:\/\/|https?:\/\/)/.test(runtime.source_ref) ||
+            !isValidOciRef(runtime.source_ref)
+          ) {
+            continue;
+          }
           // Installed from an OCI reference: follow its tag (a digest-pinned reference never changes).
-          if (runtime.source_ref.includes('@sha256:')) continue;
           const info = await podman.pull(runtime.source_ref, o.signal ? { signal: o.signal } : {});
           rt.repo.markChecked(app.id, info.digest);
           if (!info.digest || info.digest === app.image_digest) continue;

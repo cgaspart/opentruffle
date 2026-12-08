@@ -6,12 +6,18 @@ Read the install-step answers with ``ctx.config("name")``. Files go under
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Annotated
 
 from opentruffle_app import App, CycleContext, ToolContext, ToolError
+
+_NOTES_LOCK = threading.Lock()
 
 app = App(
     "hello",
@@ -45,18 +51,30 @@ def add_note(ctx: ToolContext, text: Annotated[str, "The note text"]) -> dict:
     if not text:
         raise ToolError("a note needs some text")
     path = _notes_file(ctx)
-    notes = _load_notes(path)
-    note = {"id": len(notes) + 1, "text": text, "at": int(time.time() * 1000)}
-    notes.append(note)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(notes))
+    with _NOTES_LOCK:
+        notes = _load_notes(path)
+        note = {"id": len(notes) + 1, "text": text, "at": int(time.time() * 1000)}
+        notes.append(note)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".notes.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(notes, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
     return note
 
 
 @app.tool(read_only=True, title="List notes")
 def list_notes(ctx: ToolContext) -> list[dict]:
     """List the notes saved for this connection."""
-    return _load_notes(_notes_file(ctx))
+    with _NOTES_LOCK:
+        return _load_notes(_notes_file(ctx))
 
 
 @app.cycle

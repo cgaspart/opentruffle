@@ -1,6 +1,9 @@
-import { BUILTIN_TOOL_ARGS, type NodeDraft, type Tool } from '@opentruffle/shared';
+import { BUILTIN_TOOL_ARGS, type NodeDraft, THREAD_IDS, type Tool } from '@opentruffle/shared';
 import { jsonSchemaOf } from '../../dynamic-tools.js';
 import type { ThreadStore } from '../../threads.js';
+
+/** Max characters accepted by `context_message`. */
+export const MAX_CONTEXT_MESSAGE_CHARS = 4000;
 
 export interface ThreadToolDeps {
   threads: ThreadStore;
@@ -19,9 +22,18 @@ export function threadTools(d: ThreadToolDeps): Tool[] {
       annotations: { readOnlyHint: true },
       execute: async (args, ctx) => {
         const a = BUILTIN_TOOL_ARGS.context_message.parse(args);
+        if (a.text.length > MAX_CONTEXT_MESSAGE_CHARS) {
+          return {
+            content: `Context message exceeds the ${MAX_CONTEXT_MESSAGE_CHARS} character limit.`,
+            isError: true,
+          };
+        }
         const target = d.threads.get(a.thread);
         if (!target) return { content: `Thread ${a.thread} does not exist. Use threads_list.`, isError: true };
         if (target.id === ctx.threadId) return { content: 'That is the current thread.', isError: true };
+        if (target.id === THREAD_IDS.system || target.kind === 'system') {
+          return { content: 'Cannot send context messages to the System thread.', isError: true };
+        }
         const nodeId = d.appendNode(target.id, {
           role: 'context',
           kind: 'context_item',

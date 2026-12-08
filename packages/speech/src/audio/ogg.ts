@@ -33,6 +33,12 @@ export interface OggPacket {
 
 const HEADER = 27;
 const MAX_PAGE = HEADER + 255 + 255 * 255;
+/** Maximum bytes buffered for a single unfinished packet across continued pages (64 KiB). */
+const MAX_BUFFERED_PACKET = 64 * 1024;
+/** Maximum concurrent logical serials with unfinished packets. */
+const MAX_PARTIAL_SERIALS = 8;
+/** Abort after this many consecutive corrupted pages without a valid sync. */
+const MAX_CONSECUTIVE_BAD_PAGES = 64;
 
 /**
  * Incremental Ogg demuxer: push bytes as they arrive, get every packet completed so far. Pages with
@@ -40,9 +46,10 @@ const MAX_PAGE = HEADER + 255 + 255 * 255;
  */
 export class OggDemuxer {
   private buf = new Uint8Array(0);
-  private readonly partial = new Map<number, { parts: Uint8Array[]; orphan: boolean }>();
+  private readonly partial = new Map<number, { parts: Uint8Array[]; bytes: number; orphan: boolean }>();
   /** Pages skipped for a bad checksum. */
   badPages = 0;
+  private consecutiveBadPages = 0;
 
   /**
    * Forget buffered bytes and unfinished packets: the next bytes are not contiguous with the
@@ -51,6 +58,7 @@ export class OggDemuxer {
   reset(): void {
     this.buf = new Uint8Array(0);
     this.partial.clear();
+    this.consecutiveBadPages = 0;
   }
 
   push(bytes: Uint8Array): OggPacket[] {
@@ -80,13 +88,19 @@ export class OggDemuxer {
       const page = this.buf.subarray(off, off + headerLen + bodyLen);
       if (page[4] !== 0 || !crcOk(page)) {
         this.badPages++;
+        this.consecutiveBadPages++;
+        if (this.consecutiveBadPages >= MAX_CONSECUTIVE_BAD_PAGES) {
+          this.buf = new Uint8Array(0);
+          throw new AudioDecodeError('Ogg stream has too many consecutive corrupted pages');
+        }
         off += 1;
         continue;
       }
+      this.consecutiveBadPages = 0;
       this.readPage(page, nsegs, headerLen, out);
       off += headerLen + bodyLen;
     }
-    this.buf = this.buf.slice(off);
+    this.buf = off >= this.buf.length ? new Uint8Array(0) : this.buf.slice(off);
     if (this.buf.length > MAX_PAGE * 2) throw new AudioDecodeError('Ogg stream has no valid pages');
     return out;
   }
@@ -103,8 +117,9 @@ export class OggDemuxer {
     // A fresh page while a packet was open means its continuation was lost: drop the fragment.
     if (!continued) open = undefined;
     // A continuation of a packet we never saw the start of: discard it up to its end.
-    else if (!open) open = { parts: [], orphan: true };
+    else if (!open) open = { parts: [], bytes: 0, orphan: true };
     let parts = open?.parts ?? [];
+    let bufferedBytes = open?.bytes ?? 0;
     let orphan = open?.orphan ?? false;
     const completed: Uint8Array[] = [];
     let pos = headerLen;
@@ -113,17 +128,38 @@ export class OggDemuxer {
       const lace = page[HEADER + i]!;
       pos += lace;
       if (lace < 255) {
-        parts.push(page.subarray(segStart, pos));
-        if (!orphan) completed.push(concatBytes(parts));
+        if (!orphan) {
+          parts.push(page.subarray(segStart, pos));
+          completed.push(concatBytes(parts));
+        }
         parts = [];
+        bufferedBytes = 0;
         orphan = false;
         segStart = pos;
       } else if (i === nsegs - 1) {
-        parts.push(page.subarray(segStart, pos));
+        if (!orphan) {
+          const segLen = pos - segStart;
+          if (bufferedBytes + segLen > MAX_BUFFERED_PACKET) {
+            this.partial.delete(serial);
+            throw new AudioDecodeError(`Ogg packet exceeds maximum buffered size of ${MAX_BUFFERED_PACKET} bytes`);
+          }
+          // Slice only the newly appended segment; earlier parts are already owned copies.
+          parts.push(page.slice(segStart, pos));
+          bufferedBytes += segLen;
+        }
       }
     }
-    if (parts.length) this.partial.set(serial, { parts: parts.map((p) => p.slice()), orphan });
-    else this.partial.delete(serial);
+    if (parts.length || orphan) {
+      if (!this.partial.has(serial) && this.partial.size >= MAX_PARTIAL_SERIALS) {
+        throw new AudioDecodeError(`Ogg stream exceeds maximum of ${MAX_PARTIAL_SERIALS} concurrent partial streams`);
+      }
+      this.partial.set(
+        serial,
+        orphan ? { parts: [], bytes: 0, orphan: true } : { parts, bytes: bufferedBytes, orphan: false },
+      );
+    } else {
+      this.partial.delete(serial);
+    }
     completed.forEach((data, i) => {
       out.push({
         serial,
@@ -144,10 +180,13 @@ function findCapture(b: Uint8Array, from: number): number {
 }
 
 function crcOk(page: Uint8Array): boolean {
-  const stored = new DataView(page.buffer, page.byteOffset, page.byteLength).getUint32(22, true);
-  const copy = page.slice();
-  copy[22] = copy[23] = copy[24] = copy[25] = 0;
-  return oggCrc(copy) === stored;
+  const stored = (page[22]! | (page[23]! << 8) | (page[24]! << 16) | (page[25]! << 24)) >>> 0;
+  let crc = 0;
+  for (let i = 0; i < page.length; i++) {
+    const b = i >= 22 && i <= 25 ? 0 : page[i]!;
+    crc = ((crc << 8) ^ CRC_TABLE[((crc >>> 24) ^ b) & 0xff]!) >>> 0;
+  }
+  return crc === stored;
 }
 
 export function concatBytes(parts: Uint8Array[]): Uint8Array {

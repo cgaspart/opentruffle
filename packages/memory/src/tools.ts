@@ -50,10 +50,15 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
     async execute(args, ctx) {
       const p = parse(A.memory_search, args);
       if (!p.ok) return p.res;
-      const items = await retrieval.search(p.data.query, {
-        limit: p.data.limit ?? 10,
-        ...(p.data.tags?.length ? { tags: p.data.tags, types: ['memory'] } : {}),
-      });
+      const limit = Math.min(Math.max(p.data.limit ?? 10, 1), 100);
+      const { items } = await retrieval.searchDetailed(
+        p.data.query,
+        {
+          limit,
+          ...(p.data.tags?.length ? { tags: p.data.tags, types: ['memory'] } : {}),
+        },
+        { signal: ctx.signal },
+      );
       if (ctx.signal.aborted) return { content: 'aborted', isError: true };
       if (items.length === 0) return { content: 'No matching memories.', data: { items: [] } };
       const lines = items.map((it) => {
@@ -77,6 +82,7 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
     async execute(args, ctx) {
       const p = parse(A.memory_write, args);
       if (!p.ok) return p.res;
+      if (!p.data.text.trim()) return { content: 'invalid arguments: text must be non-empty', isError: true };
       const r = await writer.write({
         text: p.data.text,
         tags: p.data.tags ?? [],
@@ -110,6 +116,7 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
     async execute(args, ctx) {
       const p = parse(A.memory_update, args);
       if (!p.ok) return p.res;
+      if (!p.data.text.trim()) return { content: 'invalid arguments: text must be non-empty', isError: true };
       const id = p.data.id.replace(/^m:/, '');
       if (!repo.getMemory(id)) return { content: `memory ${id} not found`, isError: true };
       const r = await writer.update(id, {
@@ -124,11 +131,19 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
           data: { op: r.op, id: r.memory?.id ?? null },
         };
       }
+      const content =
+        r.op === 'reinforce'
+          ? `No change needed (m:${r.memory?.id}).`
+          : r.op === 'noop'
+            ? `No change (${r.reason ?? 'nothing updated'}).`
+            : r.op === 'create'
+              ? `Target was retired; saved new memory m:${r.memory?.id}.`
+              : r.op === 'historical'
+                ? `Saved m:${r.memory?.id} as history: m:${r.previous?.id} is newer and stays current.`
+                : `Updated: m:${r.previous?.id} → m:${r.memory?.id}.`;
       return {
-        content:
-          r.op === 'reinforce'
-            ? `No change needed (m:${r.memory?.id}).`
-            : `Updated: m:${r.previous?.id} → m:${r.memory?.id}.`,
+        content,
+        ...(r.op === 'noop' && !r.memory ? { isError: true } : {}),
         data: { op: r.op, id: r.memory?.id ?? null, previous_id: r.previous?.id ?? null },
       };
     },
@@ -142,6 +157,7 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
     async execute(args, ctx) {
       const p = parse(A.memory_retire, args);
       if (!p.ok) return p.res;
+      if (!p.data.reason.trim()) return { content: 'invalid arguments: reason must be non-empty', isError: true };
       const id = p.data.id.replace(/^m:/, '');
       const r = writer.retire(id, p.data.reason, { trust: triggerTrust(ctx.trigger), cause: 'tool' });
       if (r.op === 'noop') return { content: r.reason ?? 'nothing to retire', isError: !r.memory };
@@ -160,6 +176,9 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
     async execute(args, ctx) {
       const p = parse(A.profile_set, args);
       if (!p.ok) return p.res;
+      if (!p.data.key.trim() || !p.data.value.trim()) {
+        return { content: 'invalid arguments: key and value must be non-empty', isError: true };
+      }
       const r = await writer.setProfile(p.data.key, p.data.value, { trust: triggerTrust(ctx.trigger), cause: 'tool' });
       if (r.op === 'candidate' || r.op === 'blocked') {
         return { content: 'Profile not changed from this context; saved as an unverified note for review.', data: r };
@@ -181,6 +200,7 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
     async execute(args, ctx) {
       const p = parse(A.insight_write, args);
       if (!p.ok) return p.res;
+      if (!p.data.text.trim()) return { content: 'invalid arguments: text must be non-empty', isError: true };
       if (triggerTrust(ctx.trigger) === 'external') {
         return { content: 'Insights cannot be written from background runs on ingested data.', isError: true };
       }
@@ -202,6 +222,7 @@ export function memoryTools(d: MemoryToolDeps): Tool[] {
     async execute(args, ctx) {
       const p = parse(A.insight_revise, args);
       if (!p.ok) return p.res;
+      if (!p.data.text.trim()) return { content: 'invalid arguments: text must be non-empty', isError: true };
       if (triggerTrust(ctx.trigger) === 'external') {
         return { content: 'Insights cannot be revised from background runs on ingested data.', isError: true };
       }

@@ -202,4 +202,64 @@ describe('speech routes', () => {
     const res = await post(app, '/meetings', json({ mode: 'in_person' }));
     expect(res.status).toBe(503);
   });
+
+  it('rejects prototype voice names with 400 unknown_voice (HI-28)', async () => {
+    const { app } = setup();
+    for (const voice of ['constructor', '__proto__', 'toString']) {
+      const res = await post(app, '/speech/tts', json({ text: 'hello', voice }));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: 'unknown_voice' } });
+    }
+  });
+
+  it('aborts chunked uploads without Content-Length once past the byte limit and caps JSON bodies at 64 KiB (HI-29)', async () => {
+    const { speech, app } = setup();
+    const small = createSpeechHttp(speech, { maxTranscribeBytes: 512 });
+
+    // Stream without Content-Length: must abort with 413 as soon as cumulative bytes exceed 512.
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled++;
+        if (pulled > 100) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(256));
+      },
+    });
+    const req = new Request('http://localhost/speech/transcribe', {
+      method: 'POST',
+      headers: { 'content-type': 'audio/wav' },
+      body: stream,
+      duplex: 'half',
+    });
+    const res = await small.fetch(req);
+    expect(res.status).toBe(413);
+    expect(pulled).toBeLessThan(20); // aborted early, never drained all 100 chunks
+
+    // JSON routes enforce a 64 KiB cap before JSON.parse().
+    const hugeJson = JSON.stringify({ text: 'a'.repeat(70 * 1024) });
+    const ttsTooBig = await post(app, '/speech/tts', {
+      body: hugeJson,
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(ttsTooBig.status).toBe(413);
+
+    const meetingTooBig = await post(app, '/meetings', {
+      body: JSON.stringify({ mode: 'online', title: 'x'.repeat(70 * 1024) }),
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(meetingTooBig.status).toBe(413);
+  });
+
+  it('rejects blank ?seq= instead of coercing it to 0 (L21)', async () => {
+    const { app } = setup();
+    const created = await post(app, '/meetings', json({ mode: 'online' }));
+    const meeting = MeetingSchema.parse(await created.json());
+    const wav = { body: encodeWav(SPEECH, 16000), headers: { 'content-type': 'audio/wav' } };
+    expect((await post(app, `/meetings/${meeting.id}/audio?seq=`, wav)).status).toBe(400);
+    expect((await post(app, `/meetings/${meeting.id}/audio?seq=%20`, wav)).status).toBe(400);
+    expect((await post(app, `/meetings/${meeting.id}/audio?seq=99999999999999999999`, wav)).status).toBe(400);
+  });
 });

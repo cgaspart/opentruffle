@@ -172,6 +172,20 @@ describe('VadStream', () => {
     expect(out.length).toBe(1);
     expect(out[0]!.start).toBe(32000);
   });
+
+  it('preserves leading 200 ms padding on flush() when speech ends near EOF (M36)', async () => {
+    const engine = createFakeSpeechEngine();
+    const vad = new VadStream(engine, log, { minSilenceDuration: 0.3, minSpeechDuration: 0.25 }, 200);
+    // 1 s silence followed by 1 s speech ending right at EOF (no trailing 200 ms available).
+    const audio = concat(silence(1), tone(1, 440));
+    const mid = await vad.accept(audio);
+    const tail = await vad.flush();
+    const segs = [...mid, ...tail];
+    expect(segs.length).toBe(1);
+    // Leading 200 ms (3200 samples) before speech onset (~16000) is preserved.
+    expect(segs[0]!.start).toBeLessThanOrEqual(16000 - 3200);
+    expect(segs[0]!.start + segs[0]!.samples.length).toBe(audio.length);
+  });
 });
 
 describe('Transcriber', () => {
@@ -203,6 +217,15 @@ describe('Transcriber', () => {
     const r = await new Transcriber(engine, log).transcribe(silence(1));
     expect(r).toEqual({ text: '', segments: [], duration_ms: 1000 });
   });
+
+  it('skips clips shorter than 160 samples without calling engine.transcribe (CR-11)', async () => {
+    const engine = createFakeSpeechEngine({ recognize: () => 'should not run' });
+    const t = new Transcriber(engine, log);
+    expect(await t.segment(new Float32Array(1), 0)).toEqual({ segments: [], lang: '' });
+    expect(await t.segment(new Float32Array(79), 0)).toEqual({ segments: [], lang: '' });
+    expect(await t.segment(new Float32Array(159), 0)).toEqual({ segments: [], lang: '' });
+    expect(engine.calls.transcribe.length).toBe(0);
+  });
 });
 
 describe('splitForTts', () => {
@@ -220,9 +243,39 @@ describe('splitForTts', () => {
     expect(splitForTts('Para one.\n\nPara two.', 400)).toEqual(['Para one.', 'Para two.']);
     expect(splitForTts('   ')).toEqual([]);
   });
+
+  it('splits oversized spaceless text on secondary punctuation and hard-splits at maxChars codepoints (M37)', () => {
+    // Secondary punctuation split (Chinese commas).
+    const clauses = Array.from({ length: 10 }, () => '这是一段很长的中文测试文本').join('，');
+    const cjkParts = splitForTts(clauses, 40);
+    expect(cjkParts.length).toBeGreaterThan(2);
+    expect(cjkParts.every((p) => p.length <= 40)).toBe(true);
+    expect(cjkParts.join('')).toBe(clauses);
+
+    // Completely unpunctuated spaceless text + astral codepoints (never splits surrogate pairs).
+    const unpunctuated = '汉'.repeat(250);
+    const hard = splitForTts(unpunctuated, 100);
+    expect(hard.map((p) => p.length)).toEqual([100, 100, 50]);
+
+    const astral = '😀'.repeat(15); // 2 UTF-16 code units each
+    const astralParts = splitForTts(astral, 11);
+    expect(astralParts.every((p) => p.length <= 11 && p.length % 2 === 0)).toBe(true);
+    expect(astralParts.join('')).toBe(astral);
+  });
 });
 
 describe('Synthesizer', () => {
+  it('rejects Object.prototype property names in resolveVoice (HI-28)', async () => {
+    const h = harness();
+    try {
+      const s = new Synthesizer({ engine: createFakeSpeechEngine(), settings: h.settings });
+      for (const bad of ['constructor', '__proto__', 'toString', 'valueOf', 'hasOwnProperty']) {
+        await expect(s.resolveVoice(bad)).rejects.toThrow(UnknownVoiceError);
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
   it('resolves voices: names, settings default, numeric ids, unknown names', async () => {
     const h = harness();
     try {

@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash, type Hash, randomBytes } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { newId as defaultNewId } from '@opentruffle/kernel';
 import {
@@ -38,7 +38,7 @@ import {
   UnsupportedAudioError,
 } from './audio/errors.js';
 import { OggOpusEncoder } from './audio/opus.js';
-import type { SpeechEngine } from './engine.js';
+import { type SpeechEngine, WorkerCrashedError } from './engine.js';
 import { type SherpaVadParams, SPEECH_SAMPLE_RATE } from './models.js';
 import type { Transcriber } from './stt.js';
 import { VadStream } from './vad.js';
@@ -99,6 +99,12 @@ export interface MeetingOptions {
   keepRecording?: boolean;
   /** Opus bitrate of stored recordings (default 24 kbps). */
   recordingBitrate?: number;
+  /** Maximum total uploaded chunk bytes per meeting (default 512 MiB). */
+  maxMeetingBytes?: number;
+  /** Maximum uploaded chunks per meeting (default 20,000). */
+  maxMeetingChunks?: number;
+  /** Maximum concurrently open (un-ended) meetings (default 8). */
+  maxOpenMeetings?: number;
 }
 
 export interface MeetingManagerDeps {
@@ -161,6 +167,13 @@ const isAudioError = (err: unknown): err is AudioDecodeError | UnsupportedAudioE
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+const isNotFoundError = (err: unknown): boolean => {
+  if (!err || typeof err !== 'object') return false;
+  if ((err as { code?: unknown }).code === 'not_found') return true;
+  if (err instanceof Error && /\bnot[_ ]found\b|^unknown run\b/i.test(err.message)) return true;
+  return false;
+};
+
 /** Delay before a summary job re-checks a run whose wait timed out. */
 const SUMMARY_RECHECK_MS = 30_000;
 
@@ -207,6 +220,14 @@ export function summaryPrompt(m: { title: string | null; mode: MeetingMode }, du
   ].join('\n');
 }
 
+/** Spilled on-disk recording file written incrementally to avoid buffering multi-hour meetings in RAM. */
+interface RecordingSpill {
+  path: string;
+  fd: number | null;
+  hash: Hash;
+  bytes: number;
+}
+
 /** Live state of one meeting being recorded. */
 interface Session {
   meetingId: string;
@@ -214,7 +235,7 @@ interface Session {
   decoder: AudioStreamDecoder;
   vad: VadStream;
   recorder: OggOpusEncoder | null;
-  recording: Buffer[];
+  spill: RecordingSpill | null;
   /** Samples decoded so far (16 kHz). */
   samples: number;
   nextIdx: number;
@@ -229,6 +250,7 @@ interface Session {
 export class MeetingManager {
   private readonly sessions = new Map<string, Session>();
   private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly summaryLocks = new Map<string, Promise<unknown>>();
   private readonly idleTimers = new Map<string, () => void>();
   private readonly o: Required<Omit<MeetingOptions, 'vad'>> & { vad: Partial<SherpaVadParams> };
   private readonly newId: () => string;
@@ -252,6 +274,9 @@ export class MeetingManager {
       padMs: o.padMs ?? 200,
       keepRecording: o.keepRecording ?? true,
       recordingBitrate: o.recordingBitrate ?? 24_000,
+      maxMeetingBytes: o.maxMeetingBytes ?? 512 * 1024 * 1024,
+      maxMeetingChunks: o.maxMeetingChunks ?? 20_000,
+      maxOpenMeetings: o.maxOpenMeetings ?? 8,
     };
     this.newId = d.newId ?? defaultNewId;
   }
@@ -337,6 +362,11 @@ export class MeetingManager {
     if (!this.d.engine.available().stt) {
       throw new SpeechUnavailableError('speech-to-text model is not installed (run `ot models pull`)');
     }
+    const openCount =
+      this.d.db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM meetings WHERE ended_at IS NULL').get()?.n ?? 0;
+    if (openCount >= this.o.maxOpenMeetings) {
+      throw new MeetingStateError(`too many open meetings (limit ${this.o.maxOpenMeetings})`, 'too_many_meetings');
+    }
     const now = this.d.clock.now();
     const title = input.title?.trim() || null;
     const threadTitle = (title ?? `Meeting ${this.formatStart(now)}`).slice(0, 200);
@@ -365,16 +395,39 @@ export class MeetingManager {
    * or when `seq` runs more than `maxOutOfOrder` ahead, so one lost upload cannot stall the meeting.
    */
   appendAudio(id: string, seq: number, bytes: Uint8Array, mime: string | null): Promise<MeetingAudioAck> {
+    if (this.closed) return Promise.reject(new MeetingStateError('speech module is shut down', 'unavailable'));
     return this.locked(id, async () => {
+      if (this.closed) throw new MeetingStateError('speech module is shut down', 'unavailable');
       const m = this.mustRow(id);
       if (m.ended_at !== null) throw new MeetingStateError(`meeting ${id} has ended`, 'meeting_ended');
       if (bytes.length > this.o.maxChunkBytes) throw new SpeechError('audio chunk too large', 'audio_too_long', 413);
-      if (!Number.isInteger(seq) || seq < 0)
+      if (!Number.isSafeInteger(seq) || seq < 0) {
         throw new SpeechError('seq must be a non-negative integer', 'invalid_seq', 400);
-      if (seq < m.next_seq) return { seq }; // a retried upload of a chunk already processed (or given up on)
+      }
+      if (seq < m.next_seq) {
+        // A retried upload of a chunk already processed (or given up on); still drain any buffered
+        // chunks ready at next_seq so an earlier transient failure on seq + 1 cannot leave them stranded.
+        const waiting = this.d.db
+          .prepare('SELECT 1 FROM meeting_chunks WHERE meeting_id = ? AND seq >= ? LIMIT 1')
+          .get(id, m.next_seq);
+        if (!waiting) return { seq };
+        const r = await this.processReady(id, { triggerSeq: seq });
+        return r.processed ? { seq, partial: r.transcript } : { seq };
+      }
       const exists = this.d.db.prepare('SELECT 1 FROM meeting_chunks WHERE meeting_id = ? AND seq = ?').get(id, seq);
       if (!exists) {
         if (!bytes.length) throw new AudioDecodeError('empty audio chunk');
+        const usage = this.d.db
+          .prepare<{ n: number; total: number }>(
+            'SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(data)), 0) AS total FROM meeting_chunks WHERE meeting_id = ?',
+          )
+          .get(id);
+        if ((usage?.n ?? 0) >= this.o.maxMeetingChunks) {
+          throw new AudioTooLongError(`meeting exceeds maximum of ${this.o.maxMeetingChunks} chunks`);
+        }
+        if ((usage?.total ?? 0) + bytes.length > this.o.maxMeetingBytes) {
+          throw new AudioTooLongError(`meeting exceeds maximum size of ${this.o.maxMeetingBytes} bytes`);
+        }
         const container = this.containerFor(m, bytes, mime);
         const now = this.d.clock.now();
         this.d.db
@@ -387,14 +440,18 @@ export class MeetingManager {
       }
       // A stored chunk at or past next_seq is processed now: a retry after a transient failure
       // (which left next_seq on it) is processed again rather than acknowledged as a duplicate.
-      const r = await this.processReady(id, { skipUntil: seq - this.o.maxOutOfOrder });
+      const r = await this.processReady(id, { skipUntil: seq - this.o.maxOutOfOrder, triggerSeq: seq });
       return r.processed ? { seq, partial: r.transcript } : { seq };
     });
   }
 
   /** `POST /meetings/:id/end`: flush the audio, store the recording, start the notes run. Idempotent. */
   end(id: string): Promise<MeetingEndResponse> {
-    return this.locked(id, () => this.endLocked(id));
+    if (this.closed) return Promise.reject(new MeetingStateError('speech module is shut down', 'unavailable'));
+    return this.locked(id, async () => {
+      if (this.closed) throw new MeetingStateError('speech module is shut down', 'unavailable');
+      return this.endLocked(id);
+    });
   }
 
   private async endLocked(id: string): Promise<MeetingEndResponse> {
@@ -433,25 +490,30 @@ export class MeetingManager {
     this.publishTranscript(m, true);
 
     let attachmentId: string | null = null;
-    if (session?.recorder && session.samples > 0) {
+    if (session?.recorder && session.samples > 0 && session.spill) {
       try {
-        session.recording.push(session.recorder.finish());
+        const tail = session.recorder.finish();
         session.recorder = null;
-        attachmentId = this.storeRecording(m, Buffer.concat(session.recording), now);
+        if (tail.length) this.writeSpill(session.spill, tail);
+        attachmentId = this.finalizeRecordingSpill(m, session.spill, now);
+        session.spill = null;
       } catch (err) {
         this.d.log.warn('meeting recording could not be stored', { meeting_id: id, error: errorMessage(err) });
       }
     }
     const durationMs = session ? Math.round((session.samples * 1000) / SPEECH_SAMPLE_RATE) : 0;
-    this.d.db
-      .prepare('UPDATE meetings SET ended_at = ?, audio_attachment_id = ? WHERE id = ?')
-      .run(now, attachmentId, id);
-    this.d.db.prepare('DELETE FROM meeting_chunks WHERE meeting_id = ?').run(id);
-    this.dropSession(id);
-
     const segCount =
       this.d.db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM meeting_segments WHERE meeting_id = ?').get(id)?.n ??
       0;
+    const needsSummary = segCount > 0 && m.thread_id !== null;
+    this.d.db.transaction(() => {
+      this.d.db
+        .prepare('UPDATE meetings SET ended_at = ?, audio_attachment_id = ?, summary_status = ? WHERE id = ?')
+        .run(now, attachmentId, needsSummary ? 'pending' : null, id);
+      this.d.db.prepare('DELETE FROM meeting_chunks WHERE meeting_id = ?').run(id);
+    })();
+    this.dropSession(id);
+
     if (m.thread_id !== null) {
       this.d.agent.appendNode(m.thread_id, {
         role: 'event',
@@ -464,8 +526,7 @@ export class MeetingManager {
     }
 
     let runId: string | null = null;
-    if (segCount > 0 && m.thread_id !== null) {
-      this.d.db.prepare("UPDATE meetings SET summary_status = 'pending' WHERE id = ?").run(id);
+    if (needsSummary) {
       try {
         runId = await this.startNotesRun(this.mustRow(id), durationMs || now - m.started_at);
       } catch (err) {
@@ -518,22 +579,24 @@ export class MeetingManager {
     payload: MeetingSummaryJob,
     ctx: Pick<JobCtx, 'signal'> & Partial<Pick<JobCtx, 'attempt' | 'maxAttempts'>>,
   ): Promise<MeetingSummaryResult> {
-    const m = this.row(payload.meeting_id);
-    if (!m) return { summary: false, status: 'skipped' };
-    if (m.summary !== null) {
-      this.announceNotes(m, m.summary);
-      return { summary: true, status: 'done' };
-    }
-    if (m.summary_status !== 'pending' || m.thread_id === null || m.ended_at === null) {
-      return { summary: false, status: 'skipped' };
-    }
-    try {
-      return await this.summaryStep(m, payload, ctx.signal);
-    } catch (err) {
-      const last = ctx.attempt !== undefined && ctx.maxAttempts !== undefined && ctx.attempt >= ctx.maxAttempts;
-      if (last && !ctx.signal.aborted) this.summaryFailed(m, `an error occurred (${errorMessage(err)})`);
-      throw err;
-    }
+    return this.withSummaryLock(payload.meeting_id, async () => {
+      const m = this.row(payload.meeting_id);
+      if (!m) return { summary: false, status: 'skipped' };
+      if (m.summary !== null) {
+        this.announceNotes(m, m.summary);
+        return { summary: true, status: 'done' };
+      }
+      if (m.summary_status !== 'pending' || m.thread_id === null || m.ended_at === null) {
+        return { summary: false, status: 'skipped' };
+      }
+      try {
+        return await this.summaryStep(m, payload, ctx.signal);
+      } catch (err) {
+        const last = ctx.attempt !== undefined && ctx.maxAttempts !== undefined && ctx.attempt >= ctx.maxAttempts;
+        if (last && !ctx.signal.aborted) this.summaryFailed(m, `an error occurred (${errorMessage(err)})`);
+        throw err;
+      }
+    });
   }
 
   private async summaryStep(
@@ -548,6 +611,22 @@ export class MeetingManager {
       outcome = await this.d.agent.waitRun(runId, { timeoutMs: this.o.summaryTimeoutMs, signal });
     } catch (err) {
       if (signal.aborted) throw err;
+      if (isNotFoundError(err)) {
+        // The run was deleted or never existed: replace immediately instead of waiting out retries.
+        const runs = this.mustRow(m.id).summary_runs;
+        if (runs < this.o.maxSummaryRuns) {
+          this.d.log.warn('meeting notes run not found; starting another', {
+            meeting_id: m.id,
+            run_id: runId,
+            runs,
+          });
+          await this.startNotesRun(m, duration());
+          this.enqueueSummaryJob(m.id);
+          return { summary: false, status: 'retrying' };
+        }
+        this.summaryFailed(m, `the notes run could not be found (${errorMessage(err)})`);
+        return { summary: false, status: 'failed' };
+      }
       // Still queued or running: check again in a fresh job (a retry would use up attempts).
       const waits = (payload.waits ?? 0) + 1;
       if (waits >= this.o.maxSummaryWaits) {
@@ -566,8 +645,11 @@ export class MeetingManager {
     }
     const text = outcome.finalText?.trim();
     if (status === 'ok' && text) {
-      this.d.db.prepare('UPDATE meetings SET summary = ? WHERE id = ?').run(text, m.id);
-      this.announceNotes(m, text);
+      const fresh = this.d.db.transaction(() => {
+        this.d.db.prepare('UPDATE meetings SET summary = ? WHERE id = ? AND summary IS NULL').run(text, m.id);
+        return this.row(m.id);
+      })();
+      if (fresh) this.announceNotes(fresh, fresh.summary ?? text);
       return { summary: true, status: 'done' };
     }
     // Preempted on slot3, lost to an engine restart, timed out, failed, or answered nothing.
@@ -587,19 +669,28 @@ export class MeetingManager {
     return { summary: false, status: 'failed' };
   }
 
-  /** Post the stored notes to Main (once) and mark the summary done. */
+  /** Post the stored notes to Main (once) and mark the summary done atomically. */
   private announceNotes(m: MeetingRow, text: string): void {
-    if (m.main_node_id === null) {
-      const nodeId = this.d.agent.appendNode(THREAD_IDS.main, {
-        role: 'event',
-        kind: 'meeting',
-        content: `Notes from ${m.title ? `"${m.title}"` : 'your meeting'} (${this.formatStart(m.started_at)}):\n\n${text}`,
-        data: { meeting_id: m.id },
-        occurred_at: m.ended_at ?? this.d.clock.now(),
-      });
-      this.d.db.prepare('UPDATE meetings SET main_node_id = ? WHERE id = ?').run(nodeId, m.id);
-    }
-    this.d.db.prepare("UPDATE meetings SET summary_status = 'done' WHERE id = ?").run(m.id);
+    this.d.db.transaction(() => {
+      const cur = this.row(m.id);
+      if (!cur) return;
+      if (cur.main_node_id === null) {
+        const nodeId = this.d.agent.appendNode(THREAD_IDS.main, {
+          role: 'event',
+          kind: 'meeting',
+          content: `Notes from ${cur.title ? `"${cur.title}"` : 'your meeting'} (${this.formatStart(cur.started_at)}):\n\n${text}`,
+          data: { meeting_id: cur.id },
+          occurred_at: cur.ended_at ?? this.d.clock.now(),
+        });
+        this.d.db
+          .prepare(
+            "UPDATE meetings SET main_node_id = ?, summary_status = 'done' WHERE id = ? AND main_node_id IS NULL",
+          )
+          .run(nodeId, cur.id);
+      } else if (cur.summary_status !== 'done') {
+        this.d.db.prepare("UPDATE meetings SET summary_status = 'done' WHERE id = ?").run(cur.id);
+      }
+    })();
   }
 
   /** Give up on the notes and tell the user, in the meeting thread and in Main. */
@@ -662,7 +753,9 @@ export class MeetingManager {
     this.closed = true;
     for (const cancel of this.idleTimers.values()) cancel();
     this.idleTimers.clear();
-    await Promise.allSettled([...this.locks.values()]);
+    while (this.locks.size > 0) {
+      await Promise.allSettled([...this.locks.values()]);
+    }
     for (const id of [...this.sessions.keys()]) this.dropSession(id);
   }
 
@@ -699,7 +792,7 @@ export class MeetingManager {
    */
   private async processReady(
     id: string,
-    o: { final?: boolean; skipUntil?: number } = {},
+    o: { final?: boolean; skipUntil?: number; triggerSeq?: number } = {},
   ): Promise<{ transcript: Transcript; processed: number }> {
     const m = this.mustRow(id);
     const nextChunk = this.d.db.prepare<{ seq: number; received_at: number }>(
@@ -712,8 +805,24 @@ export class MeetingManager {
     const fresh: TranscriptSegment[] = [];
     let session: Session | null = null;
     let processed = 0;
-    let firstError: unknown = null;
+    let triggerError: unknown = null;
     let expected = m.next_seq;
+    const ensureSession = async (curSeq: number): Promise<Session | null> => {
+      if (session) return session;
+      try {
+        return await this.sessionOrRetry(m, o.final);
+      } catch (err) {
+        if (!o.final && o.triggerSeq !== undefined && curSeq > o.triggerSeq) {
+          this.d.log.warn('could not rebuild session for buffered meeting chunk; will retry later', {
+            meeting_id: id,
+            seq: curSeq,
+            error: errorMessage(err),
+          });
+          return null;
+        }
+        throw err;
+      }
+    };
     for (;;) {
       const c = nextChunk.get(id, expected);
       if (!c) break;
@@ -723,20 +832,24 @@ export class MeetingManager {
         else if (o.skipUntil !== undefined && expected < o.skipUntil) to = Math.min(c.seq, o.skipUntil);
         if (to === null) break; // wait for the missing chunk
         // Built before next_seq moves, so a replay sees the same stream position.
-        session ??= await this.sessionOrRetry(m, o.final);
+        const s = await ensureSession(expected);
+        if (!s) break;
+        session = s;
         this.d.log.warn('meeting audio chunks never arrived; skipping them', {
           meeting_id: id,
           from_seq: expected,
           to_seq: to - 1,
         });
-        session.decoder.resync();
+        s.decoder.resync();
         expected = to;
         setNext.run(expected, id);
         continue;
       }
-      session ??= await this.sessionOrRetry(m, o.final);
+      const s = await ensureSession(c.seq);
+      if (!s) break;
+      session = s;
       try {
-        fresh.push(...(await this.consumeChunk(session, new Uint8Array(load.get(id, c.seq)!.data))));
+        fresh.push(...(await this.consumeChunk(s, new Uint8Array(load.get(id, c.seq)!.data))));
       } catch (err) {
         if (isAudioError(err)) {
           this.d.log.warn('meeting chunk could not be decoded; skipped', {
@@ -744,10 +857,21 @@ export class MeetingManager {
             seq: c.seq,
             error: err.message,
           });
-          this.recoverDecoder(session, err);
-          firstError ??= err;
+          this.recoverDecoder(s, err);
+          if (o.triggerSeq === undefined || c.seq === o.triggerSeq) {
+            triggerError ??= err;
+          }
         } else if (o.final) {
           this.warnEnd(id, `processing chunk ${c.seq}`, err);
+        } else if (o.triggerSeq !== undefined && c.seq > o.triggerSeq) {
+          // `triggerSeq` itself succeeded; leave `next_seq` on this later buffered chunk instead of failing `triggerSeq`.
+          this.d.log.warn('buffered meeting chunk could not be processed; will retry later', {
+            meeting_id: id,
+            seq: c.seq,
+            error: errorMessage(err),
+          });
+          this.dropSession(id);
+          break;
         } else {
           this.d.log.warn('meeting chunk could not be processed; the upload can be retried', {
             meeting_id: id,
@@ -764,7 +888,7 @@ export class MeetingManager {
       processed++;
     }
     this.publishTranscript(m, false);
-    if (firstError && !o.final) throw firstError;
+    if (triggerError && !o.final) throw triggerError;
     return {
       processed,
       transcript: {
@@ -812,7 +936,7 @@ export class MeetingManager {
     if (session.recorder) {
       session.recorder.push(pcm);
       const bytes = session.recorder.takeBytes();
-      if (bytes.length) session.recording.push(bytes);
+      if (bytes.length && session.spill) this.writeSpill(session.spill, bytes);
     }
     const segs = await session.vad.accept(pcm);
     return this.transcribeSegments(session, segs);
@@ -841,6 +965,7 @@ export class MeetingManager {
         }
       }
       if (!result) {
+        if (failure instanceof WorkerCrashedError) throw failure;
         this.d.log.error('meeting segment could not be transcribed', {
           meeting_id: session.meetingId,
           start_ms: Math.round((seg.start * 1000) / SPEECH_SAMPLE_RATE),
@@ -907,37 +1032,38 @@ export class MeetingManager {
         'SELECT COUNT(*) AS n, MAX(end_ms) AS end_ms FROM meeting_segments WHERE meeting_id = ?',
       )
       .get(m.id);
+    const wantRecording = this.o.keepRecording && !!this.d.blobsDir;
+    const spill = wantRecording ? this.openRecordingSpill(m.id) : null;
     const session: Session = {
       meetingId: m.id,
       container,
       decoder: createStreamDecoder(container),
       vad: new VadStream(this.d.engine, this.d.log, this.o.vad, this.o.padMs),
-      recorder:
-        this.o.keepRecording && this.d.blobsDir
-          ? new OggOpusEncoder({
-              sampleRate: SPEECH_SAMPLE_RATE,
-              bitrate: this.o.recordingBitrate,
-              application: 'voip',
-            })
-          : null,
-      recording: [],
+      recorder: wantRecording
+        ? new OggOpusEncoder({
+            sampleRate: SPEECH_SAMPLE_RATE,
+            bitrate: this.o.recordingBitrate,
+            application: 'voip',
+          })
+        : null,
+      spill,
       samples: 0,
       nextIdx: stats?.n ?? 0,
       replayUntilMs: stats?.end_ms ?? -1,
     };
     const next = row.next_seq;
     if (next > 0) {
-      // Rebuild decoder, VAD and recording from the stored chunks, exactly as they were processed
-      // (resyncing at the same gaps); only speech after the last stored segment is transcribed again.
+      // Rebuild decoder, VAD and recording from the stored chunks one at a time via `.iterate()`,
+      // resyncing at the same gaps; only speech after the last stored segment is transcribed again.
       this.d.log.info('resuming meeting session', { meeting_id: m.id, chunks: next });
-      const chunks = this.d.db
+      const iter = this.d.db
         .prepare<{ seq: number; data: Buffer }>(
           'SELECT seq, data FROM meeting_chunks WHERE meeting_id = ? AND seq < ? ORDER BY seq',
         )
-        .all(m.id, next);
+        .iterate(m.id, next);
       try {
         let prev = -1;
-        for (const c of chunks) {
+        for (const c of iter) {
           if (c.seq !== prev + 1) session.decoder.resync();
           prev = c.seq;
           try {
@@ -952,6 +1078,8 @@ export class MeetingManager {
       } catch (err) {
         this.closeSession(session);
         throw err;
+      } finally {
+        iter.return?.();
       }
     }
     this.sessions.set(m.id, session);
@@ -968,23 +1096,71 @@ export class MeetingManager {
   private closeSession(s: Session): void {
     s.decoder.close();
     s.recorder?.close();
+    if (s.spill) {
+      this.cleanupSpill(s.spill);
+      s.spill = null;
+    }
     void s.vad.close().catch(() => undefined);
   }
 
-  /** Write the recording to the blob store and register it as an attachment; returns its sha256. */
-  private storeRecording(m: MeetingRow, bytes: Buffer, now: number): string | null {
-    if (!this.d.blobsDir || !bytes.length) return null;
-    const sha = createHash('sha256').update(bytes).digest('hex');
-    const path = join(this.d.blobsDir, sha.slice(0, 2), sha.slice(2, 4), sha);
-    mkdirSync(dirname(path), { recursive: true });
-    const tmp = `${path}.${process.pid}.tmp`;
-    writeFileSync(tmp, bytes);
-    renameSync(tmp, path);
+  private openRecordingSpill(meetingId: string): RecordingSpill {
+    const dir = join(this.d.blobsDir!, '.tmp');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, `rec-${meetingId}-${process.pid}-${randomBytes(8).toString('hex')}.ogg.tmp`);
+    const fd = openSync(path, 'wx');
+    return { path, fd, hash: createHash('sha256'), bytes: 0 };
+  }
+
+  private writeSpill(spill: RecordingSpill, buf: Buffer): void {
+    if (!buf.length || spill.fd === null) return;
+    let off = 0;
+    while (off < buf.length) {
+      off += writeSync(spill.fd, buf, off, buf.length - off);
+    }
+    spill.hash.update(buf);
+    spill.bytes += buf.length;
+  }
+
+  private cleanupSpill(spill: RecordingSpill): void {
+    if (spill.fd !== null) {
+      try {
+        closeSync(spill.fd);
+      } catch {
+        // already closed
+      }
+      spill.fd = null;
+    }
+    try {
+      unlinkSync(spill.path);
+    } catch {
+      // already moved or removed
+    }
+  }
+
+  /** Atomically move the spilled recording into the blob store and register it as an attachment. */
+  private finalizeRecordingSpill(m: MeetingRow, spill: RecordingSpill, now: number): string | null {
+    if (spill.fd !== null) {
+      closeSync(spill.fd);
+      spill.fd = null;
+    }
+    if (!this.d.blobsDir || !spill.bytes) {
+      this.cleanupSpill(spill);
+      return null;
+    }
+    const sha = spill.hash.digest('hex');
+    const dest = join(this.d.blobsDir, sha.slice(0, 2), sha.slice(2, 4), sha);
+    try {
+      mkdirSync(dirname(dest), { recursive: true });
+      renameSync(spill.path, dest);
+    } catch (err) {
+      this.cleanupSpill(spill);
+      throw err;
+    }
     this.d.db
       .prepare(
         'INSERT OR IGNORE INTO attachments(id, mime, bytes, filename, caption, thumb_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(sha, 'audio/ogg', bytes.length, `meeting-${m.id}.ogg`, m.title, null, now);
+      .run(sha, 'audio/ogg', spill.bytes, `meeting-${m.id}.ogg`, m.title, null, now);
     return sha;
   }
 
@@ -1000,6 +1176,18 @@ export class MeetingManager {
     this.locks.set(id, tail);
     void tail.then(() => {
       if (this.locks.get(id) === tail) this.locks.delete(id);
+    });
+    return run;
+  }
+
+  /** Serialise summary jobs per meeting so concurrent job workers never race on stale MeetingRows. */
+  private withSummaryLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.summaryLocks.get(id) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.catch(() => undefined);
+    this.summaryLocks.set(id, tail);
+    void tail.then(() => {
+      if (this.summaryLocks.get(id) === tail) this.summaryLocks.delete(id);
     });
     return run;
   }

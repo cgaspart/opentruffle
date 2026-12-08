@@ -5,7 +5,14 @@ import type { z } from 'zod';
 import { emitChanged, type MemoryContext } from './context.js';
 import type { Entities } from './entities.js';
 import type { Insights } from './insights.js';
-import { MemoryNotFoundError, MemoryRetiredError, normText, type Repo, TrustBlockedError } from './repo.js';
+import {
+  MemoryNotFoundError,
+  MemoryRetiredError,
+  normText,
+  ProfileKeyConflictError,
+  type Repo,
+  TrustBlockedError,
+} from './repo.js';
 import type { Writer } from './writer.js';
 
 /**
@@ -66,6 +73,7 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
     if (err instanceof MemoryNotFoundError) return fail(404, 'not_found', err.message);
     if (err instanceof TrustBlockedError) return fail(409, 'trust_blocked', err.message);
     if (err instanceof MemoryRetiredError) return fail(409, 'not_current', err.message);
+    if (err instanceof ProfileKeyConflictError) return fail(409, 'conflict', err.message);
     ctx.log.error('memory http error', { err: String(err) });
     return fail(500, 'internal', 'internal error');
   });
@@ -82,6 +90,9 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.post(createProfile.path, async (c) => {
     const b = await readBody(c, createProfile.body);
     if (!b.ok) return b.res;
+    if (!b.data.key.trim() || !b.data.value.trim()) {
+      return fail(400, 'validation_error', 'key and value must be non-empty');
+    }
     const r = await writer.setProfile(b.data.key, b.data.value, { trust: 'user', cause: 'user_edit' });
     if (!r.entry) return fail(409, 'trust_blocked', 'profile entry not written');
     return c.json(r.entry, 201);
@@ -91,11 +102,16 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.patch(patchProfile.path, async (c) => {
     const b = await readBody(c, patchProfile.body);
     if (!b.ok) return b.res;
+    if (b.data.key !== undefined && !b.data.key.trim()) {
+      return fail(400, 'validation_error', 'key must be non-empty');
+    }
+    if (b.data.value !== undefined && !b.data.value.trim()) {
+      return fail(400, 'validation_error', 'value must be non-empty');
+    }
     const cur = repo.getProfile(c.req.param('id'));
     if (!cur) return fail(404, 'not_found', 'profile entry not found');
-    const key = b.data.key?.trim() || cur.key;
-    const value = b.data.value?.trim() || cur.value;
-    if (key === cur.key && normText(value) === normText(cur.value) && value === cur.value) return c.json(cur, 200);
+    const key = b.data.key?.trim() ?? cur.key;
+    const value = b.data.value?.trim() ?? cur.value;
     if (cur.superseded_by !== null || cur.retired_at !== null) {
       // Correcting a historical version would retract the current truth: edit the head instead.
       let head = cur;
@@ -110,6 +126,7 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
         current_id: head.id !== cur.id && head.retired_at === null ? head.id : null,
       });
     }
+    if (key === cur.key && normText(value) === normText(cur.value) && value === cur.value) return c.json(cur, 200);
     // A Settings edit corrects the entry: the old row is retracted, the new one keeps its validity.
     const next = repo.supersedeProfile(cur.id, { key, value }, { trust: 'user', reason: 'corrected' });
     return c.json(next, 200);
@@ -147,6 +164,10 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.post(createItem.path, async (c) => {
     const b = await readBody(c, createItem.body);
     if (!b.ok) return b.res;
+    if (!b.data.text.trim()) return fail(400, 'validation_error', 'text must be non-empty');
+    if (b.data.valid_from !== undefined && b.data.valid_to !== undefined && b.data.valid_from > b.data.valid_to) {
+      return fail(400, 'validation_error', 'valid_from must be <= valid_to');
+    }
     const unknown = b.data.entity_ids.filter((id) => !entities.get(id));
     if (unknown.length) return fail(400, 'validation_error', `unknown entity ids: ${unknown.join(', ')}`);
     const r = await writer.write(
@@ -172,23 +193,29 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.patch(patchItem.path, async (c) => {
     const b = await readBody(c, patchItem.body);
     if (!b.ok) return b.res;
+    const p = b.data;
+    if (p.text !== undefined && !p.text.trim()) return fail(400, 'validation_error', 'text must be non-empty');
     const cur = repo.getMemory(c.req.param('id'));
     if (!cur) return fail(404, 'not_found', 'memory not found');
-    const p = b.data;
     if (p.entity_ids) {
       const unknown = p.entity_ids.filter((id) => !entities.get(id));
       if (unknown.length) return fail(400, 'validation_error', `unknown entity ids: ${unknown.join(', ')}`);
     }
-    let result = cur;
-    const textChanged = p.text !== undefined && p.text.trim() !== cur.text;
-    const kindChanged = p.kind !== undefined && p.kind !== cur.kind;
-    if ((textChanged || kindChanged) && (cur.superseded_by !== null || cur.retired_at !== null)) {
-      // Correcting a historical or retired version would retract the current truth.
+    const nextValidFrom = p.valid_from !== undefined ? p.valid_from : (cur.valid_from ?? null);
+    const nextValidTo = p.valid_to !== undefined ? p.valid_to : (cur.valid_to ?? null);
+    if (nextValidTo !== null && (nextValidFrom ?? cur.created_at) > nextValidTo) {
+      return fail(400, 'validation_error', 'valid_from must be <= valid_to');
+    }
+    if (cur.superseded_by !== null || cur.retired_at !== null) {
+      // Editing a historical or retired version (statement, validity, or metadata) would corrupt history.
       const head = repo.headMemory(cur.id);
       return fail(409, 'not_current', 'memory is not the current version; edit the current one', {
         current_id: head && head.id !== cur.id && head.retired_at === null ? head.id : null,
       });
     }
+    let result = cur;
+    const textChanged = p.text !== undefined && p.text.trim() !== cur.text;
+    const kindChanged = p.kind !== undefined && p.kind !== cur.kind;
     if (textChanged || kindChanged) {
       // ADD-only: the user's edit corrects the statement; the old version is retracted history.
       result = repo.supersedeMemory(
@@ -200,8 +227,8 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
           entity_ids: p.entity_ids ?? cur.entity_ids,
           importance: p.importance ?? cur.importance,
           confidence: p.confidence ?? cur.confidence,
-          valid_from: p.valid_from !== undefined ? p.valid_from : (cur.valid_from ?? null),
-          valid_to: p.valid_to !== undefined ? p.valid_to : (cur.valid_to ?? null),
+          valid_from: nextValidFrom,
+          valid_to: nextValidTo,
           source_node_ids: cur.source_node_ids,
           created_by: 'user',
           trust: 'user',
@@ -209,17 +236,22 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
         { reason: 'corrected', cause: 'user_edit' },
       );
     } else {
-      if (p.valid_from !== undefined || p.valid_to !== undefined) {
-        // The user is authoritative about when their own fact held: edit validity in place.
-        ctx.db
-          .prepare('UPDATE memories SET valid_from = ?, valid_to = ?, trust = ?, updated_at = ? WHERE id = ?')
-          .run(
-            p.valid_from !== undefined ? p.valid_from : (cur.valid_from ?? null),
-            p.valid_to !== undefined ? p.valid_to : (cur.valid_to ?? null),
-            'user',
-            ctx.clock.now(),
-            cur.id,
-          );
+      const validityChanged = p.valid_from !== undefined || p.valid_to !== undefined;
+      if (validityChanged) {
+        // The user is authoritative about when their own fact held: edit validity, chunks, and links atomically.
+        ctx.db.transaction(() => {
+          ctx.db
+            .prepare('UPDATE memories SET valid_from = ?, valid_to = ?, trust = ?, updated_at = ? WHERE id = ?')
+            .run(nextValidFrom, nextValidTo, 'user', ctx.clock.now(), cur.id);
+          ctx.db
+            .prepare("UPDATE chunks SET occurred_at = ? WHERE owner_type = 'memory' AND owner_id = ?")
+            .run(nextValidFrom ?? cur.created_at, cur.id);
+          ctx.db
+            .prepare(
+              "UPDATE entity_links SET valid_from = ?, valid_to = ? WHERE target_type = 'memory' AND target_id = ?",
+            )
+            .run(nextValidFrom ?? cur.created_at, nextValidTo, cur.id);
+        })();
         emitChanged(ctx, { entity: 'memory', op: 'update', id: cur.id, cause: 'user_edit' });
       }
       if (p.tags || p.importance !== undefined || p.entity_ids || p.confidence !== undefined) {
@@ -273,6 +305,9 @@ export function createMemoryHttp(d: MemoryHttpDeps): Hono {
   app.patch(patchInsight.path, async (c) => {
     const b = await readBody(c, patchInsight.body);
     if (!b.ok) return b.res;
+    if (b.data.text !== undefined && !b.data.text.trim()) {
+      return fail(400, 'validation_error', 'text must be non-empty');
+    }
     const cur = insights.get(c.req.param('id'));
     if (!cur) return fail(404, 'not_found', 'insight not found');
     if (cur.retired_at !== null) return fail(409, 'retired', 'insight is retired');

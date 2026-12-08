@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { newId } from '@opentruffle/kernel';
@@ -30,6 +30,7 @@ import {
 } from './connections.js';
 import {
   imageRepository,
+  isValidOciRef,
   type LoadedManifest,
   ManifestError,
   parseManifest,
@@ -38,6 +39,7 @@ import {
   slugify,
   stepsFor,
 } from './manifest.js';
+import { OAuthError, validateExternalUrl } from './oauth.js';
 import { installSkills, removeSkills } from './skills.js';
 import {
   completeOAuth,
@@ -110,6 +112,7 @@ interface Resolved extends LoadedManifest {
   sourceDir?: string;
   /** Git checkout waiting in `<apps>/.checkout/` until finalize moves it into place. */
   staging?: string;
+  updateStrategy?: 'catalog' | 'oci' | 'none';
   steps: InstallStepParsed[];
 }
 
@@ -130,8 +133,7 @@ export function detectSourceKind(
   if (s.startsWith('file://') || s.startsWith('/') || s.startsWith('./') || s.startsWith('../') || s.startsWith('~/')) {
     return 'local';
   }
-  if (/^[a-z0-9.-]+(:\d+)?\/[\w./-]+(:[\w.-]+)?(@sha256:[a-f0-9]{64})?$/.test(s) && /[.:]/.test(s.split('/')[0]!))
-    return 'oci';
+  if (isValidOciRef(s) && s.includes('/') && /[.:]/.test(s.split('/')[0]!)) return 'oci';
   return 'catalog';
 }
 
@@ -155,6 +157,14 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
   const now = () => rt.deps.clock.now();
   const work = new Map<string, Promise<void>>();
   const wakeTimers = new Map<string, () => void>();
+
+  const clearWake = (id: string) => {
+    const cancel = wakeTimers.get(id);
+    if (cancel) {
+      wakeTimers.delete(id);
+      cancel();
+    }
+  };
 
   // --- persistence ---------------------------------------------------------------------
 
@@ -190,9 +200,15 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     },
   ): Promise<void> => {
     const before = row(id);
-    if (!before) return;
+    if (!before) {
+      if (p.state) removeStaging(p.state);
+      return;
+    }
     // A cancelled session stays cancelled whatever in-flight work finishes later.
-    if (before.status === 'cancelled' && p.status !== 'cancelled') return;
+    if (before.status === 'cancelled' && p.status !== 'cancelled') {
+      if (p.state) removeStaging(p.state);
+      return;
+    }
     const terminal = p.status === 'done' || p.status === 'error' || p.status === 'cancelled';
     const split = p.state ? splitState(p.state) : null;
     if (terminal) {
@@ -203,10 +219,14 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       else await rt.vault.delete(sessionVaultRef(id)).catch(() => undefined);
     }
     const cur = row(id);
-    if (!cur) return;
+    if (!cur) {
+      if (p.state) removeStaging(p.state);
+      return;
+    }
     if (cur.status === 'cancelled' && p.status !== 'cancelled') {
-      // Cancelled while we were writing the vault: do not leave credentials behind.
+      // Cancelled while we were writing the vault: do not leave credentials or staging behind.
       await rt.vault.delete(sessionVaultRef(id)).catch(() => undefined);
+      if (p.state) removeStaging(p.state);
       return;
     }
     db.prepare(
@@ -242,7 +262,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       .all(now() - SESSION_TTL_MS);
     for (const s of stale) {
       if (work.has(s.id)) continue;
-      wakeTimers.get(s.id)?.();
+      clearWake(s.id);
       try {
         removeStaging(JSON.parse(s.state) as Partial<SessionState>);
       } catch {
@@ -316,7 +336,12 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     ref: string,
     sourceRef: string,
     loaded?: LoadedManifest,
+    updateStrategy: 'catalog' | 'oci' | 'none' = 'oci',
   ): Promise<Omit<Resolved, 'steps'>> => {
+    if (!isValidOciRef(ref)) throw new InstallError(`"${ref}" is not a valid OCI image reference`);
+    if (rt.deps.settings.get('airgap')) {
+      throw new InstallError('pulling container images is disabled in air-gap mode', 'unavailable');
+    }
     const podman = needPodman();
     const info = await podman.pull(ref);
     const base = ref.split('@')[0]!;
@@ -328,7 +353,15 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     }
     const pinned = info.digest ? `${imageRepository(base)}@${info.digest}` : ref;
     l.manifest.image = pinned;
-    return { ...l, source: 'container', runner: 'podman', sourceRef, imageRef: pinned, imageDigest: info.digest };
+    return {
+      ...l,
+      source: 'container',
+      runner: 'podman',
+      sourceRef,
+      imageRef: pinned,
+      imageDigest: info.digest,
+      updateStrategy,
+    };
   };
 
   /**
@@ -353,8 +386,10 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (!containerfile || !context) {
         throw new InstallError('build.containerfile and build.context must be paths inside the app directory');
       }
-      const tag = `localhost/ot-app-${slugify(m.bundle_id)}:${slugify(m.version, 'latest')}`;
-      const info = await rt.runners.podman.build({ tag, containerfile, context });
+      const idHash = createHash('sha256').update(m.bundle_id).digest('hex').slice(0, 8);
+      const tag = `localhost/ot-app-${slugify(m.bundle_id)}-${idHash}:${slugify(m.version, 'latest')}`;
+      const offline = rt.deps.settings.get('airgap');
+      const info = await rt.runners.podman.build({ tag, containerfile, context, offline });
       return {
         ...loaded,
         source: 'container',
@@ -363,9 +398,12 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         imageRef: tag,
         imageDigest: info.digest ?? info.id,
         sourceDir: dir,
+        updateStrategy: 'none',
       };
     }
-    if (rt.runners.podman && m.image) return { ...(await fromImage(m.image, sourceRef, loaded)), sourceDir: dir };
+    if (rt.runners.podman && m.image) {
+      return { ...(await fromImage(m.image, sourceRef, loaded, 'none')), sourceDir: dir };
+    }
     if (!processAllowed(origin)) {
       if (!rt.runners.podman) {
         throw new InstallError(
@@ -380,7 +418,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     if (m.foreground && !loaded.ext.foregroundCommand) {
       throw new InstallError('running this app without Podman needs foreground.command in opentruffle.app.yaml');
     }
-    return { ...loaded, source: 'local', runner: 'process', sourceRef, sourceDir: dir };
+    return { ...loaded, source: 'local', runner: 'process', sourceRef, sourceDir: dir, updateStrategy: 'none' };
   };
 
   /** The source names an app that is already installed: add a connection, touch nothing else. */
@@ -406,16 +444,19 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       builtinSteps = b.installSteps ? StepList.parse(b.installSteps) : manifest.install_steps;
       r = { manifest, ext: { explicitPermission: false }, source: 'builtin', runner: 'builtin', sourceRef: source };
     } else if (kind === 'catalog') {
+      if (rt.deps.settings.get('airgap')) {
+        throw new InstallError('the app catalog is disabled in air-gap mode', 'unavailable');
+      }
       const entry = await catalog.find(source);
       if (!entry) throw new InstallError(`no app "${source}" in the catalog`, 'not_found');
       if (entry.builtin) return resolveSource({ ...req, kind: undefined, source: entry.bundle_id });
       const loaded = await catalog.manifest(entry);
-      if (loaded.manifest.image) r = await fromImage(loaded.manifest.image, entry.bundle_id, loaded);
+      if (loaded.manifest.image) r = await fromImage(loaded.manifest.image, entry.bundle_id, loaded, 'catalog');
       else if (loaded.manifest.remote_mcp)
         r = { ...loaded, source: 'remote_mcp', runner: 'remote', sourceRef: entry.bundle_id };
       else throw new InstallError(`${entry.bundle_id}: catalog apps must ship an image or be remote MCP servers`);
     } else if (kind === 'oci') {
-      r = await fromImage(source, source);
+      r = await fromImage(source, source, undefined, 'oci');
     } else if (kind === 'local') {
       const path = source.startsWith('file://')
         ? new URL(source).pathname
@@ -428,6 +469,9 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         ? installedResolved(loaded, dir)
         : await fromDirectory(dir, dir, 'local', loaded);
     } else if (kind === 'git') {
+      if (rt.deps.settings.get('airgap')) {
+        throw new InstallError('installing apps from git is disabled in air-gap mode', 'unavailable');
+      }
       const [url, ref] = source.replace(/^git\+/, '').split('#') as [string, string | undefined];
       if (!processAllowed('git') && !rt.runners.podman) {
         throw new InstallError(
@@ -461,17 +505,18 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       }
     } else {
       // remote_mcp
-      let url: URL;
-      try {
-        url = new URL(source);
-      } catch {
-        throw new InstallError(`"${source}" is not a URL`);
-      }
       if (rt.deps.settings.get('airgap'))
         throw new InstallError('remote MCP servers are disabled in air-gap mode', 'unavailable');
+      let url: URL;
+      try {
+        url = validateExternalUrl(source, { dev: rt.deps.config.dev, label: 'remote MCP URL' });
+      } catch (err) {
+        throw new InstallError(err instanceof OAuthError ? err.message : `"${source}" is not a valid URL`);
+      }
       const probe = await rt
         .fetch(url, {
           method: 'POST',
+          redirect: 'error',
           headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
           body: JSON.stringify({
             jsonrpc: '2.0',
@@ -489,6 +534,9 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
           throw new InstallError(`cannot reach ${url.host}: ${(err as Error).message}`, 'unavailable');
         });
       await probe.body?.cancel();
+      if (probe.status >= 300 && probe.status < 400) {
+        throw new InstallError(`remote MCP server at ${url.host} returned an unsupported redirect (${probe.status})`);
+      }
       const needsAuth = probe.status === 401 || probe.status === 403;
       const manifest = AppManifest.parse({
         manifest_version: 1,
@@ -519,7 +567,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (st.log.length > 200) st.log.splice(0, st.log.length - 200);
     },
     wakeLater(ms, input) {
-      wakeTimers.get(r.id)?.();
+      clearWake(r.id);
       const unit = r.step_index;
       wakeTimers.set(
         r.id,
@@ -611,7 +659,11 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
   }
 
   async function finalize(id: string, st: SessionState, manifest: AppManifestParsed): Promise<void> {
-    const r = row(id)!;
+    const r = row(id);
+    if (!r || r.status === 'cancelled') {
+      removeStaging(st);
+      return;
+    }
     const appId = r.app_id;
     if (st.kind === 'reconnect') {
       const conn = rt.repo.connection(r.connection_id!);
@@ -673,6 +725,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
           install_config: {
             ...(st.ext.foreground_command ? { foreground_command: st.ext.foreground_command } : {}),
             explicit_permission: st.ext.explicit_permission ?? false,
+            ...(st.ext.update_strategy ? { update_strategy: st.ext.update_strategy } : {}),
           },
         });
         mkdirSync(appDataDir(rt, appId), { recursive: true, mode: 0o700 });
@@ -725,7 +778,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
   }
 
   const done = async (id: string, st: SessionState) => {
-    wakeTimers.get(id)?.();
+    clearWake(id);
     await save(id, {
       status: 'done',
       step_type: null,
@@ -741,6 +794,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     prepare: () => Promise<{ state: SessionState; manifest: AppManifestParsed; appId: string }>,
   ) =>
     enqueue(id, async () => {
+      if (row(id)?.status === 'cancelled') return;
       let prepared: Awaited<ReturnType<typeof prepare>>;
       try {
         prepared = await prepare();
@@ -755,6 +809,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         step_count: prepared.state.units.length,
         step_index: 0,
       });
+      if (row(id)?.status === 'cancelled') return;
       await step(id);
     });
 
@@ -823,6 +878,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
           ext: {
             ...(r.ext.foregroundCommand ? { foreground_command: r.ext.foregroundCommand } : {}),
             explicit_permission: r.ext.explicitPermission,
+            ...(r.updateStrategy ? { update_strategy: r.updateStrategy } : {}),
           },
           label: req.label?.trim() || 'default',
           units,
@@ -875,6 +931,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
           only: ['oauth', 'device_code', 'browser_login', 'secret'],
         });
         const { units } = planUnits(authSteps);
+        const existingSecrets = await loadSecrets(rt, conn);
         const state: SessionState = {
           ...baseState('reconnect', { source: conn.app_id, app_id: conn.app_id }),
           source,
@@ -883,6 +940,8 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
           ...runtimeFields(conn.app_id),
           label: conn.label,
           answers: { ...(rt.repo.state(connectionId)?.config ?? {}) },
+          secrets: { ...existingSecrets.values },
+          ...(existingSecrets.client ? { client: existingSecrets.client } : {}),
           units,
           appExisted: true,
         };
@@ -899,8 +958,19 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     async answer(id, answers) {
       const r = row(id);
       if (!r) throw new InstallError(`unknown install session ${id}`, 'not_found');
-      if (r.status !== 'awaiting_user') {
-        throw new InstallError(`the install session is ${r.status}, not waiting for an answer`, 'conflict');
+      // Atomically claim the transition from awaiting_user -> running synchronously before
+      // enqueuing so concurrent double-submits get a 409 conflict instead of racing.
+      const updated = db
+        .prepare(
+          "UPDATE app_install_sessions SET status = 'running', updated_at = ? WHERE id = ? AND status = 'awaiting_user'",
+        )
+        .run(now(), id);
+      if (updated.changes !== 1) {
+        const cur = row(id);
+        throw new InstallError(
+          `the install session is ${cur?.status ?? r.status}, not waiting for an answer`,
+          'conflict',
+        );
       }
       void enqueue(id, () => step(id, { answers }));
       return sessionFor(id);
@@ -909,7 +979,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     async cancel(id) {
       const r = row(id);
       if (!r) return undefined;
-      wakeTimers.get(id)?.();
+      clearWake(id);
       if (r.status === 'awaiting_user' || r.status === 'running') {
         await save(id, { status: 'cancelled', prompt: null, state: JSON.parse(r.state) as SessionState });
         db.prepare('DELETE FROM app_oauth_pending WHERE session_id = ?').run(id);

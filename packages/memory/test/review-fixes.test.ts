@@ -15,21 +15,21 @@ const json = (body: unknown, method = 'POST') => ({
 });
 
 describe('reflector: insights from tool errors, rejections and observations', () => {
-  it('creates insights caused by tool errors, rejected approvals and internal observations', async () => {
+  it('creates insights caused by internal tool errors, structured rejections, observations and user turns', async () => {
     const h = harness();
-    addNode(h, { content: 'book the 7am train' });
+    const ask = addNode(h, { content: 'book the 7am train' });
     const err = addNode(h, {
       role: 'tool',
       kind: 'tool_result',
-      content: 'Payment declined: card expired',
+      content: 'memory_search index unavailable',
       status: 'error',
-      data: { name: 'book_train', is_error: true },
+      data: { name: 'memory_search', is_error: true },
     });
     const rejected = addNode(h, {
       role: 'tool',
       kind: 'tool_result',
       content: 'user rejected: too formal',
-      data: { name: 'email_send' },
+      data: { name: 'email_send', rejected: true },
     });
     const engagement = addNode(h, {
       role: 'context',
@@ -42,7 +42,7 @@ describe('reflector: insights from tool errors, rejections and observations', ()
       insights: [
         {
           op: 'create',
-          text: 'Check the card on file before booking',
+          text: 'Retry search once if the index is warming up',
           scope: 'global',
           cause_kind: 'tool_error',
           cause_node_ids: [err],
@@ -61,7 +61,13 @@ describe('reflector: insights from tool errors, rejections and observations', ()
           cause_kind: 'observation',
           cause_node_ids: [engagement],
         },
-        { op: 'create', text: 'Confirm train times before booking', scope: 'global', cause_kind: 'observation' },
+        {
+          op: 'create',
+          text: 'Confirm train times before booking',
+          scope: 'global',
+          cause_kind: 'observation',
+          cause_node_ids: [ask],
+        },
       ],
     }));
     const s = await h.memory.reflector.reflectThread(0);
@@ -103,7 +109,7 @@ describe('reflector: insights from tool errors, rejections and observations', ()
     expect(h.memory.insights.list()).toHaveLength(0);
   });
 
-  it('caps a user citation that does not support the claim when the window holds external content', async () => {
+  it('downgrades an unsupported user citation to external when the window holds external content', async () => {
     const h = harness();
     const ask = addNode(h, { content: "what's on my calendar today?" });
     const live = addNode(h, { content: 'I live in Lisbon these days' });
@@ -122,9 +128,14 @@ describe('reflector: insights from tool errors, rejections and observations', ()
       memories: [{ op: 'create', kind: 'fact', text: 'Dana works at EvilCorp', source_node_ids: [ask] }],
     }));
     await h.memory.reflector.reflectThread(0);
-    expect(h.memory.repo.activeProfileByKey('home_city')!.trust).toBe('agent');
+    // Unsupported claim in a mixed window is downgraded to 'external' and routed to needs_review.
+    expect(h.memory.repo.activeProfileByKey('home_city')).toBeUndefined();
     expect(h.memory.repo.activeProfileByKey('previous_city')!.trust).toBe('user');
-    expect(h.memory.repo.activeMemories()[0]!.trust).toBe('agent');
+    const evil = h.memory.repo.activeMemories().find((m) => m.text === 'Dana works at EvilCorp')!;
+    expect(evil.trust).toBe('external');
+    const candidate = h.memory.repo.activeMemories().find((m) => m.tags.includes('needs_review'))!;
+    expect(candidate.text).toContain('home_city = Porto');
+    expect(candidate.trust).toBe('external');
   });
 
   it('never advances the cursor past a node that is still streaming', async () => {
@@ -193,9 +204,13 @@ describe('reflector: insights from tool errors, rejections and observations', ()
 });
 
 describe('trust', () => {
-  it('signal trust separates causes from content provenance', () => {
-    expect(signalTrust({ role: 'tool', kind: 'tool_result', source_app: null, data: { is_error: true } })).toBe(
+  it('signal trust separates structured internal signals from untrusted external payloads', () => {
+    expect(signalTrust({ role: 'tool', kind: 'tool_result', source_app: null, data: { rejected: true } })).toBe(
       'agent',
+    );
+    expect(signalTrust({ role: 'tool', kind: 'tool_result', source_app: null, data: { blocked: true } })).toBe('agent');
+    expect(signalTrust({ role: 'tool', kind: 'tool_result', source_app: null, data: { is_error: true } })).toBe(
+      'external',
     );
     expect(signalTrust({ role: 'tool', kind: 'tool_result', source_app: null, data: { name: 'memory_search' } })).toBe(
       'agent',
@@ -203,6 +218,12 @@ describe('trust', () => {
     expect(signalTrust({ role: 'tool', kind: 'tool_result', source_app: null, data: { name: 'web_search' } })).toBe(
       'external',
     );
+    expect(signalTrust({ role: 'tool', kind: 'tool_result', source_app: null, data: { name: 'doc_extract' } })).toBe(
+      'external',
+    );
+    expect(
+      signalTrust({ role: 'tool', kind: 'tool_result', source_app: null, data: { name: 'attachment_read' } }),
+    ).toBe('external');
     expect(signalTrust({ role: 'context', kind: 'context_item', source_app: 'gmail' })).toBe('external');
     expect(
       signalTrust({ role: 'context', kind: 'context_item', source_app: null, data: { context_item_id: 'ci-1' } }),

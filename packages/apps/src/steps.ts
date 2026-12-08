@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   constants as fsConstants,
+  fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   realpathSync,
@@ -9,7 +11,7 @@ import {
   rmSync,
   writeSync,
 } from 'node:fs';
-import { basename, join, resolve, sep } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import type {
   AppManifestParsed,
   AppSource,
@@ -21,6 +23,7 @@ import type {
   OAuthTokens,
 } from '@opentruffle/shared';
 import { type AppsRuntime, appDataDir, type RunnerKind, type StoredOAuthPlan } from './connections.js';
+import { BROWSER_PROFILE_RE, isContainedRelativePath } from './manifest.js';
 import {
   buildAuthorizeUrl,
   type ClientCredentials,
@@ -35,6 +38,7 @@ import {
   pollDeviceToken,
   randomState,
   startDeviceAuthorization,
+  validateExternalUrl,
   validateResponseIssuer,
 } from './oauth.js';
 
@@ -58,7 +62,7 @@ export interface SessionState {
   imageRef?: string;
   imageDigest?: string | null;
   sourceDir?: string;
-  ext: { foreground_command?: string[]; explicit_permission?: boolean };
+  ext: { foreground_command?: string[]; explicit_permission?: boolean; update_strategy?: 'catalog' | 'oci' | 'none' };
   label: string;
   units: StepUnit[];
   welcome: string[];
@@ -243,13 +247,16 @@ const CLIENT_FORM: InstallPrompt = {
 async function oauthPlan(env: StepEnv, step: OAuthStep): Promise<OAuthPlan> {
   const { rt, state, manifest } = env;
   const p = step.provider;
-  const supplied: ClientCredentials | undefined =
-    (p.client_id ?? state.secrets.client_id ?? state.answers.client_id)
-      ? {
-          client_id: (p.client_id ?? state.secrets.client_id ?? state.answers.client_id)!,
-          ...(state.secrets.client_secret ? { client_secret: state.secrets.client_secret } : {}),
-        }
-      : undefined;
+  const clientId = p.client_id ?? state.secrets.client_id ?? state.answers.client_id ?? state.client?.client_id;
+  const clientSecret =
+    state.secrets.client_secret ??
+    (clientId && clientId === state.client?.client_id ? state.client.client_secret : undefined);
+  const supplied: ClientCredentials | undefined = clientId
+    ? {
+        client_id: clientId,
+        ...(clientSecret ? { client_secret: clientSecret } : {}),
+      }
+    : undefined;
   const identity = {
     redirectUri: rt.redirectUri,
     clientName: `opentruffle (${manifest.name})`,
@@ -271,10 +278,12 @@ async function oauthPlan(env: StepEnv, step: OAuthStep): Promise<OAuthPlan> {
       client: supplied,
       scopes: p.scopes,
       ...(p.extra_params ? { extraParams: p.extra_params } : {}),
+      dev: rt.deps.config.dev,
     });
   }
-  // Issuer-only configuration: discover the authorization server from authorize_url's origin.
-  const meta = await fetchAuthServerMetadata(new URL(p.authorize_url!).origin, rt.http);
+  // Issuer-only configuration: preserve path-based issuers (Keycloak/Okta/Entra).
+  const issuer = p.authorize_url!.replace(/\/+$/, '');
+  const meta = await fetchAuthServerMetadata(issuer, rt.http);
   return planFromMetadata(
     meta,
     { ...identity, scopes: p.scopes, ...(p.extra_params ? { extraParams: p.extra_params } : {}) },
@@ -285,6 +294,9 @@ async function oauthPlan(env: StepEnv, step: OAuthStep): Promise<OAuthPlan> {
 const OAUTH_PENDING_TTL_MS = 30 * 60_000;
 
 async function startOAuth(env: StepEnv, step: OAuthStep): Promise<StepOutcome> {
+  if (env.rt.deps.settings.get('airgap')) {
+    throw new OAuthError('OAuth sign-in is disabled in air-gap mode');
+  }
   let plan: OAuthPlan;
   try {
     plan = await oauthPlan(env, step);
@@ -295,6 +307,7 @@ async function startOAuth(env: StepEnv, step: OAuthStep): Promise<StepOutcome> {
     }
     throw err;
   }
+  validateExternalUrl(plan.authorizeUrl, { dev: env.rt.deps.config.dev, label: 'authorizeUrl' });
   env.state.needClient = false;
   const { verifier, challenge } = pkcePair();
   const state = randomState();
@@ -317,12 +330,20 @@ async function startOAuth(env: StepEnv, step: OAuthStep): Promise<StepOutcome> {
   env.progress(`Waiting for authorization at ${new URL(plan.authorizeUrl).host}`);
   return prompt({
     type: 'oauth',
-    authorize_url: buildAuthorizeUrl(plan, { state, challenge, redirectUri: env.rt.redirectUri }),
+    authorize_url: buildAuthorizeUrl(plan, {
+      state,
+      challenge,
+      redirectUri: env.rt.redirectUri,
+      dev: env.rt.deps.config.dev,
+    }),
   });
 }
 
 /** Finish an authorization: validate state + issuer, exchange the code with the PKCE verifier. */
 export async function completeOAuth(env: StepEnv, q: OAuthCallbackQuery): Promise<StepOutcome> {
+  if (env.rt.deps.settings.get('airgap')) {
+    throw new OAuthError('OAuth sign-in is disabled in air-gap mode');
+  }
   const db = env.rt.db;
   const row = db
     .prepare<{ data: string; expires_at: number; session_id: string }>(
@@ -402,7 +423,11 @@ const devicePrompt = (d: NonNullable<SessionState['device']>): InstallPrompt => 
 
 const deviceHandler: StepHandler = {
   async enter(env, unit) {
+    if (env.rt.deps.settings.get('airgap')) {
+      throw new OAuthError('device authorization is disabled in air-gap mode');
+    }
     const step = unit.steps[0] as DeviceStep;
+    validateExternalUrl(step.provider.token_url, { dev: env.rt.deps.config.dev, label: 'token_url' });
     const d = await startDeviceAuthorization(
       { url: step.provider.device_authorization_url, clientId: step.provider.client_id, scopes: step.provider.scopes },
       env.rt.http,
@@ -412,6 +437,9 @@ const deviceHandler: StepHandler = {
     return prompt(devicePrompt(env.state.device));
   },
   async answer(env, unit) {
+    if (env.rt.deps.settings.get('airgap')) {
+      throw new OAuthError('device authorization is disabled in air-gap mode');
+    }
     const d = env.state.device;
     if (!d) return this.enter(env, unit);
     if (env.rt.deps.clock.now() > d.expires_at) {
@@ -445,13 +473,52 @@ const deviceHandler: StepHandler = {
 
 type FilesStep = Extract<InstallStepParsed, { type: 'files' }>;
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_BASE64_CHARS = Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4;
+const MAX_UPLOAD_FILES = 32;
+
+const isContained = (target: string, root: string) => target === root || target.startsWith(root + sep);
+
+/**
+ * Walk each segment of `relDest` incrementally under `root`, verifying via `lstatSync` that no
+ * existing component is a symlink or non-directory BEFORE creating any subdirectory.
+ */
+function ensureSafeDestDir(root: string, relDest: string): string {
+  if (!isContainedRelativePath(relDest)) throw new StepInputError('invalid destination');
+  const segments = relDest.split(/[\\/]+/).filter((seg) => seg && seg !== '.');
+  let cur = root;
+  for (const seg of segments) {
+    if (seg === '..' || seg.includes('\0')) throw new StepInputError('invalid destination');
+    cur = join(cur, seg);
+    let exists = false;
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) throw new StepInputError('invalid destination');
+      exists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    if (!exists) {
+      try {
+        mkdirSync(cur, { mode: 0o700 });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) throw new StepInputError('invalid destination');
+    }
+  }
+  const dest = realpathSync(cur);
+  if (!isContained(dest, root)) throw new StepInputError('invalid destination');
+  return dest;
+}
 
 /**
  * Write `dir/name` without following symlinks: the bytes go to a fresh temp file opened with
  * O_EXCL|O_NOFOLLOW, which is then renamed over the target (rename replaces a symlink itself).
  */
-function writeFileNoFollow(dir: string, name: string, data: Buffer): void {
-  const tmp = join(dir, `.ot-upload-${randomBytes(6).toString('hex')}`);
+function writeFileNoFollow(root: string, dir: string, name: string, data: Buffer): void {
+  if (!isContained(realpathSync(dir), root)) throw new StepInputError('invalid destination');
+  const tmp = join(dir, `.ot-upload-${randomBytes(8).toString('hex')}`);
   const fd = openSync(
     tmp,
     fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
@@ -459,10 +526,15 @@ function writeFileNoFollow(dir: string, name: string, data: Buffer): void {
   );
   try {
     writeSync(fd, data);
-  } finally {
+    fsyncSync(fd);
+  } catch (err) {
     closeSync(fd);
+    rmSync(tmp, { force: true });
+    throw err;
   }
+  closeSync(fd);
   try {
+    if (!isContained(realpathSync(dir), root)) throw new StepInputError('invalid destination');
     renameSync(tmp, join(dir, name));
   } catch (err) {
     rmSync(tmp, { force: true });
@@ -481,27 +553,37 @@ const filesHandler: StepHandler = {
     const files = (Array.isArray(raw) ? raw : []) as { name?: unknown; data?: unknown }[];
     if (!files.length) throw new StepInputError(`${s.label}: choose at least one file`);
     if (!s.multiple && files.length > 1) throw new StepInputError(`${s.label}: only one file is allowed`);
-    // The data volume is writable by the app itself, so it may have planted symlinks: check the
-    // real destination path after creating it, and never write through a symlinked file.
-    mkdirSync(appDataDir(env.rt, env.appId), { recursive: true, mode: 0o700 });
-    const root = realpathSync(appDataDir(env.rt, env.appId));
-    const lexical = resolve(root, s.dest);
-    if (lexical !== root && !lexical.startsWith(root + sep)) throw new StepInputError('invalid destination');
-    mkdirSync(lexical, { recursive: true, mode: 0o700 });
-    const dest = realpathSync(lexical);
-    if (dest !== root && !dest.startsWith(root + sep)) throw new StepInputError('invalid destination');
+    if (files.length > MAX_UPLOAD_FILES) {
+      throw new StepInputError(`${s.label}: at most ${MAX_UPLOAD_FILES} files may be uploaded at once`);
+    }
+    // Validate base64 lengths and file names BEFORE touching the filesystem or allocating Buffers.
+    const parsedFiles: { name: string; encoded: string }[] = [];
     for (const f of files) {
       const name = basename(str(f.name));
-      if (!name || name.startsWith('.')) throw new StepInputError('invalid file name');
+      if (!name || name.startsWith('.') || name.includes('\0') || name.includes('/') || name.includes('\\')) {
+        throw new StepInputError('invalid file name');
+      }
       if (
         s.accept?.length &&
         !s.accept.some((a) => (a.startsWith('.') ? name.toLowerCase().endsWith(a.toLowerCase()) : true))
       ) {
         throw new StepInputError(`${name}: not an accepted file type`);
       }
-      const data = Buffer.from(str(f.data), 'base64');
+      const encoded = str(f.data);
+      if (encoded.length > MAX_BASE64_CHARS) throw new StepInputError(`${name} is larger than 50 MB`);
+      parsedFiles.push({ name, encoded });
+    }
+    // The data volume is writable by the app itself, so it may have planted symlinks: verify
+    // every path segment with lstat before creating subdirectories, then check realpath containment.
+    const baseDir = appDataDir(env.rt, env.appId);
+    mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    if (lstatSync(baseDir).isSymbolicLink()) throw new StepInputError('invalid destination');
+    const root = realpathSync(baseDir);
+    const dest = ensureSafeDestDir(root, s.dest);
+    for (const { name, encoded } of parsedFiles) {
+      const data = Buffer.from(encoded, 'base64');
       if (data.length > MAX_FILE_BYTES) throw new StepInputError(`${name} is larger than 50 MB`);
-      writeFileNoFollow(dest, name, data);
+      writeFileNoFollow(root, dest, name, data);
       env.progress(`Saved ${name}`);
     }
     return done;
@@ -515,13 +597,21 @@ type BrowserStep = Extract<InstallStepParsed, { type: 'browser_login' }>;
 const browserHandler: StepHandler = {
   async enter(env, unit) {
     const s = unit.steps[0] as BrowserStep;
-    const q = new URLSearchParams({ profile: s.profile, url: s.url });
-    env.progress(`Sign in at ${new URL(s.url).host} in the browser window`);
+    if (!BROWSER_PROFILE_RE.test(s.profile)) {
+      throw new Error(`invalid browser_login profile "${s.profile}"`);
+    }
+    const url = validateExternalUrl(s.url, { dev: env.rt.deps.config.dev, label: 'browser_login.url' });
+    const q = new URLSearchParams({ profile: s.profile, url: url.href });
+    env.progress(`Sign in at ${url.host} in the browser window`);
     return prompt({ type: 'browser_login', vnc_url: `/api/browser/vnc?${q.toString()}`, profile: s.profile });
   },
   async answer(env, unit, input) {
     if (input.done !== true) throw new StepInputError('finish signing in, then press Done');
-    env.state.answers[`browser_profile_${unit.steps[0]!.id}`] = (unit.steps[0] as BrowserStep).profile;
+    const profile = (unit.steps[0] as BrowserStep).profile;
+    if (!BROWSER_PROFILE_RE.test(profile)) {
+      throw new Error(`invalid browser_login profile "${profile}"`);
+    }
+    env.state.answers[`browser_profile_${unit.steps[0]!.id}`] = profile;
     return done;
   },
 };
@@ -561,6 +651,9 @@ const bashHandler: StepHandler = {
           ),
         },
         dataDir: appDataDir(rt, env.appId),
+        ...(rt.deps.settings.get('airgap') || (!env.manifest.requires_internet && !env.manifest.network?.egress.length)
+          ? { egress: 'none' as const }
+          : {}),
       },
       {
         onStdoutLine: (l) => env.progress(l),

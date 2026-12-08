@@ -240,8 +240,10 @@ function readVoiceMap(file: string): Record<string, number> | null {
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-    const out: Record<string, number> = {};
-    for (const [k, v] of Object.entries(raw)) if (Number.isInteger(v) && (v as number) >= 0) out[k] = v as number;
+    const out: Record<string, number> = Object.create(null) as Record<string, number>;
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'number' && Number.isInteger(v) && v >= 0) out[k] = v;
+    }
     return Object.keys(out).length ? out : null;
   } catch {
     return null;
@@ -297,8 +299,9 @@ export function resolveSpeechModels(modelsDir: string): SpeechModelPaths {
       .map((f) => join(dir, f));
     const ruleFsts = entries.filter((f) => /\.fst$/.test(f)).map((f) => join(dir, f));
     const dict = join(dir, T.dict);
-    const voiceMap =
-      readVoiceMap(join(dir, T.voiceMap)) ?? Object.fromEntries(KOKORO_VOICES.map((name, sid) => [name, sid]));
+    const defaultVoices: Record<string, number> = Object.create(null) as Record<string, number>;
+    for (let sid = 0; sid < KOKORO_VOICES.length; sid++) defaultVoices[KOKORO_VOICES[sid]!] = sid;
+    const voiceMap = readVoiceMap(join(dir, T.voiceMap)) ?? defaultVoices;
     tts = {
       dir,
       model,

@@ -113,26 +113,36 @@ export class ApprovalStore {
 
   /** Record a decision. Throws ApprovalError when missing or already decided. */
   decide(id: string, decision: 'approve' | 'reject', note?: string): Approval {
-    const cur = this.get(id);
-    if (!cur) throw new ApprovalError('not_found', `approval ${id} not found`);
-    if (cur.state !== 'pending') throw new ApprovalError('conflict', `approval ${id} is already ${cur.state}`);
-    this.db
-      .prepare("UPDATE approvals SET state = ?, decided_at = ?, note = ? WHERE id = ? AND state = 'pending'")
-      .run(decision === 'approve' ? 'approved' : 'rejected', this.clock.now(), note ?? null, id);
-    const a = this.get(id)!;
+    const tx = this.db.transaction(() => {
+      const cur = this.get(id);
+      if (!cur) throw new ApprovalError('not_found', `approval ${id} not found`);
+      if (cur.state !== 'pending') throw new ApprovalError('conflict', `approval ${id} is already ${cur.state}`);
+      const res = this.db
+        .prepare("UPDATE approvals SET state = ?, decided_at = ?, note = ? WHERE id = ? AND state = 'pending'")
+        .run(decision === 'approve' ? 'approved' : 'rejected', this.clock.now(), note ?? null, id);
+      if (res.changes !== 1) throw new ApprovalError('conflict', `approval ${id} is no longer pending`);
+      return this.get(id)!;
+    });
+    const a = tx.immediate();
     this.bus.emit('approval.decided', { approval: a });
     return a;
   }
 
   /** Expire pending approvals of a run (interrupt while parked). */
   expireForRun(runId: string): Approval[] {
-    const pending = this.forRun(runId, 'pending');
-    for (const p of pending) {
-      this.db
-        .prepare("UPDATE approvals SET state = 'expired', decided_at = ? WHERE id = ? AND state = 'pending'")
-        .run(this.clock.now(), p.id);
-      this.bus.emit('approval.decided', { approval: this.get(p.id)! });
-    }
-    return pending;
+    const expired: Approval[] = [];
+    const tx = this.db.transaction(() => {
+      const pending = this.forRun(runId, 'pending');
+      const now = this.clock.now();
+      for (const p of pending) {
+        const res = this.db
+          .prepare("UPDATE approvals SET state = 'expired', decided_at = ? WHERE id = ? AND state = 'pending'")
+          .run(now, p.id);
+        if (res.changes === 1) expired.push(this.get(p.id)!);
+      }
+    });
+    tx.immediate();
+    for (const a of expired) this.bus.emit('approval.decided', { approval: a });
+    return expired;
   }
 }

@@ -38,9 +38,49 @@ export function bareToolName(name: string): string {
   return parts.length >= 3 ? parts.slice(2).join('.') : name;
 }
 
-const AMOUNT_KEYS = ['amount_usd', 'amount', 'total', 'total_usd', 'price', 'price_usd', 'cost', 'cost_usd'];
+const AMOUNT_KEYS = [
+  'amount_usd',
+  'amount',
+  'total',
+  'total_usd',
+  'price',
+  'price_usd',
+  'cost',
+  'cost_usd',
+  'subtotal',
+  'tip',
+  'fee',
+  'tax',
+  'shipping',
+  'charge',
+  'value',
+  'budget',
+];
+/** Separate surcharges that add to (rather than restate) a base amount. */
+const ADDITIVE_AMOUNT_KEYS = new Set(['tip', 'fee', 'tax', 'shipping']);
 /** Multipliers: an amount next to one of these is a unit price, not the total. */
-const QUANTITY_KEYS = ['quantity', 'qty', 'count', 'units', 'unit_count', 'number_of_items', 'num_items', 'seats'];
+const QUANTITY_KEYS = [
+  'quantity',
+  'qty',
+  'count',
+  'units',
+  'unit_count',
+  'number_of_items',
+  'num_items',
+  'seats',
+  'shares',
+  'contracts',
+  'lots',
+  'tickets',
+  'nights',
+  'months',
+  'days',
+];
+/** Currency / asset fields that must unambiguously specify USD. */
+const CURRENCY_KEYS = new Set(['currency', 'currency_code', 'asset', 'unit_currency']);
+/** Currency-suffixed amount fields such as `amount_eur`, `price_gbp`, `total_btc`. */
+const SUFFIXED_AMOUNT_KEY =
+  /^(?:amount|total|price|cost|subtotal|tip|fee|tax|shipping|charge|value|budget)_([a-z]{2,5})$/i;
 /** Minor-unit fields (Stripe-style cents): the major-unit reading would be 100× too small. */
 const MINOR_UNIT_KEY = /(cents|minor|^unit_amount$|_in_cents$|_minor_units?$)/i;
 
@@ -64,15 +104,21 @@ function amountValue(v: unknown): number | null | 'invalid' {
 export function paymentAmountUsd(args: unknown): number | null {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
   const amounts: number[] = [];
+  let hasAdditive = false;
   let ambiguous = false;
   const scan = (o: Record<string, unknown>, depth: number): void => {
     for (const [key, v] of Object.entries(o)) {
       const k = key.toLowerCase();
-      if (k === 'currency' || k === 'currency_code') {
+      if (CURRENCY_KEYS.has(k) || /(?:^|_)currency(?:_code)?$/i.test(k)) {
         if (typeof v !== 'string' || v.trim().toUpperCase() !== 'USD') ambiguous = true;
         continue;
       }
       if (MINOR_UNIT_KEY.test(k)) {
+        ambiguous = true;
+        continue;
+      }
+      const suffixed = SUFFIXED_AMOUNT_KEY.exec(k);
+      if (suffixed && suffixed[1]!.toLowerCase() !== 'usd') {
         ambiguous = true;
         continue;
       }
@@ -83,12 +129,15 @@ export function paymentAmountUsd(args: unknown): number | null {
       if (AMOUNT_KEYS.includes(k)) {
         const n = amountValue(v);
         if (n === 'invalid') ambiguous = true;
-        else if (n !== null) amounts.push(n);
+        else if (n !== null) {
+          amounts.push(n);
+          if (ADDITIVE_AMOUNT_KEYS.has(k)) hasAdditive = true;
+        }
         continue;
       }
       if (Array.isArray(v)) {
-        // Line items, split payments, multiple recipients: never auto-pay.
-        if (v.some((x) => x !== null && typeof x === 'object')) ambiguous = true;
+        // Line items, split payments, multiple recipients/items: never auto-pay.
+        if (v.length > 1 || v.some((x) => x !== null && typeof x === 'object')) ambiguous = true;
         continue;
       }
       if (v && typeof v === 'object') {
@@ -99,6 +148,7 @@ export function paymentAmountUsd(args: unknown): number | null {
   };
   scan(args as Record<string, unknown>, 4);
   if (ambiguous || amounts.length === 0) return null;
+  if (hasAdditive && amounts.length > 1) return null;
   const first = amounts[0]!;
   if (amounts.some((a) => a !== first)) return null;
   if (!(first > 0) || !Number.isFinite(first)) return null;
@@ -147,16 +197,16 @@ export function evaluateGate(call: ResolvedToolCall, trigger: ToolCtx['trigger']
   if ((trigger === 'proactive' || trigger === 'schedule') && !call.connection?.allow_proactive_writes) {
     return { kind: 'approve', reason: 'proactive writes need approval' };
   }
-  if (effective === 'read_write') {
-    if (call.annotations?.payment) {
-      const amount = paymentAmountUsd(call.args);
-      if (s.autoPayUnderUsd !== null && amount !== null && amount < s.autoPayUnderUsd) {
-        return { kind: 'allow', reason: `payment of $${amount} is under the auto-pay limit` };
-      }
-      return { kind: 'approve', reason: 'payments need approval' };
+  if (call.annotations?.payment) {
+    const amount = paymentAmountUsd(call.args);
+    const underAutoPay = s.autoPayUnderUsd !== null && amount !== null && amount < s.autoPayUnderUsd;
+    if (!underAutoPay) return { kind: 'approve', reason: 'payments need approval' };
+    if (effective === 'read_write') {
+      return { kind: 'allow', reason: `payment of $${amount} is under the auto-pay limit` };
     }
-    return { kind: 'allow', reason: 'read_write' };
+    return { kind: 'review', reason: 'auto_review' };
   }
+  if (effective === 'read_write') return { kind: 'allow', reason: 'read_write' };
   return { kind: 'review', reason: 'auto_review' };
 }
 
@@ -225,6 +275,9 @@ export function createPermissionGate(deps: GateDeps): AgentGate {
         result = { decision: approve(rule.reason), rule };
         break;
       case 'review': {
+        if (ctx.signal.aborted) {
+          throw ctx.signal.reason ?? new Error('aborted during auto-review');
+        }
         let verdict: ReviewerVerdict;
         if (!deps.reviewer) {
           verdict = { verdict: 'escalate', reason: 'no reviewer configured' };
@@ -232,9 +285,13 @@ export function createPermissionGate(deps: GateDeps): AgentGate {
           try {
             verdict = await deps.reviewer.review(call, ctx);
           } catch (err) {
+            if (ctx.signal.aborted) throw err;
             deps.log.warn('auto-review failed; escalating to the user', { tool: call.name, err });
             verdict = { verdict: 'escalate', reason: `review failed: ${(err as Error).message}` };
           }
+        }
+        if (ctx.signal.aborted) {
+          throw ctx.signal.reason ?? new Error('aborted during auto-review');
         }
         result =
           verdict.verdict === 'allow'

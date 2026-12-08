@@ -17,6 +17,7 @@ import {
   type ToolCall,
   type ToolSpec,
 } from '@opentruffle/shared';
+import { VISION_IMAGE_MIMES } from './attachments.js';
 import { byRenderKey, type NodeStore, renderKey } from './nodes.js';
 import type { AgentStepManifest, RunStore } from './runs.js';
 import type { ThreadStore } from './threads.js';
@@ -267,6 +268,21 @@ export class ContextAssembler {
 
   // --- items 5–8 -------------------------------------------------------------------------
 
+  /** Sort summary nodes by the `renderKey` of their `covers_from` node (not raw id). */
+  private sortSummaries(summaries: Node[]): Node[] {
+    if (summaries.length <= 1) return summaries;
+    const fromIds = summaries.map((s) => s.covers_from).filter((x): x is number => x !== null);
+    const byId = new Map(this.d.nodes.getMany(fromIds).map((n) => [n.id, n]));
+    const fromKey = (s: Node): number => {
+      if (s.covers_from === null) return s.id;
+      const n = byId.get(s.covers_from);
+      return n ? renderKey(n) : s.covers_from;
+    };
+    return [...summaries].sort(
+      (a, b) => fromKey(a) - fromKey(b) || (a.covers_from ?? a.id) - (b.covers_from ?? b.id) || a.id - b.id,
+    );
+  }
+
   /** The active window: unsummarised nodes after the reset boundary, plus the active summaries. */
   window(threadId: number): ContextWindow {
     const st = this.d.threads.state(threadId);
@@ -280,13 +296,20 @@ export class ContextAssembler {
     for (const s of all) {
       for (const id of (s.data?.covered_summary_ids as number[] | undefined) ?? []) covered.add(id);
     }
-    const summaries = all.filter((s) => !covered.has(s.id)).sort((a, b) => (a.covers_from ?? 0) - (b.covers_from ?? 0));
-    let boundary = reset;
+    const summaries = this.sortSummaries(all.filter((s) => !covered.has(s.id)));
+    let boundaryKey = reset;
+    let boundaryId = reset;
     const coversTo = summaries.map((s) => s.covers_to).filter((x): x is number => x !== null);
     if (coversTo.length) {
-      for (const n of this.d.nodes.getMany(coversTo)) boundary = Math.max(boundary, renderKey(n));
+      for (const n of this.d.nodes.getMany(coversTo)) {
+        const k = renderKey(n);
+        if (k > boundaryKey || (k === boundaryKey && n.id > boundaryId)) {
+          boundaryKey = k;
+          boundaryId = n.id;
+        }
+      }
     }
-    const floor = Math.floor(boundary);
+    const floor = Math.floor(boundaryKey);
     const raw = this.d.nodes
       .query(
         `SELECT * FROM nodes WHERE thread_id = ? AND status <> 'pending' AND kind <> 'summary'
@@ -295,7 +318,10 @@ export class ContextAssembler {
         floor,
         floor,
       )
-      .filter((n) => renderKey(n) > boundary)
+      .filter((n) => {
+        const k = renderKey(n);
+        return k > boundaryKey || (k === boundaryKey && n.id > boundaryId);
+      })
       .sort(byRenderKey);
     return { summaries, raw };
   }
@@ -337,11 +363,13 @@ export class ContextAssembler {
   }
 
   private userContent(n: Node, attached: Node[]): string | ContentPart[] {
-    const text: string[] = [n.content];
+    const body = n.reply_to !== null ? `[Replying to [n:${n.reply_to}]]\n${n.content}` : n.content;
+    const text: string[] = [body];
     const images: ContentPart[] = [];
     for (const a of n.attachments ?? []) {
-      if (a.mime.startsWith('image/')) {
-        const url = this.d.attachments.imageDataUrl(a.id, a.mime);
+      const baseMime = a.mime.split(';')[0]!.trim().toLowerCase();
+      if (VISION_IMAGE_MIMES.has(baseMime)) {
+        const url = this.d.attachments.imageDataUrl(a.id, baseMime);
         if (url) {
           images.push({ type: 'image_url', image_url: { url } });
           continue;
@@ -374,14 +402,15 @@ export class ContextAssembler {
    */
   renderNodes(input: Node[]): { messages: ChatMessage[]; nodeIds: number[] } {
     const nodes = [...input].sort(byRenderKey);
-    const present = new Set(nodes.map((n) => n.id));
+    const byId = new Map<number, Node>(nodes.map((n) => [n.id, n]));
     const attached = new Map<number, Node[]>();
-    const results = new Map<string, Node>();
+    const resultsByCallId = new Map<string, Node[]>();
+    const usedResults = new Set<number>();
     const consumed = new Set<number>();
     for (const n of nodes) {
-      if (n.role === 'context' && n.reply_to !== null && present.has(n.reply_to)) {
-        const target = nodes.find((x) => x.id === n.reply_to);
-        if (target && target.role === 'user' && target.kind === 'message') {
+      if (n.role === 'context' && n.reply_to !== null) {
+        const target = byId.get(n.reply_to);
+        if (target && target.thread_id === n.thread_id && target.role === 'user' && target.kind === 'message') {
           const list = attached.get(n.reply_to) ?? [];
           list.push(n);
           attached.set(n.reply_to, list);
@@ -389,9 +418,43 @@ export class ContextAssembler {
         }
       }
       if (n.kind === 'tool_result' && typeof n.data?.tool_call_id === 'string') {
-        results.set(n.data.tool_call_id, n);
+        const list = resultsByCallId.get(n.data.tool_call_id) ?? [];
+        list.push(n);
+        resultsByCallId.set(n.data.tool_call_id, list);
       }
     }
+    const matchResult = (c: Node, callId: string): Node | undefined => {
+      const list = resultsByCallId.get(callId);
+      if (!list) return undefined;
+      const cKey = renderKey(c);
+      const cStep = c.data?.step;
+      if (c.run_id !== null) {
+        const exact =
+          list.find(
+            (r) =>
+              !usedResults.has(r.id) &&
+              r.run_id === c.run_id &&
+              (cStep === undefined || r.data?.step === undefined || r.data?.step === cStep),
+          ) ?? list.find((r) => !usedResults.has(r.id) && r.run_id === c.run_id);
+        if (exact) {
+          usedResults.add(exact.id);
+          return exact;
+        }
+        return undefined;
+      }
+      const ordered =
+        list.find(
+          (r) =>
+            !usedResults.has(r.id) &&
+            r.run_id === null &&
+            (renderKey(r) > cKey || (renderKey(r) === cKey && r.id >= c.id)),
+        ) ?? list.find((r) => !usedResults.has(r.id) && r.run_id === null);
+      if (ordered) {
+        usedResults.add(ordered.id);
+        return ordered;
+      }
+      return undefined;
+    };
     const usable = (n: Node): boolean => {
       if (consumed.has(n.id) || n.status === 'pending') return false;
       if (n.role === 'event' || n.role === 'system') return false;
@@ -455,7 +518,7 @@ export class ContextAssembler {
       used.push(...group.map((g) => g.id));
       for (const c of calls) {
         const callId = String(c.data?.tool_call_id ?? `call_${c.id}`);
-        const r = results.get(callId);
+        const r = matchResult(c, callId);
         messages.push({
           role: 'tool',
           tool_call_id: callId,
@@ -487,13 +550,15 @@ export class ContextAssembler {
     step: number;
     reasoning?: ReasoningEffort;
     slot: SlotId;
+    /** Snapshotted toolset for the run so it stays immutable across steps. */
+    tools?: ToolSpec[];
     /** Context nodes this run attached (digest, recall). */
     contextNodeIds?: number[];
     memoryIds?: string[];
     adapterId?: string | null;
   }): StepPlan {
     const win = this.window(o.thread.id);
-    const tools = this.tools(o.thread);
+    const tools = o.tools ?? this.tools(o.thread);
     const messages: ChatMessage[] = [{ role: 'system', content: o.prefix.system }];
     const sm = this.summariesMessage(win.summaries);
     if (sm) messages.push(sm);
@@ -542,7 +607,7 @@ export class ContextAssembler {
     const base = this.d.runs.prompt(m.prompt_hash);
     if (base === undefined) throw new Error(`prompt version ${m.prompt_hash} not found`);
     const personal = m.custom_instructions_hash ? (this.d.runs.prompt(m.custom_instructions_hash) ?? '') : '';
-    const summaries = this.d.nodes.getMany(m.summary_ids).sort((a, b) => (a.covers_from ?? 0) - (b.covers_from ?? 0));
+    const summaries = this.sortSummaries(this.d.nodes.getMany(m.summary_ids));
     const raw = this.d.nodes.getMany(m.node_ids);
     let insights: Insight[];
     const threadId = m.thread_id ?? raw[0]?.thread_id ?? 0;

@@ -18,8 +18,11 @@ import {
   OggDemuxer,
   OggMuxer,
   OggOpusEncoder,
+  OpusStreamDecoder,
   oggCrc,
+  parseOpusHead,
   resample,
+  resamplerCacheSize,
   StreamResampler,
   sniffContainer,
   UnsupportedAudioError,
@@ -143,6 +146,31 @@ describe('WAV', () => {
     expect(w.samples.length / 16000).toBeGreaterThan(2.5);
     expect(rms(w.samples)).toBeGreaterThan(0.01);
   });
+
+  it('sanitizes NaN/Infinity and out-of-range IEEE float WAV samples into [-1, 1] (CR-12)', () => {
+    for (const bits of [32, 64]) {
+      const w = decodeWav(
+        wavBytes({
+          rate: 16000,
+          channels: 1,
+          bits,
+          float: true,
+          frames: [[Number.NaN], [Number.POSITIVE_INFINITY], [Number.NEGATIVE_INFINITY], [2.5], [-3.2], [0.5]],
+        }),
+      );
+      expect(Array.from(w.samples)).toEqual([0, 0, 0, 1, -1, 0.5]);
+    }
+  });
+
+  it('rejects out-of-range WAV sample rates and channel counts (HI-27)', () => {
+    expect(() => decodeWav(wavBytes({ rate: 100, channels: 1, bits: 16, frames: [[0]] }))).toThrow(AudioDecodeError);
+    expect(() => decodeWav(wavBytes({ rate: 500_000, channels: 1, bits: 16, frames: [[0]] }))).toThrow(
+      AudioDecodeError,
+    );
+    expect(() => decodeWav(wavBytes({ rate: 16_000, channels: 32, bits: 16, frames: [Array(32).fill(0)] }))).toThrow(
+      AudioDecodeError,
+    );
+  });
 });
 
 describe('resampling', () => {
@@ -177,6 +205,13 @@ describe('resampling', () => {
     let maxDiff = 0;
     for (let i = 0; i < whole.length; i++) maxDiff = Math.max(maxDiff, Math.abs(whole[i]! - chunked[i]!));
     expect(maxDiff).toBeLessThan(1e-6);
+  });
+
+  it('bounds the resampling kernel LRU cache at 32 entries (HI-27)', () => {
+    for (let rate = 16_001; rate <= 16_050; rate++) {
+      new StreamResampler(rate, 16_000);
+    }
+    expect(resamplerCacheSize()).toBeLessThanOrEqual(32);
   });
 });
 
@@ -222,6 +257,57 @@ describe('Ogg', () => {
     ]);
     expect(demux.badPages).toBe(1);
   });
+
+  it('bounds buffered packet size, orphan fragments, concurrent serials, and consecutive bad pages (CR-13)', () => {
+    const buildPage = (o: { serial: number; seq: number; flags: number; lacing: number[]; body?: Uint8Array }) => {
+      const body = o.body ?? new Uint8Array(o.lacing.reduce((a, b) => a + b, 0));
+      const page = new Uint8Array(27 + o.lacing.length + body.length);
+      const dv = new DataView(page.buffer);
+      page.set([0x4f, 0x67, 0x67, 0x53], 0);
+      page[4] = 0;
+      page[5] = o.flags;
+      dv.setBigInt64(6, -1n, true);
+      dv.setUint32(14, o.serial, true);
+      dv.setUint32(18, o.seq, true);
+      page[26] = o.lacing.length;
+      page.set(o.lacing, 27);
+      page.set(body, 27 + o.lacing.length);
+      dv.setUint32(22, oggCrc(page), true);
+      return page;
+    };
+
+    // 1. Orphan continued pages store zero bytes and run in linear time.
+    const orphanDemux = new OggDemuxer();
+    const orphanPage = buildPage({ serial: 1, seq: 0, flags: 0x01, lacing: Array(255).fill(255) });
+    const t0 = Date.now();
+    for (let i = 0; i < 40; i++) expect(orphanDemux.push(orphanPage)).toEqual([]);
+    expect(Date.now() - t0).toBeLessThan(500);
+
+    // 2. Non-orphan continued packet exceeding 64 KiB throws AudioDecodeError.
+    const bigDemux = new OggDemuxer();
+    const p1 = buildPage({ serial: 2, seq: 0, flags: 0x02, lacing: Array(255).fill(255) }); // 65,025 bytes (<= 64 KiB)
+    const p2 = buildPage({ serial: 2, seq: 1, flags: 0x01, lacing: Array(10).fill(255) }); // +2,550 -> > 64 KiB
+    expect(bigDemux.push(p1)).toEqual([]);
+    expect(() => bigDemux.push(p2)).toThrow(AudioDecodeError);
+
+    // 3. More than 8 concurrent partial serials throws AudioDecodeError.
+    const serialDemux = new OggDemuxer();
+    for (let s = 1; s <= 8; s++) {
+      serialDemux.push(buildPage({ serial: s, seq: 0, flags: 0x02, lacing: [255] }));
+    }
+    expect(() => serialDemux.push(buildPage({ serial: 9, seq: 0, flags: 0x02, lacing: [255] }))).toThrow(
+      AudioDecodeError,
+    );
+
+    // 4. 64 consecutive bad-CRC pages abort quickly with AudioDecodeError.
+    const badDemux = new OggDemuxer();
+    const badPage = buildPage({ serial: 3, seq: 0, flags: 0, lacing: [4], body: Uint8Array.of(1, 2, 3, 4) });
+    badPage[22]! ^= 0xff; // corrupt CRC
+    const badStream = Buffer.concat(Array.from({ length: 80 }, () => badPage));
+    const tBad = Date.now();
+    expect(() => badDemux.push(badStream)).toThrow(/corrupted pages/);
+    expect(Date.now() - tBad).toBeLessThan(500);
+  });
 });
 
 describe('Opus', () => {
@@ -263,6 +349,24 @@ describe('Opus', () => {
     d.push(vorbis);
     expect(() => d.finish()).toThrow(UnsupportedAudioError);
     await expect(decodeAudio(vorbis, 'audio/ogg', { fallback: null })).rejects.toThrow(UnsupportedAudioError);
+  });
+
+  it('clamps decoded Opus samples to [-1, 1] even with extreme positive outputGain (L20)', () => {
+    const packets = opusPackets(tone(0.1, 440, 0.5, 48000));
+    const headBytes = buildOpusHead({ channels: 1, preSkip: 0, inputSampleRate: 48000 });
+    new DataView(headBytes.buffer).setInt16(16, 30 * 256, true); // +30 dB gain
+    const dec = new OpusStreamDecoder(parseOpusHead(headBytes), 16000);
+    try {
+      const pcm = concatFloat(packets.map((p) => dec.decode(p)));
+      expect(pcm.length).toBeGreaterThan(0);
+      for (let i = 0; i < pcm.length; i++) {
+        expect(Number.isFinite(pcm[i])).toBe(true);
+        expect(pcm[i]!).toBeGreaterThanOrEqual(-1);
+        expect(pcm[i]!).toBeLessThanOrEqual(1);
+      }
+    } finally {
+      dec.close();
+    }
   });
 });
 
@@ -473,6 +577,34 @@ describe('WebM', () => {
     const file = Buffer.concat([el(0x1a45dfa3, []), el(0x18538067, tracks, true)]);
     expect(() => createStreamDecoder('webm').push(file)).toThrow(UnsupportedAudioError);
   });
+
+  it('rejects truncated Xiph/header lacing and handles single-frame EBML lacing cleanly (M31)', () => {
+    const head = buildOpusHead({ channels: 1, preSkip: 0, inputSampleRate: 48000 });
+    const tracks = el(
+      0x1654ae6b,
+      el(0xae, Buffer.concat([el(0xd7, [1]), el(0x83, [2]), el(0x86, Buffer.from('A_OPUS')), el(0x63a2, head)])),
+    );
+    const wrapBlock = (blockBody: Uint8Array) =>
+      Buffer.concat([
+        el(0x1a45dfa3, el(0x4282, Buffer.from('webm'))),
+        el(0x18538067, Buffer.concat([tracks, el(0x1f43b675, el(0xa3, blockBody), true)]), true),
+      ]);
+
+    // 1. Lacing flag set but missing count byte.
+    const noCount = Uint8Array.of(0x81, 0, 0, 0x02); // track 1, tc 0, Xiph lacing, truncated before count
+    expect(() => new WebmDemuxer().push(wrapBlock(noCount))).toThrow(AudioDecodeError);
+
+    // 2. Xiph lacing claiming 3 frames (count=2) with truncated size bytes (would yield NaN without bounds check).
+    const truncXiph = Uint8Array.of(0x81, 0, 0, 0x02, 2, 255);
+    expect(() => new WebmDemuxer().push(wrapBlock(truncXiph))).toThrow(AudioDecodeError);
+
+    // 3. EBML lacing with count === 1 (byte 0x00 -> 1 frame): payload must not be consumed as a vint!
+    const payload = Uint8Array.of(0xaa, 0xbb, 0xcc, 0xdd);
+    const ebmlOne = Buffer.concat([Buffer.from([0x81, 0, 0, 0x06, 0x00]), Buffer.from(payload)]);
+    const got = new WebmDemuxer().push(wrapBlock(ebmlOne));
+    expect(got.length).toBe(1);
+    expect(Array.from(got[0]!)).toEqual([0xaa, 0xbb, 0xcc, 0xdd]);
+  });
 });
 
 describe('decodeAudio', () => {
@@ -582,5 +714,18 @@ describe('decodeAudio', () => {
   it('reports a missing ffmpeg as unsupported audio', async () => {
     const decode = ffmpegDecoder({ path: '/nonexistent/ffmpeg-binary' });
     await expect(decode(Buffer.from('x'), 'audio/mp4', { maxSeconds: 10 })).rejects.toThrow(UnsupportedAudioError);
+  });
+
+  it.skipIf(!hasFfmpeg)('strips temp file paths from ffmpeg decode error messages (L22)', async () => {
+    const decode = ffmpegDecoder();
+    let msg = '';
+    try {
+      await decode(Buffer.from('not-valid-media-bytes'), 'audio/mp4', { maxSeconds: 10 });
+    } catch (err) {
+      expect(err).toBeInstanceOf(AudioDecodeError);
+      msg = (err as Error).message;
+    }
+    expect(msg).toContain('ffmpeg could not decode the audio');
+    expect(msg).not.toMatch(/ot-speech-|\/var\/folders|\/tmp\//);
   });
 });

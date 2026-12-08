@@ -49,6 +49,24 @@ function annotationsOf(t: { annotations?: Record<string, unknown>; _meta?: Recor
   return out;
 }
 
+const MAX_TOOLS_PER_CONNECTION = 500;
+const VALID_TOOL_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+
+/** Accept only https:// (no credentials) or raster data:image/ URIs for MCP tool icons. */
+export function safeIconSrc(src: unknown): string | null {
+  if (typeof src !== 'string') return null;
+  const s = src.trim();
+  if (!s || s.length > 100_000) return null;
+  if (/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s)) return s;
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'https:' && !u.username && !u.password) return u.href;
+  } catch {
+    // not a URL
+  }
+  return null;
+}
+
 /** List a connection's tools (MCP `tools/list` or a built-in app's foreground) and rewrite its tool_index rows. */
 export async function discoverTools(
   rt: AppsRuntime,
@@ -76,11 +94,33 @@ export async function discoverTools(
       description: t.description ?? t.title ?? t.name,
       inputSchema: t.inputSchema as JSONSchema,
       annotations: annotationsOf(t as { annotations?: Record<string, unknown>; _meta?: Record<string, unknown> }),
-      icon: t.icons?.[0]?.src ?? manifest.phosphor_icon ?? null,
+      icon: safeIconSrc(t.icons?.[0]?.src) ?? manifest.phosphor_icon ?? null,
     }));
   }
+  const seen = new Set<string>();
+  const valid: DiscoveredTool[] = [];
+  for (const t of found) {
+    if (!VALID_TOOL_NAME_RE.test(t.name)) {
+      rt.deps.log.warn('ignoring MCP tool with invalid name', { app: conn.app_id, connection: conn.id, name: t.name });
+      continue;
+    }
+    if (seen.has(t.name)) {
+      rt.deps.log.warn('ignoring duplicate MCP tool name', { app: conn.app_id, connection: conn.id, name: t.name });
+      continue;
+    }
+    seen.add(t.name);
+    if (valid.length >= MAX_TOOLS_PER_CONNECTION) {
+      rt.deps.log.warn('truncating MCP tool list at limit', {
+        app: conn.app_id,
+        connection: conn.id,
+        limit: MAX_TOOLS_PER_CONNECTION,
+      });
+      break;
+    }
+    valid.push(t);
+  }
   const prefix = appPrefix(rt, conn.app_id);
-  const entries = found.map((t) => ({
+  const entries = valid.map((t) => ({
     qualified_name: qualifiedToolName(prefix, conn, t.name),
     app_id: conn.app_id,
     connection_id: conn.id,
@@ -253,14 +293,17 @@ export async function callAppTool(
     const tool = builtin.foreground?.(connectionCtx(rt, conn, builtin)).find((t) => t.name === entry.name);
     if (!tool) return errorResult(`${app.name} no longer offers ${entry.name}`);
     try {
-      return await tool.execute(a, { ...ctx, connectionId: conn.id });
+      const res = await tool.execute(a, { ...ctx, connectionId: conn.id });
+      if (!res.isError) await rt.authOk(conn.id);
+      return res;
     } catch (err) {
       // A revoked refresh token surfaces from ctx.secret('access_token'): count it (A5).
       if (isRejectedRefresh(err)) {
         await rt.authFailed(conn.id, err.message);
         return errorResult(`${app.name} (${conn.label}) could not sign in: ${err.message}`);
       }
-      throw err;
+      if ((err as Error).name === 'AbortError' || ctx.signal.aborted) return errorResult('cancelled');
+      return errorResult(`${entry.name} failed: ${(err as Error).message}`);
     }
   }
   try {
@@ -346,6 +389,19 @@ export function appsToolProvider(d: AppsToolsDeps): ToolProvider {
       async execute(args) {
         const p = BUILTIN_TOOL_ARGS.app_install.safeParse(args);
         if (!p.success) return errorResult(`invalid arguments: ${z.prettifyError(p.error)}`);
+        if (rt.deps.settings.get('airgap')) {
+          const src = p.data.source.trim();
+          const b = rt.builtins.get(src);
+          const isLocal =
+            src.startsWith('file://') ||
+            src.startsWith('/') ||
+            src.startsWith('./') ||
+            src.startsWith('../') ||
+            src.startsWith('~/');
+          if (!isLocal && b?.manifest.requires_internet !== false) {
+            return errorResult('installing remote apps is disabled in air-gap mode');
+          }
+        }
         try {
           const s = await d.install(p.data.source);
           if (s.status === 'error') return errorResult(`installation failed: ${s.error}`);

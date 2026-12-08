@@ -63,6 +63,8 @@ export interface StepEnd {
 }
 
 export interface RuntimeRunInput {
+  /** Run identifier used to namespace incoming engine tool_call_ids per (runId, step, index). */
+  runId?: string;
   chat: ChatEngine;
   signal: AbortSignal;
   /** Remaining provider requests this invocation may make. */

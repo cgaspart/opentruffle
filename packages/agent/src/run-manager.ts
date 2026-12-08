@@ -1,5 +1,6 @@
 import {
   AGENT_LIMITS,
+  ALWAYS_APPROVE_TOOLS,
   type Approval,
   type ApprovalDraft,
   type BusEvent,
@@ -64,7 +65,7 @@ import type {
 import { PREEMPTIBLE_TRIGGERS, type SlotLease, type SlotManager, slotForThread, TRIGGER_PRIORITY } from './slots.js';
 import type { ThreadStore } from './threads.js';
 import type { AgentGate } from './tools/gate.js';
-import { audit } from './tools/gate.js';
+import { audit, isWriteCall } from './tools/gate.js';
 import type { Registry } from './tools/registry.js';
 import {
   AgentError,
@@ -171,12 +172,16 @@ interface RunState {
   fenceLost: boolean;
   segmentStart: number;
   tools: ToolSpec[];
+  inlinedTools: string[];
 }
 
 interface PendingCall {
-  resolved: ResolvedToolCall;
   ctx: Omit<ToolCtx, 'signal' | 'progress'>;
+  createdAt: number;
 }
+
+const MAX_PENDING_CALLS = 512;
+const PENDING_CALL_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface Presence {
   thread_id?: number;
@@ -295,7 +300,9 @@ async function runTool(tool: Tool, args: unknown, ctx: ToolCtx): Promise<ToolRes
  */
 export class RunManager {
   private readonly executing = new Map<number, Exec>();
+  private readonly resetting = new Set<number>();
   private readonly pendingCalls = new Map<string, PendingCall>();
+  private readonly approvedCalls = new Map<AbortController, Promise<void>>();
   private readonly presence = new Map<string, Presence>();
   private readonly dreamNodes = new Map<string, number>();
   private readonly dreamTimers = new Map<number, () => void>();
@@ -381,9 +388,13 @@ export class RunManager {
     }
   }
 
-  private checkReplyTo(id: number | null | undefined): void {
+  private checkReplyTo(threadId: number, id: number | null | undefined): void {
     if (id === null || id === undefined) return;
-    if (!this.d.nodes.get(id)) throw new AgentError('invalid', `reply_to node ${id} not found`);
+    const node = this.d.nodes.get(id);
+    if (!node) throw new AgentError('invalid', `reply_to node ${id} not found`);
+    if (node.thread_id !== threadId) {
+      throw new AgentError('invalid', `reply_to node ${id} does not belong to thread ${threadId}`);
+    }
   }
 
   /** The thread's queued (not yet started) run, created if needed. Later requests join it. */
@@ -401,8 +412,9 @@ export class RunManager {
   async send(threadId: number, input: SendMessage): Promise<{ nodeId: number; runId: string }> {
     const msg = SendMessage.parse(input);
     this.d.threads.require(threadId);
+    if (this.resetting.has(threadId)) throw new AgentError('conflict', `thread ${threadId} is being reset`);
     this.checkAttachments(msg.attachment_ids);
-    this.checkReplyTo(msg.reply_to);
+    this.checkReplyTo(threadId, msg.reply_to);
     this.noteUserActivity();
     const exec = this.executing.get(threadId);
     const parked = exec ? undefined : this.parkedRun(threadId);
@@ -448,24 +460,32 @@ export class RunManager {
     this.d.threads.require(threadId);
     const ins = this.toInsert(draft);
     if (ins.attachment_ids) this.checkAttachments(ins.attachment_ids);
-    this.checkReplyTo(ins.reply_to);
+    this.checkReplyTo(threadId, ins.reply_to);
     const deferred =
       ins.status === undefined && (ins.role === 'user' || ins.role === 'context') && this.isBusy(threadId);
     const node = this.d.nodes.insert(threadId, deferred ? { ...ins, status: 'pending' } : ins);
-    if (!deferred && node.role === 'user' && node.kind === 'message') this.index(node);
+    if (!deferred && ((node.role === 'user' && node.kind === 'message') || node.kind === 'tool_result')) {
+      this.index(node);
+    }
     this.d.unfurler?.unfurl(node);
     return node.id;
   }
 
   async startRun(threadId: number, trigger: RunTrigger, seed: NodeDraft[] = []): Promise<string> {
     this.d.threads.require(threadId);
-    const busy = this.isBusy(threadId);
-    for (const s of seed) {
-      const ins = this.toInsert(s);
+    if (this.resetting.has(threadId)) throw new AgentError('conflict', `thread ${threadId} is being reset`);
+    const parsed = seed.map((s) => this.toInsert(s));
+    for (const ins of parsed) {
       if (ins.attachment_ids) this.checkAttachments(ins.attachment_ids);
+      this.checkReplyTo(threadId, ins.reply_to);
+    }
+    const busy = this.isBusy(threadId);
+    for (const ins of parsed) {
       const defer = busy && ins.status === undefined && (ins.role === 'user' || ins.role === 'context');
       const node = this.d.nodes.insert(threadId, defer ? { ...ins, status: 'pending' } : ins);
-      if (!defer && node.role === 'user' && node.kind === 'message') this.index(node);
+      if (!defer && ((node.role === 'user' && node.kind === 'message') || node.kind === 'tool_result')) {
+        this.index(node);
+      }
     }
     if (trigger === 'user') this.noteUserActivity();
     const run = this.queuedRun(threadId, trigger);
@@ -561,10 +581,50 @@ export class RunManager {
   // =====================================================================================
 
   private kick(threadId: number): void {
-    if (this.stopped || this.executing.has(threadId) || this.parkedRun(threadId)) return;
+    if (this.stopped || this.resetting.has(threadId) || this.executing.has(threadId)) return;
+    const parked = this.parkedRun(threadId);
+    if (parked) {
+      if (this.d.approvals.forRun(parked.id, 'pending').length === 0) void this.execute(parked.id, true);
+      return;
+    }
     const next = this.d.runs.byThread(threadId, ['queued'])[0];
     if (!next) return;
     void this.execute(next.id, false);
+  }
+
+  private clearDreamForThread(threadId: number): void {
+    const cancel = this.dreamTimers.get(threadId);
+    if (cancel) {
+      cancel();
+      this.dreamTimers.delete(threadId);
+    }
+    for (const [runId] of [...this.dreamNodes]) {
+      const r = this.d.runs.get(runId);
+      if (!r || r.thread_id === threadId) this.dreamNodes.delete(runId);
+    }
+  }
+
+  private clearPendingCallsForThread(threadId: number): void {
+    for (const [id, p] of [...this.pendingCalls]) {
+      if (p.ctx.threadId === threadId) this.pendingCalls.delete(id);
+    }
+  }
+
+  private evictPendingCalls(): void {
+    const cutoff = this.d.clock.now() - PENDING_CALL_TTL_MS;
+    for (const [id, p] of [...this.pendingCalls]) {
+      if (p.createdAt < cutoff) {
+        this.pendingCalls.delete(id);
+        continue;
+      }
+      const a = this.d.approvals.get(id);
+      if (a?.state !== 'pending') this.pendingCalls.delete(id);
+    }
+    while (this.pendingCalls.size >= MAX_PENDING_CALLS) {
+      const oldest = this.pendingCalls.keys().next().value as string | undefined;
+      if (!oldest) break;
+      this.pendingCalls.delete(oldest);
+    }
   }
 
   private abortExec(exec: Exec, reason: AbortReason): void {
@@ -580,6 +640,7 @@ export class RunManager {
     }
     const parked = this.parkedRun(threadId);
     if (!parked) return;
+    this.clearDreamForThread(threadId);
     this.expireApprovals(parked.id);
     this.closeOpenCalls(parked.id, 'the user interrupted the run before approving it');
     this.d.runs.update(parked.id, { status: 'interrupted', ended_at: this.d.clock.now() });
@@ -607,6 +668,7 @@ export class RunManager {
     this.d.db.prepare("UPDATE nodes SET status = 'fence_lost' WHERE status = 'streaming'").run();
     for (const run of this.d.runs.byStatus(['running'])) {
       this.closeOpenCalls(run.id, 'the assistant restarted');
+      this.expireApprovals(run.id);
       const retry = this.retryFor(run);
       this.d.runs.update(run.id, {
         status: 'fence_lost',
@@ -614,6 +676,7 @@ export class RunManager {
         error: 'the process restarted during the run',
       });
       if (retry) this.d.log.info('retrying fence-lost run', { run: run.id, retry: retry.id });
+      this.afterTerminal(run.thread_id);
     }
     // Parked runs whose approvals were all decided (the decision raced the park, or the process
     // stopped before resuming): resume them, or they would wait forever.
@@ -629,7 +692,14 @@ export class RunManager {
     for (const cancel of this.dreamTimers.values()) cancel();
     this.dreamTimers.clear();
     for (const exec of this.executing.values()) this.abortExec(exec, 'shutdown');
+    for (const ac of [...this.approvedCalls.keys()]) {
+      if (!ac.signal.aborted) ac.abort(new Error('run shutdown'));
+    }
     await this.whenIdle();
+    while (this.approvedCalls.size > 0) {
+      await Promise.allSettled([...this.approvedCalls.values()]);
+    }
+    this.pendingCalls.clear();
   }
 
   // =====================================================================================
@@ -640,7 +710,7 @@ export class RunManager {
     const run0 = this.d.runs.get(runId);
     if (!run0) return;
     const threadId = run0.thread_id;
-    if (this.executing.has(threadId)) return;
+    if (this.stopped || this.resetting.has(threadId) || this.executing.has(threadId)) return;
     const exec: Exec = { runId, threadId, controller: new AbortController() };
     this.executing.set(threadId, exec);
     let lease: SlotLease | undefined;
@@ -650,13 +720,17 @@ export class RunManager {
     let held = false;
     try {
       const thread = this.d.threads.require(threadId);
-      const training = resume ? null : this.dreamTraining();
+      const training = this.dreamTraining();
       if (training) {
         held = true;
         this.executing.delete(threadId);
         this.waitForDream(run0, training.backBy);
         return;
       }
+      // Abort and wait for any background compaction on this thread before acquiring the slot
+      // or reading thread state/window, so compaction never races a live run (HI-8).
+      this.d.compactor.abortThread(threadId);
+      await untilAborted(this.d.compactor.waitForThread(threadId), exec.controller.signal);
       // A fence-lost retry: the engine restarts (crash, model reload) far slower than the
       // client's own retries, so wait until it is healthy instead of failing the only retry.
       if (!resume && this.d.runs.retryOf(runId)) await this.waitForEngine(exec.controller.signal);
@@ -698,6 +772,7 @@ export class RunManager {
         ({ contextNodeIds, memoryIds } = await this.attachContext(thread, run));
       }
       const fresh = this.d.threads.require(threadId);
+      const inlinedTools = [...this.d.threads.state(fresh.id).inlined_tools];
       const tools = this.d.assembler.tools(fresh);
       st = {
         run,
@@ -719,6 +794,7 @@ export class RunManager {
         fenceLost: false,
         segmentStart: now,
         tools,
+        inlinedTools,
       };
       const used = run.metrics?.wall_ms ?? 0;
       const state = st;
@@ -737,6 +813,7 @@ export class RunManager {
         outcome = { kind: 'max_steps', steps: 0 };
       } else {
         outcome = await this.d.runtime.run({
+          runId: state.run.id,
           chat: this.d.chat,
           signal: exec.controller.signal,
           maxSteps: remaining,
@@ -761,7 +838,7 @@ export class RunManager {
       lease?.release();
       if (this.executing.get(threadId) === exec) this.executing.delete(threadId);
       for (const fn of [...this.idle]) fn();
-      if (exec.resume && !this.stopped) void this.execute(runId, true);
+      if (exec.resume && !this.stopped && !this.resetting.has(threadId)) void this.execute(runId, true);
       else if (!held) this.kick(threadId);
     }
   }
@@ -847,12 +924,15 @@ export class RunManager {
     if (!run || !ACTIVE_RUN_STATUSES.includes(run.status)) return;
     const aborted = exec.controller.signal.aborted;
     if (aborted && exec.reason === 'preempt') {
+      this.closeOpenCalls(run.id, 'the run was paused for more urgent work');
+      this.expireApprovals(run.id);
       this.d.runs.update(run.id, { status: 'queued' });
       return;
     }
     const status: RunStatus = aborted ? (exec.reason === 'timeout' ? 'timeout' : 'interrupted') : 'error';
     if (!aborted) this.d.log.error('run failed', { run: run.id, err: errorMessage(err) });
     this.closeOpenCalls(run.id, status === 'error' ? 'the run failed' : 'the run was interrupted');
+    this.expireApprovals(run.id);
     this.d.runs.update(run.id, {
       status,
       ended_at: this.d.clock.now(),
@@ -983,15 +1063,28 @@ export class RunManager {
     };
     const kindOf = (id: number) => this.d.threads.get(id)?.kind;
     const lines: string[] = [];
-    for (const e of this.d.bus.replay(st.digest_seq) as BusEvent[]) {
-      const line = this.digestLine(e, threadId, title, kindOf);
-      if (line) lines.push(line);
+    let dropped = 0;
+    let cursor = st.digest_seq;
+    for (let batches = 0; cursor < max && batches < 20; batches++) {
+      const batch = this.d.bus.replay(cursor) as BusEvent[];
+      if (batch.length === 0) break;
+      for (const e of batch) {
+        const line = this.digestLine(e, threadId, title, kindOf);
+        if (line) {
+          lines.push(line);
+          if (lines.length > this.limits.bulletinDigestMax) {
+            lines.shift();
+            dropped++;
+          }
+        }
+      }
+      const lastSeq = batch.at(-1)!.seq;
+      if (lastSeq <= cursor) break;
+      cursor = lastSeq;
     }
     this.d.threads.setState(threadId, { digest_seq: max });
     if (lines.length === 0) return null;
-    const kept = lines.slice(-this.limits.bulletinDigestMax);
-    const more = lines.length - kept.length;
-    return `Since your last turn:\n${kept.map((l) => `- ${l}`).join('\n')}${more > 0 ? `\n- (${more} earlier events not shown)` : ''}`;
+    return `Since your last turn:\n${lines.map((l) => `- ${l}`).join('\n')}${dropped > 0 ? `\n- (${dropped} earlier events not shown)` : ''}`;
   }
 
   private digestLine(
@@ -1036,23 +1129,26 @@ export class RunManager {
   // --- steps --------------------------------------------------------------------------------
 
   private runtimeTools(st: RunState): RuntimeTool[] {
-    const inlined = this.d.threads.state(st.thread.id).inlined_tools;
     return st.tools.map((spec) => {
       const name = spec.function.name;
-      const builtin = this.d.registry.resolve(name);
-      let readOnly = builtin?.annotations.readOnlyHint === true && name !== 'app_call';
-      if (!builtin) {
+      let sequential = true;
+      if (
+        !(ALWAYS_APPROVE_TOOLS as readonly string[]).includes(name) &&
+        name !== 'app_call' &&
+        name !== 'ask_frontier'
+      ) {
         try {
-          readOnly = this.d.dynamic.resolve('probe', name, {}, inlined).annotations.readOnlyHint === true;
+          const resolved = this.d.dynamic.resolve('probe', name, {}, st.inlinedTools);
+          sequential = isWriteCall(resolved) || resolved.annotations?.readOnlyHint !== true;
         } catch {
-          readOnly = false;
+          sequential = true;
         }
       }
       return {
         name,
         description: spec.function.description,
         parameters: spec.function.parameters,
-        sequential: !readOnly,
+        sequential,
         execute: (callId, _args, signal, progress) => this.executeCall(st, callId, signal, progress),
       };
     });
@@ -1068,6 +1164,7 @@ export class RunManager {
       runId: st.run.id,
       step,
       slot: st.slot,
+      tools: st.tools,
       contextNodeIds: st.contextNodeIds,
       memoryIds: st.memoryIds,
       adapterId: st.adapterId,
@@ -1230,14 +1327,12 @@ export class RunManager {
   }
 
   private async beforeToolCall(st: RunState, call: RuntimeToolCall): Promise<ToolGateDecision> {
+    if (st.exec.controller.signal.aborted) {
+      throw st.exec.controller.signal.reason ?? new Error('the run was aborted');
+    }
     let resolved: ResolvedToolCall;
     try {
-      resolved = this.d.dynamic.resolve(
-        call.id,
-        call.name,
-        call.args,
-        this.d.threads.state(st.thread.id).inlined_tools,
-      );
+      resolved = this.d.dynamic.resolve(call.id, call.name, call.args, st.inlinedTools);
       // §4.2: app_call validates against the indexed schema before the permission gate.
       resolved = this.d.dynamic.validated(resolved);
     } catch (err) {
@@ -1258,6 +1353,9 @@ export class RunManager {
     }
     const ctx = this.toolCtx(st, resolved, call);
     const g = await this.d.gate.explain(resolved, ctx);
+    if (st.exec.controller.signal.aborted) {
+      throw st.exec.controller.signal.reason ?? new Error('the run was aborted');
+    }
     const decision = g.decision;
     if (decision === 'allow') {
       st.resolved.set(call.id, resolved);
@@ -1276,6 +1374,9 @@ export class RunManager {
     draft: ApprovalDraft,
     actionId: number | undefined,
   ): Approval {
+    if (st.exec.controller.signal.aborted) {
+      throw st.exec.controller.signal.reason ?? new Error('the run was aborted');
+    }
     const approval = this.d.approvals.create(this.d.newId(), draft, {
       runId: st.run.id,
       threadId: st.thread.id,
@@ -1376,7 +1477,7 @@ export class RunManager {
     result: ToolResult,
     o: { durationMs?: number; blocked?: boolean; qualified?: string },
   ): Node {
-    return this.d.nodes.insert(st.threadId, {
+    const node = this.d.nodes.insert(st.threadId, {
       role: 'tool',
       kind: 'tool_result',
       content: result.content,
@@ -1393,6 +1494,8 @@ export class RunManager {
       run_id: st.runId,
       status: result.isError ? 'error' : 'ok',
     });
+    this.index(node);
+    return node;
   }
 
   private finishAction(actionId: number | undefined, ok: boolean, progress?: string): void {
@@ -1425,7 +1528,7 @@ export class RunManager {
    * rejected or expired, the calls deferred behind it are not executed: they may depend on it.
    */
   private async resolveParked(st: RunState): Promise<'done' | 'parked'> {
-    const inlined = this.d.threads.state(st.thread.id).inlined_tools;
+    const inlined = st.inlinedTools;
     const byCall = new Map<string, Approval>();
     for (const a of this.d.approvals.forRun(st.run.id)) {
       if (a.node_id === null) continue;
@@ -1481,8 +1584,16 @@ export class RunManager {
         continue;
       }
       if (!a) {
+        if (st.exec.controller.signal.aborted) return 'done';
         // Deferred behind an earlier approval: the gate decides now.
-        const g = await this.d.gate.explain(resolved, this.toolCtx(st, resolved, call));
+        let g: Awaited<ReturnType<AgentGate['explain']>>;
+        try {
+          g = await this.d.gate.explain(resolved, this.toolCtx(st, resolved, call));
+        } catch (err) {
+          if (st.exec.controller.signal.aborted) return 'done';
+          throw err;
+        }
+        if (st.exec.controller.signal.aborted) return 'done';
         if (g.decision === 'deny') {
           this.writeResult(where, callId, name, { content: g.rule.reason, isError: true }, { blocked: true });
           this.finishAction(action?.id, false);
@@ -1521,7 +1632,7 @@ export class RunManager {
   private closeOpenCalls(runId: string, why: string): void {
     const calls = this.d.nodes.query(
       `SELECT c.* FROM nodes c WHERE c.run_id = ? AND c.kind = 'tool_call' AND c.status = 'ok'
-         AND NOT EXISTS (SELECT 1 FROM nodes r WHERE r.thread_id = c.thread_id AND r.kind = 'tool_result'
+         AND NOT EXISTS (SELECT 1 FROM nodes r WHERE r.run_id = c.run_id AND r.kind = 'tool_result'
            AND json_extract(r.data, '$.tool_call_id') = json_extract(c.data, '$.tool_call_id'))`,
       runId,
     );
@@ -1574,6 +1685,7 @@ export class RunManager {
     }
     if (outcome.kind === 'aborted' && exec.reason === 'preempt') {
       this.closeOpenCalls(runId, 'the run was paused for more urgent work');
+      this.expireApprovals(runId);
       this.d.runs.update(runId, { status: 'queued', metrics });
       return;
     }
@@ -1614,7 +1726,16 @@ export class RunManager {
       if (retry) this.d.log.warn('engine lost mid-run; retrying once', { run: runId, retry: retry.id });
     }
     this.d.runs.update(runId, { status, error, ended_at: now, metrics });
-    if (status === 'ok') this.postRun(st);
+    if (status === 'ok') {
+      this.postRun(st);
+    } else if (this.d.memory && this.hasReflectionSignal(runId)) {
+      const first = this.d.runs.step(runId, 0)?.manifest.node_ids ?? [];
+      const firstRunNode = this.d.db
+        .prepare<{ m: number | null }>('SELECT MIN(id) AS m FROM nodes WHERE run_id = ?')
+        .get(runId)?.m;
+      const trigger = this.unansweredBefore(st.thread.id, first, firstRunNode ?? null);
+      this.enqueueReflect(st.thread.id, trigger);
+    }
     this.afterTerminal(st.thread.id);
   }
 
@@ -1642,6 +1763,10 @@ export class RunManager {
 
   /** After a run reached a terminal status (any): leftover input, compaction check, thread event. */
   private afterTerminal(threadId: number): void {
+    if (this.resetting.has(threadId)) {
+      this.d.threads.emitUpdated(threadId);
+      return;
+    }
     this.checkCompaction(threadId);
     const pend = this.d.nodes.pending(threadId);
     if (pend.some((n) => n.role === 'user')) {
@@ -1666,12 +1791,38 @@ export class RunManager {
   }
 
   private index(n: Node): void {
-    if (!this.d.retriever || n.kind !== 'message' || n.content.length < RETRIEVAL.minNodeChars) return;
+    if (
+      !this.d.retriever ||
+      (n.kind !== 'message' && n.kind !== 'tool_result') ||
+      n.content.length < RETRIEVAL.minNodeChars
+    ) {
+      return;
+    }
     try {
       this.d.retriever.index({ type: 'node', id: String(n.id) }, n.content, n.created_at);
     } catch (err) {
       this.d.log.warn('indexing a node failed', { node: n.id, err: errorMessage(err) });
     }
+  }
+
+  private enqueueReflect(threadId: number, sinceNode: number): void {
+    if (!this.d.memory) return;
+    this.d.jobs.enqueue(
+      JOB_TYPES.memoryReflect,
+      { thread: threadId, since_node: sinceNode },
+      {
+        dedupeKey: `${JOB_TYPES.memoryReflect}:${threadId}`,
+        runAt: this.d.clock.now() + this.limits.reflectDebounceMs,
+      },
+    );
+  }
+
+  private hasReflectionSignal(runId: string): boolean {
+    const errTool = this.d.db
+      .prepare("SELECT 1 FROM nodes WHERE run_id = ? AND kind = 'tool_result' AND status = 'error' LIMIT 1")
+      .get(runId);
+    if (errTool) return true;
+    return this.d.approvals.forRun(runId, 'rejected').length > 0;
   }
 
   private postRun(st: RunState): void {
@@ -1687,14 +1838,7 @@ export class RunManager {
         .prepare<{ m: number | null }>('SELECT MIN(id) AS m FROM nodes WHERE run_id = ?')
         .get(st.run.id)?.m;
       const trigger = this.unansweredBefore(threadId, first, firstRunNode ?? null);
-      this.d.jobs.enqueue(
-        JOB_TYPES.memoryReflect,
-        { thread: threadId, since_node: trigger },
-        {
-          dedupeKey: `${JOB_TYPES.memoryReflect}:${threadId}`,
-          runAt: this.d.clock.now() + this.limits.reflectDebounceMs,
-        },
-      );
+      this.enqueueReflect(threadId, trigger);
     }
     const final = runNodes.at(-1);
     if (final) this.d.unfurler?.unfurl(final);
@@ -1735,68 +1879,95 @@ export class RunManager {
     });
     const run = a.run_id ? this.d.runs.get(a.run_id) : undefined;
     if (run) {
-      if (run.status === 'interaction_required' && this.d.approvals.forRun(run.id, 'pending').length === 0) {
+      if (
+        !this.stopped &&
+        !this.resetting.has(run.thread_id) &&
+        run.status === 'interaction_required' &&
+        this.d.approvals.forRun(run.id, 'pending').length === 0
+      ) {
         void this.execute(run.id, true);
       }
     } else if (decision === 'approve') {
       void this.runApprovedCall(a);
     } else {
       this.pendingCalls.delete(a.id);
+      if (a.thread_id !== null) {
+        this.enqueueReflect(a.thread_id, a.node_id ?? this.d.nodes.maxId(a.thread_id));
+      }
     }
     return a;
   }
 
   /** An approved call from callTool (card action, schedule, sandbox): run it now. */
-  private async runApprovedCall(a: Approval): Promise<void> {
+  private runApprovedCall(a: Approval): Promise<void> {
+    if (this.stopped) return Promise.resolve();
     const pending = this.pendingCalls.get(a.id);
     this.pendingCalls.delete(a.id);
-    const callId = `approval_${a.id}`;
-    let resolved: ResolvedToolCall;
-    try {
-      resolved = pending?.resolved ?? this.d.dynamic.resolve(callId, a.tool, a.args);
-    } catch (err) {
-      this.d.log.warn('approved call can no longer be resolved', { approval: a.id, err: errorMessage(err) });
-      return;
-    }
-    const threadId = pending?.ctx.threadId ?? a.thread_id ?? THREAD_IDS.system;
-    // No run owns this call: bound it by the run wall clock so a stuck tool cannot hang forever.
     const ac = new AbortController();
-    const cancel = this.d.clock.setTimeout(
-      () => ac.abort(new Error(`time limit (${Math.round(this.limits.wallClockMs / 1000)} s) reached`)),
-      this.limits.wallClockMs,
-    );
-    const ctx: ToolCtx = {
-      runId: pending?.ctx.runId ?? `approval:${a.id}`,
-      threadId,
-      trigger: pending?.ctx.trigger ?? 'user',
-      ...(resolved.connection ? { connectionId: resolved.connection.id } : {}),
-      ...(a.card_id ? { cardId: a.card_id } : {}),
-      signal: ac.signal,
-      progress: () => {},
-    };
-    let result: ToolResult;
-    try {
-      result = resolved.tool
-        ? await runTool(resolved.tool, resolved.args, ctx)
-        : { content: 'tool unavailable', isError: true };
-    } finally {
-      cancel();
-    }
-    audit(this.d.db, this.d.clock, {
-      actor: 'user',
-      action: 'tool.approved',
-      target: resolved.name,
-      details: { approval_id: a.id, is_error: result.isError === true, result: truncate(result.content, 500) },
-    });
-    if (this.d.threads.get(threadId)) {
-      const label = `${resolved.name} (approved)`;
-      this.d.nodes.insert(threadId, {
-        role: 'event',
-        kind: 'action',
-        content: `${label}: ${truncate(result.content, 2000)}`,
-        data: { label, status: result.isError ? 'error' : 'ok', tool: resolved.name, approval_id: a.id },
+    const p = (async () => {
+      const callId = `approval_${a.id}`;
+      let resolved: ResolvedToolCall;
+      try {
+        resolved = this.d.dynamic.resolve(callId, a.tool, a.args);
+        resolved = resolved.appId
+          ? this.d.dynamic.validated(resolved)
+          : resolved.tool
+            ? { ...resolved, args: validateArgs(resolved.name, resolved.tool.inputSchema, resolved.args) }
+            : resolved;
+      } catch (err) {
+        const msg = errorMessage(err);
+        this.d.log.warn('approved call can no longer be resolved', { approval: a.id, err: msg });
+        audit(this.d.db, this.d.clock, {
+          actor: 'user',
+          action: 'tool.approved',
+          target: a.tool,
+          details: { approval_id: a.id, is_error: true, result: truncate(msg, 500) },
+        });
+        return;
+      }
+      const threadId = pending?.ctx.threadId ?? a.thread_id ?? THREAD_IDS.system;
+      // No run owns this call: bound it by the run wall clock so a stuck tool cannot hang forever.
+      const cancel = this.d.clock.setTimeout(
+        () => ac.abort(new Error(`time limit (${Math.round(this.limits.wallClockMs / 1000)} s) reached`)),
+        this.limits.wallClockMs,
+      );
+      const ctx: ToolCtx = {
+        runId: pending?.ctx.runId ?? `approval:${a.id}`,
+        threadId,
+        trigger: pending?.ctx.trigger ?? 'user',
+        ...(resolved.connection ? { connectionId: resolved.connection.id } : {}),
+        ...(a.card_id ? { cardId: a.card_id } : {}),
+        signal: ac.signal,
+        progress: () => {},
+      };
+      let result: ToolResult;
+      try {
+        result = resolved.tool
+          ? await runTool(resolved.tool, resolved.args, ctx)
+          : { content: 'tool unavailable', isError: true };
+      } finally {
+        cancel();
+      }
+      audit(this.d.db, this.d.clock, {
+        actor: 'user',
+        action: 'tool.approved',
+        target: resolved.name,
+        details: { approval_id: a.id, is_error: result.isError === true, result: truncate(result.content, 500) },
       });
-    }
+      if (this.d.threads.get(threadId)) {
+        const label = `${resolved.name} (approved)`;
+        this.d.nodes.insert(threadId, {
+          role: 'event',
+          kind: 'action',
+          content: `${label}: ${truncate(result.content, 2000)}`,
+          data: { label, status: result.isError ? 'error' : 'ok', tool: resolved.name, approval_id: a.id },
+        });
+      }
+    })().finally(() => {
+      this.approvedCalls.delete(ac);
+    });
+    this.approvedCalls.set(ac, p);
+    return p;
   }
 
   /** AgentApi.callTool (§8.1): gate, audit, approval instead of execution when needed. */
@@ -1833,7 +2004,14 @@ export class RunManager {
       signal: c.signal ?? new AbortController().signal,
       progress: () => {},
     };
-    const g = await this.d.gate.explain(resolved, ctx);
+    let g: Awaited<ReturnType<AgentGate['explain']>>;
+    try {
+      g = await this.d.gate.explain(resolved, ctx);
+    } catch (err) {
+      if (ctx.signal.aborted) return { content: `Tool aborted: ${errorMessage(err)}`, isError: true };
+      throw err;
+    }
+    if (ctx.signal.aborted) return { content: 'Tool aborted', isError: true };
     const decision = g.decision;
     if (decision === 'deny') return { content: g.rule.reason, isError: true };
     if (decision !== 'allow') {
@@ -1853,8 +2031,9 @@ export class RunManager {
         }).id;
       }
       const linked = nodeId !== null ? this.d.approvals.setNode(approval.id, nodeId) : approval;
+      this.evictPendingCalls();
       this.pendingCalls.set(linked.id, {
-        resolved,
+        createdAt: this.d.clock.now(),
         ctx: {
           runId: c.runId,
           threadId: c.threadId,
@@ -1957,26 +2136,47 @@ export class RunManager {
   /** POST /threads/:id/reset (D9). */
   async reset(threadId: number, hard: boolean): Promise<Thread> {
     const thread = this.d.threads.require(threadId);
-    if (this.isBusy(threadId)) {
-      this.interrupt(threadId);
-      await this.whenThreadIdle(threadId);
+    if (this.resetting.has(threadId)) {
+      throw new AgentError('conflict', `thread ${threadId} is already being reset`);
     }
-    if (hard) {
+    this.resetting.add(threadId);
+    try {
+      this.d.compactor.abortThread(threadId);
+      this.clearDreamForThread(threadId);
+      this.clearPendingCallsForThread(threadId);
       for (const r of this.d.runs.byThread(threadId, ['queued'])) {
         this.d.runs.update(r.id, { status: 'interrupted', ended_at: this.d.clock.now(), error: 'thread reset' });
       }
-      this.d.threads.purge(threadId);
+      while (this.isBusy(threadId)) {
+        this.interrupt(threadId);
+        await this.whenThreadIdle(threadId);
+      }
+      await this.d.compactor.waitForThread(threadId);
+      this.clearDreamForThread(threadId);
+      this.clearPendingCallsForThread(threadId);
+      for (const r of this.d.runs.byThread(threadId, ['queued'])) {
+        this.d.runs.update(r.id, { status: 'interrupted', ended_at: this.d.clock.now(), error: 'thread reset' });
+      }
+      if (hard) {
+        this.d.threads.purge(threadId);
+        this.d.slots.forget(threadId);
+        return this.d.threads.emitUpdated(threadId);
+      }
+      for (const p of this.d.nodes.pending(threadId)) {
+        this.d.nodes.update(p.id, { status: 'interrupted' });
+      }
+      const node = this.d.nodes.insert(thread.id, {
+        role: 'event',
+        kind: 'action',
+        content: 'Context reset',
+        data: { label: 'Context reset', status: 'ok' },
+      });
+      this.d.threads.setState(threadId, { reset_node_id: node.id, slot_restore: null });
       this.d.slots.forget(threadId);
       return this.d.threads.emitUpdated(threadId);
+    } finally {
+      this.resetting.delete(threadId);
     }
-    const node = this.d.nodes.insert(thread.id, {
-      role: 'event',
-      kind: 'action',
-      content: 'Context reset',
-      data: { label: 'Context reset', status: 'ok' },
-    });
-    this.d.threads.setState(threadId, { reset_node_id: node.id });
-    return this.d.threads.emitUpdated(threadId);
   }
 
   private whenThreadIdle(threadId: number): Promise<void> {

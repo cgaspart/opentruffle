@@ -16,7 +16,7 @@ import {
 import type { Hono } from 'hono';
 import { ApprovalStore } from './approvals.js';
 import { AttachmentStore } from './attachments.js';
-import { type CompactionLimits, Compactor } from './compaction.js';
+import { type CompactionLimits, CompactionPreemptedError, Compactor } from './compaction.js';
 import { ContextAssembler, chatTemplateKwargs } from './context.js';
 import { DynamicTools } from './dynamic-tools.js';
 import { createAgentHttp } from './http.js';
@@ -39,7 +39,13 @@ import { type AgentLimitValues, truncate } from './util.js';
 
 export { ApprovalError, ApprovalStore } from './approvals.js';
 export { AttachmentStore, guessMime, MAX_ATTACHMENT_BYTES, parsePages } from './attachments.js';
-export { type CompactOptions, Compactor, MAIN_COMPACTED_SLOT_NAME, transcriptLine } from './compaction.js';
+export {
+  CompactionPreemptedError,
+  type CompactOptions,
+  Compactor,
+  MAIN_COMPACTED_SLOT_NAME,
+  transcriptLine,
+} from './compaction.js';
 export {
   ContextAssembler,
   chatTemplateKwargs,
@@ -164,7 +170,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     ...(deps.retriever ? { retriever: deps.retriever } : {}),
     jobs: deps.jobs,
   });
-  const dynamic = new DynamicTools(db, clock, log, registry, () => deps.apps);
+  const dynamic = new DynamicTools(db, clock, log, registry, () => deps.apps, settings);
   const search = new Search(db);
   const assembler = new ContextAssembler({
     nodes,
@@ -184,6 +190,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   const reviewer = createReviewer({
     chat: deps.chat,
     nodes,
+    threads,
     clock,
     log,
     slots,
@@ -201,6 +208,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     clock,
     log,
     prompt: prompt('compaction.md'),
+    isThreadActive: (id) => manager?.isRunning(id) ?? false,
     ...(deps.limits ? { limits: deps.limits } : {}),
   });
   const unfurler = new LinkUnfurler({ nodes, registry, settings, log });
@@ -262,10 +270,18 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       if (!Number.isInteger(threadId) || !threads.get(threadId)) return { skipped: 'thread not found' };
       if (mgr.isRunning(threadId)) throw new RetryAfterError('a run is active on the thread', 15_000);
       if (!compactor.needs(threads.require(threadId))) return { skipped: 'below the trigger' };
-      const rounds = await compactor.compactWhileNeeded(threadId, ctx.signal);
+      let rounds: Awaited<ReturnType<Compactor['compactWhileNeeded']>>;
+      try {
+        rounds = await compactor.compactWhileNeeded(threadId, ctx.signal, { background: true });
+      } catch (err) {
+        if (err instanceof CompactionPreemptedError || (!ctx.signal.aborted && mgr.isRunning(threadId))) {
+          throw new RetryAfterError('compaction preempted by higher-priority work', 15_000);
+        }
+        throw err;
+      }
       const progressed = rounds.some((r) => r.summaryId !== null || r.recompactedId !== null);
       // Still above the trigger after the round budget: continue in a follow-up job.
-      if (progressed && compactor.needs(threads.require(threadId))) {
+      if (progressed && !mgr.isRunning(threadId) && compactor.needs(threads.require(threadId))) {
         deps.jobs.enqueue(
           JOB_TYPES.compaction,
           { thread_id: threadId },
@@ -348,7 +364,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     createSide,
     async stop() {
       await mgr.stop();
-      await unfurler.idle();
+      await unfurler.stop();
     },
     whenIdle: () => mgr.whenIdle(),
   };

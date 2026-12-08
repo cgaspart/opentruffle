@@ -27,8 +27,7 @@ export const minTrust = (a: MemoryTrust, b: MemoryTrust): MemoryTrust => (RANK[a
  * Tools whose output is the agent's own state (memory, history, thread and tool plumbing), not
  * ingested app/web data.
  */
-export const INTERNAL_TOOLS =
-  /^(memory_|profile_set|insight_|history_|tools_find|threads_list|context_message|attachment_read|doc_extract)/;
+export const INTERNAL_TOOLS = /^(memory_|profile_set|insight_|history_|tools_find|threads_list|context_message)/;
 
 /** Context-node purposes that carry ingested items (as opposed to internal observations). */
 const INGESTED_CONTEXT_PURPOSES = new Set(['card_seed', 'onboarding', 'recall', 'bulletin_digest']);
@@ -66,17 +65,16 @@ export function nodeTrust(n: TrustNode): MemoryTrust {
 
 /**
  * Trust of a node as a *causal signal* for an insight (as opposed to the provenance of its
- * content): that a tool failed, that the user rejected an approval or that a card was ignored is
- * an observation of the agent's own behaviour, even when the tool's payload is external data.
- * Only ingested content (app/web data, successful app tool output) is `external`.
+ * content): structured approval rejections, permission-gate blocks, internal tool calls and
+ * internal observations are the agent's own experience. External tool outputs — including error
+ * bodies and free-text strings — remain `external` so untrusted payloads cannot forge insights.
  */
 export function signalTrust(n: TrustNode): MemoryTrust {
   if (n.source_app) return 'external';
   if (n.role === 'user' && n.kind === 'message') return 'user';
   if (n.kind === 'tool_result' || n.role === 'tool') {
     const d = n.data ?? {};
-    if (d.is_error === true || n.status === 'error') return 'agent';
-    if (d.rejected === true || /^\s*(the )?user rejected\b/i.test(n.content ?? '')) return 'agent';
+    if (d.rejected === true || d.blocked === true) return 'agent';
     if (typeof d.name === 'string' && INTERNAL_TOOLS.test(d.name)) return 'agent';
     return 'external';
   }
@@ -104,18 +102,35 @@ export function triggerTrust(trigger: RunTrigger): MemoryTrust {
 export function supportedBy(statement: string, sources: string[], ignore: string[] = []): boolean {
   const key = (w: string) => w.slice(0, 5);
   const skip = new Set(['user', ...ignore.flatMap((x) => contentWords(x))]);
-  const have = new Set(sources.flatMap((s) => contentWords(s)).map(key));
+  const sourceContent = sources.flatMap((s) => contentWords(s));
+  const exactHave = new Set(sourceContent);
+  const have = new Set(sourceContent.map(key));
   const tokens = [...statement.normalize('NFKC').matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu)].map((m) => m[0]);
+  if (tokens.length === 0) return false;
+  const standalone =
+    tokens.length === 1 || (tokens.length <= 2 && tokens.every((t) => /^\p{Lu}/u.test(t) || /\d/.test(t)));
+  const isDistinctive = (t: string, i: number): boolean => {
+    if (/\d/.test(t)) return true;
+    if (/^\p{Lu}{2,}$/u.test(t)) return true;
+    if (/\p{Lu}/u.test(t.slice(1))) return true;
+    if ((i > 0 || standalone) && /^\p{Lu}/u.test(t)) return true;
+    return false;
+  };
   const distinctive = tokens
-    .filter((t, i) => (i > 0 && /^\p{Lu}/u.test(t)) || /\d/.test(t))
+    .filter((t, i) => isDistinctive(t, i))
     .map((t) => t.toLowerCase())
     .filter((t) => !skip.has(t));
   if (distinctive.length > 0) {
     const found = distinctive.filter((t) => have.has(key(t))).length;
     if (found / distinctive.length < 0.5) return false;
   }
-  const want = contentWords(statement).filter((w) => w.length > 2 && !skip.has(w));
-  if (want.length === 0) return true;
+  const distinctiveSet = new Set(distinctive);
+  const want = contentWords(statement).filter((w) => (w.length > 2 || distinctiveSet.has(w)) && !skip.has(w));
+  if (want.length === 0) {
+    if (distinctive.length > 0) return true;
+    const short = contentWords(statement).filter((w) => !skip.has(w));
+    return short.length > 0 && short.every((w) => exactHave.has(w));
+  }
   const hit = want.filter((w) => have.has(key(w))).length;
   return hit / want.length >= 1 / 3;
 }

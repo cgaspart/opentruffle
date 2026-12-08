@@ -39,12 +39,12 @@ import {
   freshTokens,
   loadSecrets,
 } from './connections.js';
-import { createAppsHttp } from './http.js';
+import { type ContextSocketServer, createAppsHttp, createContextSocketServer } from './http.js';
 import { createInstaller, InstallError, type Installer } from './installer.js';
 import { createMcpPool, type McpPool } from './mcp-manager.js';
 import { OAuthError } from './oauth.js';
 import { type Exec, nodeExec } from './runners/exec.js';
-import { createPodmanRunner, type PodmanRunner } from './runners/podman.js';
+import { CONTAINER_CONTEXT_SOCKET, createPodmanRunner, type PodmanRunner } from './runners/podman.js';
 import { createProcessRunner } from './runners/process.js';
 import type { AppRunner } from './runners/types.js';
 import { removeSkills } from './skills.js';
@@ -107,6 +107,11 @@ export interface AppsOptions {
   redirectUri?: string;
   /** Base URLs apps use to reach core. */
   coreUrl?: { process?: string; container?: string };
+  /**
+   * Host Unix domain socket path exposing ONLY `POST /api/apps/context` to Podman containers
+   * (default `<data_dir>/run/apps-context.sock` whenever Podman is enabled; `null` disables it).
+   */
+  contextSocket?: string | null;
   /** Publish a client ID metadata document at this https URL (only when authorization servers can reach the box). */
   clientMetadataUrl?: string;
   keepAliveMs?: number;
@@ -124,6 +129,7 @@ export interface AppsModule extends AppsApi {
   readonly updater: Updater;
   readonly pool: McpPool;
   readonly foreground: ForegroundRegistry;
+  readonly contextSocket?: ContextSocketServer;
   apps(): App[];
   install(req: InstallRequest): Promise<InstallSession>;
   updateConnection(id: string, u: ConnectionUpdate): Promise<Connection | undefined>;
@@ -175,15 +181,65 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
       ],
       log,
     });
+  const base = publicBaseUrl(deps.config);
+  const repo = createAppsRepo(deps.db, () => deps.clock.now());
+
+  const submitContext: AppsModule['submitContext'] = async (token, item) => {
+    const conn = repo.connectionByToken(token);
+    if (!conn) return 'unauthorized';
+    if (conn.status === 'disabled' || conn.status === 'needs_auth' || !repo.app(conn.app_id)?.enabled)
+      return 'forbidden';
+    const findId = () =>
+      item.external_id
+        ? deps.db
+            .prepare<{ id: string }>(
+              'SELECT id FROM context_items WHERE app_id = ? AND connection_id = ? AND external_id = ?',
+            )
+            .get(conn.app_id, conn.id, item.external_id)?.id
+        : undefined;
+    const before = findId();
+    await deps.sink.submit({
+      app_id: conn.app_id,
+      connection_id: conn.id,
+      content: item.content,
+      uris: item.uris ?? [],
+      priority: item.priority ?? 'normal',
+      ...(item.external_id ? { external_id: item.external_id } : {}),
+      ...(item.occurred_at !== undefined ? { occurred_at: item.occurred_at } : {}),
+    });
+    const id =
+      findId() ??
+      deps.db
+        .prepare<{ id: string }>(
+          'SELECT id FROM context_items WHERE app_id = ? AND connection_id = ? AND content = ? ORDER BY ingested_at DESC LIMIT 1',
+        )
+        .get(conn.app_id, conn.id, item.content)?.id ??
+      newId();
+    return { id, deduped: before !== undefined };
+  };
+
+  const hasPodman = deps.podmanRunner !== null && Boolean(deps.podmanRunner || deps.podmanSocket);
+  const contextSocketPath =
+    deps.contextSocket === null
+      ? undefined
+      : (deps.contextSocket ?? (hasPodman ? join(dataDir, 'run', 'apps-context.sock') : undefined));
+  const contextSocket = contextSocketPath
+    ? createContextSocketServer({ path: contextSocketPath, submitContext, log })
+    : undefined;
+
   const podman =
     deps.podmanRunner === null
       ? undefined
       : (deps.podmanRunner ??
         (deps.podmanSocket
-          ? createPodmanRunner({ socket: deps.podmanSocket, network: deps.config.podman.apps_network, exec, log })
+          ? createPodmanRunner({
+              socket: deps.podmanSocket,
+              network: deps.config.podman.apps_network,
+              ...(contextSocketPath ? { contextSocket: contextSocketPath } : {}),
+              exec,
+              log,
+            })
           : undefined));
-  const base = publicBaseUrl(deps.config);
-  const repo = createAppsRepo(deps.db, () => deps.clock.now());
 
   // The runtime is built in two steps: the pool and registry need a handle to it.
   const rt = {} as AppsRuntime;
@@ -253,18 +309,19 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     vault,
     fetch: fetchFn,
     exec,
-    http: { fetch: fetchFn, now: () => deps.clock.now() },
+    http: { fetch: fetchFn, now: () => deps.clock.now(), dev: deps.config.dev },
     appsDir: join(dataDir, DATA_SUBDIRS.apps),
     redirectUri: deps.redirectUri ?? `${base}/api/oauth/callback`,
     coreUrl: {
       process: deps.coreUrl?.process ?? `http://127.0.0.1:${deps.config.server.port}`,
-      container: deps.coreUrl?.container ?? `http://host.containers.internal:${deps.config.server.port}`,
+      container: deps.coreUrl?.container ?? `unix://${CONTAINER_CONTEXT_SOCKET}`,
     },
     ...(deps.clientMetadataUrl ? { clientMetadataUrl: deps.clientMetadataUrl } : {}),
     runners: { process: deps.processRunner ?? createProcessRunner({ log }), ...(podman ? { podman } : {}) },
     pool,
     foreground,
     supervisor,
+    refreshing: new Map(),
     builtins: new Map(deps.builtinApps.map((b) => [b.manifest.bundle_id, b])),
     authFailed: (id: string, detail?: string) => recordAuthFailure(rt, id, detail),
     authOk: (id: string) => recordAuthOk(rt, id),
@@ -357,6 +414,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     updater,
     pool,
     foreground,
+    ...(contextSocket ? { contextSocket } : {}),
     vault,
     runCycle: (id, signal) => runCycle(rt, id, signal),
     callTool: (name, args, ctx) => callAppTool(rt, name, args, ctx),
@@ -389,39 +447,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     uninstall,
     discoverTools: (id) => discoverTools(rt, id),
     findTools: (q, o) => findTools(rt, q, o),
-    async submitContext(token, item) {
-      const conn = repo.connectionByToken(token);
-      if (!conn) return 'unauthorized';
-      if (conn.status === 'disabled' || conn.status === 'needs_auth' || !repo.app(conn.app_id)?.enabled)
-        return 'forbidden';
-      const findId = () =>
-        item.external_id
-          ? deps.db
-              .prepare<{ id: string }>(
-                'SELECT id FROM context_items WHERE app_id = ? AND connection_id = ? AND external_id = ?',
-              )
-              .get(conn.app_id, conn.id, item.external_id)?.id
-          : undefined;
-      const before = findId();
-      await deps.sink.submit({
-        app_id: conn.app_id,
-        connection_id: conn.id,
-        content: item.content,
-        uris: item.uris ?? [],
-        priority: item.priority ?? 'normal',
-        ...(item.external_id ? { external_id: item.external_id } : {}),
-        ...(item.occurred_at !== undefined ? { occurred_at: item.occurred_at } : {}),
-      });
-      const id =
-        findId() ??
-        deps.db
-          .prepare<{ id: string }>(
-            'SELECT id FROM context_items WHERE app_id = ? AND connection_id = ? AND content = ? ORDER BY ingested_at DESC LIMIT 1',
-          )
-          .get(conn.app_id, conn.id, item.content)?.id ??
-        newId();
-      return { id, deduped: before !== undefined };
-    },
+    submitContext,
     globalPermission: () => ({
       permission: deps.settings.get('global_permission'),
       auto_pay_under_usd: deps.settings.get('auto_pay_under_usd'),
@@ -437,6 +463,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
       await supervisor.stopAll();
       await pool.closeAll();
       await foreground.stopAll();
+      await contextSocket?.close();
     },
   };
   instances.set(deps.jobs, mod);

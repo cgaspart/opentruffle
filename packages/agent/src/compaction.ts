@@ -11,7 +11,7 @@ import {
 } from '@opentruffle/shared';
 import type { ContextAssembler } from './context.js';
 import type { DynamicTools } from './dynamic-tools.js';
-import { byRenderKey, type NodeStore, renderKey } from './nodes.js';
+import { type NodeStore, renderKey } from './nodes.js';
 import { type SlotLease, type SlotManager, TRIGGER_PRIORITY } from './slots.js';
 import type { ThreadStore } from './threads.js';
 import { type AgentLimitValues, estimateTokens, MESSAGE_OVERHEAD_TOKENS, truncate } from './util.js';
@@ -33,6 +33,8 @@ export interface CompactionDeps {
   /** prompts/compaction.md */
   prompt: string;
   limits?: Partial<CompactionLimits>;
+  /** Whether a run is currently active on `threadId` (used to coordinate background compaction). */
+  isThreadActive?: (threadId: number) => boolean;
 }
 
 export interface CompactionResult {
@@ -45,9 +47,15 @@ export interface CompactionResult {
 /** Slot-save name of Main's warmed post-compaction context (§4.5). */
 export const MAIN_COMPACTED_SLOT_NAME = 'main-compacted';
 
+export class CompactionPreemptedError extends Error {
+  override name = 'CompactionPreemptedError';
+}
+
 export interface CompactOptions {
   /** Slot-3 lease priority (default: background worker). A run compacting inline passes its own. */
   priority?: number;
+  /** True when invoked from the background `agent.compact` job (can be aborted when a run starts). */
+  background?: boolean;
 }
 
 const nodeTokens = (n: Node): number => estimateTokens(n.content) + MESSAGE_OVERHEAD_TOKENS;
@@ -71,6 +79,12 @@ export function transcriptLine(n: Node): string | null {
   }
 }
 
+interface ScopedLease {
+  lease: SlotLease;
+  signal: AbortSignal;
+  release(): void;
+}
+
 /**
  * LCM compaction (§4.5). When a thread's active context passes the trigger, the oldest raw nodes
  * (about 40K tokens, cut at a turn boundary) are summarised into a `summary` node with
@@ -80,6 +94,10 @@ export function transcriptLine(n: Node): string | null {
  */
 export class Compactor {
   private readonly limits: CompactionLimits;
+  /** Per-thread serialisation: the job and a run's inline compaction never summarise the same span twice. */
+  private readonly locks = new Map<number, Promise<unknown>>();
+  /** Active background compaction controllers per thread, aborted when a run starts or resets the thread. */
+  private readonly bgControllers = new Map<number, Set<AbortController>>();
 
   constructor(private readonly d: CompactionDeps) {
     this.limits = {
@@ -98,48 +116,88 @@ export class Compactor {
     return this.d.assembler.activeTokens(thread) > this.limits.compactionTriggerTokens;
   }
 
+  /** Abort any background compaction running or queued on `threadId`. */
+  abortThread(threadId: number): void {
+    const set = this.bgControllers.get(threadId);
+    if (!set) return;
+    for (const ac of [...set]) {
+      if (!ac.signal.aborted) ac.abort(new CompactionPreemptedError('preempted by an active run on the thread'));
+    }
+  }
+
+  /** Wait until any in-progress compaction lock on `threadId` finishes. */
+  async waitForThread(threadId: number): Promise<void> {
+    const pending = this.locks.get(threadId);
+    if (pending) await pending;
+  }
+
   /**
    * The index in `raw` where the summarised span ends (exclusive), or 0 when nothing can be
    * compacted. Cuts only where no tool call is left without its result, never splits one
-   * assistant step, and always keeps the newest user turn raw. Prefers turn boundaries (a user
-   * message) within the chunk budget.
+   * assistant step, and keeps at least the newest user turn (or, when there is no later user
+   * message, the newest context item / assistant turn) raw. Prefers turn boundaries (a user
+   * message or standalone context item) within the chunk budget.
    */
   cutIndex(raw: Node[]): number {
+    if (raw.length < 2) return 0;
     const budget = this.limits.compactionChunkTokens;
     const lastUser = raw.findLastIndex((n) => n.role === 'user' && n.kind === 'message');
-    if (lastUser <= 0) return 0;
-    const openCalls = new Set<string>();
+    const limit = lastUser > 0 ? lastUser : raw.length - 1;
+    const userMessageIds = new Set(raw.filter((n) => n.role === 'user' && n.kind === 'message').map((n) => n.id));
+    const isStandaloneContext = (n: Node): boolean =>
+      n.role === 'context' && !(n.reply_to !== null && userMessageIds.has(n.reply_to));
+    const isUsableAssistant = (n: Node): boolean =>
+      n.role === 'assistant' &&
+      n.status !== 'fence_lost' &&
+      n.status !== 'streaming' &&
+      (n.kind === 'message' || n.kind === 'thinking' || (n.kind === 'tool_call' && n.status === 'ok'));
+
+    const openCalls = new Map<string, number>();
+    let lastAssistant: { runId: string; step: unknown } | null = null;
     let tokens = 0;
     let bestTurn = 0;
     let bestSafe = 0;
     let firstSafe = 0;
-    for (let j = 1; j <= lastUser; j++) {
+    for (let j = 1; j <= limit; j++) {
       const prev = raw[j - 1]!;
       tokens += nodeTokens(prev);
-      if (prev.kind === 'tool_call' && typeof prev.data?.tool_call_id === 'string')
-        openCalls.add(prev.data.tool_call_id);
-      if (prev.kind === 'tool_result' && typeof prev.data?.tool_call_id === 'string') {
-        openCalls.delete(prev.data.tool_call_id);
+      if (
+        prev.kind === 'tool_call' &&
+        prev.status === 'ok' &&
+        typeof prev.data?.tool_call_id === 'string' &&
+        prev.data.tool_call_id
+      ) {
+        openCalls.set(prev.data.tool_call_id, (openCalls.get(prev.data.tool_call_id) ?? 0) + 1);
+      }
+      if (prev.kind === 'tool_result' && typeof prev.data?.tool_call_id === 'string' && prev.data.tool_call_id) {
+        const count = openCalls.get(prev.data.tool_call_id) ?? 0;
+        if (count <= 1) openCalls.delete(prev.data.tool_call_id);
+        else openCalls.set(prev.data.tool_call_id, count - 1);
+      }
+      if (isUsableAssistant(prev) && prev.run_id !== null) {
+        lastAssistant = { runId: prev.run_id, step: prev.data?.step };
+      } else if (prev.role === 'user' || prev.role === 'tool' || isStandaloneContext(prev)) {
+        lastAssistant = null;
       }
       const n = raw[j]!;
       const sameStep =
-        n.role === 'assistant' &&
-        prev.role === 'assistant' &&
-        prev.run_id === n.run_id &&
-        prev.data?.step === n.data?.step;
-      const safe = openCalls.size === 0 && (n.role === 'user' || n.role === 'assistant') && !sameStep;
+        isUsableAssistant(n) &&
+        n.run_id !== null &&
+        lastAssistant !== null &&
+        lastAssistant.runId === n.run_id &&
+        lastAssistant.step === n.data?.step;
+      const standaloneCtx = isStandaloneContext(n);
+      const isBoundary = (n.role === 'user' && n.kind === 'message') || isUsableAssistant(n) || standaloneCtx;
+      const safe = openCalls.size === 0 && isBoundary && !sameStep;
       if (!safe) continue;
       if (firstSafe === 0) firstSafe = j;
       if (tokens <= budget) {
         bestSafe = j;
-        if (n.role === 'user' && n.kind === 'message') bestTurn = j;
+        if ((n.role === 'user' && n.kind === 'message') || standaloneCtx) bestTurn = j;
       }
     }
     return bestTurn || bestSafe || firstSafe;
   }
-
-  /** Per-thread serialisation: the job and a run's inline compaction never summarise the same span twice. */
-  private readonly locks = new Map<number, Promise<unknown>>();
 
   private locked<T>(threadId: number, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(threadId) ?? Promise.resolve();
@@ -152,13 +210,42 @@ export class Compactor {
     return next;
   }
 
+  private withBackgroundScope<T>(
+    threadId: number,
+    signal: AbortSignal | undefined,
+    o: CompactOptions,
+    fn: (effSignal: AbortSignal | undefined) => Promise<T>,
+  ): Promise<T> {
+    if (!o.background) return fn(signal);
+    const ac = new AbortController();
+    const onParent = () => ac.abort(signal?.reason ?? new Error('compaction aborted'));
+    if (signal?.aborted) onParent();
+    else signal?.addEventListener('abort', onParent, { once: true });
+    let set = this.bgControllers.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.bgControllers.set(threadId, set);
+    }
+    set.add(ac);
+    return fn(ac.signal).finally(() => {
+      signal?.removeEventListener('abort', onParent);
+      set?.delete(ac);
+      if (set?.size === 0) this.bgControllers.delete(threadId);
+    });
+  }
+
   /** Compact a thread once (level 1, then level 2 if the summaries grew too large). */
   async compact(threadId: number, signal?: AbortSignal, o: CompactOptions = {}): Promise<CompactionResult> {
-    return this.locked(threadId, async () => {
-      const result = await this.compactOnce(threadId, signal, o);
-      if (result.summaryId !== null || result.recompactedId !== null) await this.afterCompaction(threadId, signal, o);
-      return result;
-    });
+    return this.withBackgroundScope(threadId, signal, o, (effSignal) =>
+      this.locked(threadId, async () => {
+        if (effSignal?.aborted) throw effSignal.reason ?? new CompactionPreemptedError('compaction aborted');
+        const result = await this.compactOnce(threadId, effSignal, o);
+        if (result.summaryId !== null || result.recompactedId !== null) {
+          await this.afterCompaction(threadId, effSignal, o);
+        }
+        return result;
+      }),
+    );
   }
 
   /**
@@ -171,30 +258,54 @@ export class Compactor {
     signal?: AbortSignal,
     o: CompactOptions & { maxRounds?: number } = {},
   ): Promise<CompactionResult[]> {
-    return this.locked(threadId, async () => {
-      const out: CompactionResult[] = [];
-      const max = o.maxRounds ?? 8;
-      for (let i = 0; i < max; i++) {
-        const thread = this.d.threads.get(threadId);
-        if (!thread || !this.needs(thread)) break;
-        const r = await this.compactOnce(threadId, signal, o);
-        out.push(r);
-        if (r.summaryId === null && r.recompactedId === null) break;
-      }
-      if (out.some((r) => r.summaryId !== null || r.recompactedId !== null)) {
-        await this.afterCompaction(threadId, signal, o);
-      }
-      return out;
-    });
+    return this.withBackgroundScope(threadId, signal, o, (effSignal) =>
+      this.locked(threadId, async () => {
+        const out: CompactionResult[] = [];
+        const max = o.maxRounds ?? 8;
+        for (let i = 0; i < max; i++) {
+          if (effSignal?.aborted) throw effSignal.reason ?? new CompactionPreemptedError('compaction aborted');
+          const thread = this.d.threads.get(threadId);
+          if (!thread || !this.needs(thread)) break;
+          const r = await this.compactOnce(threadId, effSignal, o);
+          out.push(r);
+          if (r.summaryId === null && r.recompactedId === null) break;
+        }
+        if (out.some((r) => r.summaryId !== null || r.recompactedId !== null)) {
+          await this.afterCompaction(threadId, effSignal, o);
+        }
+        return out;
+      }),
+    );
   }
 
-  private async lease(signal: AbortSignal | undefined, o: CompactOptions): Promise<SlotLease> {
+  private async lease(signal: AbortSignal | undefined, o: CompactOptions): Promise<ScopedLease> {
     const priority = o.priority ?? TRIGGER_PRIORITY.worker;
-    return this.d.slots.acquire(SLOTS.worker, {
-      priority,
-      preemptible: priority <= TRIGGER_PRIORITY.worker,
-      ...(signal ? { signal } : {}),
-    });
+    const preemptible = priority <= TRIGGER_PRIORITY.worker;
+    const ac = new AbortController();
+    const onParent = () => ac.abort(signal?.reason ?? new Error('compaction aborted'));
+    if (signal?.aborted) onParent();
+    else signal?.addEventListener('abort', onParent, { once: true });
+    try {
+      const lease = await this.d.slots.acquire(SLOTS.worker, {
+        priority,
+        preemptible,
+        signal: ac.signal,
+        ...(preemptible
+          ? { preempt: () => ac.abort(new CompactionPreemptedError('compaction preempted by higher-priority work')) }
+          : {}),
+      });
+      return {
+        lease,
+        signal: ac.signal,
+        release: () => {
+          signal?.removeEventListener('abort', onParent);
+          lease.release();
+        },
+      };
+    } catch (err) {
+      signal?.removeEventListener('abort', onParent);
+      throw err;
+    }
   }
 
   /** One round; the slot-3 lease is held per round so urgent slot-3 work can run in between. */
@@ -204,16 +315,18 @@ export class Compactor {
     o: CompactOptions,
   ): Promise<CompactionResult> {
     this.d.threads.require(threadId);
-    const lease = await this.lease(signal, o);
+    const scoped = await this.lease(signal, o);
     try {
+      const effSignal = scoped.signal;
       const result: CompactionResult = { summaryId: null, recompactedId: null };
       const win = this.d.assembler.window(threadId);
       const cut = this.cutIndex(win.raw);
       if (cut > 0) {
         const span = win.raw.slice(0, cut);
-        const last = span.reduce((a, b) => (renderKey(b) > renderKey(a) ? b : a));
-        const first = span.reduce((a, b) => (b.id < a.id ? b : a));
-        const text = await this.summarise(span, signal);
+        const first = span[0]!;
+        const last = span.at(-1)!;
+        const text = await this.summarise(span, effSignal);
+        if (effSignal.aborted) throw effSignal.reason ?? new CompactionPreemptedError('compaction aborted');
         const node = this.d.nodes.insert(threadId, {
           role: 'system',
           kind: 'summary',
@@ -229,16 +342,50 @@ export class Compactor {
       const after = this.d.assembler.window(threadId);
       const summaryTokens = after.summaries.reduce((s, n) => s + nodeTokens(n), 0);
       if (after.summaries.length >= 2 && summaryTokens > this.limits.summaryRecompactTokens) {
-        const covered = [...after.summaries].sort(byRenderKey);
-        const text = await this.summarise(covered, signal);
+        const boundaryIds = after.summaries
+          .flatMap((s) => [s.covers_from, s.covers_to])
+          .filter((x): x is number => x !== null);
+        const byId = new Map(this.d.nodes.getMany(boundaryIds).map((n) => [n.id, n]));
+        const keyOf = (id: number): number => {
+          const n = byId.get(id);
+          return n ? renderKey(n) : id;
+        };
+        const covered = [...after.summaries].sort((a, b) => {
+          const af = a.covers_from ?? a.id;
+          const bf = b.covers_from ?? b.id;
+          return keyOf(af) - keyOf(bf) || af - bf || a.id - b.id;
+        });
+        const text = await this.summarise(covered, effSignal);
+        if (effSignal.aborted) throw effSignal.reason ?? new CompactionPreemptedError('compaction aborted');
         const level = Math.max(...covered.map((s) => Number(s.data?.level ?? 1))) + 1;
+        let minFrom = covered[0]!.covers_from ?? covered[0]!.id;
+        let minFromKey = keyOf(minFrom);
+        for (const s of covered) {
+          const id = s.covers_from ?? s.id;
+          const k = keyOf(id);
+          if (k < minFromKey || (k === minFromKey && id < minFrom)) {
+            minFrom = id;
+            minFromKey = k;
+          }
+        }
+        let maxTo: number | null = null;
+        let maxToKey = -Infinity;
+        for (const s of covered) {
+          if (s.covers_to === null) continue;
+          const id = s.covers_to;
+          const k = keyOf(id);
+          if (maxTo === null || k > maxToKey || (k === maxToKey && id > maxTo)) {
+            maxTo = id;
+            maxToKey = k;
+          }
+        }
         const node = this.d.nodes.insert(threadId, {
           role: 'system',
           kind: 'summary',
           content: text,
           data: { level, covered_summary_ids: covered.map((s) => s.id) },
-          covers_from: Math.min(...covered.map((s) => s.covers_from ?? s.id)),
-          covers_to: covered.reduce((a, b) => ((b.covers_to ?? 0) > (a.covers_to ?? 0) ? b : a)).covers_to,
+          covers_from: minFrom,
+          covers_to: maxTo,
           tokens: estimateTokens(text),
         });
         result.recompactedId = node.id;
@@ -246,19 +393,21 @@ export class Compactor {
       }
       return result;
     } finally {
-      lease.release();
+      scoped.release();
     }
   }
 
   /** §4.2: inlined tools are refreshed only at compaction boundaries; Main is warmed for restore. */
   private async afterCompaction(threadId: number, signal: AbortSignal | undefined, o: CompactOptions): Promise<void> {
+    if (signal?.aborted) return;
+    if (o.background && this.d.isThreadActive?.(threadId)) return;
     this.d.threads.setState(threadId, { inlined_tools: this.d.dynamic.topTools() });
     if (threadId !== THREAD_IDS.main) return;
-    const lease = await this.lease(signal, o);
+    const scoped = await this.lease(signal, o);
     try {
-      await this.warmMain(this.d.threads.require(threadId), signal);
+      await this.warmMain(this.d.threads.require(threadId), scoped.signal, o);
     } finally {
-      lease.release();
+      scoped.release();
     }
   }
 
@@ -281,8 +430,9 @@ export class Compactor {
    * Prefill Main's new context on slot 3 and save it, so the next Main run restores slot 0 from
    * the save instead of a cold prefill (§4.5).
    */
-  private async warmMain(thread: Thread, signal?: AbortSignal): Promise<void> {
+  private async warmMain(thread: Thread, signal: AbortSignal | undefined, o: CompactOptions): Promise<void> {
     try {
+      const latestBefore = this.d.nodes.maxId(thread.id);
       const win = this.d.assembler.window(thread.id);
       const prefix = this.d.assembler.prefix(thread, win);
       const messages: ChatMessage[] = [{ role: 'system', content: prefix.system }];
@@ -293,9 +443,15 @@ export class Compactor {
         { messages, tools: this.d.assembler.tools(thread), max_tokens: 1, temperature: 0 },
         { slot: SLOTS.worker, ...(signal ? { signal } : {}) },
       );
+      if (signal?.aborted) return;
       // One fixed name, overwritten by every compaction: each save is a full KV cache (GBs).
       const name = MAIN_COMPACTED_SLOT_NAME;
       await this.d.chat.saveSlot(SLOTS.worker, name);
+      if (signal?.aborted) return;
+      if (this.d.nodes.maxId(thread.id) !== latestBefore || (o.background && this.d.isThreadActive?.(thread.id))) {
+        this.d.log.debug('Main slot warm superseded; skipping slot_restore', { thread: thread.id });
+        return;
+      }
       this.d.threads.setState(thread.id, { slot_restore: name });
     } catch (err) {
       if (signal?.aborted) throw err;

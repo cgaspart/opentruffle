@@ -236,7 +236,7 @@ class WavChunkStreamDecoder implements AudioStreamDecoder {
     }
     this.resampler ??= new StreamResampler(wav.sampleRate, DECODE_RATE);
     parts.push(this.resampler.push(wav.samples));
-    return concatFloat(parts);
+    return sanitizePcm(concatFloat(parts));
   }
 
   resync(): void {
@@ -246,7 +246,7 @@ class WavChunkStreamDecoder implements AudioStreamDecoder {
   finish(): Float32Array {
     const tail = this.resampler?.flush() ?? new Float32Array(0);
     this.resampler = null;
-    return tail;
+    return sanitizePcm(tail);
   }
 
   close(): void {
@@ -313,6 +313,25 @@ export interface DecodeOptions {
 
 export const DEFAULT_MAX_DECODE_SECONDS = 30 * 60;
 
+/** Clamp non-finite or out-of-range float PCM samples into [-1, 1] (no-op fast path when already clean). */
+function sanitizePcm(samples: Float32Array): Float32Array {
+  let clean = true;
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i]!;
+    if (!Number.isFinite(v) || v < -1 || v > 1) {
+      clean = false;
+      break;
+    }
+  }
+  if (clean) return samples;
+  const out = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i]!;
+    out[i] = Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0;
+  }
+  return out;
+}
+
 /**
  * Decode a whole upload to 16 kHz mono float. WAV and Opus (Ogg/WebM) decode natively; everything
  * else, or a native decode that hits an unsupported codec, goes to the fallback (ffmpeg).
@@ -328,13 +347,13 @@ export async function decodeAudio(
   const container = detectContainer(bytes, mime);
   const fallback = async (why: string): Promise<Float32Array> => {
     if (!o.fallback) throw new UnsupportedAudioError(`${why}; install ffmpeg to decode it`);
-    return o.fallback(bytes, baseMime(mime) || 'application/octet-stream', { maxSeconds });
+    return sanitizePcm(await o.fallback(bytes, baseMime(mime) || 'application/octet-stream', { maxSeconds }));
   };
   let samples: Float32Array;
   if (container === 'wav' || container === 'ogg' || container === 'webm') {
     const d = createStreamDecoder(container);
     try {
-      samples = concatFloat([decodeBounded(d, bytes, maxSamples), d.finish()]);
+      samples = sanitizePcm(concatFloat([decodeBounded(d, bytes, maxSamples), d.finish()]));
     } catch (err) {
       if (err instanceof UnsupportedAudioError) samples = await fallback(err.message);
       else throw err;
@@ -398,9 +417,13 @@ export function ffmpegDecoder(o: FfmpegOptions = {}): FallbackDecoder {
             '-nostdin',
             '-loglevel',
             'error',
+            '-protocol_whitelist',
+            'file,pipe',
             '-i',
             input,
             '-vn',
+            '-sn',
+            '-dn',
             '-ac',
             '1',
             '-ar',
@@ -417,7 +440,11 @@ export function ffmpegDecoder(o: FfmpegOptions = {}): FallbackDecoder {
               if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
                 reject(new UnsupportedAudioError(`audio format needs ffmpeg, which is not installed (${bin})`));
               } else {
-                const detail = Buffer.from(stderr).toString('utf8').trim().split('\n').slice(-2).join(' ');
+                const rawDetail = Buffer.from(stderr).toString('utf8').trim().split('\n').slice(-2).join(' ');
+                const detail = rawDetail
+                  .replaceAll(input, '<input>')
+                  .replaceAll(dir, '<tmp>')
+                  .replace(/(?:\/private)?(?:\/tmp|\/var\/folders)[^\s:'"]*/g, '<tmp>');
                 reject(new AudioDecodeError(`ffmpeg could not decode the audio${detail ? `: ${detail}` : ''}`));
               }
               return;
@@ -428,7 +455,10 @@ export function ffmpegDecoder(o: FfmpegOptions = {}): FallbackDecoder {
       });
       const n = out.byteLength >> 2;
       const samples = new Float32Array(n);
-      for (let i = 0; i < n; i++) samples[i] = out.readFloatLE(i * 4);
+      for (let i = 0; i < n; i++) {
+        const v = out.readFloatLE(i * 4);
+        samples[i] = Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0;
+      }
       return samples;
     } finally {
       await rm(dir, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 import { type Memory, type MemoryKind, type MemoryTrust, type ProfileEntry, RETRIEVAL } from '@opentruffle/shared';
 import { audit, emitChanged, type MemoryContext } from './context.js';
-import type { Entities, EntityDraft } from './entities.js';
+import { type Entities, type EntityDraft, isStrongAlias } from './entities.js';
 import type { Indexer } from './indexer.js';
 import { type MemoryDraft, MemoryRetiredError, normText, type Repo, TrustBlockedError } from './repo.js';
 import { canModify } from './trust.js';
@@ -185,8 +185,15 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
     const clean = drafts.filter((d) => d.name?.trim());
     if (clean.length === 0) return [];
     let vecs: (Float32Array | null)[] = clean.map(() => null);
-    // Only names without an exact alias hit need an embedding.
-    const needVec = clean.map((d) => entities.findByAlias(d.name, d.kind).length === 0);
+    // Embed when there is no unique strong-alias hit and the primary name has 0 or >1 hits
+    // (ambiguous weak names need vector tie-breaking in entities.resolve()).
+    const needVec = clean.map((d) => {
+      const hasUniqueStrong = [d.name, ...(d.aliases ?? [])]
+        .filter((n) => n?.trim() && isStrongAlias(n))
+        .some((n) => entities.findByAlias(n, d.kind).length === 1);
+      if (hasUniqueStrong) return false;
+      return entities.findByAlias(d.name, d.kind).length !== 1;
+    });
     const toEmbed = clean.filter((_, i) => needVec[i]).map((d) => d.name.trim());
     if (toEmbed.length) {
       try {
@@ -260,6 +267,22 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
     }
   }
 
+  function reinforceOrNoop(target: Memory, d: MemoryDraft, mergeEntities = false): WriteResult {
+    // External restatements of user/agent memories are read-only no-ops (no confidence/tag/entity mutation).
+    if (!canModify(d.trust, { type: 'memory', trust: target.trust ?? 'agent', kind: target.kind ?? 'fact' })) {
+      return { op: 'noop', memory: target, previous: target, reason: 'external source cannot modify trusted memory' };
+    }
+    const memory = repo.reinforceMemory(target.id, {
+      sourceNodeIds: d.source_node_ids ?? [],
+      tags: d.tags ?? [],
+      ...(d.confidence !== undefined ? { confidence: d.confidence } : {}),
+    });
+    if (mergeEntities && d.entity_ids?.length) {
+      repo.updateMemoryMeta(target.id, { entity_ids: uniq([...target.entity_ids, ...d.entity_ids]) });
+    }
+    return { op: 'reinforce', memory: repo.getMemory(target.id) ?? memory, previous: target };
+  }
+
   const writer: Writer = {
     embedText,
     resolveEntities,
@@ -270,16 +293,7 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
       if (!text) return { op: 'noop', reason: 'empty text' };
       const kind = d.kind ?? 'fact';
       const exact = exactActive(text, kind);
-      if (exact) {
-        const memory = repo.reinforceMemory(exact.id, {
-          sourceNodeIds: d.source_node_ids ?? [],
-          tags: d.tags ?? [],
-          ...(d.confidence !== undefined ? { confidence: d.confidence } : {}),
-        });
-        if (d.entity_ids?.length)
-          repo.updateMemoryMeta(exact.id, { entity_ids: uniq([...exact.entity_ids, ...d.entity_ids]) });
-        return { op: 'reinforce', memory: repo.getMemory(exact.id) ?? memory, previous: exact };
-      }
+      if (exact) return reinforceOrNoop(exact, d, true);
       await catchUpActiveVectors();
       const vec = o.vec !== undefined ? o.vec : await embedText(text);
       if (vec) {
@@ -288,12 +302,7 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
           if (
             isRestatement(best.memory.text, text, entityNames([...best.memory.entity_ids, ...(d.entity_ids ?? [])]))
           ) {
-            const memory = repo.reinforceMemory(best.memory.id, {
-              sourceNodeIds: d.source_node_ids ?? [],
-              tags: d.tags ?? [],
-              ...(d.confidence !== undefined ? { confidence: d.confidence } : {}),
-            });
-            return { op: 'reinforce', memory, previous: best.memory };
+            return reinforceOrNoop(best.memory, d);
           }
           // Episodes are dated events, not states: a similar one is another event.
           if (kind !== 'episode') {
@@ -303,34 +312,38 @@ export function createWriter(ctx: MemoryContext, repo: Repo, entities: Entities,
           }
         }
       }
+      // Re-check exact match after async embedding in case a concurrent write inserted the same statement.
+      const raced = exactActive(text, kind);
+      if (raced) return reinforceOrNoop(raced, d, true);
       const memory = repo.createMemory(d);
       if (vec) await indexer.embedOwners([{ type: 'memory', id: memory.id }]);
       return { op: 'create', memory };
     },
     async update(id, raw, o = {}) {
-      const head = repo.headMemory(id);
-      if (!head) return { op: 'noop', reason: `memory ${id} not found` };
+      const initial = repo.headMemory(id);
+      if (!initial) return { op: 'noop', reason: `memory ${id} not found` };
       if (!raw.text.trim()) return { op: 'noop', reason: 'empty text' };
-      if (head.retired_at !== null) {
+      if (initial.retired_at !== null) {
         // Retired (retracted, expired or deleted from the current truth): never reopen or
         // re-close it. The statement stands on its own as a new memory.
-        return writer.write({ ...raw, kind: raw.kind ?? head.kind }, o);
+        return writer.write({ ...raw, kind: raw.kind ?? initial.kind }, o);
       }
       const d = await prepare(raw);
+      // Re-fetch head after async entity resolution in case the chain advanced or retired concurrently.
+      const head = repo.headMemory(id);
+      if (!head) return { op: 'noop', reason: `memory ${id} not found` };
+      if (head.retired_at !== null) {
+        return writer.write({ ...raw, kind: raw.kind ?? head.kind }, o);
+      }
       // An explicit update names its target: only an identical text is a no-op restatement.
       if (normText(head.text) === normText(d.text) && (d.kind === undefined || d.kind === head.kind)) {
-        const memory = repo.reinforceMemory(head.id, {
-          sourceNodeIds: d.source_node_ids ?? [],
-          tags: d.tags ?? [],
-          ...(d.confidence !== undefined ? { confidence: d.confidence } : {}),
-        });
-        return { op: 'reinforce', memory, previous: head };
+        return reinforceOrNoop(head, d);
       }
       let res: WriteResult;
       try {
         res = supersedeOrCandidate(head, d, o);
       } catch (err) {
-        if (err instanceof MemoryRetiredError) return writer.write(raw, o);
+        if (err instanceof MemoryRetiredError) return writer.write({ ...raw, kind: raw.kind ?? head.kind }, o);
         throw err;
       }
       if (res.memory) await indexer.embedOwners([{ type: 'memory', id: res.memory.id }]);

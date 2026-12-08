@@ -63,7 +63,10 @@ export class EnergyVad implements VadHandle {
 
   private consumeWindow(w: Float32Array, out: RawVadSegment[]): void {
     let acc = 0;
-    for (let i = 0; i < w.length; i++) acc += w[i]! * w[i]!;
+    for (let i = 0; i < w.length; i++) {
+      const v = w[i]!;
+      if (Number.isFinite(v)) acc += v * v;
+    }
     const speech = Math.sqrt(acc / w.length) >= this.p.rms;
     const rate = SPEECH_SAMPLE_RATE;
     if (this.openStart < 0) {
@@ -238,15 +241,18 @@ export class VadStream {
       this.pending.shift();
       // Never overlap the previous segment (a VAD splits long speech into contiguous segments).
       const from = Math.max(0, s.start - this.padSamples, this.releasedUntil);
-      const to = Math.max(from, end + this.padSamples);
+      const to = final
+        ? Math.min(this.history.length, Math.max(from, end + this.padSamples))
+        : Math.max(from, end + this.padSamples);
       const padded = this.history.slice(from, to);
       if (padded.start === from && padded.samples.length === to - from) {
-        out.push(padded);
+        if (padded.samples.length > 0) out.push(padded);
         this.releasedUntil = to;
       } else {
         // History no longer holds the whole padded range (very long segment): use the VAD's samples.
         const cut = Math.min(s.samples.length, Math.max(0, this.releasedUntil - s.start));
-        out.push({ start: s.start + cut, samples: s.samples.subarray(cut) });
+        const tail = s.samples.subarray(cut);
+        if (tail.length > 0) out.push({ start: s.start + cut, samples: tail });
         this.releasedUntil = Math.max(this.releasedUntil, end);
       }
     }

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { flushPromises } from '@opentruffle/kernel';
 import { type RunStatus, THREAD_IDS } from '@opentruffle/shared';
@@ -7,6 +7,7 @@ import { OggOpusEncoder } from '../src/audio/opus.js';
 import { encodeWav } from '../src/audio/wav.js';
 import {
   AudioDecodeError,
+  AudioTooLongError,
   createFakeSpeechEngine,
   createSpeech,
   createStreamDecoder,
@@ -20,6 +21,7 @@ import {
   SpeechUnavailableError,
   summaryPrompt,
   UnsupportedAudioError,
+  WorkerCrashedError,
 } from '../src/index.js';
 import { concat, FakeAgent, fixture, type Harness, harness, restarted, silence, slices, tone } from './helpers.js';
 
@@ -635,5 +637,152 @@ describe('meetings', () => {
   it('rejects a meeting state error with 409 semantics', () => {
     const e = new MeetingStateError('x', 'seq_gap');
     expect(e.status).toBe(409);
+  });
+
+  it('serializes concurrent handleSummaryJob calls per meeting without duplicating Main notes (HI-31)', async () => {
+    const c = setup();
+    const m = c.speech.meetings.create({ title: 'Race test', mode: 'online' });
+    await c.speech.meetings.appendAudio(m.id, 0, oggOf(MEETING_PCM), 'audio/ogg');
+    await c.speech.meetings.end(m.id);
+
+    // Slow waitRun so two concurrent handleSummaryJob calls would overlap without per-meeting serialization.
+    const origWait = c.agent.waitRun.bind(c.agent);
+    let waitCalls = 0;
+    c.agent.waitRun = async (runId) => {
+      waitCalls++;
+      await new Promise((r) => setTimeout(r, 30));
+      return origWait(runId);
+    };
+
+    const ac = new AbortController();
+    const [r1, r2] = await Promise.all([
+      c.speech.meetings.handleSummaryJob({ meeting_id: m.id }, { signal: ac.signal }),
+      c.speech.meetings.handleSummaryJob({ meeting_id: m.id }, { signal: ac.signal }),
+    ]);
+    expect(r1).toEqual({ summary: true, status: 'done' });
+    expect(r2).toEqual({ summary: true, status: 'done' });
+    expect(waitCalls).toBe(1);
+    expect(c.agent.nodesIn(THREAD_IDS.main).filter((n) => n.data?.meeting_id === m.id)).toHaveLength(1);
+  });
+
+  it('enforces maxOpenMeetings, maxMeetingChunks, maxMeetingBytes and cleans spilled recording temp files (HI-32, M33)', async () => {
+    const c = setup({
+      deps: {
+        meetings: {
+          maxOpenMeetings: 2,
+          maxMeetingChunks: 2,
+          maxMeetingBytes: 6000,
+        },
+      },
+    });
+    const m1 = c.speech.meetings.create({ mode: 'online' });
+    const m2 = c.speech.meetings.create({ mode: 'online' });
+    expect(() => c.speech.meetings.create({ mode: 'online' })).toThrow(MeetingStateError);
+
+    const wavSmall = encodeWav(tone(0.05, 440), 16000); // ~1644 bytes
+    await c.speech.meetings.appendAudio(m1.id, 0, wavSmall, 'audio/wav');
+    await c.speech.meetings.appendAudio(m1.id, 1, wavSmall, 'audio/wav');
+    await expect(c.speech.meetings.appendAudio(m1.id, 2, wavSmall, 'audio/wav')).rejects.toThrow(AudioTooLongError);
+
+    const wavLarge = encodeWav(tone(0.3, 440), 16000); // ~9644 bytes > 6000
+    await expect(c.speech.meetings.appendAudio(m2.id, 0, wavLarge, 'audio/wav')).rejects.toThrow(AudioTooLongError);
+
+    // End m1 and close: no leftover .tmp recording spill files remain.
+    await c.speech.meetings.end(m1.id);
+    const tmpDir = join(c.h.tmp, 'blobs', '.tmp');
+    if (existsSync(tmpDir)) expect(readdirSync(tmpDir)).toEqual([]);
+  });
+
+  it('attributes buffered seq+1 errors accurately and drains ready buffered chunks on seq<next_seq retries (HI-33)', async () => {
+    // 1. Corrupt seq=1 arrives out-of-order, then valid seq=0 arrives: seq=0 must succeed (not fail with seq=1's 400).
+    const c1 = setup();
+    const m1 = c1.speech.meetings.create({ mode: 'online' });
+    const wav0 = encodeWav(concat(silence(0.3), tone(1, 440), silence(0.6)), 16000);
+    await c1.speech.meetings.appendAudio(m1.id, 1, Buffer.from('not-a-valid-wav'), 'audio/wav');
+    const ack0 = await c1.speech.meetings.appendAudio(m1.id, 0, wav0, 'audio/wav');
+    expect(ack0.seq).toBe(0);
+    expect(ack0.partial?.segments.map((s) => s.text)).toEqual(['tone 440 hertz.']);
+
+    // 2. Valid seq=1 is buffered; seq=0 succeeds, then seq=1 hits transient 503 -> seq=0 STILL succeeds,
+    //    and a retry of seq=0 (seq < next_seq) drains the ready buffered seq=1 once recovered!
+    let failOnCall = 1;
+    const c2 = setup({
+      engine: {
+        failTranscribe: (idx) => (idx === failOnCall ? new SpeechUnavailableError('transient stt outage') : null),
+      },
+    });
+    const m2 = c2.speech.meetings.create({ mode: 'online' });
+    const chunk0 = encodeWav(concat(silence(0.3), tone(1, 440), silence(0.7)), 16000);
+    const chunk1 = encodeWav(concat(silence(0.3), tone(1, 880), silence(0.7)), 16000);
+    expect(await c2.speech.meetings.appendAudio(m2.id, 1, chunk1, 'audio/wav')).toEqual({ seq: 1 });
+    const res0 = await c2.speech.meetings.appendAudio(m2.id, 0, chunk0, 'audio/wav');
+    expect(res0.seq).toBe(0);
+    expect(res0.partial?.segments.map((s) => s.text)).toEqual(['tone 440 hertz.']);
+    // seq=1 is still pending at next_seq=1.
+    expect(texts(c2, m2.id)).toEqual(['tone 440 hertz.']);
+
+    // Recover STT and retry seq=0 (seq < next_seq): must drain buffered seq=1!
+    failOnCall = -1;
+    const retry0 = await c2.speech.meetings.appendAudio(m2.id, 0, chunk0, 'audio/wav');
+    expect(retry0.seq).toBe(0);
+    expect(retry0.partial?.segments.map((s) => s.text)).toEqual(['tone 880 hertz.']);
+    expect(texts(c2, m2.id)).toEqual(['tone 440 hertz.', 'tone 880 hertz.']);
+  });
+
+  it('rethrows WorkerCrashedError as retryable 503 preserving next_seq (M32)', async () => {
+    let crash = true;
+    const c = setup({
+      engine: { failTranscribe: () => (crash ? new WorkerCrashedError('worker segfaulted') : null) },
+    });
+    const m = c.speech.meetings.create({ mode: 'online' });
+    const wav = encodeWav(MEETING_PCM, 16000);
+    await expect(c.speech.meetings.appendAudio(m.id, 0, wav, 'audio/wav')).rejects.toMatchObject({ status: 503 });
+    const row = c.h.db.prepare('SELECT next_seq FROM meetings WHERE id = ?').get(m.id) as
+      | { next_seq: number }
+      | undefined;
+    expect(row?.next_seq).toBe(0);
+
+    crash = false;
+    await c.speech.meetings.appendAudio(m.id, 0, wav, 'audio/wav');
+    await c.speech.meetings.end(m.id);
+    expect(texts(c, m.id)).toEqual(['tone 440 hertz.', 'tone 660 hertz.', 'tone 880 hertz.']);
+  });
+
+  it('rejects appendAudio/end after close() and rejects unsafe integer seq (M34, L21)', async () => {
+    const c = setup();
+    const m = c.speech.meetings.create({ mode: 'online' });
+    const wav = encodeWav(tone(0.5, 440), 16000);
+    await expect(
+      c.speech.meetings.appendAudio(m.id, Number.MAX_SAFE_INTEGER + 1, wav, 'audio/wav'),
+    ).rejects.toMatchObject({ code: 'invalid_seq', status: 400 });
+    await c.speech.close();
+    await expect(c.speech.meetings.appendAudio(m.id, 0, wav, 'audio/wav')).rejects.toMatchObject({
+      code: 'unavailable',
+      status: 409,
+    });
+    await expect(c.speech.meetings.end(m.id)).rejects.toMatchObject({ code: 'unavailable', status: 409 });
+  });
+
+  it('replaces a missing notes run immediately on waitRun not_found instead of waiting 6 times (M38)', async () => {
+    const c = setup();
+    const m = c.speech.meetings.create({ title: 'Deleted run', mode: 'online' });
+    await c.speech.meetings.appendAudio(m.id, 0, oggOf(MEETING_PCM), 'audio/ogg');
+    await c.speech.meetings.end(m.id);
+
+    const origWait = c.agent.waitRun.bind(c.agent);
+    let calls = 0;
+    c.agent.waitRun = async (runId) => {
+      calls++;
+      if (calls === 1) {
+        const err = Object.assign(new Error(`run ${runId} not found`), { code: 'not_found' });
+        throw err;
+      }
+      return origWait(runId);
+    };
+
+    await c.h.jobs.drain();
+    // Run 1 threw not_found -> immediately replaced by run 2 (2 runs total, no 6-wait delay!).
+    expect(c.agent.runs.length).toBe(2);
+    expect(c.speech.meetings.get(m.id)?.summary).toBe('**Summary**: The launch moves to Friday.');
   });
 });

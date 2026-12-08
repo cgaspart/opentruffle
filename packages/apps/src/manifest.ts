@@ -87,6 +87,28 @@ export function parseManifest(input: string | unknown): LoadedManifest {
   return loaded;
 }
 
+/** Valid SHA-256 content digest (`sha256:<64 lowercase hex>`). */
+export const SHA256_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
+
+/** Valid OCI image reference: must start with `[a-z0-9]` (never a leading `-`). */
+export const OCI_REF_RE =
+  /^[a-z0-9][a-z0-9._-]*(?::\d+)?(?:\/[a-z0-9][a-z0-9._-]*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[a-f0-9]{64})?$/;
+
+/** Valid browser_login profile identifier. */
+export const BROWSER_PROFILE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+export function isValidOciRef(ref: string): boolean {
+  return ref.length > 0 && ref.length <= 512 && OCI_REF_RE.test(ref);
+}
+
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
 /** Checks the schema cannot express. */
 function validateSemantics({ manifest: m }: LoadedManifest): void {
   const issues: string[] = [];
@@ -95,6 +117,15 @@ function validateSemantics({ manifest: m }: LoadedManifest): void {
   }
   if (m.remote_mcp && (m.foreground || m.background)) {
     issues.push('remote_mcp apps cannot also declare foreground or background (nothing runs locally)');
+  }
+  if (m.foreground) {
+    const { port, path } = m.foreground.mcp;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      issues.push('foreground.mcp.port must be an integer between 1 and 65535');
+    }
+    if (!path.startsWith('/') || /\s/.test(path) || hasControlChar(path)) {
+      issues.push('foreground.mcp.path must start with "/" and contain no whitespace');
+    }
   }
   if (m.image && m.build) issues.push('declare either image or build, not both');
   if (m.build) {
@@ -112,7 +143,7 @@ function validateSemantics({ manifest: m }: LoadedManifest): void {
     }
   }
   if (m.image) {
-    if (!/^[\w.-]+(?::\d+)?(\/[\w.-]+)*(:[\w.-]+)?(@sha256:[a-f0-9]{64})?$/.test(m.image)) {
+    if (!isValidOciRef(m.image)) {
       issues.push(`image: "${m.image}" is not an OCI reference`);
     }
   }
@@ -134,6 +165,9 @@ function validateSemantics({ manifest: m }: LoadedManifest): void {
       issues.push(`install_steps[${i}]: files dest must be a relative path inside /data`);
     }
     if (s.type === 'oauth' && !s.pkce) issues.push(`install_steps[${i}]: PKCE cannot be disabled (OAuth 2.1)`);
+    if (s.type === 'browser_login' && !BROWSER_PROFILE_RE.test(s.profile)) {
+      issues.push(`install_steps[${i}]: browser_login profile must match ${BROWSER_PROFILE_RE}`);
+    }
   }
   if (issues.length) throw new ManifestError('invalid app manifest', issues);
 }

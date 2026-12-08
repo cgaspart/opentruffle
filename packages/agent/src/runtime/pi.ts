@@ -152,6 +152,25 @@ async function runWithPi(input: RuntimeRunInput): Promise<RuntimeOutcome> {
     };
     void (async () => {
       stream.push({ type: 'start', partial });
+      const runTag = (input.runId ?? `r${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28);
+      const stepCallIds = new Map<number, string>();
+      const finishedCallIds = new Set<string>();
+      const namespaceCallId = (index: number, finalize: boolean): string => {
+        let id = stepCallIds.get(index);
+        if (!id) {
+          id = `${runTag}_s${p.step}_i${index}`;
+          stepCallIds.set(index, id);
+        }
+        if (finalize) {
+          if (finishedCallIds.has(id)) {
+            let n = 1;
+            while (finishedCallIds.has(`${id}_${n}`)) n++;
+            id = `${id}_${n}`;
+          }
+          finishedCallIds.add(id);
+        }
+        return id;
+      };
       let text = -1;
       let thinking = -1;
       let finish: FinishReason | undefined;
@@ -161,9 +180,16 @@ async function runWithPi(input: RuntimeRunInput): Promise<RuntimeOutcome> {
       let ttftMs: number | undefined;
       const end: StepEnd = { step: p.step, finish: 'stop' };
       try {
-        for await (const chunk of input.chat.chat(p.request, { signal, slot: p.slot })) {
+        for await (const rawChunk of input.chat.chat(p.request, { signal, slot: p.slot })) {
           ttftMs ??= Math.round(performance.now() - started);
-          await input.onChunk(p.step, chunk as ChatChunk);
+          let chunk: ChatChunk = rawChunk as ChatChunk;
+          if (chunk.type === 'tool_call_delta') {
+            chunk = { ...chunk, id: namespaceCallId(chunk.index, false) };
+          } else if (chunk.type === 'tool_call') {
+            const id = namespaceCallId(chunk.index, true);
+            chunk = { ...chunk, call: { ...chunk.call, id } };
+          }
+          await input.onChunk(p.step, chunk);
           switch (chunk.type) {
             case 'thinking': {
               if (thinking < 0) {
@@ -293,6 +319,9 @@ async function runWithPi(input: RuntimeRunInput): Promise<RuntimeOutcome> {
           m.role === 'user' || m.role === 'assistant' || m.role === 'toolResult' || m.role === 'system',
       ),
     prepareRequest: async (_req, signal) => {
+      parkedIds.clear();
+      blockedIds.clear();
+      calls.clear();
       prepared = await input.prepareStep(signal ?? input.signal);
       steps++;
       return undefined;
@@ -327,9 +356,14 @@ async function runWithPi(input: RuntimeRunInput): Promise<RuntimeOutcome> {
       }
       return undefined;
     },
-    getSteeringMessages: async () => ((await input.pollSteering()) ? [marker('(steering input)')] : []),
-    getFollowUpMessages: async () =>
-      !parked && !maxedOut && (await input.pollFollowUp()) ? [marker('(follow-up input)')] : [],
+    getSteeringMessages: async () => {
+      if (steps >= input.maxSteps) return [];
+      return (await input.pollSteering()) ? [marker('(steering input)')] : [];
+    },
+    getFollowUpMessages: async () => {
+      if (parked || maxedOut || steps >= input.maxSteps) return [];
+      return (await input.pollFollowUp()) ? [marker('(follow-up input)')] : [];
+    },
   };
 
   try {

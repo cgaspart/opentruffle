@@ -92,13 +92,14 @@ For `files` steps, the PWA sends each answer as `{"<id>": [{"name": "cert.pem", 
 
   | Setting | Value |
   |---|---|
-  | Network | `ot-apps` |
+  | Network | `ot-apps` (or `--network none` for offline background-only apps); `--add-host=host.containers.internal:127.0.0.1` |
   | Root filesystem | read-only, `/tmp` as tmpfs |
   | Memory | 512 MiB |
   | Processes | 256 |
   | Capabilities | none (`--cap-drop all`, `no-new-privileges`) |
-  | User namespace | `--userns keep-id` |
+  | User namespace | `--userns keep-id --user <uid>:<gid>` |
   | Data | `/data` volume |
+  | Core context socket | `/run/opentruffle/context.sock` (dedicated Unix socket serving `POST /api/apps/context` only) |
 
   Images larger than 200 MiB are refused. Secret values reach the container as `-e NAME` flags, with the values taken from the podman client's environment, so they never appear in `ps` or on disk.
 
@@ -115,7 +116,7 @@ For `files` steps, the PWA sends each answer as `{"<id>": [{"name": "cert.pem", 
 | `OT_APP_ID` | the bundle id |
 | `OT_CONNECTION_ID`, `OT_CONNECTION_LABEL` | which account this process serves |
 | `OT_DATA_DIR` | persistent data: `/data` in containers. Keep per-connection files under `connections/<id>/` |
-| `OT_CORE_URL` | base URL of opentruffle (`http://host.containers.internal:<port>` from containers) |
+| `OT_CORE_URL` | base URL of opentruffle (`unix:///run/opentruffle/context.sock` in containers, `http://127.0.0.1:<port>` for local processes) |
 | `OT_APP_TOKEN` | this connection's app token (`ot_app_…`) |
 | `OT_MCP_HOST`, `OT_MCP_PORT`, `OT_MCP_PATH` | where the foreground server must listen |
 | `OT_MCP_URL` | the app's own foreground server (set for background cycles, so a cycle can call its tools) |

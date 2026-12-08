@@ -1,5 +1,18 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  constants as fsConstants,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { type Logger, PATHS, type Vault } from '@opentruffle/shared';
 import { AgeError, ageDecrypt, ageEncrypt, decodeIdentity, x25519Public } from './age.js';
@@ -68,9 +81,12 @@ export function systemdCredsKeySource(o: SystemdCredsOptions = {}): VaultKeySour
         if (existsSync(file)) return parseKeyMaterial(readFileSync(file));
       }
       if (!existsSync(credFile)) return null;
-      const r = await exec('systemd-creds', ['decrypt', `--name=${name}`, credFile, '-'], { timeoutMs: 30_000 });
+      const r = await exec('systemd-creds', ['decrypt', `--name=${name}`, credFile, '-'], {
+        timeoutMs: 30_000,
+        binaryStdout: true,
+      });
       if (r.code !== 0) throw new VaultError(`systemd-creds decrypt failed (${r.code}): ${r.stderr.trim()}`);
-      return parseKeyMaterial(Buffer.from(r.stdout, 'utf8'));
+      return parseKeyMaterial(r.stdoutBuffer ?? Buffer.from(r.stdout, 'utf8'));
     },
     ...(o.allowCreate
       ? {
@@ -144,13 +160,36 @@ export function createFileVault(o: FileVaultOptions): FileVault {
   let key: Buffer | null = null;
   let doc: VaultDoc | null = null;
   let unsealing: Promise<void> | null = null;
+  let sealGeneration = 0;
   // Serialises writes so concurrent puts never lose each other's records.
   let queue: Promise<unknown> = Promise.resolve();
 
+  const nullRecords = (src?: Record<string, Record<string, unknown>>): Record<string, Record<string, unknown>> => {
+    const out = Object.create(null) as Record<string, Record<string, unknown>>;
+    if (src) {
+      for (const [k, v] of Object.entries(src)) out[k] = v;
+    }
+    return out;
+  };
+
   const persist = (d: VaultDoc, k: Buffer) => {
     mkdirSync(dirname(o.path), { recursive: true, mode: 0o700 });
-    const tmp = `${o.path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    writeFileSync(tmp, ageEncrypt(Buffer.from(JSON.stringify(d)), [x25519Public(k)]), { mode: 0o600 });
+    const tmp = `${o.path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    const encrypted = ageEncrypt(Buffer.from(JSON.stringify(d)), [x25519Public(k)]);
+    const fd = openSync(
+      tmp,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      writeSync(fd, encrypted);
+      fsyncSync(fd);
+    } catch (err) {
+      closeSync(fd);
+      rmSync(tmp, { force: true });
+      throw err;
+    }
+    closeSync(fd);
     try {
       renameSync(tmp, o.path);
     } catch (err) {
@@ -160,7 +199,7 @@ export function createFileVault(o: FileVaultOptions): FileVault {
     chmodSync(o.path, 0o600);
   };
 
-  const doUnseal = async () => {
+  const doUnseal = async (gen: number) => {
     let k: Buffer | null = null;
     let from: VaultKeySource | undefined;
     for (const src of o.keys) {
@@ -169,6 +208,10 @@ export function createFileVault(o: FileVaultOptions): FileVault {
         from = src;
         break;
       }
+    }
+    if (gen !== sealGeneration) {
+      k?.fill(0);
+      throw new VaultError('vault was sealed while unsealing');
     }
     const exists = existsSync(o.path);
     if (!k) {
@@ -183,40 +226,64 @@ export function createFileVault(o: FileVaultOptions): FileVault {
       k = await creator.create();
       from = creator;
       o.log?.info('vault key created', { source: creator.name });
+      if (gen !== sealGeneration) {
+        k.fill(0);
+        throw new VaultError('vault was sealed while unsealing');
+      }
     }
+    let loaded: VaultDoc;
     if (exists) {
       let parsed: unknown;
       try {
         parsed = JSON.parse(ageDecrypt(readFileSync(o.path), k).toString('utf8'));
       } catch (err) {
+        k.fill(0);
         if (err instanceof AgeError)
           throw new VaultError(`cannot open the vault with the ${from?.name} key: ${err.message}`);
         throw new VaultError(`vault contents are corrupt: ${(err as Error).message}`);
       }
       const d = parsed as Partial<VaultDoc>;
-      if (d?.version !== 1 || !d.records || typeof d.records !== 'object') throw new VaultError('unknown vault format');
-      doc = { version: 1, records: d.records };
+      if (d?.version !== 1 || !d.records || typeof d.records !== 'object' || Array.isArray(d.records)) {
+        k.fill(0);
+        throw new VaultError('unknown vault format');
+      }
+      loaded = { version: 1, records: nullRecords(d.records) };
     } else {
-      doc = { version: 1, records: {} };
-      persist(doc, k);
+      loaded = { version: 1, records: nullRecords() };
+      persist(loaded, k);
     }
+    if (gen !== sealGeneration) {
+      k.fill(0);
+      throw new VaultError('vault was sealed while unsealing');
+    }
+    doc = loaded;
     key = k;
   };
 
   const unseal = async () => {
     if (key && doc) return;
-    unsealing ??= doUnseal().finally(() => {
-      unsealing = null;
-    });
+    if (!unsealing) {
+      const gen = sealGeneration;
+      const p = doUnseal(gen).finally(() => {
+        if (unsealing === p) unsealing = null;
+      });
+      unsealing = p;
+    }
     await unsealing;
   };
 
-  const write = <T>(fn: (d: VaultDoc) => T): Promise<T> => {
+  const write = <T>(fn: (d: VaultDoc) => T, targetKey?: Buffer): Promise<T> => {
     const run = queue.then(async () => {
       await unseal();
-      const next: VaultDoc = { version: 1, records: { ...doc!.records } };
+      const next: VaultDoc = { version: 1, records: nullRecords(doc!.records) };
       const out = fn(next);
-      persist(next, key!);
+      const writeKey = targetKey ?? key!;
+      persist(next, writeKey);
+      if (targetKey) {
+        const oldKey = key;
+        key = targetKey;
+        oldKey?.fill(0);
+      }
       doc = next;
       return out;
     });
@@ -235,6 +302,8 @@ export function createFileVault(o: FileVaultOptions): FileVault {
     },
     unseal,
     seal() {
+      sealGeneration++;
+      unsealing = null;
       key?.fill(0);
       key = null;
       doc = null;
@@ -243,7 +312,7 @@ export function createFileVault(o: FileVaultOptions): FileVault {
       checkRef(ref);
       await queue;
       await unseal();
-      const v = doc!.records[ref];
+      const v = Object.hasOwn(doc!.records, ref) ? doc!.records[ref] : undefined;
       return v ? structuredClone(v) : null;
     },
     put(ref, value) {
@@ -269,11 +338,7 @@ export function createFileVault(o: FileVaultOptions): FileVault {
     },
     rekey(newKey) {
       const k = parseKeyMaterial(newKey);
-      return write((d) => {
-        // persist() after this callback uses `key`, so swap it first.
-        key = k;
-        return d;
-      }).then(() => undefined);
+      return write((d) => d, k).then(() => undefined);
     },
   };
 }

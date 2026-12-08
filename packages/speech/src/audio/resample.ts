@@ -6,6 +6,7 @@
 
 const HALF_TAPS = 16;
 const PHASES = 512;
+const MAX_KERNELS = 32;
 
 interface Kernel {
   /** PHASES+1 rows of 2*HALF_TAPS taps, each row normalised to unit DC gain. */
@@ -14,10 +15,20 @@ interface Kernel {
 
 const kernels = new Map<string, Kernel>();
 
+/** Number of cached resampling kernels (exposed for tests/diagnostics). */
+export function resamplerCacheSize(): number {
+  return kernels.size;
+}
+
 function kernelFor(from: number, to: number): Kernel {
   const key = `${from}:${to}`;
   const hit = kernels.get(key);
-  if (hit) return hit;
+  if (hit) {
+    // Refresh LRU order.
+    kernels.delete(key);
+    kernels.set(key, hit);
+    return hit;
+  }
   // Low-pass at the lower Nyquist, with a little margin for the transition band.
   const fc = Math.min(1, to / from) * 0.94;
   const width = 2 * HALF_TAPS;
@@ -38,6 +49,10 @@ function kernelFor(from: number, to: number): Kernel {
     if (sum !== 0) for (let k = 0; k < width; k++) table[p * width + k]! /= sum;
   }
   const kernel = { table };
+  if (kernels.size >= MAX_KERNELS) {
+    const oldest = kernels.keys().next().value;
+    if (oldest !== undefined) kernels.delete(oldest);
+  }
   kernels.set(key, kernel);
   return kernel;
 }
@@ -57,7 +72,9 @@ export class StreamResampler {
     readonly from: number,
     readonly to: number,
   ) {
-    if (!(from > 0 && to > 0)) throw new RangeError(`invalid sample rates ${from} → ${to}`);
+    if (!(Number.isFinite(from) && Number.isFinite(to) && from > 0 && to > 0)) {
+      throw new RangeError(`invalid sample rates ${from} → ${to}`);
+    }
     this.step = from / to;
     this.kernel = from === to ? null : kernelFor(from, to);
     // Left history: HALF_TAPS-1 zeros so the first outputs have full support.
@@ -92,13 +109,26 @@ export class StreamResampler {
     const width = 2 * HALF_TAPS;
     const table = this.kernel!.table;
     const bufEnd = this.bufStart + this.buf.length;
-    const out: number[] = [];
-    for (;;) {
+    let endIdx = this.outIndex;
+    if (final) {
+      if (this.inTotal > 0) {
+        endIdx = Math.max(this.outIndex, Math.ceil(this.inTotal / this.step));
+        while (endIdx > this.outIndex && (endIdx - 1) * this.step >= this.inTotal) endIdx--;
+        while (endIdx * this.step < this.inTotal) endIdx++;
+      }
+    } else {
+      const limit = bufEnd - HALF_TAPS;
+      if (limit > 0) {
+        endIdx = Math.max(this.outIndex, Math.ceil(limit / this.step));
+        while (endIdx > this.outIndex && Math.floor((endIdx - 1) * this.step) + HALF_TAPS > bufEnd - 1) endIdx--;
+        while (Math.floor(endIdx * this.step) + HALF_TAPS <= bufEnd - 1) endIdx++;
+      }
+    }
+    const count = Math.max(0, endIdx - this.outIndex);
+    const out = new Float32Array(count);
+    for (let j = 0; j < count; j++) {
       const t = this.outIndex * this.step;
       const base = Math.floor(t);
-      // Streaming: emit only outputs whose rightmost tap is buffered. Flush: the zero padding covers
-      // every tap, so emit up to the end of the real input.
-      if (final ? t >= this.inTotal : base + HALF_TAPS > bufEnd - 1) break;
       const frac = t - base;
       const phase = Math.round(frac * PHASES);
       const row = phase * width;
@@ -108,7 +138,7 @@ export class StreamResampler {
         const i = first + k;
         if (i >= 0 && i < this.buf.length) acc += this.buf[i]! * table[row + k]!;
       }
-      out.push(acc);
+      out[j] = acc;
       this.outIndex++;
     }
     // Drop input no future output needs.
@@ -126,7 +156,7 @@ export class StreamResampler {
       this.outIndex = 0;
       this.inTotal = 0;
     }
-    return Float32Array.from(out);
+    return out;
   }
 }
 

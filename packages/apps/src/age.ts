@@ -178,7 +178,12 @@ export function ageEncrypt(plaintext: Buffer, recipients: Buffer[]): Buffer {
   const stanzas = recipients.map((pub) => {
     const eph = randomBytes(32);
     const ephShare = x25519Public(eph);
-    const shared = diffieHellman({ privateKey: privateKeyObject(eph), publicKey: publicKeyObject(pub) });
+    let shared: Buffer;
+    try {
+      shared = diffieHellman({ privateKey: privateKeyObject(eph), publicKey: publicKeyObject(pub) });
+    } catch {
+      throw new AgeError('invalid or low-order recipient key');
+    }
     if (shared.every((b) => b === 0)) throw new AgeError('low-order recipient key');
     const wrapKey = hkdf(shared, Buffer.concat([ephShare, pub]), X25519_INFO);
     return `-> X25519 ${b64(ephShare)}\n${wrapBody(aead(wrapKey, Buffer.alloc(12), fileKey))}`;
@@ -229,7 +234,7 @@ export function ageDecrypt(file: Buffer, secret: Buffer): Buffer {
     }
     stanzas.push({ type: type!, args, body: unb64(bodyParts.join('')) });
   }
-  const headerNoMac = file.subarray(0, off - macLine.length - 1 + 3).toString('latin1');
+  const headerNoMac = file.subarray(0, off - macLine.length - 1 + 3);
   const mac = unb64(macLine.slice(4));
 
   const pub = x25519Public(secret);
@@ -239,7 +244,13 @@ export function ageDecrypt(file: Buffer, secret: Buffer): Buffer {
     if (s.args.length !== 1 || s.body.length !== 32) throw new AgeError('malformed X25519 stanza');
     const ephShare = unb64(s.args[0]!);
     if (ephShare.length !== 32) throw new AgeError('malformed X25519 stanza');
-    const shared = diffieHellman({ privateKey: privateKeyObject(secret), publicKey: publicKeyObject(ephShare) });
+    let shared: Buffer;
+    try {
+      shared = diffieHellman({ privateKey: privateKeyObject(secret), publicKey: publicKeyObject(ephShare) });
+    } catch {
+      throw new AgeError('invalid or low-order X25519 share');
+    }
+    if (shared.every((b) => b === 0)) throw new AgeError('low-order X25519 share');
     const wrapKey = hkdf(shared, Buffer.concat([ephShare, pub]), X25519_INFO);
     try {
       fileKey = unaead(wrapKey, Buffer.alloc(12), s.body);

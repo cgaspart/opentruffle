@@ -1,4 +1,4 @@
-import { AGENT_LIMITS, type RecallPack, type RetrievedItem } from '@opentruffle/shared';
+import { AGENT_LIMITS, type ChunkOwnerType, type RecallPack, type RetrievedItem } from '@opentruffle/shared';
 import type { MemoryContext } from './context.js';
 import type { Retrieval } from './retrieve.js';
 import { estimateTokens, isoDay, truncate } from './util.js';
@@ -9,7 +9,9 @@ import { estimateTokens, isoDay, truncate } from './util.js';
  * thread's active context (after its last compaction summary) are excluded.
  */
 
-const MEMORY_TYPES = new Set(['memory', 'profile', 'entity']);
+const MEMORY_OWNER_TYPES: ChunkOwnerType[] = ['memory', 'profile', 'entity'];
+const HISTORY_OWNER_TYPES: ChunkOwnerType[] = ['node', 'context_item', 'attachment', 'caption', 'document'];
+const MEMORY_TYPES = new Set<string>(MEMORY_OWNER_TYPES);
 const ANCHOR: Record<string, string> = {
   memory: 'm',
   profile: 'p',
@@ -44,7 +46,16 @@ export function activeContextStart(ctx: Pick<MemoryContext, 'db'>, threadId: num
       "SELECT MAX(covers_to) AS m FROM nodes WHERE thread_id = ? AND kind = 'summary' AND covers_to IS NOT NULL",
     )
     .get(threadId);
-  return row?.m ?? 0;
+  let resetNodeId = 0;
+  try {
+    const reset = ctx.db
+      .prepare<{ r: number | null }>('SELECT reset_node_id AS r FROM agent_thread_state WHERE thread_id = ?')
+      .get(threadId);
+    resetNodeId = reset?.r ?? 0;
+  } catch {
+    // agent_thread_state is added by 0100_agent.sql; ignore when memory runs standalone.
+  }
+  return Math.max(row?.m ?? 0, resetNodeId);
 }
 
 export function renderRecall(memories: RetrievedItem[], history: RetrievedItem[]): string {
@@ -63,13 +74,21 @@ export async function recallFor(
 ): Promise<RecallPack> {
   const empty: RecallPack = { memories: [], history: [], tokens: 0, text: '', memory_ids: [] };
   if (!query.trim() || budgetTokens <= 0) return empty;
-  const { items } = await retrieval.searchDetailed(
+  // Run separate typed searches so memories and history snippets cannot starve each other
+  // (query embedding is cached in retrieval's queryCache, so the second leg reuses it).
+  const exclude = { threadId, afterNodeId: activeContextStart(ctx, threadId) };
+  const memRes = await retrieval.searchDetailed(
     query,
-    { limit: (AGENT_LIMITS.recallMemories + AGENT_LIMITS.recallHistory) * 2 },
-    { exclude: { threadId, afterNodeId: activeContextStart(ctx, threadId) } },
+    { types: MEMORY_OWNER_TYPES, limit: AGENT_LIMITS.recallMemories },
+    { exclude },
   );
-  const memCands = items.filter((i) => MEMORY_TYPES.has(i.owner.type)).slice(0, AGENT_LIMITS.recallMemories);
-  const histCands = items.filter((i) => !MEMORY_TYPES.has(i.owner.type)).slice(0, AGENT_LIMITS.recallHistory);
+  const histRes = await retrieval.searchDetailed(
+    query,
+    { types: HISTORY_OWNER_TYPES, limit: AGENT_LIMITS.recallHistory },
+    { exclude },
+  );
+  const memCands = memRes.items.slice(0, AGENT_LIMITS.recallMemories);
+  const histCands = histRes.items.slice(0, AGENT_LIMITS.recallHistory);
 
   // Greedy pack, best score first across both groups, within the budget (headers included).
   const headerCost = estimateTokens('Recalled memories:\nRelated history:\n');

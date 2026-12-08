@@ -9,19 +9,43 @@ export class LlmOutputError extends Error {
   override name = 'LlmOutputError';
 }
 
-/** Extract a JSON value from a completion (tolerates code fences and leading prose). */
+/** Extract a JSON value from a completion (strips `<think>`, tolerates code fences and prose). */
 export function extractJson(text: string): unknown {
-  const t = text.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(t);
-  const body = fenced ? fenced[1]!.trim() : t;
+  const t = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  // Try raw JSON first so valid JSON containing Markdown fences inside string values is never mangled.
   try {
-    return JSON.parse(body);
+    return JSON.parse(t);
   } catch {
-    const start = body.search(/[[{]/);
-    const end = Math.max(body.lastIndexOf('}'), body.lastIndexOf(']'));
-    if (start >= 0 && end > start) return JSON.parse(body.slice(start, end + 1));
-    throw new LlmOutputError('completion is not JSON');
+    // Fall through to fence/brace extraction.
   }
+  const outerFence = /^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i.exec(t);
+  const body = outerFence ? outerFence[1]!.trim() : t;
+  if (outerFence) {
+    try {
+      return JSON.parse(body);
+    } catch {
+      // Fall through to brace extraction.
+    }
+  } else {
+    const innerFence = /```(?:json)?\s*\n?([\s\S]*?)\n?```/i.exec(t);
+    if (innerFence) {
+      try {
+        return JSON.parse(innerFence[1]!.trim());
+      } catch {
+        // Fall through to brace extraction.
+      }
+    }
+  }
+  const start = body.search(/[[{]/);
+  const end = Math.max(body.lastIndexOf('}'), body.lastIndexOf(']'));
+  if (start >= 0 && end > start) {
+    try {
+      return JSON.parse(body.slice(start, end + 1));
+    } catch (err) {
+      throw new LlmOutputError(`completion is not valid JSON: ${(err as Error).message}`);
+    }
+  }
+  throw new LlmOutputError('completion is not JSON');
 }
 
 /**

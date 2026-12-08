@@ -19,8 +19,8 @@ export interface AppWorkload {
   env: Record<string, string>;
   /** Host directory exposed to the app as /data (container) or `OT_DATA_DIR` (process). */
   dataDir: string;
-  /** Allowed egress hosts from the manifest (advisory where the runner cannot enforce it). */
-  egress?: string[];
+  /** Allowed egress hosts from the manifest, or `'none'` to disable container networking (`--network none`). */
+  egress?: string[] | 'none';
 }
 
 export interface ForegroundSpec extends AppWorkload {
@@ -31,8 +31,10 @@ export interface ForegroundSpec extends AppWorkload {
 }
 
 export interface ForegroundHandle {
-  /** Streamable HTTP endpoint of the app's MCP server. */
+  /** Streamable HTTP endpoint of the app's MCP server (host-reachable). */
   readonly url: string;
+  /** Container-network endpoint for peer containers on `ot-apps` (PodmanRunner only). */
+  readonly internalUrl?: string;
   readonly alive: boolean;
   stop(): Promise<void>;
   /** Called once when the server exits on its own (crash, OOM). */
@@ -40,7 +42,7 @@ export interface ForegroundHandle {
 }
 
 export interface RunOptions {
-  onStdoutLine(line: string): void;
+  onStdoutLine(line: string): void | Promise<void>;
   onStderrLine?(line: string): void;
   signal?: AbortSignal;
   timeoutMs?: number;

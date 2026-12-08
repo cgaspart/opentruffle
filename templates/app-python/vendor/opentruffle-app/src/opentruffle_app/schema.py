@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import inspect
+import math
+import re
 import types
 import typing
 from collections.abc import Callable
@@ -114,7 +116,7 @@ def _type_ok(value: Any, t: str) -> bool:
         case "integer":
             return isinstance(value, int) and not isinstance(value, bool)
         case "number":
-            return isinstance(value, (int, float)) and not isinstance(value, bool)
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
         case "boolean":
             return isinstance(value, bool)
         case "array":
@@ -124,6 +126,17 @@ def _type_ok(value: Any, t: str) -> bool:
         case "null":
             return value is None
     return True
+
+
+def _json_equal(a: Any, b: Any) -> bool:
+    """JSON Schema equality: `bool` and `int` (`True` vs `1`) are distinct types."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return bool(a == b)
 
 
 def validate(value: Any, schema: JsonSchema, path: str = "") -> list[str]:
@@ -138,8 +151,24 @@ def validate(value: Any, schema: JsonSchema, path: str = "") -> list[str]:
     types_ = t if isinstance(t, list) else [t] if t else []
     if types_ and not any(_type_ok(value, x) for x in types_):
         return [f"{where}: expected {' or '.join(types_)}"]
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(_json_equal(value, allowed) for allowed in schema["enum"]):
         errors.append(f"{where}: must be one of {schema['enum']}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            errors.append(f"{where}: must be >= {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            errors.append(f"{where}: must be <= {schema['maximum']}")
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            errors.append(f"{where}: must be > {schema['exclusiveMinimum']}")
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+            errors.append(f"{where}: must be < {schema['exclusiveMaximum']}")
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            errors.append(f"{where}: length must be >= {schema['minLength']}")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{where}: length must be <= {schema['maxLength']}")
+        if "pattern" in schema and re.search(schema["pattern"], value) is None:
+            errors.append(f"{where}: does not match pattern {schema['pattern']!r}")
     if isinstance(value, dict):
         props = schema.get("properties", {})
         for name in schema.get("required", []):
@@ -155,10 +184,19 @@ def validate(value: Any, schema: JsonSchema, path: str = "") -> list[str]:
             elif isinstance(extra, dict):
                 errors.extend(validate(v, extra, sub))
     if isinstance(value, list):
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            errors.append(f"{where}: must have at least {schema['minItems']} items")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(f"{where}: must have at most {schema['maxItems']} items")
+        if schema.get("uniqueItems") is True:
+            for i in range(len(value)):
+                if any(_json_equal(value[i], value[j]) for j in range(i)):
+                    errors.append(f"{where}: items must be unique")
+                    break
         if "prefixItems" in schema:
             for i, (item, s) in enumerate(zip(value, schema["prefixItems"], strict=False)):
                 errors.extend(validate(item, s, f"{where}[{i}]"))
-            if len(value) != len(schema["prefixItems"]):
+            if "minItems" not in schema and "maxItems" not in schema and len(value) != len(schema["prefixItems"]):
                 errors.append(f"{where}: expected {len(schema['prefixItems'])} items")
         elif "items" in schema:
             for i, item in enumerate(value):

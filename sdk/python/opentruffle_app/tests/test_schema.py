@@ -64,3 +64,36 @@ def test_validate():
     assert validate({"name": "x", "mode": "c"}, s) == ["mode: must be one of ['a', 'b']"]
     assert validate({"name": "x", "nums": [1, "2"]}, s) == ["nums: does not match any allowed type"]
     assert validate({"name": "x", "zzz": 1}, s) == ["zzz: unexpected property"]
+
+
+def test_validate_constraints_and_strict_enum():
+    # Numeric bounds
+    num_s = {"type": "number", "minimum": 0, "maximum": 10}
+    assert validate(0, num_s) == []
+    assert validate(10, num_s) == []
+    assert validate(-1, num_s) == ["arguments: must be >= 0"]
+    assert validate(11, num_s) == ["arguments: must be <= 10"]
+    assert validate(float("nan"), num_s) == ["arguments: expected number"]
+    exc_s = {"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 5}
+    assert validate(0, exc_s) == ["arguments: must be > 0"]
+    assert validate(5, exc_s) == ["arguments: must be < 5"]
+
+    # String constraints
+    str_s = {"type": "string", "minLength": 2, "maxLength": 5, "pattern": "^[a-z]+$"}
+    assert validate("abc", str_s) == []
+    assert validate("a", str_s) == ["arguments: length must be >= 2"]
+    assert validate("abcdef", str_s) == ["arguments: length must be <= 5"]
+    assert validate("AB1", str_s) == ["arguments: does not match pattern '^[a-z]+$'"]
+
+    # Array constraints & strict bool vs int uniqueness
+    arr_s = {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True}
+    assert validate([], arr_s) == ["arguments: must have at least 1 items"]
+    assert validate([1, 2, 3, 4], arr_s) == ["arguments: must have at most 3 items"]
+    assert validate([1, 1], arr_s) == ["arguments: items must be unique"]
+    assert validate([True, 1], arr_s) == []
+
+    # Type-strict enum: True must NOT match 1, False must NOT match 0.
+    enum_s = {"enum": [0, 1]}
+    assert validate(1, enum_s) == []
+    assert validate(True, enum_s) == ["arguments: must be one of [0, 1]"]
+    assert validate(False, enum_s) == ["arguments: must be one of [0, 1]"]

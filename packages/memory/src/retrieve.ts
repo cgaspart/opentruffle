@@ -18,6 +18,7 @@ import type { Indexer } from './indexer.js';
 import { isRetracted, type MemoryRow, type ProfileRow } from './repo.js';
 import { rerankScores } from './rerank.js';
 import { parseTemporal } from './temporal.js';
+import { nodeTrust } from './trust.js';
 import {
   blobVec,
   cosine,
@@ -38,6 +39,27 @@ const OVERSAMPLE = 4;
 export const DEFAULT_LIMIT = 20;
 /** Weight of the reranker's relevance vs the fused rank in the blended score. */
 const RERANK_WEIGHT = 0.7;
+/** Max rows scanned during filtered cosine fallback when global KNN is starved by other owner types. */
+const MAX_FILTERED_VEC_SCAN = 10_000;
+
+const notRetractedSql = (alias: string) =>
+  `(${alias}.retired_at IS NULL OR (${alias}.valid_to IS NOT NULL AND (${alias}.retire_reason IS NULL OR ${alias}.retire_reason NOT IN ('corrected', 'deleted', 'incorrect'))))`;
+
+function interleave<T>(groups: T[][]): T[] {
+  const nonEmpty = groups.filter((g) => g.length > 0);
+  const out: T[] = [];
+  for (let i = 0; ; i++) {
+    let added = false;
+    for (const g of nonEmpty) {
+      if (i < g.length) {
+        out.push(g[i]!);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
+  return out;
+}
 
 export type LegName = 'lexical' | 'semantic' | 'graph' | 'temporal';
 
@@ -217,6 +239,52 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
     }
   }
 
+  function filteredSemanticLeg(vec: Float32Array, types: readonly string[], n: number): ChunkHit[] {
+    const t = typeSql(types);
+    try {
+      return db
+        .prepare<ChunkHit>(
+          `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at
+           FROM (
+             SELECT id, owner_type, owner_id, text, occurred_at
+             FROM chunks c
+             WHERE c.embedded = 1${t.sql}
+             ORDER BY c.occurred_at DESC, c.id DESC
+             LIMIT ?
+           ) c
+           JOIN chunks_vec cv ON cv.rowid = c.id
+           ORDER BY vec_distance_cosine(cv.embedding, ?) ASC
+           LIMIT ?`,
+        )
+        .all(...t.args, MAX_FILTERED_VEC_SCAN, vecBlob(vec), n);
+    } catch {
+      const rows = db
+        .prepare<ChunkHit & { embedding: Buffer }>(
+          `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at, cv.embedding
+           FROM (
+             SELECT id, owner_type, owner_id, text, occurred_at
+             FROM chunks c
+             WHERE c.embedded = 1${t.sql}
+             ORDER BY c.occurred_at DESC, c.id DESC
+             LIMIT ?
+           ) c
+           JOIN chunks_vec cv ON cv.rowid = c.id`,
+        )
+        .all(...t.args, MAX_FILTERED_VEC_SCAN);
+      return rows
+        .map((r) => ({ r, sim: cosine(vec, blobVec(r.embedding)) }))
+        .sort((a, b) => b.sim - a.sim)
+        .slice(0, n)
+        .map(({ r }) => ({
+          id: r.id,
+          owner_type: r.owner_type,
+          owner_id: r.owner_id,
+          text: r.text,
+          occurred_at: r.occurred_at,
+        }));
+    }
+  }
+
   function semanticLeg(vec: Float32Array, types: readonly string[] | undefined, n: number): ChunkHit[] {
     try {
       const knn = db
@@ -234,7 +302,13 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
         )
         .all(...ids, ...t.args);
       const byId = new Map(rows.map((r) => [r.id, r]));
-      return ids.map((id) => byId.get(id)).filter((x): x is ChunkHit => !!x);
+      const filtered = ids.map((id) => byId.get(id)).filter((x): x is ChunkHit => !!x);
+      // When global KNN saturated k and a narrow `types` filter yielded fewer hits than needed,
+      // high-volume document/node chunks may have starved the requested types: scan filtered types.
+      if (types?.length && knn.length >= n && filtered.length < n) {
+        return filteredSemanticLeg(vec, types, n);
+      }
+      return filtered;
     } catch (err) {
       ctx.log.warn('semantic leg failed', { err: String(err) });
       return [];
@@ -247,58 +321,85 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
     n: number,
   ): ChunkHit[] {
     const t = typeSql(types);
-    const out: ChunkHit[] = [];
+    const wantMemory = !types?.length || types.includes('memory');
+    const wantProfile = !types?.length || types.includes('profile');
+    const wantOther = !types?.length || types.some((x) => x !== 'memory' && x !== 'profile' && x !== 'entity');
     if (scope.asOf !== undefined) {
-      out.push(
-        ...db
-          .prepare<ChunkHit>(
-            `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
-             JOIN memories m ON c.owner_type = 'memory' AND m.id = c.owner_id
-             WHERE c.seq = 0 AND COALESCE(m.valid_from, m.created_at) <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)${t.sql}
-             ORDER BY COALESCE(m.valid_from, m.created_at) DESC LIMIT ?`,
-          )
-          .all(scope.asOf, scope.asOf, ...t.args, n),
-        ...db
-          .prepare<ChunkHit>(
-            `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
-             WHERE c.seq = 0 AND c.owner_type NOT IN ('memory', 'profile', 'entity') AND c.occurred_at <= ?${t.sql}
-             ORDER BY c.occurred_at DESC LIMIT ?`,
-          )
-          .all(scope.asOf, ...t.args, n),
-      );
-      return out;
+      const mems = wantMemory
+        ? db
+            .prepare<ChunkHit>(
+              `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
+               JOIN memories m ON c.owner_type = 'memory' AND m.id = c.owner_id
+               WHERE c.seq = 0 AND ${notRetractedSql('m')}
+                 AND COALESCE(m.valid_from, m.created_at) <= ?
+                 AND (m.valid_to IS NULL OR (m.valid_to > COALESCE(m.valid_from, m.created_at) AND m.valid_to > ?))
+               ORDER BY COALESCE(m.valid_from, m.created_at) DESC LIMIT ?`,
+            )
+            .all(scope.asOf, scope.asOf, n)
+        : [];
+      const profs = wantProfile
+        ? db
+            .prepare<ChunkHit>(
+              `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
+               JOIN profile_entries p ON c.owner_type = 'profile' AND p.id = c.owner_id
+               WHERE c.seq = 0 AND ${notRetractedSql('p')}
+                 AND COALESCE(p.valid_from, p.created_at) <= ?
+                 AND (p.valid_to IS NULL OR (p.valid_to > COALESCE(p.valid_from, p.created_at) AND p.valid_to > ?))
+               ORDER BY COALESCE(p.valid_from, p.created_at) DESC LIMIT ?`,
+            )
+            .all(scope.asOf, scope.asOf, n)
+        : [];
+      const others = wantOther
+        ? db
+            .prepare<ChunkHit>(
+              `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
+               WHERE c.seq = 0 AND c.owner_type NOT IN ('memory', 'profile', 'entity') AND c.occurred_at <= ?${t.sql}
+               ORDER BY c.occurred_at DESC LIMIT ?`,
+            )
+            .all(scope.asOf, ...t.args, n)
+        : [];
+      return interleave([mems, profs, others]);
     }
     if (scope.from === undefined && scope.to === undefined) return [];
     const from = scope.from ?? 0;
     const to = scope.to ?? Number.MAX_SAFE_INTEGER;
-    // Memories and profile entries whose validity started or ended inside the window: what changed then.
-    out.push(
-      ...db
-        .prepare<ChunkHit>(
-          `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
-           JOIN memories m ON c.owner_type = 'memory' AND m.id = c.owner_id
-           WHERE c.seq = 0 AND ((COALESCE(m.valid_from, m.created_at) BETWEEN ? AND ?) OR (m.valid_to BETWEEN ? AND ?))${t.sql}
-           ORDER BY COALESCE(m.valid_from, m.created_at) DESC LIMIT ?`,
-        )
-        .all(from, to, from, to, ...t.args, n),
-      ...db
-        .prepare<ChunkHit>(
-          `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
-           JOIN profile_entries p ON c.owner_type = 'profile' AND p.id = c.owner_id
-           WHERE c.seq = 0 AND ((COALESCE(p.valid_from, p.created_at) BETWEEN ? AND ?) OR (p.valid_to BETWEEN ? AND ?))${t.sql}
-           ORDER BY COALESCE(p.valid_from, p.created_at) DESC LIMIT ?`,
-        )
-        .all(from, to, from, to, ...t.args, n),
-      ...db
-        .prepare<ChunkHit>(
-          `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
-           WHERE c.seq = 0 AND c.owner_type NOT IN ('memory', 'profile', 'entity')
-             AND c.occurred_at BETWEEN ? AND ?${t.sql}
-           ORDER BY c.occurred_at DESC LIMIT ?`,
-        )
-        .all(from, to, ...t.args, n),
-    );
-    return out;
+    // Half-open non-empty interval overlap: [start, end) overlaps [from, to] iff
+    // start <= to AND (end IS NULL OR (end > start AND end > from)).
+    const mems = wantMemory
+      ? db
+          .prepare<ChunkHit>(
+            `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
+             JOIN memories m ON c.owner_type = 'memory' AND m.id = c.owner_id
+             WHERE c.seq = 0 AND ${notRetractedSql('m')}
+               AND COALESCE(m.valid_from, m.created_at) <= ?
+               AND (m.valid_to IS NULL OR (m.valid_to > COALESCE(m.valid_from, m.created_at) AND m.valid_to > ?))
+             ORDER BY COALESCE(m.valid_from, m.created_at) DESC LIMIT ?`,
+          )
+          .all(to, from, n)
+      : [];
+    const profs = wantProfile
+      ? db
+          .prepare<ChunkHit>(
+            `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
+             JOIN profile_entries p ON c.owner_type = 'profile' AND p.id = c.owner_id
+             WHERE c.seq = 0 AND ${notRetractedSql('p')}
+               AND COALESCE(p.valid_from, p.created_at) <= ?
+               AND (p.valid_to IS NULL OR (p.valid_to > COALESCE(p.valid_from, p.created_at) AND p.valid_to > ?))
+             ORDER BY COALESCE(p.valid_from, p.created_at) DESC LIMIT ?`,
+          )
+          .all(to, from, n)
+      : [];
+    const others = wantOther
+      ? db
+          .prepare<ChunkHit>(
+            `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
+             WHERE c.seq = 0 AND c.owner_type NOT IN ('memory', 'profile', 'entity')
+               AND c.occurred_at BETWEEN ? AND ?${t.sql}
+             ORDER BY c.occurred_at DESC LIMIT ?`,
+          )
+          .all(from, to, ...t.args, n)
+      : [];
+    return interleave([mems, profs, others]);
   }
 
   const firstChunk = db.prepare<ChunkHit>(
@@ -431,13 +532,13 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
     const end = r.valid_to;
     const active = r.retired_at === null && (end === null || end > s.now);
     if (s.asOf !== undefined) {
-      const ok = start <= s.asOf && (end === null || end > s.asOf);
+      const ok = start <= s.asOf && (end === null || (end > start && end > s.asOf));
       return { ok, historical: ok && !active };
     }
     if (s.from !== undefined || s.to !== undefined) {
       const from = s.from ?? 0;
       const to = s.to ?? Number.MAX_SAFE_INTEGER;
-      const overlaps = start <= to && (end === null || end >= from);
+      const overlaps = start <= to && (end === null || (end > start && end > from));
       if (!overlaps) return { ok: false, historical: false };
       if (active) return { ok: true, historical: false };
       return { ok: s.includeHistorical || to < s.now, historical: true };
@@ -529,6 +630,18 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
     return base;
   }
 
+  function candidateTrust(c: Candidate): MemoryTrust | undefined {
+    if (c.memory) return c.memory.trust;
+    if (c.profile) return c.profile.trust;
+    if (c.contextItem) return 'external';
+    if (c.node) {
+      return nodeTrust({ role: c.node.role, kind: c.node.kind, source_app: c.node.source_app }) === 'external'
+        ? 'external'
+        : undefined;
+    }
+    return undefined;
+  }
+
   function toItem(c: Candidate): RetrievedItem {
     const validFrom = c.memory
       ? (c.memory.valid_from ?? c.memory.created_at)
@@ -537,15 +650,15 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
         : undefined;
     const validTo = c.memory ? c.memory.valid_to : c.profile ? c.profile.valid_to : undefined;
     const text = c.historical ? `${c.text} ${validityMarker(validFrom, validTo)}` : c.text;
+    const trust = candidateTrust(c);
     return {
       owner: c.owner,
       chunk_id: c.chunkId,
       text,
       score: c.score,
       occurred_at: c.ts,
-      ...(c.memory ? { kind: c.memory.kind, trust: c.memory.trust } : {}),
-      ...(c.profile ? { trust: c.profile.trust } : {}),
-      ...(c.contextItem ? { trust: 'external' as const } : {}),
+      ...(c.memory ? { kind: c.memory.kind } : {}),
+      ...(trust ? { trust } : {}),
       ...(validFrom !== undefined ? { valid_from: validFrom, valid_to: validTo ?? null } : {}),
       citation: citationFor(c),
     };
@@ -670,7 +783,7 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
       const rrfSum = rrf(c.ranks.lexical) + rrf(c.ranks.semantic) + rrf(c.ranks.graph) + rrf(c.ranks.temporal);
       if (rrfSum === 0) continue;
       const kind = c.memory?.kind;
-      let prior = typeBoost(c.owner.type, kind) * trustBoost(c.memory?.trust ?? c.profile?.trust);
+      let prior = typeBoost(c.owner.type, kind) * trustBoost(candidateTrust(c));
       if (c.memory) prior *= 0.75 + 0.25 * Math.min(1, Math.max(0, c.memory.confidence));
       const raw = c.owner.type === 'node' || c.owner.type === 'context_item' || kind === 'episode';
       if (raw) prior *= recencyDecay(c.ts, ref);

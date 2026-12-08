@@ -1,5 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { inflateRawSync } from 'node:zlib';
 import {
   type AttachmentMeta,
   type Clock,
@@ -16,6 +18,21 @@ import { errorMessage, sha256 } from './util.js';
 export const MAX_EXTRACT_CHARS = 400_000;
 /** Max upload size accepted by POST /attachments. */
 export const MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+/** Max PDF pages extracted in a single pass. */
+export const MAX_PDF_PAGES = 200;
+/** Max single raster image bytes converted to a data: URL for vision. */
+export const MAX_IMAGE_DATA_URL_BYTES = 16 * 1024 * 1024;
+/** Max total bytes retained in the in-memory image data-URL cache. */
+export const MAX_DATA_URL_CACHE_BYTES = 64 * 1024 * 1024;
+
+const MAX_DOCX_ENTRIES = 1000;
+const MAX_DOCX_ENTRY_UNCOMPRESSED = 32 * 1024 * 1024;
+const MAX_DOCX_TOTAL_UNCOMPRESSED = 64 * 1024 * 1024;
+const MAX_DOCX_RATIO = 100;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+/** Raster image formats supported by vision models and captioning. */
+export const VISION_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const TEXT_MIMES = new Set([
@@ -26,6 +43,7 @@ const TEXT_MIMES = new Set([
   'application/javascript',
   'application/x-sh',
   'application/sql',
+  'image/svg+xml',
 ]);
 
 interface AttachmentRow {
@@ -42,6 +60,55 @@ export const isTextMime = (mime: string): boolean => mime.startsWith('text/') ||
 export const isPdfMime = (mime: string): boolean => mime === 'application/pdf';
 export const isDocxMime = (mime: string): boolean => mime === DOCX_MIME;
 
+/** Verify that `bytes` starts with the `%PDF-` header magic. */
+export function hasPdfMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 5 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d
+  );
+}
+
+/** Magic-byte detection for raster image formats safe to pass to vision models. */
+export function detectRasterImageMime(
+  bytes: Uint8Array,
+): 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' | null {
+  if (bytes.byteLength >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return 'image/png';
+  }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.byteLength >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
 /** Guess a MIME type from a file name when the client sent none (or octet-stream). */
 export function guessMime(filename: string | null | undefined, given?: string): string {
   const g = (given ?? '').split(';')[0]!.trim().toLowerCase();
@@ -55,6 +122,7 @@ export function guessMime(filename: string | null | undefined, given?: string): 
     csv: 'text/csv',
     json: 'application/json',
     html: 'text/html',
+    svg: 'image/svg+xml',
     png: 'image/png',
     jpg: 'image/jpeg',
     jpeg: 'image/jpeg',
@@ -86,7 +154,119 @@ export function parsePages(spec: string | undefined, total: number): number[] {
   return [...out].sort((x, y) => x - y);
 }
 
-async function pdfPages(bytes: Uint8Array, pages?: string): Promise<{ text: string; pages: number }> {
+/**
+ * Inspect a DOCX ZIP archive's central directory, local headers, and compressed streams before
+ * handing it to mammoth, rejecting ZIP bombs (excessive entry count, uncompressed size, or
+ * compression ratio).
+ */
+export function inspectDocxZip(bytes: Uint8Array): void {
+  if (bytes.byteLength < 22 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+    throw new Error('invalid DOCX archive');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let eocd = -1;
+  const minPos = Math.max(0, bytes.byteLength - 22 - 65535);
+  for (let i = bytes.byteLength - 22; i >= minPos; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      const commentLen = view.getUint16(i + 20, true);
+      if (i + 22 + commentLen === bytes.byteLength) {
+        eocd = i;
+        break;
+      }
+    }
+  }
+  if (eocd < 0) throw new Error('invalid DOCX archive: missing ZIP central directory');
+  const entryCount = view.getUint16(eocd + 10, true);
+  const cdSize = view.getUint32(eocd + 12, true);
+  const cdOffset = view.getUint32(eocd + 16, true);
+  if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('DOCX archive rejected: ZIP64 is not supported');
+  }
+  if (entryCount > MAX_DOCX_ENTRIES) {
+    throw new Error(`DOCX archive rejected: too many ZIP entries (${entryCount} > ${MAX_DOCX_ENTRIES})`);
+  }
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > eocd) throw new Error('invalid DOCX archive: corrupt central directory bounds');
+
+  let pos = cdOffset;
+  let declaredTotal = 0;
+  let actualTotal = 0;
+  for (let i = 0; i < entryCount; i++) {
+    if (pos + 46 > cdEnd || view.getUint32(pos, true) !== 0x02014b50) {
+      throw new Error('invalid DOCX archive: corrupt central directory entry');
+    }
+    const method = view.getUint16(pos + 10, true);
+    const compSize = view.getUint32(pos + 20, true);
+    const uncompSize = view.getUint32(pos + 24, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localOffset = view.getUint32(pos + 42, true);
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOffset === 0xffffffff) {
+      throw new Error('DOCX archive rejected: ZIP64 entry is not supported');
+    }
+    if (uncompSize > MAX_DOCX_ENTRY_UNCOMPRESSED) {
+      throw new Error('DOCX archive rejected: entry exceeds uncompressed size limit');
+    }
+    declaredTotal += uncompSize;
+    if (declaredTotal > MAX_DOCX_TOTAL_UNCOMPRESSED) {
+      throw new Error('DOCX archive rejected: total uncompressed size exceeds limit');
+    }
+    if (uncompSize > 1024 * 1024 && uncompSize / Math.max(1, compSize) > MAX_DOCX_RATIO) {
+      throw new Error('DOCX archive rejected: compression ratio exceeds safety limit');
+    }
+    if (localOffset + 30 > bytes.byteLength || view.getUint32(localOffset, true) !== 0x04034b50) {
+      throw new Error('invalid DOCX archive: corrupt local file header');
+    }
+    const localFlags = view.getUint16(localOffset + 6, true);
+    const localUncomp = view.getUint32(localOffset + 22, true);
+    const localNameLen = view.getUint16(localOffset + 26, true);
+    const localExtraLen = view.getUint16(localOffset + 28, true);
+    if ((localFlags & 0x08) === 0 && localUncomp > MAX_DOCX_ENTRY_UNCOMPRESSED) {
+      throw new Error('DOCX archive rejected: local entry exceeds uncompressed size limit');
+    }
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compSize > bytes.byteLength) {
+      throw new Error('invalid DOCX archive: entry extends past end of file');
+    }
+    if (method === 8 && compSize > 0) {
+      const remaining = MAX_DOCX_TOTAL_UNCOMPRESSED - actualTotal;
+      const limit = Math.min(MAX_DOCX_ENTRY_UNCOMPRESSED, remaining);
+      if (limit <= 0) throw new Error('DOCX archive rejected: total uncompressed size exceeds limit');
+      let inflated: Buffer;
+      try {
+        inflated = inflateRawSync(bytes.subarray(dataStart, dataStart + compSize), { maxOutputLength: limit });
+      } catch {
+        throw new Error('DOCX archive rejected: compressed stream exceeds safety limit');
+      }
+      if (inflated.byteLength > 1024 * 1024 && inflated.byteLength / Math.max(1, compSize) > MAX_DOCX_RATIO) {
+        throw new Error('DOCX archive rejected: compression ratio exceeds safety limit');
+      }
+      actualTotal += inflated.byteLength;
+    } else if (method === 0) {
+      actualTotal += uncompSize;
+    } else if (method !== 8) {
+      throw new Error(`DOCX archive rejected: unsupported compression method ${method}`);
+    }
+    if (actualTotal > MAX_DOCX_TOTAL_UNCOMPRESSED) {
+      throw new Error('DOCX archive rejected: total uncompressed size exceeds limit');
+    }
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  const effectiveTotal = Math.max(declaredTotal, actualTotal);
+  if (effectiveTotal > 2 * 1024 * 1024 && effectiveTotal / Math.max(1, bytes.byteLength) > MAX_DOCX_RATIO) {
+    throw new Error('DOCX archive rejected: archive compression ratio exceeds safety limit');
+  }
+}
+
+async function pdfPages(
+  bytes: Uint8Array,
+  pages?: string,
+  o: { maxChars?: number; maxPages?: number } = {},
+): Promise<{ text: string; pages: number; truncated: boolean }> {
+  if (!hasPdfMagic(bytes)) throw new Error('invalid PDF file');
+  const maxChars = o.maxChars ?? MAX_EXTRACT_CHARS;
+  const maxPages = o.maxPages ?? MAX_PDF_PAGES;
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   const task = pdfjs.getDocument({
     data: new Uint8Array(bytes),
@@ -96,24 +276,47 @@ async function pdfPages(bytes: Uint8Array, pages?: string): Promise<{ text: stri
   });
   try {
     const doc = await task.promise;
+    const selected = parsePages(pages, doc.numPages);
     const out: string[] = [];
-    for (const n of parsePages(pages, doc.numPages)) {
+    let totalChars = 0;
+    let truncated = false;
+    for (let idx = 0; idx < selected.length; idx++) {
+      if (idx >= maxPages || totalChars >= maxChars) {
+        truncated = true;
+        break;
+      }
+      const n = selected[idx]!;
       const page = await doc.getPage(n);
-      const content = await page.getTextContent();
-      const text = content.items
-        .map((it) => ('str' in it ? `${it.str}${it.hasEOL ? '\n' : ''}` : ''))
-        .join('')
-        .replace(/[ \t]+\n/g, '\n')
-        .trim();
-      out.push(`--- page ${n} ---\n${text}`);
+      try {
+        const content = await page.getTextContent();
+        const text = content.items
+          .map((it) => ('str' in it ? `${it.str}${it.hasEOL ? '\n' : ''}` : ''))
+          .join('')
+          .replace(/[ \t]+\n/g, '\n')
+          .trim();
+        const block = `--- page ${n} ---\n${text}`;
+        const sep = out.length > 0 ? 2 : 0;
+        if (totalChars + sep + block.length > maxChars) {
+          const room = Math.max(0, maxChars - totalChars - sep);
+          if (room > 0) out.push(block.slice(0, room));
+          totalChars = maxChars;
+          truncated = true;
+          break;
+        }
+        out.push(block);
+        totalChars += sep + block.length;
+      } finally {
+        page.cleanup();
+      }
     }
-    return { text: out.join('\n\n'), pages: doc.numPages };
+    return { text: out.join('\n\n'), pages: doc.numPages, truncated };
   } finally {
     await task.destroy();
   }
 }
 
 async function docxText(bytes: Uint8Array): Promise<string> {
+  inspectDocxZip(bytes);
   const mammoth = await import('mammoth');
   const res = await mammoth.extractRawText({ buffer: Buffer.from(bytes) });
   return res.value.replace(/\n{3,}/g, '\n\n').trim();
@@ -137,6 +340,7 @@ export interface AttachmentIndexing {
  */
 export class AttachmentStore implements AttachmentSource {
   private readonly dataUrls = new Map<string, string>();
+  private dataUrlBytes = 0;
 
   constructor(
     private readonly db: SqlDb,
@@ -147,6 +351,7 @@ export class AttachmentStore implements AttachmentSource {
   ) {}
 
   path(id: string): string {
+    if (!SHA256_RE.test(id)) throw new Error(`invalid attachment id "${id}"`);
     return join(this.blobsDir, id.slice(0, 2), id.slice(2, 4), id);
   }
 
@@ -169,32 +374,52 @@ export class AttachmentStore implements AttachmentSource {
     const p = this.path(id);
     if (!existsSync(p)) {
       mkdirSync(dirname(p), { recursive: true });
-      const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, bytes);
-      renameSync(tmp, p);
+      const tmp = `${p}.${process.pid}.${Date.now()}.${randomBytes(8).toString('hex')}.tmp`;
+      try {
+        writeFileSync(tmp, bytes);
+        renameSync(tmp, p);
+      } catch (err) {
+        try {
+          unlinkSync(tmp);
+        } catch {
+          // best-effort cleanup
+        }
+        throw err;
+      }
     }
-    this.db
+    const ins = this.db
       .prepare(
         'INSERT OR IGNORE INTO attachments(id, mime, bytes, filename, caption, thumb_id, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?)',
       )
       .run(id, mime, bytes.byteLength, o.filename ?? null, this.clock.now());
+    if (ins.changes === 0 && mime !== 'application/octet-stream') {
+      this.db
+        .prepare(
+          "UPDATE attachments SET mime = ?, filename = COALESCE(filename, ?) WHERE id = ? AND mime = 'application/octet-stream'",
+        )
+        .run(mime, o.filename ?? null, id);
+    }
     const meta = this.get(id)!;
     if (!this.extractedText(id) && (isTextMime(meta.mime) || isPdfMime(meta.mime) || isDocxMime(meta.mime))) {
       try {
-        const { text, pages } = await this.extract(id);
-        const truncated = text.length > MAX_EXTRACT_CHARS;
-        const stored = truncated ? text.slice(0, MAX_EXTRACT_CHARS) : text;
+        const extracted = await this.extract(id);
+        const truncated = extracted.truncated === true || extracted.text.length > MAX_EXTRACT_CHARS;
+        const stored =
+          extracted.text.length > MAX_EXTRACT_CHARS ? extracted.text.slice(0, MAX_EXTRACT_CHARS) : extracted.text;
         this.db
           .prepare(
             'INSERT OR REPLACE INTO attachment_text(attachment_id, text, pages, truncated, created_at) VALUES (?, ?, ?, ?, ?)',
           )
-          .run(id, stored, pages, truncated ? 1 : 0, this.clock.now());
+          .run(id, stored, extracted.pages, truncated ? 1 : 0, this.clock.now());
         this.indexDocument(meta, stored);
       } catch (err) {
         this.log.warn('attachment text extraction failed', { id, mime: meta.mime, err: errorMessage(err) });
       }
     }
-    if (meta.mime.startsWith('image/') && !meta.caption) this.queueCaption(meta.id);
+    const baseMime = meta.mime.split(';')[0]!.trim().toLowerCase();
+    if (VISION_IMAGE_MIMES.has(baseMime) && detectRasterImageMime(bytes) !== null && !meta.caption) {
+      this.queueCaption(meta.id);
+    }
     return this.get(id)!;
   }
 
@@ -225,7 +450,7 @@ export class AttachmentStore implements AttachmentSource {
   }
 
   /** Extract text now (optionally a page range for PDFs). Throws for unsupported types. */
-  async extract(id: string, pages?: string): Promise<{ text: string; pages: number | null }> {
+  async extract(id: string, pages?: string): Promise<{ text: string; pages: number | null; truncated?: boolean }> {
     const meta = this.get(id);
     if (!meta) throw new Error(`attachment ${id} not found`);
     const bytes = this.read(id);
@@ -246,13 +471,33 @@ export class AttachmentStore implements AttachmentSource {
   }
 
   imageDataUrl(id: string, mime: string): string | null {
+    const baseMime = mime.split(';')[0]!.trim().toLowerCase();
+    if (!VISION_IMAGE_MIMES.has(baseMime)) return null;
     const cached = this.dataUrls.get(id);
-    if (cached) return cached;
+    if (cached) {
+      // Touch LRU position
+      this.dataUrls.delete(id);
+      this.dataUrls.set(id, cached);
+      return cached;
+    }
     const bytes = this.read(id);
-    if (!bytes) return null;
-    const url = `data:${mime};base64,${bytes.toString('base64')}`;
-    this.dataUrls.set(id, url);
-    if (this.dataUrls.size > 64) this.dataUrls.delete(this.dataUrls.keys().next().value as string);
+    if (!bytes || bytes.byteLength > MAX_IMAGE_DATA_URL_BYTES) return null;
+    const detected = detectRasterImageMime(bytes);
+    if (!detected) return null;
+    const url = `data:${detected};base64,${bytes.toString('base64')}`;
+    if (url.length <= MAX_DATA_URL_CACHE_BYTES) {
+      while (
+        this.dataUrls.size > 0 &&
+        (this.dataUrlBytes + url.length > MAX_DATA_URL_CACHE_BYTES || this.dataUrls.size >= 64)
+      ) {
+        const oldestKey = this.dataUrls.keys().next().value as string;
+        const oldestVal = this.dataUrls.get(oldestKey)!;
+        this.dataUrls.delete(oldestKey);
+        this.dataUrlBytes -= oldestVal.length;
+      }
+      this.dataUrls.set(id, url);
+      this.dataUrlBytes += url.length;
+    }
     return url;
   }
 }

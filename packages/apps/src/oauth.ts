@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { isIPv4, isIPv6 } from 'node:net';
 import type { OAuthTokens } from '@opentruffle/shared';
 
 // ---------------------------------------------------------------------------
@@ -31,6 +32,165 @@ export interface OAuthHttp {
   now(): number;
   /** Per-request timeout (default 15 s). */
   timeoutMs?: number;
+  /** Allow `http://` loopback URLs (dev mode and local mock servers only). */
+  dev?: boolean;
+}
+
+export const MAX_OAUTH_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+function isPrivateIpv4(a: number, b: number, c: number, _d: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+  if (a === 169 && b === 254) return true; // Link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && c === 0) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true; // Multicast + reserved + broadcast
+  return false;
+}
+
+function expandIpv6(raw: string): number[] | null {
+  let addr = raw.toLowerCase();
+  // Convert embedded IPv4 suffix (e.g. ::ffff:127.0.0.1) to two 16-bit hex groups.
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon >= 0 && addr.slice(lastColon + 1).includes('.')) {
+    const v4 = addr.slice(lastColon + 1);
+    if (!isIPv4(v4)) return null;
+    const oct = v4.split('.').map(Number);
+    const hi = ((oct[0]! << 8) | oct[1]!).toString(16);
+    const lo = ((oct[2]! << 8) | oct[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const parts = [...left, ...Array.from({ length: missing }, () => '0'), ...right];
+  if (parts.length !== 8) return null;
+  const groups: number[] = [];
+  for (const p of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+    groups.push(Number.parseInt(p, 16));
+  }
+  return groups;
+}
+
+function isPrivateIpv6(host: string): boolean {
+  const g = expandIpv6(host);
+  if (!g) return true;
+  const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  // :: (unspecified) and ::1 (loopback)
+  if (allZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+  // ::ffff:0:0/96 (IPv4-mapped)
+  if (allZeroPrefix && g[5] === 0xffff) {
+    return isPrivateIpv4(g[6]! >> 8, g[6]! & 0xff, g[7]! >> 8, g[7]! & 0xff);
+  }
+  // 64:ff9b::/96 (NAT64)
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return isPrivateIpv4(g[6]! >> 8, g[6]! & 0xff, g[7]! >> 8, g[7]! & 0xff);
+  }
+  // fc00::/7 (ULA)
+  if ((g[0]! & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
+  if ((g[0]! & 0xffc0) === 0xfe80 || (g[0]! & 0xffc0) === 0xfec0 || (g[0]! & 0xff00) === 0xff00) return true;
+  // 100::/64 (discard)
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  return false;
+}
+
+function normalizeHost(hostname: string): string {
+  return hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = normalizeHost(hostname);
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
+function isMetadataHost(hostname: string): boolean {
+  const h = normalizeHost(hostname);
+  if (h === 'metadata.google.internal' || h === 'metadata') return true;
+  if (isIPv4(h)) {
+    const oct = h.split('.').map(Number);
+    return oct[0] === 169 && oct[1] === 254;
+  }
+  if (isIPv6(h)) {
+    const g = expandIpv6(h);
+    if (g && g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+      return g[6]! >> 8 === 169 && (g[6]! & 0xff) === 254;
+    }
+  }
+  return false;
+}
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  const h = normalizeHost(hostname);
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === 'metadata'
+  ) {
+    return true;
+  }
+  if (isIPv4(h)) {
+    const oct = h.split('.').map(Number);
+    return isPrivateIpv4(oct[0]!, oct[1]!, oct[2]!, oct[3]!);
+  }
+  if (isIPv6(h)) return isPrivateIpv6(h);
+  return false;
+}
+
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Validate an OAuth, device-code, remote MCP, or browser-login URL against XSS (`javascript:`,
+ * `data:`, `file:`, `chrome:`), embedded credentials, and SSRF into host/private networks.
+ * Requires `https:`, allowing loopback `http://127.0.0.1` / `http://localhost` / `http://[::1]`
+ * ONLY when `dev` is true.
+ */
+export function validateExternalUrl(raw: string, o: { dev?: boolean; label?: string } = {}): URL {
+  const label = o.label ?? 'URL';
+  if (typeof raw !== 'string' || !raw.trim() || hasControlChar(raw)) {
+    throw new OAuthError(`${label} is not a valid URL`);
+  }
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new OAuthError(`${label} is not a valid URL`);
+  }
+  if (u.username || u.password) {
+    throw new OAuthError(`${label} must not contain embedded credentials`);
+  }
+  const dev = o.dev === true;
+  if (u.protocol === 'https:') {
+    if (isMetadataHost(u.hostname)) {
+      throw new OAuthError(`${label} points to a blocked metadata address`);
+    }
+    if (!dev && isPrivateOrLocalHost(u.hostname)) {
+      throw new OAuthError(`${label} cannot target a private or loopback host (${u.hostname})`);
+    }
+    return u;
+  }
+  if (u.protocol === 'http:' && dev && isLoopbackHost(u.hostname)) {
+    return u;
+  }
+  throw new OAuthError(`${label} must use https:// (got ${u.protocol})`);
 }
 
 export interface ProtectedResourceMetadata {
@@ -92,13 +252,85 @@ export const randomState = () => randomBytes(24).toString('base64url');
 
 // --- HTTP helpers ------------------------------------------------------------------------
 
-async function request(http: OAuthHttp, url: string, init: RequestInit = {}): Promise<Response> {
-  const signal = AbortSignal.timeout(http.timeoutMs ?? 15_000);
-  try {
-    return await http.fetch(url, { ...init, signal, redirect: init.redirect ?? 'follow' });
-  } catch (err) {
-    throw new OAuthError(`cannot reach ${new URL(url).origin}: ${(err as Error).message}`);
+export async function readBoundedText(res: Response, maxBytes = MAX_OAUTH_RESPONSE_BYTES): Promise<string> {
+  const cl = res.headers.get('content-length');
+  if (cl !== null) {
+    const n = Number(cl);
+    if (Number.isFinite(n) && n > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new OAuthError(`response body exceeds ${maxBytes} bytes`);
+    }
   }
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new OAuthError(`response body exceeds ${maxBytes} bytes`);
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new OAuthError(`response body exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+const MAX_REDIRECTS = 3;
+
+async function request(http: OAuthHttp, url: string, init: RequestInit = {}): Promise<Response> {
+  const initial = validateExternalUrl(url, { dev: http.dev });
+  const mode = init.redirect ?? 'follow';
+  const method = (init.method ?? 'GET').toUpperCase();
+  const forbidRedirect = mode === 'error' || (method !== 'GET' && method !== 'HEAD');
+  let current = initial;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const signal = AbortSignal.timeout(http.timeoutMs ?? 15_000);
+    let res: Response;
+    try {
+      res = await http.fetch(current.href, {
+        ...init,
+        signal,
+        redirect: forbidRedirect ? 'error' : 'manual',
+      });
+    } catch (err) {
+      throw new OAuthError(`cannot reach ${current.origin}: ${(err as Error).message}`);
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      await res.body?.cancel().catch(() => undefined);
+      if (forbidRedirect) {
+        throw new OAuthError(`redirects are not allowed for ${method} ${current.origin}`);
+      }
+      if (!loc || hop === MAX_REDIRECTS) {
+        throw new OAuthError(`too many or invalid redirects from ${current.origin}`);
+      }
+      let next: URL;
+      try {
+        next = new URL(loc, current);
+      } catch {
+        throw new OAuthError(`invalid redirect URL from ${current.origin}`);
+      }
+      validateExternalUrl(next.href, { dev: http.dev, label: 'redirect URL' });
+      if (current.protocol === 'https:' && next.protocol !== 'https:') {
+        throw new OAuthError('refusing https to http redirect downgrade');
+      }
+      current = next;
+      continue;
+    }
+    return res;
+  }
+  throw new OAuthError(`too many redirects from ${initial.origin}`);
 }
 
 async function getJson<T>(http: OAuthHttp, url: string): Promise<{ status: number; body: T | null }> {
@@ -107,8 +339,9 @@ async function getJson<T>(http: OAuthHttp, url: string): Promise<{ status: numbe
     await res.body?.cancel();
     return { status: res.status, body: null };
   }
+  const text = await readBoundedText(res);
   try {
-    return { status: res.status, body: (await res.json()) as T };
+    return { status: res.status, body: JSON.parse(text) as T };
   } catch {
     throw new OAuthError(`${url} did not return JSON`);
   }
@@ -187,10 +420,12 @@ export interface ResourceDiscovery {
  * protected-resource metadata, pick its authorization server.
  */
 export async function discoverResource(mcpUrl: string, http: OAuthHttp): Promise<ResourceDiscovery> {
+  const mcpParsed = validateExternalUrl(mcpUrl, { dev: http.dev, label: 'MCP URL' });
   let hintUrl: string | undefined;
   let challengeScope: string | undefined;
-  const probe = await request(http, mcpUrl, {
+  const probe = await request(http, mcpParsed.href, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
     body: JSON.stringify({
       jsonrpc: '2.0',
@@ -206,7 +441,16 @@ export async function discoverResource(mcpUrl: string, http: OAuthHttp): Promise
   await probe.body?.cancel();
   if (probe.status === 401 || probe.status === 403) {
     const params = parseWwwAuthenticate(probe.headers.get('www-authenticate'));
-    hintUrl = params.resource_metadata;
+    if (params.resource_metadata) {
+      const hintParsed = validateExternalUrl(params.resource_metadata, {
+        dev: http.dev,
+        label: 'resource_metadata',
+      });
+      if (mcpParsed.protocol === 'https:' && hintParsed.protocol !== 'https:') {
+        throw new OAuthError('resource_metadata must use https:// for an https:// MCP server');
+      }
+      hintUrl = hintParsed.href;
+    }
     challengeScope = params.scope;
   }
   const candidates = hintUrl ? [hintUrl] : protectedResourceMetadataUrls(mcpUrl);
@@ -225,19 +469,21 @@ export async function discoverResource(mcpUrl: string, http: OAuthHttp): Promise
     }
     const issuer = prm.authorization_servers?.[0];
     if (!issuer) throw new OAuthError('protected resource metadata lists no authorization server');
+    validateExternalUrl(issuer, { dev: http.dev, label: 'authorization_servers[0]' });
     return { resource: prm.resource, prm, issuer, ...(challengeScope ? { challengeScope } : {}) };
   }
   // Pre-2025-06 servers: the MCP server's origin is the authorization server.
   return {
     resource: canonical,
     prm: null,
-    issuer: new URL(mcpUrl).origin,
+    issuer: mcpParsed.origin,
     ...(challengeScope ? { challengeScope } : {}),
   };
 }
 
 /** Fetch and validate authorization server metadata (issuer must match exactly, RFC 8414 §3.3). */
 export async function fetchAuthServerMetadata(issuer: string, http: OAuthHttp): Promise<AuthServerMetadata> {
+  validateExternalUrl(issuer, { dev: http.dev, label: 'issuer' });
   for (const url of authServerMetadataUrls(issuer)) {
     const r = await getJson<AuthServerMetadata>(http, url);
     if (!r.body) continue;
@@ -246,6 +492,19 @@ export async function fetchAuthServerMetadata(issuer: string, http: OAuthHttp): 
       throw new OAuthError(`authorization server metadata issuer ${meta.issuer} does not match ${issuer}`);
     }
     if (!meta.token_endpoint) throw new OAuthError('authorization server metadata has no token_endpoint');
+    validateExternalUrl(meta.token_endpoint, { dev: http.dev, label: 'token_endpoint' });
+    if (meta.authorization_endpoint) {
+      validateExternalUrl(meta.authorization_endpoint, { dev: http.dev, label: 'authorization_endpoint' });
+    }
+    if (meta.registration_endpoint) {
+      validateExternalUrl(meta.registration_endpoint, { dev: http.dev, label: 'registration_endpoint' });
+    }
+    if (meta.device_authorization_endpoint) {
+      validateExternalUrl(meta.device_authorization_endpoint, {
+        dev: http.dev,
+        label: 'device_authorization_endpoint',
+      });
+    }
     return meta;
   }
   throw new OAuthError(`no authorization server metadata found for ${issuer}`);
@@ -275,8 +534,10 @@ export async function resolveClient(
       'client_id_required',
     );
   }
+  validateExternalUrl(meta.registration_endpoint, { dev: http.dev, label: 'registration_endpoint' });
   const res = await request(http, meta.registration_endpoint, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify({
       client_name: o.clientName,
@@ -287,7 +548,13 @@ export async function resolveClient(
       ...(o.scopes?.length ? { scope: o.scopes.join(' ') } : {}),
     }),
   });
-  const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  const text = await readBoundedText(res);
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    body = null;
+  }
   if (!res.ok || !body || typeof body.client_id !== 'string') {
     throw new OAuthError(
       `client registration failed (${res.status})${body?.error ? `: ${String(body.error)}` : ''}`,
@@ -341,6 +608,8 @@ export async function planFromMetadata(
   http: OAuthHttp,
 ): Promise<OAuthPlan> {
   if (!meta.authorization_endpoint) throw new OAuthError('authorization server has no authorization_endpoint');
+  validateExternalUrl(meta.authorization_endpoint, { dev: http.dev, label: 'authorization_endpoint' });
+  validateExternalUrl(meta.token_endpoint, { dev: http.dev, label: 'token_endpoint' });
   const methods = meta.code_challenge_methods_supported;
   // MCP authorization: refuse servers that do not advertise S256 PKCE support.
   if (!methods?.includes('S256')) throw new OAuthError('authorization server does not support PKCE S256');
@@ -366,7 +635,10 @@ export function planFromEndpoints(o: {
   scopes: string[];
   extraParams?: Record<string, string>;
   issuer?: string;
+  dev?: boolean;
 }): OAuthPlan {
+  validateExternalUrl(o.authorizeUrl, { dev: o.dev, label: 'authorizeUrl' });
+  validateExternalUrl(o.tokenUrl, { dev: o.dev, label: 'tokenUrl' });
   return {
     authorizeUrl: o.authorizeUrl,
     tokenUrl: o.tokenUrl,
@@ -383,9 +655,9 @@ export function planFromEndpoints(o: {
 
 export function buildAuthorizeUrl(
   plan: OAuthPlan,
-  o: { state: string; challenge: string; redirectUri: string },
+  o: { state: string; challenge: string; redirectUri: string; dev?: boolean },
 ): string {
-  const u = new URL(plan.authorizeUrl);
+  const u = validateExternalUrl(plan.authorizeUrl, { dev: o.dev, label: 'authorizeUrl' });
   const p = u.searchParams;
   for (const [k, v] of Object.entries(plan.extraParams ?? {})) p.set(k, v);
   p.set('response_type', 'code');
@@ -436,13 +708,19 @@ async function tokenRequest(
   http: OAuthHttp,
   previous?: OAuthTokens,
 ): Promise<OAuthTokens> {
+  validateExternalUrl(plan.tokenUrl, { dev: http.dev, label: 'tokenUrl' });
   const headers = {
     'content-type': 'application/x-www-form-urlencoded',
     accept: 'application/json',
     ...clientAuth(plan, form),
   };
-  const res = await request(http, plan.tokenUrl, { method: 'POST', headers, body: form.toString() });
-  const text = await res.text();
+  const res = await request(http, plan.tokenUrl, {
+    method: 'POST',
+    redirect: 'error',
+    headers,
+    body: form.toString(),
+  });
+  const text = await readBoundedText(res);
   let body: Record<string, unknown> | null = null;
   try {
     body = JSON.parse(text) as Record<string, unknown>;
@@ -516,14 +794,22 @@ export async function startDeviceAuthorization(
   o: { url: string; clientId: string; scopes: string[] },
   http: OAuthHttp,
 ): Promise<DeviceAuthorization> {
+  validateExternalUrl(o.url, { dev: http.dev, label: 'device_authorization_url' });
   const form = new URLSearchParams({ client_id: o.clientId });
   if (o.scopes.length) form.set('scope', o.scopes.join(' '));
   const res = await request(http, o.url, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
     body: form.toString(),
   });
-  const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  const text = await readBoundedText(res);
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    body = null;
+  }
   if (!res.ok || !body || typeof body.device_code !== 'string' || typeof body.user_code !== 'string') {
     throw new OAuthError(
       `device authorization failed (${res.status})`,
@@ -533,6 +819,10 @@ export async function startDeviceAuthorization(
   }
   const verification = (body.verification_uri ?? body.verification_url) as string | undefined;
   if (!verification) throw new OAuthError('device authorization response has no verification_uri');
+  validateExternalUrl(verification, { dev: http.dev, label: 'verification_uri' });
+  if (typeof body.verification_uri_complete === 'string') {
+    validateExternalUrl(body.verification_uri_complete, { dev: http.dev, label: 'verification_uri_complete' });
+  }
   return {
     device_code: body.device_code,
     user_code: body.user_code,

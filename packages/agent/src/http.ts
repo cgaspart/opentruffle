@@ -12,7 +12,7 @@ import { streamSSE } from 'hono/streaming';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
 import { ApprovalError } from './approvals.js';
-import { type AttachmentStore, MAX_ATTACHMENT_BYTES } from './attachments.js';
+import { type AttachmentStore, hasPdfMagic, MAX_ATTACHMENT_BYTES, VISION_IMAGE_MIMES } from './attachments.js';
 import type { NodeStore } from './nodes.js';
 import type { RunManager } from './run-manager.js';
 import type { RunStore } from './runs.js';
@@ -60,8 +60,51 @@ function parse<S extends z.ZodType>(schema: S, value: unknown, what: string): z.
   return r.data;
 }
 
+const MAX_JSON_BYTES = 4 * 1024 * 1024;
+/** Max files accepted in a single POST /attachments multipart upload. */
+export const MAX_ATTACHMENT_FILES = 16;
+/** Max aggregate bytes accepted in a single POST /attachments request. */
+export const MAX_UPLOAD_BYTES = MAX_ATTACHMENT_BYTES * 4;
+
+async function readBoundedBytes(req: Request, maxBytes: number): Promise<Uint8Array> {
+  const cl = req.headers.get('content-length');
+  if (cl !== null) {
+    const n = Number(cl);
+    if (!Number.isFinite(n) || n < 0) throw new HttpError(400, 'invalid_content_length', 'invalid Content-Length');
+    if (n > maxBytes) throw new HttpError(413, 'too_large', 'upload too large');
+  }
+  const stream = req.body;
+  if (!stream) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new HttpError(413, 'too_large', 'upload too large');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const ch of chunks) {
+    out.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  return out;
+}
+
 async function jsonBody(c: Context): Promise<unknown> {
-  const text = await c.req.text();
+  const bytes = await readBoundedBytes(c.req.raw, MAX_JSON_BYTES);
+  const text = new TextDecoder().decode(bytes);
   if (!text.trim()) return {};
   try {
     return JSON.parse(text) as unknown;
@@ -84,8 +127,6 @@ async function handle(fn: () => Promise<Response> | Response): Promise<Response>
     throw err;
   }
 }
-
-const ReadBody = z.object({ node_id: z.number().int().optional() });
 
 const RUN_EVENT_TYPES = new Set([
   'node.created',
@@ -138,17 +179,18 @@ const PASSIVE_INLINE = new Set([
 /** Text-like types shown as plain text rather than rendered (HTML, SVG, XML, JSON, Markdown…). */
 const AS_TEXT = /^(text\/|application\/(json|xml|x-yaml|yaml|javascript|x-sh|sql)$|image\/svg\+xml$)/;
 const BLOB_CSP = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+const PDF_CSP = "default-src 'none'; object-src 'self'; frame-ancestors 'self'";
 
 /**
  * How an uploaded blob is served (stored XSS defence): passive types inline under a sandbox CSP,
- * PDF inline (rendered by the browser's isolated viewer), text-like active types (HTML, SVG…) as
- * text/plain, and everything else as a download.
+ * PDF inline under a strict object/frame-ancestors CSP (after `%PDF-` magic check), text-like
+ * active types (HTML, SVG…) as text/plain, and everything else as a download.
  */
 export function blobServePolicy(mime: string): { contentType: string; inline: boolean; csp: string | null } {
   const m = mime.split(';')[0]!.trim().toLowerCase();
   if (m === 'text/plain') return { contentType: 'text/plain; charset=utf-8', inline: true, csp: BLOB_CSP };
   if (PASSIVE_INLINE.has(m)) return { contentType: m, inline: true, csp: BLOB_CSP };
-  if (m === 'application/pdf') return { contentType: m, inline: true, csp: null };
+  if (m === 'application/pdf') return { contentType: m, inline: true, csp: PDF_CSP };
   if (AS_TEXT.test(m)) return { contentType: 'text/plain; charset=utf-8', inline: true, csp: BLOB_CSP };
   return { contentType: 'application/octet-stream', inline: false, csp: BLOB_CSP };
 }
@@ -206,10 +248,11 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
   }
   {
     const r = routes['POST /threads/:id/read'];
+    const readBody = r.body as z.ZodType<{ node_id?: number }>;
     app.post(r.path, (c) =>
       handle(async () => {
         const p = parse(r.params, c.req.param(), 'params');
-        const b = parse(ReadBody, await jsonBody(c), 'body');
+        const b = parse(readBody, await jsonBody(c), 'body');
         return c.json({ thread: d.threads.markRead(p.id, b.node_id) });
       }),
     );
@@ -303,25 +346,44 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
     const r = routes['POST /attachments'];
     app.post(r.path, (c) =>
       handle(async () => {
-        const len = Number(c.req.header('content-length') ?? '0');
-        if (len > MAX_ATTACHMENT_BYTES * 4) throw new HttpError(413, 'too_large', 'upload too large');
-        let body: Record<string, unknown>;
+        const rawBytes = await readBoundedBytes(c.req.raw, MAX_UPLOAD_BYTES);
+        const contentType = c.req.header('content-type');
+        let form: FormData;
         try {
-          body = (await c.req.parseBody({ all: true })) as Record<string, unknown>;
+          if (!contentType) throw new Error('missing content-type');
+          const boundedReq = new Request(c.req.url, {
+            method: 'POST',
+            headers: { 'content-type': contentType },
+            body: rawBytes,
+          });
+          form = await boundedReq.formData();
         } catch {
           throw new HttpError(400, 'invalid_body', 'expected multipart/form-data');
         }
         const files: File[] = [];
-        for (const v of Object.values(body)) {
-          for (const x of Array.isArray(v) ? v : [v]) if (x instanceof File) files.push(x);
+        for (const [, v] of form.entries()) {
+          if (v instanceof File) files.push(v);
         }
         if (files.length === 0) throw new HttpError(400, 'no_files', 'no files in the upload');
-        const out = [];
+        if (files.length > MAX_ATTACHMENT_FILES) {
+          throw new HttpError(413, 'too_many_files', `at most ${MAX_ATTACHMENT_FILES} files per upload`);
+        }
+        let aggregate = 0;
         for (const f of files) {
           if (f.size > MAX_ATTACHMENT_BYTES) {
             throw new HttpError(413, 'too_large', `${f.name} exceeds ${MAX_ATTACHMENT_BYTES} bytes`);
           }
+          aggregate += f.size;
+          if (aggregate > MAX_UPLOAD_BYTES) {
+            throw new HttpError(413, 'too_large', 'upload too large');
+          }
+        }
+        const out = [];
+        for (const f of files) {
           const bytes = new Uint8Array(await f.arrayBuffer());
+          if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+            throw new HttpError(413, 'too_large', `${f.name} exceeds ${MAX_ATTACHMENT_BYTES} bytes`);
+          }
           out.push(await d.attachments.put(bytes, { mime: f.type, filename: f.name || null }));
         }
         return c.json({ attachments: out }, 201);
@@ -331,7 +393,10 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
   const serveBlob = (id: string, mime: string, filename: string | null): Response => {
     const bytes = d.attachments.read(id);
     if (!bytes) throw new HttpError(404, 'not_found', `attachment ${id} has no stored content`);
-    const policy = blobServePolicy(mime);
+    let policy = blobServePolicy(mime);
+    if (policy.contentType === 'application/pdf' && !hasPdfMagic(bytes)) {
+      policy = { contentType: 'application/octet-stream', inline: false, csp: BLOB_CSP };
+    }
     const headers: Record<string, string> = {
       'content-type': policy.contentType,
       'content-length': String(bytes.byteLength),
@@ -371,7 +436,8 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
           const thumb = d.attachments.get(meta.thumb_id);
           if (thumb) return serveBlob(thumb.id, thumb.mime, null);
         }
-        if (meta.mime.startsWith('image/')) return serveBlob(meta.id, meta.mime, null);
+        const baseMime = meta.mime.split(';')[0]!.trim().toLowerCase();
+        if (VISION_IMAGE_MIMES.has(baseMime)) return serveBlob(meta.id, meta.mime, null);
         throw new HttpError(404, 'no_thumbnail', `attachment ${p.id} has no thumbnail`);
       }),
     );

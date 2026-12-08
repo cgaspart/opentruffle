@@ -105,9 +105,16 @@ class CycleContext:
             return
         target = self.data_dir / "state.json"
         fd, tmp = tempfile.mkstemp(dir=self.data_dir, prefix=".state.")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(self._state, f)
-        os.replace(tmp, target)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self._state, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Call this app's own foreground tool (A4)."""

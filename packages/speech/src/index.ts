@@ -63,7 +63,7 @@ export const speechMigrationSource = (): { owner: 'speech'; dir: string } => ({
 
 /** Optional extras alongside SpeechDeps (the contract's CreateSpeech takes SpeechDeps only). */
 export interface SpeechOptions {
-  /** Inject an engine (tests, dev without models); default: sherpa-onnx worker threads. */
+  /** Inject an engine (tests, dev without models); default: sherpa-onnx child processes. */
   engine?: SpeechEngine;
   /** Blob store for meeting recordings; default `<data_dir>/blobs/sha256`; null disables recordings. */
   blobsDir?: string | null;
@@ -123,9 +123,9 @@ export interface SpeechModule extends SpeechApi {
 const instances = new WeakMap<EventBus, SpeechModule>();
 
 /**
- * Speech (§2.4, §3.2): Parakeet-TDT STT, TEN-VAD and Kokoro TTS on sherpa-onnx 2.0.3 in worker
- * threads, plus meeting sessions (A21) whose transcripts land in a meeting thread and whose notes
- * come from a summary run.
+ * Speech (§2.4, §3.2): Parakeet-TDT STT, TEN-VAD and Kokoro TTS on sherpa-onnx 2.0.3 in isolated
+ * child processes, plus meeting sessions (A21) whose transcripts land in a meeting thread and whose
+ * notes come from a summary run.
  */
 export function createSpeech(deps: SpeechModuleDeps): SpeechModule {
   const existing = instances.get(deps.bus);

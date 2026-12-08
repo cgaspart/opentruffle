@@ -4,7 +4,14 @@ import { join } from 'node:path';
 import { type CatalogEntry, CatalogIndex, PATHS } from '@opentruffle/shared';
 import { z } from 'zod';
 import type { AppsRuntime } from './connections.js';
-import { imageRepository, type LoadedManifest, ManifestError, parseManifest } from './manifest.js';
+import {
+  imageRepository,
+  isValidOciRef,
+  type LoadedManifest,
+  ManifestError,
+  parseManifest,
+  SHA256_DIGEST_RE,
+} from './manifest.js';
 import { MinisignError, parseMinisignPublicKey, verifyMinisign } from './minisign.js';
 
 // ---------------------------------------------------------------------------
@@ -63,10 +70,13 @@ const RawEntryHashes = z.object({
   apps: z.array(z.looseObject({ bundle_id: z.string(), manifest_sha256: z.string().optional() })),
 });
 
+export const MAX_CATALOG_RESPONSE_BYTES = 2 * 1024 * 1024;
+
 export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog {
   const url = o.url ?? DEFAULT_CATALOG_URL;
   const ttl = o.ttlMs ?? 3600_000;
   let cache: { at: number; entries: CatalogEntry[]; hashes: Map<string, string> } | null = null;
+  let highestGeneratedAt: number | null = null;
   const log = rt.deps.log.child({ pkg: 'apps', part: 'catalog' });
 
   const builtinEntries = (): CatalogEntry[] =>
@@ -86,7 +96,40 @@ export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog 
       headers: { accept: 'application/json, text/plain, */*' },
     });
     if (!res.ok) throw new CatalogError(`GET ${u} answered ${res.status}`);
-    const bytes = Buffer.from(await res.arrayBuffer());
+    const cl = res.headers.get('content-length');
+    if (cl !== null) {
+      const n = Number(cl);
+      if (Number.isFinite(n) && n > MAX_CATALOG_RESPONSE_BYTES) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new CatalogError(`GET ${u} response exceeds ${MAX_CATALOG_RESPONSE_BYTES} bytes`);
+      }
+    }
+    let bytes: Buffer;
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_CATALOG_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            throw new CatalogError(`GET ${u} response exceeds ${MAX_CATALOG_RESPONSE_BYTES} bytes`);
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      bytes = Buffer.concat(chunks, total);
+    } else {
+      bytes = Buffer.from(await res.arrayBuffer());
+      if (bytes.length > MAX_CATALOG_RESPONSE_BYTES) {
+        throw new CatalogError(`GET ${u} response exceeds ${MAX_CATALOG_RESPONSE_BYTES} bytes`);
+      }
+    }
     return { text: bytes.toString('utf8'), bytes };
   };
 
@@ -106,6 +149,16 @@ export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog 
       }
       const parsed = CatalogIndex.safeParse(JSON.parse(index.text));
       if (!parsed.success) throw new CatalogError(`app index is malformed: ${parsed.error.issues[0]?.message ?? ''}`);
+      const generatedAt = Date.parse(parsed.data.generated_at);
+      if (!Number.isFinite(generatedAt)) {
+        throw new CatalogError(`app index has invalid generated_at: ${parsed.data.generated_at}`);
+      }
+      if (highestGeneratedAt !== null && generatedAt < highestGeneratedAt) {
+        throw new CatalogError(
+          `app index rollback rejected (${parsed.data.generated_at} is older than ${new Date(highestGeneratedAt).toISOString()})`,
+        );
+      }
+      highestGeneratedAt = generatedAt;
       const entries = parsed.data.apps.map((e) => ({
         ...e,
         builtin: false,
@@ -189,6 +242,13 @@ export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog 
     },
     async manifest(entry) {
       if (entry.builtin) throw new CatalogError('built-in apps have no manifest file');
+      if (rt.deps.settings.get('airgap')) throw new CatalogError('the app catalog is disabled in air-gap mode');
+      if (entry.digest !== undefined && !SHA256_DIGEST_RE.test(entry.digest)) {
+        throw new CatalogError(`${entry.bundle_id}: invalid catalog digest "${entry.digest}"`);
+      }
+      if (entry.image !== undefined && !isValidOciRef(entry.image)) {
+        throw new CatalogError(`${entry.bundle_id}: invalid catalog image "${entry.image}"`);
+      }
       const { text, bytes } = await fetchText(entry.manifest_url);
       await verifyManifest(entry, bytes);
       const loaded = parseManifest(text);
@@ -205,6 +265,7 @@ export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog 
       if (entry.image || entry.digest) {
         const ref = entry.image ?? loaded.manifest.image ?? '';
         if (!ref) throw new ManifestError(`${entry.bundle_id}: the catalog lists a digest but no image`);
+        if (!isValidOciRef(ref)) throw new CatalogError(`${entry.bundle_id}: invalid image reference "${ref}"`);
         loaded.manifest.image = entry.digest ? `${imageRepository(ref)}@${entry.digest}` : ref;
         delete loaded.manifest.build;
       }

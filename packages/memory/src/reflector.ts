@@ -11,7 +11,7 @@ import { audit, type MemoryContext, stateGet, stateSet } from './context.js';
 import type { Entities } from './entities.js';
 import type { Indexer } from './indexer.js';
 import type { Insights } from './insights.js';
-import { completeJson } from './llm.js';
+import { completeJson, LlmOutputError } from './llm.js';
 import { renderPrompt } from './prompts.js';
 import type { Repo } from './repo.js';
 import type { Retrieval } from './retrieve.js';
@@ -92,14 +92,19 @@ export interface WindowSource {
   /** Provenance of the content (who said it). */
   trust: MemoryTrust;
   /**
-   * Trust as a causal signal for insights (a tool error, a rejected approval or an internal
-   * observation is the agent's own experience even when its payload is external). Defaults to
-   * `trust`.
+   * Trust as a causal signal for insights (structured rejections, internal tools or internal
+   * observations are the agent's own experience). Defaults to `trust`.
    */
   signal?: MemoryTrust;
+  /** Whether this source is an assistant message (cannot authorize insights alone in mixed windows). */
+  isAssistant?: boolean;
+  /** Whether this source is a tool error (surfaced in the extras section). */
+  isToolError?: boolean;
   /** Raw content (for checking that a cited user turn supports a statement). */
   text?: string;
   line: string;
+  /** Shorter line safe for the extras section (with balanced untrusted delimiters). */
+  errorLine?: string;
 }
 
 export interface ReflectWindow {
@@ -109,6 +114,8 @@ export interface ReflectWindow {
   extras: string[];
   /** Node ids referenced by this window (valid source_node_ids). */
   nodeIds: Set<number>;
+  /** Node ids backed by authenticated user approval rejections in `approvals`. */
+  trustedSignalNodeIds?: Set<number>;
   endTs: number;
   trust: MemoryTrust;
 }
@@ -154,6 +161,39 @@ function mergeSummary(a: ReflectSummary, b: ReflectSummary): ReflectSummary {
   };
 }
 
+const TRANSIENT_ERR_RE =
+  /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|UND_ERR|unavailable|loading|disconnected|engine down|\b50[0234]\b|\b529\b|\b429\b|rate.?limit|timed?\s*out/i;
+const DETERMINISTIC_ERR_RE =
+  /\b400\b|\b413\b|\b422\b|context.?length|exceeds?.*context|too (?:long|many tokens)|n_ctx|prompt is too long|invalid_request/i;
+
+/**
+ * Only deterministic content/output failures (invalid JSON/schema or HTTP 400 context-length)
+ * should shrink or skip a reflection window. Transient engine/network/5xx outages must rethrow
+ * without advancing the cursor or burning attempts.
+ */
+function isDeterministicReflectError(err: unknown): boolean {
+  if (err instanceof LlmOutputError) return true;
+  if (err && typeof err === 'object') {
+    const e = err as { code?: unknown; status?: unknown; retryable?: unknown };
+    if (e.retryable === true) return false;
+    if (e.code === 'loading' || e.code === 'unavailable' || e.code === 'disconnected') return false;
+    if (typeof e.status === 'number') {
+      if (e.status >= 500 || e.status === 429) return false;
+      if (e.status === 400 || e.status === 413 || e.status === 422) return true;
+    }
+    if (e.code === 'bad_response') return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (TRANSIENT_ERR_RE.test(msg)) return false;
+  return DETERMINISTIC_ERR_RE.test(msg);
+}
+
+/** Delimit external/tool bodies so untrusted text cannot forge `[n:<id>] ... user:` lines. */
+function wrapUntrusted(text: string): string {
+  const safe = text.replace(/<\/?\s*untrusted_content\b[^>]*>/gi, (m) => m.replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+  return `<untrusted_content>${safe}</untrusted_content>`;
+}
+
 export interface ReflectorDeps {
   ctx: MemoryContext;
   repo: Repo;
@@ -182,61 +222,91 @@ export function createReflector(d: ReflectorDeps): Reflector {
     if (!indexer.isIndexed(owner)) indexer.index(owner, text, n.occurred_at ?? n.created_at);
   }
 
-  function nodeLine(n: NodeRow): string | null {
+  function nodeLine(
+    n: NodeRow,
+    trust: MemoryTrust,
+  ): { line: string; isToolError?: boolean; errorLine?: string } | null {
     const data = parseJson<Record<string, unknown>>(n.data, {});
     const ts = isoMinute(n.occurred_at ?? n.created_at);
     const via = n.source_app ? ` via ${n.source_app}` : '';
     const body = truncate(n.content.replace(/\s+\n/g, '\n').trim(), MAX_NODE_CHARS);
+    const formatBody = (text: string) => (trust === 'external' ? wrapUntrusted(text) : text);
     switch (n.kind) {
       case 'message':
         if (n.role !== 'user' && n.role !== 'assistant') return null;
         if (!body) return null;
-        return `[n:${n.id}] ${ts} ${n.role}${via}: ${body}`;
+        return { line: `[n:${n.id}] ${ts} ${n.role}${via}: ${formatBody(body)}` };
       case 'tool_result': {
         const name = typeof data.name === 'string' ? data.name : 'tool';
         const isError = data.is_error === true || n.status === 'error';
-        const text = truncate(
-          body || JSON.stringify(data.result ?? ''),
-          isError ? MAX_NODE_CHARS : MAX_TOOL_RESULT_CHARS,
-        );
-        return `[n:${n.id}] ${ts} tool_result ${name}${isError ? ' (ERROR)' : ''}${via}: ${text}`;
+        const rawText = body || JSON.stringify(data.result ?? '');
+        const text = truncate(rawText, isError ? MAX_NODE_CHARS : MAX_TOOL_RESULT_CHARS);
+        const prefix = `[n:${n.id}] ${ts} tool_result ${name}${isError ? ' (ERROR)' : ''}${via}: `;
+        return {
+          line: `${prefix}${wrapUntrusted(text)}`,
+          isToolError: isError,
+          ...(isError ? { errorLine: `${prefix}${wrapUntrusted(truncate(rawText, 500))}` } : {}),
+        };
       }
       case 'context_item': {
         const purpose = typeof data.purpose === 'string' ? data.purpose : '';
         if (purpose === 'recall' || purpose === 'bulletin_digest') return null;
         if (!body) return null;
-        return `[n:${n.id}] ${ts} context${via}${purpose ? ` (${purpose})` : ''}: ${body}`;
+        return { line: `[n:${n.id}] ${ts} context${via}${purpose ? ` (${purpose})` : ''}: ${formatBody(body)}` };
       }
       case 'approval':
-        return body ? `[n:${n.id}] ${ts} approval: ${body}` : null;
+        return body ? { line: `[n:${n.id}] ${ts} approval: ${body}` } : null;
       case 'meeting':
-        return body ? `[n:${n.id}] ${ts} meeting notes: ${body}` : null;
+        return body ? { line: `[n:${n.id}] ${ts} meeting notes: ${formatBody(body)}` } : null;
       default:
         return null;
     }
   }
 
-  function rejectedApprovals(threadId: number, since: number): string[] {
+  interface RejectedApproval {
+    line: string;
+    nodeId: number | null;
+    decidedAt: number;
+  }
+
+  function hasApprovalNoteColumn(): boolean {
     try {
-      return db
+      const cols = db.prepare<{ name: string }>("SELECT name FROM pragma_table_info('approvals')").all();
+      return cols.some((c) => c.name === 'note');
+    } catch {
+      return false;
+    }
+  }
+
+  function rejectedApprovals(threadId: number, since: number): RejectedApproval[] {
+    try {
+      const withNote = hasApprovalNoteColumn();
+      const rows = db
         .prepare<{
           id: string;
           tool: string;
           args: string;
           reason: string | null;
+          note?: string | null;
           node_id: number | null;
           decided_at: number;
         }>(
-          `SELECT id, tool, args, reason, node_id, decided_at FROM approvals
+          `SELECT id, tool, args, reason${withNote ? ', note' : ''}, node_id, decided_at FROM approvals
            WHERE thread_id = ? AND state = 'rejected' AND decided_at > ? ORDER BY decided_at`,
         )
-        .all(threadId, since)
-        .map(
-          (a) =>
-            `${a.node_id ? `[n:${a.node_id}] ` : ''}${isoMinute(a.decided_at)} the user REJECTED ${a.tool}(${truncate(a.args, 300)})${
-              a.reason ? ` — note: ${truncate(a.reason, 300)}` : ''
-            }`,
-        );
+        .all(threadId, since);
+      return rows.map((a) => {
+        const parts = [
+          `${a.node_id ? `[n:${a.node_id}] ` : ''}${isoMinute(a.decided_at)} the user REJECTED ${a.tool}(${truncate(a.args, 300)})`,
+        ];
+        if (a.note?.trim()) parts.push(`user note: ${truncate(a.note.trim(), 300)}`);
+        if (a.reason?.trim()) parts.push(`gate reason: ${truncate(a.reason.trim(), 300)}`);
+        return {
+          line: parts.join(' — '),
+          nodeId: a.node_id,
+          decidedAt: a.decided_at,
+        };
+      });
     } catch {
       return [];
     }
@@ -316,33 +386,52 @@ export function createReflector(d: ReflectorDeps): Reflector {
 
   /**
    * Trust and event time of a statement from its cited sources (the window's when none are
-   * cited). The LLM picks the citations, so when the window also holds external content a `user`
-   * citation only counts if that user turn actually supports the statement; otherwise the claim
-   * may have been injected by the external content and is capped at `agent`.
+   * cited). Whenever the window also holds external content, any claim that is uncited,
+   * assistant-only, or not supported by the cited user turns is downgraded to `external` so
+   * `canModify()` blocks overwrites of `user`/`agent` rows and routes them to `needs_review`.
    */
-  function provenance(w: ReflectWindow, ids: number[], statement?: string): { trust: MemoryTrust; eventTs: number } {
+  function provenance(
+    w: ReflectWindow,
+    ids: number[],
+    statement?: string | string[],
+  ): { trust: MemoryTrust; eventTs: number } {
+    const hasExternal = w.sources.some((s) => s.trust === 'external');
     const cited = w.sources.filter((s) => s.nodeId !== undefined && ids.includes(s.nodeId));
-    if (cited.length === 0) return { trust: w.trust, eventTs: w.endTs };
+    if (cited.length === 0) return { trust: hasExternal ? 'external' : w.trust, eventTs: w.endTs };
     let trust = combineTrust(cited.map((s) => s.trust));
-    if (trust === 'user' && statement && w.sources.some((s) => s.trust === 'external')) {
-      const userText = cited.filter((s) => s.trust === 'user').map((s) => s.text ?? s.line);
-      if (!supportedBy(statement, userText, [ctx.settings.get('user_name') ?? ''])) trust = 'agent';
+    if (hasExternal) {
+      if (trust === 'agent') {
+        trust = 'external';
+      } else if (trust === 'user') {
+        const checks = Array.isArray(statement) ? statement : statement ? [statement] : [];
+        const userText = cited.filter((s) => s.trust === 'user').map((s) => s.text ?? s.line);
+        const ignore = [ctx.settings.get('user_name') ?? ''];
+        if (checks.length === 0 || checks.some((st) => !supportedBy(st, userText, ignore))) {
+          trust = 'external';
+        }
+      }
     }
     return { trust, eventTs: Math.max(...cited.map((s) => s.ts)) };
   }
 
   /**
-   * May an insight with these cited causes be written? Insights learn from the agent's own
-   * experience: feedback, tool errors, rejected approvals, observations. They are blocked only
-   * when their cited evidence is entirely ingested external content (or, uncited, when the
-   * whole window is).
+   * May an insight with these cited causes be written? Requires at least one cited cause (or a
+   * standalone approval-rejection window with no source nodes) and every cited cause must carry
+   * a non-external causal signal. In a mixed window, assistant-only citations are also rejected.
    */
   function insightAllowed(w: ReflectWindow, ids: number[]): boolean {
-    const signals = (xs: WindowSource[]) => xs.map((s) => s.signal ?? s.trust);
-    const cited = w.sources.filter((s) => s.nodeId !== undefined && ids.includes(s.nodeId));
-    if (cited.length > 0) return signals(cited).some((t) => t !== 'external');
-    if (w.sources.length === 0) return w.extras.length > 0 && w.trust !== 'external';
-    return signals(w.sources).some((t) => t !== 'external');
+    const hasExternal = w.sources.some((s) => s.trust === 'external');
+    const citedSources = w.sources.filter((s) => s.nodeId !== undefined && ids.includes(s.nodeId));
+    const citedApprovalIds = ids.filter((id) => w.trustedSignalNodeIds?.has(id));
+    if (citedSources.length === 0 && citedApprovalIds.length === 0) {
+      return !hasExternal && w.sources.length === 0 && w.extras.length > 0 && w.trust !== 'external';
+    }
+    const signals = citedSources.map((s) =>
+      w.trustedSignalNodeIds?.has(s.nodeId!) ? ('user' as const) : (s.signal ?? s.trust),
+    );
+    if (!signals.every((t) => t !== 'external')) return false;
+    if (hasExternal && citedApprovalIds.length === 0 && citedSources.every((s) => s.isAssistant)) return false;
+    return true;
   }
 
   const createdBy = (t: MemoryTrust) =>
@@ -356,7 +445,7 @@ export function createReflector(d: ReflectorDeps): Reflector {
       for (const p of out.profile) {
         if (!p.key.trim() || !p.value.trim()) continue;
         const ids = sourceNodes(w, p.source_node_ids);
-        const prov = provenance(w, ids, p.value);
+        const prov = provenance(w, ids, [p.value, `${p.key.replace(/_/g, ' ')} ${p.value}`]);
         const r = await writer.setProfile(p.key, p.value, {
           trust: prov.trust,
           sourceNodeIds: ids,
@@ -369,6 +458,19 @@ export function createReflector(d: ReflectorDeps): Reflector {
       // Memories.
       for (const m of out.memories) {
         const ids = sourceNodes(w, m.source_node_ids);
+        if (m.op === 'retire') {
+          if (!m.id) continue;
+          const target = repo.headMemory(m.id);
+          const prov = provenance(w, ids, target ? target.text : m.text);
+          const r = writer.retire(m.id, truncate(`retired by reflection: ${m.text}`, 300), {
+            trust: prov.trust,
+            validTo: m.valid_to ?? prov.eventTs,
+            cause,
+          });
+          bump(s.memories, r.op);
+          if (r.op === 'blocked') s.blocked++;
+          continue;
+        }
         const prov = provenance(w, ids, m.text);
         const draft = {
           text: m.text,
@@ -382,17 +484,6 @@ export function createReflector(d: ReflectorDeps): Reflector {
           created_by: createdBy(prov.trust),
           trust: prov.trust,
         };
-        if (m.op === 'retire') {
-          if (!m.id) continue;
-          const r = writer.retire(m.id, truncate(`retired by reflection: ${m.text}`, 300), {
-            trust: prov.trust,
-            validTo: m.valid_to ?? prov.eventTs,
-            cause,
-          });
-          bump(s.memories, r.op);
-          if (r.op === 'blocked') s.blocked++;
-          continue;
-        }
         if (!m.text.trim()) continue;
         const r =
           m.op === 'update' && m.id && repo.getMemory(m.id)
@@ -481,11 +572,14 @@ export function createReflector(d: ReflectorDeps): Reflector {
       for (;;) {
         if (o.signal?.aborted) break;
         const failState = stateGet<WindowFailure>(ctx, failKey(threadId));
-        const failure = failState && cursor < failState.to ? failState : undefined;
+        const failure =
+          failState && (cursor < failState.to || (failState.cursor === cursor && cursor === failState.to))
+            ? failState
+            : undefined;
         const tries = failure?.cursor === cursor ? failure.tries : 0;
         const limit = failure ? Math.max(1, failure.size) : MAX_WINDOW_NODES;
         const rows = select.all(threadId, cursor, limit);
-        if (rows.length === 0) break;
+        if (rows.length === 0 && approvals.length === 0) break;
         const sources: WindowSource[] = [];
         let tokens = 0;
         let last = cursor;
@@ -496,45 +590,52 @@ export function createReflector(d: ReflectorDeps): Reflector {
             blocked = true;
             break;
           }
-          const line = nodeLine(n);
+          const tn: TrustNode = {
+            role: n.role,
+            kind: n.kind,
+            source_app: n.source_app,
+            status: n.status,
+            content: n.content,
+            data: parseJson<Record<string, unknown>>(n.data, {}),
+          };
+          const trust = nodeTrust(tn);
+          const rendered = nodeLine(n, trust);
           last = n.id;
           consumed++;
-          if (line) {
+          if (rendered) {
             ensureIndexed(n, n.content);
-            const tn: TrustNode = {
-              role: n.role,
-              kind: n.kind,
-              source_app: n.source_app,
-              status: n.status,
-              content: n.content,
-              data: parseJson<Record<string, unknown>>(n.data, {}),
-            };
             sources.push({
               anchor: `n:${n.id}`,
               nodeId: n.id,
               ts: n.occurred_at ?? n.created_at,
-              trust: nodeTrust(tn),
+              trust,
               signal: signalTrust(tn),
+              isAssistant: n.role === 'assistant' && n.kind === 'message',
+              ...(rendered.isToolError ? { isToolError: true } : {}),
+              ...(rendered.errorLine ? { errorLine: rendered.errorLine } : {}),
               text: truncate(n.content, MAX_NODE_CHARS),
-              line,
+              line: rendered.line,
             });
-            tokens += estimateTokens(line);
+            tokens += estimateTokens(rendered.line);
           }
           if (tokens > MAX_WINDOW_TOKENS) break;
         }
-        if (last === cursor) break; // the next node is still streaming
+        if (blocked && last === cursor) break; // the next node is still streaming
+        const approvalNodeIds = approvals.map((a) => a.nodeId).filter((id): id is number => id !== null && id > 0);
         const extras = [
-          ...sources.filter((x) => x.line.includes('(ERROR)')).map((x) => x.line.slice(0, 600)),
-          ...approvals,
+          ...sources.filter((x) => x.isToolError).map((x) => x.errorLine ?? x.line),
+          ...approvals.map((a) => a.line),
         ];
         if (sources.length > 0 || extras.length > 0) {
+          const timestamps = [...sources.map((x) => x.ts), ...approvals.map((a) => a.decidedAt)];
           const w: ReflectWindow = {
             label: `thread ${threadId}`,
             threadId,
             sources,
             extras,
-            nodeIds: new Set(sources.map((x) => x.nodeId!)),
-            endTs: sources.length ? Math.max(...sources.map((x) => x.ts)) : ctx.clock.now(),
+            nodeIds: new Set([...sources.map((x) => x.nodeId!), ...approvalNodeIds]),
+            trustedSignalNodeIds: new Set(approvalNodeIds),
+            endTs: timestamps.length ? Math.max(...timestamps) : ctx.clock.now(),
             trust: combineTrust(
               sources.map((x) => x.trust),
               'agent',
@@ -544,13 +645,25 @@ export function createReflector(d: ReflectorDeps): Reflector {
             total = mergeSummary(total, await runWindow(w, o.signal));
           } catch (err) {
             if (o.signal?.aborted) throw err;
+            if (!isDeterministicReflectError(err)) throw err;
+            if (consumed > 1) {
+              // Deterministic error on a multi-node window: shrink toward a single node before ever skipping.
+              const next: WindowFailure = {
+                cursor,
+                tries: 0,
+                size: Math.max(1, Math.floor(consumed / 4)),
+                to: Math.max(failure?.to ?? 0, last),
+                error: truncate(String(err), 300),
+              };
+              stateSet(ctx, failKey(threadId), next);
+              throw err;
+            }
             const n = tries + 1;
             if (n < MAX_WINDOW_ATTEMPTS) {
-              // Retried in smaller windows by the next memory.reflect job.
               const next: WindowFailure = {
                 cursor,
                 tries: n,
-                size: Math.max(1, Math.floor(consumed / 4)),
+                size: 1,
                 to: Math.max(failure?.to ?? 0, last),
                 error: truncate(String(err), 300),
               };
@@ -559,26 +672,27 @@ export function createReflector(d: ReflectorDeps): Reflector {
             }
             ctx.log.warn('reflector: giving up on a window after repeated failures', {
               thread: threadId,
-              from_node: cursor + 1,
+              from_node: consumed > 0 ? cursor + 1 : cursor,
               to_node: last,
               err: String(err),
             });
             audit(ctx, 'reflect.window_skipped', `thread:${threadId}`, {
-              from_node: cursor + 1,
+              from_node: consumed > 0 ? cursor + 1 : cursor,
               to_node: last,
               attempts: n,
               error: truncate(String(err), 300),
             });
           }
         }
+        const runAt = Math.max(ctx.clock.now(), ...approvals.map((a) => a.decidedAt));
         approvals = [];
         cursor = last;
-        stateSet(ctx, cursorKey(threadId), { last_node_id: cursor, last_run_at: ctx.clock.now() });
+        stateSet(ctx, cursorKey(threadId), { last_node_id: cursor, last_run_at: runAt });
         if (failState) {
           if (failure && last < failure.to) stateSet(ctx, failKey(threadId), { ...failure, cursor: last, tries: 0 });
           else stateDel(ctx, failKey(threadId));
         }
-        if (blocked || (rows.length < limit && last === rows[rows.length - 1]!.id)) break;
+        if (blocked || rows.length === 0 || (rows.length < limit && last === rows[rows.length - 1]!.id)) break;
       }
       if (!stored && total.windows === 0) {
         stateSet(ctx, cursorKey(threadId), { last_node_id: cursor, last_run_at: ctx.clock.now() });
@@ -624,7 +738,7 @@ export function createReflector(d: ReflectorDeps): Reflector {
       for (const r of rows) {
         const ts = r.occurred_at ?? r.ingested_at;
         const anchor = r.node_id ? `n:${r.node_id}` : `c:${r.id}`;
-        const line = `[${anchor}] ${isoMinute(ts)} via ${r.app_id}: ${truncate(r.content, MAX_NODE_CHARS)}`;
+        const line = `[${anchor}] ${isoMinute(ts)} via ${r.app_id}: ${wrapUntrusted(truncate(r.content, MAX_NODE_CHARS))}`;
         if (!indexer.isIndexed({ type: 'context_item', id: r.id })) {
           indexer.index({ type: 'context_item', id: r.id }, r.content, ts);
         }

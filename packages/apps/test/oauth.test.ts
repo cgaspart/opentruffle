@@ -130,7 +130,7 @@ describe('OAuth helpers', () => {
 
 describe('OAuth against a mock authorization server', () => {
   let as: MockAuthServer;
-  const http = { fetch: (...a: Parameters<typeof fetch>) => fetch(...a), now: () => Date.now() };
+  const http = { fetch: (...a: Parameters<typeof fetch>) => fetch(...a), now: () => Date.now(), dev: true };
   beforeEach(async () => {
     as = await startMockAuthServer(notesTools);
   });

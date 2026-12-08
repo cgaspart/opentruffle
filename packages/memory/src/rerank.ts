@@ -29,6 +29,15 @@ export interface RerankEngineOptions extends InferenceDeps {
 /** `/v1/rerank` client (llama.cpp's Jina/Cohere-compatible rerank route). */
 export const createRerankEngine = ((deps: RerankEngineOptions): RerankEngine => {
   const doFetch = deps.fetch ?? fetch;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(deps.baseUrl);
+  } catch {
+    throw new RerankError(`invalid rerank baseUrl: ${deps.baseUrl}`);
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new RerankError(`unsupported rerank baseUrl scheme: ${parsedUrl.protocol}`);
+  }
   const base = deps.baseUrl.replace(/\/+$/, '');
   const timeoutMs = deps.timeoutMs ?? RERANK_ENGINE_DEFAULTS.timeoutMs;
   const maxChars = deps.maxDocChars ?? 2000;
@@ -57,20 +66,33 @@ export const createRerankEngine = ((deps: RerankEngineOptions): RerankEngine => 
         const text = await res.text().catch(() => '');
         throw new RerankError(`rerank failed (${res.status}): ${text.slice(0, 200)}`);
       }
-      let body: { results?: { index?: number; relevance_score?: number; score?: number }[] };
+      let body: unknown;
       try {
-        body = (await res.json()) as typeof body;
+        body = await res.json();
       } catch (err) {
         throw new RerankError('rerank response is not JSON', { cause: err });
       }
-      if (!Array.isArray(body.results)) throw new RerankError('rerank response has no results');
+      if (!body || typeof body !== 'object' || !Array.isArray((body as { results?: unknown }).results)) {
+        throw new RerankError('rerank response has no results');
+      }
       const out: RerankResult[] = [];
-      for (const r of body.results) {
-        const score = r.relevance_score ?? r.score;
-        if (!Number.isInteger(r.index) || r.index! < 0 || r.index! >= documents.length || typeof score !== 'number') {
-          throw new RerankError(`rerank response has an invalid result ${JSON.stringify(r)}`);
+      for (const raw of (body as { results: unknown[] }).results) {
+        if (!raw || typeof raw !== 'object') {
+          throw new RerankError(`rerank response has an invalid result ${JSON.stringify(raw)}`);
         }
-        out.push({ index: r.index!, score });
+        const r = raw as { index?: unknown; relevance_score?: unknown; score?: unknown };
+        const score = r.relevance_score ?? r.score;
+        if (
+          typeof r.index !== 'number' ||
+          !Number.isInteger(r.index) ||
+          r.index < 0 ||
+          r.index >= documents.length ||
+          typeof score !== 'number' ||
+          !Number.isFinite(score)
+        ) {
+          throw new RerankError(`rerank response has an invalid result ${JSON.stringify(raw)}`);
+        }
+        out.push({ index: r.index, score });
       }
       return out;
     },
@@ -111,7 +133,17 @@ export async function rerankScores(
       }),
     ]);
     const raw = new Array<number | undefined>(documents.length).fill(undefined);
-    for (const r of results) if (r.index >= 0 && r.index < documents.length) raw[r.index] = r.score;
+    for (const r of results) {
+      if (
+        Number.isInteger(r.index) &&
+        r.index >= 0 &&
+        r.index < documents.length &&
+        typeof r.score === 'number' &&
+        Number.isFinite(r.score)
+      ) {
+        raw[r.index] = r.score;
+      }
+    }
     const present = raw.filter((x): x is number => x !== undefined);
     if (present.length === 0) return null;
     const norm = normalizeRerankScores(present);

@@ -5,6 +5,7 @@ import {
   type Exec,
   type ExecOptions,
   type ExecResult,
+  encodeSingleFileTar,
   RunnerError,
 } from '../src/index.js';
 import { apps, type Harness, harness, toolCtx, until } from './helpers.js';
@@ -256,7 +257,9 @@ describe('installing an OCI image with Podman', () => {
     ].join('\n');
     p = fakePodman((args, o) => {
       if (args[0] === 'image') return { stdout: JSON.stringify([{ Id: 'img', Digest: digest, Size: 1000 }]) };
-      if (args.includes('--entrypoint')) return { stdout: manifest };
+      if (args[0] === 'cp' && args[1]?.endsWith(':/opentruffle.app.yaml') && args[2] === '-') {
+        return { stdoutBuffer: encodeSingleFileTar('opentruffle.app.yaml', manifest) };
+      }
       if (args[0] === 'port') return { stdout: `127.0.0.1:${port}\n` };
       if (args[0] === 'run' && args.includes('--rm')) {
         o.onStdoutLine?.(JSON.stringify({ type: 'context', content: `from ${o.env?.OT_CORE_URL}` }));
@@ -288,9 +291,9 @@ describe('installing an OCI image with Podman', () => {
     const { app_token } = (await m.vault.get(`connection:${id}`)) as { app_token: string };
     expect(mcp.log.every((l) => l.authorization === `Bearer ${app_token}`)).toBe(true);
 
-    // Containers reach core through host.containers.internal.
+    // Containers reach core through the mounted Unix domain socket, never host.containers.internal.
     expect(await m.runCycle(id)).toEqual({ items: 1, auth_failure: false });
-    expect(h.sink.items[0]!.content).toBe('from http://host.containers.internal:8443');
+    expect(h.sink.items[0]!.content).toBe('from unix:///run/opentruffle/context.sock');
 
     // Uninstall stops the server, removes leftover containers and the image.
     expect(await m.uninstall(app.id)).toBe(true);

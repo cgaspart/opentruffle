@@ -191,7 +191,16 @@ export class ThreadStore {
   /** Mark read up to `nodeId` (default: the latest node). Never moves the marker backwards. */
   markRead(id: number, nodeId?: number): Thread {
     const t = this.require(id);
-    const target = nodeId ?? t.latest_node_id;
+    let target: number | null;
+    if (nodeId !== undefined) {
+      const row = this.db.prepare<{ thread_id: number }>('SELECT thread_id FROM nodes WHERE id = ?').get(nodeId);
+      if (!row || row.thread_id !== id) {
+        throw new ThreadError('invalid', `node ${nodeId} does not belong to thread ${id}`);
+      }
+      target = t.latest_node_id !== null ? Math.min(nodeId, t.latest_node_id) : null;
+    } else {
+      target = t.latest_node_id;
+    }
     if (target === null || (t.last_read_node_id !== null && t.last_read_node_id >= target)) return t;
     return this.update(id, { last_read_node_id: target }, { touch: false });
   }

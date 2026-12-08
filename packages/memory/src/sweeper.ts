@@ -47,9 +47,12 @@ const MAX_CANDIDATES = 12;
 
 /** Case-insensitive literal replacement (the fallback when the LLM verdict is unavailable). */
 export function literalRewrite(text: string, oldText: string, newText: string): string | null {
-  const re = new RegExp(oldText.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  const needle = oldText.trim();
+  if (!needle) return null;
+  const re = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
   if (!re.test(text)) return null;
-  return text.replace(re, newText.trim());
+  const rep = newText.trim();
+  return text.replace(re, () => rep);
 }
 
 export function createSweeper(d: {
@@ -97,11 +100,14 @@ export function createSweeper(d: {
         if (oldWords.size && rank >= 5 && !contentWords(h.text).some((w) => oldWords.has(w))) continue;
         if (h.owner.type === 'memory') {
           const m = repo.getMemory(h.owner.id);
-          if (m && m.retired_at === null) add({ type: 'memory', id: m.id, text: m.text, trust: m.trust ?? 'agent' });
+          if (m && m.retired_at === null && (m.valid_to == null || m.valid_to > now)) {
+            add({ type: 'memory', id: m.id, text: m.text, trust: m.trust ?? 'agent' });
+          }
         } else if (h.owner.type === 'profile') {
           const p = repo.getProfile(h.owner.id);
-          if (p && p.retired_at === null)
+          if (p && p.retired_at === null && (p.valid_to == null || p.valid_to > now)) {
             add({ type: 'profile', id: p.id, text: `${p.key}: ${p.value}`, trust: p.trust ?? 'user' });
+          }
         }
       }
     } catch (err) {
@@ -233,10 +239,23 @@ export function createSweeper(d: {
             repo.retireProfile(t.id, 'corrected', { retract: true });
             changes.push({ target_type: 'profile', target_id: t.id, action: 'retire' });
           } else {
-            const cur = repo.getProfile(t.id)!;
+            const cur = repo.getProfile(t.id);
+            if (!cur || cur.retired_at !== null) {
+              changes.push({ target_type: 'profile', target_id: t.id, action: 'no_change', reason: 'not active' });
+              continue;
+            }
             const value = newText!.toLowerCase().startsWith(`${cur.key.toLowerCase()}:`)
               ? newText!.slice(cur.key.length + 1).trim()
               : newText!;
+            if (!value || normText(value) === normText(cur.value)) {
+              changes.push({
+                target_type: 'profile',
+                target_id: t.id,
+                action: 'no_change',
+                reason: !value ? 'empty profile value' : 'already states the correction',
+              });
+              continue;
+            }
             const entry = repo.supersedeProfile(
               t.id,
               { value },

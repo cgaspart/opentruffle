@@ -7,7 +7,7 @@ import {
   RETRIEVAL,
 } from '@opentruffle/shared';
 import { emitChanged, type MemoryContext } from './context.js';
-import type { Indexer } from './indexer.js';
+import { type Indexer, VEC_DIM } from './indexer.js';
 import { batches, blobVec, cosine, isStopword, parseStringArray, placeholders, uniq, vecBlob } from './util.js';
 
 export interface EntityRow {
@@ -211,7 +211,7 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
            ELSE MAX(entity_links.valid_to, excluded.valid_to) END`,
     ),
     closeLinksTo: db.prepare(
-      'UPDATE entity_links SET valid_to = ? WHERE target_type = ? AND target_id = ? AND valid_to IS NULL',
+      'UPDATE entity_links SET valid_to = ? WHERE target_type = ? AND target_id = ? AND (valid_to IS NULL OR valid_to > ?)',
     ),
     linksTo: db.prepare<EntityLinkRow>('SELECT * FROM entity_links WHERE target_type = ? AND target_id = ?'),
     deleteLinksTo: db.prepare('DELETE FROM entity_links WHERE target_type = ? AND target_id = ?'),
@@ -250,7 +250,13 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
     indexer.index({ type: 'entity', id }, entityText(e), e.updated_at);
   };
 
-  const addAliases = (e: Entity, names: string[]): string[] => {
+  const ownedByOther = (norm: string, kind: EntityKind, selfId?: string): boolean => {
+    if (!isStrongAlias(norm)) return false;
+    const owners = stmt.byAlias.all(norm).filter((r) => r.kind === kind);
+    return owners.length > 0 && owners.every((r) => r.id !== selfId);
+  };
+
+  const addAliases = (e: Entity, names: string[], allowTakenStrong = false): string[] => {
     const known = new Set(e.aliases.map(normalizeAlias));
     known.add(normalizeAlias(e.name));
     const added: string[] = [];
@@ -258,6 +264,7 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
       const trimmed = n.trim();
       const norm = normalizeAlias(trimmed);
       if (!norm) continue;
+      if (!allowTakenStrong && ownedByOther(norm, e.kind, e.id)) continue;
       stmt.addAlias.run(norm, e.id);
       if (!known.has(norm)) {
         known.add(norm);
@@ -359,11 +366,12 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
     resolve(d, vec) {
       const name = d.name.trim();
       const names = uniq([name, ...(d.aliases ?? []).map((a) => a.trim())]).filter((n) => normalizeAlias(n));
-      const pick = (hits: Entity[]): Entity | undefined => {
+      const pick = (hits: Entity[], preferred?: string): Entity | undefined => {
         if (hits.length <= 1) return hits[0];
+        const targetNorm = normalizeAlias(preferred ?? name);
         // Several entities share this alias: the one named exactly so, else the closest name
         // embedding, else the oldest.
-        const exact = hits.find((h) => normalizeAlias(h.name) === normalizeAlias(name));
+        const exact = hits.find((h) => normalizeAlias(h.name) === targetNorm);
         if (exact) return exact;
         if (vec) {
           const scored = hits
@@ -376,53 +384,73 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
         }
         return hits[0];
       };
-      return db.transaction((): ResolveResult => {
-        const accept = (hit: Entity): ResolveResult => {
+      let changed: { op: 'create' | 'update'; id: string; cause?: string } | null = null;
+      const result = db.transaction((): ResolveResult => {
+        const accept = (hit: Entity, matchedBy: 'alias' | 'embedding' = 'alias'): ResolveResult => {
           const added = addAliases(hit, names);
           if (added.length) {
             reindex(hit.id);
-            emitChanged(ctx, { entity: 'entity', op: 'update', id: hit.id, cause: 'alias_merge' });
+            changed = { op: 'update', id: hit.id, cause: 'alias_merge' };
           }
-          return { entity: get(hit.id)!, created: false, aliasesAdded: added, matchedBy: 'alias' };
+          return { entity: get(hit.id)!, created: false, aliasesAdded: added, matchedBy };
         };
-        // The draft's own name first.
-        const byName = pick(findByAlias(name, d.kind));
-        if (byName) return accept(byName);
-        // Secondary aliases: a strong alias (full name, address) identifies the entity; a
-        // short one ("Sarah") is only a candidate, confirmed by a compatible name or a close
-        // name embedding — two Sarahs must not merge.
+        // 1. Match strong aliases across `[name, ...aliases]` first so a shared weak first name
+        //    never steals a strong alias belonging to another entity.
+        for (const n of names) {
+          if (!isStrongAlias(n)) continue;
+          const hit = pick(findByAlias(n, d.kind), n);
+          if (hit) return accept(hit);
+        }
+        // 2. Weak primary name fallback (only when compatible with any multi-word aliases on the draft).
+        if (!isStrongAlias(name)) {
+          const extraMultiWord = names.slice(1).filter((a) => isStrongAlias(a) && !/[@#]/.test(a));
+          const hits = findByAlias(name, d.kind).filter(
+            (h) => extraMultiWord.length === 0 || extraMultiWord.every((a) => namesCompatible(h.name, a)),
+          );
+          const byName = pick(hits);
+          if (byName) return accept(byName);
+        }
+        // 3. Weak secondary aliases: require a compatible canonical name or close name embedding.
         for (const n of names.slice(1)) {
+          if (isStrongAlias(n)) continue;
           for (const hit of findByAlias(n, d.kind)) {
-            if (isStrongAlias(n) || namesCompatible(hit.name, name)) return accept(hit);
+            if (namesCompatible(hit.name, name)) return accept(hit);
             const v = vec ? stmt.getVec.get(hit.id) : undefined;
             if (vec && v && cosine(vec, blobVec(v.embedding)) > RETRIEVAL.entityMergeCosine) return accept(hit);
           }
         }
+        // 4. Same-kind name embedding similarity.
         if (vec) {
           const best = similar(d.kind, vec, 1)[0];
           if (best && best.sim > RETRIEVAL.entityMergeCosine) {
             const hit = get(best.id)!;
-            const added = addAliases(hit, names);
-            if (added.length) {
-              reindex(hit.id);
-              emitChanged(ctx, { entity: 'entity', op: 'update', id: hit.id, cause: 'alias_merge' });
-            }
-            return { entity: get(hit.id)!, created: false, aliasesAdded: added, matchedBy: 'embedding' };
+            return accept(hit, 'embedding');
           }
         }
+        // 5. Create new canonical entity (never attaching strong aliases uniquely owned elsewhere).
         const id = ctx.newId();
         const now = ctx.clock.now();
-        const aliases = names.filter((n) => normalizeAlias(n) !== normalizeAlias(name));
-        stmt.insert.run(id, d.kind, name, JSON.stringify(aliases), now, now);
-        for (const n of names) stmt.addAlias.run(normalizeAlias(n), id);
+        const safeSecondary = names
+          .filter((n) => normalizeAlias(n) !== normalizeAlias(name))
+          .filter((n) => !ownedByOther(normalizeAlias(n), d.kind));
+        stmt.insert.run(id, d.kind, name, JSON.stringify(safeSecondary), now, now);
+        const primaryNorm = normalizeAlias(name);
+        if (primaryNorm) stmt.addAlias.run(primaryNorm, id);
+        for (const n of safeSecondary) stmt.addAlias.run(normalizeAlias(n), id);
         if (vec) stmt.storeVec.run(id, vecBlob(vec), now);
         reindex(id);
-        emitChanged(ctx, { entity: 'entity', op: 'create', id });
+        changed = { op: 'create', id };
         return { entity: get(id)!, created: true, aliasesAdded: [], matchedBy: 'created' };
       })();
+      if (changed) {
+        const ev = changed as { op: 'create' | 'update'; id: string; cause?: string };
+        emitChanged(ctx, { entity: 'entity', op: ev.op, id: ev.id, ...(ev.cause ? { cause: ev.cause } : {}) });
+      }
+      return result;
     },
     similar,
     storeEmbedding(id, vec) {
+      if (vec.length !== VEC_DIM) throw new RangeError(`entity embedding dimension ${vec.length} != ${VEC_DIM}`);
       stmt.storeVec.run(id, vecBlob(vec), ctx.clock.now());
     },
     embedding(id) {
@@ -434,7 +462,7 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
       stmt.upsertLink.run(entityId, targetType, targetId, rel, o.weight ?? 1, o.validFrom ?? null, o.validTo ?? null);
     },
     closeLinksTo(targetType, targetId, validTo) {
-      stmt.closeLinksTo.run(validTo, targetType, targetId);
+      stmt.closeLinksTo.run(validTo, targetType, targetId, validTo);
     },
     copyLinks(targetType, fromId, toId, validFrom) {
       for (const l of stmt.linksTo.all(targetType, fromId)) {
@@ -456,7 +484,7 @@ export function createEntities(ctx: MemoryContext, indexer: Indexer): Entities {
         const keep = get(keepId);
         const drop = get(dropId);
         if (!keep || !drop) return;
-        addAliases(keep, [drop.name, ...drop.aliases]);
+        addAliases(keep, [drop.name, ...drop.aliases], true);
         db.prepare('UPDATE OR IGNORE entity_aliases SET entity_id = ? WHERE entity_id = ?').run(keepId, dropId);
         db.prepare('DELETE FROM entity_aliases WHERE entity_id = ?').run(dropId);
         // Outgoing links of the dropped entity.

@@ -38,8 +38,12 @@ export interface AppRuntimeRow {
   source_ref: string | null;
   image_ref: string | null;
   source_dir: string | null;
-  /** `{foreground_command?, explicit_permission}` (manifest extensions, see manifest.ts). */
-  install_config: { foreground_command?: string[]; explicit_permission?: boolean };
+  /** `{foreground_command?, explicit_permission, update_strategy?}` (manifest extensions, see manifest.ts). */
+  install_config: {
+    foreground_command?: string[];
+    explicit_permission?: boolean;
+    update_strategy?: 'catalog' | 'oci' | 'none';
+  };
   latest_digest: string | null;
   checked_at: number | null;
   updated_at: number;
@@ -485,6 +489,13 @@ export interface AppsRuntime {
   authOk(connectionId: string): Promise<void>;
   /** Long-running background processes (`default_schedule: {kind: always}`). */
   supervisor: BackgroundSupervisor;
+  /** Per-runtime single-flight OAuth refresh table keyed by vault ref. */
+  refreshing?: Map<string, RefreshSlot>;
+}
+
+export interface RefreshSlot {
+  promise: Promise<OAuthTokens | undefined>;
+  force: boolean;
 }
 
 export interface BackgroundSupervisor {
@@ -506,7 +517,7 @@ export const isRejectedRefresh = (err: unknown): err is OAuthError =>
 
 export interface ForegroundRegistry {
   /** Start (or reuse) a connection's foreground server; `release()` arms the idle stop. */
-  acquire(connectionId: string): Promise<{ url: string; release(): Promise<void> }>;
+  acquire(connectionId: string): Promise<{ url: string; internalUrl?: string; release(): Promise<void> }>;
   /** Stop a connection's server now (credentials rotated, app updated, connection removed). */
   restart(connectionId: string): Promise<void>;
   stopAll(): Promise<void>;
@@ -530,35 +541,62 @@ export async function loadSecrets(
   return { values: {}, ...(rec ?? {}) } as StoredSecrets;
 }
 
+const fallbackRefreshing = new WeakMap<object, Map<string, RefreshSlot>>();
+
+function refreshingMap(
+  rt: Pick<AppsRuntime, 'vault'> & Partial<Pick<AppsRuntime, 'refreshing'>>,
+): Map<string, RefreshSlot> {
+  if (rt.refreshing) return rt.refreshing;
+  let m = fallbackRefreshing.get(rt.vault);
+  if (!m) {
+    m = new Map();
+    fallbackRefreshing.set(rt.vault, m);
+  }
+  return m;
+}
+
 /**
  * The connection's OAuth tokens, refreshed when they expire within `skewMs`. Throws OAuthError
  * when the refresh is rejected (the caller counts that as an auth failure).
  */
 export async function freshTokens(
-  rt: Pick<AppsRuntime, 'vault' | 'http'>,
+  rt: Pick<AppsRuntime, 'vault' | 'http'> & Partial<Pick<AppsRuntime, 'refreshing'>>,
   conn: Pick<Connection, 'vault_ref'>,
   o: { force?: boolean; skewMs?: number } = {},
 ): Promise<OAuthTokens | undefined> {
-  const s = await loadSecrets(rt, conn);
-  if (!s.oauth) return undefined;
-  if (!o.force && !tokenExpired(s.oauth, rt.http.now(), o.skewMs)) return s.oauth;
-  const client = s.client;
-  const registration = client?.registration;
-  if (!client || !registration || !s.oauth.refresh_token) {
-    if (!o.force && s.oauth.expires_at === undefined) return s.oauth;
-    throw new OAuthError('the access token expired and cannot be refreshed', 'invalid_grant');
+  const key = conn.vault_ref;
+  if (!key) return undefined;
+  const map = refreshingMap(rt);
+  for (;;) {
+    // Acquire single-flight BEFORE loadSecrets so concurrent callers never read the same
+    // expiring token and send duplicate rotated refresh tokens.
+    const inflight = map.get(key);
+    if (inflight) {
+      if (!o.force || inflight.force) return inflight.promise;
+      await inflight.promise.catch(() => undefined);
+      continue;
+    }
+    const slot: RefreshSlot = {
+      force: !!o.force,
+      promise: (async (): Promise<OAuthTokens | undefined> => {
+        const s = await loadSecrets(rt, conn);
+        if (!s.oauth) return undefined;
+        if (!o.force && !tokenExpired(s.oauth, rt.http.now(), o.skewMs)) return s.oauth;
+        const client = s.client;
+        const registration = client?.registration;
+        if (!client || !registration || !s.oauth.refresh_token) {
+          if (!o.force && s.oauth.expires_at === undefined) return s.oauth;
+          throw new OAuthError('the access token expired and cannot be refreshed', 'invalid_grant');
+        }
+        return refreshNow(rt, conn, s.oauth, { ...client, registration });
+      })().finally(() => {
+        if (map.get(key) === slot) map.delete(key);
+      }),
+    };
+    map.set(key, slot);
+    return slot.promise;
   }
-  // One refresh per connection at a time: providers rotate refresh tokens, so a second
-  // concurrent refresh would present an already-used token and be rejected.
-  const key = conn.vault_ref ?? '';
-  const inflight = refreshing.get(key);
-  if (inflight) return inflight;
-  const p = refreshNow(rt, conn, s.oauth, { ...client, registration }).finally(() => refreshing.delete(key));
-  refreshing.set(key, p);
-  return p;
 }
-
-const refreshing = new Map<string, Promise<OAuthTokens>>();
 
 async function refreshNow(
   rt: Pick<AppsRuntime, 'vault' | 'http'>,
@@ -581,8 +619,17 @@ async function refreshNow(
     tokens,
     rt.http,
   );
-  // Re-read so a concurrent secrets update (reconnect) is not overwritten.
-  const current = await loadSecrets(rt, conn);
+  // Re-read the raw vault record: abort writing if the connection was deleted (never resurrect)
+  // or if a concurrent reconnect replaced the OAuth tokens while we were refreshing.
+  const rawCurrent = (await rt.vault.get(conn.vault_ref!)) as Partial<StoredSecrets> | null;
+  if (!rawCurrent) return next;
+  if (
+    rawCurrent.oauth &&
+    (rawCurrent.oauth.access_token !== tokens.access_token || rawCurrent.oauth.refresh_token !== tokens.refresh_token)
+  ) {
+    return rawCurrent.oauth;
+  }
+  const current: StoredSecrets = { values: {}, ...rawCurrent };
   await rt.vault.put(conn.vault_ref!, { ...current, oauth: next } as unknown as Record<string, unknown>);
   return next;
 }
@@ -766,6 +813,7 @@ export function createForegroundRegistry(rt: () => AppsRuntime, o: { keepAliveMs
       let released = false;
       return {
         url: s.handle.url,
+        ...(s.handle.internalUrl ? { internalUrl: s.handle.internalUrl } : {}),
         async release() {
           if (released) return;
           released = true;

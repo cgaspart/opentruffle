@@ -21,6 +21,7 @@ import {
   isRejectedRefresh,
 } from './connections.js';
 import { McpAuthError } from './mcp-manager.js';
+import { LINE_OVERFLOW_MARKER } from './runners/exec.js';
 
 // ---------------------------------------------------------------------------
 // Background cycles (§4.9 Runtime, A1–A5): run the app's cycle command (or a built-in app's
@@ -35,6 +36,9 @@ export type ParsedCycleLine = CycleLine | { type: 'invalid'; raw: string; error:
 
 /** Parse one stdout line. Blank lines yield null; anything that is not a valid CycleLine is `invalid`. */
 export function parseCycleLine(raw: string): ParsedCycleLine | null {
+  if (raw === LINE_OVERFLOW_MARKER) {
+    return { type: 'invalid', raw: '', error: 'line exceeded 1 MiB limit' };
+  }
   const line = raw.trim();
   if (!line) return null;
   let obj: unknown;
@@ -208,6 +212,7 @@ export async function executeCycle(
   const run: CycleRun = { items: 0, authFailures: 0, needsAuth: false, invalid: 0 };
   const started = rt.deps.clock.now();
   let error: string | undefined;
+  let authError: string | undefined;
   let cursor: string | undefined;
   // Aborted by the caller, by the timeout, or once the connection needs to sign in again.
   const ac = new AbortController();
@@ -217,6 +222,7 @@ export async function executeCycle(
 
   const onAuthFailure = async (detail?: string) => {
     run.authFailures++;
+    authError = detail?.trim() || 'authentication failed';
     if (await rt.authFailed(conn.id, detail)) {
       run.needsAuth = true;
       ac.abort(new Error('needs_auth'));
@@ -265,10 +271,13 @@ export async function executeCycle(
         // Throws OAuthError when the refresh token was revoked: counted as an auth failure below.
         const env = await appEnv(rt, app.id, conn, {
           container: runner.kind === 'podman',
-          ...(fg ? { mcpUrl: fg.url } : {}),
+          ...(fg ? { mcpUrl: fg.internalUrl ?? fg.url } : {}),
         });
-        // Lines are handled in order: context submits and auth failures are awaited one by one.
-        let chain: Promise<void> = Promise.resolve();
+        // Lines are handled in order through a single bounded drain loop so async work applies
+        // backpressure to the child's stdout stream without accumulating a promise chain.
+        const pending: string[] = [];
+        let drainHead = 0;
+        let draining: Promise<void> | null = null;
         const handle = async (raw: string) => {
           const l = parseCycleLine(raw);
           if (!l) return;
@@ -283,6 +292,9 @@ export async function executeCycle(
                 ...(l.external_id ? { external_id: l.external_id } : {}),
                 ...(l.occurred_at !== undefined ? { occurred_at: l.occurred_at } : {}),
               });
+              // Supervised `{kind: always}` processes never return normally while healthy, so
+              // reset prior auth failure counters once they emit context cleanly.
+              if (o.timeoutMs === null && run.authFailures === 0) await rt.authOk(conn.id);
               return;
             case 'auth_failure':
               await onAuthFailure(l.detail);
@@ -295,6 +307,30 @@ export async function executeCycle(
               log.debug('ignored non-JSONL stdout line', { line: l.raw, error: l.error });
           }
         };
+        const drain = async () => {
+          try {
+            while (drainHead < pending.length) {
+              const line = pending[drainHead++]!;
+              if (drainHead >= 64 && drainHead * 2 >= pending.length) {
+                pending.splice(0, drainHead);
+                drainHead = 0;
+              }
+              try {
+                await handle(line);
+              } catch (err: unknown) {
+                error ??= `context submit failed: ${String(err)}`;
+              }
+            }
+          } finally {
+            pending.length = 0;
+            drainHead = 0;
+            draining = null;
+          }
+        };
+        const noNetwork =
+          !app.manifest.foreground &&
+          ((app.manifest.network !== undefined && app.manifest.network.egress.length === 0) ||
+            (!app.manifest.requires_internet && (app.manifest.network?.egress.length ?? 0) === 0));
         const outcome = await runner.run(
           {
             appId: app.id,
@@ -304,22 +340,20 @@ export async function executeCycle(
             command: app.manifest.background.command,
             env,
             dataDir: appDataDir(rt, app.id),
-            egress: app.manifest.network?.egress ?? [],
+            egress: noNetwork ? 'none' : (app.manifest.network?.egress ?? []),
           },
           {
             onStdoutLine: (line) => {
-              chain = chain
-                .then(() => handle(line))
-                .catch((err: unknown) => {
-                  error ??= `context submit failed: ${String(err)}`;
-                });
+              pending.push(line);
+              draining ??= drain();
+              return draining;
             },
             onStderrLine: (line) => log.debug('app stderr', { line }),
             signal: ac.signal,
             ...(o.timeoutMs !== null ? { timeoutMs: o.timeoutMs } : {}),
           },
         );
-        await chain;
+        while (draining) await draining;
         if (run.needsAuth) {
           // Stopped on purpose: the connection needs the user.
         } else if (outcome.killed) error = outcome.killed === 'timeout' ? 'cycle timed out' : 'cycle aborted';
@@ -342,8 +376,12 @@ export async function executeCycle(
   }
 
   if (run.authFailures === 0 && !error) await rt.authOk(conn.id);
-  const status = run.needsAuth ? 'needs_auth' : error ? 'error' : 'ok';
-  rt.repo.patchState(conn.id, { last_cycle_at: started, last_cycle_status: status, last_error: error ?? null });
+  const status = run.needsAuth ? 'needs_auth' : error || run.authFailures > 0 ? 'error' : 'ok';
+  rt.repo.patchState(conn.id, {
+    last_cycle_at: started,
+    last_cycle_status: status,
+    last_error: error ?? (run.authFailures > 0 ? (authError ?? 'authentication failed') : null),
+  });
   log.info('background cycle finished', {
     items: run.items,
     auth_failures: run.authFailures,

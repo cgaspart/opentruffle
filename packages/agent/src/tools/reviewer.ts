@@ -4,18 +4,22 @@ import {
   type Insight,
   type Logger,
   type MemoryApi,
+  type Node,
   type ResolvedToolCall,
   ReviewerVerdict,
   SLOTS,
   type ToolCtx,
 } from '@opentruffle/shared';
 import { z } from 'zod';
-import type { NodeStore } from '../nodes.js';
+import { byRenderKey, type NodeStore, renderKey } from '../nodes.js';
 import { PREEMPTIBLE_TRIGGERS, type SlotLease, type SlotManager, TRIGGER_PRIORITY } from '../slots.js';
+import type { ThreadStore } from '../threads.js';
 import { parseJson, truncate } from '../util.js';
 import type { Reviewer } from './gate.js';
 
 const VERDICT_SCHEMA = z.toJSONSchema(ReviewerVerdict) as Record<string, unknown>;
+/** Max serialized characters of tool arguments passed to the auto-review prompt. */
+const MAX_REVIEW_ARGS_CHARS = 4000;
 
 export interface ReviewerDeps {
   chat: ChatEngine;
@@ -23,6 +27,8 @@ export interface ReviewerDeps {
   clock: Clock;
   log: Logger;
   memory?: MemoryApi;
+  /** Used to exclude pre-reset history from the thread excerpt. */
+  threads?: ThreadStore;
   /**
    * Slot leases (§4.1): the reviewer runs on slot 3 under the same exclusive-slot and preemption
    * rules as compaction and worker runs. Without it (unit tests) requests go out unleased.
@@ -32,24 +38,67 @@ export interface ReviewerDeps {
   prompt: string;
 }
 
-/** Thread excerpt for the reviewer: the last few user/assistant/tool turns as plain text. */
-export function threadExcerpt(nodes: NodeStore, threadId: number, maxNodes = 12, maxChars = 6000): string {
+export interface ExcerptEntry {
+  id: number;
+  role: Node['role'];
+  kind: Node['kind'];
+  tool?: string;
+  untrusted: boolean;
+  text: string;
+}
+
+function threadExcerptEntries(
+  nodes: NodeStore,
+  threadId: number,
+  maxNodes = 12,
+  maxChars = 6000,
+  resetNodeId = 0,
+): ExcerptEntry[] {
   const rows = nodes
     .query(
       `SELECT * FROM nodes WHERE thread_id = ? AND role IN ('user', 'assistant', 'tool', 'context')
-         AND kind IN ('message', 'tool_call', 'tool_result', 'context_item') AND status <> 'pending'
-       ORDER BY id DESC LIMIT ?`,
+         AND kind IN ('message', 'tool_call', 'tool_result', 'context_item')
+         AND status NOT IN ('pending', 'fence_lost', 'streaming')
+         AND (kind <> 'tool_call' OR status = 'ok')
+         AND (id > ? OR json_extract(data, '$.injected_after') >= ?)
+       ORDER BY COALESCE(json_extract(data, '$.injected_after') + 0.5, id) DESC, id DESC LIMIT ?`,
       threadId,
+      resetNodeId,
+      resetNodeId,
       maxNodes,
     )
-    .reverse();
-  const lines = rows.map((n) => {
-    const who = n.kind === 'tool_call' ? `assistant→${String(n.data?.name ?? 'tool')}` : n.role;
-    return `[n:${n.id}] ${who}: ${truncate(n.content.replace(/\s+/g, ' ').trim(), 600)}`;
-  });
-  let out = lines.join('\n');
-  if (out.length > maxChars) out = out.slice(out.length - maxChars);
-  return out;
+    .filter((n) => renderKey(n) > resetNodeId)
+    .sort(byRenderKey);
+  const entries: ExcerptEntry[] = rows.map((n) => ({
+    id: n.id,
+    role: n.role,
+    kind: n.kind,
+    ...(n.kind === 'tool_call' || n.kind === 'tool_result' ? { tool: String(n.data?.name ?? 'tool') } : {}),
+    untrusted: n.role === 'tool' || n.role === 'context',
+    text: truncate(n.content.replace(/\s+/g, ' ').trim(), 600),
+  }));
+  while (entries.length > 1 && JSON.stringify(entries).length > maxChars) entries.shift();
+  if (entries.length === 1 && JSON.stringify(entries).length > maxChars) {
+    entries[0] = { ...entries[0]!, text: truncate(entries[0]!.text, Math.max(64, maxChars - 128)) };
+  }
+  return entries;
+}
+
+/** Thread excerpt for the reviewer: recent post-reset turns in render order as structured JSON. */
+export function threadExcerpt(
+  nodes: NodeStore,
+  threadId: number,
+  maxNodes = 12,
+  maxChars = 6000,
+  resetNodeId = 0,
+): string {
+  return JSON.stringify(threadExcerptEntries(nodes, threadId, maxNodes, maxChars, resetNodeId));
+}
+
+function cappedArgs(args: unknown, maxChars = MAX_REVIEW_ARGS_CHARS): unknown {
+  const s = JSON.stringify(args ?? null);
+  if (s === undefined || s.length <= maxChars) return args ?? null;
+  return truncate(s, maxChars);
 }
 
 /**
@@ -69,29 +118,36 @@ export function createReviewer(deps: ReviewerDeps): Reviewer {
             .slice(0, 20)
             .map((i: Insight) => i.text)
         : [];
+      const resetNodeId = deps.threads?.state(ctx.threadId).reset_node_id ?? 0;
       const payload = {
         review_notes: call.connection?.review_notes ?? '',
         tool: call.name,
         app_id: call.appId ?? null,
         annotations: call.annotations,
-        args: call.args,
+        args: cappedArgs(call.args),
         trigger: ctx.trigger,
-        thread_excerpt: threadExcerpt(deps.nodes, ctx.threadId),
+        thread_excerpt: threadExcerptEntries(deps.nodes, ctx.threadId, 12, 6000, resetNodeId),
         insights,
       };
       // Lease slot 3 at the calling run's priority (preempting background worker/dream holders),
       // unless that run itself holds slot 3 (automation/system threads), which would deadlock.
+      const ac = new AbortController();
+      const onParentAbort = () => ac.abort(ctx.signal.reason ?? new Error('review aborted'));
+      if (ctx.signal.aborted) onParentAbort();
+      else ctx.signal.addEventListener('abort', onParentAbort, { once: true });
       let lease: SlotLease | undefined;
-      if (deps.slots && deps.slots.heldBy(SLOTS.worker) !== ctx.runId) {
-        lease = await deps.slots.acquire(SLOTS.worker, {
-          priority: TRIGGER_PRIORITY[ctx.trigger],
-          preemptible: PREEMPTIBLE_TRIGGERS.includes(ctx.trigger),
-          signal: ctx.signal,
-          owner: `review:${ctx.runId}`,
-        });
-      }
       let res: Awaited<ReturnType<ChatEngine['complete']>>;
       try {
+        if (deps.slots && deps.slots.heldBy(SLOTS.worker) !== ctx.runId) {
+          const preemptible = PREEMPTIBLE_TRIGGERS.includes(ctx.trigger);
+          lease = await deps.slots.acquire(SLOTS.worker, {
+            priority: TRIGGER_PRIORITY[ctx.trigger],
+            preemptible,
+            signal: ac.signal,
+            ...(preemptible ? { preempt: () => ac.abort(new Error('review preempted by higher-priority work')) } : {}),
+            owner: `review:${ctx.runId}`,
+          });
+        }
         res = await deps.chat.complete(
           {
             messages: [
@@ -105,9 +161,10 @@ export function createReviewer(deps: ReviewerDeps): Reviewer {
             reasoning: { effort: 'low' },
             temperature: 0,
           },
-          { slot: SLOTS.worker, signal: ctx.signal },
+          { slot: SLOTS.worker, signal: ac.signal },
         );
       } finally {
+        ctx.signal.removeEventListener('abort', onParentAbort);
         lease?.release();
       }
       const raw = res.json ?? parseJson<unknown>(res.text, null);

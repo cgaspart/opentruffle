@@ -107,7 +107,10 @@ export class OpusStreamDecoder {
     }
     const out = new Float32Array(ints.length - start);
     const k = this.gain / 32768;
-    for (let i = start; i < ints.length; i++) out[i - start] = ints[i]! * k;
+    for (let i = start; i < ints.length; i++) {
+      const v = ints[i]! * k;
+      out[i - start] = Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0;
+    }
     return out;
   }
 

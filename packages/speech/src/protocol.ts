@@ -1,9 +1,9 @@
 import type { SherpaOfflineRecognizerConfig, SherpaTtsConfig, SherpaVadConfig } from './models.js';
 
 /**
- * Messages between the speech module and its sherpa-onnx worker threads (`worker.ts`). This file
- * holds types only, so the worker can import it with `import type` and stay loadable by Node
- * without a build step.
+ * Messages between the speech module and its isolated sherpa-onnx child processes (`worker.ts`).
+ * This file holds types only, so the worker can import it with `import type` and stay loadable by
+ * Node without a build step.
  */
 
 export type WorkerRole = 'stt' | 'tts';

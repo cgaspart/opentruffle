@@ -137,6 +137,7 @@ function blockFrames(block: Uint8Array, track: number): Uint8Array[] {
   const flags = block[tn.length + 2]!;
   const lacing = (flags >> 1) & 0x03;
   if (lacing === 0) return [block.subarray(off)];
+  if (off >= block.length) throw new AudioDecodeError('truncated WebM lacing');
   const count = block[off++]! + 1;
   const sizes: number[] = [];
   if (lacing === 1) {
@@ -145,23 +146,26 @@ function blockFrames(block: Uint8Array, track: number): Uint8Array[] {
       let s = 0;
       let byte: number;
       do {
+        if (off >= block.length) throw new AudioDecodeError('truncated Xiph lacing');
         byte = block[off++]!;
         s += byte;
-      } while (byte === 255 && off < block.length);
+      } while (byte === 255);
       sizes.push(s);
     }
   } else if (lacing === 3) {
     // EBML lacing: first size as a vint, the rest as signed differences.
-    const first = readVint(block, off, false);
-    if (!first) throw new AudioDecodeError('truncated EBML lacing');
-    off += first.length;
-    sizes.push(first.value);
-    for (let i = 1; i < count - 1; i++) {
-      const d = readVint(block, off, false);
-      if (!d) throw new AudioDecodeError('truncated EBML lacing');
-      off += d.length;
-      const bias = 2 ** (7 * d.length - 1) - 1;
-      sizes.push(sizes[i - 1]! + (d.value - bias));
+    if (count > 1) {
+      const first = readVint(block, off, false);
+      if (!first) throw new AudioDecodeError('truncated EBML lacing');
+      off += first.length;
+      sizes.push(first.value);
+      for (let i = 1; i < count - 1; i++) {
+        const d = readVint(block, off, false);
+        if (!d) throw new AudioDecodeError('truncated EBML lacing');
+        off += d.length;
+        const bias = 2 ** (7 * d.length - 1) - 1;
+        sizes.push(sizes[i - 1]! + (d.value - bias));
+      }
     }
   } else {
     // Fixed-size lacing
@@ -172,7 +176,7 @@ function blockFrames(block: Uint8Array, track: number): Uint8Array[] {
   sizes.push(block.length - off - used);
   const frames: Uint8Array[] = [];
   for (const s of sizes) {
-    if (s < 0 || off + s > block.length) throw new AudioDecodeError('invalid WebM lacing');
+    if (!Number.isFinite(s) || s < 0 || off + s > block.length) throw new AudioDecodeError('invalid WebM lacing');
     frames.push(block.subarray(off, off + s));
     off += s;
   }
@@ -197,6 +201,8 @@ function findResyncPoint(b: Uint8Array, from: number): number {
 
 export class WebmDemuxer {
   private buf = new Uint8Array(0);
+  private start = 0;
+  private end = 0;
   /** Bytes of the current element still to skip. */
   private skip = 0;
   /** After a discontinuity: discard bytes until the next Cluster or EBML header. */
@@ -212,6 +218,8 @@ export class WebmDemuxer {
    */
   restart(): void {
     this.buf = new Uint8Array(0);
+    this.start = 0;
+    this.end = 0;
     this.skip = 0;
     this.seeking = false;
   }
@@ -223,6 +231,41 @@ export class WebmDemuxer {
   resync(): void {
     this.restart();
     this.seeking = true;
+  }
+
+  private append(input: Uint8Array): void {
+    if (!input.length) return;
+    const len = this.end - this.start;
+    if (this.end + input.length <= this.buf.length) {
+      this.buf.set(input, this.end);
+      this.end += input.length;
+      return;
+    }
+    if (len + input.length <= this.buf.length && this.start >= this.buf.length >> 1) {
+      this.buf.copyWithin(0, this.start, this.end);
+      this.start = 0;
+      this.end = len;
+      this.buf.set(input, this.end);
+      this.end += input.length;
+      return;
+    }
+    const need = len + input.length;
+    const cap = Math.max(need, Math.min(MAX_ELEMENT + 64, Math.max(4096, this.buf.length * 2)));
+    const next = new Uint8Array(cap);
+    if (len > 0) next.set(this.buf.subarray(this.start, this.end), 0);
+    next.set(input, len);
+    this.buf = next;
+    this.start = 0;
+    this.end = need;
+  }
+
+  private consume(n: number): void {
+    this.start += n;
+    if (this.start >= this.end) {
+      this.start = 0;
+      this.end = 0;
+      if (this.buf.length > 64 * 1024) this.buf = new Uint8Array(0);
+    }
   }
 
   /** Push bytes; returns the audio frames completed so far (copies, in stream order). */
@@ -238,28 +281,25 @@ export class WebmDemuxer {
       this.skip -= n;
       input = input.subarray(n);
     }
-    if (input.length) {
-      const merged = new Uint8Array(this.buf.length + input.length);
-      merged.set(this.buf, 0);
-      merged.set(input, this.buf.length);
-      this.buf = merged;
-    }
+    this.append(input);
     const frames: WebmFrame[] = [];
+    let view = this.buf.subarray(this.start, this.end);
     if (this.seeking) {
-      const at = findResyncPoint(this.buf, 0);
+      const at = findResyncPoint(view, 0);
       if (at < 0) {
         // Keep the last 3 bytes: they may start an ID.
-        this.buf = this.buf.slice(Math.max(0, this.buf.length - 3));
+        this.consume(Math.max(0, view.length - 3));
         return frames;
       }
-      this.buf = this.buf.slice(at);
+      this.consume(at);
+      view = this.buf.subarray(this.start, this.end);
       this.seeking = false;
     }
     let off = 0;
-    while (off < this.buf.length) {
-      const id = readVint(this.buf, off, true);
+    while (off < view.length) {
+      const id = readVint(view, off, true);
       if (!id) break;
-      const size = readVint(this.buf, off + id.length, false);
+      const size = readVint(view, off + id.length, false);
       if (!size) break;
       const headerLen = id.length + size.length;
       if (ENTER.has(id.value)) {
@@ -270,8 +310,8 @@ export class WebmDemuxer {
       if (id.value === ID.EBML) this.track = null; // a new stream follows (concatenated or restarted recording)
       if (READ.has(id.value)) {
         if (size.value > MAX_ELEMENT) throw new AudioDecodeError('WebM element too large');
-        if (off + headerLen + size.value > this.buf.length) break;
-        const body = this.buf.subarray(off + headerLen, off + headerLen + size.value);
+        if (off + headerLen + size.value > view.length) break;
+        const body = view.subarray(off + headerLen, off + headerLen + size.value);
         if (id.value === ID.Tracks) {
           const t = parseTracks(body);
           if (t && !this.track) this.track = t;
@@ -285,16 +325,16 @@ export class WebmDemuxer {
         continue;
       }
       // Skip anything else (EBML header, SeekHead, Info, Cues, Tags, Void, Timecode, ...).
-      const avail = this.buf.length - off - headerLen;
+      const avail = view.length - off - headerLen;
       if (size.value <= avail) {
         off += headerLen + size.value;
       } else {
         this.skip = size.value - avail;
-        off = this.buf.length;
+        off = view.length;
       }
     }
-    this.buf = this.buf.slice(off);
-    if (this.buf.length > MAX_ELEMENT + 16) throw new AudioDecodeError('WebM stream could not be parsed');
+    this.consume(off);
+    if (this.end - this.start > MAX_ELEMENT + 16) throw new AudioDecodeError('WebM stream could not be parsed');
     return frames;
   }
 }

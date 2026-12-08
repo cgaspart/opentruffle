@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, posix } from 'node:path';
 import { APP_LIMITS, type Logger } from '@opentruffle/shared';
+import { isValidOciRef } from '../manifest.js';
 import { type Exec, nodeExec } from './exec.js';
 import {
   type AppRunner,
@@ -40,9 +41,14 @@ export interface PodmanRunnerOptions {
   memory?: string;
   pidsLimit?: number;
   maxImageBytes?: number;
+  /** Host Unix socket serving POST /api/apps/context, mounted into containers at `/run/opentruffle/context.sock`. */
+  contextSocket?: string;
   /** Binary name (default `podman`). */
   bin?: string;
 }
+
+export const CONTAINER_CONTEXT_SOCKET = '/run/opentruffle/context.sock';
+export const MAX_READ_FILE_BYTES = 1024 * 1024;
 
 export interface ImageInfo {
   id: string;
@@ -58,8 +64,14 @@ export interface PodmanRunner extends AppRunner {
   /** Inspect a local image; null when absent. */
   inspectImage(ref: string): Promise<ImageInfo | null>;
   /** Build an image from a Containerfile; returns the local tag. */
-  build(o: { tag: string; containerfile: string; context: string; signal?: AbortSignal }): Promise<ImageInfo>;
-  /** Read a file from an image without starting its entrypoint (e.g. /opentruffle.app.yaml). */
+  build(o: {
+    tag: string;
+    containerfile: string;
+    context: string;
+    offline?: boolean;
+    signal?: AbortSignal;
+  }): Promise<ImageInfo>;
+  /** Read a file from an image without running any binary inside it (e.g. /opentruffle.app.yaml). */
   readFile(image: string, path: string): Promise<string | null>;
   removeImage(ref: string): Promise<void>;
   /** Remove every container labelled for an app (uninstall). */
@@ -76,6 +88,145 @@ const LABEL_CONN = 'dev.opentruffle.connection';
 
 const containerName = (appId: string, connectionId: string | null, suffix: string) =>
   `ot-app-${appId.replace(/[^a-zA-Z0-9_.-]/g, '-')}-${(connectionId ?? 'install').slice(0, 26)}${suffix}`;
+
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
+function assertSafeImageRef(ref: string): void {
+  if (!ref || ref.startsWith('-') || /\s/.test(ref) || hasControlChar(ref) || !isValidOciRef(ref)) {
+    throw new RunnerError(`invalid container image reference: "${ref}"`);
+  }
+}
+
+function assertSafePathArg(p: string, label: string): void {
+  if (!p || p.startsWith('-') || p.includes('\0') || /[\r\n]/.test(p)) {
+    throw new RunnerError(`invalid ${label}: "${p}"`);
+  }
+}
+
+/** Encode a single regular file as a POSIX ustar tar archive (useful for tests). */
+export function encodeSingleFileTar(name: string, content: Buffer | string): Buffer {
+  const data = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  const header = Buffer.alloc(512, 0);
+  const cleanName = name.replace(/^\/+/, '').slice(0, 99) || 'file';
+  header.write(cleanName, 0, 'utf8');
+  header.write('0000644\0', 100, 'ascii');
+  header.write('0000000\0', 108, 'ascii');
+  header.write('0000000\0', 116, 'ascii');
+  header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 'ascii');
+  header.write(
+    `${Math.floor(Date.now() / 1000)
+      .toString(8)
+      .padStart(11, '0')}\0`,
+    136,
+    'ascii',
+  );
+  header.fill(0x20, 148, 156);
+  header[156] = 0x30; // '0' regular file
+  header.write('ustar\0', 257, 'ascii');
+  header.write('00', 263, 'ascii');
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += header[i]!;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+  const padLen = (512 - (data.length % 512)) % 512;
+  return Buffer.concat([header, data, Buffer.alloc(padLen, 0), Buffer.alloc(1024, 0)]);
+}
+
+function parseTarSize(field: Buffer, maxBytes: number): number {
+  if ((field[0]! & 0x80) !== 0) {
+    // GNU/POSIX base-256 big-endian size.
+    let val = 0;
+    for (let i = 1; i < field.length; i++) {
+      val = val * 256 + field[i]!;
+      if (val > maxBytes) throw new RunnerError(`tar entry exceeds ${maxBytes} bytes`);
+    }
+    return val;
+  }
+  const str = field.toString('ascii').replace(/\0.*$/, '').trim();
+  if (!str) return 0;
+  if (!/^[0-7]+$/.test(str)) throw new RunnerError('malformed tar header size');
+  const n = Number.parseInt(str, 8);
+  if (!Number.isSafeInteger(n) || n < 0) throw new RunnerError('malformed tar header size');
+  return n;
+}
+
+function verifyTarChecksum(header: Buffer): boolean {
+  const storedStr = header.subarray(148, 156).toString('ascii').replace(/\0.*$/, '').trim();
+  if (!/^[0-7]+$/.test(storedStr)) return false;
+  const stored = Number.parseInt(storedStr, 8);
+  let unsignedSum = 0;
+  let signedSum = 0;
+  for (let i = 0; i < 512; i++) {
+    const b = i >= 148 && i < 156 ? 0x20 : header[i]!;
+    unsignedSum += b;
+    signedSum += b < 128 ? b : b - 256;
+  }
+  return stored === unsignedSum || stored === signedSum;
+}
+
+function parsePaxSize(payload: Buffer): number | undefined {
+  const text = payload.toString('utf8');
+  let i = 0;
+  while (i < text.length) {
+    const sp = text.indexOf(' ', i);
+    if (sp < 0) break;
+    const recLen = Number.parseInt(text.slice(i, sp), 10);
+    if (!Number.isFinite(recLen) || recLen <= 0 || i + recLen > text.length) break;
+    const body = text.slice(sp + 1, i + recLen).replace(/\n$/, '');
+    if (body.startsWith('size=')) {
+      const n = Number.parseInt(body.slice(5), 10);
+      if (Number.isSafeInteger(n) && n >= 0) return n;
+    }
+    i += recLen;
+  }
+  return undefined;
+}
+
+/**
+ * Extract the single regular file from a `podman cp <name>:<file> -` tar stream without
+ * invoking any external unpacker or executing image code. Rejects non-regular files (symlinks,
+ * directories) and enforces `maxBytes`.
+ */
+export function extractSingleFileTar(tar: Buffer, maxBytes = MAX_READ_FILE_BYTES): Buffer | null {
+  let off = 0;
+  let paxSize: number | undefined;
+  while (off + 512 <= tar.length) {
+    const header = tar.subarray(off, off + 512);
+    if (header.every((b) => b === 0)) return null;
+    if (!verifyTarChecksum(header)) throw new RunnerError('corrupt tar header checksum');
+    const typeflag = header[156]!;
+    const headerSize = parseTarSize(header.subarray(124, 136), maxBytes);
+    const dataStart = off + 512;
+    // PAX extended headers ('x'/'g') and GNU longname ('L'): skip metadata blocks.
+    if (typeflag === 0x78 || typeflag === 0x67 || typeflag === 0x4c) {
+      if (headerSize > 64 * 1024 || dataStart + headerSize > tar.length) {
+        throw new RunnerError('malformed tar metadata header');
+      }
+      if (typeflag === 0x78) {
+        const s = parsePaxSize(tar.subarray(dataStart, dataStart + headerSize));
+        if (s !== undefined) paxSize = s;
+      }
+      off = dataStart + Math.ceil(headerSize / 512) * 512;
+      continue;
+    }
+    const size = paxSize ?? headerSize;
+    paxSize = undefined;
+    // Regular file ('0' or '\0'): extract bytes up to maxBytes.
+    if (typeflag === 0 || typeflag === 0x30) {
+      if (size > maxBytes) throw new RunnerError(`file exceeds ${maxBytes} bytes`);
+      if (dataStart + size > tar.length) throw new RunnerError('truncated tar stream');
+      return Buffer.from(tar.subarray(dataStart, dataStart + size));
+    }
+    // Non-regular entry (symlink, directory, FIFO, etc.): refuse.
+    return null;
+  }
+  return null;
+}
 
 function parseImageInspect(stdout: string): ImageInfo | null {
   let arr: unknown;
@@ -115,9 +266,11 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
   /** Flags shared by every app container; env values travel through the client environment. */
   const containerArgs = (w: AppWorkload): { args: string[]; env: Record<string, string> } => {
     mkdirSync(w.dataDir, { recursive: true, mode: 0o700 });
+    const net = w.egress === 'none' ? 'none' : network;
     const args = [
       '--network',
-      network,
+      net,
+      '--add-host=host.containers.internal:127.0.0.1',
       '--read-only',
       '--tmpfs',
       '/tmp:rw,size=64m,mode=1777',
@@ -131,13 +284,17 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
       'no-new-privileges',
       '--userns',
       'keep-id',
-      '-v',
-      `${w.dataDir}:/data:Z`,
-      '--label',
-      `${LABEL_APP}=${w.appId}`,
-      '--label',
-      `${LABEL_CONN}=${w.connectionId ?? ''}`,
     ];
+    const uid = process.getuid?.();
+    const gid = process.getgid?.();
+    if (uid !== undefined && gid !== undefined) {
+      args.push('--user', `${uid}:${gid}`);
+    }
+    args.push('-v', `${w.dataDir}:/data:Z`);
+    if (o.contextSocket) {
+      args.push('-v', `${o.contextSocket}:${CONTAINER_CONTEXT_SOCKET}`);
+    }
+    args.push('--label', `${LABEL_APP}=${w.appId}`, '--label', `${LABEL_CONN}=${w.connectionId ?? ''}`);
     const env: Record<string, string> = { ...w.env, OT_DATA_DIR: '/data' };
     for (const k of Object.keys(env).sort()) args.push('-e', k);
     return { args, env: { ...process.env, ...env } as Record<string, string> };
@@ -145,10 +302,12 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
 
   const imageOf = (w: AppWorkload) => {
     if (!w.image) throw new RunnerError(`${w.appId}: no container image`);
+    assertSafeImageRef(w.image);
     return w.image;
   };
 
   const inspectImage = async (ref: string) => {
+    assertSafeImageRef(ref);
     const r = await podman(['image', 'inspect', '--format', 'json', ref]);
     return r.code === 0 ? parseImageInspect(r.stdout) : null;
   };
@@ -232,29 +391,42 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
       /** Notice a container that died on its own (crash, OOM kill) so the next use restarts it. */
       const watch = () => {
         monitor = setInterval(() => {
-          void isRunning(name).then(async (running) => {
-            if (running || stopped || !alive) return;
-            alive = false;
-            clearInterval(monitor);
-            const st = await podman(['inspect', '--format', '{{.State.ExitCode}}', name]);
-            const logs = await podman(['logs', '--tail', '50', name]);
-            const code = st.code === 0 ? Number(st.stdout.trim()) : null;
-            log?.warn('app container exited', { app: spec.appId, connection: spec.connectionId, code });
-            for (const fn of exitFns) fn({ code, stderrTail: tailText(`${logs.stdout}${logs.stderr}`) });
-          });
+          void isRunning(name)
+            .then(async (running) => {
+              if (running || stopped || !alive) return;
+              alive = false;
+              clearInterval(monitor);
+              const st = await podman(['inspect', '--format', '{{.State.ExitCode}}', name]);
+              const logs = await podman(['logs', '--tail', '50', name]);
+              const code = st.code === 0 ? Number(st.stdout.trim()) : null;
+              log?.warn('app container exited', { app: spec.appId, connection: spec.connectionId, code });
+              for (const fn of exitFns) fn({ code, stderrTail: tailText(`${logs.stdout}${logs.stderr}`) });
+            })
+            .catch((err: unknown) => {
+              log?.warn('container status check failed', {
+                app: spec.appId,
+                connection: spec.connectionId,
+                err: String(err),
+              });
+            });
         }, o.monitorIntervalMs ?? 5000);
         monitor.unref();
       };
       try {
         const addr = await publishedAddress(name, spec.port);
         const url = `http://${addr.host.includes(':') ? `[${addr.host}]` : addr.host}:${addr.port}${spec.path}`;
+        const internalUrl = `http://${name}:${spec.port}${spec.path}`;
         const wait =
           o.waitReady ?? ((u: string, w: { timeoutMs: number; isAlive: () => boolean }) => waitForHttp(u, w));
         let running = true;
         const poll = setInterval(() => {
-          void isRunning(name).then((r) => {
-            running = r;
-          });
+          void isRunning(name)
+            .then((r) => {
+              running = r;
+            })
+            .catch(() => {
+              // Ignore transient CLI errors while polling readiness.
+            });
         }, 1000);
         poll.unref();
         try {
@@ -266,6 +438,7 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
         watch();
         return {
           url,
+          internalUrl,
           get alive() {
             return alive;
           },
@@ -306,6 +479,7 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
     },
 
     async pull(ref, po = {}) {
+      assertSafeImageRef(ref);
       await must(
         ['pull', '--quiet', ref],
         { timeoutMs: 30 * 60_000, ...(po.signal ? { signal: po.signal } : {}) },
@@ -320,7 +494,11 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
     inspectImage,
 
     async build(b) {
-      await must(['build', '--pull=newer', '-t', b.tag, '-f', b.containerfile, b.context], {
+      assertSafeImageRef(b.tag);
+      assertSafePathArg(b.containerfile, 'containerfile');
+      assertSafePathArg(b.context, 'build context');
+      const netFlags = b.offline ? ['--pull=false', '--network=none'] : ['--pull=newer'];
+      await must(['build', ...netFlags, '-t', b.tag, '-f', b.containerfile, b.context], {
         timeoutMs: 60 * 60_000,
         ...(b.signal ? { signal: b.signal } : {}),
       });
@@ -331,17 +509,40 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
     },
 
     async readFile(image, path) {
-      const r = await podman(['run', '--rm', '--network', 'none', '--entrypoint', 'cat', image, path], {
+      assertSafeImageRef(image);
+      assertSafePathArg(path, 'file path');
+      if (path.split('/').includes('..')) throw new RunnerError(`invalid file path: "${path}"`);
+      const name = `ot-read-${randomBytes(6).toString('hex')}`;
+      const created = await podman(['create', '--name', name, '--network', 'none', image, 'true'], {
         timeoutMs: 60_000,
       });
-      return r.code === 0 ? r.stdout : null;
+      if (created.code !== 0) return null;
+      try {
+        const r = await podman(['cp', `${name}:${path}`, '-'], {
+          timeoutMs: 60_000,
+          binaryStdout: true,
+          maxBuffer: MAX_READ_FILE_BYTES + 65_536,
+          failOnMaxBuffer: true,
+        });
+        if (r.overflow) throw new RunnerError(`${path} in ${image} exceeds ${MAX_READ_FILE_BYTES} bytes`);
+        if (r.code !== 0) return null;
+        const raw = r.stdoutBuffer ?? Buffer.from(r.stdout, 'utf8');
+        const extracted = extractSingleFileTar(raw, MAX_READ_FILE_BYTES);
+        return extracted ? extracted.toString('utf8') : null;
+      } finally {
+        await podman(['rm', '--force', name], { timeoutMs: 60_000 }).catch(() => undefined);
+      }
     },
 
     async removeImage(ref) {
+      assertSafeImageRef(ref);
       await podman(['rmi', '--force', ref]);
     },
 
     async copyOut(image, path, dest) {
+      assertSafeImageRef(image);
+      assertSafePathArg(path, 'source path');
+      if (path.split('/').includes('..')) throw new RunnerError(`invalid source path: "${path}"`);
       const name = `ot-copy-${randomBytes(6).toString('hex')}`;
       await must(['create', '--name', name, '--network', 'none', image, 'true'], { timeoutMs: 120_000 }, 'create');
       try {
@@ -353,7 +554,7 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
         mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
         await must(['cp', `${name}:${src}`, dest], { timeoutMs: 120_000 }, 'cp');
       } finally {
-        await podman(['rm', '--force', name], { timeoutMs: 60_000 });
+        await podman(['rm', '--force', name], { timeoutMs: 60_000 }).catch(() => undefined);
       }
     },
 

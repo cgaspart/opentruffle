@@ -56,6 +56,7 @@ interface Waiter extends Holder {
   seq: number;
   grant(lease: SlotLease): void;
   fail(err: unknown): void;
+  cleanup?: () => void;
 }
 
 export class SlotAbortedError extends Error {
@@ -131,7 +132,10 @@ export class SlotManager {
           reject(new SlotAbortedError('aborted while waiting for a slot'));
         }
       };
-      o.signal?.addEventListener('abort', onAbort, { once: true });
+      if (o.signal) {
+        o.signal.addEventListener('abort', onAbort, { once: true });
+        waiter.cleanup = () => o.signal?.removeEventListener('abort', onAbort);
+      }
       const holder = this.holders.get(slot);
       if (holder?.preemptible && holder.priority < o.priority && holder.preempt) {
         this.log.info('preempting background work on slot', { slot, priority: o.priority });
@@ -146,6 +150,7 @@ export class SlotManager {
     const q = this.queues.get(slot);
     const next = q?.shift();
     if (!next) return;
+    next.cleanup?.();
     this.holders.set(slot, next);
     let released = false;
     next.grant({
@@ -179,10 +184,12 @@ export class SlotManager {
     const name = this.names.get(threadId);
     if (name !== undefined && this.saved.includes(threadId)) {
       try {
-        await this.chat.restoreSlot(slot, name);
-        this.touch(threadId);
+        const restored = await this.chat.restoreSlot(slot, name);
+        if (restored) this.touch(threadId);
+        else this.drop(threadId);
       } catch (err) {
         this.log.warn('slot restore failed', { slot, thread: threadId, err: errorMessage(err) });
+        this.drop(threadId);
       }
     }
     this.resident = threadId;

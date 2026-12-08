@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { Logger } from '@opentruffle/shared';
-import { lineSplitter } from './exec.js';
+import { createLinePump, lineSplitter } from './exec.js';
 import {
   type AppRunner,
   type AppWorkload,
@@ -160,7 +160,8 @@ export function createProcessRunner(o: ProcessRunnerOptions = {}): AppRunner {
         }
         let stderr = '';
         let killed: RunOutcome['killed'];
-        const out = lineSplitter((l) => ro.onStdoutLine(l));
+        let killTimer: NodeJS.Timeout | undefined;
+        const out = createLinePump(child.stdout, (l) => ro.onStdoutLine(l));
         const err = lineSplitter((l) => {
           stderr = tailText(`${stderr}${l}\n`);
           ro.onStderrLine?.(l);
@@ -171,23 +172,28 @@ export function createProcessRunner(o: ProcessRunnerOptions = {}): AppRunner {
           if (killed) return;
           killed = why;
           killTree(child, 'SIGTERM');
-          setTimeout(() => killTree(child, 'SIGKILL'), 5000).unref();
+          killTimer = setTimeout(() => killTree(child, 'SIGKILL'), 5000);
+          killTimer.unref();
         };
         const timer = ro.timeoutMs ? setTimeout(() => kill('timeout'), ro.timeoutMs) : undefined;
+        timer?.unref();
         const onAbort = () => kill('abort');
         if (ro.signal?.aborted) onAbort();
         else ro.signal?.addEventListener('abort', onAbort, { once: true });
         child.once('error', (e) => {
           if (timer) clearTimeout(timer);
+          if (killTimer) clearTimeout(killTimer);
           ro.signal?.removeEventListener('abort', onAbort);
           reject(new RunnerError(`cannot start ${spec.command[0]}: ${e.message}`));
         });
         child.once('close', (code, sig) => {
           if (timer) clearTimeout(timer);
+          if (killTimer) clearTimeout(killTimer);
           ro.signal?.removeEventListener('abort', onAbort);
-          out.end();
           err.end();
-          resolve({ code: code ?? (sig ? 128 : 1), stderrTail: stderr, ...(killed ? { killed } : {}) });
+          void out.finish().then(() => {
+            resolve({ code: code ?? (sig ? 128 : 1), stderrTail: stderr, ...(killed ? { killed } : {}) });
+          });
         });
       });
     },

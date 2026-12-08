@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { newId } from '@opentruffle/kernel';
 import { type AppManifestParsed, DATA_SUBDIRS, type Skill } from '@opentruffle/shared';
@@ -46,6 +46,28 @@ export function parseSkillMd(text: string): { name?: string; description: string
         .slice(0, 300) ?? '';
   }
   return { ...(name ? { name } : {}), description };
+}
+
+/** Pre-validate a skill folder's file count and total bytes (skipping symlinks) before modifying disk/DB. */
+function validateSkillFolder(src: string): void {
+  let files = 0;
+  let bytes = 0;
+  const walk = (from: string) => {
+    for (const entry of readdirSync(from)) {
+      const p = join(from, entry);
+      const st = lstatSync(p);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) walk(p);
+      else if (st.isFile()) {
+        files++;
+        bytes += st.size;
+        if (files > MAX_SKILL_FILES || bytes > MAX_SKILL_BYTES) {
+          throw new ManifestError(`skill folder ${src} is too large (limit ${MAX_SKILL_FILES} files, 5 MiB)`);
+        }
+      }
+    }
+  };
+  walk(src);
 }
 
 /** Copy a folder without following or copying symlinks, within the size limits. */
@@ -113,19 +135,27 @@ export async function installSkills(
       let from: string;
       if (src.dir) {
         const real = resolveInside(src.dir, rel);
-        if (!real || !statSync(real).isDirectory()) {
+        if (!real || lstatSync(real).isSymbolicLink() || !lstatSync(real).isDirectory()) {
           throw new ManifestError(`skills[${i}]: ${rel} is not a folder inside the app`);
         }
         from = real;
       } else {
         from = join(scratch, String(i));
         await rt.runners.podman!.copyOut(src.image!, rel, from);
+        if (!existsSync(from)) {
+          throw new ManifestError(`skills[${i}]: ${rel} not found in image`);
+        }
+        const fromSt = lstatSync(from);
+        if (fromSt.isSymbolicLink() || !fromSt.isDirectory()) {
+          throw new ManifestError(`skills[${i}]: ${rel} is not a folder inside the image`);
+        }
       }
       const md = join(from, 'SKILL.md');
       if (!existsSync(md) || lstatSync(md).isSymbolicLink() || !lstatSync(md).isFile()) {
         throw new ManifestError(`skills[${i}]: ${rel} has no SKILL.md`);
       }
-      if (statSync(md).size > MAX_SKILL_MD_BYTES) throw new ManifestError(`skills[${i}]: SKILL.md is too large`);
+      if (lstatSync(md).size > MAX_SKILL_MD_BYTES) throw new ManifestError(`skills[${i}]: SKILL.md is too large`);
+      validateSkillFolder(from);
       const meta = parseSkillMd(readFileSync(md, 'utf8'));
       const base = slugify(meta.name ?? rel.split(/[\\/]/).filter(Boolean).at(-1) ?? '', '');
       if (!base) throw new ManifestError(`skills[${i}]: the skill needs a name`);

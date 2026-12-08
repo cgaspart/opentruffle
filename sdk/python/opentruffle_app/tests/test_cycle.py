@@ -1,5 +1,8 @@
 import io
 import json
+import socket
+import socketserver
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -133,3 +136,39 @@ def test_submit_text():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+class _UnixHTTPServer(socketserver.UnixStreamServer):
+    address_family = socket.AF_UNIX
+
+
+def test_submit_text_unix_socket():
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ot-sock-") as d:
+        sock_path = Path(d) / "ctx.sock"
+        srv = _UnixHTTPServer(str(sock_path), _Recorder)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            env = AppEnv.from_environ({"OT_CORE_URL": f"unix://{sock_path}", "OT_APP_TOKEN": "good"})
+            assert submit_text("From container", ["app://1"], "normal", external_id="u1", env=env) == {
+                "id": "ctx1",
+                "deduped": False,
+            }
+            path, body, auth = _Recorder.calls[-1]
+            assert path == "/api/apps/context" and auth == "Bearer good"
+            assert body["content"] == "From container"
+
+            with pytest.raises(CoreError) as err:
+                submit_text("x", env=AppEnv.from_environ({"OT_CORE_URL": f"unix://{sock_path}", "OT_APP_TOKEN": "bad"}))
+            assert err.value.status == 401 and "unknown app token" in str(err.value)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_save_state_cleans_up_temp_file_on_error(tmp_path):
+    ctx = CycleContext(env_for(tmp_path), out=io.StringIO())
+    ctx.state["bad"] = object()
+    with pytest.raises(TypeError):
+        ctx.save_state()
+    leftover = list((tmp_path / "connections" / "c1").glob(".state.*"))
+    assert leftover == []

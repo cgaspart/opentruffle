@@ -1,3 +1,6 @@
+import { chmodSync, mkdirSync, rmSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { dirname } from 'node:path';
 import {
   type ApiError,
   type App,
@@ -7,6 +10,7 @@ import {
   type GlobalPermissionSetting,
   type InstallRequest,
   type InstallSession,
+  type Logger,
   type OAuthCallbackQuery,
   routes,
 } from '@opentruffle/shared';
@@ -82,14 +86,229 @@ main{max-width:28rem;text-align:center}a{color:LinkText}</style></head>
 </body></html>`;
 }
 
-async function readJson(c: Context): Promise<{ ok: true; value: unknown } | { ok: false; res: Response }> {
-  const text = await c.req.text();
+export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
+/** Step answers may carry base64-encoded file uploads up to 50 MiB. */
+export const MAX_STEP_BODY_BYTES = 72 * 1024 * 1024;
+
+async function readJson(
+  c: Context,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<{ ok: true; value: unknown } | { ok: false; res: Response }> {
+  const cl = c.req.header('content-length');
+  if (cl !== undefined) {
+    const n = Number(cl);
+    if (Number.isFinite(n) && n > maxBytes) {
+      return { ok: false, res: fail(413, 'payload_too_large', 'request body too large') };
+    }
+  }
+  let text: string;
+  const body = c.req.raw.body;
+  if (body) {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false, res: fail(413, 'payload_too_large', 'request body too large') };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    text = Buffer.concat(chunks, total).toString('utf8');
+  } else {
+    text = await c.req.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      return { ok: false, res: fail(413, 'payload_too_large', 'request body too large') };
+    }
+  }
   if (!text.trim()) return { ok: true, value: {} };
   try {
     return { ok: true, value: JSON.parse(text) };
   } catch {
     return { ok: false, res: fail(400, 'invalid_json', 'request body must be JSON') };
   }
+}
+
+export interface ContextSocketServer {
+  readonly path: string;
+  readonly ready: Promise<void>;
+  close(): Promise<void>;
+}
+
+function sendNodeJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+  const data = Buffer.from(JSON.stringify(body));
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': String(data.length),
+    ...headers,
+  });
+  res.end(data);
+}
+
+function readNodeBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | 'too_large'> {
+  return new Promise((resolve, reject) => {
+    const cl = req.headers['content-length'];
+    if (cl !== undefined) {
+      const n = Number(cl);
+      if (Number.isFinite(n) && n > maxBytes) {
+        resolve('too_large');
+        return;
+      }
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let done = false;
+    req.on('data', (chunk: Buffer) => {
+      if (done) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        done = true;
+        chunks.length = 0;
+        resolve('too_large');
+        req.pause();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks, total));
+    });
+    req.on('error', (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Dedicated Unix domain socket HTTP listener for Podman containers, exposing ONLY
+ * `POST /api/apps/context` with the same bearer-token authentication and body limit as `http.ts`.
+ * Containers never need access to host loopback or `host.containers.internal`.
+ */
+export function createContextSocketServer(o: {
+  path: string;
+  submitContext: AppsHttpDeps['submitContext'];
+  log?: Logger;
+  maxBodyBytes?: number;
+}): ContextSocketServer {
+  const maxBytes = o.maxBodyBytes ?? MAX_JSON_BODY_BYTES;
+  const schema = routes['POST /apps/context'].body;
+  mkdirSync(dirname(o.path), { recursive: true, mode: 0o700 });
+  rmSync(o.path, { force: true });
+
+  const server = createServer((req, res) => {
+    void (async () => {
+      const pathname = (req.url ?? '').split('?')[0];
+      if (pathname !== '/api/apps/context') {
+        sendNodeJson(res, 404, apiError('not_found', 'not found'), { connection: 'close' });
+        return;
+      }
+      if (req.method !== 'POST') {
+        sendNodeJson(res, 405, apiError('method_not_allowed', 'method not allowed'), {
+          allow: 'POST',
+          connection: 'close',
+        });
+        return;
+      }
+      const auth = req.headers.authorization ?? '';
+      const m = /^Bearer\s+(\S+)$/i.exec(auth);
+      if (!m) {
+        sendNodeJson(res, 401, apiError('unauthorized', 'app token required'), { connection: 'close' });
+        return;
+      }
+      const rawBuf = await readNodeBody(req, maxBytes);
+      if (rawBuf === 'too_large') {
+        sendNodeJson(res, 413, apiError('payload_too_large', 'request body too large'), { connection: 'close' });
+        req.destroy();
+        return;
+      }
+      const text = rawBuf.toString('utf8');
+      let parsed: unknown = {};
+      if (text.trim()) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          sendNodeJson(res, 400, apiError('invalid_json', 'request body must be JSON'), { connection: 'close' });
+          return;
+        }
+      }
+      const body = schema.safeParse(parsed);
+      if (!body.success) {
+        sendNodeJson(res, 400, apiError('validation_error', 'invalid context item', body.error.issues), {
+          connection: 'close',
+        });
+        return;
+      }
+      const r = await o.submitContext(m[1]!, body.data);
+      if (r === 'unauthorized') {
+        sendNodeJson(res, 401, apiError('unauthorized', 'unknown app token'), { connection: 'close' });
+        return;
+      }
+      if (r === 'forbidden') {
+        sendNodeJson(res, 403, apiError('forbidden', 'this connection is disabled or needs sign-in'), {
+          connection: 'close',
+        });
+        return;
+      }
+      sendNodeJson(res, 202, r);
+    })().catch((err: unknown) => {
+      o.log?.warn('context socket request failed', { err: String(err) });
+      if (!res.headersSent) {
+        sendNodeJson(res, 500, apiError('internal_error', 'internal server error'), { connection: 'close' });
+      }
+    });
+  });
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 10_000;
+
+  let closed = false;
+  const ready = new Promise<void>((resolve, reject) => {
+    server.once('listening', () => {
+      try {
+        chmodSync(o.path, 0o600);
+      } catch {
+        // ignore chmod failures on unusual filesystems
+      }
+      resolve();
+    });
+    server.once('error', (err) => {
+      o.log?.warn('context socket server error', { path: o.path, err: String(err) });
+      reject(err);
+    });
+  });
+  // Avoid unhandled rejections when callers do not explicitly await `ready`.
+  ready.catch(() => undefined);
+  server.listen(o.path);
+  server.unref();
+
+  return {
+    path: o.path,
+    ready,
+    async close() {
+      if (closed) return;
+      closed = true;
+      await ready.catch(() => undefined);
+      await new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        server.close(() => resolve());
+      });
+      rmSync(o.path, { force: true });
+    },
+  };
 }
 
 export function createAppsHttp(d: AppsHttpDeps): Hono {
@@ -152,7 +371,7 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
 
   app.post(R['POST /apps/install/:session/step'].path, (c) =>
     guard(async () => {
-      const raw = await readJson(c);
+      const raw = await readJson(c, MAX_STEP_BODY_BYTES);
       if (!raw.ok) return raw.res;
       const body = R['POST /apps/install/:session/step'].body.safeParse(raw.value);
       if (!body.success) return fail(400, 'validation_error', 'invalid answers', body.error.issues);
@@ -206,11 +425,16 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
     return ok ? c.json({ ok: true as const }, 200) : fail(404, 'not_found', 'unknown connection');
   });
 
+  const oauthHeaders = { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' };
   app.get(R['GET /oauth/callback'].path, async (c) => {
     const q = R['GET /oauth/callback'].query.safeParse(c.req.query());
-    if (!q.success) return c.html(oauthResultPage(false, 'The sign-in response was malformed.'), 400);
+    if (!q.success) return c.html(oauthResultPage(false, 'The sign-in response was malformed.'), 400, oauthHeaders);
     const r = await d.oauthCallback(q.data);
-    return c.html(oauthResultPage(r.ok, r.message, r.session?.app_id || undefined), r.session ? 200 : 400);
+    return c.html(
+      oauthResultPage(r.ok, r.message, r.session?.app_id || undefined),
+      r.session ? 200 : 400,
+      oauthHeaders,
+    );
   });
 
   app.get('/oauth/client-metadata.json', (c) => {

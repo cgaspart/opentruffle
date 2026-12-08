@@ -10,36 +10,82 @@ export const TTS_MIME = 'audio/ogg; codecs=opus';
 
 /**
  * Split text into synthesis chunks of at most `maxChars`, at paragraph and sentence boundaries
- * (falling back to word boundaries for very long sentences). Keeps every model call short.
+ * (falling back to word boundaries, secondary punctuation, and finally codepoint boundaries for
+ * oversized spaceless text). Keeps every model call short.
  */
 export function splitForTts(text: string, maxChars = 400): string[] {
+  const limit = Math.max(1, Math.floor(maxChars));
   const out: string[] = [];
+
+  const hardSplit = (s: string) => {
+    let cur = '';
+    for (const cp of s) {
+      if (cur && cur.length + cp.length > limit) {
+        out.push(cur);
+        cur = cp;
+      } else {
+        cur += cp;
+      }
+    }
+    if (cur) out.push(cur);
+  };
+
+  const pushOversized = (s: string) => {
+    const clauses = s.match(/[^,;，、：]+(?:[,;，、：]+|$)/g) ?? [s];
+    let cur = '';
+    for (const clause of clauses) {
+      if ((cur + clause).length <= limit) {
+        cur += clause;
+        continue;
+      }
+      if (cur) {
+        out.push(cur);
+        cur = '';
+      }
+      if (clause.length <= limit) {
+        cur = clause;
+      } else {
+        hardSplit(clause);
+      }
+    }
+    if (cur) out.push(cur);
+  };
+
   const push = (s: string) => {
     const t = s.replace(/\s+/g, ' ').trim();
-    if (t) out.push(t);
+    if (!t) return;
+    if (t.length <= limit) out.push(t);
+    else pushOversized(t);
   };
+
   for (const para of text.split(/\n\s*\n/)) {
     const sentences = para.match(/[^.!?…。！？]+(?:[.!?…。！？]+["')\]»”’]*|$)\s*/g) ?? [para];
     let cur = '';
     for (const sentence of sentences) {
-      if ((cur + sentence).length <= maxChars) {
+      if ((cur + sentence).length <= limit) {
         cur += sentence;
         continue;
       }
       push(cur);
       cur = '';
-      if (sentence.length <= maxChars) {
+      if (sentence.length <= limit) {
         cur = sentence;
         continue;
       }
       // One very long sentence: break at word boundaries.
       let piece = '';
       for (const word of sentence.split(/(\s+)/)) {
-        if ((piece + word).length > maxChars && piece.trim()) {
+        if ((piece + word).length > limit && piece.trim()) {
           push(piece);
           piece = '';
         }
-        piece += word;
+        if (word.trim().length > limit) {
+          push(piece);
+          piece = '';
+          push(word);
+        } else {
+          piece += word;
+        }
       }
       cur = piece;
     }
@@ -81,12 +127,15 @@ export class Synthesizer {
   /** Voice name (or numeric speaker id) → speaker id. */
   async resolveVoice(voice: string): Promise<number> {
     const map = this.deps.engine.voiceMap() ?? Object.fromEntries(KOKORO_VOICES.map((v, i) => [v, i]));
-    const named = map[voice] ?? map[voice.toLowerCase()];
-    if (named !== undefined) return named;
+    const lower = voice.toLowerCase();
+    const named = Object.hasOwn(map, voice) ? map[voice] : Object.hasOwn(map, lower) ? map[lower] : undefined;
+    if (typeof named === 'number' && Number.isInteger(named) && named >= 0) return named;
     if (/^\d+$/.test(voice)) {
       const sid = Number(voice);
-      const { numSpeakers } = await this.deps.engine.ttsInfo();
-      if (sid < Math.max(1, numSpeakers)) return sid;
+      if (Number.isSafeInteger(sid)) {
+        const { numSpeakers } = await this.deps.engine.ttsInfo();
+        if (sid < Math.max(1, numSpeakers)) return sid;
+      }
     }
     throw new UnknownVoiceError(voice);
   }
@@ -112,7 +161,11 @@ export class Synthesizer {
           encRate = isOpusRate(audio.sampleRate) ? audio.sampleRate : 48_000;
           encoder = new OggOpusEncoder({ sampleRate: encRate, bitrate: this.deps.bitrate ?? 32_000 });
         }
-        encoder.push(audio.sampleRate === encRate ? audio.samples : resample(audio.samples, audio.sampleRate, encRate));
+        if (audio.samples.length > 0) {
+          encoder.push(
+            audio.sampleRate === encRate ? audio.samples : resample(audio.samples, audio.sampleRate, encRate),
+          );
+        }
       }
       encoder ??= new OggOpusEncoder({
         sampleRate: SPEECH_DEFAULTS.ttsSampleRate,

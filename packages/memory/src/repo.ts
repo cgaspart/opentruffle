@@ -148,6 +148,11 @@ export class MemoryRetiredError extends Error {
   override name = 'MemoryRetiredError';
 }
 
+/** Renaming a profile entry to a key that already has a distinct active row. */
+export class ProfileKeyConflictError extends Error {
+  override name = 'ProfileKeyConflictError';
+}
+
 export interface Repo {
   // memories
   getMemory(id: string): Memory | undefined;
@@ -206,18 +211,31 @@ export interface Repo {
 function placeInChain<
   T extends { id: string; retired_at: number | null; valid_to?: number | null; retire_reason?: string | null },
 >(head: T, t: number, preds: (id: string) => T[], from: (x: T) => number): { next: T; prev: T | undefined } {
+  const retracted = (x: T) =>
+    isRetracted({
+      retired_at: x.retired_at,
+      valid_to: x.valid_to ?? null,
+      retire_reason: x.retire_reason ?? null,
+    });
+  // Traverse *through* retracted (corrected/deleted/incorrect) predecessors so out-of-order
+  // historical inserts still discover non-retracted ancestors and never create overlapping spans.
+  const ancestors = (startId: string, seen: Set<string>): T[] => {
+    const found: T[] = [];
+    const stack = [...preds(startId)];
+    const visited = new Set<string>(seen);
+    while (stack.length) {
+      const cur = stack.pop()!;
+      if (visited.has(cur.id)) continue;
+      visited.add(cur.id);
+      if (retracted(cur)) stack.push(...preds(cur.id));
+      else found.push(cur);
+    }
+    return found;
+  };
   let next = head;
   const seen = new Set<string>([head.id]);
   for (;;) {
-    const candidates = preds(next.id).filter(
-      (x) =>
-        !seen.has(x.id) &&
-        !isRetracted({
-          retired_at: x.retired_at,
-          valid_to: x.valid_to ?? null,
-          retire_reason: x.retire_reason ?? null,
-        }),
-    );
+    const candidates = ancestors(next.id, seen);
     if (candidates.length === 0) return { next, prev: undefined };
     const prev = candidates.reduce((a, b) => (from(b) > from(a) ? b : a));
     if (from(prev) <= t) return { next, prev };
@@ -257,7 +275,7 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
     insert: db.prepare(
       `INSERT INTO profile_entries(id, key, value, source_node_ids, created_at, updated_at, retired_at, valid_from,
          valid_to, superseded_by, trust, retire_reason)
-       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, NULL)`,
+       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, NULL)`,
     ),
     active: db.prepare<ProfileRow>(
       `SELECT * FROM profile_entries WHERE retired_at IS NULL AND (valid_to IS NULL OR valid_to > ?)
@@ -477,8 +495,11 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
         // A correction restates the same interval; a state change starts at the event.
         const start = reason === 'corrected' ? (d.valid_from ?? oldFrom) : Math.max(eventStart, oldFrom);
         const closeAt = old.valid_to !== null && old.valid_to !== undefined ? Math.min(old.valid_to, start) : start;
-        const created = insertMemory(draft(start, d.valid_to ?? null), now);
+        const nextValidTo =
+          d.valid_to !== undefined ? d.valid_to : reason === 'corrected' ? (old.valid_to ?? null) : null;
+        const created = insertMemory(draft(start, nextValidTo), now);
         m.close.run(Math.max(closeAt, oldFrom), now, created.id, reason, now, old.id);
+        if (reason === 'corrected') indexer.unindex({ type: 'memory', id: old.id });
         entities.closeLinksTo('memory', old.id, Math.max(closeAt, oldFrom));
         return { created, oldId: old.id };
       })();
@@ -510,10 +531,14 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
       const cur = mustMemory(id);
       const now = ctx.clock.now();
       const validTo = o.retract ? cur.valid_to : (cur.valid_to ?? o.validTo ?? now);
+      const retiredAt = cur.retired_at ?? now;
       db.transaction(() => {
         db.prepare(
           'UPDATE memories SET retired_at = ?, retire_reason = ?, valid_to = ?, updated_at = ? WHERE id = ?',
-        ).run(cur.retired_at ?? now, reason, validTo ?? null, now, id);
+        ).run(retiredAt, reason, validTo ?? null, now, id);
+        if (isRetracted({ retired_at: retiredAt, valid_to: validTo ?? null, retire_reason: reason })) {
+          indexer.unindex({ type: 'memory', id });
+        }
         entities.closeLinksTo('memory', id, validTo ?? now);
       })();
       emitChanged(ctx, { entity: 'memory', op: 'retire', id, cause: o.cause ?? reason });
@@ -565,10 +590,11 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
       return db
         .prepare<{ tag: string; count: number }>(
           `SELECT json_each.value AS tag, COUNT(*) AS count FROM memories, json_each(memories.tags)
-           WHERE memories.retired_at IS NULL AND json_each.type = 'text' AND json_each.value LIKE ? ESCAPE '\\'
+           WHERE memories.retired_at IS NULL AND (memories.valid_to IS NULL OR memories.valid_to > ?)
+             AND json_each.type = 'text' AND json_each.value LIKE ? ESCAPE '\\'
            GROUP BY json_each.value ORDER BY count DESC, tag ASC LIMIT ?`,
         )
-        .all(like, limit);
+        .all(ctx.clock.now(), like, limit);
     },
 
     // ---- profile ----------------------------------------------------------------
@@ -584,6 +610,7 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
     setProfile(key, value, o) {
       const k = key.trim();
       const v = value.trim();
+      if (!k || !v) throw new Error('profile key and value must be non-empty');
       const existing = repo.activeProfileByKey(k);
       const now = ctx.clock.now();
       if (existing && normText(existing.value) === normText(v)) {
@@ -617,7 +644,17 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
       }
       const id = ctx.newId();
       db.transaction(() => {
-        p.insert.run(id, k, v, JSON.stringify(uniq(o.sourceNodeIds ?? [])), now, now, o.validFrom ?? now, o.trust);
+        p.insert.run(
+          id,
+          k,
+          v,
+          JSON.stringify(uniq(o.sourceNodeIds ?? [])),
+          now,
+          now,
+          o.validFrom ?? now,
+          null,
+          o.trust,
+        );
         indexProfile(getProfile(id)!);
       })();
       emitChanged(ctx, { entity: 'profile', op: 'create', id, cause: o.cause });
@@ -641,18 +678,22 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
             `a ${o.trust}-trust source cannot overwrite ${old.trust}-trust profile ${old.id}`,
           );
         }
+        const newKey = (patch.key ?? old.key).trim();
+        const newVal = (patch.value ?? old.value).trim();
+        if (!newKey || !newVal) throw new Error('profile key and value must be non-empty');
         const oldFrom = old.valid_from ?? old.created_at;
         const eventStart = o.eventTs ?? now;
         const newId = ctx.newId();
-        const insert = (start: number) =>
+        const insert = (start: number, validTo: number | null = null) =>
           p.insert.run(
             newId,
-            (patch.key ?? old.key).trim(),
-            (patch.value ?? old.value).trim(),
+            newKey,
+            newVal,
             JSON.stringify(uniq(o.sourceNodeIds ?? [])),
             now,
             now,
             start,
+            validTo,
             o.trust,
           );
         if (reason !== 'corrected' && eventStart < oldFrom) {
@@ -664,7 +705,7 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
             (x) => x.valid_from ?? x.created_at,
           );
           const end = after.valid_from ?? after.created_at;
-          insert(eventStart);
+          insert(eventStart, end);
           p.close.run(end, now, after.id, 'superseded', now, newId);
           if (prev && canModify(o.trust, { type: 'profile', trust: prev.trust ?? 'user' })) {
             p.relink.run(Math.min(prev.valid_to ?? end, eventStart), newId, now, prev.id);
@@ -672,9 +713,24 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
           indexProfile(getProfile(newId)!);
           return { newId, oldId: null };
         }
+        if (newKey.toLowerCase() !== old.key.toLowerCase()) {
+          const collision = db
+            .prepare<{ id: string }>(
+              `SELECT id FROM profile_entries WHERE lower(key) = lower(?) AND id != ? AND retired_at IS NULL
+                 AND (valid_to IS NULL OR valid_to > ?) LIMIT 1`,
+            )
+            .get(newKey, old.id, now);
+          if (collision) {
+            throw new ProfileKeyConflictError(
+              `active profile entry already exists for key "${newKey}" (${collision.id})`,
+            );
+          }
+        }
         const start = reason === 'corrected' ? oldFrom : Math.max(eventStart, oldFrom);
-        insert(start);
+        const nextValidTo = reason === 'corrected' ? (old.valid_to ?? null) : null;
+        insert(start, nextValidTo);
         p.close.run(start, now, newId, reason, now, old.id);
+        if (reason === 'corrected') indexer.unindex({ type: 'profile', id: old.id });
         indexProfile(getProfile(newId)!);
         return { newId, oldId: old.id as string | null };
       })();
@@ -691,9 +747,15 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
       const cur = mustProfile(id);
       const now = ctx.clock.now();
       const validTo = o.retract ? (cur.valid_to ?? null) : (cur.valid_to ?? o.validTo ?? now);
-      db.prepare(
-        'UPDATE profile_entries SET retired_at = ?, retire_reason = ?, valid_to = ?, updated_at = ? WHERE id = ?',
-      ).run(cur.retired_at ?? now, reason, validTo, now, id);
+      const retiredAt = cur.retired_at ?? now;
+      db.transaction(() => {
+        db.prepare(
+          'UPDATE profile_entries SET retired_at = ?, retire_reason = ?, valid_to = ?, updated_at = ? WHERE id = ?',
+        ).run(retiredAt, reason, validTo, now, id);
+        if (isRetracted({ retired_at: retiredAt, valid_to: validTo, retire_reason: reason })) {
+          indexer.unindex({ type: 'profile', id });
+        }
+      })();
       emitChanged(ctx, { entity: 'profile', op: 'retire', id, cause: reason });
       return getProfile(id)!;
     },

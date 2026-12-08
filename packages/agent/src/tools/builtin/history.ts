@@ -126,19 +126,28 @@ export function historyTools(d: HistoryToolDeps): Tool[] {
         if (s?.kind !== 'summary' || s.covers_from === null || s.covers_to === null) {
           return { content: `[n:${a.summary_id}] is not a summary.`, isError: true };
         }
+        const from = d.nodes.get(s.covers_from);
         const to = d.nodes.get(s.covers_to);
+        const minKey = from ? renderKey(from) : s.covers_from;
         const maxKey = to ? renderKey(to) : s.covers_to;
+        const minFloor = Math.floor(minKey);
+        const maxFloor = Math.floor(maxKey);
         const covered = d.nodes
           .query(
             `SELECT * FROM nodes WHERE thread_id = ? AND kind <> 'summary' AND status <> 'pending'
                AND (id BETWEEN ? AND ? OR json_extract(data, '$.injected_after') BETWEEN ? AND ?) ORDER BY id`,
             s.thread_id,
-            s.covers_from,
-            Math.floor(maxKey),
-            s.covers_from,
-            Math.floor(maxKey),
+            minFloor,
+            maxFloor,
+            minFloor,
+            maxFloor,
           )
-          .filter((n) => renderKey(n) >= s.covers_from! && renderKey(n) <= maxKey)
+          .filter((n) => {
+            const k = renderKey(n);
+            const geFrom = k > minKey || (k === minKey && n.id >= s.covers_from!);
+            const leTo = k < maxKey || (k === maxKey && n.id <= s.covers_to!);
+            return geFrom && leTo;
+          })
           .sort(byRenderKey);
         const page = a.page ?? 0;
         const pages = Math.max(1, Math.ceil(covered.length / EXPAND_PAGE_SIZE));

@@ -37,21 +37,28 @@ const OWNER_TYPES = new Set<string>([
   'entity',
 ] satisfies ChunkOwnerType[]);
 
+const MAX_EDGES_PER_NODE = 100;
+const MAX_FRONTIER_PER_HOP = 25;
+const MAX_VISITED_EDGES = 1_000;
+
 /** SQL predicate (and args) for edges valid under the query's time scope. */
-export function linkValidity(o: GraphOptions, alias = 'l'): { sql: string; args: number[] } {
+export function linkValidity(o: GraphOptions, alias = 'l', now: number = Date.now()): { sql: string; args: number[] } {
   if (o.asOf !== undefined) {
     return {
-      sql: `(${alias}.valid_from IS NULL OR ${alias}.valid_from <= ?) AND (${alias}.valid_to IS NULL OR ${alias}.valid_to > ?)`,
+      sql: `(${alias}.valid_from IS NULL OR ${alias}.valid_from <= ?) AND (${alias}.valid_to IS NULL OR ((${alias}.valid_from IS NULL OR ${alias}.valid_to > ${alias}.valid_from) AND ${alias}.valid_to > ?))`,
       args: [o.asOf, o.asOf],
     };
   }
   if (o.from !== undefined || o.to !== undefined) {
     return {
-      sql: `(${alias}.valid_from IS NULL OR ${alias}.valid_from <= ?) AND (${alias}.valid_to IS NULL OR ${alias}.valid_to >= ?)`,
+      sql: `(${alias}.valid_from IS NULL OR ${alias}.valid_from <= ?) AND (${alias}.valid_to IS NULL OR ((${alias}.valid_from IS NULL OR ${alias}.valid_to > ${alias}.valid_from) AND ${alias}.valid_to > ?))`,
       args: [o.to ?? Number.MAX_SAFE_INTEGER, o.from ?? 0],
     };
   }
-  return { sql: `${alias}.valid_to IS NULL`, args: [] };
+  return {
+    sql: `(${alias}.valid_to IS NULL OR (${alias}.valid_to > ? AND (${alias}.valid_from IS NULL OR ${alias}.valid_to > ${alias}.valid_from)))`,
+    args: [now],
+  };
 }
 
 /** Seed entities for a query: alias matches (weight 1) then FTS matches on entity chunks (0.6). */
@@ -82,10 +89,12 @@ export function graphLeg(ctx: MemoryContext, entities: Entities, query: string, 
   const seeds = seedEntities(ctx, entities, query);
   if (seeds.size === 0) return [];
   const decay = RETRIEVAL.graphHopDecay;
-  const v = linkValidity(o);
-  const outgoing = ctx.db.prepare<EntityLinkRow>(`SELECT * FROM entity_links l WHERE l.entity_id = ? AND ${v.sql}`);
+  const v = linkValidity(o, 'l', ctx.clock.now());
+  const outgoing = ctx.db.prepare<EntityLinkRow>(
+    `SELECT * FROM entity_links l WHERE l.entity_id = ? AND ${v.sql} ORDER BY l.weight DESC LIMIT ?`,
+  );
   const incoming = ctx.db.prepare<EntityLinkRow>(
-    `SELECT * FROM entity_links l WHERE l.target_type = 'entity' AND l.target_id = ? AND ${v.sql}`,
+    `SELECT * FROM entity_links l WHERE l.target_type = 'entity' AND l.target_id = ? AND ${v.sql} ORDER BY l.weight DESC LIMIT ?`,
   );
 
   const results = new Map<string, GraphHit>();
@@ -103,7 +112,8 @@ export function graphLeg(ctx: MemoryContext, entities: Entities, query: string, 
     add('entity', id, s, 0, id);
   }
   const visited = new Set(frontier.keys());
-  for (let hop = 1; hop <= hops && frontier.size; hop++) {
+  let edgesVisited = 0;
+  for (let hop = 1; hop <= hops && frontier.size && edgesVisited < MAX_VISITED_EDGES; hop++) {
     const next = new Map<string, { score: number; via: string }>();
     const reach = (eid: string, score: number, via: string) => {
       add('entity', eid, score, hop, via);
@@ -112,18 +122,22 @@ export function graphLeg(ctx: MemoryContext, entities: Entities, query: string, 
       if (!cur || score > cur.score) next.set(eid, { score, via });
     };
     for (const [eid, { score, via }] of frontier) {
-      for (const l of outgoing.all(eid, ...v.args)) {
+      if (edgesVisited >= MAX_VISITED_EDGES) break;
+      for (const l of outgoing.all(eid, ...v.args, MAX_EDGES_PER_NODE)) {
+        if (++edgesVisited > MAX_VISITED_EDGES) break;
         const w = Math.max(0, Math.min(l.weight ?? 1, 1));
         if (l.target_type === 'entity') reach(l.target_id, score * w * decay, via);
         else add(l.target_type, l.target_id, score * w, hop, via);
       }
-      for (const l of incoming.all(eid, ...v.args)) {
+      if (edgesVisited >= MAX_VISITED_EDGES) break;
+      for (const l of incoming.all(eid, ...v.args, MAX_EDGES_PER_NODE)) {
+        if (++edgesVisited > MAX_VISITED_EDGES) break;
         const w = Math.max(0, Math.min(l.weight ?? 1, 1));
         reach(l.entity_id, score * w * decay, via);
       }
     }
     for (const k of next.keys()) visited.add(k);
-    frontier = next;
+    frontier = new Map([...next.entries()].sort((a, b) => b[1].score - a[1].score).slice(0, MAX_FRONTIER_PER_HOP));
   }
   return [...results.values()].sort((a, b) => b.score - a.score || a.hops - b.hops).slice(0, limit);
 }
