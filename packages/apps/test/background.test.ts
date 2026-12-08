@@ -78,7 +78,7 @@ describe('built-in app cycles', () => {
   it('installs with a secret step, schedules and runs the cycle into the sink', async () => {
     const id = await installBuiltin(m);
     expect(m.repo.connection(id)).toMatchObject({ permission: 'default', status: 'ok' });
-    expect([...h.scheduler.schedules.values()][0]).toMatchObject({
+    expect([...h.scheduler.schedules.values()].find((x) => x.owner === 'app')).toMatchObject({
       owner: 'app',
       spec: { every: '15m' },
       action: { type: 'app_cycle', connection_id: id },
@@ -171,6 +171,7 @@ describe('built-in app cycles', () => {
     const a = await installBuiltin(m, 'Home');
     behaviour = () => ({ items: 0 });
     const s = await m.installer.addConnection('dev.opentruffle.test.weather', 'Cabin');
+    await m.installer.settled(s.id);
     await m.installer.answer(s.id, { api_key: 'k-2' });
     const b = (await m.installer.settled(s.id))!.connection_id!;
     expect(m.repo.connections('dev.opentruffle.test.weather').map((c) => c.label)).toEqual(['Home', 'Cabin']);

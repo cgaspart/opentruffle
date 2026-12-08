@@ -93,4 +93,33 @@ export async function waitForPort(
   }
 }
 
+/**
+ * Wait until an HTTP server answers at `url` (any status counts). Used for published container
+ * ports: the rootless port forwarder accepts TCP connections before the app listens, so a bare
+ * TCP connect would report ready too early.
+ */
+export async function waitForHttp(
+  url: string,
+  o: { timeoutMs?: number; isAlive?: () => boolean; fetch?: typeof fetch } = {},
+): Promise<void> {
+  const f = o.fetch ?? globalThis.fetch;
+  const u = new URL(url);
+  const deadline = Date.now() + (o.timeoutMs ?? 20_000);
+  let delay = 50;
+  for (;;) {
+    if (o.isAlive && !o.isAlive()) throw new RunnerError('the app exited before it accepted connections');
+    const ok = await f(u, { method: 'GET', signal: AbortSignal.timeout(2000) }).then(
+      async (res) => {
+        await res.body?.cancel().catch(() => undefined);
+        return true;
+      },
+      () => false,
+    );
+    if (ok) return;
+    if (Date.now() > deadline) throw new RunnerError(`the app did not listen on ${u.host} in time`);
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(delay * 2, 500);
+  }
+}
+
 export const tailText = (s: string, max = 4000) => (s.length > max ? s.slice(s.length - max) : s);

@@ -1,5 +1,6 @@
 import {
   APP_LIMITS,
+  type App,
   AppCycleJobPayload,
   type CardDraft,
   type Connection,
@@ -11,7 +12,15 @@ import {
   type JobCtx,
   type ScheduleSpec,
 } from '@opentruffle/shared';
-import { type AppsRuntime, appDataDir, appEnv, connectionCtx } from './connections.js';
+import {
+  type AppsRuntime,
+  appDataDir,
+  appEnv,
+  type BackgroundSupervisor,
+  connectionCtx,
+  isRejectedRefresh,
+} from './connections.js';
+import { McpAuthError } from './mcp-manager.js';
 
 // ---------------------------------------------------------------------------
 // Background cycles (§4.9 Runtime, A1–A5): run the app's cycle command (or a built-in app's
@@ -105,6 +114,8 @@ export async function recordAuthFailure(rt: AppsRuntime, connectionId: string, d
       tag: signInCardKey(connectionId),
     })
     .catch((err: unknown) => rt.deps.log.warn('sign-in push failed', { err: String(err) }));
+  // Not awaited: this may run inside the supervised process's own cycle, which stops itself.
+  void rt.supervisor.stop(connectionId);
   await rt.foreground.restart(connectionId).catch(() => undefined);
   return true;
 }
@@ -139,8 +150,49 @@ function stampingSink(rt: AppsRuntime, conn: Connection, run: CycleRun): Context
   };
 }
 
-/** `AppsApi.runCycle`. */
+/** Is this connection's background `default_schedule` `{kind: always}` (a supervised process)? */
+export function isAlwaysApp(rt: AppsRuntime, appId: string): boolean {
+  return backgroundSchedule(rt, appId)?.kind === 'always';
+}
+
+/** Why a connection's background work must not run now, or null. */
+function blockedReason(
+  rt: AppsRuntime,
+  conn: Connection,
+  app: App,
+): { status: string; error: string; auth: boolean } | null {
+  if (!app.enabled || conn.status === 'disabled') return { status: 'skipped', error: 'disabled', auth: false };
+  if (conn.status === 'needs_auth') return { status: 'skipped', error: 'needs_auth: reconnect required', auth: true };
+  if (rt.deps.settings.get('airgap') && app.manifest.requires_internet) {
+    return { status: 'skipped', error: 'air-gap mode', auth: false };
+  }
+  return null;
+}
+
+/**
+ * `AppsApi.runCycle`. For `{kind: always}` apps a "cycle" makes sure the supervised process runs
+ * (the scheduler's app_cycle action, "run now" and the first run after install all land here).
+ */
 export async function runCycle(rt: AppsRuntime, connectionId: string, signal?: AbortSignal): Promise<CycleResult> {
+  const conn = rt.repo.connection(connectionId);
+  const app = conn ? rt.repo.app(conn.app_id) : undefined;
+  if (conn && app && isAlwaysApp(rt, app.id) && !blockedReason(rt, conn, app)) {
+    rt.supervisor.ensure(conn.id);
+    return { items: 0, auth_failure: false };
+  }
+  return executeCycle(rt, connectionId, { ...(signal ? { signal } : {}), timeoutMs: CYCLE_TIMEOUT_MS });
+}
+
+/**
+ * Run the app's background command (or built-in cycle) once and ingest its output. With
+ * `timeoutMs: null` it runs until it exits (supervised `always` processes); such a run is also
+ * stopped as soon as the connection needs to sign in again.
+ */
+export async function executeCycle(
+  rt: AppsRuntime,
+  connectionId: string,
+  o: { signal?: AbortSignal; timeoutMs: number | null },
+): Promise<CycleResult> {
   const conn = rt.repo.connection(connectionId);
   if (!conn) return { items: 0, auth_failure: false, error: `unknown connection ${connectionId}` };
   const app = rt.repo.app(conn.app_id);
@@ -149,19 +201,26 @@ export async function runCycle(rt: AppsRuntime, connectionId: string, signal?: A
     rt.repo.patchState(conn.id, { last_cycle_at: rt.deps.clock.now(), last_cycle_status: status, last_error: error });
     return { items: 0, auth_failure: auth, error };
   };
-  if (!app.enabled || conn.status === 'disabled') return skip('skipped', 'disabled');
-  if (conn.status === 'needs_auth') return skip('skipped', 'needs_auth: reconnect required', true);
-  if (rt.deps.settings.get('airgap') && app.manifest.requires_internet) return skip('skipped', 'air-gap mode');
+  const blocked = blockedReason(rt, conn, app);
+  if (blocked) return skip(blocked.status, blocked.error, blocked.auth);
 
   const log = rt.deps.log.child({ app: conn.app_id, connection: conn.id });
   const run: CycleRun = { items: 0, authFailures: 0, needsAuth: false, invalid: 0 };
   const started = rt.deps.clock.now();
   let error: string | undefined;
   let cursor: string | undefined;
+  // Aborted by the caller, by the timeout, or once the connection needs to sign in again.
+  const ac = new AbortController();
+  const onAbort = () => ac.abort(o.signal?.reason);
+  if (o.signal?.aborted) onAbort();
+  else o.signal?.addEventListener('abort', onAbort, { once: true });
 
   const onAuthFailure = async (detail?: string) => {
     run.authFailures++;
-    if (await rt.authFailed(conn.id, detail)) run.needsAuth = true;
+    if (await rt.authFailed(conn.id, detail)) {
+      run.needsAuth = true;
+      ac.abort(new Error('needs_auth'));
+    }
   };
 
   const builtin = rt.builtins.get(conn.app_id);
@@ -173,10 +232,10 @@ export async function runCycle(rt: AppsRuntime, connectionId: string, signal?: A
       ctx.authFailed = (detail) => {
         failed.push(onAuthFailure(detail));
       };
-      const ac = new AbortController();
-      const onAbort = () => ac.abort(signal?.reason);
-      signal?.addEventListener('abort', onAbort, { once: true });
-      const cancelTimeout = rt.deps.clock.setTimeout(() => ac.abort(new Error('cycle timed out')), CYCLE_TIMEOUT_MS);
+      const cancelTimeout =
+        o.timeoutMs === null
+          ? () => undefined
+          : rt.deps.clock.setTimeout(() => ac.abort(new Error('cycle timed out')), o.timeoutMs);
       try {
         const res = CycleResult.parse(await builtin.background.cycle(ctx, stampingSink(rt, conn, run), ac.signal));
         await Promise.all(failed);
@@ -188,7 +247,7 @@ export async function runCycle(rt: AppsRuntime, connectionId: string, signal?: A
         }
       } finally {
         cancelTimeout();
-        signal?.removeEventListener('abort', onAbort);
+        await Promise.all(failed);
       }
     } else {
       if (!app.manifest.background) return skip('skipped', 'this app has no background cycle');
@@ -203,6 +262,7 @@ export async function runCycle(rt: AppsRuntime, connectionId: string, signal?: A
       // A4: the cycle may call its own foreground tools through OT_MCP_URL.
       const fg = app.manifest.foreground ? await rt.foreground.acquire(conn.id) : null;
       try {
+        // Throws OAuthError when the refresh token was revoked: counted as an auth failure below.
         const env = await appEnv(rt, app.id, conn, {
           container: runner.kind === 'podman',
           ...(fg ? { mcpUrl: fg.url } : {}),
@@ -255,22 +315,30 @@ export async function runCycle(rt: AppsRuntime, connectionId: string, signal?: A
                 });
             },
             onStderrLine: (line) => log.debug('app stderr', { line }),
-            ...(signal ? { signal } : {}),
-            timeoutMs: CYCLE_TIMEOUT_MS,
+            signal: ac.signal,
+            ...(o.timeoutMs !== null ? { timeoutMs: o.timeoutMs } : {}),
           },
         );
         await chain;
-        if (outcome.killed) error = outcome.killed === 'timeout' ? 'cycle timed out' : 'cycle aborted';
+        if (run.needsAuth) {
+          // Stopped on purpose: the connection needs the user.
+        } else if (outcome.killed) error = outcome.killed === 'timeout' ? 'cycle timed out' : 'cycle aborted';
         else if (outcome.code !== 0) {
           error = `cycle exited with ${outcome.code}${outcome.stderrTail ? `: ${outcome.stderrTail.trim().split('\n').slice(-3).join(' | ')}` : ''}`;
-        }
+        } else if (o.timeoutMs === null) error = 'the background process exited';
       } finally {
         await fg?.release();
       }
     }
   } catch (err) {
     error = (err as Error).message;
-    log.error('background cycle failed', { err: error });
+    // A rejected token refresh (revoked refresh token, …) counts towards the A5 intervention.
+    if (isRejectedRefresh(err) || err instanceof McpAuthError) {
+      log.warn('background cycle could not sign in', { err: error });
+      if (!run.needsAuth) await onAuthFailure(error);
+    } else if (!run.needsAuth) log.error('background cycle failed', { err: error });
+  } finally {
+    o.signal?.removeEventListener('abort', onAbort);
   }
 
   if (run.authFailures === 0 && !error) await rt.authOk(conn.id);
@@ -289,6 +357,108 @@ export async function runCycle(rt: AppsRuntime, connectionId: string, signal?: A
     ...(error ? { error } : {}),
     ...(cursor !== undefined ? { cursor } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Supervised background processes (A3 `default_schedule: {kind: always}`): one long-running
+// process per connection, restarted with `restart_backoff` (doubling while it keeps crashing,
+// capped at 10 min) and stopped on unschedule, removal, needs_auth, disable and shutdown.
+// ---------------------------------------------------------------------------
+
+/** Default `restart_backoff`. */
+export const ALWAYS_RESTART_BACKOFF_MS = 10_000;
+/** A process that ran this long counts as healthy: the backoff starts over. */
+const STABLE_RUN_MS = 10 * 60_000;
+const MAX_BACKOFF_MS = 10 * 60_000;
+
+const DURATION_MS = { ms: 1, s: 1000, m: 60_000, h: 3600_000, d: 86_400_000 } as const;
+export function durationMs(d: string): number {
+  const m = /^(\d+)(ms|s|m|h|d)$/.exec(d);
+  if (!m) throw new Error(`invalid duration ${d}`);
+  return Number(m[1]) * DURATION_MS[m[2] as keyof typeof DURATION_MS];
+}
+
+export function createSupervisor(getRt: () => AppsRuntime): BackgroundSupervisor {
+  interface Proc {
+    ac: AbortController;
+    done: Promise<void>;
+  }
+  const procs = new Map<string, Proc>();
+
+  const eligible = (rt: AppsRuntime, id: string): boolean => {
+    const conn = rt.repo.connection(id);
+    const app = conn ? rt.repo.app(conn.app_id) : undefined;
+    return !!conn && !!app && conn.status === 'ok' && isAlwaysApp(rt, app.id) && !blockedReason(rt, conn, app);
+  };
+
+  const sleep = (rt: AppsRuntime, ms: number, signal: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      const cancel = rt.deps.clock.setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        cancel();
+        resolve();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+  const loop = async (id: string, ac: AbortController) => {
+    const rt = getRt();
+    const log = rt.deps.log.child({ connection: id, part: 'supervisor' });
+    let failures = 0;
+    while (!ac.signal.aborted && eligible(rt, id)) {
+      const started = rt.deps.clock.now();
+      log.info('starting supervised background process');
+      const res = await executeCycle(rt, id, { signal: ac.signal, timeoutMs: null });
+      if (ac.signal.aborted || !eligible(rt, id)) break;
+      failures = rt.deps.clock.now() - started >= STABLE_RUN_MS ? 0 : failures + 1;
+      const spec = backgroundSchedule(rt, rt.repo.connection(id)!.app_id);
+      const base =
+        spec?.kind === 'always' && spec.restart_backoff ? durationMs(spec.restart_backoff) : ALWAYS_RESTART_BACKOFF_MS;
+      const delay = Math.min(MAX_BACKOFF_MS, base * 2 ** Math.min(Math.max(failures - 1, 0), 16));
+      log.warn('supervised background process exited; restarting', { error: res.error, delay_ms: delay });
+      await sleep(rt, delay, ac.signal);
+    }
+  };
+
+  const sup: BackgroundSupervisor = {
+    ensure(id) {
+      if (procs.has(id) || !eligible(getRt(), id)) return;
+      const ac = new AbortController();
+      const proc: Proc = {
+        ac,
+        done: loop(id, ac)
+          .catch((err: unknown) => getRt().deps.log.error('supervisor crashed', { connection: id, err: String(err) }))
+          .finally(() => {
+            if (procs.get(id) === proc) procs.delete(id);
+          }),
+      };
+      procs.set(id, proc);
+    },
+    async stop(id) {
+      const p = procs.get(id);
+      if (!p) return;
+      procs.delete(id);
+      p.ac.abort(new Error('stopped'));
+      await p.done;
+    },
+    async restart(id) {
+      if (!procs.has(id)) return;
+      await sup.stop(id);
+      sup.ensure(id);
+    },
+    syncAll() {
+      const rt = getRt();
+      for (const c of rt.repo.connections()) if (eligible(rt, c.id)) sup.ensure(c.id);
+    },
+    async stopAll() {
+      await Promise.all([...procs.keys()].map((id) => sup.stop(id)));
+    },
+    running: () => [...procs.keys()],
+  };
+  return sup;
 }
 
 /** `JOB_TYPES.appCycle` handler: one connection, or every enabled connection of an app. */
@@ -354,6 +524,7 @@ export function scheduleConnection(rt: AppsRuntime, conn: Connection, appName: s
 }
 
 export function unscheduleConnection(rt: AppsRuntime, connectionId: string): void {
+  void rt.supervisor.stop(connectionId);
   const id = rt.repo.state(connectionId)?.schedule_id;
   if (!id) return;
   try {

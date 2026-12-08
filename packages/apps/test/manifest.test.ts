@@ -7,6 +7,7 @@ import { parseCycleLine } from '../src/background.js';
 import {
   appSlug,
   describeManifest,
+  labelKey,
   ManifestError,
   parseManifest,
   qualifiedToolName,
@@ -120,7 +121,14 @@ describe('manifest', () => {
     expect(slugify('Zoë’s')).toBe('zoe-s');
     expect(slugify('!!!')).toBe('default');
     expect(appSlug('dev.example.whoop')).toBe('whoop');
-    expect(qualifiedToolName('gmail', 'Work', 'search')).toBe('gmail.work.search');
+    expect(qualifiedToolName('gmail', { id: 'c1', label: 'Work' }, 'search')).toBe('gmail.work.search');
+    // Labels without [a-z0-9] get an id-derived slug, distinct per connection.
+    const a = qualifiedToolName('gmail', { id: 'c1', label: '工作' }, 'search');
+    const b = qualifiedToolName('gmail', { id: 'c2', label: '個人' }, 'search');
+    expect(a).toMatch(/^gmail\.conn-[a-f0-9]{8}\.search$/);
+    expect(b).not.toBe(a);
+    expect(labelKey('Work Mail')).toBe(labelKey(' work-mail '));
+    expect(labelKey('工作')).not.toBe(labelKey('個人'));
     expect(describeManifest(parseManifest(base).manifest)).toBe('Whoop (dev.example.whoop 0.0.0) — background');
   });
 });

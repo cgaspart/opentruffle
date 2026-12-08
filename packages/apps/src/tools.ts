@@ -13,7 +13,7 @@ import {
   type ToolResult,
 } from '@opentruffle/shared';
 import { z } from 'zod';
-import { type AppsRuntime, connectionCtx } from './connections.js';
+import { type AppsRuntime, connectionCtx, isRejectedRefresh } from './connections.js';
 import { appSlug, describeManifest, qualifiedToolName } from './manifest.js';
 import { contentToText, McpAuthError, McpUnavailableError } from './mcp-manager.js';
 
@@ -81,7 +81,7 @@ export async function discoverTools(
   }
   const prefix = appPrefix(rt, conn.app_id);
   const entries = found.map((t) => ({
-    qualified_name: qualifiedToolName(prefix, conn.label, t.name),
+    qualified_name: qualifiedToolName(prefix, conn, t.name),
     app_id: conn.app_id,
     connection_id: conn.id,
     name: t.name,
@@ -119,6 +119,86 @@ async function embedTools(rt: AppsRuntime, entries: Omit<ToolIndexEntry, 'update
       if (v) rt.repo.putEmbedding(b.e.qualified_name, v, b.hash);
     });
   }
+}
+
+export interface ToolSearchHit {
+  entry: ToolIndexEntry;
+  score: number;
+}
+
+const words = (s: string) =>
+  s
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((w) => w.length > 1);
+
+function cosine(a: Float32Array, b: Float32Array): number {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    dot += a[i]! * b[i]!;
+    na += a[i]! * a[i]!;
+    nb += b[i]! * b[i]!;
+  }
+  return na && nb ? dot / Math.sqrt(na * nb) : 0;
+}
+
+/**
+ * Hybrid search over the tool index (§4.2 `tools_find`, §4.9): lexical matches on the qualified
+ * name, title and description fused (reciprocal rank) with cosine similarity against the
+ * embeddings `discoverTools` stores. Works lexically only when no embedder is configured.
+ */
+export async function findTools(
+  rt: AppsRuntime,
+  query: string,
+  o: { app?: string; limit?: number } = {},
+): Promise<ToolSearchHit[]> {
+  const all = rt.repo.tools().filter((t) => !o.app || t.app_id === o.app || t.qualified_name.startsWith(`${o.app}.`));
+  const limit = o.limit ?? 10;
+  const q = query.trim();
+  if (!all.length || !q) return all.slice(0, limit).map((entry) => ({ entry, score: 0 }));
+  const terms = words(q);
+  const lexical = all
+    .map((entry) => {
+      const name = entry.qualified_name.toLowerCase();
+      const hay = words(`${entry.qualified_name} ${entry.annotations.title ?? ''} ${entry.description}`);
+      let score = 0;
+      for (const t of terms) {
+        if (name.includes(t)) score += 3;
+        score += hay.filter((w) => w === t).length + hay.filter((w) => w !== t && w.startsWith(t)).length * 0.5;
+      }
+      return { entry, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score);
+  let semantic: { entry: ToolIndexEntry; score: number }[] = [];
+  if (rt.deps.embed) {
+    try {
+      const [qv] = await rt.deps.embed.embed([q], 'query');
+      if (qv) {
+        semantic = all
+          .map((entry) => {
+            const v = rt.repo.embeddingVector(entry.qualified_name);
+            return { entry, score: v ? cosine(qv, v) : -1 };
+          })
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score);
+      }
+    } catch (err) {
+      rt.deps.log.warn('tool search embedding failed; using lexical matches only', { err: String(err) });
+    }
+  }
+  const K = 60;
+  const fused = new Map<string, ToolSearchHit>();
+  for (const list of [lexical, semantic]) {
+    list.forEach((x, rank) => {
+      const cur = fused.get(x.entry.qualified_name) ?? { entry: x.entry, score: 0 };
+      cur.score += 1 / (K + rank + 1);
+      fused.set(x.entry.qualified_name, cur);
+    });
+  }
+  return [...fused.values()].sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
 export function registerToolIndexJob(rt: AppsRuntime): void {
@@ -172,12 +252,23 @@ export async function callAppTool(
   if (builtin) {
     const tool = builtin.foreground?.(connectionCtx(rt, conn, builtin)).find((t) => t.name === entry.name);
     if (!tool) return errorResult(`${app.name} no longer offers ${entry.name}`);
-    return tool.execute(a, { ...ctx, connectionId: conn.id });
+    try {
+      return await tool.execute(a, { ...ctx, connectionId: conn.id });
+    } catch (err) {
+      // A revoked refresh token surfaces from ctx.secret('access_token'): count it (A5).
+      if (isRejectedRefresh(err)) {
+        await rt.authFailed(conn.id, err.message);
+        return errorResult(`${app.name} (${conn.label}) could not sign in: ${err.message}`);
+      }
+      throw err;
+    }
   }
   try {
     const r = await rt.pool.callTool(conn.id, entry.name, a, {
       signal: ctx.signal,
       onProgress: (m) => ctx.progress(m),
+      // Only side-effect-free tools may be re-sent after a broken connection.
+      idempotent: entry.annotations.readOnlyHint === true || entry.annotations.idempotentHint === true,
     });
     await rt.authOk(conn.id);
     return {
@@ -190,8 +281,8 @@ export async function callAppTool(
       await rt.authFailed(conn.id, err.message);
       return errorResult(`${app.name} rejected our credentials: ${err.message}`);
     }
-    if (err instanceof McpUnavailableError) return errorResult(err.message);
     if ((err as Error).name === 'AbortError' || ctx.signal.aborted) return errorResult('cancelled');
+    if (err instanceof McpUnavailableError) return errorResult(err.message);
     return errorResult(`${entry.name} failed: ${(err as Error).message}`);
   }
 }

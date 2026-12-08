@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 // ---------------------------------------------------------------------------
 // Injectable command execution (podman CLI, systemd-creds, git, bash steps).
@@ -44,12 +45,16 @@ export class ExecError extends Error {
 
 const tail = (s: string, max: number) => (s.length > max ? s.slice(s.length - max) : s);
 
-/** Line splitter for a byte stream; flushes the remainder on end. */
+/**
+ * Line splitter for a byte stream; flushes the remainder on end. Bytes are decoded with a
+ * streaming UTF-8 decoder, so a multi-byte character split across two reads stays intact.
+ */
 export function lineSplitter(onLine: (line: string) => void): { push(chunk: Buffer | string): void; end(): void } {
   let buf = '';
+  const decoder = new StringDecoder('utf8');
   return {
     push(chunk) {
-      buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      buf += typeof chunk === 'string' ? chunk : decoder.write(chunk);
       let i = buf.indexOf('\n');
       while (i >= 0) {
         const line = buf.slice(0, i).replace(/\r$/, '');
@@ -59,6 +64,7 @@ export function lineSplitter(onLine: (line: string) => void): { push(chunk: Buff
       }
     },
     end() {
+      buf += decoder.end();
       if (buf.length) onLine(buf.replace(/\r$/, ''));
       buf = '';
     },
@@ -87,13 +93,16 @@ export const nodeExec: Exec = (cmd, args, o = {}) =>
     };
     const outLines = o.onStdoutLine ? lineSplitter(o.onStdoutLine) : null;
     const errLines = o.onStderrLine ? lineSplitter(o.onStderrLine) : null;
-    child.stdout.on('data', (d: Buffer) => {
+    // Decode as UTF-8 streams so characters split across pipe reads are not mangled.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d: string) => {
       outLines?.push(d);
-      if (!o.discardStdout) stdout = tail(stdout + d.toString('utf8'), max);
+      if (!o.discardStdout) stdout = tail(stdout + d, max);
     });
-    child.stderr.on('data', (d: Buffer) => {
+    child.stderr.on('data', (d: string) => {
       errLines?.push(d);
-      stderr = tail(stderr + d.toString('utf8'), max);
+      stderr = tail(stderr + d, max);
     });
     const timer = o.timeoutMs ? setTimeout(() => kill('timeout'), o.timeoutMs) : undefined;
     timer?.unref();

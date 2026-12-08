@@ -80,7 +80,7 @@ describe('process runner MCP round trip with the Python template app', () => {
     expect(m.repo.state(connectionId)?.token_hash).not.toContain(secrets.app_token);
     expect(m.repo.state(connectionId)?.config).toEqual({ name: 'Ada' });
     // Background schedule from the manifest.
-    const schedule = [...h.scheduler.schedules.values()][0]!;
+    const schedule = [...h.scheduler.schedules.values()].find((x) => x.owner === 'app')!;
     expect(schedule).toMatchObject({
       owner: 'app',
       app_id: app.id,
@@ -193,7 +193,7 @@ describe('process runner MCP round trip with the Python template app', () => {
     expect(await m.removeConnection(connectionId, { purgeData: true })).toBe(true);
     expect(m.foreground.running()).toEqual([]);
     expect(m.repo.tools({ connectionId })).toEqual([]);
-    expect(h.scheduler.schedules.size).toBe(0);
+    expect([...h.scheduler.schedules.values()].filter((x) => x.owner === 'app')).toEqual([]);
     expect(await m.vault.get(conn.vault_ref!)).toBeNull();
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM context_items WHERE connection_id = ?').get(connectionId)).toEqual({
       n: 0,

@@ -1,5 +1,6 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 import { AppManifest, type AppManifestParsed, type InstallStepParsed, type StepScope } from '@opentruffle/shared';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
@@ -96,6 +97,20 @@ function validateSemantics({ manifest: m }: LoadedManifest): void {
     issues.push('remote_mcp apps cannot also declare foreground or background (nothing runs locally)');
   }
   if (m.image && m.build) issues.push('declare either image or build, not both');
+  if (m.build) {
+    // The checkout is untrusted: a context of `../..` would bake core's data dir into the image.
+    for (const [key, value] of [
+      ['build.containerfile', m.build.containerfile],
+      ['build.context', m.build.context ?? '.'],
+    ] as const) {
+      if (!isContainedRelativePath(value)) issues.push(`${key} must be a relative path inside the app directory`);
+    }
+  }
+  for (const [i, s] of (m.skills ?? []).entries()) {
+    if (!isContainedRelativePath(s) || s === '.' || s === './') {
+      issues.push(`skills[${i}]: must be a relative path to a folder inside the app`);
+    }
+  }
   if (m.image) {
     if (!/^[\w.-]+(?::\d+)?(\/[\w.-]+)*(:[\w.-]+)?(@sha256:[a-f0-9]{64})?$/.test(m.image)) {
       issues.push(`image: "${m.image}" is not an OCI reference`);
@@ -115,12 +130,35 @@ function validateSemantics({ manifest: m }: LoadedManifest): void {
     if (s.type === 'oauth' && !s.provider.discover && (!s.provider.authorize_url || !s.provider.token_url)) {
       if (!m.remote_mcp) issues.push(`install_steps[${i}]: oauth needs authorize_url and token_url, or discover: true`);
     }
-    if (s.type === 'files' && (s.dest.startsWith('/') || s.dest.split('/').includes('..'))) {
+    if (s.type === 'files' && !isContainedRelativePath(s.dest)) {
       issues.push(`install_steps[${i}]: files dest must be a relative path inside /data`);
     }
     if (s.type === 'oauth' && !s.pkce) issues.push(`install_steps[${i}]: PKCE cannot be disabled (OAuth 2.1)`);
   }
   if (issues.length) throw new ManifestError('invalid app manifest', issues);
+}
+
+/** A relative path that cannot leave its base directory lexically (no absolute path, no `..`). */
+export function isContainedRelativePath(p: string): boolean {
+  if (!p || p.includes('\0') || p.startsWith('/') || p.startsWith('\\') || /^[a-zA-Z]:/.test(p)) return false;
+  return !p.split(/[\\/]+/).includes('..');
+}
+
+/**
+ * Resolve `rel` inside `base` and make sure the real path (symlinks followed) stays inside the
+ * real `base`. Returns the real path, or null when it escapes or does not exist.
+ */
+export function resolveInside(base: string, rel: string): string | null {
+  if (!isContainedRelativePath(rel)) return null;
+  let root: string;
+  let target: string;
+  try {
+    root = realpathSync(base);
+    target = realpathSync(resolve(root, rel));
+  } catch {
+    return null;
+  }
+  return target === root || target.startsWith(root + sep) ? target : null;
 }
 
 /** Read `opentruffle.app.yaml` from an app directory. */
@@ -167,8 +205,21 @@ export function appSlug(bundleId: string): string {
   return slugify(last, 'app');
 }
 
-export function qualifiedToolName(app: string, connectionLabel: string, tool: string): string {
-  return `${app}.${slugify(connectionLabel)}.${tool}`;
+/**
+ * The connection part of qualified tool names. Labels that have no `[a-z0-9]` characters at all
+ * (CJK, emoji) get a stable id-derived slug so two such connections never share tool names.
+ */
+export function connectionSlug(c: { id: string; label: string }): string {
+  return slugify(c.label, '') || `conn-${createHash('sha256').update(c.id).digest('hex').slice(0, 8)}`;
+}
+
+/** Key two labels collide on: their slug, or the trimmed lowercase label when it has no slug. */
+export function labelKey(label: string): string {
+  return slugify(label, '') || `raw:${label.trim().toLowerCase()}`;
+}
+
+export function qualifiedToolName(app: string, connection: { id: string; label: string }, tool: string): string {
+  return `${app}.${connectionSlug(connection)}.${tool}`;
 }
 
 /** `ghcr.io/x/app:1.2@sha256:…` → `ghcr.io/x/app`. */

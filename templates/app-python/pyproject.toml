@@ -12,6 +12,7 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["hello_app"]
 
-# Inside the opentruffle repository, resolve the SDK from the local checkout.
+# The SDK is vendored in vendor/opentruffle-app (a copy of sdk/python/opentruffle_app kept in
+# sync by the apps test suite), so the template builds anywhere, also outside this repository.
 [tool.uv.sources]
-opentruffle-app = { path = "../../sdk/python/opentruffle_app", editable = true }
+opentruffle-app = { path = "vendor/opentruffle-app" }

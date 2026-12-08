@@ -19,7 +19,8 @@ import {
   type ToolIndexEntry,
   type Vault,
 } from '@opentruffle/shared';
-import type { McpPool } from './mcp-manager.js';
+import { labelKey } from './manifest.js';
+import { McpAuthError, type McpPool } from './mcp-manager.js';
 import { OAuthError, type OAuthHttp, type OAuthPlan, refreshTokens, tokenExpired } from './oauth.js';
 import type { Exec } from './runners/exec.js';
 import type { PodmanRunner } from './runners/podman.js';
@@ -283,8 +284,9 @@ export function createAppsRepo(db: SqlDb, now: () => number) {
       const rows = db
         .prepare<{ id: string; label: string }>('SELECT id, label FROM connections WHERE app_id = ?')
         .all(appId);
-      const slug = (s: string) => s.trim().toLowerCase();
-      return rows.some((r) => r.id !== exceptId && slug(r.label) === slug(label));
+      // Labels are compared the way qualified tool names use them (`Work Mail` = `work-mail`).
+      const key = labelKey(label);
+      return rows.some((r) => r.id !== exceptId && labelKey(r.label) === key);
     },
 
     // --- connection state ---
@@ -377,8 +379,18 @@ export function createAppsRepo(db: SqlDb, now: () => number) {
           .prepare<{ qualified_name: string }>('SELECT qualified_name FROM tool_index WHERE connection_id = ?')
           .all(connectionId);
         db.prepare('DELETE FROM tool_index WHERE connection_id = ?').run(connectionId);
+        // Never let one connection's tools silently take over another connection's names.
+        const owner = db.prepare<{ connection_id: string | null }>(
+          'SELECT connection_id FROM tool_index WHERE qualified_name = ?',
+        );
+        for (const e of entries) {
+          const other = owner.get(e.qualified_name);
+          if (other && other.connection_id !== connectionId) {
+            throw new Error(`tool name ${e.qualified_name} is already used by another connection`);
+          }
+        }
         const ins = db.prepare(
-          'INSERT OR REPLACE INTO tool_index(qualified_name, app_id, connection_id, name, description, input_schema, annotations, icon, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO tool_index(qualified_name, app_id, connection_id, name, description, input_schema, annotations, icon, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         );
         for (const e of entries) {
           ins.run(
@@ -410,6 +422,17 @@ export function createAppsRepo(db: SqlDb, now: () => number) {
       return db
         .prepare<{ text_hash: string }>('SELECT text_hash FROM app_tool_embeddings WHERE qualified_name = ?')
         .get(qualifiedName);
+    },
+    embeddingVector(qualifiedName: string): Float32Array | undefined {
+      const r = db
+        .prepare<{ embedding: Buffer; dim: number }>(
+          'SELECT embedding, dim FROM app_tool_embeddings WHERE qualified_name = ?',
+        )
+        .get(qualifiedName);
+      if (!r) return undefined;
+      // Copy into a fresh, 4-byte aligned buffer.
+      const bytes = new Uint8Array(r.embedding);
+      return new Float32Array(bytes.buffer, 0, Math.min(r.dim, Math.floor(bytes.byteLength / 4)));
     },
     putEmbedding(qualifiedName: string, vec: Float32Array, textHash: string) {
       db.prepare(
@@ -460,7 +483,26 @@ export interface AppsRuntime {
   authFailed(connectionId: string, detail?: string): Promise<boolean>;
   /** A connection authenticated fine again: reset the counter (and leave needs_auth if set). */
   authOk(connectionId: string): Promise<void>;
+  /** Long-running background processes (`default_schedule: {kind: always}`). */
+  supervisor: BackgroundSupervisor;
 }
+
+export interface BackgroundSupervisor {
+  /** Start the connection's supervised process unless it is already running. */
+  ensure(connectionId: string): void;
+  /** Stop it (unscheduled, removed, needs_auth) and wait until it exited. */
+  stop(connectionId: string): Promise<void>;
+  /** Restart it with fresh code/credentials if it is running. */
+  restart(connectionId: string): Promise<void>;
+  /** Start every connection that should be supervised (boot). */
+  syncAll(): void;
+  stopAll(): Promise<void>;
+  running(): string[];
+}
+
+/** An OAuth refresh the authorization server rejected (as opposed to a network error). */
+export const isRejectedRefresh = (err: unknown): err is OAuthError =>
+  err instanceof OAuthError && err.code !== undefined;
 
 export interface ForegroundRegistry {
   /** Start (or reuse) a connection's foreground server; `release()` arms the idle stop. */
@@ -608,12 +650,17 @@ export function connectionCtx(rt: AppsRuntime, connection: Connection, app: Buil
 // Foreground servers (container or process), started on demand and stopped when idle.
 // ---------------------------------------------------------------------------
 
+/** Longest delay handed to a single timer (one day; Node's limit is 2^31-1 ms). */
+const MAX_TIMER_MS = 24 * 3600_000;
+
 export function createForegroundRegistry(rt: () => AppsRuntime, o: { keepAliveMs: number }): ForegroundRegistry {
   interface Slot {
     handle: ForegroundHandle;
     users: number;
     cancelIdle: (() => void) | null;
     cancelRotate: (() => void) | null;
+    /** The token rotation fired while calls were in flight: stop after the last release. */
+    rotatePending: boolean;
   }
   const slots = new Map<string, Slot>();
   const starting = new Map<string, Promise<Slot>>();
@@ -623,6 +670,13 @@ export function createForegroundRegistry(rt: () => AppsRuntime, o: { keepAliveMs
     slot.cancelRotate?.();
     if (slots.get(id) === slot) slots.delete(id);
     await slot.handle.stop().catch(() => undefined);
+  };
+
+  const rotate = (id: string, slot: Slot) => {
+    rt().deps.log.info('rotating app server for a fresh token', { connection: id });
+    void rt()
+      .pool.close(id)
+      .then(() => (slots.get(id) === slot ? stopSlot(id, slot) : undefined));
   };
 
   const start = async (id: string): Promise<Slot> => {
@@ -636,7 +690,14 @@ export function createForegroundRegistry(rt: () => AppsRuntime, o: { keepAliveMs
       runtime.runner === 'podman' ? r.runners.podman : runtime.runner === 'process' ? r.runners.process : undefined;
     if (!runner) throw new Error(`${conn.app_id} needs the ${runtime.runner} runner, which is not available`);
     const container = runner.kind === 'podman';
-    const env = await appEnv(r, conn.app_id, conn, { container });
+    let env: Record<string, string>;
+    try {
+      env = await appEnv(r, conn.app_id, conn, { container });
+    } catch (err) {
+      // A revoked refresh token is an auth failure (A5), not a broken app.
+      if (isRejectedRefresh(err)) throw new McpAuthError(`sign-in expired: ${err.message}`);
+      throw err;
+    }
     const handle = await runner.startForeground({
       appId: conn.app_id,
       connectionId: id,
@@ -649,7 +710,7 @@ export function createForegroundRegistry(rt: () => AppsRuntime, o: { keepAliveMs
       port: manifest.foreground.mcp.port,
       path: manifest.foreground.mcp.path,
     });
-    const slot: Slot = { handle, users: 0, cancelIdle: null, cancelRotate: null };
+    const slot: Slot = { handle, users: 0, cancelIdle: null, cancelRotate: null, rotatePending: false };
     handle.onExit(() => {
       if (slots.get(id) === slot) {
         slots.delete(id);
@@ -662,11 +723,25 @@ export function createForegroundRegistry(rt: () => AppsRuntime, o: { keepAliveMs
     // through a restart"); the next acquire starts it again with a refreshed token.
     const exp = env.OT_OAUTH_EXPIRES_AT ? Number(env.OT_OAUTH_EXPIRES_AT) : undefined;
     if (exp) {
-      const delay = Math.max(30_000, exp - r.deps.clock.now() - 5 * 60_000);
-      slot.cancelRotate = r.deps.clock.setTimeout(() => {
-        r.deps.log.info('rotating app server for a fresh token', { connection: id });
-        void r.pool.close(id).then(() => (slots.get(id) === slot ? stopSlot(id, slot) : undefined));
-      }, delay);
+      const rotateAt = exp - 5 * 60_000;
+      const arm = () => {
+        // Timers cannot exceed 2^31-1 ms (Node fires them at once): wait at most a day, re-arm.
+        const delay = Math.min(MAX_TIMER_MS, Math.max(30_000, rotateAt - r.deps.clock.now()));
+        slot.cancelRotate = r.deps.clock.setTimeout(() => {
+          slot.cancelRotate = null;
+          if (slots.get(id) !== slot) return;
+          if (r.deps.clock.now() < rotateAt - 1000) {
+            arm();
+            return;
+          }
+          if (slot.users > 0) {
+            slot.rotatePending = true;
+            return;
+          }
+          rotate(id, slot);
+        }, delay);
+      };
+      arm();
     }
     slots.set(id, slot);
     return slot;
@@ -695,6 +770,10 @@ export function createForegroundRegistry(rt: () => AppsRuntime, o: { keepAliveMs
           if (released) return;
           released = true;
           s.users--;
+          if (s.users <= 0 && s.rotatePending && slots.get(id) === s) {
+            rotate(id, s);
+            return;
+          }
           if (s.users <= 0 && slots.get(id) === s) {
             s.cancelIdle = rt().deps.clock.setTimeout(() => {
               if (s.users <= 0) void stopSlot(id, s);

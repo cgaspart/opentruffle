@@ -5,6 +5,7 @@ import { stringify as toYaml } from 'yaml';
 import type { Catalog } from './catalog.js';
 import type { AppsRuntime } from './connections.js';
 import { imageRepository } from './manifest.js';
+import { installSkills } from './skills.js';
 import { discoverTools } from './tools.js';
 
 // ---------------------------------------------------------------------------
@@ -42,8 +43,12 @@ export function createUpdater(rt: AppsRuntime, catalog: Catalog): Updater {
     } catch {
       // the copy on disk is informational
     }
+    await installSkills(rt, appId, manifest, { image: next.imageRef }).catch((err: unknown) =>
+      log.warn('updating app skills failed', { app: appId, err: String(err) }),
+    );
     for (const c of rt.repo.connections(appId)) {
       await rt.foreground.restart(c.id);
+      await rt.supervisor.restart(c.id);
       if (c.status === 'ok') {
         await discoverTools(rt, c.id).catch((err: unknown) =>
           log.warn('tool discovery after update failed', { connection: c.id, err: String(err) }),
@@ -130,6 +135,36 @@ export function createUpdater(rt: AppsRuntime, catalog: Catalog): Updater {
       return out;
     },
   };
+}
+
+/** Daily run time of the update check (after the 03:30 backup, §4.8). */
+export const UPDATE_CHECK_TIME = '04:45';
+
+/**
+ * Make sure the daily `owner:'system'` schedule that enqueues `JOB_TYPES.appUpdateCheck` exists
+ * (§6.4 "App updates: daily digest check"). Idempotent across restarts: it looks for the row the
+ * scheduler persisted. Returns the schedule id.
+ */
+export function ensureUpdateSchedule(rt: AppsRuntime): string | null {
+  try {
+    const existing = rt.db
+      .prepare<{ id: string }>(
+        "SELECT id FROM schedules WHERE owner = 'system' AND json_extract(action, '$.type') = 'job' AND json_extract(action, '$.job') = ? LIMIT 1",
+      )
+      .get(JOB_TYPES.appUpdateCheck);
+    if (existing) return existing.id;
+    const s = rt.deps.scheduler.create({
+      name: 'App updates',
+      spec: { kind: 'times', run_times: [UPDATE_CHECK_TIME] },
+      action: { type: 'job', job: JOB_TYPES.appUpdateCheck },
+      owner: 'system',
+      app_id: null,
+    });
+    return s.id;
+  } catch (err) {
+    rt.deps.log.warn('could not schedule the daily app update check', { err: String(err) });
+    return null;
+  }
 }
 
 export function registerUpdateJob(rt: AppsRuntime, updater: Updater): void {

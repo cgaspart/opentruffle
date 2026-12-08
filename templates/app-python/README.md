@@ -18,8 +18,8 @@ OT_MCP_HOST=127.0.0.1 OT_MCP_PORT=8080 uv run python -m hello_app serve
 
 Go to Settings, then Apps, then Install from source, and enter the path to this directory (or a git URL).
 
-- **With Podman**, opentruffle builds the `Containerfile` and runs the app in a sandbox.
-- **Without Podman** (dev), it runs `foreground.command` and `background.command` as plain processes, with `cwd` set to this directory.
+- **With Podman**, opentruffle builds the `Containerfile` and runs the app in a sandbox. The build context is this directory only: the SDK is vendored in `vendor/opentruffle-app`.
+- **Without Podman**, a local path (or anything in dev mode) runs `foreground.command` and `background.command` as plain processes on the host, with `cwd` set to this directory. Git URLs always need Podman outside dev mode.
 
 ## Make it yours
 

@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type CatalogEntry, CatalogIndex, PATHS } from '@opentruffle/shared';
+import { z } from 'zod';
 import type { AppsRuntime } from './connections.js';
 import { imageRepository, type LoadedManifest, ManifestError, parseManifest } from './manifest.js';
 import { MinisignError, parseMinisignPublicKey, verifyMinisign } from './minisign.js';
@@ -52,10 +54,19 @@ const matches = (e: CatalogEntry, q: string) => {
     .every((t) => hay.includes(t));
 };
 
+/**
+ * Integrity of each entry's manifest (contract gap: `CatalogEntry` has no field for it). The
+ * signed index may carry `manifest_sha256` per app, read from the verified raw JSON; otherwise
+ * the manifest must have its own `<manifest_url>.minisig` signed with the same key.
+ */
+const RawEntryHashes = z.object({
+  apps: z.array(z.looseObject({ bundle_id: z.string(), manifest_sha256: z.string().optional() })),
+});
+
 export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog {
   const url = o.url ?? DEFAULT_CATALOG_URL;
   const ttl = o.ttlMs ?? 3600_000;
-  let cache: { at: number; entries: CatalogEntry[] } | null = null;
+  let cache: { at: number; entries: CatalogEntry[]; hashes: Map<string, string> } | null = null;
   const log = rt.deps.log.child({ pkg: 'apps', part: 'catalog' });
 
   const builtinEntries = (): CatalogEntry[] =>
@@ -100,7 +111,14 @@ export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog 
         builtin: false,
         manifest_url: new URL(e.manifest_url, url).href,
       }));
-      cache = { at: rt.deps.clock.now(), entries };
+      const hashes = new Map<string, string>();
+      const raw = RawEntryHashes.safeParse(JSON.parse(index.text));
+      for (const a of raw.success ? raw.data.apps : []) {
+        if (a.manifest_sha256 && /^[a-f0-9]{64}$/i.test(a.manifest_sha256)) {
+          hashes.set(a.bundle_id, a.manifest_sha256.toLowerCase());
+        }
+      }
+      cache = { at: rt.deps.clock.now(), entries, hashes };
       return entries;
     } catch (err) {
       const msg =
@@ -121,6 +139,38 @@ export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog 
     }));
   };
 
+  /** The manifest bytes must match the signed index's hash or carry their own valid signature. */
+  const verifyManifest = async (entry: CatalogEntry, bytes: Buffer) => {
+    if (!cache || cache.entries.every((e) => e.bundle_id !== entry.bundle_id)) await remoteEntries();
+    const expected = cache?.hashes.get(entry.bundle_id);
+    if (expected) {
+      const actual = createHash('sha256').update(bytes).digest('hex');
+      if (actual !== expected) {
+        throw new CatalogError(`${entry.bundle_id}: manifest does not match the signed app index (sha256 ${actual})`);
+      }
+      return;
+    }
+    const keyText = resolvePublicKey(o);
+    if (keyText) {
+      let sig: string;
+      try {
+        sig = (await fetchText(`${entry.manifest_url}.minisig`)).text;
+      } catch (err) {
+        throw new CatalogError(
+          `${entry.bundle_id}: the manifest is neither hashed in the signed index nor signed (${(err as Error).message})`,
+        );
+      }
+      try {
+        verifyMinisign(bytes, sig, parseMinisignPublicKey(keyText));
+      } catch (err) {
+        throw new CatalogError(`${entry.bundle_id}: manifest signature rejected: ${(err as Error).message}`);
+      }
+      return;
+    }
+    if (!rt.deps.config.dev) throw new CatalogError(`${entry.bundle_id}: cannot verify the manifest without a key`);
+    log.warn('dev mode: using an unverified catalog manifest', { app: entry.bundle_id });
+  };
+
   return {
     async list(q) {
       const entries = await all();
@@ -139,14 +189,19 @@ export function createCatalog(rt: AppsRuntime, o: CatalogOptions = {}): Catalog 
     },
     async manifest(entry) {
       if (entry.builtin) throw new CatalogError('built-in apps have no manifest file');
-      const { text } = await fetchText(entry.manifest_url);
+      const { text, bytes } = await fetchText(entry.manifest_url);
+      await verifyManifest(entry, bytes);
       const loaded = parseManifest(text);
       if (loaded.manifest.bundle_id !== entry.bundle_id) {
         throw new ManifestError(
           `manifest bundle_id ${loaded.manifest.bundle_id} does not match catalog entry ${entry.bundle_id}`,
         );
       }
-      // The signed index pins the image digest; the manifest cannot swap the code.
+      // The signed index pins the image digest; the manifest cannot swap the code. Outside dev
+      // mode an image entry must be pinned: a tag could be re-pushed after review.
+      if (loaded.manifest.image && !entry.digest && !rt.deps.config.dev) {
+        throw new CatalogError(`${entry.bundle_id}: the catalog does not pin an image digest for this app`);
+      }
       if (entry.image || entry.digest) {
         const ref = entry.image ?? loaded.manifest.image ?? '';
         if (!ref) throw new ManifestError(`${entry.bundle_id}: the catalog lists a digest but no image`);

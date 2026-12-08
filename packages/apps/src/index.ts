@@ -19,6 +19,7 @@ import {
 } from '@opentruffle/shared';
 import type { Hono } from 'hono';
 import {
+  createSupervisor,
   recordAuthFailure,
   recordAuthOk,
   registerCycleJob,
@@ -46,8 +47,16 @@ import { type Exec, nodeExec } from './runners/exec.js';
 import { createPodmanRunner, type PodmanRunner } from './runners/podman.js';
 import { createProcessRunner } from './runners/process.js';
 import type { AppRunner } from './runners/types.js';
-import { appsToolProvider, callAppTool, discoverTools, registerToolIndexJob } from './tools.js';
-import { createUpdater, registerUpdateJob, type Updater } from './updater.js';
+import { removeSkills } from './skills.js';
+import {
+  appsToolProvider,
+  callAppTool,
+  discoverTools,
+  findTools,
+  registerToolIndexJob,
+  type ToolSearchHit,
+} from './tools.js';
+import { createUpdater, ensureUpdateSchedule, registerUpdateJob, type Updater } from './updater.js';
 import { createFileVault, fileKeySource, systemdCredsKeySource, type VaultKeySource } from './vault.js';
 
 export * from './age.js';
@@ -64,6 +73,7 @@ export * from './runners/exec.js';
 export * from './runners/podman.js';
 export * from './runners/process.js';
 export * from './runners/types.js';
+export * from './skills.js';
 export * from './steps.js';
 export * from './tools.js';
 export * from './updater.js';
@@ -120,6 +130,11 @@ export interface AppsModule extends AppsApi {
   removeConnection(id: string, o?: { purgeData?: boolean }): Promise<boolean>;
   uninstall(appId: string, o?: { purgeData?: boolean }): Promise<boolean>;
   discoverTools(connectionId: string): ReturnType<typeof discoverTools>;
+  /**
+   * Hybrid search over installed app tools (lexical + the tool embeddings apps stores). Contract
+   * gap: `tools_find` lives in the agent, which cannot reach this through `AppsApi` yet.
+   */
+  findTools(query: string, o?: { app?: string; limit?: number }): Promise<ToolSearchHit[]>;
   /** `POST /apps/context` with an app token. */
   submitContext(
     token: string,
@@ -230,6 +245,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     },
   });
   const foreground = createForegroundRegistry(() => rt, { keepAliveMs });
+  const supervisor = createSupervisor(() => rt);
   Object.assign(rt, {
     deps,
     db: deps.db,
@@ -248,6 +264,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     runners: { process: deps.processRunner ?? createProcessRunner({ log }), ...(podman ? { podman } : {}) },
     pool,
     foreground,
+    supervisor,
     builtins: new Map(deps.builtinApps.map((b) => [b.manifest.bundle_id, b])),
     authFailed: (id: string, detail?: string) => recordAuthFailure(rt, id, detail),
     authOk: (id: string) => recordAuthOk(rt, id),
@@ -259,6 +276,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   registerCycleJob(rt);
   registerToolIndexJob(rt);
   registerUpdateJob(rt, updater);
+  ensureUpdateSchedule(rt);
 
   const purgeContext = (appId: string, connectionId?: string) => {
     const where = connectionId ? 'app_id = ? AND connection_id = ?' : 'app_id = ?';
@@ -292,6 +310,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   const removeConnection = async (id: string, o: { purgeData?: boolean } = {}) => {
     const conn = repo.connection(id);
     if (!conn) return false;
+    await supervisor.stop(id);
     await foreground.restart(id);
     unscheduleConnection(rt, id);
     repo.deleteTools({ connectionId: id });
@@ -317,6 +336,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
       if (runtime.image_ref) await rt.runners.podman.removeImage(runtime.image_ref).catch(() => undefined);
     }
     repo.deleteTools({ appId });
+    removeSkills(rt, appId);
     repo.deleteApp(appId);
     if (o.purgeData) {
       purgeContext(appId);
@@ -368,6 +388,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     removeConnection,
     uninstall,
     discoverTools: (id) => discoverTools(rt, id),
+    findTools: (q, o) => findTools(rt, q, o),
     async submitContext(token, item) {
       const conn = repo.connectionByToken(token);
       if (!conn) return 'unauthorized';
@@ -413,11 +434,14 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     },
     async close() {
       await installer.idle();
+      await supervisor.stopAll();
       await pool.closeAll();
       await foreground.stopAll();
     },
   };
   instances.set(deps.jobs, mod);
+  // Supervised `always` processes resume after a restart.
+  supervisor.syncAll();
   log.debug('apps ready', {
     builtins: rt.builtins.size,
     podman: !!podman,

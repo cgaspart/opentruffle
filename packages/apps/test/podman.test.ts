@@ -35,6 +35,7 @@ function fakePodman(handler: (args: string[], o: ExecOptions) => Partial<ExecRes
       containers.set(rest[rest.indexOf('--name') + 1]!, { running: true });
       return ok('c0ffee\n');
     }
+    if (verb === 'port') return ok('127.0.0.1:40123\n');
     if (verb === 'inspect' && rest[2]?.includes('.State.Running')) {
       return ok(String(containers.get(rest[3]!)?.running ?? false));
     }
@@ -49,15 +50,13 @@ function fakePodman(handler: (args: string[], o: ExecOptions) => Partial<ExecRes
 
 describe('PodmanRunner', () => {
   it('runs a foreground container with the sandbox flags and secrets only in the client environment', async () => {
-    const p = fakePodman((args) =>
-      args.includes('{{json .NetworkSettings.Networks}}') ? { stdout: '{"ot-apps":{"IPAddress":"10.89.0.7"}}' } : null,
-    );
+    const p = fakePodman((args) => (args.includes('port') ? { stdout: '127.0.0.1:41234\n' } : null));
     const waited: string[] = [];
     const runner = createPodmanRunner({
       socket: '/run/user/1000/podman/podman.sock',
       exec: p.exec,
-      waitReady: async (host, port) => {
-        waited.push(`${host}:${port}`);
+      waitReady: async (url) => {
+        waited.push(url);
       },
     });
     const h = await runner.startForeground({
@@ -69,8 +68,13 @@ describe('PodmanRunner', () => {
       port: 8080,
       path: '/mcp',
     });
-    expect(h.url).toBe('http://10.89.0.7:8080/mcp');
-    expect(waited).toEqual(['10.89.0.7:8080']);
+    // Rootless Podman: the MCP port is published on loopback only and read back with `podman port`.
+    expect(h.url).toBe('http://127.0.0.1:41234/mcp');
+    expect(waited).toEqual(['http://127.0.0.1:41234/mcp']);
+    expect(p.calls.find((c) => c.args.includes('port'))!.args.slice(-2)).toEqual([
+      expect.stringMatching(/^ot-app-dev\.example\.notes-/),
+      '8080/tcp',
+    ]);
     const run = p.calls[0]!;
     expect(run.args.slice(0, 2)).toEqual(['--url', 'unix:///run/user/1000/podman/podman.sock']);
     expect(run.args).toEqual(
@@ -89,6 +93,7 @@ describe('PodmanRunner', () => {
     );
     const flag = (f: string) => run.args[run.args.indexOf(f) + 1];
     expect(flag('--network')).toBe('ot-apps');
+    expect(flag('--publish')).toBe('127.0.0.1::8080');
     expect(flag('--memory')).toBe('512m');
     expect(flag('--pids-limit')).toBe('256');
     expect(run.args.at(-1)).toBe(`ghcr.io/example/notes@${DIGEST}`);
@@ -110,8 +115,6 @@ describe('PodmanRunner', () => {
 
   it('notices a container that exits on its own', async () => {
     const p = fakePodman((args) => {
-      if (args.includes('{{json .NetworkSettings.Networks}}'))
-        return { stdout: '{"ot-apps":{"IPAddress":"10.0.0.2"}}' };
       if (args.includes('{{.State.ExitCode}}')) return { stdout: '137' };
       if (args[0] === 'logs') return { stdout: 'Killed (OOM)' };
       return null;
@@ -136,15 +139,13 @@ describe('PodmanRunner', () => {
 
   it('tears down a container that never becomes ready and includes its logs', async () => {
     const p = fakePodman((args) => {
-      if (args.includes('{{json .NetworkSettings.Networks}}'))
-        return { stdout: '{"ot-apps":{"IPAddress":"10.0.0.3"}}' };
       if (args[0] === 'logs') return { stdout: 'ModuleNotFoundError: no module named app' };
       return null;
     });
     const runner = createPodmanRunner({
       exec: p.exec,
       waitReady: async () => {
-        throw new RunnerError('the app did not listen on 10.0.0.3:8080 in time');
+        throw new RunnerError('the app did not listen on 127.0.0.1:40123 in time');
       },
     });
     await expect(
@@ -256,8 +257,7 @@ describe('installing an OCI image with Podman', () => {
     p = fakePodman((args, o) => {
       if (args[0] === 'image') return { stdout: JSON.stringify([{ Id: 'img', Digest: digest, Size: 1000 }]) };
       if (args.includes('--entrypoint')) return { stdout: manifest };
-      if (args.includes('{{json .NetworkSettings.Networks}}'))
-        return { stdout: '{"ot-apps":{"IPAddress":"127.0.0.1"}}' };
+      if (args[0] === 'port') return { stdout: `127.0.0.1:${port}\n` };
       if (args[0] === 'run' && args.includes('--rm')) {
         o.onStdoutLine?.(JSON.stringify({ type: 'context', content: `from ${o.env?.OT_CORE_URL}` }));
         return { code: 0 };

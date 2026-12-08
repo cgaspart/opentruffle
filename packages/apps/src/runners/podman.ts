@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
+import { dirname, posix } from 'node:path';
 import { APP_LIMITS, type Logger } from '@opentruffle/shared';
 import { type Exec, nodeExec } from './exec.js';
 import {
@@ -11,7 +12,7 @@ import {
   type RunOptions,
   type RunOutcome,
   tailText,
-  waitForPort,
+  waitForHttp,
 } from './types.js';
 
 // ---------------------------------------------------------------------------
@@ -31,8 +32,8 @@ export interface PodmanRunnerOptions {
   network?: string;
   exec?: Exec;
   log?: Logger;
-  /** Readiness probe (default: TCP connect to the container IP). */
-  waitReady?(host: string, port: number, o: { timeoutMs: number; isAlive: () => boolean }): Promise<void>;
+  /** Readiness probe for the published MCP endpoint (default: any HTTP answer from `url`). */
+  waitReady?(url: string, o: { timeoutMs: number; isAlive: () => boolean }): Promise<void>;
   startTimeoutMs?: number;
   /** How often a running foreground container is checked for an unexpected exit (default 5 s). */
   monitorIntervalMs?: number;
@@ -63,6 +64,11 @@ export interface PodmanRunner extends AppRunner {
   removeImage(ref: string): Promise<void>;
   /** Remove every container labelled for an app (uninstall). */
   removeAppContainers(appId: string): Promise<void>;
+  /**
+   * Copy a file or folder out of an image to `dest` (app skills). Relative paths resolve against
+   * the image's working directory.
+   */
+  copyOut(image: string, path: string, dest: string): Promise<void>;
 }
 
 const LABEL_APP = 'dev.opentruffle.app';
@@ -156,17 +162,22 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
     }
   };
 
-  const containerIp = async (name: string): Promise<string> => {
-    const r = await must(['inspect', '--format', '{{json .NetworkSettings.Networks}}', name], {}, 'inspect');
-    let nets: Record<string, { IPAddress?: string }> = {};
-    try {
-      nets = JSON.parse(r.stdout.trim() || '{}');
-    } catch {
-      // fall through to the error below
+  /**
+   * The loopback address the container's MCP port is published on. Under rootless Podman the
+   * `ot-apps` bridge lives inside the rootless network namespace, so core (a host process) can
+   * reach a container only through a published port; it is bound to 127.0.0.1 and every request
+   * must carry the connection's app token.
+   */
+  const publishedAddress = async (name: string, port: number): Promise<{ host: string; port: number }> => {
+    const r = await must(['port', name, `${port}/tcp`], {}, 'port');
+    for (const line of r.stdout.split('\n')) {
+      const m = /^\s*(\[?[0-9a-fA-F.:]+\]?):(\d+)\s*$/.exec(line);
+      if (m) {
+        const host = m[1]!.replace(/^\[|\]$/g, '');
+        return { host: host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host, port: Number(m[2]) };
+      }
     }
-    const ip = nets[network]?.IPAddress || Object.values(nets).find((n) => n.IPAddress)?.IPAddress;
-    if (!ip) throw new RunnerError(`container ${name} has no address on network ${network}`);
-    return ip;
+    throw new RunnerError(`container ${name} has no published port for ${port}/tcp`);
   };
 
   const isRunning = async (name: string): Promise<boolean> => {
@@ -189,6 +200,9 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
           '--name',
           name,
           ...args,
+          // Loopback only, random host port (read back with `podman port`).
+          '--publish',
+          `127.0.0.1::${spec.port}`,
           '-e',
           'OT_MCP_HOST',
           '-e',
@@ -232,11 +246,10 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
         monitor.unref();
       };
       try {
-        const ip = await containerIp(name);
+        const addr = await publishedAddress(name, spec.port);
+        const url = `http://${addr.host.includes(':') ? `[${addr.host}]` : addr.host}:${addr.port}${spec.path}`;
         const wait =
-          o.waitReady ??
-          ((host: string, port: number, w: { timeoutMs: number; isAlive: () => boolean }) =>
-            waitForPort(host, port, w));
+          o.waitReady ?? ((u: string, w: { timeoutMs: number; isAlive: () => boolean }) => waitForHttp(u, w));
         let running = true;
         const poll = setInterval(() => {
           void isRunning(name).then((r) => {
@@ -245,14 +258,14 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
         }, 1000);
         poll.unref();
         try {
-          await wait(ip, spec.port, { timeoutMs: o.startTimeoutMs ?? 30_000, isAlive: () => running });
+          await wait(url, { timeoutMs: o.startTimeoutMs ?? 30_000, isAlive: () => running });
         } finally {
           clearInterval(poll);
         }
         log?.info('app container started', { app: spec.appId, connection: spec.connectionId, name });
         watch();
         return {
-          url: `http://${ip}:${spec.port}${spec.path}`,
+          url,
           get alive() {
             return alive;
           },
@@ -326,6 +339,22 @@ export function createPodmanRunner(o: PodmanRunnerOptions = {}): PodmanRunner {
 
     async removeImage(ref) {
       await podman(['rmi', '--force', ref]);
+    },
+
+    async copyOut(image, path, dest) {
+      const name = `ot-copy-${randomBytes(6).toString('hex')}`;
+      await must(['create', '--name', name, '--network', 'none', image, 'true'], { timeoutMs: 120_000 }, 'create');
+      try {
+        let src = path;
+        if (!path.startsWith('/')) {
+          const wd = await podman(['inspect', '--format', '{{.Config.WorkingDir}}', name]);
+          src = posix.join(wd.code === 0 && wd.stdout.trim() ? wd.stdout.trim() : '/', path);
+        }
+        mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+        await must(['cp', `${name}:${src}`, dest], { timeoutMs: 120_000 }, 'cp');
+      } finally {
+        await podman(['rm', '--force', name], { timeoutMs: 60_000 });
+      }
     },
 
     async removeAppContainers(appId) {

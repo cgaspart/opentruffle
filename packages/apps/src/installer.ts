@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { newId } from '@opentruffle/kernel';
 import {
   AppManifest,
@@ -34,17 +34,22 @@ import {
   ManifestError,
   parseManifest,
   readManifestDir,
+  resolveInside,
   slugify,
   stepsFor,
 } from './manifest.js';
+import { installSkills, removeSkills } from './skills.js';
 import {
   completeOAuth,
+  hasSecrets,
   planUnits,
+  type SessionSecrets,
   type SessionState,
   STEP_HANDLERS,
   type StepEnv,
   StepInputError,
   type StepOutcome,
+  splitState,
 } from './steps.js';
 import { discoverTools } from './tools.js';
 
@@ -103,10 +108,14 @@ interface Resolved extends LoadedManifest {
   imageRef?: string;
   imageDigest?: string | null;
   sourceDir?: string;
+  /** Git checkout waiting in `<apps>/.checkout/` until finalize moves it into place. */
+  staging?: string;
   steps: InstallStepParsed[];
 }
 
 const SESSION_TTL_MS = 24 * 3600_000;
+/** Vault record holding a pending session's credentials. */
+export const sessionVaultRef = (sessionId: string) => `install:${sessionId}`;
 const StepList = z.array(InstallStep);
 
 /** Guess what kind of source a string names (InstallRequest.kind wins when given). */
@@ -164,7 +173,13 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     ...(r.manifest ? { manifest: JSON.parse(r.manifest) as AppManifestParsed } : {}),
   });
 
-  const save = (
+  /**
+   * Persist a session. Credentials collected along the way (secret answers, OAuth tokens and
+   * client secrets, device codes, the PKCE verifier) never reach SQLite: they live in the vault
+   * under `install:<session>` while the session waits for the user, and are deleted as soon as
+   * the session ends (done, error or cancelled).
+   */
+  const save = async (
     id: string,
     p: Partial<
       Pick<SessionRow, 'app_id' | 'connection_id' | 'status' | 'step_index' | 'step_count' | 'step_type' | 'error'>
@@ -173,11 +188,27 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       manifest?: AppManifestParsed;
       state?: SessionState;
     },
-  ) => {
+  ): Promise<void> => {
+    const before = row(id);
+    if (!before) return;
+    // A cancelled session stays cancelled whatever in-flight work finishes later.
+    if (before.status === 'cancelled' && p.status !== 'cancelled') return;
+    const terminal = p.status === 'done' || p.status === 'error' || p.status === 'cancelled';
+    const split = p.state ? splitState(p.state) : null;
+    if (terminal) {
+      await rt.vault.delete(sessionVaultRef(id)).catch(() => undefined);
+      removeStaging(p.state ?? (JSON.parse(before.state) as Partial<SessionState>));
+    } else if (split) {
+      if (hasSecrets(split.secret)) await rt.vault.put(sessionVaultRef(id), split.secret as Record<string, unknown>);
+      else await rt.vault.delete(sessionVaultRef(id)).catch(() => undefined);
+    }
     const cur = row(id);
     if (!cur) return;
-    // A cancelled session stays cancelled whatever in-flight work finishes later.
-    if (cur.status === 'cancelled' && p.status !== 'cancelled') return;
+    if (cur.status === 'cancelled' && p.status !== 'cancelled') {
+      // Cancelled while we were writing the vault: do not leave credentials behind.
+      await rt.vault.delete(sessionVaultRef(id)).catch(() => undefined);
+      return;
+    }
     db.prepare(
       `UPDATE app_install_sessions SET app_id = ?, connection_id = ?, status = ?, step_index = ?, step_count = ?, step_type = ?,
          prompt = ?, error = ?, manifest = ?, state = ?, updated_at = ? WHERE id = ?`,
@@ -191,10 +222,43 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       p.prompt !== undefined ? (p.prompt ? JSON.stringify(p.prompt) : null) : cur.prompt,
       p.error !== undefined ? p.error : cur.error,
       p.manifest ? JSON.stringify(p.manifest) : cur.manifest,
-      p.state ? JSON.stringify(p.state) : cur.state,
+      split ? JSON.stringify(split.public) : cur.state,
       now(),
       id,
     );
+  };
+
+  /** The full working state of a session: the row's public part plus its vault record. */
+  const loadState = async (r: SessionRow): Promise<SessionState> => {
+    const pub = JSON.parse(r.state) as SessionState;
+    const secret = ((await rt.vault.get(sessionVaultRef(r.id))) ?? {}) as Partial<SessionSecrets>;
+    return { ...pub, ...secret, secrets: { ...(secret.secrets ?? {}) } } as SessionState;
+  };
+
+  /** Sessions untouched for a day are dropped, with their vault record and git checkout. */
+  const sweep = async () => {
+    const stale = db
+      .prepare<{ id: string; state: string }>('SELECT id, state FROM app_install_sessions WHERE updated_at < ?')
+      .all(now() - SESSION_TTL_MS);
+    for (const s of stale) {
+      if (work.has(s.id)) continue;
+      wakeTimers.get(s.id)?.();
+      try {
+        removeStaging(JSON.parse(s.state) as Partial<SessionState>);
+      } catch {
+        // unreadable state: nothing to clean
+      }
+      await rt.vault.delete(sessionVaultRef(s.id)).catch(() => undefined);
+      db.prepare('DELETE FROM app_oauth_pending WHERE session_id = ?').run(s.id);
+      db.prepare('DELETE FROM app_install_sessions WHERE id = ?').run(s.id);
+    }
+  };
+
+  /** Remove a session's git checkout unless it was moved into place. */
+  const removeStaging = (st: Partial<SessionState>) => {
+    if (st.staging?.startsWith(join(rt.appsDir, '.checkout') + sep)) {
+      rmSync(st.staging, { recursive: true, force: true });
+    }
   };
 
   const create = (
@@ -205,12 +269,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
   ) => {
     const id = newId();
     const t = now();
-    db.prepare('DELETE FROM app_install_sessions WHERE updated_at < ? AND status IN (?, ?, ?)').run(
-      t - SESSION_TTL_MS,
-      'done',
-      'error',
-      'cancelled',
-    );
+    void sweep().catch((err: unknown) => log.warn('install session cleanup failed', { err: String(err) }));
     db.prepare(
       `INSERT INTO app_install_sessions(id, kind, app_id, connection_id, status, step_index, step_count, prompt, state, created_at, updated_at)
        VALUES (?, ?, ?, ?, 'running', 0, 0, ?, ?, ?, ?)`,
@@ -232,9 +291,11 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     const prev = work.get(id) ?? Promise.resolve();
     const next = prev
       .then(fn)
-      .catch((err: unknown) => {
+      .catch(async (err: unknown) => {
         log.error('install session crashed', { session: id, err: String(err) });
-        save(id, { status: 'error', error: (err as Error).message ?? String(err), prompt: null });
+        await save(id, { status: 'error', error: (err as Error).message ?? String(err), prompt: null }).catch(
+          (e: unknown) => log.error('could not record the install error', { session: id, err: String(e) }),
+        );
       })
       .finally(() => {
         if (work.get(id) === next) work.delete(id);
@@ -270,17 +331,30 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     return { ...l, source: 'container', runner: 'podman', sourceRef, imageRef: pinned, imageDigest: info.digest };
   };
 
+  /**
+   * Code from a directory runs as a plain host process only in dev mode, or for an explicit
+   * local path on a box without Podman. Anything else (a git URL above all) must run in a
+   * container: the ProcessRunner gives no isolation beyond a scrubbed environment.
+   */
+  const processAllowed = (origin: 'local' | 'git') => rt.deps.config.dev || (origin === 'local' && !rt.runners.podman);
+
   /** Local/git checkout: build or pull with Podman when possible, else run as processes. */
-  const fromDirectory = async (dir: string, sourceRef: string, source: AppSource): Promise<Omit<Resolved, 'steps'>> => {
-    const loaded = readManifestDir(dir);
+  const fromDirectory = async (
+    dir: string,
+    sourceRef: string,
+    origin: 'local' | 'git',
+    loaded: LoadedManifest,
+  ): Promise<Omit<Resolved, 'steps'>> => {
     const m = loaded.manifest;
     if (rt.runners.podman && m.build) {
+      // Both paths come from an untrusted manifest: they must stay inside the checkout.
+      const containerfile = resolveInside(dir, m.build.containerfile);
+      const context = resolveInside(dir, m.build.context ?? '.');
+      if (!containerfile || !context) {
+        throw new InstallError('build.containerfile and build.context must be paths inside the app directory');
+      }
       const tag = `localhost/ot-app-${slugify(m.bundle_id)}:${slugify(m.version, 'latest')}`;
-      const info = await rt.runners.podman.build({
-        tag,
-        containerfile: resolve(dir, m.build.containerfile),
-        context: resolve(dir, m.build.context ?? '.'),
-      });
+      const info = await rt.runners.podman.build({ tag, containerfile, context });
       return {
         ...loaded,
         source: 'container',
@@ -292,10 +366,32 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       };
     }
     if (rt.runners.podman && m.image) return { ...(await fromImage(m.image, sourceRef, loaded)), sourceDir: dir };
+    if (!processAllowed(origin)) {
+      if (!rt.runners.podman) {
+        throw new InstallError(
+          'apps installed from git run in a container, but Podman is not available',
+          'unavailable',
+        );
+      }
+      throw new InstallError(
+        `${m.name} declares neither build nor image in opentruffle.app.yaml; apps must run in a container outside dev mode`,
+      );
+    }
     if (m.foreground && !loaded.ext.foregroundCommand) {
       throw new InstallError('running this app without Podman needs foreground.command in opentruffle.app.yaml');
     }
-    return { ...loaded, source, runner: 'process', sourceRef, sourceDir: dir };
+    return { ...loaded, source: 'local', runner: 'process', sourceRef, sourceDir: dir };
+  };
+
+  /** The source names an app that is already installed: add a connection, touch nothing else. */
+  const installedResolved = (loaded: LoadedManifest, sourceRef: string): Omit<Resolved, 'steps'> => {
+    const app = rt.repo.app(loaded.manifest.bundle_id)!;
+    return {
+      ...loaded,
+      source: app.source,
+      runner: rt.repo.runtime(app.id)?.runner ?? 'builtin',
+      sourceRef,
+    };
   };
 
   const resolveSource = async (req: InstallRequest): Promise<Resolved> => {
@@ -327,23 +423,42 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       const dir = isAbsolute(path) ? path : resolve(path);
       if (!existsSync(dir) || !statSync(dir).isDirectory())
         throw new InstallError(`${dir} is not a directory`, 'not_found');
-      r = await fromDirectory(dir, dir, 'local');
+      const loaded = readManifestDir(dir);
+      r = rt.repo.app(loaded.manifest.bundle_id)
+        ? installedResolved(loaded, dir)
+        : await fromDirectory(dir, dir, 'local', loaded);
     } else if (kind === 'git') {
       const [url, ref] = source.replace(/^git\+/, '').split('#') as [string, string | undefined];
+      if (!processAllowed('git') && !rt.runners.podman) {
+        throw new InstallError(
+          'apps installed from git run in a container, but Podman is not available',
+          'unavailable',
+        );
+      }
+      // The checkout stays in a staging directory until the install finishes; it replaces
+      // nothing that is already installed (finalize moves it into place for new apps only).
       const tmp = join(rt.appsDir, '.checkout', randomBytes(6).toString('hex'));
       mkdirSync(join(rt.appsDir, '.checkout'), { recursive: true, mode: 0o700 });
-      const res = await rt.exec('git', ['clone', '--depth', '1', ...(ref ? ['--branch', ref] : []), '--', url, tmp], {
-        timeoutMs: 10 * 60_000,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      });
-      if (res.code !== 0)
-        throw new InstallError(`git clone failed: ${res.stderr.trim().split('\n').at(-1) ?? res.code}`, 'unavailable');
-      const loaded = readManifestDir(tmp);
-      const dest = join(rt.appsDir, loaded.manifest.bundle_id, 'src');
-      rmSync(dest, { recursive: true, force: true });
-      mkdirSync(join(rt.appsDir, loaded.manifest.bundle_id), { recursive: true, mode: 0o700 });
-      renameSync(tmp, dest);
-      r = await fromDirectory(dest, source, 'local');
+      let keep = false;
+      try {
+        const res = await rt.exec('git', ['clone', '--depth', '1', ...(ref ? ['--branch', ref] : []), '--', url, tmp], {
+          timeoutMs: 10 * 60_000,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        });
+        if (res.code !== 0)
+          throw new InstallError(
+            `git clone failed: ${res.stderr.trim().split('\n').at(-1) ?? res.code}`,
+            'unavailable',
+          );
+        const loaded = readManifestDir(tmp);
+        if (rt.repo.app(loaded.manifest.bundle_id)) r = installedResolved(loaded, source);
+        else {
+          r = { ...(await fromDirectory(tmp, source, 'git', loaded)), staging: tmp };
+          keep = true;
+        }
+      } finally {
+        if (!keep) rmSync(tmp, { recursive: true, force: true });
+      }
     } else {
       // remote_mcp
       let url: URL;
@@ -426,7 +541,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     const r = row(id);
     if (!r || r.status === 'done' || r.status === 'error' || r.status === 'cancelled') return;
     if (input && 'wake' in input && (input.unit !== r.step_index || r.status !== 'awaiting_user')) return;
-    const st = JSON.parse(r.state) as SessionState;
+    const st = await loadState(r);
     const manifest = AppManifest.parse(JSON.parse(r.manifest!));
     const env = envFor(r, st, manifest);
     let index = r.step_index;
@@ -447,7 +562,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       while (outcome.kind === 'done') {
         if (index < st.units.length) index++;
         if (index >= st.units.length) {
-          save(id, {
+          await save(id, {
             status: 'running',
             step_index: index,
             step_type: null,
@@ -459,7 +574,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
           return;
         }
         const unit = unitAt(index);
-        save(id, {
+        await save(id, {
           status: 'running',
           step_index: index,
           step_type: unit.type === 'form' ? unit.steps[0]!.type : unit.type,
@@ -470,7 +585,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         outcome = await STEP_HANDLERS[unit.type].enter(env, unit);
       }
       const unit = unitAt(index);
-      save(id, {
+      await save(id, {
         status: 'awaiting_user',
         step_index: index,
         step_type: unit.type === 'form' ? unit.steps[0]!.type : unit.type,
@@ -480,7 +595,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       });
     } catch (err) {
       if (err instanceof StepInputError) {
-        save(id, {
+        await save(id, {
           status: 'awaiting_user',
           step_index: index,
           error: err.message,
@@ -491,7 +606,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       }
       log.warn('install step failed', { session: id, app: r.app_id, err: (err as Error).message });
       db.prepare('DELETE FROM app_oauth_pending WHERE session_id = ?').run(id);
-      save(id, { status: 'error', error: (err as Error).message, prompt: null, state: st });
+      await save(id, { status: 'error', error: (err as Error).message, prompt: null, state: st });
     }
   }
 
@@ -520,14 +635,26 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         log.warn('tool discovery after reconnect failed', { connection: conn.id, err: String(err) });
       }
       rt.repo.audit('user', 'app.reconnect', conn.id, { app_id: appId });
-      done(id, st);
+      rt.supervisor.ensure(conn.id);
+      await done(id, st);
       return;
     }
 
     const createdApp = st.kind === 'install' && !rt.repo.app(appId);
     let conn: Connection | undefined;
     const connectionId = r.connection_id!;
+    let movedSource: string | undefined;
     try {
+      if (createdApp && st.staging) {
+        // Move the reviewed git checkout into place now that the install goes ahead.
+        const dest = join(rt.appsDir, appId, 'src');
+        mkdirSync(join(rt.appsDir, appId), { recursive: true, mode: 0o700 });
+        rmSync(dest, { recursive: true, force: true });
+        renameSync(st.staging, dest);
+        movedSource = dest;
+        st.staging = undefined;
+        if (st.sourceDir) st.sourceDir = dest;
+      }
       if (createdApp) {
         rt.repo.insertApp({
           id: appId,
@@ -550,6 +677,10 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         });
         mkdirSync(appDataDir(rt, appId), { recursive: true, mode: 0o700 });
         writeFileSync(join(rt.appsDir, appId, 'manifest.yaml'), toYaml(manifest), { mode: 0o600 });
+        await installSkills(rt, appId, manifest, {
+          ...(st.sourceDir ? { dir: st.sourceDir } : {}),
+          ...(st.imageRef ? { image: st.imageRef } : {}),
+        });
       }
       let label = st.label.trim() || 'default';
       for (let n = 2; rt.repo.labelTaken(appId, label); n++) label = `${st.label.trim() || 'default'} ${n}`;
@@ -576,8 +707,10 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (rt.repo.connection(connectionId)) rt.repo.deleteConnection(connectionId);
       await rt.vault.delete(`connection:${connectionId}`).catch(() => undefined);
       if (createdApp) {
+        removeSkills(rt, appId);
         rt.repo.deleteApp(appId);
         rmSync(join(rt.appsDir, appId, 'manifest.yaml'), { force: true });
+        if (movedSource) rmSync(movedSource, { recursive: true, force: true });
       }
       throw err;
     }
@@ -588,17 +721,17 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       source: st.sourceRef,
     });
     rt.deps.bus.emit('app.installed', { app_id: appId, version: manifest.version, connection_id: connectionId });
-    done(id, st);
+    await done(id, st);
   }
 
-  const done = (id: string, st: SessionState) => {
+  const done = async (id: string, st: SessionState) => {
     wakeTimers.get(id)?.();
-    save(id, {
+    await save(id, {
       status: 'done',
       step_type: null,
       error: null,
       prompt: st.welcome.length ? { type: 'welcome', markdown: st.welcome.join('\n\n') } : null,
-      state: { ...st, secrets: {}, oauth: undefined, client: undefined } as SessionState,
+      state: st,
     });
   };
 
@@ -612,10 +745,10 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       try {
         prepared = await prepare();
       } catch (err) {
-        save(id, { status: 'error', error: (err as Error).message, prompt: null });
+        await save(id, { status: 'error', error: (err as Error).message, prompt: null });
         return;
       }
-      save(id, {
+      await save(id, {
         app_id: prepared.appId,
         manifest: prepared.manifest,
         state: prepared.state,
@@ -674,7 +807,9 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
           throw new InstallError(`${r.manifest.name} is already installed`, 'conflict');
         }
         const kind: SessionState['kind'] = existing ? 'connection' : 'install';
-        const { units, welcome } = planUnits(stepsFor(r.steps, { install: !existing, connection: true }));
+        // An installed app keeps its reviewed manifest: never plan steps from the new source.
+        const steps = existing ? fromInstalled(appId).steps : r.steps;
+        const { units, welcome } = planUnits(stepsFor(steps, { install: !existing, connection: true }));
         const state: SessionState = {
           ...baseState(kind, req),
           source: r.source,
@@ -683,6 +818,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
           ...(r.imageRef ? { imageRef: r.imageRef } : {}),
           ...(r.imageDigest !== undefined ? { imageDigest: r.imageDigest } : {}),
           ...(r.sourceDir ? { sourceDir: r.sourceDir } : {}),
+          ...(r.staging ? { staging: r.staging } : {}),
           ...(existing ? runtimeFields(appId) : {}),
           ext: {
             ...(r.ext.foregroundCommand ? { foreground_command: r.ext.foregroundCommand } : {}),
@@ -775,11 +911,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (!r) return undefined;
       wakeTimers.get(id)?.();
       if (r.status === 'awaiting_user' || r.status === 'running') {
-        save(id, {
-          status: 'cancelled',
-          prompt: null,
-          state: { ...(JSON.parse(r.state) as SessionState), secrets: {}, oauth: undefined } as SessionState,
-        });
+        await save(id, { status: 'cancelled', prompt: null, state: JSON.parse(r.state) as SessionState });
         db.prepare('DELETE FROM app_oauth_pending WHERE session_id = ?').run(id);
       }
       return toSession(row(id)!);

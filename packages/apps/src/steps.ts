@@ -1,4 +1,14 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  constants as fsConstants,
+  mkdirSync,
+  openSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeSync,
+} from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
 import type {
   AppManifestParsed,
@@ -69,9 +79,34 @@ export interface SessionState {
   };
   /** OAuth needs a client id the server will not issue us: ask the user for one. */
   needClient?: boolean;
+  /** The authorization in flight: PKCE verifier and the client secret of its plan. */
+  oauthPending?: { state: string; verifier: string; client_secret?: string };
+  /** Git checkout waiting in `<apps>/.checkout/` until the install finishes. */
+  staging?: string;
   log: string[];
   appExisted: boolean;
 }
+
+/** The parts of a session's state that are credentials: kept in the vault, never in SQLite. */
+export const SESSION_SECRET_FIELDS = ['secrets', 'oauth', 'client', 'device', 'oauthPending'] as const;
+export type SessionSecrets = Pick<SessionState, (typeof SESSION_SECRET_FIELDS)[number]>;
+
+/** Split a session state into what may be stored in the DB and what belongs in the vault. */
+export function splitState(st: SessionState): { public: SessionState; secret: Partial<SessionSecrets> } {
+  const pub = { ...st, secrets: {} } as SessionState;
+  const secret: Record<string, unknown> = {};
+  for (const k of SESSION_SECRET_FIELDS) {
+    if (k === 'secrets') {
+      if (Object.keys(st.secrets ?? {}).length) secret.secrets = st.secrets;
+      continue;
+    }
+    if (st[k] !== undefined) secret[k] = st[k];
+    delete (pub as unknown as Record<string, unknown>)[k];
+  }
+  return { public: pub, secret: secret as Partial<SessionSecrets> };
+}
+
+export const hasSecrets = (s: Partial<SessionSecrets>) => Object.keys(s).length > 0;
 
 export interface StepEnv {
   rt: AppsRuntime;
@@ -266,15 +301,19 @@ async function startOAuth(env: StepEnv, step: OAuthStep): Promise<StepOutcome> {
   const now = env.rt.deps.clock.now();
   const db = env.rt.db;
   db.prepare('DELETE FROM app_oauth_pending WHERE session_id = ? OR expires_at < ?').run(env.sessionId, now);
+  // The pending row only keys the callback to the session; the verifier and any client secret
+  // stay with the session's credentials (vault).
+  const { client_secret, ...publicClient } = plan.client;
   db.prepare(
     'INSERT INTO app_oauth_pending(state, session_id, data, created_at, expires_at) VALUES (?, ?, ?, ?, ?)',
   ).run(
     state,
     env.sessionId,
-    JSON.stringify({ plan, verifier, redirectUri: env.rt.redirectUri }),
+    JSON.stringify({ plan: { ...plan, client: publicClient }, redirectUri: env.rt.redirectUri }),
     now,
     now + OAUTH_PENDING_TTL_MS,
   );
+  env.state.oauthPending = { state, verifier, ...(client_secret ? { client_secret } : {}) };
   env.progress(`Waiting for authorization at ${new URL(plan.authorizeUrl).host}`);
   return prompt({
     type: 'oauth',
@@ -300,11 +339,13 @@ export async function completeOAuth(env: StepEnv, q: OAuthCallbackQuery): Promis
     );
   }
   if (!q.code) throw new StepInputError('the authorization server sent no code');
-  const { plan, verifier, redirectUri } = JSON.parse(row.data) as {
-    plan: OAuthPlan;
-    verifier: string;
-    redirectUri: string;
-  };
+  const { plan, redirectUri } = JSON.parse(row.data) as { plan: OAuthPlan; redirectUri: string };
+  const pending = env.state.oauthPending;
+  if (!pending || pending.state !== q.state)
+    throw new StepInputError('this sign-in link is not valid any more; start it again');
+  env.state.oauthPending = undefined;
+  const verifier = pending.verifier;
+  if (pending.client_secret) plan.client = { ...plan.client, client_secret: pending.client_secret };
   validateResponseIssuer(plan, q.iss);
   const tokens = await exchangeCode(plan, { code: q.code, verifier, redirectUri }, env.rt.http);
   env.state.oauth = tokens;
@@ -405,6 +446,30 @@ const deviceHandler: StepHandler = {
 type FilesStep = Extract<InstallStepParsed, { type: 'files' }>;
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
+/**
+ * Write `dir/name` without following symlinks: the bytes go to a fresh temp file opened with
+ * O_EXCL|O_NOFOLLOW, which is then renamed over the target (rename replaces a symlink itself).
+ */
+function writeFileNoFollow(dir: string, name: string, data: Buffer): void {
+  const tmp = join(dir, `.ot-upload-${randomBytes(6).toString('hex')}`);
+  const fd = openSync(
+    tmp,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    writeSync(fd, data);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    renameSync(tmp, join(dir, name));
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 const filesHandler: StepHandler = {
   async enter(_env, unit) {
     const s = unit.steps[0] as FilesStep;
@@ -416,10 +481,15 @@ const filesHandler: StepHandler = {
     const files = (Array.isArray(raw) ? raw : []) as { name?: unknown; data?: unknown }[];
     if (!files.length) throw new StepInputError(`${s.label}: choose at least one file`);
     if (!s.multiple && files.length > 1) throw new StepInputError(`${s.label}: only one file is allowed`);
-    const root = resolve(appDataDir(env.rt, env.appId));
-    const dest = resolve(root, s.dest);
+    // The data volume is writable by the app itself, so it may have planted symlinks: check the
+    // real destination path after creating it, and never write through a symlinked file.
+    mkdirSync(appDataDir(env.rt, env.appId), { recursive: true, mode: 0o700 });
+    const root = realpathSync(appDataDir(env.rt, env.appId));
+    const lexical = resolve(root, s.dest);
+    if (lexical !== root && !lexical.startsWith(root + sep)) throw new StepInputError('invalid destination');
+    mkdirSync(lexical, { recursive: true, mode: 0o700 });
+    const dest = realpathSync(lexical);
     if (dest !== root && !dest.startsWith(root + sep)) throw new StepInputError('invalid destination');
-    mkdirSync(dest, { recursive: true, mode: 0o700 });
     for (const f of files) {
       const name = basename(str(f.name));
       if (!name || name.startsWith('.')) throw new StepInputError('invalid file name');
@@ -431,7 +501,7 @@ const filesHandler: StepHandler = {
       }
       const data = Buffer.from(str(f.data), 'base64');
       if (data.length > MAX_FILE_BYTES) throw new StepInputError(`${name} is larger than 50 MB`);
-      writeFileSync(join(dest, name), data, { mode: 0o600 });
+      writeFileNoFollow(dest, name, data);
       env.progress(`Saved ${name}`);
     }
     return done;

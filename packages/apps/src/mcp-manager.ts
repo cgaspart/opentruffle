@@ -50,6 +50,16 @@ export class McpUnavailableError extends Error {
   override name = 'McpUnavailableError';
 }
 
+/** The server did not answer in time. The request may still have run, so it is never retried. */
+export class McpTimeoutError extends McpUnavailableError {
+  override name = 'McpTimeoutError';
+}
+
+/** The caller cancelled the request. */
+export class McpCancelledError extends Error {
+  override name = 'AbortError';
+}
+
 interface Entry {
   client: Client;
   endpoint: McpEndpoint;
@@ -64,7 +74,16 @@ export interface McpPool {
     connectionId: string,
     name: string,
     args: Record<string, unknown>,
-    o?: { signal?: AbortSignal; timeoutMs?: number; onProgress?: (msg: string) => void },
+    o?: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      onProgress?: (msg: string) => void;
+      /**
+       * The tool is safe to run twice (annotated readOnlyHint or idempotentHint). Only then is a
+       * call that may have reached the server re-sent after a broken connection.
+       */
+      idempotent?: boolean;
+    },
   ): Promise<CallToolResult>;
   /** Drop a connection's client (credentials rotated, app updated or removed). */
   close(connectionId: string): Promise<void>;
@@ -84,9 +103,37 @@ const isAuthError = (err: unknown) =>
     (err.code === SdkErrorCode.ClientHttpAuthentication || err.code === SdkErrorCode.ClientHttpForbidden)) ||
   (err instanceof SdkHttpError && (err.status === 401 || err.status === 403));
 
-/** Errors after which a fresh connection may succeed (server restarted, session expired, network). */
-const isRetryable = (err: unknown) =>
-  !(err instanceof ProtocolError) && !isAuthError(err) && !(err as Error)?.name?.includes('Abort');
+const isTimeout = (err: unknown) => err instanceof SdkError && err.code === SdkErrorCode.RequestTimeout;
+
+/** Socket errors raised before a request was written (nothing reached the server). */
+const CONNECT_ERRNOS = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+/**
+ * The request certainly did not run on the server: the transport was not connected, the TCP
+ * connection was refused, or the server rejected the request before handling it (404 = MCP
+ * session expired, 503 = not ready). Such requests are safe to send again on a fresh client.
+ */
+function notDelivered(err: unknown): boolean {
+  if (err instanceof SdkError && err.code === SdkErrorCode.NotConnected) return true;
+  if (err instanceof SdkHttpError && (err.status === 404 || err.status === 503)) return true;
+  let e: unknown = err;
+  for (let depth = 0; e && depth < 4; depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (typeof code === 'string' && CONNECT_ERRNOS.has(code)) return true;
+    e = (e as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/** A broken transport (as opposed to a protocol error, rejected credentials, a timeout or a cancel). */
+const isTransportFailure = (err: unknown) => !(err instanceof ProtocolError) && !isAuthError(err) && !isTimeout(err);
 
 export function createMcpPool(o: McpPoolOptions): McpPool {
   const keepAlive = o.keepAliveMs ?? APP_LIMITS.mcpKeepAliveMs;
@@ -142,8 +189,19 @@ export function createMcpPool(o: McpPoolOptions): McpPool {
     return p;
   };
 
-  const use = async <T>(id: string, fn: (c: Client) => Promise<T>): Promise<T> => {
+  /**
+   * Run `fn` on the connection's client. `idempotent` requests are re-sent once on a fresh client
+   * after any transport failure; others only when the failure proves the server never got them.
+   * Timeouts and cancels are never retried and leave the shared client alone (other calls may be
+   * using it).
+   */
+  const use = async <T>(
+    id: string,
+    fn: (c: Client) => Promise<T>,
+    uo: { idempotent: boolean; signal?: AbortSignal; timeoutMs: number },
+  ): Promise<T> => {
     for (let attempt = 0; ; attempt++) {
+      if (uo.signal?.aborted) throw new McpCancelledError('cancelled');
       const entry = await acquire(id);
       entry.busy++;
       entry.cancelIdle?.();
@@ -151,20 +209,21 @@ export function createMcpPool(o: McpPoolOptions): McpPool {
       try {
         return await fn(entry.client);
       } catch (err) {
+        if (uo.signal?.aborted) throw new McpCancelledError('cancelled');
         if (isAuthError(err)) {
           await drop(id, entry, 'unauthorized');
           throw new McpAuthError(`authorization rejected by ${new URL(entry.endpoint.url).host}`);
         }
-        if (attempt === 0 && isRetryable(err)) {
+        if (isTimeout(err)) {
+          throw new McpTimeoutError(`the app's MCP server did not answer within ${Math.round(uo.timeoutMs / 1000)} s`);
+        }
+        if (!isTransportFailure(err)) throw err;
+        await drop(id, entry, attempt === 0 ? 'request failed' : 'request failed twice');
+        if (attempt === 0 && (uo.idempotent || notDelivered(err))) {
           log.info('mcp request failed; reconnecting once', { connection: id, err: String(err) });
-          await drop(id, entry, 'request failed');
           continue;
         }
-        if (isRetryable(err)) {
-          await drop(id, entry, 'request failed twice');
-          throw new McpUnavailableError(`the app's MCP server failed: ${(err as Error).message}`);
-        }
-        throw err;
+        throw new McpUnavailableError(`the app's MCP server failed: ${(err as Error).message}`);
       } finally {
         entry.busy--;
         if (entry.busy === 0 && !entry.closed) {
@@ -178,31 +237,37 @@ export function createMcpPool(o: McpPoolOptions): McpPool {
 
   return {
     listTools(id, lo = {}) {
-      return use(id, async (c) => {
-        const tools: McpTool[] = [];
-        let cursor: string | undefined;
-        for (let page = 0; page < 50; page++) {
-          const r = await c.listTools(cursor ? { cursor } : undefined, {
-            timeout: 30_000,
-            cacheMode: 'bypass',
-            ...(lo.signal ? { signal: lo.signal } : {}),
-          });
-          tools.push(...r.tools);
-          cursor = r.nextCursor;
-          if (!cursor) break;
-        }
-        return tools;
-      });
+      const listOpts = { idempotent: true, timeoutMs: 30_000, ...(lo.signal ? { signal: lo.signal } : {}) };
+      return use(
+        id,
+        async (c) => {
+          const tools: McpTool[] = [];
+          let cursor: string | undefined;
+          for (let page = 0; page < 50; page++) {
+            const r = await c.listTools(cursor ? { cursor } : undefined, {
+              timeout: 30_000,
+              cacheMode: 'bypass',
+              ...(lo.signal ? { signal: lo.signal } : {}),
+            });
+            tools.push(...r.tools);
+            cursor = r.nextCursor;
+            if (!cursor) break;
+          }
+          return tools;
+        },
+        listOpts,
+      );
     },
 
     callTool(id, name, args, co = {}) {
+      const timeout = co.timeoutMs ?? o.callTimeoutMs ?? 120_000;
       return use(
         id,
         (c) =>
           c.callTool(
             { name, arguments: args },
             {
-              timeout: co.timeoutMs ?? o.callTimeoutMs ?? 120_000,
+              timeout,
               resetTimeoutOnProgress: true,
               ...(co.signal ? { signal: co.signal } : {}),
               ...(co.onProgress
@@ -215,6 +280,7 @@ export function createMcpPool(o: McpPoolOptions): McpPool {
                 : {}),
             },
           ) as Promise<CallToolResult>,
+        { idempotent: co.idempotent === true, timeoutMs: timeout, ...(co.signal ? { signal: co.signal } : {}) },
       );
     },
 

@@ -28,9 +28,9 @@ description: Greets people.
 phosphor_icon: hand-waving         # icon when no `icon` file is given
 connections: multi                 # single (default) | multi: several accounts per app
 
-# Where the code comes from (pick one; neither for local process apps):
+# Where the code comes from (pick one; neither only for local process apps, see Runners):
 image: ghcr.io/example/hello:0.1.0 # an OCI image, pinned by digest at install
-build: { containerfile: Containerfile, context: . }   # or build from source with Podman
+build: { containerfile: Containerfile, context: . }   # or build from source with Podman (paths stay inside the app)
 
 foreground:                        # the MCP server (tools)
   mcp: { port: 8080, path: /mcp }  # where it listens inside the container
@@ -45,6 +45,7 @@ permissions_default: read_only     # default | read_only | read_write | auto_rev
 network: { egress: [api.example.com] }
 requires_internet: true            # false keeps the app running in air-gap mode
 categories: [productivity]
+skills: [skills/led-scenes]        # SKILL.md folders bundled with the app (see Skills)
 ```
 
 Each app needs at least one of `foreground`, `background` or `remote_mcp`. A `remote_mcp` app runs nothing locally, so it cannot declare `foreground` or `background` as well.
@@ -58,7 +59,11 @@ Each app needs at least one of `foreground`, `background` or `remote_mcp`. A `re
 - `{kind: interval, every: 15m, daily_window: ["08:00", "22:00"]}`
 - `{kind: times, run_times: ["07:30"]}`
 - `{kind: cron, expr: "0 * * * *"}`
-- `{kind: always}`
+- `{kind: always, restart_backoff: 10s}`: `background.command` is a long-running process, one per connection. It has no time limit, its JSONL is read the same way as a cycle's, and it is restarted `restart_backoff` (default 10 s) after it exits, doubling while it keeps exiting within 10 minutes (at most 10 minutes). It stops when the connection is removed, disabled or needs to sign in again, and starts again after a reconnect.
+
+### Skills
+
+`skills` lists folders, relative to the app, that each hold a `SKILL.md` (YAML front matter with `name` and `description`, then instructions for the agent). At install and on every update, each folder is copied to `<data_dir>/skills/<name>/` (symlinks are skipped; 5 MiB and 200 files per skill) and registered for `skill_read`. For image-only apps the folders are copied out of the image, relative to its `WORKDIR`. If another app already has a skill with that name, the copy is named `<app>-<name>`. Uninstalling the app removes its skills.
 
 ### Install steps
 
@@ -72,7 +77,7 @@ Steps run in order when an app is installed and again for each new connection. U
 | `device_code` | `provider: {device_authorization_url, token_url, client_id, scopes}` (RFC 8628) | vault → `OT_OAUTH_ACCESS_TOKEN` |
 | `files` | `id`, `label`, `dest` (relative to `/data`), `accept`, `multiple` | files under `/data/<dest>` |
 | `browser_login` | `url`, `profile` | a signed-in browser profile, used through opentruffle's browser tools |
-| `bash` | `run`, `timeout_s` (default scope `install`) | runs `sh -c` in the app sandbox, with earlier answers in its environment |
+| `bash` | `run`, `timeout_s` (default scope `install`) | runs `sh -c` with earlier answers in its environment: in the app's container for Podman apps; for apps run as processes (see Runners) it runs on the host, unsandboxed, in the app directory |
 | `welcome` | `markdown` | shown when the install finishes |
 
 PKCE cannot be turned off. OAuth 2.1 requires it.
@@ -83,7 +88,7 @@ For `files` steps, the PWA sends each answer as `{"<id>": [{"name": "cert.pem", 
 
 ### Runners
 
-- **Podman** is used in production when the image or build is available. The app runs as a rootless container with these limits:
+- **Podman** is used whenever Podman is available and the app has an `image` or `build`. The app runs as a rootless container with these limits:
 
   | Setting | Value |
   |---|---|
@@ -96,7 +101,9 @@ For `files` steps, the PWA sends each answer as `{"<id>": [{"name": "cert.pem", 
   | Data | `/data` volume |
 
   Images larger than 200 MiB are refused. Secret values reach the container as `-e NAME` flags, with the values taken from the podman client's environment, so they never appear in `ps` or on disk.
-- **Process** is used for local directories without Podman, and for development and tests. The app runs as a child process:
+
+  Under rootless Podman the `ot-apps` bridge is only reachable inside Podman's network namespace, so the MCP port is published on `127.0.0.1` with a random host port (`podman port`), and core connects there. Every request carries the connection's app token.
+- **Process** runs the app as plain host processes. It gives no isolation beyond a scrubbed environment, so it is used only in dev mode, or for an explicit local path on a box without Podman. Code from a git URL always runs in a container outside dev mode: it needs Podman and a `build` or `image`, and the install is refused otherwise. The app runs as a child process:
   - with a scrubbed environment (only `PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR` and the `OT_*` variables);
   - in its source directory, as its own process group;
   - with its MCP server bound to `127.0.0.1` on a free port.
@@ -143,7 +150,7 @@ Each run of `background.command` is one cycle. Write one JSON object per line on
   - posts a "Sign in again" card and a high-priority push.
 
   Reconnecting in Settings clears all of this. Any successful cycle resets the counter.
-- **Exit code.** A non-zero exit records an error with the last lines of stderr. The default time limit for a cycle is 10 minutes.
+- **Exit code.** A non-zero exit records an error with the last lines of stderr. The time limit for a cycle is 10 minutes (none for `{kind: always}` processes).
 
 ### Pushing context outside a cycle
 
@@ -216,7 +223,8 @@ OT_MCP_HOST=127.0.0.1 OT_MCP_PORT=8080 python -m hello_app serve
 
   The redirect URI is `<public url>/api/oauth/callback`.
 - **App OAuth steps.** Give `authorize_url`, `token_url` and a `client_id`, or `discover: true` with an issuer.
-- **Tokens.** Tokens are refreshed shortly before they expire, with one refresh per connection at a time, because providers rotate refresh tokens. A refresh the server rejects counts as an auth failure.
+- **Tokens.** Tokens are refreshed shortly before they expire, with one refresh per connection at a time, because providers rotate refresh tokens. A refresh the server rejects (a revoked refresh token, `invalid_grant`, …) counts as an auth failure, for remote MCP servers as well as for container and process apps, whether it happens before a cycle or before a tool call.
+- **During install.** Credentials collected by install steps (secrets, tokens, client secrets, the PKCE verifier) are kept in the vault under the session while it waits for the user, and deleted when the session ends. The database only holds the non-secret progress.
 - **The vault.** All secrets live in `<data_dir>/vault/vault.age`, a standard [age](https://age-encryption.org) file. Its X25519 key is 32 random bytes:
   - in production, sealed with `systemd-creds` and loaded through `LoadCredentialEncrypted=vault`;
   - in dev mode, in a `0600` key file.
@@ -227,6 +235,8 @@ OT_MCP_HOST=127.0.0.1 OT_MCP_PORT=8080 python -m hello_app serve
 ## 5. The catalog
 
 The App Store index, `opentruffle/apps` → `index.json`, is a `CatalogIndex`. Each entry pins the image digest. The index is signed with minisign as `index.json.minisig` and verified against `/etc/opentruffle/minisign.pub`, or `$OT_APPS_PUBKEY`.
+
+The manifests are covered too. Give each entry a `manifest_sha256` (hex SHA-256 of the manifest file) inside the signed index, or publish a detached `<manifest>.minisig` signed with the same key; a manifest that matches neither is refused. Outside dev mode, entries for image apps must pin `digest`.
 
 Sign it with an **Ed25519** key: `minisign -G -E` on minisign 2.x, which otherwise defaults to SLH-DSA keys that opentruffle does not accept. Outside dev mode, an index without a valid signature is ignored. In air-gap mode the catalog is turned off entirely.
 

@@ -85,7 +85,8 @@ export interface FakeScheduler extends Scheduler {
   schedules: Map<string, Schedule>;
 }
 
-export function fakeScheduler(clock: { now(): number }): FakeScheduler {
+/** A scheduler that keeps schedules in memory and mirrors them into the `schedules` table like the real one. */
+export function fakeScheduler(clock: { now(): number }, db?: Db): FakeScheduler {
   const schedules = new Map<string, Schedule>();
   const make = (s: Partial<Schedule> & Pick<Schedule, 'name' | 'spec' | 'action'>): Schedule => ({
     id: newId(),
@@ -113,10 +114,14 @@ export function fakeScheduler(clock: { now(): number }): FakeScheduler {
         app_id: c.app_id ?? null,
       } as Schedule);
       schedules.set(s.id, s);
+      db?.prepare(
+        'INSERT INTO schedules(id, owner, app_id, name, kind, spec, action, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)',
+      ).run(s.id, s.owner, s.app_id, s.name, s.kind, JSON.stringify(s.spec), JSON.stringify(s.action), s.created_at);
       return s;
     },
     remove(id) {
       schedules.delete(id);
+      db?.prepare('DELETE FROM schedules WHERE id = ?').run(id);
     },
     async runNow() {
       return { runId: null, jobId: null };
@@ -201,7 +206,7 @@ export function harness(o: { builtinApps?: BuiltinApp[]; start?: number; dev?: b
     notifications,
     notifier,
     cards: fakeCards(clock),
-    scheduler: fakeScheduler(clock),
+    scheduler: fakeScheduler(clock, db),
     sink: dbSink(db, clock),
     builtinApps: o.builtinApps ?? [],
     dataDir,

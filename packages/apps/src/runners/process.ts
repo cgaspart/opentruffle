@@ -100,9 +100,11 @@ export function createProcessRunner(o: ProcessRunnerOptions = {}): AppRunner {
         stderr = tailText(`${stderr}${line}\n`);
         log?.debug('app stderr', { app: spec.appId, connection: spec.connectionId, line });
       });
-      child.stderr?.on('data', (d: Buffer) => errLines.push(d));
-      child.stdout?.on('data', (d: Buffer) => {
-        log?.trace('app stdout', { app: spec.appId, line: d.toString('utf8').trimEnd() });
+      child.stderr?.setEncoding('utf8');
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.on('data', (d: string) => errLines.push(d));
+      child.stdout?.on('data', (d: string) => {
+        log?.trace('app stdout', { app: spec.appId, line: d.trimEnd() });
       });
       const exitedP = new Promise<void>((resolve) => {
         child.once('exit', (code) => {

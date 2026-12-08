@@ -9,10 +9,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY pyproject.toml ./
+# The opentruffle app SDK is vendored next to the app (vendor/opentruffle-app), so the build
+# needs nothing that is not in this directory. Installing it in the same pip run lets the
+# `opentruffle-app==0.1.0` requirement in pyproject.toml resolve to it.
+COPY vendor ./vendor
 COPY hello_app ./hello_app
-# Installs the SDK pinned in pyproject.toml. Inside the opentruffle repo you can install from
-# sdk/python/opentruffle_app instead by building with that directory as an extra context.
-RUN pip install --no-compile . && useradd --uid 1000 --create-home app
+RUN pip install --no-compile ./vendor/opentruffle-app . && useradd --uid 1000 --create-home app
 USER 1000
 
 # opentruffle mounts /data and sets OT_* (see docs/app-sdk.md). The background cycle runs in
