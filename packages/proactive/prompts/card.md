@@ -1,0 +1,1 @@
+The user opened this chat from the Home card below. Its fields are the card exactly as shown on Home; source items follow it when the card came from background context. Answer questions about it and use its actions' tools when the user asks you to act on it.
