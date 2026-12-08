@@ -73,7 +73,13 @@ interface AdapterRow {
   palette: string | null;
 }
 
-export type LessonSource = 'insight_change' | 'tool_error' | 'approval_rejected' | 'draft_edit';
+export type LessonSource =
+  | 'insight_change'
+  | 'tool_error'
+  | 'approval_rejected'
+  | 'draft_edit'
+  | 'correction'
+  | 'disputed_claim';
 
 /** A lesson with the orchestrator-only columns. */
 export interface LessonRecord extends Lesson {
@@ -242,6 +248,8 @@ export interface Store {
   insertLesson(l: NewLesson): LessonRecord;
   /** Lessons a night generated or trained on. */
   lessonsOfDream(dreamId: string): LessonRecord[];
+  /** Lessons a training night exported (consolidation nights include lessons earlier nights consumed). */
+  trainedLessons(dreamId: string): LessonRecord[];
   /**
    * Pending lessons: lint ok, not yet consumed by a training night. `includeRejected` also returns
    * lessons the user rejected (the review list shows them with a restore toggle).
@@ -249,10 +257,20 @@ export interface Store {
   pendingLessons(o?: { includeRejected?: boolean; excludeDreamId?: string; limit?: number }): LessonRecord[];
   countPending(): number;
   setRejected(id: string, rejected: boolean, at: number): LessonRecord | undefined;
+  /**
+   * Record that a night trains on these lessons. Only lessons still pending are consumed
+   * (`trained_in`); lessons an earlier night consumed (consolidation) keep their night.
+   */
   assignTrained(ids: string[], dreamId: string): void;
-  /** Make lessons consumed by a night that did not finish training pending again. */
+  /**
+   * Undo assignTrained for a night that did not finish training: the lessons it consumed become
+   * pending again, lessons consumed by earlier nights are left alone. Returns the lessons freed.
+   */
   releaseTrained(dreamId: string): number;
-  /** Every lint-ok, not user-rejected lesson, newest first (monthly consolidation pool). */
+  /**
+   * Every lint-ok, not user-rejected lesson, newest first (monthly consolidation pool). Lessons of
+   * nights still awaiting the user's review are left out.
+   */
   consolidationLessons(limit: number): LessonRecord[];
   /** Node ids that already have a lesson (any status) among `nodeIds`. */
   momentsWithLessons(nodeIds: number[]): Set<number>;
@@ -359,7 +377,21 @@ export function createStore(db: SqlDb): Store {
     },
     lessonsOfDream(dreamId) {
       return db
-        .prepare<LessonRow>('SELECT * FROM lessons WHERE dream_id = ? OR trained_in = ? ORDER BY created_at, id')
+        .prepare<LessonRow>(
+          `SELECT * FROM lessons WHERE dream_id = ? OR trained_in = ?
+             OR id IN (SELECT lesson_id FROM dream_lessons WHERE dream_id = ?)
+           ORDER BY created_at, id`,
+        )
+        .all(dreamId, dreamId, dreamId)
+        .map(toLesson);
+    },
+    trainedLessons(dreamId) {
+      return db
+        .prepare<LessonRow>(
+          `SELECT * FROM lessons WHERE trained_in = ?
+             OR id IN (SELECT lesson_id FROM dream_lessons WHERE dream_id = ?)
+           ORDER BY created_at, id`,
+        )
         .all(dreamId, dreamId)
         .map(toLesson);
     },
@@ -397,18 +429,26 @@ export function createStore(db: SqlDb): Store {
       return store.lesson(id);
     },
     assignTrained(ids, dreamId) {
-      const stmt = db.prepare('UPDATE lessons SET trained_in = ? WHERE id = ?');
+      const consume = db.prepare('UPDATE lessons SET trained_in = ? WHERE id = ? AND trained_in IS NULL');
+      const member = db.prepare('INSERT OR IGNORE INTO dream_lessons(dream_id, lesson_id) VALUES (?, ?)');
       db.transaction(() => {
-        for (const id of ids) stmt.run(dreamId, id);
+        for (const id of ids) {
+          consume.run(dreamId, id);
+          member.run(dreamId, id);
+        }
       })();
     },
     releaseTrained(dreamId) {
-      return db.prepare('UPDATE lessons SET trained_in = NULL WHERE trained_in = ?').run(dreamId).changes;
+      return db.transaction(() => {
+        db.prepare('DELETE FROM dream_lessons WHERE dream_id = ?').run(dreamId);
+        return db.prepare('UPDATE lessons SET trained_in = NULL WHERE trained_in = ?').run(dreamId).changes;
+      })();
     },
     consolidationLessons(limit) {
       return db
         .prepare<LessonRow>(
           `SELECT * FROM lessons WHERE rejected = 0 AND (lint IS NULL OR json_extract(lint, '$.ok') = 1)
+             AND (dream_id IS NULL OR dream_id NOT IN (SELECT id FROM dreams WHERE status = 'awaiting_review'))
            ORDER BY created_at DESC, id DESC LIMIT ?`,
         )
         .all(limit)

@@ -84,7 +84,7 @@ export interface DreamTuning {
   wakeStopTimeoutMs: number;
   /** Moments per datagen request. */
   datagenBatch: number;
-  /** Moments considered per night (newest first). */
+  /** Moments sent to the datagen model per night (oldest first; the rest wait for the next night). */
   maxMomentsPerNight: number;
   /** Personalization items per kind (gold, authored). */
   maxPersonalization: number;

@@ -208,6 +208,8 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
     if (signal.aborted) return { code: 143 };
     // A container left behind by a crashed core would block the name.
     await quick([...(o.binArgs ?? []), 'rm', '-f', name]);
+    // A wake or shutdown that landed during the removal: never start the container.
+    if (signal.aborted) return { code: 143 };
     return new Promise((resolve) => {
       let child: ChildProcess;
       try {
@@ -227,6 +229,11 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
         killTimer.unref?.();
       };
       signal.addEventListener('abort', onAbort, { once: true });
+      // An abort between the check above and the listener would otherwise be lost.
+      if (signal.aborted) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort();
+      }
       if (child.stdout) {
         createInterface({ input: child.stdout }).on('line', (line) => {
           const parsed = parseTrainerLine(line);

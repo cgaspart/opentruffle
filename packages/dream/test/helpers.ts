@@ -345,6 +345,8 @@ export interface HarnessOptions {
   tuning?: Partial<DreamTuning>;
   dream?: Partial<Settings['dream']>;
   profile?: EngineProfile;
+  /** Give the fake supervisor a live `profile()` and let Dream read it (no `profile` option). */
+  supervisorProfile?: () => EngineProfile;
   start?: number;
   /** Start the module (boot recovery + tick loop). Default false: tests drive tick() themselves. */
   autoStart?: boolean;
@@ -383,6 +385,7 @@ export function harness(o: HarnessOptions = {}): Harness {
   const events: BusEvent[] = [];
   bus.on('*', (e) => events.push(e));
   const profile = o.profile ?? 'standard';
+  if (o.supervisorProfile) Object.assign(supervisor, { profile: o.supervisorProfile });
   const dream = createDream({
     db,
     bus,
@@ -399,7 +402,7 @@ export function harness(o: HarnessOptions = {}): Harness {
     notifier,
     trainer,
     doctorRunner: trainer,
-    profile: () => profile,
+    ...(o.supervisorProfile ? {} : { profile: () => profile }),
     tuning: { ...TEST_TUNING, ...o.tuning },
     autoStart: o.autoStart ?? false,
   });
@@ -565,9 +568,12 @@ export function addLesson(
 
 /**
  * A trainable history: `lessons` pending train lessons on train-day moments, plus user messages on a
- * held-out day (authored personalization items) and a few untouched moments (anchors).
+ * held-out day (authored personalization items) and a few untouched train-day moments (anchors).
  */
-export function seedHistory(h: Harness, o: { lessons?: number; before?: number; categories?: LessonCategory[] } = {}) {
+export function seedHistory(
+  h: Harness,
+  o: { lessons?: number; before?: number; categories?: LessonCategory[]; authored?: number } = {},
+) {
   const before = o.before ?? h.clock.now();
   const train = noonOf('train', before - HOUR);
   const heldout = noonOf('heldout', before - HOUR);
@@ -579,8 +585,9 @@ export function seedHistory(h: Harness, o: { lessons?: number; before?: number; 
     moments.push(m);
     lessons.push(addLesson(h, m, { category: cats[i % cats.length] as LessonCategory }));
   }
+  // Enough held-out authored items for the gate to judge authorship_margin (MIN_JUDGE_ITEMS).
   const authored: SeededMoment[] = [];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < (o.authored ?? 5); i++) {
     authored.push(
       addMoment(h, {
         at: heldout - i * 10 * MIN,
@@ -589,7 +596,18 @@ export function seedHistory(h: Harness, o: { lessons?: number; before?: number; 
       }),
     );
   }
-  return { moments, lessons, authored, train, heldout };
+  // Untouched train-day moments: the user_unchanged anchors.
+  const untouched: SeededMoment[] = [];
+  for (let i = 0; i < 3; i++) {
+    untouched.push(
+      addMoment(h, {
+        at: train - (i + 1) * 7 * MIN - 2 * HOUR,
+        user: `what's the weather like on saturday ${i}`,
+        assistant: 'Sunny with a light breeze, around 18°C.',
+      }),
+    );
+  }
+  return { moments, lessons, authored, untouched, train, heldout };
 }
 
 /** Settle pending microtasks and immediate callbacks. */

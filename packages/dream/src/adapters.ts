@@ -72,7 +72,10 @@ export interface AdapterRegistry {
     metrics?: AdapterMetrics | null;
   }): Adapter;
   setMetrics(id: string, metrics: AdapterMetrics, palette?: Palette | null): Adapter;
-  /** Candidate → active, active → previous, previous → retired; restarts the core with the new set. */
+  /**
+   * Candidate → active, active → previous, previous → retired; restarts the core with the new set.
+   * When the restart fails the registry is put back as it was and the error is rethrown.
+   */
   promote(candidateId: string): Promise<Adapter>;
   /** Candidate → rejected (kept on disk); restarts the core without it. */
   reject(candidateId: string): Promise<void>;
@@ -127,7 +130,16 @@ export function createAdapterRegistry(ctx: DreamContext): AdapterRegistry {
         store.updateAdapter(cand.id, { status: 'active', promoted_at: at });
       })();
       const promoted = store.adapter(cand.id) as Adapter;
-      await reg.restartCore({ active: promoted, previous: active });
+      try {
+        await reg.restartCore({ active: promoted, previous: active });
+      } catch (e) {
+        ctx.db.transaction(() => {
+          store.updateAdapter(cand.id, { status: cand.status, promoted_at: cand.promoted_at });
+          if (active) store.updateAdapter(active.id, { status: 'active' });
+          if (previous) store.updateAdapter(previous.id, { status: 'previous' });
+        })();
+        throw e;
+      }
       return promoted;
     },
 
@@ -172,7 +184,9 @@ export function createAdapterRegistry(ctx: DreamContext): AdapterRegistry {
       }
       const loaded = reg.loaded();
       if (previous?.id === target.id && active && loaded.includes(target.id) && loaded.includes(active.id)) {
-        // Instant rollback: both adapters are loaded, swap their scales.
+        // Instant rollback: both adapters are loaded, swap their scales. The supervisor's launch env
+        // still enables the old active one (id 0): the orchestrator reconciles the scales whenever
+        // the core engine (re)starts outside Dream, and the next Dream restart writes the new order.
         await ctx.chat.setAdapterScales(scalesFor(loaded, target.id));
         ctx.db.transaction(() => {
           store.updateAdapter(active.id, { status: 'previous' });

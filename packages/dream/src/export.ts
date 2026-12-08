@@ -40,6 +40,8 @@ export interface ExtrasExport {
   personalization: DatasetRecordInput[];
   /** Personalization metrics the trainer can compute from these items (the gate expects them). */
   personalizationMetrics: string[];
+  /** Items behind each personalization metric (the gate judges a metric only from MIN_JUDGE_ITEMS). */
+  personalizationItems: Record<string, number>;
 }
 
 const isEmptyCompletion = (p: ReconstructedPrompt) =>
@@ -106,6 +108,7 @@ export async function exportLessons(
   const mom = createMoments(ctx.db);
   const cache = new Map<number, Insight[]>();
   const changes = changeLookup(ctx, pool);
+  const tz = ctx.settings.get('timezone') || 'UTC';
   const records: DatasetRecordInput[] = [];
   const exported: LessonRecord[] = [];
   let scored = 0;
@@ -128,9 +131,10 @@ export async function exportLessons(
     // Held-out lessons are never distilled on: one record (counted by the trainer) is enough.
     const refs: MomentRef[] = [main];
     if (l.split === 'train') {
+      // Only moments on train days: held-out days back the personalization evals.
       for (const id of l.applies_to) {
         const r = mom.byCompletion(id);
-        if (r) refs.push(r);
+        if (r && splitForDay(localDate(r.at, tz)) === 'train') refs.push(r);
       }
     }
     let any = false;
@@ -198,6 +202,14 @@ function goldFor(mom: Moments, l: LessonRecord, changes: ChangeLookup): { target
   if (l.source === 'draft_edit' && l.source_ref) {
     const edited = mom.node(Number(l.source_ref));
     return edited?.content.trim() ? { target: edited.content } : null;
+  }
+  if ((l.source === 'correction' || l.source === 'disputed_claim') && l.source_ref) {
+    // The corrected answer: the assistant's next completion after the user's correction.
+    const correction = mom.node(Number(l.source_ref));
+    if (!correction || correction.id <= l.moment_node_id) return null;
+    const next = mom.after(correction.thread_id, correction.id);
+    const node = next ? mom.node(next.nodeId) : undefined;
+    return node?.content.trim() ? { target: node.content } : null;
   }
   if (l.source === 'insight_change' && l.insight_change_id) {
     // The approved final version: the assistant's next completion after the user's feedback.
@@ -312,7 +324,10 @@ export async function exportExtras(
     for (const id of l.applies_to) touched.add(id);
   }
   const want = Math.min(t.maxUserAnchors, Math.max(t.minUserAnchors, Math.ceil(o.lessonRecords / 4)));
-  const candidates = mom.recent(from, o.until, want * 4).filter((m) => !touched.has(m.nodeId));
+  // Held-out days stay unseen by training (they back the authored items).
+  const candidates = mom
+    .recent(from, o.until, want * 4)
+    .filter((m) => !touched.has(m.nodeId) && splitForDay(localDate(m.at, tz)) === 'train');
   const anchors: DatasetRecordInput[] = [];
   for (const m of shuffled(candidates, mulberry32(hash32(`anchors:${o.night}`)))) {
     if (anchors.length >= want) break;
@@ -333,7 +348,13 @@ export async function exportExtras(
       // not reconstructable: skip
     }
   }
-  return { anchors, personalization, personalizationMetrics: [...metrics] };
+  const personalizationItems: Record<string, number> = {};
+  if (gold > 0) {
+    personalizationItems.gold_ppl = gold;
+    personalizationItems.preference_margin = gold;
+  }
+  if (authored > 0) personalizationItems.authorship_margin = authored;
+  return { anchors, personalization, personalizationMetrics: [...metrics], personalizationItems };
 }
 
 /** Write `dataset.jsonl` atomically; every line is validated against the shared contract. */

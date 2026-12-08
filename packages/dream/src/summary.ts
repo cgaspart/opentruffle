@@ -38,6 +38,11 @@ export function skippedSummary(lessons: number, needed: number): string {
   return `Still gathering: I have ${lessons} of the ${needed} lessons I need before I dream.`;
 }
 
+/** A night with enough lessons but nothing held out to check a candidate against. */
+export function unjudgeableSummary(lessons: number): string {
+  return `Still gathering: I have ${lessons} lessons, but not yet enough of your own words set aside to check that practising them helps.`;
+}
+
 export function rejectedSummary(lessons: number): string {
   return `I practised ${lessons} lessons last night, but the result didn't pass my checks, so I'm staying as I was.`;
 }

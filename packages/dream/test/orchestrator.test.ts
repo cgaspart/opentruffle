@@ -318,16 +318,21 @@ describe('nights that do not train', () => {
     expect(h.dream.store.countPending()).toBe(6);
   });
 
-  it('under the turbo profile only writes lessons', async () => {
-    h = harness({ profile: 'turbo' });
-    seedHistory(h);
-    expect(h.dream.status().mode).toBe('disabled_profile');
-    await runNight(h);
-    const d = night(h);
-    expect(d?.status).toBe('skipped');
-    expect(d?.error).toMatch(/standard profile/);
-    expect(h.trainer.calls).toHaveLength(0);
-    expect(h.supervisor.calls).toHaveLength(0);
+  it('does not run at all under the turbo and max profiles', async () => {
+    for (const profile of ['turbo', 'max'] as const) {
+      h = harness({ profile, start: Date.UTC(2026, 11, 9, 1, 0) });
+      seedHistory(h, { before: T0 });
+      expect(h.dream.status().mode).toBe('disabled_profile');
+      await expect(h.dream.runNow()).rejects.toThrow(/standard profile/);
+      h.clock.advance(46 * MIN);
+      await h.dream.orchestrator.tick();
+      expect(h.dream.orchestrator.busy()).toBe(false);
+      expect(h.dream.store.dreams()).toHaveLength(0);
+      expect(h.chat.calls).toHaveLength(0);
+      expect(h.trainer.calls).toHaveLength(0);
+      expect(h.supervisor.calls).toHaveLength(0);
+      await h.close();
+    }
   });
 });
 

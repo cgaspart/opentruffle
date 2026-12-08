@@ -24,6 +24,8 @@ import { completionText, errorMessage, hash32, messageText, parseJson, renderTem
  */
 
 export interface Moment extends MomentRef {
+  /** Identifies the moment's source row (`<node>:<source>:<ref>`). */
+  key: string;
   source: LessonSource;
   sourceRef: string | null;
   change: InsightChange | null;
@@ -41,14 +43,23 @@ export interface DatagenResult {
   moments: number;
   lintRejected: number;
   changesConsumed: number;
+  /** Moments left for a later night (over the nightly cap, or their datagen batch failed). */
+  deferred: number;
 }
 
 /** Cursors over the independent moment sources (dream_state keys). */
-const CURSOR = {
+export const CURSOR = {
   toolError: 'cursor.tool_error_node',
   approval: 'cursor.approval_decided_at',
   draftEdit: 'cursor.draft_edit_node',
+  correction: 'cursor.correction_node',
 } as const;
+export type CursorKey = (typeof CURSOR)[keyof typeof CURSOR];
+
+/** dream_state key: failed datagen attempts per moment key (a moment that keeps failing is dropped). */
+const ATTEMPTS_KEY = 'datagen.attempts';
+/** A moment whose datagen batch failed this many nights is consumed without a lesson. */
+export const MAX_DATAGEN_ATTEMPTS = 3;
 
 /** 85 % train / 15 % held out by the local day of the moment (§4.7.2 step 6). */
 export function splitForDay(day: string, heldoutFraction: number = DREAM.heldoutFraction): LessonSplit {
@@ -57,23 +68,73 @@ export function splitForDay(day: string, heldoutFraction: number = DREAM.heldout
 
 const LESSONS_SCHEMA = z.toJSONSchema(DatagenLessonOutput, { io: 'input' }) as Record<string, unknown>;
 
-interface DiscoverResult {
+/** One scanned source row: `key` is the moment it produced, null when it produced none (settled). */
+interface LedgerEntry {
+  pos: number;
+  key: string | null;
+}
+
+interface SourceLedger {
+  start: number;
+  entries: LedgerEntry[];
+}
+
+export interface Settlement {
+  /** Insight changes to mark dreamed. */
+  changeIds: string[];
+  /** New cursor per mined source. */
+  cursors: Record<CursorKey, number>;
+}
+
+export interface DiscoverResult {
+  /** Moments to send to the datagen model tonight, oldest first. */
   moments: Moment[];
+  /** Every undreamed insight change that was looked at. */
   changes: InsightChange[];
-  cursors: Partial<Record<(typeof CURSOR)[keyof typeof CURSOR], number>>;
+  /** Moments found but left for a later night (over the nightly cap). */
+  deferred: number;
+  /**
+   * What may be consumed once the moments in `processed` were handled (sent in a datagen batch
+   * that succeeded): changes and source rows that produced no moment, that already have a lesson
+   * or cannot be rebuilt, plus those whose moment was processed. Cursors stop before the first
+   * source row whose moment is still outstanding, so it is mined again the next night.
+   */
+  settle(processed: ReadonlySet<string>): Settlement;
+}
+
+/**
+ * User turns that correct the assistant or dispute what it claimed (§4.7.2 step 4). A cheap lexical
+ * prefilter: the datagen model decides whether there is a general lesson (it skips the rest).
+ */
+const DISPUTE_RE =
+  /\b(where did you (get|find|read|see) (that|this)|what(?:'s| is) your source|source\?|that(?:'s| is) not (true|correct|accurate|a thing)|not true\b|you made (that|it|this) up|made up\b|that(?:'s| is) (wrong|incorrect|false)|(you(?:'re| are)) wrong|doesn'?t exist|does not exist|are you sure\b|that never happened|i never said)/i;
+const CORRECTION_RE =
+  /^(?:(no|nope|nah)\b[,.!:;\s-]+\S|not quite\b|wrong\b|actually\b|incorrect\b|that(?:'s| is| was) not what|not what i (asked|meant|wanted|said)|i (said|meant|asked)\b|i didn'?t (ask|mean|say|want)|you misunderstood|you got (it|that) wrong|stop\b|please don'?t\b|don'?t\b)/i;
+
+/** Classify a user turn following an assistant turn: a correction, a dispute, or neither. */
+export function classifyCorrection(text: string): 'correction' | 'dispute' | null {
+  const t = text.trim();
+  if (t.length < 8) return null;
+  if (DISPUTE_RE.test(t)) return 'dispute';
+  if (CORRECTION_RE.test(t)) return 'correction';
+  return null;
 }
 
 export async function discoverMoments(ctx: DreamContext, until: number, signal?: AbortSignal): Promise<DiscoverResult> {
   const mom = createMoments(ctx.db);
   const { db, store } = ctx;
   const picked = new Map<string, Omit<Moment, 'prompt'>>();
-  const key = (ref: MomentRef, source: LessonSource, sourceRef: string | null) =>
+  const keyOf = (ref: MomentRef, source: LessonSource, sourceRef: string | null) =>
     `${ref.nodeId}:${source}:${sourceRef}`;
-  const add = (m: Omit<Moment, 'prompt'>) => {
-    if (m.at >= until) return;
-    const k = key(m, m.source, m.sourceRef);
-    if (!picked.has(k)) picked.set(k, m);
+  /** Register a moment; returns its key, or null when it is not eligible tonight. */
+  const add = (m: Omit<Moment, 'prompt' | 'key'>): string | null => {
+    if (m.at >= until) return null;
+    const k = keyOf(m, m.source, m.sourceRef);
+    if (!picked.has(k)) picked.set(k, { ...m, key: k });
+    return k;
   };
+  /** Moments that will never yield a lesson (already have one, cannot be rebuilt). */
+  const settledKeys = new Set<string>();
 
   // 1. insight changes not yet dreamed: the completion that preceded or caused each change.
   const changes = ctx.memory.insightChanges({ undreamed: true, limit: 2000 }).filter((c) => c.created_at < until);
@@ -85,8 +146,12 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
       .all()
       .map((r) => r.insight_change_id),
   );
+  const changeEntries: { id: string; key: string | null; pending: boolean }[] = [];
   for (const c of changes) {
-    if (done.has(c.id)) continue;
+    if (done.has(c.id)) {
+      changeEntries.push({ id: c.id, key: null, pending: false });
+      continue;
+    }
     let best: MomentRef | undefined;
     let cause: NodeRow | undefined;
     for (const id of c.cause_node_ids) {
@@ -98,9 +163,13 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
         cause = n;
       }
     }
-    if (!best) continue;
+    if (!best) {
+      // No moment to learn from (causes deleted, or not a recorded assistant turn).
+      changeEntries.push({ id: c.id, key: null, pending: false });
+      continue;
+    }
     const reaction = cause && cause.role !== 'assistant' ? cause.content : null;
-    add({
+    const k = add({
       ...best,
       source: 'insight_change',
       sourceRef: c.id,
@@ -108,7 +177,11 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
       why: describeChange(c),
       after: reaction ? truncate(reaction, 600) : null,
     });
+    // A moment at or after the cut waits for a later night.
+    changeEntries.push({ id: c.id, key: k, pending: k === null });
   }
+
+  const ledgers = {} as Record<CursorKey, SourceLedger>;
 
   // 2. tool errors followed by recovery.
   const teCursor = store.getState<number>(CURSOR.toolError, 0);
@@ -119,9 +192,10 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
          AND (status = 'error' OR json_extract(data, '$.is_error') = 1) ORDER BY id LIMIT 2000`,
     )
     .all(teCursor, until);
-  let teMax = teCursor;
+  ledgers[CURSOR.toolError] = { start: teCursor, entries: [] };
   for (const tr of toolErrors) {
-    teMax = Math.max(teMax, tr.id);
+    const entry: LedgerEntry = { pos: tr.id, key: null };
+    ledgers[CURSOR.toolError].entries.push(entry);
     const data = parseJson<{ tool_call_id?: string; name?: string }>(tr.data, {});
     const call = data.tool_call_id
       ? db
@@ -140,7 +214,7 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
       )
       .get(ref.runId, ref.step);
     if (!recovered?.n) continue;
-    add({
+    entry.key = add({
       ...ref,
       source: 'tool_error',
       sourceRef: String(tr.id),
@@ -167,14 +241,15 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
        ORDER BY a.decided_at LIMIT 1000`,
     )
     .all(apCursor, until);
-  let apMax = apCursor;
+  ledgers[CURSOR.approval] = { start: apCursor, entries: [] };
   for (const a of rejected) {
-    apMax = Math.max(apMax, a.decided_at);
+    const entry: LedgerEntry = { pos: a.decided_at, key: null };
+    ledgers[CURSOR.approval].entries.push(entry);
     const n = a.node_id !== null ? mom.node(a.node_id) : undefined;
     if (!n) continue;
     const ref = mom.before(n.thread_id, n.id);
     if (!ref) continue;
-    add({
+    entry.key = add({
       ...ref,
       source: 'approval_rejected',
       sourceRef: a.id,
@@ -193,14 +268,15 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
          AND json_extract(data, '$.edited_from_node_id') IS NOT NULL ORDER BY id LIMIT 1000`,
     )
     .all(deCursor, until);
-  let deMax = deCursor;
+  ledgers[CURSOR.draftEdit] = { start: deCursor, entries: [] };
   for (const e of edits) {
-    deMax = Math.max(deMax, e.id);
+    const entry: LedgerEntry = { pos: e.id, key: null };
+    ledgers[CURSOR.draftEdit].entries.push(entry);
     const from = parseJson<{ edited_from_node_id?: number }>(e.data, {}).edited_from_node_id;
     const draft = from ? mom.node(from) : undefined;
     const ref = draft ? mom.ofAssistantNode(draft) : undefined;
     if (!ref) continue;
-    add({
+    entry.key = add({
       ...ref,
       source: 'draft_edit',
       sourceRef: String(e.id),
@@ -210,30 +286,97 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
     });
   }
 
+  // 5. corrections, and ungrounded claims the user disputed: a user turn right after an assistant
+  //    turn that corrects or disputes it.
+  const coCursor = store.getState<number>(CURSOR.correction, 0);
+  const userTurns = db
+    .prepare<NodeRow>(
+      `SELECT id, thread_id, run_id, role, kind, content, data, status, created_at FROM nodes
+       WHERE role = 'user' AND kind = 'message' AND id > ? AND created_at < ? AND thread_id != ?
+         AND (data IS NULL OR json_extract(data, '$.edited_from_node_id') IS NULL)
+       ORDER BY id LIMIT 4000`,
+    )
+    .all(coCursor, until, THREAD_IDS.system);
+  const userBetween = db.prepare<{ id: number }>(
+    `SELECT id FROM nodes WHERE thread_id = ? AND role = 'user' AND kind = 'message' AND id > ? AND id < ? LIMIT 1`,
+  );
+  const toolResultsBefore = db.prepare<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM nodes WHERE run_id = ? AND kind = 'tool_result' AND created_at <= ?`,
+  );
+  ledgers[CURSOR.correction] = { start: coCursor, entries: [] };
+  for (const u of userTurns) {
+    const entry: LedgerEntry = { pos: u.id, key: null };
+    ledgers[CURSOR.correction].entries.push(entry);
+    const kind = classifyCorrection(u.content);
+    if (!kind) continue;
+    const ref = mom.before(u.thread_id, u.id);
+    if (!ref || userBetween.get(u.thread_id, ref.nodeId, u.id)) continue;
+    const completion = mom.node(ref.nodeId);
+    const grounded = (toolResultsBefore.get(ref.runId, ref.at)?.n ?? 0) > 0;
+    const citations = completion ? parseJson<{ citations?: unknown[] }>(completion.data, {}).citations : undefined;
+    const disputed = kind === 'dispute' && !grounded && !(Array.isArray(citations) && citations.length > 0);
+    entry.key = add({
+      ...ref,
+      source: disputed ? 'disputed_claim' : 'correction',
+      sourceRef: String(u.id),
+      change: null,
+      why: disputed
+        ? 'The user disputed a claim the assistant made without a tool result or source to support it (likely a grounding lesson).'
+        : 'The user corrected the assistant right after this turn (likely an intent or grounding lesson).',
+      after: `The user replied: ${truncate(u.content, 600)}`,
+    });
+  }
+
   // Mined moments that already produced a lesson are not mined again.
   const candidates = [...picked.values()];
   const withLessons = store.momentsWithLessons(
     candidates.filter((m) => m.source !== 'insight_change').map((m) => m.nodeId),
   );
-  const fresh = candidates
-    .filter((m) => m.source === 'insight_change' || !withLessons.has(m.nodeId))
-    .sort((a, b) => b.nodeId - a.nodeId)
-    .slice(0, ctx.tuning.maxMomentsPerNight);
+  const fresh: Omit<Moment, 'prompt'>[] = [];
+  for (const m of candidates) {
+    if (m.source !== 'insight_change' && withLessons.has(m.nodeId)) settledKeys.add(m.key);
+    else fresh.push(m);
+  }
+  // Oldest first, so a backlog drains in order and the cursors keep moving; the rest waits.
+  fresh.sort((a, b) => a.at - b.at || a.nodeId - b.nodeId);
+  const tonight = fresh.slice(0, ctx.tuning.maxMomentsPerNight);
+  const deferred = fresh.length - tonight.length;
 
   const moments: Moment[] = [];
-  for (const m of fresh) {
+  for (const m of tonight) {
     if (signal?.aborted) throw signal.reason;
     try {
       const prompt = await ctx.agent.reconstructPrompt(m.runId, m.step);
       moments.push({ ...m, prompt });
     } catch (e) {
+      // The manifest is gone or unreadable: retrying another night would fail the same way.
+      settledKeys.add(m.key);
       ctx.log.warn('dream: moment cannot be reconstructed; skipped', { node: m.nodeId, err: errorMessage(e) });
     }
   }
+
   return {
     moments,
     changes,
-    cursors: { [CURSOR.toolError]: teMax, [CURSOR.approval]: apMax, [CURSOR.draftEdit]: deMax },
+    deferred,
+    settle(processed) {
+      const ok = (key: string | null) => key === null || settledKeys.has(key) || processed.has(key);
+      const changeIds = changeEntries.filter((c) => !c.pending && ok(c.key)).map((c) => c.id);
+      const cursors = {} as Record<CursorKey, number>;
+      for (const [k, ledger] of Object.entries(ledgers) as [CursorKey, SourceLedger][]) {
+        let cursor = ledger.start;
+        for (const e of ledger.entries) {
+          if (!ok(e.key)) {
+            // Rows sharing this position must be scanned again too (`pos > cursor`).
+            cursor = Math.min(cursor, e.pos - 1);
+            break;
+          }
+          cursor = Math.max(cursor, e.pos);
+        }
+        cursors[k] = Math.max(ledger.start, cursor);
+      }
+      return { changeIds, cursors };
+    },
   };
 }
 
@@ -289,7 +432,8 @@ export function renderMoment(m: Moment, tz: string): string {
 
 type RawLesson = DatagenLessonOutput['lessons'][number];
 
-async function askForLessons(ctx: DreamContext, batch: Moment[], signal?: AbortSignal): Promise<RawLesson[]> {
+/** The model's lessons for a batch, or null when its output did not match the schema. */
+async function askForLessons(ctx: DreamContext, batch: Moment[], signal?: AbortSignal): Promise<RawLesson[] | null> {
   const tz = ctx.settings.get('timezone') || 'UTC';
   const system = renderTemplate(ctx.prompts.datagen, {
     assistant_name: ctx.settings.get('assistant_name') || 'opentruffle',
@@ -317,7 +461,7 @@ async function askForLessons(ctx: DreamContext, batch: Moment[], signal?: AbortS
     ctx.log.warn('dream: datagen output did not match the schema; batch skipped', {
       issues: parsed.error.issues.slice(0, 3).map((i) => i.message),
     });
-    return [];
+    return null;
   }
   return parsed.data.lessons;
 }
@@ -330,11 +474,14 @@ async function findAppliesTo(
   moment: Moment,
   proposed: number[],
   until: number,
+  /** Set for train lessons: only moments on train days qualify (held-out days stay unseen). */
+  trainOnlyTz: string | null,
 ): Promise<number[]> {
   const out: number[] = [];
   const seen = new Set<number>([moment.nodeId]);
   const push = (ref: MomentRef | undefined) => {
     if (!ref || seen.has(ref.nodeId) || ref.at >= until || out.length >= DREAM.maxAppliesTo) return;
+    if (trainOnlyTz !== null && splitForDay(localDate(ref.at, trainOnlyTz)) !== 'train') return;
     seen.add(ref.nodeId);
     out.push(ref.nodeId);
   };
@@ -378,16 +525,34 @@ export async function generateLessons(
   let lintRejected = 0;
   const batchSize = Math.max(1, ctx.tuning.datagenBatch);
   const total = found.moments.length;
+  /** Moments the model saw in a batch that succeeded (or that failed too often to keep trying). */
+  const processed = new Set<string>();
+  const attempts = ctx.store.getState<Record<string, number>>(ATTEMPTS_KEY, {});
+  const failed = (batch: Moment[]) => {
+    for (const m of batch) {
+      const n = (attempts[m.key] ?? 0) + 1;
+      if (n >= MAX_DATAGEN_ATTEMPTS) {
+        processed.add(m.key);
+        delete attempts[m.key];
+        ctx.log.warn('dream: datagen kept failing on a moment; it is dropped', { node: m.nodeId, attempts: n });
+      } else attempts[m.key] = n;
+    }
+  };
   for (let i = 0; i < total; i += batchSize) {
     if (o.signal?.aborted) throw o.signal.reason;
     const batch = found.moments.slice(i, i + batchSize);
     progress(5 + Math.round((85 * i) / Math.max(1, total)), `Thinking through ${total} moments`);
-    let raw: RawLesson[];
+    let raw: RawLesson[] | null;
     try {
       raw = await askForLessons(ctx, batch, o.signal);
     } catch (e) {
       if (o.signal?.aborted) throw o.signal.reason;
       ctx.log.warn('dream: datagen request failed; batch skipped', { err: errorMessage(e) });
+      failed(batch);
+      continue;
+    }
+    if (raw === null) {
+      failed(batch);
       continue;
     }
     const used = new Set<number>();
@@ -402,7 +567,10 @@ export async function generateLessons(
         terms,
       );
       if (!lint.ok) lintRejected++;
-      const appliesTo = lint.ok ? await findAppliesTo(ctx, mom, text, moment, r.applies_to ?? [], until) : [];
+      const split = splitForDay(localDate(moment.at, tz));
+      const appliesTo = lint.ok
+        ? await findAppliesTo(ctx, mom, text, moment, r.applies_to ?? [], until, split === 'train' ? tz : null)
+        : [];
       const lesson = ctx.store.insertLesson({
         id: ctx.newId(),
         dream_id: dream.id,
@@ -414,7 +582,7 @@ export async function generateLessons(
         category: r.category,
         text: text.slice(0, 600),
         applies_to: appliesTo,
-        split: splitForDay(localDate(moment.at, tz)),
+        split,
         lint,
         source: moment.source,
         source_ref: moment.sourceRef,
@@ -422,16 +590,29 @@ export async function generateLessons(
       });
       lessons.push(lesson);
     }
+    for (const m of batch) {
+      processed.add(m.key);
+      delete attempts[m.key];
+    }
   }
 
-  // The changes and mined sources were consumed: they are not offered again next night.
-  const changeIds = found.changes.map((c) => c.id);
-  if (changeIds.length) ctx.memory.markDreamed(changeIds, dream.id);
-  for (const [k, v] of Object.entries(found.cursors)) if (v !== undefined) ctx.store.setState(k, v, ctx.clock.now());
+  // Consume only what was handled: moments over the cap or in a failed batch are offered again.
+  const settled = found.settle(processed);
+  if (settled.changeIds.length) ctx.memory.markDreamed(settled.changeIds, dream.id);
+  const at = ctx.clock.now();
+  for (const [k, v] of Object.entries(settled.cursors)) ctx.store.setState(k, v, at);
+  ctx.store.setState(ATTEMPTS_KEY, attempts, at);
+  const outstanding = found.moments.filter((m) => !processed.has(m.key)).length;
 
   if (lessons.length) recordInSystemThread(ctx, dream, lessons, total);
   progress(95, `${lessons.length - lintRejected} lessons written`);
-  return { lessons, moments: total, lintRejected, changesConsumed: changeIds.length };
+  return {
+    lessons,
+    moments: total,
+    lintRejected,
+    changesConsumed: settled.changeIds.length,
+    deferred: found.deferred + outstanding,
+  };
 }
 
 /** Leave a trace of the datagen pass in the System thread (−2): one action plus a lesson_ref per lesson. */

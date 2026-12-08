@@ -78,7 +78,11 @@ export interface DreamOptions {
   baseModel?: string;
   prompts?: Partial<Prompts>;
   tuning?: Partial<DreamTuning>;
-  /** The engine profile in use (default `config.profile`). */
+  /**
+   * The engine profile the engines run now. Default: the supervisor's live `profile()` when it has
+   * one (the inference SupervisorControl does; profiles change at runtime via PUT /system/profile),
+   * else `config.profile`.
+   */
   profile?: () => EngineProfile;
   /** Smoke-test runner (default: the trainer when it has `doctor`, else the trainer container). */
   doctorRunner?: DoctorRunner;
@@ -107,6 +111,25 @@ export interface DreamModule extends DreamApi {
   whenIdle(): Promise<void>;
 }
 
+/**
+ * Contract gap: `Supervisor` (shared/interfaces.ts) has no profile accessor, though the inference
+ * package's SupervisorControl does. Use it when present so a runtime profile switch is seen at
+ * night start; fall back to the static config.
+ */
+function liveProfile(deps: DreamModuleDeps): () => EngineProfile {
+  const sup = deps.supervisor as Partial<{ profile(): EngineProfile }>;
+  return () => {
+    if (typeof sup.profile === 'function') {
+      try {
+        return sup.profile();
+      } catch {
+        // fall through to the configured profile
+      }
+    }
+    return deps.config.profile;
+  };
+}
+
 function buildModule(deps: DreamModuleDeps): DreamModule {
   const log = deps.log.child({ pkg: 'dream' });
   const dataDir = deps.dataDir ?? deps.config.data_dir;
@@ -131,7 +154,7 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
     prompts: loadPrompts(deps.prompts),
     paths,
     tuning: { ...DEFAULT_TUNING, ...deps.tuning },
-    profile: deps.profile ?? (() => deps.config.profile),
+    profile: deps.profile ?? liveProfile(deps),
     baseModel: deps.baseModel ?? 'Qwen/Qwen4-35B-A3B',
   };
   const container =
@@ -164,9 +187,8 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
     registry: orchestrator.registry,
     toolProvider,
     routes: () => createDreamHttp({ ctx, orchestrator }),
-    async doctor(o = {}) {
-      if (orchestrator.busy()) throw new Error('a dream is running; try the smoke test later');
-      return runDoctor(ctx, orchestrator.registry, doctorRunner, o);
+    doctor(o = {}) {
+      return orchestrator.exclusive('the smoke test', () => runDoctor(ctx, orchestrator.registry, doctorRunner, o));
     },
     start: () => orchestrator.start(),
     stop: () => orchestrator.stop(),
@@ -174,9 +196,34 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
   };
 }
 
+/**
+ * One Dream module per database: the orchestrator holds the night in flight, so createDream, http
+ * and tools must share it (a second orchestrator could start a concurrent night).
+ */
+const modules = new WeakMap<object, { module: DreamModule; claimed: boolean }>();
+
+/** The module for these deps (built once per database). */
+function moduleFor(deps: DreamModuleDeps): DreamModule {
+  const hit = modules.get(deps.db);
+  if (hit) return hit.module;
+  const module = buildModule(deps);
+  modules.set(deps.db, { module, claimed: false });
+  return module;
+}
+
 /** Build the Dream module, register `dream.tick` and start the nightly loop. */
 export const createDream = ((deps: DreamModuleDeps): DreamModule => {
-  const m = buildModule(deps);
+  // Reuse a module http()/tools() built first; a second createDream on the same database (a
+  // restart) gets a fresh one.
+  const hit = modules.get(deps.db);
+  let m: DreamModule;
+  if (hit && !hit.claimed) {
+    hit.claimed = true;
+    m = hit.module;
+  } else {
+    m = buildModule(deps);
+    modules.set(deps.db, { module: m, claimed: true });
+  }
   if (deps.registerJobs !== false) {
     deps.jobs.register(JOB_TYPES.dreamTick, () => m.orchestrator.tick(), { concurrency: 1 });
   }
@@ -184,12 +231,12 @@ export const createDream = ((deps: DreamModuleDeps): DreamModule => {
   return m;
 }) satisfies CreateDream;
 
-/** Dream routes (§3.4). Pass the module built by createDream to share it. */
+/** Dream routes (§3.4); shares the module createDream built for the same database. */
 export function http(deps: DreamModuleDeps & { dream?: DreamModule }): Hono {
-  return (deps.dream ?? buildModule(deps)).routes();
+  return (deps.dream ?? moduleFor(deps)).routes();
 }
 
-/** Dream tools. Pass the module built by createDream to share it. */
+/** Dream tools; shares the module createDream built for the same database. */
 export function tools(deps: DreamModuleDeps & { dream?: DreamModule }): ToolProvider {
-  return (deps.dream ?? buildModule(deps)).toolProvider;
+  return (deps.dream ?? moduleFor(deps)).toolProvider;
 }

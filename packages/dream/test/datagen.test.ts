@@ -35,12 +35,13 @@ describe('moment discovery', () => {
     const c2 = addFeedbackChange(h, m2);
     h.memory.changes.push({ ...c2, id: 'chg-dreamed', dreamed_in: 'old' });
     const found = await discoverMoments(h.dream.ctx, T0);
+    // Oldest first: a backlog over the nightly cap drains in order.
     expect(found.moments.map((m) => [m.nodeId, m.source, m.sourceRef])).toEqual([
-      [m2.nodeId, 'insight_change', c2.id],
       [m1.nodeId, 'insight_change', c1.id],
+      [m2.nodeId, 'insight_change', c2.id],
     ]);
     expect(found.changes.map((c) => c.id)).toEqual([c1.id, c2.id]);
-    const first = found.moments[1];
+    const first = found.moments[0];
     expect(first?.why).toMatch(/A new insight about the user was written: "Prefers short plans/);
     expect(first?.after).toBe('Too long. Just give me three bullet points next time.');
     expect(first?.prompt.completion.content).toMatch(/^Sure! Here is a detailed plan/);
@@ -109,7 +110,7 @@ describe('moment discovery', () => {
     expect(bySource.draft_edit?.nodeId).toBe(m3.nodeId);
     expect(bySource.draft_edit?.sourceRef).toBe(String(edited));
     expect(bySource.draft_edit?.after).toMatch(/running late/);
-    expect(found.cursors).toEqual({
+    expect(found.settle(new Set(found.moments.map((x) => x.key))).cursors).toMatchObject({
       'cursor.tool_error_node': tr,
       'cursor.approval_decided_at': at + 12 * MIN,
       'cursor.draft_edit_node': edited,

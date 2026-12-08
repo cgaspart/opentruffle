@@ -29,11 +29,11 @@ import type { DreamContext, TrainerRunner } from './context.js';
 import { generateLessons } from './datagen.js';
 import { loadGenerationSuite, runGenerationEvals } from './evalgen.js';
 import { exportExtras, exportLessons, writeDataset } from './export.js';
-import { decide, expectedMetrics } from './gate.js';
+import { decide, expectedMetrics, MIN_JUDGE_ITEMS } from './gate.js';
 import { createIdleTracker, dreamWindow, type IdleTracker, localDate } from './idle.js';
 import { derivePalette } from './palette.js';
 import { type DreamRecord, type LessonRecord, publicDream } from './store.js';
-import { rejectedSummary, skippedSummary, writeSummary } from './summary.js';
+import { rejectedSummary, skippedSummary, unjudgeableSummary, writeSummary } from './summary.js';
 import { buildTrainerConfig, parseTrainerLine, readTrainerOutputs, writeTrainerConfig } from './trainer-client.js';
 import { errorMessage, HOUR, MINUTE } from './util.js';
 
@@ -49,8 +49,12 @@ import { errorMessage, HOUR, MINUTE } from './util.js';
  *   promoted | rejected: restart core with the final set, summary, push
  *   Wake (or shutdown) during the night → stop the trainer, restart core, aborted
  *
- * In insights-only mode (smoke test failed) or under the turbo/max profiles the night still
- * generates and lints lessons (gallery, review) but never trains.
+ * In insights-only mode (smoke test failed) the night still generates and lints lessons (gallery,
+ * review) but never trains. Under the turbo/max profiles (no llama.cpp core, no LoRA serving) Dream
+ * does not run at all (§4.7.1 "profile=standard", §0 O8).
+ *
+ * A night, the smoke test and adapter changes (rollback, reset) all restart the core engine; they
+ * are mutually exclusive (the second one gets a DreamConflictError).
  */
 
 export class WakeSignal extends Error {
@@ -75,8 +79,16 @@ export interface Orchestrator {
   noteActivity(source: ActivitySource, at?: number): void;
   status(): DreamStatus;
   mode(): { mode: DreamMode; reason: string | null };
-  /** True while a night is running (any phase). */
+  /** True while a night (any phase) or a maintenance operation (smoke test, adapter change) runs. */
   busy(): boolean;
+  /** Why the engines are busy (null when free). */
+  busyReason(): string | null;
+  /**
+   * Run a maintenance operation that restarts the core engine (smoke test, rollback, reset) with
+   * nights and other maintenance held off. Throws DreamConflictError, before running `fn`, when a
+   * night or another operation is in progress. The lock is taken synchronously.
+   */
+  exclusive<T>(what: string, fn: () => Promise<T>): Promise<T>;
   /** Resolves when no night is running (tests, shutdown). */
   whenIdle(): Promise<void>;
 }
@@ -94,6 +106,12 @@ interface Flight {
 }
 
 const WEIGHT_PROFILES = new Set(['standard', 'lean']);
+/** Training gets this long past its deadline before the orchestrator stops the trainer itself. */
+const TRAINER_GRACE_MS = 10 * MINUTE;
+
+export class TrainerTimeoutError extends Error {
+  override name = 'TrainerTimeoutError';
+}
 const RESTART_ESTIMATE_MS = 5 * MINUTE;
 const RESUME_KEY = (night: string) => `resume.${night}`;
 const PERSONAL_KEY = (dreamId: string) => `personalization.${dreamId}`;
@@ -103,8 +121,11 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
   const idle = createIdleTracker(ctx.clock);
   const registry = createAdapterRegistry(ctx);
   let flight: Flight | null = null;
+  let maintenance: string | null = null;
   let timerCancel: (() => void) | null = null;
   let stopped = false;
+  /** Last seen `state:since` of the core engine (a change means it (re)started). */
+  let coreSeen: string | null = null;
 
   // -------------------------------------------------------------------------
   // helpers
@@ -342,7 +363,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       if (o.resume) {
         candidate = trainRow.adapter_id ? (store.adapter(trainRow.adapter_id) ?? null) : null;
         if (!candidate) throw new Error('nothing to resume: the candidate adapter is gone');
-        trained = store.lessonsOfDream(trainRow.id).filter((l) => l.trained_in === trainRow.id);
+        trained = store.trainedLessons(trainRow.id);
         personalMetrics = store.getState<string[]>(PERSONAL_KEY(trainRow.id), []);
         const resumes = store.getState<number>(RESUME_KEY(trainRow.night), 0);
         store.setState(RESUME_KEY(trainRow.night), resumes + 1, now());
@@ -371,6 +392,33 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
           lessonRecords: lx.records.length,
           signal,
         });
+        // The gate promotes only on a personalization metric judged on enough held-out items:
+        // without them the night cannot promote, so the lessons wait for a night that can.
+        const judgeable = extras.personalizationMetrics.filter(
+          (k) => (extras.personalizationItems[k] ?? 0) >= MIN_JUDGE_ITEMS,
+        );
+        if (judgeable.length === 0) {
+          const have = Object.entries(extras.personalizationItems)
+            .map(([k, n]) => `${k} ${n}`)
+            .join(', ');
+          finish(trainRow, 'skipped', {
+            summary: unjudgeableSummary(lx.exported.length),
+            lessons_count: lx.exported.length,
+            scored_tokens: lx.scoredTokens,
+            error: `still gathering: no held-out personalization items to judge a candidate (need ${MIN_JUDGE_ITEMS}${have ? `; have ${have}` : ''})`,
+          });
+          return;
+        }
+        // The profile may have changed while the lessons were written.
+        const late = trainingMode();
+        if (late.mode !== 'weights') {
+          finish(trainRow, 'skipped', {
+            lessons_count: lx.exported.length,
+            scored_tokens: lx.scoredTokens,
+            error: late.reason,
+          });
+          return;
+        }
         const deadline = hardEnd - ctx.tuning.postTrainerReserveMs;
         if (deadline - now() < ctx.tuning.minTrainingMs) {
           finish(trainRow, 'skipped', {
@@ -420,12 +468,28 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       await ctx.supervisor.stop('ot-llm-core');
       await ctx.supervisor.stop('ot-llm-embed');
       let fatal: string | null = null;
-      const res = await trainer.run(configPath, signal, (raw) => {
-        const line = parseTrainerLine(raw);
-        if (!line) return;
-        relay(line);
-        if (line.type === 'error' && line.fatal) fatal = line.message;
-      });
+      // Watchdog: a trainer that hangs past its deadline (GPU hang, stuck conversion) is stopped,
+      // so the engines come back and later nights can run.
+      const watchdog = ctx.clock.setTimeout(
+        () => {
+          if (!signal.aborted) {
+            log.error('dream: the trainer is past its deadline; stopping it', { night: trainRow.night });
+            f.abort.abort(new TrainerTimeoutError('the trainer did not finish by its deadline and was stopped'));
+          }
+        },
+        Math.max(0, deadline + TRAINER_GRACE_MS - now()),
+      );
+      let res: { code: number };
+      try {
+        res = await trainer.run(configPath, signal, (raw) => {
+          const line = parseTrainerLine(raw);
+          if (!line) return;
+          relay(line);
+          if (line.type === 'error' && line.fatal) fatal = line.message;
+        });
+      } finally {
+        watchdog();
+      }
       if (signal.aborted) throw signal.reason;
       if (res.code !== 0) {
         throw new Error(`the trainer failed (exit ${res.code})${fatal ? `: ${fatal}` : ''}`);
@@ -622,10 +686,29 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
   // public
   // -------------------------------------------------------------------------
 
+  /** Re-apply the registry's adapter scales when the core engine (re)started outside Dream. */
+  async function watchCore(): Promise<void> {
+    let key: string;
+    try {
+      const core = (await ctx.supervisor.status()).find((x) => x.unit === 'ot-llm-core');
+      key = core ? `${core.state}:${core.since ?? ''}` : 'absent';
+    } catch {
+      return;
+    }
+    const changed = coreSeen !== null && key !== coreSeen && key.startsWith('active:');
+    coreSeen = key;
+    if (!changed || flight || maintenance) return;
+    log.info('dream: the core engine restarted; checking its adapters');
+    await registry.reconcile().catch((e: unknown) => log.warn('dream: reconcile failed', { err: errorMessage(e) }));
+  }
+
   async function tick(): Promise<void> {
-    if (flight || stopped) return;
+    if (flight || maintenance || stopped) return;
+    await watchCore();
+    if (flight || maintenance || stopped) return;
     const s = ctx.settings.get('dream');
     if (!s.enabled) return;
+    if (mode().mode === 'disabled_profile') return;
     const at = now();
     const win = dreamWindow(at, s.window, tz());
     if (!win.current || !idle.isIdle(at)) return;
@@ -672,6 +755,22 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     };
   }
 
+  function exclusive<T>(what: string, fn: () => Promise<T>): Promise<T> {
+    if (flight) return Promise.reject(new DreamConflictError(`a dream is running; ${what} has to wait`));
+    if (maintenance) return Promise.reject(new DreamConflictError(`the engines are busy (${maintenance})`));
+    maintenance = what;
+    let p: Promise<T>;
+    try {
+      p = fn();
+    } catch (e) {
+      maintenance = null;
+      return Promise.reject(e);
+    }
+    return p.finally(() => {
+      maintenance = null;
+    });
+  }
+
   return {
     idle,
     registry,
@@ -694,6 +793,9 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     tick,
     async runNow() {
       if (flight) throw new DreamConflictError('a dream is already running');
+      if (maintenance) throw new DreamConflictError(`the engines are busy (${maintenance}); try again later`);
+      const tm = trainingMode();
+      if (tm.mode === 'disabled_profile') throw new DreamConflictError(tm.reason ?? 'Dream needs the standard profile');
       const win = dreamWindow(now(), ctx.settings.get('dream').window, tz());
       const night = win.current?.night ?? localDate(now(), tz());
       const existing = store.dreamByNight(night);
@@ -711,16 +813,20 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       f.abort.abort(new WakeSignal('wake'));
       await f.done;
     },
-    async activate(adapterId) {
-      if (flight) throw new DreamConflictError('cannot change adapters while a dream is running');
-      await registry.activate(adapterId);
+    activate(adapterId) {
+      if (flight) return Promise.reject(new DreamConflictError('cannot change adapters while a dream is running'));
+      return exclusive(adapterId === null ? 'resetting the adapters' : 'rolling back', () =>
+        registry.activate(adapterId),
+      );
     },
+    exclusive,
     noteActivity(source, at) {
       idle.note(source, at);
     },
     status: statusNow,
     mode,
-    busy: () => flight !== null,
+    busy: () => flight !== null || maintenance !== null,
+    busyReason: () => (flight ? 'a dream is running' : maintenance),
     async whenIdle() {
       while (flight) await flight.done;
     },

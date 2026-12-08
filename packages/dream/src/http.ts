@@ -86,7 +86,8 @@ export function createDreamHttp(d: { ctx: DreamContext; orchestrator: Orchestrat
   }
 
   app.post(routes['POST /adapters/reset'].path, async (c) => {
-    if (orchestrator.busy()) return fail(409, 'conflict', 'cannot change adapters while a dream is running');
+    const busy = orchestrator.busyReason();
+    if (busy) return fail(409, 'conflict', `cannot change adapters now: ${busy}`);
     background('reset to the base model', orchestrator.activate(null));
     return c.json(orchestrator.status(), 202);
   });
@@ -98,7 +99,8 @@ export function createDreamHttp(d: { ctx: DreamContext; orchestrator: Orchestrat
     if (a.promoted_at === null || a.status === 'rejected' || a.status === 'candidate') {
       return fail(409, 'conflict', 'this adapter was never promoted and cannot be activated');
     }
-    if (orchestrator.busy()) return fail(409, 'conflict', 'cannot change adapters while a dream is running');
+    const busy = orchestrator.busyReason();
+    if (busy) return fail(409, 'conflict', `cannot change adapters now: ${busy}`);
     background('rollback', orchestrator.activate(id));
     return c.json(orchestrator.status(), 202);
   });

@@ -524,6 +524,47 @@ describe('trainer client', () => {
     expect(calls.find((c) => c[1] === 'stop')).toEqual(['podman', 'stop', '-t', '30', 'ot-dream-trainer-n']);
   });
 
+  it('never starts the container when the abort lands during the stale-container removal', async () => {
+    const { log } = createMemoryLogger('warn');
+    const ac = new AbortController();
+    const { calls, spawn } = fakeSpawn((args, child) => {
+      if (args[0] === 'rm') ac.abort();
+      if (args[0] === 'run') return; // would run until stopped
+      child.exit(0);
+    });
+    const t = createContainerTrainer({ image: 'img', paths, log, spawn });
+    const res = await t.run('/data/dream/n/config.json', ac.signal, () => {});
+    expect(res.code).toBe(143);
+    expect(calls.map((c) => c[1])).toEqual(['rm']);
+  });
+
+  it('stops a container whose abort arrived before the listener was attached', async () => {
+    const { log } = createMemoryLogger('warn');
+    const ac = new AbortController();
+    let runChild: FakeChild | null = null;
+    const { calls, spawn } = fakeSpawn((args, child) => {
+      if (args[0] === 'run') runChild = child;
+      else if (args[0] === 'stop') {
+        child.exit(0);
+        runChild?.exit(143);
+      } else child.exit(0);
+    });
+    // Abort synchronously inside spawn('run'): after the post-rm check, before addEventListener.
+    const t = createContainerTrainer({
+      image: 'img',
+      paths,
+      log,
+      spawn: (cmd, args) => {
+        const c = spawn(cmd, args);
+        if (args[0] === 'run') ac.abort();
+        return c;
+      },
+    });
+    const res = await t.run('/data/dream/n/config.json', ac.signal, () => {});
+    expect(res.code).toBe(143);
+    expect(calls.map((c) => c[1])).toEqual(['rm', 'run', 'stop']);
+  });
+
   it('reports a spawn failure as a fatal line', async () => {
     const { log } = createMemoryLogger('warn');
     const t = createContainerTrainer({
