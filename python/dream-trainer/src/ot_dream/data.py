@@ -195,12 +195,22 @@ def render_scored_turn(
     return full, start, end
 
 
-def _truncate_left(ids: list[int], span_start: int, max_len: int) -> tuple[list[int], int]:
+def _truncate_left(
+    ids: list[int], span_start: int, max_len: int, keep_span_head: bool = False
+) -> tuple[list[int], int]:
+    """Left-truncate the context so ``ids`` fits ``max_len``; the scored span is always kept whole.
+
+    A span that does not fit by itself raises :class:`RenderError` (§4.7.4 step 9: "completion always
+    included"; a cut completion would lose its end-of-turn token and the edge mask would then hide real
+    content). Evals may pass ``keep_span_head=True`` to score the head of an over-long target instead.
+    """
     if len(ids) <= max_len:
         return ids, span_start
     span = len(ids) - span_start
     if span >= max_len:
-        # The scored span alone overflows: keep one context token and the head of the span.
+        if not keep_span_head:
+            raise RenderError(f"the scored span has {span} tokens and does not fit max_seq_len={max_len}")
+        # Keep one context token and the head of the span.
         begin = max(span_start - 1, 0)
         kept = ids[begin : begin + max_len]
         return kept, span_start - begin
@@ -208,7 +218,9 @@ def _truncate_left(ids: list[int], span_start: int, max_len: int) -> tuple[list[
     return ids[cut:], span_start - cut
 
 
-def tokenize_span(tokenizer: Any, text: str, char_start: int, char_end: int, max_len: int) -> TokenSeq:
+def tokenize_span(
+    tokenizer: Any, text: str, char_start: int, char_end: int, max_len: int, keep_span_head: bool = False
+) -> TokenSeq:
     """Tokenise ``text`` and return the tokens up to the end of ``[char_start, char_end)``."""
     if not getattr(tokenizer, "is_fast", False):
         raise RenderError("a fast tokenizer (offset mapping) is required")
@@ -228,7 +240,7 @@ def tokenize_span(tokenizer: Any, text: str, char_start: int, char_end: int, max
     span_start = max(first, 1)  # the first token of a sequence has no prediction
     if span_start > last:
         raise RenderError("scored span has no predictable tokens")
-    kept, start = _truncate_left(ids, span_start, max_len)
+    kept, start = _truncate_left(ids, span_start, max_len, keep_span_head)
     return TokenSeq(tuple(kept), start)
 
 
@@ -240,9 +252,10 @@ def encode_turn(
     kwargs: dict[str, Any],
     max_len: int,
     content_only: bool = False,
+    keep_span_head: bool = False,
 ) -> TokenSeq:
     text, start, end = render_scored_turn(tokenizer, prompt, turn, tools, kwargs, content_only=content_only)
-    return tokenize_span(tokenizer, text, start, end, max_len)
+    return tokenize_span(tokenizer, text, start, end, max_len, keep_span_head)
 
 
 def encode_text(tokenizer: Any, text: str, max_len: int) -> TokenSeq:
@@ -253,11 +266,13 @@ def encode_text(tokenizer: Any, text: str, max_len: int) -> TokenSeq:
     return TokenSeq(tuple(ids), 1)
 
 
-def encode_text_completion(tokenizer: Any, prompt: str, target: str, max_len: int) -> TokenSeq:
+def encode_text_completion(
+    tokenizer: Any, prompt: str, target: str, max_len: int, keep_span_head: bool = False
+) -> TokenSeq:
     """Raw ``prompt + target`` (no chat template), with ``target`` scored."""
     if not target:
         raise RenderError("empty target")
-    return tokenize_span(tokenizer, prompt + target, len(prompt), len(prompt) + len(target), max_len)
+    return tokenize_span(tokenizer, prompt + target, len(prompt), len(prompt) + len(target), max_len, keep_span_head)
 
 
 # ---------------------------------------------------------------------------
@@ -291,8 +306,15 @@ class PersonalizationExample:
 
 @dataclass
 class PreparedData:
+    """Tokenised training and eval material.
+
+    Held-out lesson records (``split='heldout'``) are not tokenised: the trainer never distils on them,
+    and the held-out signal the gate uses comes from the personalization records the orchestrator
+    exports for the held-out lessons (§4.7.2 step 7, §4.7.5). They are only counted.
+    """
+
     train_lessons: list[LessonExample] = field(default_factory=list)
-    heldout_lessons: list[LessonExample] = field(default_factory=list)
+    heldout_lesson_records: int = 0
     anchors: list[AnchorExample] = field(default_factory=list)
     heldout_chat: list[AnchorExample] = field(default_factory=list)
     personalization: list[PersonalizationExample] = field(default_factory=list)
@@ -302,6 +324,11 @@ class PreparedData:
     def scored_tokens(self) -> int:
         """Completion tokens of the training lessons (before the edge mask)."""
         return sum(ex.student.span_len for ex in self.train_lessons)
+
+    @property
+    def max_train_tokens(self) -> int:
+        """Longest training sequence (student or teacher side), in tokens."""
+        return max((max(len(ex.student.input_ids), len(ex.teacher.input_ids)) for ex in self.train_lessons), default=0)
 
 
 def is_heldout_anchor(record_id: str) -> bool:
@@ -374,8 +401,10 @@ def prepare(
     for rec in records:
         try:
             if isinstance(rec, LessonRecord):
-                ex = _encode_lesson(rec, tokenizer, max_len, edge_mask)
-                (out.train_lessons if rec.split == "train" else out.heldout_lessons).append(ex)
+                if rec.split != "train":
+                    out.heldout_lesson_records += 1
+                    continue
+                out.train_lessons.append(_encode_lesson(rec, tokenizer, max_len, edge_mask))
             elif isinstance(rec, AnchorRecord):
                 an = _encode_anchor(rec, tokenizer, max_len, edge_mask)
                 if rec.source == "user_unchanged" and is_heldout_anchor(rec.id):

@@ -2,8 +2,9 @@
 
 Unit tests drive :func:`convert_adapter` through injected runners and the fake converter in
 ``tests/fixtures/fake_llama_cpp``. Tests marked ``llamacpp`` run llama.cpp's real
-``convert_lora_to_gguf.py`` from the checkout in ``OT_LLAMA_CPP_DIR`` (tag b12969, the one the
-trainer image pins) and are skipped when it is not set.
+``convert_lora_to_gguf.py`` at tag b12969 (the one the trainer image pins): from ``OT_LLAMA_CPP_DIR``
+when set, otherwise from a sparse checkout the ``real_llama_cpp`` fixture fetches into the user
+cache (see ``conftest.py``). In CI a missing converter fails the run instead of skipping.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +31,10 @@ from ot_dream.export_gguf import (
     find_converter,
     inspect_gguf,
     llama_cpp_dir,
+    subprocess_runner,
 )
 from ot_dream.targets import resolve_for_model
+from ot_dream.teacher import Interrupted
 
 PATCH = Path(__file__).resolve().parents[1] / "patches" / "0001-lora-merged-shared-input.patch"
 R, ALPHA = 4, 8
@@ -126,7 +131,7 @@ def test_converter_failure_surfaces_its_stderr(adapter: Path, tiny_base: Path, t
     assert not (tmp_path / "a.gguf").exists()
 
 
-def _ok(argv: Any, env: Any, timeout: float) -> subprocess.CompletedProcess[str]:
+def _ok(argv: Any, env: Any, timeout: float, should_stop: Any) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(list(argv), 0, "", "")
 
 
@@ -136,11 +141,59 @@ def test_success_without_output_is_an_error(adapter: Path, tiny_base: Path, tmp_
 
 
 def test_timeout_is_an_export_error(adapter: Path, tiny_base: Path, tmp_path: Path) -> None:
-    def slow(argv: Any, env: Any, timeout: float) -> subprocess.CompletedProcess[str]:
+    def slow(argv: Any, env: Any, timeout: float, should_stop: Any) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(list(argv), timeout)
 
     with pytest.raises(ExportError, match="timed out after 5s"):
         convert_adapter(adapter, tiny_base, tmp_path / "a.gguf", llama_cpp=FAKE_LLAMA_CPP, runner=slow, timeout=5)
+
+
+def test_subprocess_runner_captures_chatty_output(tmp_path: Path) -> None:
+    # Far more than a pipe buffer on both streams: temp files, so the child can never block.
+    code = "import sys; sys.stdout.write('o' * 300000); sys.stderr.write('e' * 300000); sys.exit(2)"
+    res = subprocess_runner([sys.executable, "-c", code], dict(os.environ), 60)
+    assert res.returncode == 2 and len(res.stdout) == 300000 and len(res.stderr) == 300000
+
+
+def test_subprocess_runner_kills_the_child_on_stop(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    code = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    started = time.monotonic()
+
+    def stop() -> bool:
+        return pid_file.exists()
+
+    stop.reason = "SIGTERM received"  # type: ignore[attr-defined]
+    with pytest.raises(Interrupted) as info:
+        subprocess_runner([sys.executable, "-c", code], dict(os.environ), 60, stop)
+    assert time.monotonic() - started < 20
+    assert info.value.reason == "SIGTERM received during the GGUF conversion"
+    pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)  # reaped, not left running
+
+
+def test_subprocess_runner_times_out() -> None:
+    with pytest.raises(subprocess.TimeoutExpired):
+        subprocess_runner([sys.executable, "-c", "import time; time.sleep(60)"], dict(os.environ), 0.6)
+
+
+def test_stop_during_conversion_leaves_no_partial_output(adapter: Path, tiny_base: Path, tmp_path: Path) -> None:
+    def interrupted(argv: Any, env: Any, timeout: float, should_stop: Any) -> subprocess.CompletedProcess[str]:
+        assert should_stop()
+        Path(argv[argv.index("--outfile") + 1]).write_bytes(b"partial")
+        raise Interrupted("SIGTERM received during the GGUF conversion")
+
+    with pytest.raises(Interrupted):
+        convert_adapter(
+            adapter,
+            tiny_base,
+            tmp_path / "a.gguf",
+            llama_cpp=FAKE_LLAMA_CPP,
+            runner=interrupted,
+            should_stop=lambda: True,
+        )
+    assert not (tmp_path / "a.gguf").exists() and not (tmp_path / "a.gguf.tmp").exists()
 
 
 def test_missing_base_config_is_reported(adapter: Path, tmp_path: Path) -> None:
@@ -165,7 +218,7 @@ def _write_gguf(path: Path, tensors: dict[str, np.ndarray], *, alpha: float | No
 
 
 def _runner_writing(tensors: dict[str, np.ndarray], **kw: Any) -> Any:
-    def run(argv: Any, env: Any, timeout: float) -> subprocess.CompletedProcess[str]:
+    def run(argv: Any, env: Any, timeout: float, should_stop: Any) -> subprocess.CompletedProcess[str]:
         _write_gguf(Path(argv[argv.index("--outfile") + 1]), tensors, **kw)
         return subprocess.CompletedProcess(list(argv), 0, "", "")
 
@@ -218,13 +271,6 @@ def test_verify_can_be_skipped(adapter: Path, tiny_base: Path, tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
-def _real_llama_cpp() -> Path:
-    root = os.environ.get("OT_LLAMA_CPP_DIR")
-    if not root or not (Path(root) / "convert_lora_to_gguf.py").is_file():
-        pytest.skip("set OT_LLAMA_CPP_DIR to a llama.cpp b12969 checkout to run the real converter")
-    return Path(root)
-
-
 def _patched_copy(root: Path, dest: Path) -> Path:
     """Converter sources from ``root`` with the trainer's patch applied (or already present)."""
     dest.mkdir(parents=True, exist_ok=True)
@@ -234,12 +280,16 @@ def _patched_copy(root: Path, dest: Path) -> Path:
     for name in ("conversion", "gguf-py"):
         if (root / name).is_dir():
             shutil.copytree(root / name, dest / name, ignore=shutil.ignore_patterns("__pycache__"))
+    patched = dest / "convert_lora_to_gguf.py"  # carries the patch marker
+    if "opentruffle patch" in patched.read_text():  # a checkout from the trainer image is already patched
+        return dest
     patch = shutil.which("patch")
     if patch is None:
+        if os.environ.get("CI"):
+            pytest.fail("the patch tool is not installed")
         pytest.skip("the patch tool is not installed")
-    converter = (dest / "convert_lora_to_gguf.py").read_text()
-    if "opentruffle patch" not in converter:  # a checkout from the trainer image is already patched
-        subprocess.run([patch, "-p1", "--forward", "-i", str(PATCH)], cwd=dest, check=True, capture_output=True)
+    subprocess.run([patch, "-p1", "--forward", "--batch", "-i", str(PATCH)], cwd=dest, check=True, capture_output=True)
+    assert "opentruffle patch" in patched.read_text()
     return dest
 
 
@@ -263,10 +313,10 @@ def _gguf_delta(t: dict[str, np.ndarray], name: str, alpha: float) -> np.ndarray
 
 
 @pytest.mark.llamacpp
-def test_real_converter_on_qwen35moe(adapter: Path, tiny_base: Path, tmp_path: Path) -> None:
+def test_real_converter_on_qwen35moe(adapter: Path, tiny_base: Path, tmp_path: Path, real_llama_cpp: Path) -> None:
     from safetensors.torch import load_file
 
-    root = _real_llama_cpp()
+    root = real_llama_cpp
     res = convert_adapter(adapter, tiny_base, tmp_path / "a.gguf", expected_alpha=ALPHA, llama_cpp=root, outtype="f32")
     assert res.summary is not None
     assert res.summary.architecture == "qwen35moe"
@@ -283,12 +333,11 @@ def test_real_converter_on_qwen35moe(adapter: Path, tiny_base: Path, tmp_path: P
 
 
 @pytest.mark.llamacpp
-def test_patched_converter_merges_lora_of_shared_input_projections(tmp_path: Path) -> None:
+def test_patched_converter_merges_lora_of_shared_input_projections(tmp_path: Path, real_llama_cpp: Path) -> None:
     """Qwen3.5 dense / Qwen4 GGUFs fuse in_proj_qkv+in_proj_z and in_proj_b+in_proj_a; the adapter must too."""
     from safetensors.torch import load_file
 
-    root = _real_llama_cpp()
-    conv = _patched_copy(root, tmp_path / "llama.cpp")
+    conv = _patched_copy(real_llama_cpp, tmp_path / "llama.cpp")
     base = tmp_path / "dense"
     # Equal key/value head counts keep the converter's V-head reordering an identity.
     heads = {"linear_num_value_heads": TINY_CONFIG["linear_num_key_heads"]}

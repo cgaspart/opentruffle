@@ -36,7 +36,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .config import ChatMessage, EvalKind, EvalResult, Measure, ToolSpec
+from .config import AnchorRecord, ChatMessage, EvalKind, EvalResult, Measure, ToolSpec
 from .data import (
     AnchorExample,
     RenderError,
@@ -60,6 +60,29 @@ GENERATION_DELTA = 2.0
 #: Metrics whose items come from the night's dataset when it has them (§4.7.5 #12).
 DATASET_CHAT_METRIC = "multiturn_chat_ppl"
 
+#: The 15 likelihood metrics of §4.7.5 (``EVAL_METRICS.likelihood`` in ``packages/shared/src/dream.ts``).
+LIKELIHOOD_METRICS = (
+    "fineweb_edu_ppl",
+    "wikitext_ppl",
+    "mmlu_pro",
+    "arc_challenge",
+    "hellaswag",
+    "gsm8k_gold_ll",
+    "math500_gold_ll",
+    "mbpp_ppl",
+    "humaneval_ppl",
+    "hermes_fc_traj_ppl",
+    "bfcl_traj_ppl",
+    "multiturn_chat_ppl",
+    "flores_ppl",
+    "needle_16k_ll",
+    "refusal_pref_ll",
+)
+
+#: Below this many paired items the bootstrap SE means nothing: the metric is reported but neither
+#: ``improved`` nor ``regressed`` (one noisy item must not satisfy "beyond 2·SE").
+MIN_JUDGE_ITEMS = 5
+
 Task = Literal["text", "completion", "chat", "mc", "pair"]
 
 
@@ -81,12 +104,23 @@ class PackMetric(BaseModel):
     sha256: str | None = None
 
 
+class PackAnchors(BaseModel):
+    """Bundled anchor-replay data (§4.7.4 step 8): ``AnchorRecord`` lines with ``source='bundled'``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    file: str
+    sha256: str | None = None
+    count: int | None = None
+
+
 class PackManifest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     schema_version: Literal[1]
     seed: int
     metrics: dict[str, PackMetric]
+    anchors: PackAnchors | None = None
 
 
 class TextItem(BaseModel):
@@ -175,6 +209,33 @@ def load_items(pack_dir: str | Path, metric: str, spec: PackMetric) -> list[Base
     if not items:
         raise PackError(f"{metric}: {path} has no items")
     return items
+
+
+def load_pack_anchors(pack_dir: str | Path) -> list[AnchorRecord]:
+    """The pack's bundled generic chat and tool-trajectory anchors (``AnchorRecord``, ``source='bundled'``)."""
+    manifest = load_manifest(pack_dir)
+    if manifest.anchors is None:
+        raise PackError(f"{Path(pack_dir) / 'manifest.json'}: the eval pack has no bundled anchors")
+    path = Path(pack_dir) / manifest.anchors.file
+    if not path.exists():
+        raise PackError(f"anchors: {path} is missing from the eval pack")
+    if manifest.anchors.sha256 and _sha256(path) != manifest.anchors.sha256:
+        raise PackError(f"anchors: {path} does not match its sha256 in the pack manifest")
+    records: list[AnchorRecord] = []
+    with path.open("r", encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, start=1):
+            if not raw.strip():
+                continue
+            try:
+                rec = AnchorRecord.model_validate_json(raw)
+            except ValidationError as e:
+                raise PackError(f"{path}:{lineno}: invalid anchor record: {e}") from e
+            if rec.source != "bundled":
+                raise PackError(f"{path}:{lineno}: pack anchors must have source='bundled'")
+            records.append(rec)
+    if not records:
+        raise PackError(f"anchors: {path} has no records")
+    return records
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +349,12 @@ def build_result(
     c = aggregate(task.measure, *cand)
     b = aggregate(task.measure, *best)
     se = paired_bootstrap_se(task.measure, cand, best, resamples, rng)
-    regressed, improved = judge(task.measure, task.higher_is_better, c, b, se)
+    n = int(cand[0].shape[0])
+    if n < MIN_JUDGE_ITEMS:
+        # Too few paired items for "beyond 2·SE" to mean anything: report, never promote or reject on it.
+        regressed, improved = False, False
+    else:
+        regressed, improved = judge(task.measure, task.higher_is_better, c, b, se)
     return EvalResult(
         metric=task.metric,
         kind=task.kind,
@@ -300,15 +366,27 @@ def build_result(
         se=se,
         regressed=regressed,
         improved=improved,
-        n=len(task.units),
+        n=n,
     )
+
+
+def result_is_finite(r: EvalResult) -> bool:
+    return all(math.isfinite(v) for v in (r.candidate, r.best, r.delta, r.se))
 
 
 def _chat_unit(tokenizer: Any, item: ChatItem, max_len: int) -> Unit:
     msgs = messages_to_template(item.messages)
     if not msgs or msgs[-1]["role"] != "assistant":
         raise RenderError("chat item must end with an assistant turn")
-    seq = encode_turn(tokenizer, msgs[:-1], msgs[-1], tools_to_template(item.tools), item.chat_template_kwargs, max_len)
+    seq = encode_turn(
+        tokenizer,
+        msgs[:-1],
+        msgs[-1],
+        tools_to_template(item.tools),
+        item.chat_template_kwargs,
+        max_len,
+        keep_span_head=True,
+    )
     return Unit(item.id, (seq,))
 
 
@@ -324,6 +402,7 @@ def _pair_unit(tokenizer: Any, item: PairItem, max_len: int) -> Unit:
             item.chat_template_kwargs,
             max_len,
             content_only=True,
+            keep_span_head=True,
         )
         for text in (item.chosen, item.rejected)
     )
@@ -340,7 +419,7 @@ def build_unit(tokenizer: Any, task: Task, item: BaseModel, max_len: int) -> Uni
         return Unit(item.id, (encode_text(tokenizer, item.text, max_len),))
     if task == "completion":
         assert isinstance(item, CompletionItem)
-        return Unit(item.id, (encode_text_completion(tokenizer, item.prompt, item.target, max_len),))
+        return Unit(item.id, (encode_text_completion(tokenizer, item.prompt, item.target, max_len, True),))
     if task == "chat":
         assert isinstance(item, ChatItem)
         return _chat_unit(tokenizer, item, max_len)
@@ -348,7 +427,7 @@ def build_unit(tokenizer: Any, task: Task, item: BaseModel, max_len: int) -> Uni
         assert isinstance(item, McItem)
         if item.answer >= len(item.choices):
             raise RenderError("answer index out of range")
-        seqs = tuple(encode_text_completion(tokenizer, item.prompt, c, max_len) for c in item.choices)
+        seqs = tuple(encode_text_completion(tokenizer, item.prompt, c, max_len, True) for c in item.choices)
         return Unit(item.id, seqs, answer=item.answer)
     assert isinstance(item, PairItem)
     return _pair_unit(tokenizer, item, max_len)
@@ -364,27 +443,39 @@ def build_pack_tasks(
 ) -> list[EvalTask]:
     """Tokenise the pack (and the dataset's held-out chat turns) into eval tasks.
 
-    Metrics requested in ``metrics`` but absent from the pack are reported through ``on_error``
-    and skipped, so the gate sees them missing instead of the run failing.
+    The pack fails closed: a missing or unreadable manifest, a metric file that is missing, corrupt
+    (sha256) or invalid, and - when ``metrics`` is None, the production default - any of the 15
+    likelihood metrics of §4.7.5 missing from the pack raise :class:`PackError`; the run must not
+    produce a candidate the gate cannot check for regressions. Metrics named explicitly in
+    ``metrics`` but absent from the pack, and metrics with no scorable item, are reported through
+    ``on_error`` and skipped (the gate sees them missing).
+
+    ``multiturn_chat_ppl`` is scored on the user's held-out turns when the dataset has at least
+    :data:`MIN_JUDGE_ITEMS` of them, otherwise on the pack's fallback items.
     """
     manifest = load_manifest(pack_dir)
-    wanted = list(metrics) if metrics else list(manifest.metrics)
+    explicit = metrics is not None
+    wanted = list(metrics) if metrics is not None else list(dict.fromkeys([*LIKELIHOOD_METRICS, *manifest.metrics]))
+    use_dataset_chat = len(dataset_chat) >= MIN_JUDGE_ITEMS
+    if dataset_chat and not use_dataset_chat:
+        log.info(
+            "%s: %d held-out user turns are too few; using the pack's items", DATASET_CHAT_METRIC, len(dataset_chat)
+        )
+    absent = [n for n in wanted if n not in manifest.metrics and not (n == DATASET_CHAT_METRIC and use_dataset_chat)]
+    if absent and not explicit:
+        raise PackError(f"{Path(pack_dir) / 'manifest.json'}: the eval pack lacks {', '.join(absent)}")
     tasks: list[EvalTask] = []
     for name in wanted:
-        spec = manifest.metrics.get(name)
-        if name == DATASET_CHAT_METRIC and dataset_chat:
+        if name == DATASET_CHAT_METRIC and use_dataset_chat:
             task = EvalTask(name, "likelihood", "chat", "ppl", False)
             task.units = [Unit(a.id, (a.seq,)) for a in dataset_chat]
             tasks.append(task)
             continue
+        spec = manifest.metrics.get(name)
         if spec is None:
             on_error(f"eval metric {name} is not in the eval pack; skipped")
             continue
-        try:
-            items = load_items(pack_dir, name, spec)
-        except PackError as e:
-            on_error(f"{e}; skipped")
-            continue
+        items = load_items(pack_dir, name, spec)
         task = EvalTask(name, spec.kind, spec.task, spec.measure, spec.higher_is_better, normalize=spec.normalize)
         limit = spec.max_tokens or max_len
         for item in items:

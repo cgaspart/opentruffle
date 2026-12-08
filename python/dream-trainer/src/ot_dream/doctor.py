@@ -1,9 +1,19 @@
 """``ot dream doctor``: the install / post-update smoke test (spec §4.7.3 "Smoke test").
 
-Loads the model, resolves and asserts the LoRA targets, runs 5 training steps on synthetic data
-through the real nightly pipeline, saves, converts to GGUF and, when a llama-server binary and the
-base GGUF are given, loads the adapter in llama-server and sends a chat. Any failure makes the
-orchestrator set ``dream.mode='insights_only'``; the report says which check failed and why.
+Loads the model (an unsupported architecture fails here with an explanation), resolves and asserts
+the LoRA targets, runs 5 training steps on synthetic data through the real nightly pipeline at the
+night's sequence length (8192 tokens by default, so an out-of-memory shows up at install time and not
+at 3 am), saves, converts to GGUF and, when a llama-server binary and the base GGUF are given, loads the
+adapter in llama-server and sends a chat.
+
+The trainer image ships no llama-server, so the serve check is often not run here. It is then
+reported with ``status: "skipped"`` and ``served: false`` in ``doctor.json`` (never as a pass), with a
+non-fatal ``error`` line, and the orchestrator must run the serve check itself against the engine
+container with the produced ``adapter.gguf`` before enabling weights mode. ``--require-serve`` turns a
+skipped serve check into a failure.
+
+Any failure makes the orchestrator set ``dream.mode='insights_only'``; the report says which check
+failed and why.
 
 Output: the usual JSONL lines on stdout (ending in ``done`` or a fatal ``error``) and
 ``<work>/doctor.json``.
@@ -21,10 +31,11 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from .config import TrainerConfig
+from .config import OptimSettings, TrainerConfig
 from .export_gguf import Runner, subprocess_runner
+from .memory_guard import peak_mem_gb
 from .pipeline import RunOptions, run
 from .protocol import Emitter
 from .targets import TargetError, assert_coverage, resolve_targets
@@ -35,6 +46,11 @@ log = logging.getLogger("ot_dream.doctor")
 SMOKE_STEPS = 5
 SERVER_READY_TIMEOUT_S = 600.0
 CHAT_TIMEOUT_S = 120.0
+#: The night's training sequence length (``optim.max_seq_len`` default).
+DEFAULT_MAX_SEQ_LEN = OptimSettings().max_seq_len
+#: Characters of filler context per token of ``max_seq_len``: comfortably more than any tokenizer
+#: needs, so left truncation always cuts the synthetic sequences to exactly ``max_seq_len``.
+FILLER_CHARS_PER_TOKEN = 8
 
 _TOPICS = [
     ("the weekly team sync", "Tuesday at 10:00", "Keep meeting confirmations to one short sentence."),
@@ -47,9 +63,33 @@ _TOPICS = [
     ("the car service", "Monday at 09:00", "Include the address the first time a place is mentioned."),
 ]
 
+_FILLER = (
+    "Earlier today the user reviewed their calendar, moved two meetings, confirmed a delivery window "
+    "and asked for a short summary of the week ahead. "
+)
 
-def synthetic_records() -> list[dict[str, Any]]:
-    """A small but well-formed ``dataset.jsonl``: lessons in both splits plus anchors."""
+
+def _history(max_seq_len: int | None) -> list[dict[str, Any]]:
+    """Earlier turns long enough that the rendered lesson overflows ``max_seq_len`` (then left-truncated)."""
+    if not max_seq_len:
+        return []
+    chars = max_seq_len * FILLER_CHARS_PER_TOKEN
+    turns: list[dict[str, Any]] = []
+    i = 0
+    while sum(len(t["content"]) for t in turns) < chars:
+        turns.append({"role": "user", "content": f"Note {i}: " + _FILLER * 20})
+        turns.append({"role": "assistant", "content": f"Noted ({i})."})
+        i += 1
+    return turns
+
+
+def synthetic_records(max_seq_len: int | None = None) -> list[dict[str, Any]]:
+    """A small but well-formed ``dataset.jsonl``: lessons in both splits plus anchors.
+
+    With ``max_seq_len`` the training lessons carry enough earlier conversation that every training
+    sequence is exactly ``max_seq_len`` tokens after left truncation (the completion is kept whole).
+    """
+    history = _history(max_seq_len)
     records: list[dict[str, Any]] = []
     for i, (event, when, lesson) in enumerate(_TOPICS):
         user = {"role": "user", "content": f"When is {event}?"}
@@ -66,9 +106,10 @@ def synthetic_records() -> list[dict[str, Any]]:
                 "category": "preference",
                 "split": "heldout" if i == len(_TOPICS) - 1 else "train",
                 "moment_node_id": i + 1,
-                "student_prompt": [{"role": "system", "content": "You are a helpful assistant."}, user],
+                "student_prompt": [{"role": "system", "content": "You are a helpful assistant."}, *history, user],
                 "teacher_prompt": [
                     {"role": "system", "content": f"You are a helpful assistant.\n<lesson>{lesson}</lesson>"},
+                    *history,
                     user,
                 ],
                 "completion": completion,
@@ -80,11 +121,14 @@ def synthetic_records() -> list[dict[str, Any]]:
                 "type": "anchor",
                 "id": f"doctor-anchor-{i}",
                 "source": "bundled",
-                "prompt": [{"role": "user", "content": f"Count from {i} to {i + 9}, separated by commas."}],
+                "prompt": [*history, {"role": "user", "content": f"Count from {i} to {i + 9}, separated by commas."}],
                 "completion": {"role": "assistant", "content": ", ".join(str(n) for n in range(i, i + 10)) + "."},
             }
         )
     return records
+
+
+CheckStatus = Literal["ok", "failed", "skipped"]
 
 
 @dataclass
@@ -92,19 +136,30 @@ class Check:
     name: str
     ok: bool
     detail: str = ""
+    status: CheckStatus = "ok"
 
 
 @dataclass
 class DoctorReport:
+    """``doctor.json``. ``ok`` is false when any check failed; ``served`` is true only when llama-server
+    actually loaded the adapter and answered a chat (false when that check failed *or was skipped*)."""
+
     ok: bool = True
+    served: bool = False
     checks: list[Check] = field(default_factory=list)
     targets: dict[str, int] = field(default_factory=dict)
     adapter_dir: str | None = None
     gguf_path: str | None = None
+    max_seq_len: int | None = None
+    peak_mem_gb: float | None = None
 
     def add(self, name: str, ok: bool, detail: str = "") -> None:
-        self.checks.append(Check(name, ok, detail))
+        self.checks.append(Check(name, ok, detail, "ok" if ok else "failed"))
         self.ok = self.ok and ok
+
+    def skip(self, name: str, detail: str) -> None:
+        # ok=False: a check that did not run never reads as a pass; it does not fail the report either.
+        self.checks.append(Check(name, False, detail, "skipped"))
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
@@ -146,6 +201,25 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def spawn_logged(argv: list[str], log_path: Path) -> subprocess.Popen[bytes]:
+    """Start ``argv`` with stdout and stderr going to ``log_path``.
+
+    llama-server logs heavily while loading and per request; a pipe nobody drains would fill its 64 KiB
+    buffer and block the server before it ever became healthy.
+    """
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("wb") as fh:
+        return subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT)
+
+
+def log_tail(path: Path, lines: int = 15) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.strip().splitlines()[-lines:])
+
+
 @dataclass
 class LlamaServerSmoke:
     """Start llama-server with the base GGUF and the new adapter, wait for health, send one chat."""
@@ -153,9 +227,7 @@ class LlamaServerSmoke:
     server_bin: str
     base_gguf: str
     extra_args: Sequence[str] = ()
-    spawn: Callable[[list[str]], Any] = lambda argv: subprocess.Popen(
-        argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
-    )
+    spawn: Callable[[list[str], Path], Any] = spawn_logged
     http_get: HttpGet = http_get_status
     http_get_json: HttpGetJson = http_get_json
     http_post: HttpPost = http_post_json
@@ -183,24 +255,26 @@ class LlamaServerSmoke:
             *self.extra_args,
         ]
 
-    def run(self, adapter_gguf: str) -> str:
+    def run(self, adapter_gguf: str, log_path: Path) -> str:
         port = self.port or free_port()
         base = f"http://127.0.0.1:{port}"
-        proc = self.spawn(self.argv(adapter_gguf, port))
+        proc = self.spawn(self.argv(adapter_gguf, port), log_path)
         try:
             start = self.clock()
             while True:
                 if proc.poll() is not None:
-                    err = proc.stderr.read() if getattr(proc, "stderr", None) else ""
-                    tail = "\n".join((err or "").strip().splitlines()[-10:])
-                    raise RuntimeError(f"llama-server exited with {proc.returncode} while loading:\n{tail}")
+                    raise RuntimeError(
+                        f"llama-server exited with {proc.returncode} while loading:\n{log_tail(log_path)}"
+                    )
                 try:
                     if self.http_get(f"{base}/health", 5.0) == 200:
                         break
                 except (OSError, urllib.error.URLError):
                     pass
                 if self.clock() - start > self.ready_timeout_s:
-                    raise RuntimeError(f"llama-server not healthy after {self.ready_timeout_s:.0f}s")
+                    raise RuntimeError(
+                        f"llama-server not healthy after {self.ready_timeout_s:.0f}s:\n{log_tail(log_path)}"
+                    )
                 self.sleep(1.0)
             loaded = self.http_get_json(f"{base}/lora-adapters", CHAT_TIMEOUT_S)
             if not isinstance(loaded, list) or not any(
@@ -230,6 +304,11 @@ class LlamaServerSmoke:
 # Doctor
 # ---------------------------------------------------------------------------
 
+SERVE_SKIPPED = (
+    "skipped: no --llama-server/--base-gguf (the trainer image has no llama-server); the orchestrator must "
+    "load adapter.gguf in the engine and send a chat before enabling weights mode"
+)
+
 
 def run_doctor(
     base_dir: str,
@@ -237,20 +316,22 @@ def run_doctor(
     emitter: Emitter,
     *,
     steps: int = SMOKE_STEPS,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     llama_cpp_dir: str | None = None,
     server: LlamaServerSmoke | None = None,
+    require_serve: bool = False,
     convert_runner: Runner = subprocess_runner,
     stop: StopFlags | None = None,
     run_options: RunOptions | None = None,
 ) -> DoctorReport:
-    report = DoctorReport()
+    report = DoctorReport(max_seq_len=max_seq_len)
     work = Path(work_dir)
     night = work / "night"
     adapters = work / "adapters"
     night.mkdir(parents=True, exist_ok=True)
     adapters.mkdir(parents=True, exist_ok=True)
     with (night / "dataset.jsonl").open("w", encoding="utf-8") as f:
-        for rec in synthetic_records():
+        for rec in synthetic_records(max_seq_len):
             f.write(json.dumps(rec) + "\n")
     adapter_id = f"doctor-{int(time.time())}"
     cfg = TrainerConfig.model_validate(
@@ -265,7 +346,9 @@ def run_doctor(
             "teacher_adapter_dir": None,
             "best_adapter_dir": None,
             "deadline": int((time.time() + 3600) * 1000),
-            "optim": {"effective_batch": 2, "max_seq_len": 1024, "warmup_frac": 0.2},
+            # Micro-batch 1 with gradient accumulation: the peak is set by the sequence length, not
+            # the number of accumulated sequences, so a small effective batch keeps the check quick.
+            "optim": {"effective_batch": 2, "max_seq_len": max_seq_len, "warmup_frac": 0.2},
         }
     )
     (night / "config.json").write_text(cfg.model_dump_json(indent=2))
@@ -283,7 +366,12 @@ def run_doctor(
     inner_load = opts.load_model
 
     def load_and_check(path: str, device: Any, quantize: bool) -> Any:
-        model = inner_load(path, device, quantize)
+        try:
+            model = inner_load(path, device, quantize)
+        except Exception as e:
+            report.add("model_load", False, f"{type(e).__name__}: {e}")
+            raise
+        report.add("model_load", True, f"{type(model).__name__} from {path}")
         modules = list(model.named_modules())
         try:
             targets = resolve_targets(modules)
@@ -292,20 +380,30 @@ def run_doctor(
             report.add("targets", False, str(e))
             raise
         report.targets = dict(targets.groups)
-        report.add("model_load", True, f"{type(model).__name__} from {path}")
         report.add("targets", True, f"{len(targets)} modules: {targets.groups}")
         return model
 
     opts.load_model = load_and_check
+    if server is None and not require_serve:
+        # Announced up front so the JSONL stream still ends with the run's ``done`` line.
+        emitter.error(f"llama-server serve check {SERVE_SKIPPED}", fatal=False)
     try:
         outcome = run(cfg, emitter, opts)
     except Exception as e:
         if not report.checks or report.checks[-1].ok:
             report.add("pipeline", False, f"{type(e).__name__}: {e}")
+        report.peak_mem_gb = peak_mem_gb()
         _write(work, report)
         raise
+    report.peak_mem_gb = outcome.metrics.peak_mem_gb
     report.add(
         "train", outcome.metrics.steps == steps, f"{outcome.metrics.steps} steps, loss {outcome.metrics.train_loss}"
+    )
+    report.add(
+        "seq_len",
+        outcome.max_seq_tokens >= max_seq_len,
+        f"longest training sequence {outcome.max_seq_tokens} tokens (configured {max_seq_len}), "
+        f"peak memory {outcome.metrics.peak_mem_gb} GiB",
     )
     report.add(
         "save", (Path(outcome.metrics.adapter_dir) / "adapter_model.safetensors").is_file(), outcome.metrics.adapter_dir
@@ -316,15 +414,18 @@ def run_doctor(
 
     if server is not None and outcome.metrics.gguf_path:
         try:
-            text = server.run(outcome.metrics.gguf_path)
+            text = server.run(outcome.metrics.gguf_path, work / "llama-server.log")
             report.add("llama_server", True, text[:200])
+            report.served = True
         except Exception as e:
             report.add("llama_server", False, str(e))
+    elif require_serve:
+        report.add("llama_server", False, "required but not run: pass --llama-server and --base-gguf")
     else:
-        report.add("llama_server", True, "skipped (no --llama-server/--base-gguf)")
+        report.skip("llama_server", SERVE_SKIPPED)
     _write(work, report)
     if not report.ok:
-        failed = [c for c in report.checks if not c.ok]
+        failed = [c for c in report.checks if c.status == "failed"]
         raise RuntimeError("doctor failed: " + "; ".join(f"{c.name}: {c.detail}" for c in failed))
     return report
 

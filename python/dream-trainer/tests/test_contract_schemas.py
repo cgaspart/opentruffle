@@ -365,3 +365,17 @@ def test_pydantic_schema_shape_matches_shared(schemas: dict[str, Any], name: str
 def test_fixture_config_file_is_valid() -> None:
     # The dataset fixture is the one the e2e tests train on; keep it contract-valid.
     assert (FIXTURES / "dataset.jsonl").is_file()
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_numbers_are_refused_not_written_as_null(bad: float) -> None:
+    # pydantic wraps the NonFiniteValueError in a PydanticSerializationError; both are ValueErrors.
+    with pytest.raises(ValueError, match=r"EvalResult.se is .*; contract numbers must be finite"):
+        _result(se=bad).model_dump(mode="json")
+    with pytest.raises(ValueError, match=r"MetricLine\.value"):
+        MetricLine(type="metric", name="train_loss", value=bad).to_json()
+    # Nested: an evals file carrying a bad result fails too.
+    with pytest.raises(ValueError, match=r"EvalResult\.candidate"):
+        TrainerEvalsFile(schema_version=1, likelihood=[_result(candidate=bad)], personalization=[]).to_json()
+    # Unset optionals still serialise (and are still dropped).
+    assert "train_loss" not in AdapterMetrics(steps=1).model_dump(mode="json")

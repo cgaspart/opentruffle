@@ -17,19 +17,32 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
-from conftest import FAKE_LLAMA_CPP, write_night
-from ot_dream.config import load_config
-from ot_dream.pipeline import RunError, RunOptions, run
+from conftest import FAKE_LLAMA_CPP, FIXTURES, write_night
+from ot_dream.config import AnchorRecord, load_config, load_dataset
+from ot_dream.pipeline import RunError, RunOptions, run, with_bundled_anchors
 from ot_dream.protocol import Emitter
 from ot_dream.teacher import Interrupted, TeacherCache
 from ot_dream.train import StopFlags
+from pack_fixture import SMALL_N
 
 
-def _run(config: Path, **kw: Any) -> tuple[Any, list[dict[str, Any]]]:
-    buf = io.StringIO()
-    opts = RunOptions(llama_cpp_dir=str(FAKE_LLAMA_CPP), watchdog=False, **kw)
+def _run(config: Path, buf: io.StringIO | None = None, **kw: Any) -> tuple[Any, list[dict[str, Any]]]:
+    buf = buf if buf is not None else io.StringIO()
+    kw.setdefault("llama_cpp_dir", str(FAKE_LLAMA_CPP))
+    opts = RunOptions(watchdog=False, **kw)
     out = run(load_config(config), Emitter(buf), opts)
-    return out, [json.loads(line) for line in buf.getvalue().splitlines()]
+    return out, _lines(buf)
+
+
+def _lines(buf: io.StringIO) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in buf.getvalue().splitlines()]
+
+
+def _stop_when(buf: io.StringIO, needle: str) -> StopFlags:
+    """A StopFlags that reports SIGTERM once ``needle`` has appeared on the trainer's stdout."""
+    stop = StopFlags()
+    stop.extra.append(lambda: "received SIGTERM" if needle in buf.getvalue() else None)
+    return stop
 
 
 def _validate_lines(lines: list[dict[str, Any]], schemas: dict[str, Any]) -> None:
@@ -94,8 +107,8 @@ def test_evals_file_has_every_metric(first_night: dict[str, Any], schemas: dict[
     likelihood = {r["metric"]: r for r in evals["likelihood"]}
     assert len(likelihood) == 15
     assert {r["metric"] for r in evals["personalization"]} == {"gold_ppl", "preference_margin", "authorship_margin"}
-    # The dataset carries held-out user turns, so multi-turn chat is scored on them, not the pack.
-    assert likelihood["multiturn_chat_ppl"]["n"] == 2
+    # The dataset's 2 held-out user turns are too few to judge on, so the pack's items are scored.
+    assert likelihood["multiturn_chat_ppl"]["n"] == SMALL_N
     for r in evals["likelihood"] + evals["personalization"]:
         assert r["delta"] == pytest.approx(r["candidate"] - r["best"])
         assert r["se"] >= 0
@@ -118,7 +131,40 @@ def test_stdout_protocol(first_night: dict[str, Any], schemas: dict[str, Any]) -
     assert [m["step"] for m in losses] == [1, 2, 3]
     evals = [line for line in lines if line["type"] == "eval"]
     assert len(evals) == 18
+    # Personalization first: the only metrics that can promote are scored before the deadline bites.
+    assert [e["result"]["kind"] for e in evals[:3]] == ["personalization"] * 3
     assert not [line for line in lines if line["type"] == "error" and line["fatal"]]
+
+
+def test_tau_is_calibrated_before_the_first_step(first_night: dict[str, Any]) -> None:
+    taus = [line for line in first_night["lines"] if line["type"] == "metric" and line["name"] == "tau"]
+    assert len(taus) == 1 and taus[0]["value"] > 0 and taus[0]["step"] == 0
+
+
+def test_bundled_anchors_come_from_the_pack(eval_pack: Path) -> None:
+    records = load_dataset(FIXTURES / "dataset.jsonl")
+    buf = io.StringIO()
+    # The dataset brings its own bundled anchors: nothing is added.
+    assert with_bundled_anchors(records, str(eval_pack), Emitter(buf)) == records
+    own = [r for r in records if not (isinstance(r, AnchorRecord) and r.source == "bundled")]
+    # Without them, the pack's 3 chat + 3 tool anchors are appended for anchor replay.
+    out = with_bundled_anchors(own, str(eval_pack), Emitter(buf))
+    added = out[len(own) :]
+    assert out[: len(own)] == own and len(added) == 2 * SMALL_N
+    assert all(isinstance(r, AnchorRecord) and r.source == "bundled" for r in added)
+    assert {"type": "metric", "name": "bundled_anchors", "value": 2 * SMALL_N} in _lines(buf)
+    # No pack: anchor replay keeps the user's anchors and says why the generic ones are missing.
+    buf = io.StringIO()
+    assert with_bundled_anchors(own, str(eval_pack / "nope"), Emitter(buf)) == own
+    (line,) = _lines(buf)
+    assert line["type"] == "error" and not line["fatal"] and "no bundled anchors" in line["message"]
+
+
+def test_too_few_items_are_flagged(first_night: dict[str, Any]) -> None:
+    notes = [line["message"] for line in first_night["lines"] if line["type"] == "error"]
+    assert any("gold_ppl" in m and "too few to judge" in m for m in notes)
+    evals = json.loads((first_night["root"] / "work" / "evals.json").read_text())
+    assert all(not r["improved"] and not r["regressed"] for r in evals["likelihood"] + evals["personalization"])
 
 
 def test_continual_night_from_the_active_adapter(
@@ -148,20 +194,12 @@ def test_continual_night_from_the_active_adapter(
 
 def test_sigterm_checkpoints_and_resume_finishes(tiny_base: Path, tmp_path: Path) -> None:
     cfg = write_night(tmp_path, tiny_base, pack=None, export={"gguf": False})
-    stop = StopFlags()
-    calls = {"n": 0}
-
-    def trip() -> str | None:
-        calls["n"] += 1
-        # 6 teacher examples, then each step checks once plus once per micro-batch (2): call 11 is
-        # the first micro-batch of step 2.
-        return "received SIGTERM" if calls["n"] == 11 else None
-
-    stop.extra.append(trip)
-    with pytest.raises(Interrupted, match="SIGTERM"):
-        _run(cfg, max_steps=3, stop=stop, run_evals=False)
+    buf = io.StringIO()
+    with pytest.raises(Interrupted, match="SIGTERM") as info:
+        _run(cfg, buf, max_steps=3, stop=_stop_when(buf, '"train_loss"'), run_evals=False)
+    assert info.value.describe().endswith("checkpoint at step 1 saved")
     state = json.loads((tmp_path / "work" / "checkpoint" / "state.json").read_text())
-    assert state["step"] == 1
+    assert state["step"] == 1 and not state.get("trained")
     assert not (tmp_path / "adapters" / "a1" / "metrics.json").exists()
 
     out, lines = _run(cfg, max_steps=3, run_evals=False)
@@ -170,6 +208,66 @@ def test_sigterm_checkpoints_and_resume_finishes(tiny_base: Path, tmp_path: Path
     losses = [line["step"] for line in lines if line["type"] == "metric" and line["name"] == "train_loss"]
     assert losses == [2, 3]  # resumed after step 1
     assert not (tmp_path / "work" / "checkpoint" / "state.json").exists()
+
+
+def test_sigterm_in_the_teacher_pass_keeps_the_partial_cache(tiny_base: Path, tmp_path: Path) -> None:
+    cfg = write_night(tmp_path, tiny_base, pack=None, export={"gguf": False})
+    buf = io.StringIO()
+    with pytest.raises(Interrupted) as info:  # SIGTERM right after the first teacher example
+        _run(cfg, buf, max_steps=1, stop=_stop_when(buf, '"1/6"'), run_evals=False)
+    assert "teacher cache with 1/6 examples saved" in info.value.describe()
+    cache = TeacherCache.load(tmp_path / "work" / "teacher_topk.safetensors")
+    assert not cache.complete and 0 < len(cache) < 6
+    partial = {k: cache.get(k).idx.clone() for k in cache.entries}
+
+    out, _ = _run(cfg, max_steps=1, run_evals=False)
+    assert out.metrics.steps == 1
+    full = TeacherCache.load(tmp_path / "work" / "teacher_topk.safetensors")
+    assert full.complete and len(full) == 6
+    assert all(torch.equal(full.get(k).idx, v) for k, v in partial.items())  # reused, not recomputed
+
+
+def test_sigterm_during_evals_keeps_the_trained_adapter(
+    tiny_base: Path, eval_pack: Path, tmp_path: Path, schemas: dict[str, Any]
+) -> None:
+    cfg = write_night(
+        tmp_path, tiny_base, pack=eval_pack, evals={"pack_dir": str(eval_pack), "metrics": ["gold_ppl", "mmlu_pro"]}
+    )
+    buf = io.StringIO()
+    with pytest.raises(Interrupted) as info:
+        _run(cfg, buf, max_steps=2, stop=_stop_when(buf, '"evals_likelihood"'))
+    assert info.value.describe().endswith("a rerun resumes at the evals")
+    state = json.loads((tmp_path / "work" / "checkpoint" / "state.json").read_text())
+    assert state["trained"] is True and state["step"] == 2 and state["result"]["steps"] == 2
+    assert not (tmp_path / "adapters" / "a1" / "metrics.json").exists()
+
+    out, lines = _run(cfg, max_steps=2)
+    _validate_lines(lines, schemas)
+    phases = {line["phase"] for line in lines if line["type"] == "progress"}
+    assert not [line for line in lines if line["type"] == "metric" and line["name"] == "train_loss"]
+    assert "evals_likelihood" in phases and "converting" in phases
+    assert out.metrics.steps == 2 and out.metrics.train_loss == state["result"]["train_loss"]
+    evals = json.loads((tmp_path / "work" / "evals.json").read_text())
+    assert [r["metric"] for r in evals["personalization"] + evals["likelihood"]] == ["gold_ppl", "mmlu_pro"]
+    assert not (tmp_path / "work" / "checkpoint" / "state.json").exists()
+
+
+def test_missing_eval_pack_is_fatal_before_training(tiny_base: Path, tmp_path: Path) -> None:
+    cfg = write_night(tmp_path, tiny_base, pack=None)
+    buf = io.StringIO()
+    with pytest.raises(RunError, match=r"likelihood evals unavailable: .*mount the built eval pack"):
+        _run(cfg, buf, max_steps=1)
+    assert not [line for line in _lines(buf) if line["type"] == "progress" and line["phase"] == "training"]
+
+
+@pytest.mark.llamacpp
+def test_pipeline_with_the_real_converter(tiny_base: Path, tmp_path: Path, real_llama_cpp: Path) -> None:
+    from ot_dream.export_gguf import inspect_gguf
+
+    cfg = write_night(tmp_path, tiny_base, pack=None)
+    out, _ = _run(cfg, max_steps=1, run_evals=False, llama_cpp_dir=str(real_llama_cpp))
+    summary = inspect_gguf(Path(out.metrics.gguf_path))
+    assert summary.architecture == "qwen35moe" and summary.alpha == 8 and summary.lora_pairs > 0
 
 
 def test_deadline_bounds_training(tiny_base: Path, tmp_path: Path) -> None:

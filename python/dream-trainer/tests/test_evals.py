@@ -13,19 +13,23 @@ import pytest
 
 from ot_dream.data import AnchorExample, PersonalizationExample, TokenSeq
 from ot_dream.evals_likelihood import (
+    MIN_JUDGE_ITEMS,
     EvalTask,
     PackError,
     Scores,
     Unit,
     aggregate,
     build_pack_tasks,
+    build_result,
     compare,
     judge,
     load_items,
     load_manifest,
+    load_pack_anchors,
     paired_bootstrap_se,
     reduce_unit,
     regression_delta,
+    result_is_finite,
 )
 from ot_dream.personalization import build_personalization_tasks, margin
 
@@ -165,12 +169,13 @@ def test_build_pack_tasks_tokenises_every_task_type(tmp_path: Path, tokenizer: A
             "chat": _spec("chat", "chat.jsonl"),
             "mc": _spec("mc", "mc.jsonl", "accuracy", normalize=True),
             "pair": _spec("pair", "pair.jsonl", "margin"),
-            "broken": _spec("text", "missing.jsonl"),
+            "unscorable": _spec("chat", "bad.jsonl"),
         },
         {
             "text.jsonl": [{"id": "t0", "text": "A short document."}],
             "comp.jsonl": [{"id": "q0", "prompt": "Q: 1+1?\nA:", "target": " 2"}],
             "chat.jsonl": [chat, bad_chat],
+            "bad.jsonl": [bad_chat],
             "mc.jsonl": [{"id": "m0", "prompt": "Sky colour:", "choices": [" blue", " green"], "answer": 0}],
             "pair.jsonl": [
                 {
@@ -184,7 +189,7 @@ def test_build_pack_tasks_tokenises_every_task_type(tmp_path: Path, tokenizer: A
     )
     errors: list[str] = []
     tasks = build_pack_tasks(
-        pack, tokenizer, 512, ["text", "comp", "chat", "mc", "pair", "broken", "absent"], on_error=errors.append
+        pack, tokenizer, 512, ["text", "comp", "chat", "mc", "pair", "unscorable", "absent"], on_error=errors.append
     )
     by = {t.metric: t for t in tasks}
     assert list(by) == ["text", "comp", "chat", "mc", "pair"]
@@ -196,18 +201,40 @@ def test_build_pack_tasks_tokenises_every_task_type(tmp_path: Path, tokenizer: A
     pair_texts = [tokenizer.decode(list(s.scored_ids)) for s in by["pair"].units[0].seqs]
     assert pair_texts == ["Hello!", "Go away."]
     assert len(errors) == 2
-    assert any("missing.jsonl is missing" in e for e in errors)
+    assert any("unscorable: no scorable items" in e for e in errors)
     assert any("absent is not in the eval pack" in e for e in errors)
 
 
-def test_dataset_turns_replace_the_pack_multiturn_metric(tmp_path: Path, tokenizer: Any) -> None:
+def test_pack_fails_closed(tmp_path: Path, tokenizer: Any) -> None:
+    rows = [{"id": "t0", "text": "A short document."}]
     pack = _write_pack(
-        tmp_path, {"multiturn_chat_ppl": _spec("chat", "mt.jsonl")}, {"mt.jsonl": [{"id": "x", "messages": []}]}
+        tmp_path / "pack", {"t": _spec("text", "t.jsonl"), "gone": _spec("text", "gone.jsonl")}, {"t.jsonl": rows}
     )
-    turns = [AnchorExample("user-turn-9", "user_unchanged", TokenSeq((1, 2, 3, 4), 2))]
-    tasks = build_pack_tasks(pack, tokenizer, 512, None, dataset_chat=turns)
-    assert len(tasks) == 1 and tasks[0].units[0].id == "user-turn-9"
+    # A requested metric whose file is missing is a broken pack, not a skipped metric.
+    with pytest.raises(PackError, match=r"gone\.jsonl is missing"):
+        build_pack_tasks(pack, tokenizer, 512, ["t", "gone"])
+    # The production default (metrics=None) needs every likelihood metric of the spec.
+    with pytest.raises(PackError, match=r"the eval pack lacks .*wikitext_ppl"):
+        build_pack_tasks(pack, tokenizer, 512, None)
+    with pytest.raises(PackError, match="cannot read"):
+        build_pack_tasks(tmp_path / "nowhere", tokenizer, 512, ["t"])
+
+
+def test_dataset_turns_replace_the_pack_multiturn_metric(tmp_path: Path, tokenizer: Any) -> None:
+    fallback = {
+        "id": "fb",
+        "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello."}],
+    }
+    pack = _write_pack(tmp_path, {"multiturn_chat_ppl": _spec("chat", "mt.jsonl")}, {"mt.jsonl": [fallback]})
+    turns = [
+        AnchorExample(f"user-turn-{i}", "user_unchanged", TokenSeq((1, 2, 3, 4), 2)) for i in range(MIN_JUDGE_ITEMS)
+    ]
+    tasks = build_pack_tasks(pack, tokenizer, 512, ["multiturn_chat_ppl"], dataset_chat=turns)
+    assert len(tasks) == 1 and [u.id for u in tasks[0].units] == [t.id for t in turns]
     assert tasks[0].measure == "ppl" and not tasks[0].higher_is_better
+    # Too few held-out turns to judge on: the pack's fallback items are scored instead.
+    tasks = build_pack_tasks(pack, tokenizer, 512, ["multiturn_chat_ppl"], dataset_chat=turns[:2])
+    assert [u.id for u in tasks[0].units] == ["fb"]
 
 
 def test_pack_from_the_builder_loads(eval_pack: Path, tokenizer: Any) -> None:
@@ -225,10 +252,59 @@ def test_tampered_pack_file_is_reported(eval_pack: Path, tmp_path: Path, tokeniz
     shutil.copytree(eval_pack, pack)
     target = pack / load_manifest(pack).metrics["wikitext_ppl"].file
     target.write_text(target.read_text().replace("Article", "Artikel"))
-    errors: list[str] = []
-    tasks = build_pack_tasks(pack, tokenizer, 1024, ["wikitext_ppl", "mmlu_pro"], on_error=errors.append)
-    assert [t.metric for t in tasks] == ["mmlu_pro"]
-    assert len(errors) == 1 and "sha256" in errors[0]
+    with pytest.raises(PackError, match="sha256"):
+        build_pack_tasks(pack, tokenizer, 1024, ["wikitext_ppl", "mmlu_pro"])
+    with pytest.raises(PackError, match="sha256"):
+        build_pack_tasks(pack, tokenizer, 1024)
+
+
+def test_pack_anchors_load_and_are_checked(eval_pack: Path, tmp_path: Path) -> None:
+    anchors = load_pack_anchors(eval_pack)
+    assert anchors and all(a.type == "anchor" and a.source == "bundled" for a in anchors)
+    assert len({a.id for a in anchors}) == len(anchors)
+    pack = tmp_path / "pack"
+    shutil.copytree(eval_pack, pack)
+    anchors_spec = load_manifest(pack).anchors
+    assert anchors_spec is not None
+    target = pack / anchors_spec.file
+    target.write_text(target.read_text().replace('"bundled"', '"user_unchanged"'))
+    with pytest.raises(PackError, match="sha256"):
+        load_pack_anchors(pack)
+    manifest = json.loads((pack / "manifest.json").read_text())
+    manifest["anchors"]["sha256"] = None
+    (pack / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(PackError, match="source='bundled'"):
+        load_pack_anchors(pack)
+    del manifest["anchors"]
+    (pack / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(PackError, match="no bundled anchors"):
+        load_pack_anchors(pack)
+
+
+def test_too_few_items_are_reported_but_never_judged() -> None:
+    task = _task("text")
+    n = MIN_JUDGE_ITEMS - 1
+    cand = (np.full(n, -5.0), np.ones(n))
+    best = (np.full(n, -1.0), np.ones(n))  # the candidate is far worse ...
+    r = build_result(task, cand, best, 100, np.random.default_rng(0))
+    assert r.n == n and r.candidate > r.best
+    assert not r.regressed and not r.improved  # ... but n is too small to call it
+    one = build_result(task, (best[0][:1], best[1][:1]), (cand[0][:1], cand[1][:1]), 100, np.random.default_rng(0))
+    assert one.se == 0.0 and one.candidate < one.best and not one.improved
+    n = MIN_JUDGE_ITEMS
+    r = build_result(
+        task, (np.full(n, -5.0), np.ones(n)), (np.full(n, -1.0), np.ones(n)), 100, np.random.default_rng(0)
+    )
+    assert r.regressed  # identical per-item gaps: se is 0 and the gap is beyond the tolerance
+
+
+def test_result_is_finite() -> None:
+    task = _task("text")
+    one = (np.array([-1.0]), np.ones(1))
+    r = build_result(task, one, one, 10, np.random.default_rng(0))
+    assert result_is_finite(r)
+    assert not result_is_finite(r.model_copy(update={"candidate": math.inf}))
+    assert not result_is_finite(r.model_copy(update={"se": math.nan}))
 
 
 def test_personalization_tasks() -> None:

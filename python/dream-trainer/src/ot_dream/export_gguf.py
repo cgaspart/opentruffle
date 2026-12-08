@@ -12,6 +12,8 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,15 +25,62 @@ DEFAULT_LLAMA_CPP_DIR = "/opt/llama.cpp"
 DEFAULT_OUTTYPE = "f16"
 CONVERT_TIMEOUT_S = 30 * 60
 
-Runner = Callable[[Sequence[str], dict[str, str], float], subprocess.CompletedProcess[str]]
+#: ``(argv, env, timeout, should_stop) -> CompletedProcess``. Raises ``subprocess.TimeoutExpired`` on
+#: timeout and :class:`~ot_dream.teacher.Interrupted` when ``should_stop()`` turns true mid-run.
+Runner = Callable[[Sequence[str], dict[str, str], float, Callable[[], bool]], subprocess.CompletedProcess[str]]
+
+POLL_S = 0.5
+TERMINATE_GRACE_S = 10.0
 
 
 class ExportError(RuntimeError):
     """Conversion failed or produced an unusable GGUF."""
 
 
-def subprocess_runner(argv: Sequence[str], env: dict[str, str], timeout: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(argv), env=env, timeout=timeout, capture_output=True, text=True, check=False)
+def _kill(proc: subprocess.Popen[str]) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=TERMINATE_GRACE_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def subprocess_runner(
+    argv: Sequence[str],
+    env: dict[str, str],
+    timeout: float,
+    should_stop: Callable[[], bool] = lambda: False,
+) -> subprocess.CompletedProcess[str]:
+    """Run the converter, polling ``should_stop`` so a Wake kills it within a second.
+
+    Output goes to temporary files rather than pipes, so a chatty converter can never block on a full
+    pipe buffer while we wait for it.
+    """
+    from .teacher import Interrupted, stop_reason
+
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as out, tempfile.TemporaryFile("w+", encoding="utf-8") as err:
+        proc = subprocess.Popen(list(argv), env=env, stdout=out, stderr=err, text=True)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                try:
+                    returncode = proc.wait(timeout=POLL_S)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if should_stop():
+                    _kill(proc)
+                    raise Interrupted(stop_reason(should_stop, "during the GGUF conversion"))
+                if time.monotonic() > deadline:
+                    _kill(proc)
+                    raise subprocess.TimeoutExpired(list(argv), timeout)
+        finally:
+            if proc.poll() is None:  # an exception escaped the loop (e.g. KeyboardInterrupt)
+                _kill(proc)
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(list(argv), returncode, out.read(), err.read())
 
 
 def llama_cpp_dir(explicit: str | Path | None = None) -> Path:
@@ -120,8 +169,12 @@ def convert_adapter(
     python: str = sys.executable,
     verify: bool = True,
     timeout: float = CONVERT_TIMEOUT_S,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> ExportResult:
-    """Convert ``adapter_dir`` (PEFT) to ``adapter.gguf`` next to it, then verify it."""
+    """Convert ``adapter_dir`` (PEFT) to ``adapter.gguf`` next to it, then verify it.
+
+    A stop request kills the converter and raises :class:`~ot_dream.teacher.Interrupted`.
+    """
     out = out_path or adapter_dir / "adapter.gguf"
     root = llama_cpp_dir(llama_cpp)
     converter = find_converter(root)
@@ -131,9 +184,13 @@ def convert_adapter(
     argv = build_command(python, converter, base_dir, adapter_dir, tmp, outtype)
     log.info("converting adapter: %s", " ".join(argv))
     try:
-        proc = runner(argv, converter_env(root), timeout)
+        proc = runner(argv, converter_env(root), timeout, should_stop)
     except subprocess.TimeoutExpired as e:
+        tmp.unlink(missing_ok=True)
         raise ExportError(f"convert_lora_to_gguf timed out after {timeout:.0f}s") from e
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     if proc.returncode != 0:
         tail = "\n".join((proc.stderr or proc.stdout or "").strip().splitlines()[-15:])
         raise ExportError(f"convert_lora_to_gguf exited with {proc.returncode}:\n{tail}")

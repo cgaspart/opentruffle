@@ -34,7 +34,7 @@ def test_prepare_splits_and_tokenises_every_record(records: list[Any], tokenizer
     data = prepare(records, tokenizer, max_len=1024, edge_mask=4)
     assert data.skipped == []
     assert len(data.train_lessons) == 6
-    assert len(data.heldout_lessons) == 2
+    assert data.heldout_lesson_records == 2  # counted, not tokenised: never trained on
     assert len(data.personalization) == 4
     assert len(data.heldout_chat) == 2  # deterministic 15% hash slice of user_unchanged anchors
     assert len(data.anchors) == 5
@@ -86,8 +86,21 @@ def test_truncate_left_edge_cases() -> None:
     ids = list(range(10))
     assert _truncate_left(ids, 6, 20) == (ids, 6)
     assert _truncate_left(ids, 6, 5) == ([5, 6, 7, 8, 9], 1)
-    # The span alone overflows: one context token + the head of the span.
-    assert _truncate_left(ids, 2, 4) == ([1, 2, 3, 4], 1)
+    # The span alone overflows: training refuses to cut the completion (§4.7.4 step 9) ...
+    with pytest.raises(RenderError, match="does not fit max_seq_len=4"):
+        _truncate_left(ids, 2, 4)
+    # ... evals may score the head of an over-long target (one context token + the head of the span).
+    assert _truncate_left(ids, 2, 4, keep_span_head=True) == ([1, 2, 3, 4], 1)
+
+
+def test_overlong_completion_skips_the_record(records: list[Any], tokenizer: Any) -> None:
+    rec = next(r for r in records if isinstance(r, LessonRecord) and r.split == "train")
+    long = rec.model_copy(
+        update={"completion": rec.completion.model_copy(update={"content": "word " * 400, "tool_calls": None})}
+    )
+    data = prepare([long], tokenizer, max_len=256, edge_mask=4)
+    assert data.train_lessons == []
+    assert len(data.skipped) == 1 and "does not fit max_seq_len=256" in data.skipped[0][1]
 
 
 def test_raw_text_encoders(tokenizer: Any) -> None:

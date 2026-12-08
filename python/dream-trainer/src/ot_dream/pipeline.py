@@ -1,10 +1,20 @@
 """One night's trainer run (spec §4.7.1 "training"): teacher pre-pass → train (time-boxed) →
 likelihood + personalization evals (candidate vs best) → export GGUF → ``metrics.json``.
 
-Inputs: ``/work/config.json`` (:class:`TrainerConfig`) and ``/work/dataset.jsonl``.
+Inputs: ``/work/config.json`` (:class:`TrainerConfig`) and ``/work/dataset.jsonl``; the eval pack
+(``evals.pack_dir``, ``/evals`` by default) with the likelihood metrics and the bundled anchors.
 Outputs: ``/adapters/<id>/{adapter_model.safetensors, adapter_config.json, adapter.gguf, lessons.jsonl,
 metrics.json}`` (``metrics.json`` written last marks a complete adapter), ``/work/evals.json``,
 ``/work/teacher_topk.safetensors``, ``/work/train.log`` and the JSONL stream on stdout.
+
+Fail-closed rules: an unusable eval pack is fatal (the gate must be able to check every regression
+metric); metrics that are skipped (deadline, no scorable items, non-finite results) are announced
+with a non-fatal ``error`` line each and are absent from ``evals.json``.
+
+Stopping (Wake / memory watchdog): loading the model aborts at once, the teacher pre-pass keeps the
+entries computed so far, training checkpoints, and a stop during the evals or the GGUF conversion
+keeps the finished training (the checkpoint is marked ``trained``). The same config run again
+resumes from whatever was saved.
 """
 
 from __future__ import annotations
@@ -22,9 +32,29 @@ import numpy as np
 import torch
 
 from . import memory_guard
-from .config import AdapterMetrics, EvalResult, TrainerConfig, TrainerEvalsFile, TrainerMetricsFile, load_dataset
-from .data import lessons_manifest, prepare
-from .evals_likelihood import EvalTask, PackError, build_pack_tasks, compare, score_tasks, write_json
+from .config import (
+    AdapterMetrics,
+    AnchorRecord,
+    EvalResult,
+    LessonRecord,
+    PersonalizationRecord,
+    TrainerConfig,
+    TrainerEvalsFile,
+    TrainerMetricsFile,
+    load_dataset,
+)
+from .data import PreparedData, lessons_manifest, prepare
+from .evals_likelihood import (
+    MIN_JUDGE_ITEMS,
+    EvalTask,
+    PackError,
+    build_pack_tasks,
+    compare,
+    load_pack_anchors,
+    result_is_finite,
+    score_tasks,
+    write_json,
+)
 from .export_gguf import Runner, convert_adapter, subprocess_runner
 from .loss import LossParams
 from .modeling import (
@@ -39,18 +69,22 @@ from .modeling import (
     quantization_wanted,
     save_candidate,
     select_device,
+    select_dtype,
 )
+from .personalization import METRICS as PERSONALIZATION_METRICS
 from .personalization import build_personalization_tasks
 from .protocol import Emitter
 from .targets import resolve_for_model
 from .teacher import Interrupted, fingerprint, teacher_prepass
-from .train import Checkpointer, StopFlags, Trainer, TrainPlan, eval_reserve_seconds
+from .train import Checkpointer, StopFlags, Trainer, TrainPlan, TrainResult, eval_reserve_seconds
 
 log = logging.getLogger("ot_dream.pipeline")
 
 #: Seconds kept free at the end of the run for the GGUF conversion and writing the outputs.
 EXPORT_RESERVE_S = 300.0
 SAVE_RESERVE_S = 60.0
+
+Record = LessonRecord | AnchorRecord | PersonalizationRecord
 
 
 class RunError(RuntimeError):
@@ -76,6 +110,8 @@ class RunOutcome:
     evals: TrainerEvalsFile | None
     targets: tuple[str, ...]
     stop_reason: str
+    #: Longest training sequence in tokens (the doctor checks it reached ``max_seq_len``).
+    max_seq_tokens: int = 0
 
 
 def _seed_everything(seed: int) -> None:
@@ -92,6 +128,53 @@ def _progress_cb(emitter: Emitter, phase: Any, every: int = 1) -> Callable[[int,
             emitter.progress(phase, 100.0 * done / total, f"{done}/{total}")
 
     return cb
+
+
+def with_bundled_anchors(records: list[Record], pack_dir: str, emitter: Emitter) -> list[Record]:
+    """Add the eval pack's bundled anchors (§4.7.4 step 8) when the dataset carries none of its own."""
+    if any(isinstance(r, AnchorRecord) and r.source == "bundled" for r in records):
+        return records
+    try:
+        bundled = load_pack_anchors(pack_dir)
+    except PackError as e:
+        emitter.error(f"no bundled anchors for anchor replay: {e}", fatal=False)
+        return records
+    ids = {r.id for r in records}
+    extra = [r for r in bundled if r.id not in ids]
+    emitter.metric("bundled_anchors", len(extra))
+    return [*records, *extra]
+
+
+def plan_eval_tasks(cfg: TrainerConfig, tokenizer: Any, data: PreparedData, emitter: Emitter) -> list[EvalTask]:
+    """Personalization metrics first (cheap, and the only ones that can promote), then the pack.
+
+    ``cfg.evals.metrics`` (None = all 15 likelihood + 3 personalization metrics) selects metrics.
+    An unusable pack raises :class:`RunError`.
+    """
+    requested = cfg.evals.metrics
+    wanted = None if requested is None else set(requested)
+    tasks = [t for t in build_personalization_tasks(data.personalization) if wanted is None or t.metric in wanted]
+    have = {t.metric for t in tasks}
+    for metric in PERSONALIZATION_METRICS:
+        if (wanted is None or metric in wanted) and metric not in have:
+            emitter.error(f"eval metric {metric}: the dataset has no held-out items for it; skipped", fatal=False)
+    pack_metrics = None if requested is None else [m for m in requested if m not in PERSONALIZATION_METRICS]
+    if pack_metrics is None or pack_metrics:
+        try:
+            tasks += build_pack_tasks(
+                cfg.evals.pack_dir,
+                tokenizer,
+                cfg.optim.max_seq_len,
+                pack_metrics,
+                data.heldout_chat,
+                on_error=lambda msg: emitter.error(msg, fatal=False),
+            )
+        except PackError as e:
+            raise RunError(
+                f"likelihood evals unavailable: {e}. Without them the gate cannot check for regressions; "
+                f"mount the built eval pack at {cfg.evals.pack_dir}"
+            ) from e
+    return tasks
 
 
 def _run_evals(
@@ -124,8 +207,19 @@ def _run_evals(
         done += len(task.units)
         best = score_tasks(model, [task], best_name, reporter(done, task.metric), stop)
         done += len(task.units)
-        res = compare([task], cand, best, cfg.evals.bootstrap, cfg.seed)
-        for r in res:
+        for r in compare([task], cand, best, cfg.evals.bootstrap, cfg.seed):
+            if not result_is_finite(r):
+                emitter.error(
+                    f"eval {r.metric} skipped: non-finite result (candidate={r.candidate}, best={r.best}, se={r.se})",
+                    fatal=False,
+                )
+                continue
+            if (r.n or 0) < MIN_JUDGE_ITEMS:
+                emitter.error(
+                    f"eval {r.metric}: {r.n} items are too few to judge (needs {MIN_JUDGE_ITEMS}); "
+                    "reported as neither improved nor regressed",
+                    fatal=False,
+                )
             emitter.eval(r)
             results.append(r)
     emitter.progress("evals_likelihood", 100.0)
@@ -139,6 +233,7 @@ def _run_evals(
 def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) -> RunOutcome:
     opts = opts or RunOptions()
     clock = opts.clock
+    stop = opts.stop
     t_start = clock()
     deadline_s = (opts.deadline_ms if opts.deadline_ms is not None else cfg.deadline) / 1000.0
     if clock() >= deadline_s:
@@ -150,39 +245,32 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
     _seed_everything(cfg.seed)
 
     # -- data ----------------------------------------------------------------------------------
-    records = load_dataset(work / "dataset.jsonl")
+    records: list[Record] = load_dataset(work / "dataset.jsonl")
     device = select_device()
     quantize = quantization_wanted(device)
-    memory_guard.check_budget(base_dir, quantize)
+    memory_guard.check_budget(base_dir, quantize, dtype_bytes=torch.finfo(select_dtype(device)).bits // 8)
     tokenizer = load_tokenizer(base_dir)
-    data = prepare(records, tokenizer, cfg.optim.max_seq_len, cfg.loss.edge_mask)
+    train_records = with_bundled_anchors(records, cfg.evals.pack_dir, emitter)
+    data = prepare(train_records, tokenizer, cfg.optim.max_seq_len, cfg.loss.edge_mask)
     if data.skipped:
-        emitter.error(f"{len(data.skipped)} dataset records could not be scored and were skipped", fatal=False)
+        emitter.error(
+            f"{len(data.skipped)} dataset records could not be scored and were skipped "
+            f"(e.g. {data.skipped[0][0]}: {data.skipped[0][1]})",
+            fatal=False,
+        )
     if not data.train_lessons:
         raise RunError("the dataset has no trainable lessons")
     emitter.metric("train_lessons", len(data.train_lessons))
     emitter.metric("anchors", len(data.anchors))
     emitter.metric("scored_tokens", data.scored_tokens)
 
-    tasks: list[EvalTask] = []
-    if opts.run_evals:
-        try:
-            tasks = build_pack_tasks(
-                cfg.evals.pack_dir,
-                tokenizer,
-                cfg.optim.max_seq_len,
-                cfg.evals.metrics,
-                data.heldout_chat,
-                on_error=lambda msg: emitter.error(msg, fatal=False),
-            )
-        except PackError as e:
-            emitter.error(f"likelihood evals unavailable: {e}", fatal=False)
-        tasks += build_personalization_tasks(data.personalization)
+    tasks: list[EvalTask] = plan_eval_tasks(cfg, tokenizer, data, emitter) if opts.run_evals else []
     eval_tokens = 2 * sum(t.tokens for t in tasks)
 
     # -- model ---------------------------------------------------------------------------------
     emitter.progress("teacher", 0.0, "loading the base model")
-    model = opts.load_model(str(base_dir), device, quantize)
+    with stop.abortable("while loading the base model"):
+        model = opts.load_model(str(base_dir), device, quantize)
     targets = resolve_for_model(model, cfg.lora.target_regex)
     log.info("LoRA targets: %d modules %s", len(targets), targets.groups)
     emitter.metric("lora_targets", len(targets))
@@ -191,78 +279,29 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
         model, list(targets.names), cfg.lora.r, cfg.lora.alpha, cfg.lora.dropout, cfg.init_adapter_dir
     )
     alpha = float(model.peft_config[CANDIDATE].lora_alpha)
+    stop.check("after loading the base model")
+
+    fp = fingerprint(data.train_lessons, cfg.loss.topk, cfg.teacher_adapter_dir, str(base_dir))
+    run_key = f"{cfg.night}|{cfg.output_adapter_id}|{fp}"
+    checkpointer = Checkpointer(work / "checkpoint", run_key)
+    trained_note = "trained adapter kept (checkpoint marked trained); a rerun resumes at the evals"
 
     watchdog = memory_guard.MemoryWatchdog() if opts.watchdog else None
     if watchdog is not None:
         watchdog.start()
-        opts.stop.extra.append(lambda: watchdog.reason if watchdog.tripped.is_set() else None)
+        stop.extra.append(lambda: watchdog.reason if watchdog.tripped.is_set() else None)
     try:
-        # -- teacher pre-pass ----------------------------------------------------------------------
-        same_as_init = (
-            cfg.teacher_adapter_dir is not None
-            and cfg.init_adapter_dir is not None
-            and Path(cfg.teacher_adapter_dir).resolve() == Path(cfg.init_adapter_dir).resolve()
-        )
-        teacher_name: str | None = None
-        if cfg.teacher_adapter_dir and same_as_init:
-            # The untrained candidate *is* the active adapter: no second copy needed.
-            teacher_name = CANDIDATE
-        elif cfg.teacher_adapter_dir:
-            load_frozen_adapter(model, cfg.teacher_adapter_dir, TEACHER)
-            teacher_name = TEACHER
-        fp = fingerprint(data.train_lessons, cfg.loss.topk, cfg.teacher_adapter_dir, str(base_dir))
-        teacher = teacher_prepass(
-            model,
-            data.train_lessons,
-            cfg.loss.topk,
-            teacher_name,
-            fp,
-            work / "teacher_topk.safetensors",
-            progress=_progress_cb(emitter, "teacher", every=max(1, len(data.train_lessons) // 50)),
-            should_stop=opts.stop,
-        )
-        if teacher_name == TEACHER:
-            model.delete_adapter(TEACHER)
-            model.set_adapter(CANDIDATE)
-
-        # -- training ------------------------------------------------------------------------------
-        params = LossParams(
-            gamma=cfg.loss.gamma,
-            beta=cfg.loss.beta,
-            future_window=cfg.loss.future_window,
-            edge_mask=cfg.loss.edge_mask,
-            signal_top_frac=cfg.loss.signal_top_frac,
-            random_frac=cfg.loss.random_frac,
-        )
-        run_key = f"{cfg.night}|{cfg.output_adapter_id}|{fp}"
-        export_reserve = (EXPORT_RESERVE_S if cfg.export.gguf else 0.0) + SAVE_RESERVE_S
-        trainer = Trainer(
-            model,
-            data.train_lessons,
-            data.anchors,
-            teacher,
-            params=params,
-            lr=cfg.optim.lr,
-            warmup_frac=cfg.optim.warmup_frac,
-            grad_clip=cfg.optim.grad_clip,
-            effective_batch=cfg.optim.effective_batch,
-            anchor_frac=cfg.loss.anchor_frac,
-            seed=cfg.seed,
-            checkpointer=Checkpointer(work / "checkpoint", run_key),
-            stop=opts.stop,
-            on_metric=lambda n, v, s: emitter.metric(n, v, s),
-            on_progress=lambda d, t: emitter.progress("training", 100.0 * d / max(1, t), f"step {d}/{t}"),
-            clock=clock,
-        )
-        emitter.progress("training", 0.0, f"{len(data.train_lessons)} lessons, {len(data.anchors)} anchors")
-        result = trainer.train(
-            TrainPlan(
-                max_steps=opts.max_steps,
-                deadline_s=deadline_s,
-                reserve_fn=eval_reserve_seconds(eval_tokens, export_reserve),
+        previous = checkpointer.peek()
+        if previous is not None and previous.get("trained"):
+            # -- training already finished in an interrupted run -----------------------------------
+            checkpointer.load_weights(model)
+            result = TrainResult.from_summary(previous.get("result") or {"steps": previous.get("step", 0)})
+            model.eval()
+            emitter.progress("training", 100.0, f"{result.steps} steps (trained in an earlier run)")
+        else:
+            result = _teacher_and_train(
+                cfg, model, data, emitter, opts, fp, checkpointer, deadline_s, eval_tokens, str(base_dir)
             )
-        )
-        emitter.progress("training", 100.0, f"{result.steps} steps ({result.stop_reason})")
         save_candidate(model, out_dir, str(base_dir))
         with (out_dir / "lessons.jsonl").open("w", encoding="utf-8") as f:
             for entry in lessons_manifest(records):
@@ -276,7 +315,11 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
                 load_frozen_adapter(model, cfg.best_adapter_dir, BEST)
                 best_name = BEST
             emitter.progress("evals_likelihood", 0.0, f"{len(tasks)} metrics")
-            evals = _run_evals(model, tasks, best_name, cfg, emitter, opts.stop, clock, deadline_s - export_reserve)
+            export_reserve = (EXPORT_RESERVE_S if cfg.export.gguf else 0.0) + SAVE_RESERVE_S
+            try:
+                evals = _run_evals(model, tasks, best_name, cfg, emitter, stop, clock, deadline_s - export_reserve)
+            except Interrupted as e:
+                raise Interrupted(e.reason, trained_note) from e
             write_json(work / "evals.json", evals.model_dump(mode="json"))
     finally:
         if watchdog is not None:
@@ -285,14 +328,19 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
     # -- export --------------------------------------------------------------------------------
     gguf_path: str | None = None
     if cfg.export.gguf:
+        stop.check("before the GGUF conversion", trained_note)
         emitter.progress("converting", 0.0, "convert_lora_to_gguf")
-        exported = convert_adapter(
-            out_dir,
-            base_dir,
-            expected_alpha=alpha,
-            llama_cpp=opts.llama_cpp_dir,
-            runner=opts.convert_runner,
-        )
+        try:
+            exported = convert_adapter(
+                out_dir,
+                base_dir,
+                expected_alpha=alpha,
+                llama_cpp=opts.llama_cpp_dir,
+                runner=opts.convert_runner,
+                should_stop=stop,
+            )
+        except Interrupted as e:
+            raise Interrupted(e.reason, trained_note) from e
         gguf_path = str(exported.gguf_path)
         emitter.progress("converting", 100.0, exported.gguf_path.name)
 
@@ -308,13 +356,95 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
         **({"train_loss": result.train_loss} if result.train_loss is not None else {}),
     )
     write_json(out_dir / "metrics.json", metrics.model_dump(mode="json"))
-    Checkpointer(work / "checkpoint", run_key).clear()
+    checkpointer.clear()
     emitter.done(
         str(out_dir),
         gguf_path,
         AdapterMetrics.model_validate(metrics.model_dump(exclude={"schema_version", "adapter_dir", "gguf_path"})),
     )
-    return RunOutcome(metrics, evals, targets.names, result.stop_reason)
+    return RunOutcome(metrics, evals, targets.names, result.stop_reason, data.max_train_tokens)
+
+
+def _teacher_and_train(
+    cfg: TrainerConfig,
+    model: Any,
+    data: PreparedData,
+    emitter: Emitter,
+    opts: RunOptions,
+    fp: str,
+    checkpointer: Checkpointer,
+    deadline_s: float,
+    eval_tokens: int,
+    base_dir: str,
+) -> TrainResult:
+    work = Path(cfg.work_dir)
+    # -- teacher pre-pass ----------------------------------------------------------------------
+    same_as_init = (
+        cfg.teacher_adapter_dir is not None
+        and cfg.init_adapter_dir is not None
+        and Path(cfg.teacher_adapter_dir).resolve() == Path(cfg.init_adapter_dir).resolve()
+    )
+    teacher_name: str | None = None
+    if cfg.teacher_adapter_dir and same_as_init:
+        # The untrained candidate *is* the active adapter: no second copy needed.
+        teacher_name = CANDIDATE
+    elif cfg.teacher_adapter_dir:
+        load_frozen_adapter(model, cfg.teacher_adapter_dir, TEACHER)
+        teacher_name = TEACHER
+    teacher = teacher_prepass(
+        model,
+        data.train_lessons,
+        cfg.loss.topk,
+        teacher_name,
+        fp,
+        work / "teacher_topk.safetensors",
+        progress=_progress_cb(emitter, "teacher", every=max(1, len(data.train_lessons) // 50)),
+        should_stop=opts.stop,
+    )
+    if teacher_name == TEACHER:
+        model.delete_adapter(TEACHER)
+        model.set_adapter(CANDIDATE)
+
+    # -- training ------------------------------------------------------------------------------
+    params = LossParams(
+        gamma=cfg.loss.gamma,
+        beta=cfg.loss.beta,
+        future_window=cfg.loss.future_window,
+        edge_mask=cfg.loss.edge_mask,
+        signal_top_frac=cfg.loss.signal_top_frac,
+        random_frac=cfg.loss.random_frac,
+    )
+    export_reserve = (EXPORT_RESERVE_S if cfg.export.gguf else 0.0) + SAVE_RESERVE_S
+    trainer = Trainer(
+        model,
+        data.train_lessons,
+        data.anchors,
+        teacher,
+        params=params,
+        lr=cfg.optim.lr,
+        warmup_frac=cfg.optim.warmup_frac,
+        grad_clip=cfg.optim.grad_clip,
+        effective_batch=cfg.optim.effective_batch,
+        anchor_frac=cfg.loss.anchor_frac,
+        seed=cfg.seed,
+        checkpointer=checkpointer,
+        stop=opts.stop,
+        on_metric=lambda n, v, s: emitter.metric(n, v, s),
+        on_progress=lambda d, t: emitter.progress("training", 100.0 * d / max(1, t), f"step {d}/{t}"),
+        clock=opts.clock,
+    )
+    emitter.progress("training", 0.0, f"{len(data.train_lessons)} lessons, {len(data.anchors)} anchors")
+    result = trainer.train(
+        TrainPlan(
+            max_steps=opts.max_steps,
+            deadline_s=deadline_s,
+            reserve_fn=eval_reserve_seconds(eval_tokens, export_reserve),
+        )
+    )
+    emitter.progress("training", 100.0, f"{result.steps} steps ({result.stop_reason})")
+    if result.nonfinite_steps:
+        emitter.error(f"{result.nonfinite_steps} training steps had non-finite values and were skipped", fatal=False)
+    return result
 
 
 __all__ = ["Interrupted", "RunError", "RunOptions", "RunOutcome", "run"]

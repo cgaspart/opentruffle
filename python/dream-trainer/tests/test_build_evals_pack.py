@@ -51,6 +51,55 @@ def test_manifest_covers_the_spec_with_pinned_sources() -> None:
         assert m["higher_is_better"] == (m["measure"] in ("accuracy", "loglik", "margin")), name
 
 
+def test_manifest_anchor_sets_reuse_pinned_chat_sources() -> None:
+    manifest = json.loads(MANIFEST.read_text())
+    anchors = manifest["anchors"]
+    assert anchors["file"] not in {m["file"] for m in manifest["metrics"].values()}
+    assert set(anchors["sets"]) == {"chat", "tools"}
+    for s in anchors["sets"].values():
+        assert manifest["metrics"][s["from_metric"]]["task"] == "chat" and s["n"] > 0
+
+
+def test_built_anchors_are_dataset_records_disjoint_from_the_evals(tmp_path: Path) -> None:
+    from ot_dream.config import AnchorRecord
+
+    pack = build_fixture_pack(tmp_path / "pack")
+    raw = json.loads((pack / "manifest.json").read_text())
+    assert raw["anchors"]["count"] == 2 * 3 and len(raw["anchors"]["sha256"]) == 64
+    lines = (pack / "anchors.jsonl").read_text().splitlines()
+    records = [AnchorRecord.model_validate_json(line) for line in lines]
+    assert len(records) == raw["anchors"]["count"]
+    assert all(r.source == "bundled" and r.completion.role == "assistant" for r in records)
+    tools = [r for r in records if r.id.startswith("bundled-tools-")]
+    chat = [r for r in records if r.id.startswith("bundled-chat-")]
+    assert len(tools) == len(chat) == 3
+    assert all(r.tools and r.completion.tool_calls for r in tools)
+    assert all(not r.tools and r.completion.content for r in chat)
+    # Never train on what the gate scores: the anchors exclude the metrics' eval subsets.
+    eval_ids = set()
+    for metric in ("multiturn_chat_ppl", "hermes_fc_traj_ppl"):
+        spec = load_manifest(pack).metrics[metric]
+        eval_ids |= {i.id.removeprefix(metric + "-") for i in load_items(pack, metric, spec)}  # type: ignore[attr-defined]
+    anchor_src_ids = {r.id.split("-", 2)[2] for r in records}
+    assert anchor_src_ids and not anchor_src_ids & eval_ids
+    # Deterministic: a rebuild writes the identical file.
+    again = build_fixture_pack(tmp_path / "again")
+    assert (again / "anchors.jsonl").read_bytes() == (pack / "anchors.jsonl").read_bytes()
+
+
+def test_anchor_errors() -> None:
+    bad = {"id": "x", "messages": [{"role": "user", "content": "hi"}]}
+    with pytest.raises(B.BuildError, match="final assistant turn"):
+        B.chat_item_to_anchor(bad, "a")
+    manifest = fixture_manifest()
+    manifest["anchors"]["sets"] = {"x": {"from_metric": "mmlu_pro", "n": 1}}
+    with pytest.raises(B.BuildError, match="not a chat metric"):
+        B.build_anchors(manifest, lambda *a: MANIFEST)
+    manifest["anchors"]["sets"] = {"x": {"from_metric": "nope", "n": 1}}
+    with pytest.raises(B.BuildError, match="unknown from_metric"):
+        B.build_anchors(manifest, lambda *a: MANIFEST)
+
+
 def test_sampling_is_deterministic_and_order_preserving() -> None:
     items = [{"id": str(i)} for i in range(100)]
     a = B.sample(items, 10, random.Random(B.stable_seed(1, "m")))
@@ -178,7 +227,9 @@ def test_rebuilding_one_metric_keeps_the_others(tmp_path: Path) -> None:
         return p
 
     after = B.build_pack(fixture_manifest(), out, fetch, only=["arc_challenge"], log=lambda m: None)
-    assert after["metrics"] == before["metrics"]
+    assert after["metrics"] == before["metrics"] and after["anchors"] == before["anchors"]
+    after = B.build_pack(fixture_manifest(), out, fetch, only=["anchors"], log=lambda m: None)
+    assert after == before
     with pytest.raises(B.BuildError, match="unknown metrics"):
         B.build_pack(fixture_manifest(), out, fetch, only=["nope"], log=lambda m: None)
 

@@ -7,7 +7,7 @@ license = "MIT"
 requires-python = ">=3.12"
 # Pinned to the stack proven on gfx1151 (spec §4.7.3). In the container torch comes from TheRock's
 # gfx1151 index (torch 2.11.0+rocm7.13) and bitsandbytes is built from source; on a dev machine
-# the CPU/MPS wheel from PyPI is used and NF4 quantisation is skipped (see ot_dream.modeling).
+# the CPU/MPS wheel from PyPI is used and NF4 runs only with OT_DREAM_QUANTIZE=1 (see ot_dream.modeling).
 dependencies = [
   "torch==2.11.0",
   "transformers==5.4.0",
@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Installed in the trainer image only (ROCm builds are not on PyPI).
-rocm = ["bitsandbytes>=0.50.0.dev0", "flash-linear-attention>=0.5,<0.6"]
+rocm = ["bitsandbytes>=0.50.0.dev0", "accelerate==1.16.0", "flash-linear-attention>=0.5,<0.6"]
 # gguf-py for the llama.cpp converters; the image installs it from the pinned llama.cpp checkout.
 gguf = ["gguf==0.19.0"]
 
@@ -27,7 +27,15 @@ gguf = ["gguf==0.19.0"]
 ot-dream = "ot_dream.cli:main"
 
 [dependency-groups]
-dev = ["pytest==9.2.0", "jsonschema==4.26.0", "ruff==0.17.6", "gguf==0.19.0"]
+dev = [
+  "pytest==9.2.0",
+  "jsonschema==4.26.0",
+  "ruff==0.17.6",
+  "gguf==0.19.0",
+  # NF4 on CPU: the quantisation path (fused experts included) is tested without a GPU.
+  "bitsandbytes==0.50.0",
+  "accelerate==1.16.0",
+]
 
 [build-system]
 requires = ["hatchling==1.29.0"]
@@ -42,7 +50,7 @@ default-groups = ["dev"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
-markers = ["llamacpp: needs a llama.cpp checkout (OT_LLAMA_CPP_DIR) for the real GGUF conversion"]
+markers = ["llamacpp: runs the real llama.cpp converter (OT_LLAMA_CPP_DIR, or a pinned sparse checkout fetched once)"]
 filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning"]
 
 [tool.ruff]

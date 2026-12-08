@@ -5,22 +5,31 @@ box instead of raising a clean OOM. The trainer therefore:
 
 * caps the PyTorch allocator at 80% (``PYTORCH_CUDA_ALLOC_CONF`` + per-process memory fraction),
 * checks the estimated peak against the container's cgroup limit (``--memory 96g``) and the host's
-  available memory before loading the model,
-* runs a watchdog that asks the training loop to checkpoint and stop when usage approaches the
-  cgroup limit, and
+  available memory before loading the model. The estimate reads the checkpoint's tensor headers and
+  counts exactly the tensors :mod:`ot_dream.quant` turns into NF4 (linear layers *and* fused routed
+  experts) at 4 bits and everything else (embeddings, n-gram tables, LM head, routers, norms) at 16,
+* runs a watchdog that asks the run to checkpoint and stop when the *working set* approaches the
+  cgroup limit. The working set is anonymous + kernel memory (``memory.current`` minus the
+  reclaimable file cache, which reading 100 GB of safetensors fills right up to the limit) plus the
+  GPU allocator's reserved memory (amdgpu GTT allocations are not charged to the memory cgroup), and
+  the host's ``MemAvailable`` must stay above a floor, and
 * reports ``peak_mem_gb`` in ``metrics.json``.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import resource
+import struct
 import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from .quant import checkpoint_param_quantized
 
 log = logging.getLogger("ot_dream.memory")
 
@@ -29,8 +38,10 @@ ALLOC_FRACTION = 0.8
 ALLOC_CONF = "expandable_segments:True,garbage_collection_threshold:0.8"
 #: Activations for 8K sequences with gradient checkpointing plus LoRA/optimizer state (§2.6).
 TRAIN_OVERHEAD_BYTES = 12 * GIB
-#: NF4 with double quant stores ~4.25 bits per 16-bit weight of a quantised linear layer.
+#: NF4 with double quant stores ~4.25 bits per 16-bit weight of a quantised tensor.
 NF4_RATIO = 0.27
+#: The watchdog also trips when the host has less than this much memory available.
+MIN_AVAILABLE_BYTES = 2 * GIB
 
 
 class MemoryBudgetError(RuntimeError):
@@ -63,13 +74,65 @@ def _read_int(path: Path) -> int | None:
     return value if value < (1 << 60) else None
 
 
+def _read_stat(path: Path) -> dict[str, int]:
+    out: dict[str, int] = {}
+    try:
+        for line in path.read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                out[parts[0]] = int(parts[1])
+    except OSError:
+        return {}
+    return out
+
+
 def cgroup_limit_bytes(root: Path = Path("/sys/fs/cgroup")) -> int | None:
     """Memory limit of this process's cgroup (v2 ``memory.max`` or v1 ``memory.limit_in_bytes``)."""
     return _read_int(root / "memory.max") or _read_int(root / "memory" / "memory.limit_in_bytes")
 
 
 def cgroup_usage_bytes(root: Path = Path("/sys/fs/cgroup")) -> int | None:
+    """Raw ``memory.current`` (page cache included)."""
     return _read_int(root / "memory.current") or _read_int(root / "memory" / "memory.usage_in_bytes")
+
+
+def cgroup_working_set_bytes(root: Path = Path("/sys/fs/cgroup")) -> int | None:
+    """Memory the cgroup cannot reclaim: usage minus the file-backed page cache.
+
+    ``memory.current`` counts the page cache of every safetensors shard read from ``/base``; the kernel
+    only reclaims it at the limit, so the raw value sits near ``memory.max`` on a healthy run. Shared
+    memory stays on the anon LRU, so subtracting ``active_file + inactive_file`` keeps it counted.
+    """
+    v2 = _read_int(root / "memory.current")
+    if v2 is not None:
+        stat = _read_stat(root / "memory.stat")
+        file_cache = stat.get("active_file", 0) + stat.get("inactive_file", 0)
+        return max(0, v2 - file_cache)
+    v1 = _read_int(root / "memory" / "memory.usage_in_bytes")
+    if v1 is not None:
+        stat = _read_stat(root / "memory" / "memory.stat")
+        file_cache = stat.get("total_active_file", stat.get("active_file", 0)) + stat.get(
+            "total_inactive_file", stat.get("inactive_file", 0)
+        )
+        return max(0, v1 - file_cache)
+    return None
+
+
+def device_reserved_bytes() -> int:
+    """Bytes held by the GPU caching allocator (GTT on Strix Halo, not charged to the memory cgroup)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0
+    return sum(int(torch.cuda.memory_reserved(d)) for d in range(torch.cuda.device_count()))
+
+
+def trainer_usage_bytes(root: Path = Path("/sys/fs/cgroup")) -> int | None:
+    """The watchdog's default usage reader: cgroup working set + GPU allocator reservations."""
+    ws = cgroup_working_set_bytes(root)
+    if ws is None:
+        return None
+    return ws + device_reserved_bytes()
 
 
 def available_bytes(meminfo: Path = Path("/proc/meminfo")) -> int | None:
@@ -107,6 +170,62 @@ def model_weight_bytes(model_dir: str | Path) -> int:
     return sum(p.stat().st_size for p in d.glob("*.safetensors"))
 
 
+# ---------------------------------------------------------------------------
+# Pre-load estimate
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WeightBreakdown:
+    """Parameter counts of a checkpoint, split by what an NF4 load does with them."""
+
+    quantized_params: int
+    kept_params: int
+
+    @property
+    def total_params(self) -> int:
+        return self.quantized_params + self.kept_params
+
+
+def _safetensors_header(path: Path) -> dict[str, dict[str, object]]:
+    with path.open("rb") as f:
+        raw = f.read(8)
+        if len(raw) != 8:
+            raise ValueError(f"{path}: not a safetensors file")
+        (n,) = struct.unpack("<Q", raw)
+        if n > 100 * 1024 * 1024:
+            raise ValueError(f"{path}: implausible safetensors header size {n}")
+        header = json.loads(f.read(n))
+    header.pop("__metadata__", None)
+    return header
+
+
+def checkpoint_breakdown(model_dir: str | Path) -> WeightBreakdown:
+    """Count quantised vs kept parameters from the shard headers (no tensor data is read).
+
+    A shard whose header cannot be parsed counts as kept, sized from its file (2 bytes per parameter),
+    so the estimate errs high.
+    """
+    quantized = kept = 0
+    for shard in sorted(Path(model_dir).glob("*.safetensors")):
+        try:
+            header = _safetensors_header(shard)
+        except (OSError, ValueError) as e:
+            log.warning("cannot read %s: %s; counting it as unquantised", shard, e)
+            kept += shard.stat().st_size // 2
+            continue
+        for name, info in header.items():
+            shape = tuple(int(d) for d in info.get("shape", ()))  # type: ignore[union-attr]
+            numel = 1
+            for d in shape:
+                numel *= d
+            if checkpoint_param_quantized(name, shape):
+                quantized += numel
+            else:
+                kept += numel
+    return WeightBreakdown(quantized, kept)
+
+
 @dataclass(frozen=True)
 class Budget:
     estimate: int
@@ -117,18 +236,17 @@ class Budget:
         return self.limit is None or self.estimate <= self.limit
 
 
-def estimate_peak_bytes(weight_bytes: int, quantized: bool, linear_share: float = 0.6) -> int:
-    """Rough peak: quantised linear layers at NF4, everything else (engram embeddings, experts) bf16.
+def estimate_peak_bytes(weights: WeightBreakdown, quantized: bool, dtype_bytes: int = 2) -> int:
+    """Peak estimate: NF4 tensors at ~4.25 bits, the rest at ``dtype_bytes``, plus training overhead.
 
-    ``linear_share`` is the fraction of checkpoint bytes in quantisable linear layers. For
-    Qwen4-35B-A3B (~114 GB bf16) about 60% are linear layers (~17.5 GB at NF4) and the bf16 n-gram
-    embeddings make up most of the rest (~40 GB), which gives the 70-80 GB peak of spec §2.6.
+    For Qwen4-35B-A3B that is ~17.5 GB of NF4 (linear layers and routed experts) plus ~40 GB of bf16
+    n-gram embeddings and the 12 GB activation/optimizer allowance: the 70-80 GB peak of spec §2.6.
     """
     if quantized:
-        weights = int(weight_bytes * linear_share * NF4_RATIO + weight_bytes * (1 - linear_share))
+        resident = int(weights.quantized_params * dtype_bytes * NF4_RATIO) + weights.kept_params * dtype_bytes
     else:
-        weights = weight_bytes
-    return weights + TRAIN_OVERHEAD_BYTES
+        resident = weights.total_params * dtype_bytes
+    return resident + TRAIN_OVERHEAD_BYTES
 
 
 def check_budget(
@@ -136,40 +254,55 @@ def check_budget(
     quantized: bool,
     limit_reader: Callable[[], int | None] = cgroup_limit_bytes,
     available_reader: Callable[[], int | None] = available_bytes,
+    dtype_bytes: int = 2,
 ) -> Budget:
-    est = estimate_peak_bytes(model_weight_bytes(model_dir), quantized)
+    weights = checkpoint_breakdown(model_dir)
+    est = estimate_peak_bytes(weights, quantized, dtype_bytes)
     limits = [v for v in (limit_reader(), available_reader()) if v is not None]
     budget = Budget(est, min(limits) if limits else None)
     if not budget.fits:
         raise MemoryBudgetError(
-            f"estimated peak {est / GIB:.1f} GiB exceeds the {budget.limit / GIB:.1f} GiB available"  # type: ignore[operator]
+            f"estimated peak {est / GIB:.1f} GiB exceeds the {budget.limit / GIB:.1f} GiB available "  # type: ignore[operator]
+            f"({weights.quantized_params / 1e9:.2f}B parameters NF4, {weights.kept_params / 1e9:.2f}B kept)"
         )
     log.info(
-        "memory budget: estimated peak %.1f GiB, limit %s",
+        "memory budget: estimated peak %.1f GiB (%.2fB params NF4, %.2fB kept), limit %s",
         est / GIB,
+        weights.quantized_params / 1e9,
+        weights.kept_params / 1e9,
         "none" if budget.limit is None else f"{budget.limit / GIB:.1f} GiB",
     )
     return budget
 
 
-class MemoryWatchdog:
-    """Polls memory usage; sets ``tripped`` when it exceeds ``threshold`` of the limit.
+# ---------------------------------------------------------------------------
+# Watchdog
+# ---------------------------------------------------------------------------
 
-    The training loop treats a trip like a SIGTERM: it saves a checkpoint and stops training early
-    instead of letting the box run out of unified memory.
+
+class MemoryWatchdog:
+    """Polls memory; sets ``tripped`` when the working set exceeds ``threshold`` of the cgroup limit
+    or the host's available memory drops below ``min_available``.
+
+    The run treats a trip like a SIGTERM: it saves what it can and stops instead of letting the box run
+    out of unified memory.
     """
 
     def __init__(
         self,
         threshold: float = 0.95,
         interval_s: float = 2.0,
-        usage_reader: Callable[[], int | None] = cgroup_usage_bytes,
+        usage_reader: Callable[[], int | None] = trainer_usage_bytes,
         limit_reader: Callable[[], int | None] = cgroup_limit_bytes,
+        available_reader: Callable[[], int | None] = available_bytes,
+        min_available: int = MIN_AVAILABLE_BYTES,
     ) -> None:
         self.threshold = threshold
         self.interval_s = interval_s
         self._usage = usage_reader
         self._limit = limit_reader
+        self._available = available_reader
+        self.min_available = min_available
         self._stop = threading.Event()
         self.tripped = threading.Event()
         self.reason: str | None = None
@@ -177,12 +310,17 @@ class MemoryWatchdog:
 
     def check_once(self) -> bool:
         limit = self._limit()
-        usage = self._usage()
-        if limit is None or usage is None:
-            return False
-        if usage >= self.threshold * limit:
+        usage = self._usage() if limit is not None else None
+        if limit is not None and usage is not None and usage >= self.threshold * limit:
             self.reason = (
                 f"memory usage {usage / GIB:.1f} GiB reached {self.threshold:.0%} of the {limit / GIB:.1f} GiB limit"
+            )
+            self.tripped.set()
+            return True
+        avail = self._available()
+        if avail is not None and avail < self.min_available:
+            self.reason = (
+                f"host memory available fell to {avail / GIB:.1f} GiB (floor {self.min_available / GIB:.1f} GiB)"
             )
             self.tripped.set()
             return True
@@ -195,8 +333,8 @@ class MemoryWatchdog:
                 return
 
     def start(self) -> MemoryWatchdog:
-        if self._limit() is None:
-            log.info("no cgroup memory limit; memory watchdog disabled")
+        if self._limit() is None and self._available() is None:
+            log.info("no cgroup limit and no /proc/meminfo; memory watchdog disabled")
             return self
         self._thread = threading.Thread(target=self._run, name="ot-dream-memwatch", daemon=True)
         self._thread.start()

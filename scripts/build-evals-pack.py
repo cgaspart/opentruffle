@@ -12,9 +12,12 @@ For each metric the source files are downloaded from the Hugging Face Hub at the
 converted to the trainer's item format (see ``python/dream-trainer/src/ot_dream/evals_likelihood.py``)
 and reduced to a fixed-seed subset of ``n`` items, so every night scores exactly the same items. The
 pack is ``<out>/<metric>.jsonl`` plus ``<out>/manifest.json`` (the source manifest with ``count`` and
-``sha256`` per metric). Gated datasets (FLORES+) need ``HF_TOKEN`` from an account that accepted
-their terms. The release workflow runs this once and ships the ~50 MB result; the box never
-downloads eval data at night.
+``sha256`` per metric). The manifest's ``anchors`` section adds ``<out>/anchors.jsonl``: bundled
+generic chat and tool-trajectory ``AnchorRecord`` lines for anchor replay (spec §4.7.4 step 8), drawn
+from the chat metrics' pinned sources minus the items those metrics score. Gated datasets (FLORES+)
+need ``HF_TOKEN`` from an account that accepted their terms. The release workflow runs this once and
+ships the ~50 MB result; the box never downloads eval data at night. The trainer reads the pack from
+``/evals`` (mounted read-only) and refuses to train without it.
 """
 
 from __future__ import annotations
@@ -511,6 +514,63 @@ def build_metric(name: str, spec: dict[str, Any], seed: int, fetch: Fetch) -> li
     return sample(items, int(spec["n"]), rng)
 
 
+def chat_item_to_anchor(item: Item, anchor_id: str) -> Item:
+    """A chat eval item (ends with the assistant turn) -> a dataset ``AnchorRecord`` with ``source='bundled'``."""
+    messages = item["messages"]
+    if len(messages) < 2 or messages[-1]["role"] != "assistant":
+        raise BuildError(f"{item['id']}: an anchor needs a prompt and a final assistant turn")
+    rec: Item = {
+        "type": "anchor",
+        "id": anchor_id,
+        "source": "bundled",
+        "prompt": messages[:-1],
+        "completion": messages[-1],
+    }
+    if item.get("tools"):
+        rec["tools"] = item["tools"]
+    return rec
+
+
+def build_anchors(manifest: dict[str, Any], fetch: Fetch) -> list[Item]:
+    """Bundled anchor-replay data (spec §4.7.4 step 8): generic chat and tool trajectories.
+
+    Each anchor set draws from the pinned source of one chat metric (``from_metric``) and excludes
+    exactly the items that metric's eval subset selected, so the model is never trained on what the
+    gate scores. The selection is a fixed-seed sample, like the metrics.
+    """
+    spec = manifest["anchors"]
+    seed = int(manifest["seed"])
+    out: list[Item] = []
+    for set_name, s in spec["sets"].items():
+        metric = s["from_metric"]
+        mspec = manifest["metrics"].get(metric)
+        if mspec is None:
+            raise BuildError(f"anchors.{set_name}: unknown from_metric {metric!r}")
+        src = mspec["source"]
+        if mspec["task"] != "chat" or src["builder"] not in BUILDERS:
+            raise BuildError(f"anchors.{set_name}: {metric} is not a chat metric")
+        held = {it["id"] for it in build_metric(metric, mspec, seed, fetch)}
+        files = [read_rows(fetch(src["repo"], src["revision"], f)) for f in src["files"]]
+        pool = [it for it in BUILDERS[src["builder"]](files, src, metric, random.Random(0)) if it["id"] not in held]
+        if not pool:
+            raise BuildError(f"anchors.{set_name}: no items left after excluding the {metric} eval subset")
+        rng = random.Random(stable_seed(seed, f"anchors.{set_name}"))
+        for it in sample(pool, int(s["n"]), rng):
+            out.append(chat_item_to_anchor(it, f"bundled-{set_name}-{it['id'].removeprefix(metric + '-')}"))
+    return out
+
+
+def _write_jsonl(path: Path, items: list[Item]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        for item in items:
+            f.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
+    tmp.replace(path)
+
+
+ANCHORS = "anchors"
+
+
 def build_pack(
     manifest: dict[str, Any],
     out: Path,
@@ -522,7 +582,8 @@ def build_pack(
         raise BuildError("unsupported eval manifest schema_version")
     out.mkdir(parents=True, exist_ok=True)
     selected = set(only) if only else None
-    unknown = (selected or set()) - set(manifest["metrics"])
+    known = set(manifest["metrics"]) | ({ANCHORS} if ANCHORS in manifest else set())
+    unknown = (selected or set()) - known
     if unknown:
         raise BuildError(f"unknown metrics: {sorted(unknown)}")
     seed = int(manifest["seed"])
@@ -530,23 +591,29 @@ def build_pack(
     previous: dict[str, Any] = {}
     prev_path = out / "manifest.json"
     if prev_path.is_file() and selected:
-        previous = json.loads(prev_path.read_text()).get("metrics", {})
+        previous = json.loads(prev_path.read_text())
     for name, spec in manifest["metrics"].items():
         if selected is not None and name not in selected:
-            if name in previous:
-                built[name] = previous[name]
+            if name in previous.get("metrics", {}):
+                built[name] = previous["metrics"][name]
             continue
         items = build_metric(name, spec, seed, fetch)
         path = out / spec["file"]
-        tmp = path.with_name(path.name + ".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            for item in items:
-                f.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
-        tmp.replace(path)
+        _write_jsonl(path, items)
         built[name] = {**spec, "count": len(items), "sha256": _sha256(path)}
         log(f"{name}: {len(items)} items -> {path.name}")
-    pack = {k: v for k, v in manifest.items() if k != "metrics"}
+    pack = {k: v for k, v in manifest.items() if k not in ("metrics", ANCHORS)}
     pack["metrics"] = built
+    if ANCHORS in manifest:
+        if selected is not None and ANCHORS not in selected:
+            if ANCHORS in previous:
+                pack[ANCHORS] = previous[ANCHORS]
+        else:
+            anchors = build_anchors(manifest, fetch)
+            path = out / manifest[ANCHORS]["file"]
+            _write_jsonl(path, anchors)
+            pack[ANCHORS] = {**manifest[ANCHORS], "count": len(anchors), "sha256": _sha256(path)}
+            log(f"{ANCHORS}: {len(anchors)} records -> {path.name}")
     (out / "manifest.json").write_text(json.dumps(pack, indent=2, ensure_ascii=False) + "\n")
     return pack
 
@@ -559,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--cache", type=Path, default=Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ot-evals"
     )
-    p.add_argument("--only", help="comma-separated metric names to (re)build")
+    p.add_argument("--only", help='comma-separated metric names (or "anchors") to (re)build')
     args = p.parse_args(argv)
     manifest = json.loads(args.manifest.read_text())
     only = [m.strip() for m in args.only.split(",")] if args.only else None
