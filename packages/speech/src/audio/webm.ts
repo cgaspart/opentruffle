@@ -1,0 +1,241 @@
+import { AudioDecodeError } from './errors.js';
+
+/**
+ * Incremental WebM/Matroska audio demuxer, enough for MediaRecorder output (`audio/webm;codecs=opus`):
+ * the Segment and Clusters usually have unknown sizes, so the parser walks elements flat, descending
+ * into the containers it cares about and skipping everything else by size.
+ */
+
+const ID = {
+  EBML: 0x1a45dfa3,
+  Segment: 0x18538067,
+  Cluster: 0x1f43b675,
+  BlockGroup: 0xa0,
+  Block: 0xa1,
+  SimpleBlock: 0xa3,
+  Tracks: 0x1654ae6b,
+  TrackEntry: 0xae,
+  TrackNumber: 0xd7,
+  TrackType: 0x83,
+  CodecID: 0x86,
+  CodecPrivate: 0x63a2,
+  CodecDelay: 0x56aa,
+  Audio: 0xe1,
+  SamplingFrequency: 0xb5,
+  Channels: 0x9f,
+} as const;
+
+/** Containers descended into regardless of their (possibly unknown) size. */
+const ENTER = new Set<number>([ID.Segment, ID.Cluster, ID.BlockGroup]);
+/** Elements read whole and parsed. */
+const READ = new Set<number>([ID.Tracks, ID.SimpleBlock, ID.Block]);
+/** Upper bound for a buffered element (Tracks or one block). */
+const MAX_ELEMENT = 8 * 1024 * 1024;
+
+export const isWebm = (b: Uint8Array): boolean =>
+  b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3;
+
+export interface WebmAudioTrack {
+  number: number;
+  codecId: string;
+  codecPrivate: Uint8Array | null;
+  codecDelayNs: number;
+  channels: number;
+  sampleRate: number;
+}
+
+interface Vint {
+  value: number;
+  length: number;
+  unknown: boolean;
+}
+
+/** EBML variable-length integer. `keepMarker` for element IDs. Returns null when incomplete. */
+function readVint(b: Uint8Array, at: number, keepMarker: boolean): Vint | null {
+  if (at >= b.length) return null;
+  const first = b[at]!;
+  if (first === 0) throw new AudioDecodeError('invalid EBML variable-length integer');
+  let length = 1;
+  while (!(first & (0x80 >> (length - 1)))) length++;
+  if (length > 8) throw new AudioDecodeError('invalid EBML variable-length integer');
+  if (at + length > b.length) return null;
+  let value = keepMarker ? first : first & (0xff >> length);
+  let allOnes = (first & (0xff >> length)) === 0xff >> length;
+  for (let i = 1; i < length; i++) {
+    const byte = b[at + i]!;
+    value = value * 256 + byte;
+    if (byte !== 0xff) allOnes = false;
+  }
+  return { value, length, unknown: !keepMarker && allOnes };
+}
+
+function readUint(b: Uint8Array): number {
+  let v = 0;
+  for (const byte of b) v = v * 256 + byte;
+  return v;
+}
+
+function readFloat(b: Uint8Array): number {
+  const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  if (b.length === 4) return view.getFloat32(0, false);
+  if (b.length === 8) return view.getFloat64(0, false);
+  return 0;
+}
+
+/** Iterate the children of a fully buffered master element body. */
+function* children(body: Uint8Array): Generator<{ id: number; data: Uint8Array }> {
+  let off = 0;
+  while (off < body.length) {
+    const id = readVint(body, off, true);
+    if (!id) break;
+    const size = readVint(body, off + id.length, false);
+    if (!size || size.unknown) break;
+    const start = off + id.length + size.length;
+    const end = Math.min(body.length, start + size.value);
+    yield { id: id.value, data: body.subarray(start, end) };
+    off = end;
+  }
+}
+
+function parseTracks(body: Uint8Array): WebmAudioTrack | null {
+  for (const entry of children(body)) {
+    if (entry.id !== ID.TrackEntry) continue;
+    const t: WebmAudioTrack = {
+      number: 0,
+      codecId: '',
+      codecPrivate: null,
+      codecDelayNs: 0,
+      channels: 1,
+      sampleRate: 48_000,
+    };
+    let type = 0;
+    for (const el of children(entry.data)) {
+      if (el.id === ID.TrackNumber) t.number = readUint(el.data);
+      else if (el.id === ID.TrackType) type = readUint(el.data);
+      else if (el.id === ID.CodecID) t.codecId = new TextDecoder().decode(el.data).replace(/\0+$/, '');
+      else if (el.id === ID.CodecPrivate) t.codecPrivate = el.data.slice();
+      else if (el.id === ID.CodecDelay) t.codecDelayNs = readUint(el.data);
+      else if (el.id === ID.Audio) {
+        for (const a of children(el.data)) {
+          if (a.id === ID.Channels) t.channels = readUint(a.data) || 1;
+          else if (a.id === ID.SamplingFrequency) t.sampleRate = readFloat(a.data) || t.sampleRate;
+        }
+      }
+    }
+    if (type === 2 || t.codecId.startsWith('A_')) return t;
+  }
+  return null;
+}
+
+/** Split a (Simple)Block body into its frames when it belongs to `track`. */
+function blockFrames(block: Uint8Array, track: number): Uint8Array[] {
+  const tn = readVint(block, 0, false);
+  if (!tn) throw new AudioDecodeError('truncated WebM block');
+  if (tn.value !== track) return [];
+  let off = tn.length + 3; // int16 timecode + flags
+  if (off > block.length) throw new AudioDecodeError('truncated WebM block');
+  const flags = block[tn.length + 2]!;
+  const lacing = (flags >> 1) & 0x03;
+  if (lacing === 0) return [block.subarray(off)];
+  const count = block[off++]! + 1;
+  const sizes: number[] = [];
+  if (lacing === 1) {
+    // Xiph lacing
+    for (let i = 0; i < count - 1; i++) {
+      let s = 0;
+      let byte: number;
+      do {
+        byte = block[off++]!;
+        s += byte;
+      } while (byte === 255 && off < block.length);
+      sizes.push(s);
+    }
+  } else if (lacing === 3) {
+    // EBML lacing: first size as a vint, the rest as signed differences.
+    const first = readVint(block, off, false);
+    if (!first) throw new AudioDecodeError('truncated EBML lacing');
+    off += first.length;
+    sizes.push(first.value);
+    for (let i = 1; i < count - 1; i++) {
+      const d = readVint(block, off, false);
+      if (!d) throw new AudioDecodeError('truncated EBML lacing');
+      off += d.length;
+      const bias = 2 ** (7 * d.length - 1) - 1;
+      sizes.push(sizes[i - 1]! + (d.value - bias));
+    }
+  } else {
+    // Fixed-size lacing
+    const each = Math.floor((block.length - off) / count);
+    for (let i = 0; i < count - 1; i++) sizes.push(each);
+  }
+  const used = sizes.reduce((a, b) => a + b, 0);
+  sizes.push(block.length - off - used);
+  const frames: Uint8Array[] = [];
+  for (const s of sizes) {
+    if (s < 0 || off + s > block.length) throw new AudioDecodeError('invalid WebM lacing');
+    frames.push(block.subarray(off, off + s));
+    off += s;
+  }
+  return frames;
+}
+
+export class WebmDemuxer {
+  private buf = new Uint8Array(0);
+  /** Bytes of the current element still to skip. */
+  private skip = 0;
+  track: WebmAudioTrack | null = null;
+
+  /** Push bytes; returns the audio frames completed so far (copies, in stream order). */
+  push(bytes: Uint8Array): Uint8Array[] {
+    let input = bytes;
+    if (this.skip > 0) {
+      const n = Math.min(this.skip, input.length);
+      this.skip -= n;
+      input = input.subarray(n);
+    }
+    if (input.length) {
+      const merged = new Uint8Array(this.buf.length + input.length);
+      merged.set(this.buf, 0);
+      merged.set(input, this.buf.length);
+      this.buf = merged;
+    }
+    const frames: Uint8Array[] = [];
+    let off = 0;
+    while (off < this.buf.length) {
+      const id = readVint(this.buf, off, true);
+      if (!id) break;
+      const size = readVint(this.buf, off + id.length, false);
+      if (!size) break;
+      const headerLen = id.length + size.length;
+      if (ENTER.has(id.value)) {
+        off += headerLen;
+        continue;
+      }
+      if (size.unknown) throw new AudioDecodeError(`unsupported unknown-size WebM element 0x${id.value.toString(16)}`);
+      if (READ.has(id.value)) {
+        if (size.value > MAX_ELEMENT) throw new AudioDecodeError('WebM element too large');
+        if (off + headerLen + size.value > this.buf.length) break;
+        const body = this.buf.subarray(off + headerLen, off + headerLen + size.value);
+        if (id.value === ID.Tracks) {
+          const t = parseTracks(body);
+          if (t && !this.track) this.track = t;
+        } else if (this.track) {
+          for (const f of blockFrames(body, this.track.number)) frames.push(f.slice());
+        }
+        off += headerLen + size.value;
+        continue;
+      }
+      // Skip anything else (EBML header, SeekHead, Info, Cues, Tags, Void, Timecode, ...).
+      const avail = this.buf.length - off - headerLen;
+      if (size.value <= avail) {
+        off += headerLen + size.value;
+      } else {
+        this.skip = size.value - avail;
+        off = this.buf.length;
+      }
+    }
+    this.buf = this.buf.slice(off);
+    if (this.buf.length > MAX_ELEMENT + 16) throw new AudioDecodeError('WebM stream could not be parsed');
+    return frames;
+  }
+}
