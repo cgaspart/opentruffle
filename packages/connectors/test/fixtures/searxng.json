@@ -1,0 +1,77 @@
+{
+  "query": "strix halo llama.cpp",
+  "number_of_results": 0,
+  "results": [
+    {
+      "url": "https://github.com/ggml-org/llama.cpp/discussions/12345?utm_source=searx#top",
+      "title": "Vulkan performance on  Strix Halo",
+      "content": "Benchmarks of llama.cpp with the Vulkan backend on the Ryzen AI Max+ 395 ...",
+      "engine": "google",
+      "parsed_url": ["https", "github.com", "/ggml-org/llama.cpp/discussions/12345", "", "utm_source=searx", "top"],
+      "template": "default.html",
+      "engines": ["google", "duckduckgo"],
+      "positions": [1, 2],
+      "publishedDate": "2026-10-02T00:00:00",
+      "score": 4.5,
+      "category": "general",
+      "thumbnail": "",
+      "priority": ""
+    },
+    {
+      "url": "https://www.phoronix.com/review/amd-strix-halo-llm",
+      "title": "AMD Strix Halo LLM benchmarks",
+      "content": "Testing large language models on the 128GB Framework Desktop.",
+      "engine": "bing",
+      "engines": ["bing"],
+      "positions": [2],
+      "publishedDate": null,
+      "score": 2.25,
+      "category": "general",
+      "img_src": "https://www.phoronix.com/assets/thumb.jpg"
+    },
+    {
+      "url": "https://phoronix.com/review/amd-strix-halo-llm/",
+      "title": "AMD Strix Halo LLM benchmarks - Phoronix",
+      "content": "",
+      "engine": "brave",
+      "engines": ["brave"],
+      "score": 1.0,
+      "category": "general"
+    },
+    {
+      "url": "javascript:alert(1)",
+      "title": "bad",
+      "content": "should be dropped",
+      "engine": "evil",
+      "score": 0.5
+    },
+    {
+      "url": "https://news.example.org/strix",
+      "title": "Strix Halo boxes ship",
+      "content": "News coverage",
+      "engine": "bing news",
+      "engines": ["bing news"],
+      "publishedDate": "2026-11-20T08:30:00Z",
+      "score": 3.0,
+      "category": "news"
+    }
+  ],
+  "answers": [
+    { "answer": "Strix Halo is AMD's Ryzen AI Max series.", "url": "https://amd.com", "engine": "wikipedia" }
+  ],
+  "corrections": [],
+  "infoboxes": [
+    {
+      "infobox": "AMD Ryzen AI Max",
+      "id": "https://en.wikipedia.org/wiki/Ryzen_AI_Max",
+      "content": "Series of  APUs codenamed Strix Halo.",
+      "img_src": null,
+      "urls": [{ "title": "Wikipedia", "url": "https://en.wikipedia.org/wiki/Ryzen_AI_Max" }],
+      "attributes": [{ "label": "Release", "value": "2025" }, { "label": "Image", "value": { "src": "x.png" } }],
+      "engine": "wikipedia",
+      "engines": ["wikipedia"]
+    }
+  ],
+  "suggestions": ["strix halo rocm", "strix halo  vulkan"],
+  "unresponsive_engines": [["qwant", "timeout"], ["startpage", "CAPTCHA"]]
+}

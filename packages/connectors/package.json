@@ -2,7 +2,7 @@
   "name": "@opentruffle/connectors",
   "version": "0.0.0",
   "private": true,
-  "description": "Built-in apps (google, imap, caldav, slack, telegram, spotify, notion, github, ha, files, web).",
+  "description": "Built-in apps (google, imap, caldav, slack, telegram, discord, spotify, notion, github, homeassistant, files, alphavantage, arxiv, archive) and the web_search / web_fetch tools.",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -22,5 +22,13 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@mozilla/readability": "0.6.0",
+    "@opentruffle/shared": "workspace:*",
+    "fast-xml-parser": "5.12.1",
+    "linkedom": "0.18.15",
+    "zod": "4.6.7"
   }
 }

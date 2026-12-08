@@ -1,0 +1,21 @@
+{
+  "requestId": "abc",
+  "autopromptString": "Here is a page about LoRA:",
+  "results": [
+    {
+      "id": "https://arxiv.org/abs/2106.09685",
+      "title": "LoRA: Low-Rank Adaptation of Large Language Models",
+      "url": "https://arxiv.org/abs/2106.09685",
+      "publishedDate": "2021-06-17T00:00:00.000Z",
+      "author": "Edward J. Hu",
+      "score": 0.42,
+      "highlights": ["We propose Low-Rank Adaptation, or LoRA,", "which freezes the pretrained model weights"]
+    },
+    {
+      "id": "https://example.com/blog",
+      "title": "",
+      "url": "https://example.com/blog",
+      "text": "A long blog post about adapters and fine-tuning that goes on and on."
+    }
+  ]
+}

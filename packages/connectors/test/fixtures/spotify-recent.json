@@ -1,0 +1,42 @@
+{
+  "items": [
+    {
+      "played_at": "2026-12-08T09:30:00.000Z",
+      "track": {
+        "id": "t3",
+        "name": "Clair de Lune",
+        "uri": "spotify:track:t3",
+        "duration_ms": 300000,
+        "artists": [{ "id": "a2", "name": "Claude Debussy", "uri": "spotify:artist:a2" }],
+        "album": { "id": "al2", "name": "Suite bergamasque", "uri": "spotify:album:al2" },
+        "external_urls": { "spotify": "https://open.spotify.com/track/t3" }
+      }
+    },
+    {
+      "played_at": "2026-12-08T09:20:00.000Z",
+      "track": {
+        "id": "t2",
+        "name": "Gymnopédie No. 1",
+        "uri": "spotify:track:t2",
+        "duration_ms": 200000,
+        "artists": [{ "id": "a1", "name": "Erik Satie", "uri": "spotify:artist:a1" }],
+        "album": { "id": "al1", "name": "Gymnopédies", "uri": "spotify:album:al1" },
+        "external_urls": { "spotify": "https://open.spotify.com/track/t2" }
+      }
+    },
+    {
+      "played_at": "2026-12-08T09:10:00.000Z",
+      "track": {
+        "id": "t1",
+        "name": "Gnossienne No. 1",
+        "uri": "spotify:track:t1",
+        "duration_ms": 220000,
+        "artists": [{ "id": "a1", "name": "Erik Satie", "uri": "spotify:artist:a1" }],
+        "album": { "id": "al1", "name": "Gymnopédies", "uri": "spotify:album:al1" },
+        "external_urls": { "spotify": "https://open.spotify.com/track/t1" }
+      }
+    }
+  ],
+  "next": null,
+  "cursors": { "after": "1765186200000", "before": "1765185000000" }
+}

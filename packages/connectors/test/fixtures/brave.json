@@ -1,0 +1,25 @@
+{
+  "type": "search",
+  "query": { "original": "sourdough hydration", "altered": "sourdough bread hydration" },
+  "web": {
+    "type": "search",
+    "results": [
+      {
+        "title": "The <strong>Sourdough</strong> Hydration Guide",
+        "url": "https://bread.example.com/hydration",
+        "description": "How much water? A guide to <strong>hydration</strong> &amp; crumb.",
+        "page_age": "2025-03-14T00:00:00",
+        "profile": { "name": "Bread Example" },
+        "meta_url": { "hostname": "bread.example.com" },
+        "thumbnail": { "src": "https://imgs.search.brave.com/x.jpg" },
+        "extra_snippets": ["75% is a good start."]
+      },
+      {
+        "title": "Hydration calculator",
+        "url": "https://calc.example.com/",
+        "description": "Compute &#39;baker&#39;s percentages&#39;.",
+        "meta_url": { "hostname": "calc.example.com" }
+      }
+    ]
+  }
+}
