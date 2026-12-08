@@ -44,12 +44,12 @@ SKIP_PATTERNS: list[str] = [
     r"(.*\.)?lm_head$",
     r"(.*\.)?embed_tokens$",
     # Qwen4 n-gram ("engram") embedding tables and per-layer embeddings, wherever they sit.
-    r"(.*\.)?[^.]*(ngram|engram|per_layer)[^.]*(\..*)?$",
+    r"(.*\.)?[^.]*(ngram|engram|per_layer|ple_)[^.]*(\..*)?$",
     # MoE routers.
     r"(.*\.)?mlp\.gate$",
     r"(.*\.)?shared_expert_gate$",
     # Vision tower and the multi-token-prediction head.
-    r"(.*\.)?(visual|vision_tower|mtp[^.]*)(\..*)?$",
+    r"(.*\.)?(visual|vision_tower|vision_model|mtp[^.]*)(\..*)?$",
 ]
 
 #: Names of fused expert parameters, as ``[num_experts, out_features, in_features]``.

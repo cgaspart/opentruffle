@@ -59,9 +59,13 @@ class DistillOutput:
 
 
 def log1mexp(x: torch.Tensor) -> torch.Tensor:
-    """``log(1 - exp(x))`` for ``x <= 0``, stable at both ends; the result is floored at ``OTHER_MIN_LOGP``."""
-    x = torch.clamp(x, max=-1e-12)
-    out = torch.where(x > -LN2, torch.log(-torch.expm1(x)), torch.log1p(-torch.exp(x)))
+    """``log(1 - exp(x))`` for ``x <= 0``, stable in both value and autograd at both ends."""
+    # Double-where prevents NaN gradients from the inactive log1p(-exp(x)) branch when exp(x) -> 1.0 in fp32.
+    x = torch.clamp(x, max=-1e-10)
+    is_near_zero = x > -LN2
+    x_hi = torch.where(is_near_zero, x, torch.full_like(x, -LN2))
+    x_lo = torch.where(is_near_zero, torch.full_like(x, -LN2), x)
+    out = torch.where(is_near_zero, torch.log((-torch.expm1(x_hi)).clamp(min=1e-30)), torch.log1p(-torch.exp(x_lo)))
     return torch.clamp(out, min=OTHER_MIN_LOGP)
 
 
@@ -77,11 +81,21 @@ def teacher_support(topk_logp: torch.Tensor, other_logp: torch.Tensor) -> torch.
 
 
 def student_support(student_logits: torch.Tensor, topk_idx: torch.Tensor) -> torch.Tensor:
-    """Student log-probs on the teacher's top-k ids plus the student's own remaining mass."""
+    """Student log-probs on the teacher's top-k ids plus the student's own remaining mass.
+
+    Computes the remaining-mass bucket directly via masked logsumexp over the non-top-k logits so
+    confident tokens never suffer fp32 catastrophic cancellation or NaN autograd in ``log(1 - exp(x))``.
+    """
     logits = student_logits.float()
+    idx = topk_idx.long()
     lse = torch.logsumexp(logits, dim=-1, keepdim=True)
-    gathered = torch.gather(logits, -1, topk_idx.long()) - lse
-    return with_other(gathered)
+    gathered = torch.gather(logits, -1, idx) - lse
+    if idx.shape[-1] >= logits.shape[-1]:
+        other = torch.full(logits.shape[:-1], OTHER_MIN_LOGP, dtype=logits.dtype, device=logits.device)
+    else:
+        masked = logits.scatter(-1, idx, float("-inf"))
+        other = torch.clamp(torch.logsumexp(masked, dim=-1) - lse.squeeze(-1), min=OTHER_MIN_LOGP)
+    return torch.cat([gathered, other.unsqueeze(-1)], dim=-1)
 
 
 def kl_div(logp: torch.Tensor, logq: torch.Tensor) -> torch.Tensor:
@@ -218,25 +232,33 @@ def distill_loss(
         raise ValueError(f"student has {student_logits.shape[0]} positions, teacher {topk_idx.shape[0]}")
     n = student_logits.shape[0]
     device = student_logits.device
-    log_ps = student_support(student_logits, topk_idx.to(device))
+    topk_idx_dev = topk_idx.to(device)
     log_pt = teacher_support(topk_logp.to(device).float(), other_logp.to(device).float())
 
     mask = edge_mask(n, params.edge_mask, device)
+    # Selection and diagnostics run without autograd so unselected tokens never allocate backward
+    # buffers or poison gradients.
     with torch.no_grad():
-        d = js_div(log_ps.detach(), log_pt)
+        log_ps_ng = student_support(student_logits.detach(), topk_idx_dev)
+        d = js_div(log_ps_ng, log_pt)
         t = tau.observe(d[mask])
         alpha = torch.sigmoid(params.gamma * (t - d))
         w = future_weights(d, mask, params.beta, params.future_window)
         selected = select_tokens(w * d, mask, params.signal_top_frac, params.random_frac, generator)
+        kl_rev_det = kl_div(log_ps_ng, log_pt)
+        kl_fwd_det = kl_div(log_pt, log_ps_ng)
 
-    kl_rev = kl_div(log_ps, log_pt)
-    kl_fwd = kl_div(log_pt, log_ps)
-    per_token = alpha * kl_rev + (1.0 - alpha) * kl_fwd
     n_sel = int(selected.sum().item())
     if n_sel == 0:
         loss = student_logits.sum() * 0.0
     else:
-        loss = (w * per_token)[selected].sum() / n_sel
+        log_ps_sel = student_support(student_logits[selected], topk_idx_dev[selected])
+        log_pt_sel = log_pt[selected]
+        kl_rev_sel = kl_div(log_ps_sel, log_pt_sel)
+        kl_fwd_sel = kl_div(log_pt_sel, log_ps_sel)
+        alpha_sel = alpha[selected]
+        per_token_sel = alpha_sel * kl_rev_sel + (1.0 - alpha_sel) * kl_fwd_sel
+        loss = (w[selected] * per_token_sel).sum() / n_sel
     return DistillOutput(
         loss=loss,
         d=d,
@@ -244,26 +266,44 @@ def distill_loss(
         weights=w,
         mask=mask,
         selected=selected,
-        kl_reverse=kl_rev.detach(),
-        kl_forward=kl_fwd.detach(),
+        kl_reverse=kl_rev_det,
+        kl_forward=kl_fwd_det,
     )
 
 
-def anchor_loss(student_logits: torch.Tensor, base_logits: torch.Tensor, edge: int) -> torch.Tensor:
-    """Anchor replay: mean over masked completion tokens of ``KL(p_s‖p_base)`` on the full vocabulary."""
+def anchor_loss(student_logits: torch.Tensor, base_logits: torch.Tensor, edge: int, chunk_size: int = 128) -> torch.Tensor:
+    """Anchor replay: mean over masked completion tokens of ``KL(p_s‖p_base)`` on the full vocabulary.
+
+    Chunked along the sequence dimension so full-vocab fp32 log-softmax never materialises a
+    multi-gigabyte ``[T, V]`` activation block on 8K sequences.
+    """
     n = student_logits.shape[0]
     mask = edge_mask(n, edge, student_logits.device)
     if not mask.any():
         return student_logits.sum() * 0.0
-    log_ps = F.log_softmax(student_logits[mask].float(), dim=-1)
-    log_pb = F.log_softmax(base_logits[mask].float(), dim=-1)
-    return kl_div(log_ps, log_pb).mean()
+    s_masked = student_logits[mask]
+    b_masked = base_logits[mask]
+    total_tokens = s_masked.shape[0]
+    acc = student_logits.new_zeros((), dtype=torch.float32)
+    for start in range(0, total_tokens, chunk_size):
+        end = min(start + chunk_size, total_tokens)
+        log_ps = F.log_softmax(s_masked[start:end].float(), dim=-1)
+        with torch.no_grad():
+            log_pb = F.log_softmax(b_masked[start:end].detach().float(), dim=-1)
+        acc = acc + kl_div(log_ps, log_pb).sum()
+    return acc / total_tokens
 
 
 def topk_with_other(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Teacher pre-pass: top-k ids, their log-probs and the log of the remaining mass."""
-    logp = F.log_softmax(logits.float(), dim=-1)
+    f = logits.float()
+    lse = torch.logsumexp(f, dim=-1, keepdim=True)
+    logp = f - lse
     k = min(k, logp.shape[-1])
     vals, idx = torch.topk(logp, k, dim=-1)
-    other = log1mexp(torch.logsumexp(vals, dim=-1))
+    if k >= f.shape[-1]:
+        other = torch.full(f.shape[:-1], OTHER_MIN_LOGP, dtype=f.dtype, device=f.device)
+    else:
+        masked = f.scatter(-1, idx, float("-inf"))
+        other = torch.clamp(torch.logsumexp(masked, dim=-1) - lse.squeeze(-1), min=OTHER_MIN_LOGP)
     return idx, vals, other

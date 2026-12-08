@@ -113,7 +113,8 @@ export function createGufoEngine(o: GufoEngineOptions): ChatEngine & { readonly 
         return true;
       }
       await res.text().catch(() => '');
-      if (unsupportedStatus(res.status)) slotsUnsupported = true;
+      // 404 is a routine slot-save miss; only 405/501 mean the build has no slot endpoints.
+      if (res.status === 405 || res.status === 501) slotsUnsupported = true;
       if (unsupportedStatus(res.status) || res.status === 400) return false;
       throw new EngineError('http', `gufo slot ${slot} restore failed (${res.status})`, { status: res.status });
     },

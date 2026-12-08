@@ -4,7 +4,10 @@ import { Outlet, useRouter } from '@tanstack/react-router';
 import { useEffect } from 'react';
 import { Toaster } from '../components/ui/Toaster';
 import { onUnauthorized } from '../lib/api';
+import { forgetEventCursor } from '../lib/events';
 import { qk } from '../lib/query';
+import { useRunStore, useStreamStore } from '../lib/stores';
+import { useConvoUi } from '../views/convo/store';
 
 /** Root of every route: toasts and the global "session expired → login" handler. */
 export function RootLayout() {
@@ -13,6 +16,10 @@ export function RootLayout() {
   useEffect(
     () =>
       onUnauthorized(() => {
+        forgetEventCursor();
+        useStreamStore.getState().clearAll();
+        useRunStore.getState().reset();
+        useConvoUi.getState().reset();
         const prev = qc.getQueryData<AuthStatus>(qk.authStatus);
         qc.setQueryData<AuthStatus>(qk.authStatus, {
           setup_complete: prev?.setup_complete ?? true,

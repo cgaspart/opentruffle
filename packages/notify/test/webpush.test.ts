@@ -73,6 +73,7 @@ describe('Web Push through a mock push service', () => {
   beforeEach(async () => {
     push = await mockPushService();
     h = harness();
+    h.config = { ...h.config, dev: true };
   });
   afterEach(async () => {
     await push.close();
@@ -326,12 +327,25 @@ describe('push subscription route', () => {
 });
 
 describe('payload helpers', () => {
-  it('resolves links against the public URL and rejects other schemes', () => {
+  it('resolves links against the public URL and rejects external origins or other schemes', () => {
     const base = 'https://box.ts.net';
     expect(resolveLink('/convo?node=1', base)).toBe('https://box.ts.net/convo?node=1');
-    expect(resolveLink('https://other.example/x', base)).toBe('https://other.example/x');
+    expect(resolveLink('https://box.ts.net/home', base)).toBe('https://box.ts.net/home');
+    expect(resolveLink('https://other.example/x', base)).toBe('https://box.ts.net/');
     expect(resolveLink('javascript:alert(1)', base)).toBe('https://box.ts.net/');
     expect(resolveLink(undefined, base)).toBe('https://box.ts.net/');
+  });
+
+  it('rejects loopback and private push endpoints in production mode', () => {
+    const keys = browserKeys();
+    const mk = (endpoint: string) => ({ endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } });
+    expect(() => normaliseSubscription(mk('http://127.0.0.1:7301/push'))).toThrow(SubscriptionError);
+    expect(() => normaliseSubscription(mk('https://192.168.1.5/push'))).toThrow(SubscriptionError);
+    expect(() => normaliseSubscription(mk('https://169.254.169.254/latest'))).toThrow(SubscriptionError);
+    expect(() => normaliseSubscription(mk('https://user:pass@push.example/x'))).toThrow(SubscriptionError);
+    expect(normaliseSubscription(mk('http://127.0.0.1:9999/push'), { allowLocalHttp: true }).endpoint).toBe(
+      'http://127.0.0.1:9999/push',
+    );
   });
 
   it('shrinks oversized notifications to fit one push record', () => {

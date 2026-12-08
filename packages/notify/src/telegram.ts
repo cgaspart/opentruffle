@@ -1,5 +1,6 @@
 import type { Urgency } from '@opentruffle/shared';
 import { type ChannelResult, classifyHttpStatus, mapUrgency, parseRetryAfter } from './policy.js';
+import { readBoundedText } from './webpush.js';
 
 /**
  * Telegram fallback channel (§3.5): a bot message to the owner's chat through the Bot API
@@ -62,12 +63,16 @@ interface TelegramResponse {
 
 /** Send one notification. Never throws. */
 export async function sendTelegram(m: TelegramMessage, o: TelegramOptions): Promise<ChannelResult> {
+  if (!o.token || /[\s/?#\\]/.test(o.token)) {
+    return { ok: false, transient: false, error: 'invalid telegram bot token format' };
+  }
   const url = `${(o.apiBase ?? TELEGRAM_API_BASE).replace(/\/+$/, '')}/bot${o.token}/sendMessage`;
   let res: Response;
   try {
     res = await o.fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
+      redirect: 'error',
       body: JSON.stringify({
         chat_id: o.chatId,
         text: formatTelegramText(m),
@@ -83,16 +88,18 @@ export async function sendTelegram(m: TelegramMessage, o: TelegramOptions): Prom
   }
   let data: TelegramResponse | null = null;
   try {
-    data = (await res.json()) as TelegramResponse;
+    const text = await readBoundedText(res, 64 * 1024);
+    data = text ? (JSON.parse(text) as TelegramResponse) : null;
   } catch {
     data = null;
   }
   if (res.ok && data?.ok) return { ok: true, status: res.status };
   const kind = classifyHttpStatus(res.status);
   const description = redact(data?.description ?? res.statusText ?? '', o.token);
+  const rawRetry = data?.parameters?.retry_after;
   const retryAfterMs =
-    data?.parameters?.retry_after !== undefined
-      ? data.parameters.retry_after * 1000
+    typeof rawRetry === 'number' && Number.isFinite(rawRetry) && rawRetry >= 0
+      ? rawRetry * 1000
       : parseRetryAfter(res.headers.get('retry-after'), (o.now ?? Date.now)());
   return {
     ok: false,

@@ -285,7 +285,61 @@ async function errorMessage(res: Response): Promise<string> {
 }
 
 function isAbort(e: unknown, signal?: AbortSignal): boolean {
-  return Boolean(signal?.aborted) || (e instanceof Error && (e.name === 'AbortError' || e.name === 'TimeoutError'));
+  return Boolean(signal?.aborted) || (e instanceof Error && e.name === 'AbortError');
+}
+
+/** Extract inline `<think>...</think>` segments from text when no structured reasoning_content is present. */
+function splitInlineThink(text: string): { thinking: string; text: string } {
+  const thinkParts: string[] = [];
+  const cleaned = text.replace(/<think>([\s\S]*?)<\/think>/g, (_m, inner: string) => {
+    if (inner) thinkParts.push(inner);
+    return '';
+  });
+  return { thinking: thinkParts.join(''), text: cleaned };
+}
+
+/** Incremental `<think>...</think>` splitter for streaming deltas. */
+function createThinkSplitter() {
+  const OPEN = '<think>';
+  const CLOSE = '</think>';
+  let inThink = false;
+  let buf = '';
+  const push = (chunk: string): { type: 'thinking' | 'text'; delta: string }[] => {
+    buf += chunk;
+    const out: { type: 'thinking' | 'text'; delta: string }[] = [];
+    for (;;) {
+      const tag = inThink ? CLOSE : OPEN;
+      const idx = buf.indexOf(tag);
+      if (idx >= 0) {
+        if (idx > 0) out.push({ type: inThink ? 'thinking' : 'text', delta: buf.slice(0, idx) });
+        buf = buf.slice(idx + tag.length);
+        inThink = !inThink;
+        continue;
+      }
+      // Keep a trailing prefix that might be the start of the tag.
+      let hold = 0;
+      for (let len = Math.min(tag.length - 1, buf.length); len > 0; len--) {
+        if (buf.endsWith(tag.slice(0, len))) {
+          hold = len;
+          break;
+        }
+      }
+      const emitLen = buf.length - hold;
+      if (emitLen > 0) {
+        out.push({ type: inThink ? 'thinking' : 'text', delta: buf.slice(0, emitLen) });
+        buf = buf.slice(emitLen);
+      }
+      break;
+    }
+    return out;
+  };
+  const flush = (): { type: 'thinking' | 'text'; delta: string }[] => {
+    if (!buf) return [];
+    const rest = buf;
+    buf = '';
+    return [{ type: inThink ? 'thinking' : 'text', delta: rest }];
+  };
+  return { push, flush };
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +441,8 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
     if (!res.body) throw new EngineError('bad_response', 'streaming response has no body');
 
     const calls = new Map<number, { id: string; name: string; args: string }>();
+    const thinkSplitter = createThinkSplitter();
+    let sawStructuredThinking = false;
     let finish: unknown;
     let usage: Usage | undefined;
     let sawDone = false;
@@ -397,7 +453,7 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
           break;
         }
         let obj: {
-          error?: { message?: string; code?: number } | string;
+          error?: { message?: string; code?: number | string } | string;
           choices?: { delta?: Record<string, unknown>; finish_reason?: string | null }[];
           usage?: WireUsage;
           timings?: WireTimings;
@@ -409,16 +465,24 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
         }
         if (obj.error) {
           const msg = typeof obj.error === 'string' ? obj.error : (obj.error.message ?? 'engine error');
-          const status = typeof obj.error === 'object' ? obj.error.code : undefined;
-          throw new EngineError('http', `engine error mid-stream: ${msg}`, status ? { status } : {});
+          const rawCode = typeof obj.error === 'object' ? obj.error.code : undefined;
+          const status = typeof rawCode === 'number' ? rawCode : undefined;
+          throw new EngineError('http', `engine error mid-stream: ${msg}`, status !== undefined ? { status } : {});
         }
         const choice = obj.choices?.[0];
         const delta = choice?.delta;
         if (delta) {
           if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+            sawStructuredThinking = true;
             yield { type: 'thinking', delta: delta.reasoning_content };
           }
-          if (typeof delta.content === 'string' && delta.content) yield { type: 'text', delta: delta.content };
+          if (typeof delta.content === 'string' && delta.content) {
+            if (sawStructuredThinking) {
+              yield { type: 'text', delta: delta.content };
+            } else {
+              for (const part of thinkSplitter.push(delta.content)) yield part;
+            }
+          }
           const tcs = delta.tool_calls as
             | { index?: number; id?: string; function?: { name?: string; arguments?: string } }[]
             | undefined;
@@ -454,6 +518,9 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
       if (e instanceof EngineError) throw e;
       throw new EngineError('disconnected', `engine stream dropped: ${(e as Error).message}`, { cause: e });
     }
+    if (!sawStructuredThinking) {
+      for (const part of thinkSplitter.flush()) yield part;
+    }
     if (signal?.aborted) {
       yield { type: 'done', finish_reason: 'abort' };
       return;
@@ -487,6 +554,7 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
       throw new EngineError('disconnected', `engine response dropped: ${(e as Error).message}`, { cause: e });
     });
     let obj: {
+      error?: { message?: string; code?: number | string } | string;
       choices?: {
         finish_reason?: string;
         message?: { content?: string | null; reasoning_content?: string; tool_calls?: ToolCall[] };
@@ -498,6 +566,12 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
       obj = JSON.parse(raw);
     } catch (e) {
       throw new EngineError('bad_response', `invalid completion JSON: ${raw.slice(0, 200)}`, { cause: e, text: raw });
+    }
+    if (obj.error) {
+      const msg = typeof obj.error === 'string' ? obj.error : (obj.error.message ?? 'engine error');
+      const rawCode = typeof obj.error === 'object' ? obj.error.code : undefined;
+      const status = typeof rawCode === 'number' ? rawCode : undefined;
+      throw new EngineError('http', `engine error: ${msg}`, status !== undefined ? { status } : {});
     }
     const choice = obj.choices?.[0];
     if (!choice?.message) throw new EngineError('bad_response', 'completion has no message', { text: raw });
@@ -512,13 +586,16 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
       type: 'function',
       function: { name: c.function?.name ?? '', arguments: c.function?.arguments ?? '' },
     }));
-    const text = msg.content ?? '';
+    const rawText = msg.content ?? '';
+    const inline = !msg.reasoning_content && rawText.includes('<think>') ? splitInlineThink(rawText) : null;
+    const text = inline ? inline.text : rawText;
     const result: ChatResult = {
       text,
       tool_calls: toolCalls,
       finish_reason: mapFinish(choice.finish_reason, toolCalls.length > 0),
     };
-    if (msg.reasoning_content) result.thinking = msg.reasoning_content;
+    const thinking = msg.reasoning_content || inline?.thinking;
+    if (thinking) result.thinking = thinking;
     const usage = mapUsage(obj.usage, obj.timings);
     if (usage) result.usage = usage;
     const rf = req.response_format?.type;

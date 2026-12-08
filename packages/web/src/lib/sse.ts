@@ -191,7 +191,7 @@ export function createEventStream(o: EventStreamOptions): EventStream {
   };
 
   const handle = (m: SseMessage) => {
-    if (m.retry !== undefined) serverRetry = m.retry;
+    if (m.retry !== undefined) serverRetry = Math.max(500, m.retry);
     if (m.event === '__retry' || m.event === 'message') return;
     const seq = m.id !== null && m.id !== '' ? Number(m.id) : Number.NaN;
     const type = m.event as EventType;
@@ -225,7 +225,8 @@ export function createEventStream(o: EventStreamOptions): EventStream {
   const schedule = () => {
     if (!running) return;
     setStatus('reconnecting');
-    const base = serverRetry ?? backoff[Math.min(attempt, backoff.length - 1)] ?? 30000;
+    const scheduled = backoff[Math.min(attempt, backoff.length - 1)] ?? 30000;
+    const base = serverRetry !== null ? Math.max(serverRetry, scheduled) : scheduled;
     attempt += 1;
     const ms = Math.round(base * (0.8 + rand() * 0.4));
     timer = st(() => {
@@ -255,12 +256,18 @@ export function createEventStream(o: EventStreamOptions): EventStream {
       schedule();
       return;
     }
+    if (myCtrl.signal.aborted || !running) {
+      void res.body?.cancel().catch(() => {});
+      return;
+    }
     if (res.status === 401) {
+      void res.body?.cancel().catch(() => {});
       running = false;
       setStatus('unauthorized');
       return;
     }
     if (!res.ok || !res.body) {
+      void res.body?.cancel().catch(() => {});
       schedule();
       return;
     }
@@ -281,9 +288,10 @@ export function createEventStream(o: EventStreamOptions): EventStream {
     } catch {
       // network drop: fall through to reconnect
     } finally {
+      void reader.cancel().catch(() => {});
       parser.end();
     }
-    if (myCtrl.signal.aborted) return;
+    if (myCtrl.signal.aborted || !running) return;
     schedule();
   }
 

@@ -1,6 +1,9 @@
 import type { MeetingAudioAck } from '@opentruffle/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiRequestError } from '../../src/lib/api.ts';
+import { safeRedirect } from '../../src/lib/auth.ts';
+import type { NodesData } from '../../src/lib/convo-cache.ts';
+import { applyEvent } from '../../src/lib/events.ts';
 import { isAllowedClass, isHttpUrl, isLocalImageSrc, renderImageToken } from '../../src/lib/markdown.ts';
 import {
   type ActiveMeeting,
@@ -10,7 +13,11 @@ import {
   mergeTranscript,
   normalizeMeeting,
 } from '../../src/lib/meeting.ts';
+import { resolveNavigate } from '../../src/lib/push-payload.ts';
+import { createQueryClient, qk } from '../../src/lib/query.ts';
 import { shouldAutoSpeak, speechText } from '../../src/lib/speech.ts';
+import { createEventStream } from '../../src/lib/sse.ts';
+import { useStreamStore } from '../../src/lib/stores.ts';
 import type { AudioSource, Recording } from '../../src/lib/voice.ts';
 import { buildRows, nearestRowIndex } from '../../src/views/convo/grouping.ts';
 import { node } from './helpers.ts';
@@ -278,5 +285,95 @@ describe('meeting recorder', () => {
     expect(mergeTranscript('', ' hello ')).toBe('hello');
     expect(mergeTranscript('hello', 'hello there')).toBe('hello there');
     expect(mergeTranscript('hello', 'again')).toBe('hello again');
+  });
+});
+
+describe('Wave 1 review regressions (web)', () => {
+  it('resolveNavigate blocks opaque-path / non-http(s) / double-slash open redirects', () => {
+    const origin = 'https://box.local';
+    expect(resolveNavigate('foo:@evil.com/phish', origin)).toBe(`${origin}/`);
+    expect(resolveNavigate('javascript:alert(1)', origin)).toBe(`${origin}/`);
+    expect(resolveNavigate('data:text/html,<script>1</script>', origin)).toBe(`${origin}/`);
+    expect(resolveNavigate('https://evil.example//evil.com/phish', origin)).toBe(`${origin}/`);
+    expect(resolveNavigate('https://other.local/convo/3?a=1#b', origin)).toBe(`${origin}/convo/3?a=1#b`);
+  });
+
+  it('safeRedirect blocks backslash and protocol-relative open redirects', () => {
+    expect(safeRedirect('/\\evil.com')).toBe('/');
+    expect(safeRedirect('//evil.com')).toBe('/');
+    expect(safeRedirect('/login?redirect=/convo')).toBe('/');
+    expect(safeRedirect('/convo/3?x=1#top')).toBe('/convo/3?x=1#top');
+  });
+
+  it('keeps approval queries cached indefinitely until logout', () => {
+    const qc = createQueryClient();
+    expect(qc.getQueryDefaults(['approval']).gcTime).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  it('preserves exponential backoff even when server sends a small retry hint', async () => {
+    const delays: number[] = [];
+    const pending: (() => void)[] = [];
+    let call = 0;
+    const enc = new TextEncoder();
+    const fakeFetch = vi.fn(async () => {
+      call += 1;
+      if (call === 1) {
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode('retry: 10\n\n'));
+            c.close();
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      return new Response(null, { status: 503 });
+    }) as unknown as typeof globalThis.fetch;
+    const s = createEventStream({
+      fetch: fakeFetch,
+      onEvent: () => {},
+      backoff: [100, 1000, 2000],
+      random: () => 0.5,
+      setTimeout: (fn, ms) => {
+        delays.push(ms);
+        pending.push(fn);
+      },
+      clearTimeout: () => {},
+    });
+    s.start();
+    await new Promise((r) => setTimeout(r, 10));
+    pending.shift()!();
+    await new Promise((r) => setTimeout(r, 10));
+    pending.shift()!();
+    await new Promise((r) => setTimeout(r, 10));
+    // First retry clamped to >= 500ms, subsequent retries honor exponential backoff (>= 1000, 2000).
+    expect(delays).toEqual([500, 1000, 2000]);
+    s.stop();
+  });
+
+  it('clears stream buffer on terminal node.updated and never downgrades a completed node', () => {
+    const qc = createQueryClient();
+    useStreamStore.getState().clearAll();
+    const streaming = node({ id: 50, role: 'assistant', status: 'streaming', content: '' });
+    qc.setQueryData<NodesData>(qk.nodes(0), { pages: [{ nodes: [streaming], has_more: false }], pageParams: [null] });
+    useStreamStore.getState().append(50, 'text', 'partial');
+    applyEvent(qc, {
+      seq: 1,
+      ts: 0,
+      type: 'node.updated',
+      payload: { node: { ...streaming, status: 'ok', content: 'final' } },
+    });
+    expect(useStreamStore.getState().buffers[50]).toBeUndefined();
+    expect(qc.getQueryData<NodesData>(qk.nodes(0))!.pages[0]!.nodes[0]!.status).toBe('ok');
+
+    // A stale streaming update must not downgrade the completed node.
+    applyEvent(qc, {
+      seq: 2,
+      ts: 0,
+      type: 'node.updated',
+      payload: { node: { ...streaming, status: 'streaming', content: 'stale' } },
+    });
+    const stored = qc.getQueryData<NodesData>(qk.nodes(0))!.pages[0]!.nodes[0]!;
+    expect(stored.status).toBe('ok');
+    expect(stored.content).toBe('final');
   });
 });

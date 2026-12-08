@@ -14,7 +14,7 @@ export const qk = {
 };
 
 export function createQueryClient(): QueryClient {
-  return new QueryClient({
+  const qc = new QueryClient({
     defaultOptions: {
       queries: {
         // SSE keeps caches fresh; refetching on focus would only duplicate that.
@@ -28,6 +28,9 @@ export function createQueryClient(): QueryClient {
       mutations: { retry: false },
     },
   });
+  // Approvals arrive over SSE without a dedicated GET route; keep them cached until logout.
+  qc.setQueryDefaults(['approval'], { gcTime: Number.POSITIVE_INFINITY });
+  return qc;
 }
 
 export const queryClient: QueryClient = createQueryClient();

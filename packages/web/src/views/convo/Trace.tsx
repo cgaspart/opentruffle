@@ -4,8 +4,48 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useId, useState } from 'react';
 import { cx } from '../../components/ui/cx';
 import { liveContent } from '../../lib/convo';
-import { useStreamStore } from '../../lib/stores';
+import { useStreamBuffer } from '../../lib/stores';
 import { humanizeTool, listPhrase, prettyJson } from './format';
+
+function TraceThinkingItem({ node }: { node: Node }) {
+  const buf = useStreamBuffer(node.id);
+  const text = liveContent(node, buf?.thinking || buf?.text);
+  return (
+    <li className="font-serif text-[15.5px] leading-relaxed whitespace-pre-wrap text-ink-2 italic">{text || '…'}</li>
+  );
+}
+
+function TraceToolCallItem({ node, result }: { node: Node; result: Node | undefined }) {
+  const buf = useStreamBuffer(node.id);
+  const d = (node.data ?? {}) as Partial<ToolCallNodeData>;
+  const rd = (result?.data ?? {}) as Partial<ToolResultNodeData>;
+  const argsLive = buf?.tool_args;
+  const hasSavedArgs =
+    d.args !== undefined &&
+    d.args !== null &&
+    (typeof d.args !== 'object' || Object.keys(d.args as Record<string, unknown>).length > 0);
+  const argsText = argsLive ? (hasSavedArgs ? `${prettyJson(d.args)}${argsLive}` : argsLive) : prettyJson(d.args);
+  return (
+    <li className="text-[13px]">
+      <p className="font-medium text-ink">
+        {humanizeTool(d.name ?? 'tool')} <code className="font-mono text-[11.5px] text-ink-3">{d.name}</code>
+      </p>
+      <pre className="mt-1 max-h-48 overflow-auto rounded-[12px] bg-accent-soft px-3 py-2 font-mono text-[12px] whitespace-pre-wrap text-ink-2">
+        {argsText}
+      </pre>
+      {result ? (
+        <pre
+          className={cx(
+            'mt-1.5 max-h-48 overflow-auto rounded-[12px] px-3 py-2 font-mono text-[12px] whitespace-pre-wrap',
+            rd.is_error ? 'bg-stop-soft text-stop' : 'bg-go-soft text-ink-2',
+          )}
+        >
+          {prettyJson(rd.result ?? result.content, 1600)}
+        </pre>
+      ) : null}
+    </li>
+  );
+}
 
 /**
  * Thinking and tool calls, collapsed above the answer (§1.2 C16). One line summarises what
@@ -14,7 +54,6 @@ import { humanizeTool, listPhrase, prettyJson } from './format';
 export function Trace({ nodes, active }: { nodes: Node[]; active: boolean }) {
   const [open, setOpen] = useState(false);
   const panelId = useId();
-  const buffers = useStreamStore((s) => s.buffers);
   if (nodes.length === 0) return null;
 
   const thinking = nodes.filter((n) => n.kind === 'thinking');
@@ -70,42 +109,12 @@ export function Trace({ nodes, active }: { nodes: Node[]; active: boolean }) {
             <ol className="mt-1 ml-1 flex flex-col gap-3 border-l border-line py-1 pl-4">
               {nodes.map((n) => {
                 if (n.kind === 'thinking') {
-                  const text = liveContent(n, buffers[n.id]?.thinking || buffers[n.id]?.text);
-                  return (
-                    <li
-                      key={n.id}
-                      className="font-serif text-[15.5px] leading-relaxed whitespace-pre-wrap text-ink-2 italic"
-                    >
-                      {text || '…'}
-                    </li>
-                  );
+                  return <TraceThinkingItem key={n.id} node={n} />;
                 }
                 if (n.kind === 'tool_call') {
                   const d = (n.data ?? {}) as Partial<ToolCallNodeData>;
                   const res = d.tool_call_id ? results.get(d.tool_call_id) : undefined;
-                  const rd = (res?.data ?? {}) as Partial<ToolResultNodeData>;
-                  const argsLive = buffers[n.id]?.tool_args;
-                  return (
-                    <li key={n.id} className="text-[13px]">
-                      <p className="font-medium text-ink">
-                        {humanizeTool(d.name ?? 'tool')}{' '}
-                        <code className="font-mono text-[11.5px] text-ink-3">{d.name}</code>
-                      </p>
-                      <pre className="mt-1 max-h-48 overflow-auto rounded-[12px] bg-accent-soft px-3 py-2 font-mono text-[12px] whitespace-pre-wrap text-ink-2">
-                        {argsLive ? `${prettyJson(d.args)}${argsLive}` : prettyJson(d.args)}
-                      </pre>
-                      {res ? (
-                        <pre
-                          className={cx(
-                            'mt-1.5 max-h-48 overflow-auto rounded-[12px] px-3 py-2 font-mono text-[12px] whitespace-pre-wrap',
-                            rd.is_error ? 'bg-stop-soft text-stop' : 'bg-go-soft text-ink-2',
-                          )}
-                        >
-                          {prettyJson(rd.result ?? res.content, 1600)}
-                        </pre>
-                      ) : null}
-                    </li>
-                  );
+                  return <TraceToolCallItem key={n.id} node={n} result={res} />;
                 }
                 return null;
               })}

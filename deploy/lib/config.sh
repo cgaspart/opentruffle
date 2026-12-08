@@ -198,14 +198,15 @@ ot_cred_seal() {
   local name=$1 out=$2 secret
   secret=$(cat)
   if ot_is_dry_run; then
-    printf '+ systemd-creds encrypt --with-key=auto --uid=%s --name=%s - %s\n' "$OT_USER" "$name" "$out"
+    printf '+ systemd-creds encrypt --with-key=auto --uid=%s --name=%s - - >%s\n' "$OT_USER" "$name" "$out"
     return 0
   fi
   local tmp
   tmp=$(mktemp "$(dirname "$out")/.cred.XXXXXX")
-  if ! printf '%s' "$secret" | systemd-creds encrypt --with-key=auto --uid="$OT_USER" --name="$name" - "$tmp" 2>/dev/null; then
+  chmod 0600 "$tmp"
+  if ! printf '%s' "$secret" | systemd-creds encrypt --with-key=auto --uid="$OT_USER" --name="$name" - - >"$tmp" 2>/dev/null; then
     ot_warn "systemd-creds --with-key=auto failed for '$name'; retrying with the host key"
-    printf '%s' "$secret" | systemd-creds encrypt --with-key=host --uid="$OT_USER" --name="$name" - "$tmp" ||
+    printf '%s' "$secret" | systemd-creds encrypt --with-key=host --uid="$OT_USER" --name="$name" - - >"$tmp" ||
       {
         rm -f "$tmp"
         ot_die "systemd-creds could not seal '$name'"
@@ -245,6 +246,17 @@ ot_hex_to_bin() {
   printf '%b' "$escaped"
 }
 
+# Normalise OpenSSL's P-256 private scalar hex to exactly 64 hex chars (32 bytes):
+# OpenSSL may omit leading zero bytes (<64 chars) or add a leading 00 sign byte (66 chars).
+ot_vapid_normalize_priv() {
+  local priv=$1
+  [[ "$priv" =~ ^[0-9a-fA-F]+$ ]] || ot_die "unexpected VAPID private key format"
+  while ((${#priv} < 64)); do priv="0$priv"; done
+  priv=${priv: -64}
+  [[ "$priv" =~ ^[0-9a-fA-F]{64}$ && "$priv" =~ [1-9a-fA-F] ]] || ot_die "unexpected VAPID private key format"
+  printf '%s' "$priv"
+}
+
 # Generate a VAPID (P-256) key pair as JSON:
 # {"public_key":"<b64url 65-byte uncompressed point>","private_key":"<b64url 32 bytes>","subject":"..."}
 ot_vapid_generate() {
@@ -259,9 +271,7 @@ ot_vapid_generate() {
   rm -rf "$dir"
   priv=$(awk '/^priv:/ {f=1; next} /^pub:/ {f=0} f' <<<"$text" | tr -d ' :\n')
   pub=$(awk '/^pub:/ {f=1; next} /^[A-Za-z]/ {f=0} f' <<<"$text" | tr -d ' :\n')
-  # OpenSSL may print a leading 00 byte or drop leading zero bytes; normalise to 32 bytes.
-  priv=${priv: -64}
-  while ((${#priv} < 64)); do priv="0$priv"; done
+  priv=$(ot_vapid_normalize_priv "$priv")
   [[ ${#pub} == 130 && "$pub" == 04* ]] || ot_die "unexpected VAPID public key format"
   printf '{"public_key":"%s","private_key":"%s","subject":"mailto:admin@%s"}' \
     "$(ot_hex_to_bin <<<"$pub" | ot_b64url)" "$(ot_hex_to_bin <<<"$priv" | ot_b64url)" "$OT_LAN_HOSTNAME"
@@ -340,14 +350,17 @@ ot_lan_sans() {
 ot_lan_ca_create() {
   local host
   host=$(ot_short_hostname || true)
-  openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "$OT_TLS_DIR/ca.key.new" -out "$OT_TLS_DIR/ca.crt.new" -days "$OT_CA_DAYS" \
-    -subj "/O=opentruffle/CN=opentruffle local CA${host:+ ($host)}" \
-    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
-    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
-    -addext 'subjectKeyIdentifier=hash' \
-    -addext 'nameConstraints=critical,permitted;DNS:local,permitted;DNS:localhost,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:10.0.0.0/255.0.0.0,permitted;IP:172.16.0.0/255.240.0.0,permitted;IP:192.168.0.0/255.255.0.0' \
-    2>/dev/null || ot_die "openssl could not create the LAN CA"
+  (
+    umask 077
+    openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -keyout "$OT_TLS_DIR/ca.key.new" -out "$OT_TLS_DIR/ca.crt.new" -days "$OT_CA_DAYS" \
+      -subj "/O=opentruffle/CN=opentruffle local CA${host:+ ($host)}" \
+      -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+      -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+      -addext 'subjectKeyIdentifier=hash' \
+      -addext 'nameConstraints=critical,permitted;DNS:local,permitted;DNS:localhost,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:10.0.0.0/255.0.0.0,permitted;IP:172.16.0.0/255.240.0.0,permitted;IP:192.168.0.0/255.255.0.0' \
+      2>/dev/null
+  ) || ot_die "openssl could not create the LAN CA"
   chmod 0600 "$OT_TLS_DIR/ca.key.new"
   chmod 0644 "$OT_TLS_DIR/ca.crt.new"
   mv -f "$OT_TLS_DIR/ca.key.new" "$OT_TLS_DIR/ca.key"

@@ -83,6 +83,7 @@ RUN set -eu \
  && git clone --filter=blob:none "${BNB_REPO}" /tmp/bnb \
  && git -C /tmp/bnb checkout --detach "${BNB_REF}" \
  && export ROCM_PATH="$(rocm-sdk path --root)" \
+ && export BNB_ROCM_VERSION="${BNB_ROCM_VERSION}" \
  && export PATH="${ROCM_PATH}/bin:${PATH}" \
  && cmake -S /tmp/bnb -B /tmp/bnb/build -G Ninja \
       -DCOMPUTE_BACKEND=hip -DBNB_ROCM_ARCH="${GPU_TARGET}" -DCMAKE_HIP_ARCHITECTURES="${GPU_TARGET}" \
@@ -150,7 +151,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MIOPEN_FIND_MODE=2
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates python3.12 libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1 \
+ && apt-get install -y --no-install-recommends ca-certificates python3.12 libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1 libgomp1 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /opt/venv /opt/venv

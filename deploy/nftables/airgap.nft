@@ -15,6 +15,12 @@ table inet opentruffle_airgap {
 
   chain out {
     type filter hook output priority 0; policy accept;
+    # Drop DNS/DoT (including local stub 127.0.0.53 and LAN resolvers) and
+    # Tailscale egress (IPv6 ULA fd7a:115c:a1e0::/48 and tailscale* interfaces)
+    # before the loopback/LAN accepts so DNS tunneling or Tailscale cannot bypass air-gap.
+    meta skuid "opentruffle" th dport { 53, 853 } counter name "drops" drop
+    meta skuid "opentruffle" ip6 daddr fd7a:115c:a1e0::/48 counter name "drops" drop
+    meta skuid "opentruffle" oifname "tailscale*" counter name "drops" drop
     meta skuid "opentruffle" ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept
     meta skuid "opentruffle" ip6 daddr { ::1, fc00::/7, fe80::/10 } accept
     meta skuid "opentruffle" counter name "drops" drop

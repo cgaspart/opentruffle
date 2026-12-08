@@ -14,6 +14,7 @@ import { createHash, type Hash } from 'node:crypto';
 import {
   createReadStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -23,7 +24,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { sleep } from '@opentruffle/kernel';
 import {
   DATA_SUBDIRS,
@@ -150,14 +151,59 @@ async function hashFile(path: string, ...hashes: Hash[]): Promise<void> {
   });
 }
 
-/** Default extractor: `tar -xjf <archive> -C <dest>`. */
-export const tarExtract = (archive: string, destDir: string): Promise<void> =>
-  new Promise((resolve, reject) => {
-    execFile('tar', ['-xjf', archive, '-C', destDir], { timeout: 30 * 60_000 }, (err, _out, stderr) => {
-      if (err) reject(new RegistryError(`extracting ${archive} failed: ${String(stderr || err.message).trim()}`));
-      else resolve();
+/** Resolve `relPath` strictly inside `rootDir`, rejecting traversal (`..`), absolute paths and NULs. */
+function safeModelPath(rootDir: string, relPath: string): string {
+  if (!relPath || relPath.includes('\0') || isAbsolute(relPath)) {
+    throw new RegistryError(`unsafe model path: ${JSON.stringify(relPath)}`);
+  }
+  const root = resolve(rootDir);
+  const full = resolve(root, relPath);
+  const rel = relative(root, full);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new RegistryError(`model path escapes models directory: ${relPath}`);
+  }
+  return full;
+}
+
+/** Verify archive members before extraction: no absolute paths, no `..`, no symlinks/hardlinks/devices. */
+function inspectTarArchive(archive: string): Promise<void> {
+  return new Promise((resolveDone, reject) => {
+    execFile('tar', ['-tvjf', archive], { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new RegistryError(`inspecting ${archive} failed: ${String(stderr || err.message).trim()}`));
+        return;
+      }
+      for (const rawLine of stdout.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const typeChar = line[0];
+        if (typeChar !== '-' && typeChar !== 'd') {
+          reject(new RegistryError(`archive ${archive} contains disallowed entry type '${typeChar}': ${line}`));
+          return;
+        }
+        // POSIX/GNU/BSD `tar -tv` prints mode, links/owner, size, date, time, then path.
+        const tokens = line.split(/\s+/);
+        const member = tokens.slice(5).join(' ');
+        if (!member || member.startsWith('/') || member.split('/').includes('..') || member.includes('\0')) {
+          reject(new RegistryError(`archive ${archive} contains unsafe path: ${member}`));
+          return;
+        }
+      }
+      resolveDone();
     });
   });
+}
+
+/** Default extractor: inspects members then runs `tar -xojf <archive> -C <dest>`. */
+export const tarExtract = async (archive: string, destDir: string): Promise<void> => {
+  await inspectTarArchive(archive);
+  await new Promise<void>((resolveDone, reject) => {
+    execFile('tar', ['-xojf', archive, '-C', destDir], { timeout: 30 * 60_000 }, (err, _out, stderr) => {
+      if (err) reject(new RegistryError(`extracting ${archive} failed: ${String(stderr || err.message).trim()}`));
+      else resolveDone();
+    });
+  });
+};
 
 function isAbort(e: unknown, signal?: AbortSignal): boolean {
   return Boolean(signal?.aborted) || (e instanceof Error && e.name === 'AbortError');
@@ -218,13 +264,28 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
       lfs?: { oid?: string; sha256?: string; size?: number };
     };
     const entries: Entry[] = [];
+    const hfOrigin = new URL(hf).origin;
+    const seenUrls = new Set<string>();
+    const MAX_PAGES = 100;
     let url: string | undefined = `${hf}/api/models/${src.repo}/tree/${sha}?recursive=true`;
     while (url) {
+      if (seenUrls.has(url) || seenUrls.size >= MAX_PAGES) {
+        throw new RegistryError(`${src.repo}@${sha}: tree pagination exceeded limit or looped`);
+      }
+      seenUrls.add(url);
       const { body, res }: { body: Entry[]; res: Response } = await getJson<Entry[]>(url, true, signal);
       entries.push(...body);
       const link = res.headers.get('link') ?? '';
       const next = /<([^>]+)>;\s*rel="next"/.exec(link);
-      url = next ? new URL(next[1] as string, url).toString() : undefined;
+      if (next) {
+        const nextUrl = new URL(next[1] as string, url);
+        if (nextUrl.origin !== hfOrigin) {
+          throw new RegistryError(`${src.repo}@${sha}: refusing cross-origin pagination link ${nextUrl.origin}`);
+        }
+        url = nextUrl.toString();
+      } else {
+        url = undefined;
+      }
     }
     const patterns = src.include.map(globToRegExp);
     const files = entries.filter((e) => e.type === 'file' && patterns.some((p) => p.test(e.path)));
@@ -233,13 +294,15 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
     }
     return files.map((e) => {
       const lfsSha = e.lfs?.oid ?? e.lfs?.sha256;
+      const localPath = `${src.localDir}/${e.path}`;
+      safeModelPath(modelsDir, localPath);
       return {
         role: src.role,
         repo: src.repo,
         revision: sha,
         path: e.path,
         url: `${hf}/${src.repo}/resolve/${sha}/${e.path.split('/').map(encodeURIComponent).join('/')}`,
-        localPath: `${src.localDir}/${e.path}`,
+        localPath,
         bytes: e.lfs?.size ?? e.size ?? 0,
         ...(lfsSha ? { sha256: lfsSha.toLowerCase() } : e.oid ? { gitOid: e.oid.toLowerCase() } : {}),
         auth: true,
@@ -283,16 +346,21 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
   ): Promise<{ sha256: string; gitOid: string }> {
     const part = `${dest}.part`;
     mkdirSync(dirname(dest), { recursive: true });
+    let lastEtag: string | undefined;
     for (let attempt = 0; ; attempt++) {
       let have = existsSync(part) ? statSync(part).size : 0;
       if (f.bytes > 0 && have > f.bytes) {
         rmSync(part, { force: true });
         have = 0;
+        lastEtag = undefined;
       }
       try {
         if (!(f.bytes > 0 && have === f.bytes)) {
           const res = await doFetch(f.url, {
-            headers: { ...authHeaders(f.auth), ...(have > 0 ? { range: `bytes=${have}-` } : {}) },
+            headers: {
+              ...authHeaders(f.auth),
+              ...(have > 0 ? { range: `bytes=${have}-`, ...(lastEtag ? { 'if-range': lastEtag } : {}) } : {}),
+            },
             ...(signal ? { signal } : {}),
           });
           if (res.status === 416 && have > 0) {
@@ -306,17 +374,23 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
             }
             throw err;
           } else {
+            const etag = res.headers.get('etag') ?? undefined;
+            if (etag && !etag.startsWith('W/')) lastEtag = etag;
             let append = res.status === 206 && have > 0;
             if (append) {
-              const cr = /bytes (\d+)-/.exec(res.headers.get('content-range') ?? '');
-              if (!cr || Number(cr[1]) !== have) append = false;
+              const cr = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec((res.headers.get('content-range') ?? '').trim());
+              const total = cr && cr[3] !== '*' ? Number(cr[3]) : undefined;
+              if (!cr || Number(cr[1]) !== have || (f.bytes > 0 && total !== undefined && total !== f.bytes)) {
+                append = false;
+              }
             }
             if (!append) have = 0;
             if (!append && res.status === 206) {
-              // A 206 that does not continue our part: start over without Range.
+              // A 206 that does not continue our part: drop partial file and retry under retry budget.
               await res.body?.cancel();
               rmSync(part, { force: true });
-              continue;
+              lastEtag = undefined;
+              throw new RegistryError(`download ${f.url} returned mismatched Content-Range on 206`);
             }
             const fh = await open(part, append ? 'a' : 'w');
             try {
@@ -324,7 +398,18 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
               progress(done);
               if (res.body) {
                 for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-                  await fh.write(chunk);
+                  if (f.bytes > 0 && done + chunk.byteLength > f.bytes) {
+                    await res.body.cancel().catch(() => {});
+                    throw new RegistryError(
+                      `download ${f.url} exceeded expected size (${done + chunk.byteLength} > ${f.bytes})`,
+                    );
+                  }
+                  let offset = 0;
+                  while (offset < chunk.byteLength) {
+                    const { bytesWritten } = await fh.write(chunk, offset, chunk.byteLength - offset);
+                    if (bytesWritten <= 0) throw new RegistryError(`short write on ${part}`);
+                    offset += bytesWritten;
+                  }
                   done += chunk.byteLength;
                   progress(done);
                 }
@@ -360,7 +445,7 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
     signal: AbortSignal | undefined,
     onProgress: ((p: PullProgress) => void) | undefined,
   ): Promise<ModelFile> {
-    const target = join(modelsDir, f.localPath);
+    const target = safeModelPath(modelsDir, f.localPath);
     const dest = f.extract ? join(modelsDir, '.downloads', `${f.localPath.split('/').join('__')}.tar.bz2`) : target;
     const emit = (phase: PullProgress['phase'], done: number, error?: string) =>
       onProgress?.({ file: f.localPath, bytes_done: done, bytes_total: f.bytes, phase, ...(error ? { error } : {}) });
@@ -400,7 +485,7 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
         // Archives hold one top-level directory; it becomes the target directory.
         const top = readdirSync(staging);
         const inner =
-          top.length === 1 && statSync(join(staging, top[0] as string)).isDirectory()
+          top.length === 1 && lstatSync(join(staging, top[0] as string)).isDirectory()
             ? join(staging, top[0] as string)
             : staging;
         rmSync(target, { recursive: true, force: true });
@@ -430,80 +515,111 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
     if (!entry || entry.revision !== f.revision || entry.path !== f.path) return false;
     if (f.sha256 && entry.sha256 !== f.sha256) return false;
     if (f.bytes > 0 && entry.bytes !== f.bytes) return false;
-    const p = join(modelsDir, f.localPath);
+    const p = safeModelPath(modelsDir, f.localPath);
     if (!existsSync(p)) return false;
-    const st = statSync(p);
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) return false;
     return f.extract ? st.isDirectory() && readdirSync(p).length > 0 : st.isFile() && st.size === entry.bytes;
   }
+
+  let pullQueue: Promise<unknown> = Promise.resolve();
+  const serializePull = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = pullQueue.then(fn, fn);
+    pullQueue = run.catch(() => {});
+    return run;
+  };
 
   const api: ModelRegistryControl = {
     modelsDir,
 
-    resolvePath: (localPath) => join(modelsDir, localPath),
+    resolvePath: (localPath) => safeModelPath(modelsDir, localPath),
 
     manifest: () => readManifestFile(manifestPath),
 
-    async pull(po, onProgress) {
-      const profile: EngineProfile = EngineProfileSchema.parse(po.profile);
-      const signal = po.signal;
-      const existing = readManifestFile(manifestPath);
-      const pinned = new Map<string, string>();
-      if (!po.update) for (const f of existing?.files ?? []) if (HEX40.test(f.revision)) pinned.set(f.repo, f.revision);
-      const sources = modelSourcesFor(profile, {
-        ...(po.includeDreamBase !== undefined ? { includeDreamBase: po.includeDreamBase } : {}),
-        ...(o.revisions ? { revisions: o.revisions } : {}),
-        // A plain pull uses the release-pinned commits; `update` follows each repo's main.
-        ...(po.update ? { track: true } : {}),
-      });
+    pull: (po, onProgress) =>
+      serializePull(async () => {
+        const profile: EngineProfile = EngineProfileSchema.parse(po.profile);
+        const signal = po.signal;
+        const existing = readManifestFile(manifestPath);
+        const pinned = new Map<string, string>();
+        if (!po.update)
+          for (const f of existing?.files ?? []) if (HEX40.test(f.revision)) pinned.set(f.repo, f.revision);
+        const sources = modelSourcesFor(profile, {
+          ...(po.includeDreamBase !== undefined ? { includeDreamBase: po.includeDreamBase } : {}),
+          ...(o.revisions ? { revisions: o.revisions } : {}),
+          // A plain pull uses the release-pinned commits; `update` follows each repo's main.
+          ...(po.update ? { track: true } : {}),
+        });
 
-      const plan: PlannedFile[] = [];
-      for (const src of sources) {
-        const label = src.kind === 'hf' ? `${src.repo}:${src.include.join(',')}` : `${src.repo}:${src.asset}`;
-        onProgress?.({ file: label, bytes_done: 0, bytes_total: 0, phase: 'resolving' });
-        try {
-          if (src.kind === 'hf') plan.push(...(await resolveHf(src, pinned.get(src.repo), signal)));
-          else plan.push(await resolveGithub(src, signal));
-        } catch (e) {
-          if (isAbort(e, signal)) throw signal?.reason ?? e;
-          onProgress?.({ file: label, bytes_done: 0, bytes_total: 0, phase: 'error', error: (e as Error).message });
-          throw e;
+        const plan: PlannedFile[] = [];
+        for (const src of sources) {
+          const label = src.kind === 'hf' ? `${src.repo}:${src.include.join(',')}` : `${src.repo}:${src.asset}`;
+          onProgress?.({ file: label, bytes_done: 0, bytes_total: 0, phase: 'resolving' });
+          try {
+            if (src.kind === 'hf') plan.push(...(await resolveHf(src, pinned.get(src.repo), signal)));
+            else plan.push(await resolveGithub(src, signal));
+          } catch (e) {
+            if (isAbort(e, signal)) throw signal?.reason ?? e;
+            onProgress?.({ file: label, bytes_done: 0, bytes_total: 0, phase: 'error', error: (e as Error).message });
+            throw e;
+          }
         }
-      }
 
-      const byLocal = new Map((existing?.files ?? []).map((f) => [f.local_path, f]));
-      const save = (updatedAt: number) => {
-        const m: ModelManifest = {
-          version: 1,
-          profile,
-          files: [...byLocal.values()].sort((a, b) => a.local_path.localeCompare(b.local_path)),
-          updated_at: updatedAt,
+        const byLocal = new Map((existing?.files ?? []).map((f) => [f.local_path, f]));
+        const intermediateProfile: EngineProfile = existing?.profile ?? profile;
+        const save = (updatedAt: number, targetProfile: EngineProfile) => {
+          const m: ModelManifest = {
+            version: 1,
+            profile: targetProfile,
+            files: [...byLocal.values()].sort((a, b) => a.local_path.localeCompare(b.local_path)),
+            updated_at: updatedAt,
+          };
+          writeJsonAtomic(manifestPath, m);
+          return m;
         };
-        writeJsonAtomic(manifestPath, m);
-        return m;
-      };
 
-      let manifest = save(o.clock.now());
-      for (const f of plan) {
-        if (alreadyInstalled(f, byLocal.get(f.localPath))) {
-          onProgress?.({ file: f.localPath, bytes_done: f.bytes, bytes_total: f.bytes, phase: 'done' });
-          continue;
+        for (const f of plan) {
+          if (alreadyInstalled(f, byLocal.get(f.localPath))) {
+            onProgress?.({ file: f.localPath, bytes_done: f.bytes, bytes_total: f.bytes, phase: 'done' });
+            continue;
+          }
+          log.info('downloading model file', { repo: f.repo, path: f.path, bytes: f.bytes });
+          const entry = await installFile(f, signal, onProgress);
+          byLocal.set(entry.local_path, entry);
+          save(o.clock.now(), intermediateProfile);
         }
-        log.info('downloading model file', { repo: f.repo, path: f.path, bytes: f.bytes });
-        const entry = await installFile(f, signal, onProgress);
-        byLocal.set(entry.local_path, entry);
-        manifest = save(o.clock.now());
-      }
-      rmSync(join(modelsDir, '.downloads'), { recursive: true, force: true });
-      return manifest;
-    },
+        // Prune stale shards from the same (repo, role) when an update changed shard counts.
+        const plannedByKey = new Map<string, Set<string>>();
+        for (const f of plan) {
+          const k = `${f.repo}\0${f.role}`;
+          let s = plannedByKey.get(k);
+          if (!s) {
+            s = new Set();
+            plannedByKey.set(k, s);
+          }
+          s.add(f.localPath);
+        }
+        for (const [lp, entry] of [...byLocal.entries()]) {
+          const keep = plannedByKey.get(`${entry.repo}\0${entry.role}`);
+          if (keep && !keep.has(lp)) {
+            byLocal.delete(lp);
+            rmSync(safeModelPath(modelsDir, lp), { recursive: true, force: true });
+          }
+        }
+        const manifest = save(o.clock.now(), profile);
+        rmSync(join(modelsDir, '.downloads'), { recursive: true, force: true });
+        return manifest;
+      }),
 
     async verify(vo = {}) {
       const m = readManifestFile(manifestPath);
       if (!m) return { ok: false, problems: [`no valid manifest at ${manifestPath}`] };
       const problems: string[] = [];
       for (const f of m.files) {
-        const p = join(modelsDir, f.local_path);
-        if (relative(modelsDir, p).startsWith(`..${sep}`)) {
+        let p: string;
+        try {
+          p = safeModelPath(modelsDir, f.local_path);
+        } catch {
           problems.push(`${f.local_path}: path escapes the models directory`);
           continue;
         }
@@ -511,7 +627,11 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
           problems.push(`${f.local_path}: missing`);
           continue;
         }
-        const st = statSync(p);
+        const st = lstatSync(p);
+        if (st.isSymbolicLink()) {
+          problems.push(`${f.local_path}: symlink is not allowed inside models directory`);
+          continue;
+        }
         if (st.isDirectory()) {
           if (readdirSync(p).length === 0) problems.push(`${f.local_path}: extracted directory is empty`);
           continue;
