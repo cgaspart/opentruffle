@@ -242,7 +242,10 @@ test.describe('devworld journey', () => {
       return c?.label ?? null;
     };
     for (const m of MEDIA) {
-      expect(items.get(`att:${m.sha256}`)?.[4], m.filename).toBe(m.mime === 'image/png' ? 'image' : 'document');
+      // Documents whose text holds a markdown table (the kitchen quote) are typed as structured tables.
+      const expected =
+        m.mime === 'image/png' ? 'image' : m.filename.includes('renovation-quote') ? 'table' : 'document';
+      expect(items.get(`att:${m.sha256}`)?.[4], m.filename).toBe(expected);
     }
     for (const m of MEDIA.filter((x) => x.project === 'kitchen' && x.mime === 'image/png')) {
       expect(island(`att:${m.sha256}`), m.filename).toBe(LABEL_FOR_PROJECT.kitchen);
