@@ -1,13 +1,18 @@
-import { CardDraft, ContextItemDraft, MemoryCreate } from '@opentruffle/shared';
+import { createHash } from 'node:crypto';
+import { inflateSync } from 'node:zlib';
+import { CardAction, CardDraft, ContextItemDraft, MemoryCreate } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
 import {
   CORRECTION_PAIRS,
   DAY,
   DEFAULT_EVENING_DAYS,
   EVENING_QUESTIONS,
+  encodePng,
   generateDevworld,
   localDate,
+  MEDIA,
   PERSONA,
+  PROJECTS,
   SCRIPT,
 } from '../src/index.ts';
 
@@ -70,6 +75,55 @@ describe('generateDevworld', () => {
       timezone: PERSONA.timezone,
       onboarding_complete: true,
     });
+    // Apps may act for her, payments still ask first.
+    expect(world.preferences).toEqual({ global_permission: 'read_write', auto_pay_under_usd: null });
+  });
+
+  it('makes the coffee card a one-tap order through the permission gate (H3)', () => {
+    const coffee = world.cards.find((c) => c.dedupe_key === SCRIPT.coffeeCard.dedupeKey)!;
+    expect(coffee.kind).toBe('action');
+    expect(coffee.data).toMatchObject({ price: '$6.50' });
+    expect(coffee.actions).toHaveLength(1);
+    expect(CardAction.parse(coffee.actions![0])).toEqual({
+      type: 'tool',
+      id: SCRIPT.coffeeOrder.actionId,
+      label: SCRIPT.coffeeOrder.label,
+      style: 'primary',
+      icon: 'coffee',
+      tool: SCRIPT.coffeeOrder.tool,
+      args: { item: SCRIPT.coffeeOrder.item, pickup_at: SCRIPT.coffeeOrder.pickupAt, price_usd: 6.5 },
+      confirm: true,
+    });
+    const watchlist = world.cards.find((c) => c.dedupe_key === SCRIPT.watchlistCard.dedupeKey)!;
+    expect(watchlist.kind).toBe('table');
+    expect((watchlist.data as { rows: { symbol: string }[] }).rows.map((r) => r.symbol)).toEqual([
+      ...SCRIPT.watchlistCard.symbols,
+    ]);
+  });
+
+  it('has images and documents for every project, attached to the side chats', () => {
+    expect(world.media).toEqual(MEDIA);
+    for (const key of Object.keys(PROJECTS)) {
+      if (key === 'marathon') continue;
+      const own = world.media.filter((m) => m.project === key);
+      expect(own.filter((m) => m.mime === 'image/png').length, key).toBeGreaterThanOrEqual(2);
+      expect(own.filter((m) => m.mime === 'text/markdown').length, key).toBe(1);
+    }
+    for (const m of world.media) {
+      expect(m.sha256).toBe(createHash('sha256').update(m.bytes).digest('hex'));
+      if (m.mime === 'image/png') expect(m.caption).toBeTruthy();
+      else expect(new TextDecoder().decode(m.bytes)).toMatch(/^# /);
+    }
+    expect(new Set(world.media.map((m) => m.sha256)).size).toBe(world.media.length);
+    // Every medium rides on exactly one side-chat message.
+    const attached = world.conversations.flatMap((c) => c.messages.flatMap((m) => m.attachments ?? []));
+    expect([...attached].sort()).toEqual(world.media.map((m) => m.key).sort());
+    // The moodboard shows the kitchen tile samples.
+    const board = world.cards.find((c) => c.dedupe_key === SCRIPT.moodboardCard.dedupeKey)!;
+    expect(board.kind).toBe('moodboard');
+    expect((board.data as { attachment_ids: string[] }).attachment_ids).toEqual(
+      world.media.filter((m) => m.project === 'kitchen' && m.mime === 'image/png').map((m) => m.sha256),
+    );
   });
 
   it('chats every evening with a correction the dreams learn from, and dreams after them', () => {
@@ -92,6 +146,21 @@ describe('generateDevworld', () => {
       const evening = world.evenings.find((e) => e.date === d.date)!;
       expect(d.run_at - evening.at).toBe(6 * 3_600_000);
     }
+  });
+
+  it('encodes valid PNGs', () => {
+    const png = encodePng(3, 2, (x, y) => [x * 100, y * 200, 7]);
+    expect([...png.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const view = new DataView(png.buffer, png.byteOffset);
+    expect(view.getUint32(16)).toBe(3);
+    expect(view.getUint32(20)).toBe(2);
+    // IHDR is 8+13+4 bytes after the signature; IDAT follows.
+    const idatLen = view.getUint32(33);
+    expect(new TextDecoder().decode(png.subarray(37, 41))).toBe('IDAT');
+    const raw = inflateSync(png.subarray(41, 41 + idatLen));
+    expect([...raw]).toEqual([0, 0, 0, 7, 100, 0, 7, 200, 0, 7, 0, 0, 200, 7, 100, 200, 7, 200, 200, 7]);
+    // Every chunk's CRC is checked by decoders: the IEND chunk's is fixed.
+    expect([...png.subarray(-4)]).toEqual([0xae, 0x42, 0x60, 0x82]);
   });
 
   it('honours the options and their bounds', () => {

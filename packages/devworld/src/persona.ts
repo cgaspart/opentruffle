@@ -119,6 +119,16 @@ export type ProjectKey = keyof typeof PROJECTS;
 export const SCRIPT = {
   /** Home: the coffee card and the question asked about it. */
   coffeeCard: { dedupeKey: 'coffee-order', title: 'Your usual coffee order' },
+  /** The coffee card's one-tap action (H3): a payment, so it waits for an approval. */
+  coffeeOrder: {
+    actionId: 'order',
+    label: 'Order it',
+    tool: 'devocion_order',
+    item: 'oat flat white',
+    pickupAt: '8:30',
+    priceUsd: 6.5,
+    resultPrefix: 'Ordered:',
+  },
   cardAsk: 'When do they open tomorrow?',
   cardAnswer:
     'Devoción opens at 7:00 am tomorrow. Your oat flat white is usually ready about five minutes after you order.',
@@ -140,5 +150,7 @@ export const SCRIPT = {
   memoryToEdit: 'Maya takes her coffee as an oat flat white from Devoción.',
   memoryEdited: 'Maya takes her coffee as an oat cortado from Devoción.',
   /** A Watchlist table card. */
-  watchlistCard: { dedupeKey: 'watchlist', title: 'Watchlist' },
+  watchlistCard: { dedupeKey: 'watchlist', title: 'Watchlist', symbols: ['AMD', 'NVDA', 'FGMA', 'VTI'] },
+  /** A moodboard of the kitchen tile samples (images the box stores as attachments). */
+  moodboardCard: { dedupeKey: 'kitchen-moodboard', title: 'Kitchen backsplash moodboard' },
 } as const;

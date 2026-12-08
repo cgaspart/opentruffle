@@ -30,7 +30,7 @@ test.describe('approvals', () => {
     expect(scenarios).toContain('devworld-approval-after');
   });
 
-  test('rejecting with a note tells the assistant why', async ({ page, stack }) => {
+  test('rejecting with a note tells the assistant why @mobile', async ({ page, stack }) => {
     const card = page.getByTestId('approval');
     await expect(card).toHaveAttribute('data-state', 'pending');
     await card.getByRole('button', { name: 'Reject' }).click();

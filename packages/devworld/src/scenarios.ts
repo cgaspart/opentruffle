@@ -1,11 +1,12 @@
 import { EVENING_EXCHANGES } from './generate.js';
+import { MEDIA } from './media.js';
 import { PERSONA, type PROJECTS, SCRIPT } from './persona.js';
 
 /**
  * mock-llm scenarios for the devworld (§7.2 scenario format; the built-in Donna recall, card
  * creation, triage, reflector and Dream scenarios already cover the rest). They give the persona's
- * demo exchanges scripted answers and the Map's clusters project labels instead of the generic
- * built-in "Related Notes".
+ * demo exchanges scripted answers, its images their captions, and the Map's clusters project
+ * labels instead of the generic built-in "Related Notes".
  *
  * Plain data so this package needs no runtime dependency on mock-llm: the shape is mock-llm's
  * `ScenarioInput`.
@@ -33,7 +34,12 @@ export interface DevworldScenario {
  * so the message may continue on the next line.
  */
 export function literalRegex(text: string): string {
-  return `^\\s*${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:$|\\n)`;
+  return `^\\s*${literal(text)}\\s*(?:$|\\n)`;
+}
+
+/** `text` with every regex metacharacter escaped. */
+function literal(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -130,7 +136,37 @@ export function devworldScenarios(): DevworldScenario[] {
     });
   });
 
+  // ---- Image captions (memory's caption job names the file in its request) ----------------------
+  for (const m of MEDIA) {
+    if (!m.caption) continue;
+    out.push({
+      name: `devworld-caption-${m.key}`,
+      description: `The caption of ${m.filename}.`,
+      priority: 40,
+      match: {
+        system_contains: 'You caption images',
+        last_user_regex: `File name: ${literal(m.filename)}`,
+      },
+      steps: [{ text: m.caption }],
+    });
+  }
+
   // ---- Map cluster labels -----------------------------------------------------------------------
+  // A cluster is named for its most central item first (the labeller lists titles closest to the
+  // centroid first), then for any of its titles, most specific label first.
+  TOP_LABELS.forEach((l, i) => {
+    out.push({
+      name: `devworld-map-label-lead-${i + 1}`,
+      description: `Top-level cluster label from the lead title: ${l.label}.`,
+      priority: 60 - i,
+      match: {
+        system_contains: ['cluster', 'label'],
+        response_format: 'json_schema',
+        last_user_regex: `^Top-level cluster\\.\\s+Representative titles:\\s*\\n- [^\\n]*(?:${l.words})`,
+      },
+      steps: [{ json: { label: l.label } }],
+    });
+  });
   TOP_LABELS.forEach((l, i) => {
     out.push({
       name: `devworld-map-label-${i + 1}`,
@@ -170,4 +206,12 @@ export const LABEL_FOR_PROJECT: Record<keyof typeof PROJECTS, string> = {
   kitchen: 'Kitchen Renovation',
   lisbon: 'Lisbon Trip',
   marathon: 'Brooklyn Half Training',
+};
+
+/** Every top-level label a project's clusters can get (Atlas is big enough to split by kind). */
+export const PROJECT_LABELS: Record<keyof typeof PROJECTS, readonly string[]> = {
+  atlas: MAP_LABELS.filter((l) => l.startsWith('Atlas ')),
+  kitchen: [LABEL_FOR_PROJECT.kitchen],
+  lisbon: [LABEL_FOR_PROJECT.lisbon],
+  marathon: [LABEL_FOR_PROJECT.marathon],
 };

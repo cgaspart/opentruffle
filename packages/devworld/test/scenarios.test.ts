@@ -1,6 +1,16 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createMockLlm, Scenario, type ScenarioInput } from '@opentruffle/mock-llm';
 import { describe, expect, it } from 'vitest';
-import { devworldScenarios, EVENING_EXCHANGES, literalRegex, MAP_LABELS, PERSONA, SCRIPT } from '../src/index.ts';
+import {
+  devworldScenarios,
+  EVENING_EXCHANGES,
+  literalRegex,
+  MAP_LABELS,
+  MEDIA,
+  PERSONA,
+  SCRIPT,
+} from '../src/index.ts';
 
 /** The agent's user turn: the words, then the recall block it appends (§4.4). */
 const withRecall = (text: string) =>
@@ -116,10 +126,39 @@ describe('devworldScenarios', () => {
     expect(await top([SCRIPT.mapHighlightTitle, 'Re: You have to try The Donna'])).toBe('Food and Friends');
     expect(await top(['Lisbon itinerary from Inês', 'TAP flight confirmation'])).toBe('Lisbon Trip');
     expect(MAP_LABELS).toContain(await top(['Kitchen countertop install', 'Zellige tile samples']));
+    // The most central title names the cluster, before any more specific label further down.
+    expect(await top(['lisbon-trip-itinerary.md', 'Dinner with Sam at The Donna'])).toBe('Lisbon Trip');
+    expect(await top(['Countertop install', 'Kitchen renovation quote', 'Atlas status: week 3'])).toBe(
+      'Kitchen Renovation',
+    );
+    // Without a match on the lead title, the most specific label for any title wins.
+    expect(await top(['Untitled', 'Lisbon itinerary', 'Dinner with Sam at The Donna'])).toBe('Food and Friends');
     expect(
       await label(
         ['Parent cluster: Atlas Redesign', '', 'Representative titles:', '- Slack thread in #atlas'].join('\n'),
       ),
     ).toBe('Team Chat');
+  });
+
+  it('captions each image as memory’s caption job asks (file name plus the picture)', async () => {
+    const prompt = readFileSync(fileURLToPath(new URL('../../memory/prompts/caption.md', import.meta.url)), 'utf8');
+    for (const m of MEDIA.filter((x) => x.caption)) {
+      const out = await answer(mock, {
+        messages: [
+          { role: 'system', content: prompt },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: `File name: ${m.filename}` },
+              {
+                type: 'image_url',
+                image_url: { url: `data:${m.mime};base64,${Buffer.from(m.bytes).toString('base64')}` },
+              },
+            ],
+          },
+        ],
+      });
+      expect(out).toEqual({ scenario: `devworld-caption-${m.key}`, content: m.caption });
+    }
   });
 });

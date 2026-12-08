@@ -8,6 +8,7 @@ import {
   type MailTemplate,
   TRAINING_PLANS,
 } from './content.js';
+import { MEDIA, mediaByKey, type SeedMedia } from './media.js';
 import { PEOPLE, PERSONA, type Person, type Persona, PLACES, PROJECTS, type ProjectKey, SCRIPT } from './persona.js';
 import { createRng, type Rng } from './rng.js';
 import {
@@ -25,8 +26,8 @@ import {
 
 /**
  * The devworld generator (§7.3): a deterministic fictional persona with N days of email, Slack,
- * calendar, memories, side conversations, evenings of chat in Main, Home cards and two past
- * dreams. Same options → byte-identical world. Pure data: `seedDevworld` writes it into a box.
+ * calendar, images and documents, memories, side conversations, evenings of chat in Main, Home
+ * cards and two past dreams. Same options → byte-identical world. Pure data: `seedDevworld` writes it into a box.
  */
 
 export interface DevworldOptions {
@@ -104,7 +105,8 @@ export interface SeedMemory {
 export interface SeedConversation {
   id: string;
   title: string;
-  messages: { role: 'user' | 'assistant'; text: string; at: number }[];
+  /** `attachments`: keys of `Devworld.media` the message carries (uploaded when it is written). */
+  messages: { role: 'user' | 'assistant'; text: string; at: number; attachments?: string[] }[];
 }
 
 export interface SeedExchange {
@@ -139,6 +141,8 @@ export interface Devworld {
   chats: ChatMessage[];
   /** Every mail, event and chat as the ContextSink receives it, oldest first. */
   context: ContextItemDraft[];
+  /** Images and documents; side-chat messages attach them by key. */
+  media: SeedMedia[];
   memories: SeedMemory[];
   profile: { key: string; value: string }[];
   custom_instructions: string;
@@ -148,6 +152,11 @@ export interface Devworld {
   cards: CardDraft[];
   /** Applied when a test wants a box that is already set up (onboarding is otherwise the user's). */
   settings: Pick<Settings, 'user_name' | 'assistant_name' | 'timezone' | 'onboarding_complete'>;
+  /**
+   * The persona's standing choices, written when seeding starts: apps may act for her (`read_write`)
+   * and payments still ask first (no auto-pay), so the coffee card's order waits for her yes.
+   */
+  preferences: Pick<Settings, 'global_permission' | 'auto_pay_under_usd'>;
 }
 
 const me = (): Address => ({ name: PERSONA.name, email: PERSONA.email });
@@ -562,6 +571,7 @@ export function generateDevworld(o: DevworldOptions = {}): Devworld {
     events,
     chats,
     context,
+    media: [...MEDIA],
     memories: memories(today, days, at),
     profile: [
       { key: 'name', value: PERSONA.name },
@@ -587,6 +597,7 @@ export function generateDevworld(o: DevworldOptions = {}): Devworld {
       timezone: tz,
       onboarding_complete: true,
     },
+    preferences: { global_permission: 'read_write', auto_pay_under_usd: null },
   };
 }
 
@@ -709,7 +720,7 @@ function memories(today: LocalDate, days: number, at: At): SeedMemory[] {
     ),
     m(
       21,
-      `${PEOPLE.sam.name} recommended ${PLACES.donna.name} in ${PERSONA.neighbourhood}; order the cacio e pepe.`,
+      `${PEOPLE.sam.name}'s restaurant recommendation: ${PLACES.donna.name}, the Italian place in ${PERSONA.neighbourhood}; order the cacio e pepe.`,
       'episode',
       ['food', 'friends'],
       0.8,
@@ -732,11 +743,25 @@ function memories(today: LocalDate, days: number, at: At): SeedMemory[] {
 
 function conversations(today: LocalDate, days: number, at: At): SeedConversation[] {
   const ago = (n: number) => addDays(today, -Math.min(n, days - 1));
-  const conv = (id: string, title: string, n: number, h: number, lines: [string, string][]): SeedConversation => {
+  /** A side chat; `attach` puts media on its first message. */
+  const conv = (
+    id: string,
+    title: string,
+    n: number,
+    h: number,
+    lines: [string, string][],
+    attach: string[] = [],
+  ): SeedConversation => {
+    for (const key of attach) mediaByKey(key);
     let t = at(ago(n), h, 5);
     const messages: SeedConversation['messages'] = [];
     for (const [user, assistant] of lines) {
-      messages.push({ role: 'user', text: user, at: t });
+      messages.push({
+        role: 'user',
+        text: user,
+        at: t,
+        ...(messages.length === 0 && attach.length ? { attachments: attach } : {}),
+      });
       t += 40_000;
       messages.push({ role: 'assistant', text: assistant, at: t });
       t += 3 * MINUTE;
@@ -744,22 +769,49 @@ function conversations(today: LocalDate, days: number, at: At): SeedConversation
     return { id, title, messages };
   };
   return [
-    conv('dw-side-tiles', 'Kitchen tile options', 40, 21, [
+    conv(
+      'dw-side-tiles',
+      'Kitchen tile options',
+      40,
+      21,
       [
-        'Help me compare zellige and matte subway tile for the kitchen backsplash.',
-        'Zellige: handmade, glossy and uneven, so it hides small splashes and looks warm; it costs more and takes longer to install. Matte subway: cheaper, faster and very clean-looking, but shows grout lines. For a small kitchen with good light I would pick zellige.',
+        [
+          'Here are the two tile samples from the showroom and Marco’s quote. Help me compare zellige and matte subway tile for the kitchen backsplash.',
+          'Zellige: handmade, glossy and uneven, so it hides small splashes and looks warm; it costs more and takes longer to install. Matte subway: cheaper, faster and very clean-looking, but shows grout lines. For a small kitchen with good light I would pick zellige. Marco’s quote has $1,900 of labour for the backsplash either way.',
+        ],
+        [
+          'Zellige it is. What grout colour?',
+          'A warm off-white grout. It keeps the zellige texture as the focus and does not show wear the way pure white does.',
+        ],
       ],
+      ['zellige', 'subway', 'kitchen-quote'],
+    ),
+    conv(
+      'dw-side-atlas',
+      'Atlas onboarding mockups',
+      9,
+      16,
       [
-        'Zellige it is. What grout colour?',
-        'A warm off-white grout. It keeps the zellige texture as the focus and does not show wear the way pure white does.',
+        [
+          'These are the new invite step and empty state mockups, plus the brief. Does the invite step follow the brief?',
+          'Yes: the invite step is merged into workspace setup and the primary button uses Ink 600, as the brief asks. The empty state teaches the first action. One gap: the brief wants a team at its first project in under five minutes, so time the flow in June’s next session.',
+        ],
       ],
-    ]),
-    conv('dw-side-lisbon', 'Lisbon packing list', 15, 20, [
+      ['atlas-invite', 'atlas-empty', 'atlas-brief'],
+    ),
+    conv(
+      'dw-side-lisbon',
+      'Lisbon packing list',
+      15,
+      20,
       [
-        'What should I pack for six days in Lisbon?',
-        'Comfortable walking shoes (Lisbon is all hills), a light rain jacket, layers for the evenings, a day bag for Sintra, and a plug adapter (type F).',
+        [
+          'Ines sent her itinerary and two photos from Alfama. What should I pack for six days in Lisbon?',
+          'Comfortable walking shoes (Lisbon is all hills, as the photos show), a light rain jacket, layers for the fado night, a day bag for Sintra, and a plug adapter (type F).',
+        ],
       ],
-    ]),
+      ['alfama', 'tram', 'lisbon-itinerary'],
+    ),
     conv('dw-side-pacing', 'Brooklyn Half pacing', 8, 7, [
       [
         'What pace should I aim for at the Brooklyn Half?',
@@ -892,19 +944,51 @@ function evenings(rng: Rng, today: LocalDate, count: number, at: At): SeedEvenin
   return out;
 }
 
+const WATCHLIST: Record<(typeof SCRIPT.watchlistCard.symbols)[number], { price: number; change: number }> = {
+  AMD: { price: 241.18, change: 3.42 },
+  NVDA: { price: 188.7, change: -1.12 },
+  FGMA: { price: 52.3, change: 0.84 },
+  VTI: { price: 331.05, change: 0.21 },
+};
+
 function cards(now: number, dinner: CalendarEvent, countertop: LocalDate, at: At): CardDraft[] {
+  const order = SCRIPT.coffeeOrder;
   return [
     {
-      kind: 'text',
+      // H3 "one-tap action": the usual order, and a button that places it (a payment: approval).
+      kind: 'action',
       title: SCRIPT.coffeeCard.title,
-      body: 'Oat flat white from Devoción, ready to reorder.',
+      body: `Oat flat white from ${PLACES.devocion.name}, ready to reorder.`,
       data: {
-        markdown: `**Oat flat white**, ${PLACES.devocion.name}. Ready to reorder for pickup at 8:30.`,
-        icon: 'coffee',
+        prompt: `Your ${order.item} from ${PLACES.devocion.name}, ready for pickup at ${order.pickupAt}.`,
+        price: `$${order.priceUsd.toFixed(2)}`,
       },
+      actions: [
+        {
+          type: 'tool',
+          id: order.actionId,
+          label: order.label,
+          style: 'primary',
+          icon: 'coffee',
+          tool: order.tool,
+          args: { item: order.item, pickup_at: order.pickupAt, price_usd: order.priceUsd },
+          confirm: true,
+        },
+      ],
       priority: 70,
       dedupe_key: SCRIPT.coffeeCard.dedupeKey,
       app_id: 'gmail',
+    },
+    {
+      kind: 'moodboard',
+      title: SCRIPT.moodboardCard.title,
+      body: 'The two tile samples from the showroom.',
+      data: {
+        attachment_ids: MEDIA.filter((m) => m.project === 'kitchen' && m.mime === 'image/png').map((m) => m.sha256),
+        layout: 'grid',
+      },
+      priority: 35,
+      dedupe_key: SCRIPT.moodboardCard.dedupeKey,
     },
     {
       kind: 'table',
@@ -916,12 +1000,7 @@ function cards(now: number, dinner: CalendarEvent, countertop: LocalDate, at: At
           { key: 'price', label: 'Price', align: 'right', format: 'currency' },
           { key: 'change', label: 'Today', align: 'right', format: 'delta' },
         ],
-        rows: [
-          { symbol: 'AMD', price: 241.18, change: 3.42 },
-          { symbol: 'NVDA', price: 188.7, change: -1.12 },
-          { symbol: 'FGMA', price: 52.3, change: 0.84 },
-          { symbol: 'VTI', price: 331.05, change: 0.21 },
-        ],
+        rows: SCRIPT.watchlistCard.symbols.map((symbol) => ({ symbol, ...WATCHLIST[symbol] })),
         caption: 'Prices are delayed 15 minutes.',
       },
       priority: 45,

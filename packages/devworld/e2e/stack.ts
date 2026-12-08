@@ -11,16 +11,31 @@
  * `fresh` (never set up: onboarding) and `ready` (passphrase set, onboarding done). Each test
  * resets the box to one of them through the control server, so journeys never see each other.
  *
+ * The stack is hermetic: the server's `fetch` reaches only loopback (mock-llm, the mock push
+ * service); anything else (the apps catalog, GitHub releases, link previews) fails as it would
+ * with no network.
+ *
  * Environment:
  *   E2E_PORT          core HTTP port the browser uses (default 7480)
  *   E2E_CONTROL_PORT  control server (default 7481): /state, /reset, /push, plus the mock push
  *                     service the browser's subscriptions point at
  *   E2E_DAYS          devworld history in days (default 90)
  *   E2E_SEED          devworld seed (default 1)
- *   E2E_DATA_DIR      where the box lives (default a temp dir, removed on exit)
+ *   E2E_DATA_DIR      where the box lives (default a temp dir, removed on exit; a temp dir
+ *                     left behind by a stack that was killed is removed by the next start)
  *   E2E_LOG_LEVEL     core log level on stderr (default warn); everything goes to <data>/core.log
  */
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -32,6 +47,7 @@ import {
   DEFAULT_EVENING_DAYS,
   type DevworldTarget,
   devworldScenarios,
+  devworldTools,
   generateDevworld,
   isoDate,
   localDate,
@@ -64,7 +80,11 @@ const days = Number(env.E2E_DAYS ?? 90);
 const seed = Number(env.E2E_SEED ?? 1);
 const logLevel = (env.E2E_LOG_LEVEL ?? 'warn') as LogLevel;
 const ownsRoot = !env.E2E_DATA_DIR;
-const root = env.E2E_DATA_DIR ? resolve(env.E2E_DATA_DIR) : mkdtempSync(join(tmpdir(), 'ot-e2e-'));
+const ROOT_PREFIX = 'ot-e2e-';
+const PID_FILE = 'stack.pid';
+sweepStaleRoots();
+const root = env.E2E_DATA_DIR ? resolve(env.E2E_DATA_DIR) : mkdtempSync(join(tmpdir(), ROOT_PREFIX));
+if (ownsRoot) writeFileSync(join(root, PID_FILE), String(process.pid));
 const live = join(root, 'live');
 const templates = { fresh: join(root, 'template-fresh'), ready: join(root, 'template-ready') };
 const webDir = join(repo, 'packages/web/dist/app');
@@ -74,6 +94,40 @@ const controlUrl = `http://127.0.0.1:${controlPort}`;
 if (!existsSync(join(webDir, 'index.html'))) {
   process.stderr.write(`[stack] no PWA build at ${webDir}; run \`pnpm build\` first\n`);
   process.exit(1);
+}
+
+/**
+ * Remove temp roots of stacks that died without cleaning up (SIGKILL, a crash): each holds a
+ * seeded box plus two templates. A root is stale when the pid it records is no longer running.
+ */
+function sweepStaleRoots(): void {
+  const tmp = tmpdir();
+  let names: string[];
+  try {
+    names = readdirSync(tmp).filter((n) => n.startsWith(ROOT_PREFIX));
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const dir = join(tmp, name);
+    let pid: number;
+    try {
+      pid = Number(readFileSync(join(dir, PID_FILE), 'utf8'));
+    } catch {
+      continue; // not ours, or still being created
+    }
+    if (Number.isInteger(pid) && pid > 0 && alive(pid)) continue;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 // ---- logging ------------------------------------------------------------------------------------
@@ -120,6 +174,23 @@ function launchAdapters(a: AdapterPaths): { path: string; scale: number }[] {
   const scales = initialAdapterScales(a);
   return paths.map((path, i) => ({ path, scale: scales[i]?.scale ?? 0 }));
 }
+
+/**
+ * The outside world is not there: only loopback (mock-llm, the mock push service on the control
+ * port) is reachable; any other host fails like a fetch with no network (undici's TypeError).
+ */
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const blockedHosts = new Set<string>();
+const loopbackFetch: typeof fetch = (input, init) => {
+  const target = new URL(input instanceof Request ? input.url : String(input));
+  if (LOOPBACK.has(target.hostname)) return globalThis.fetch(input, init);
+  if (!blockedHosts.has(target.host)) {
+    blockedHosts.add(target.host);
+    say(`blocked a request to ${target.host} (the e2e stack has no outside network)`);
+  }
+  const cause = Object.assign(new Error(`connect ENETUNREACH ${target.host}`), { code: 'ENETUNREACH' });
+  return Promise.reject(new TypeError('fetch failed', { cause }));
+};
 
 /** systemctl, tailscale and journalctl are not installed here: every command exits 127. */
 const noCommands = async (cmd: string) => ({ code: 127, stdout: '', stderr: `${cmd}: not found` });
@@ -184,7 +255,8 @@ function fakes(dataDir: string) {
     argon2: { memoryCost: 1024, timeCost: 1, parallelism: 1 },
     dreamTuning: { minLessons: 1, minScoredTokens: 1, minUserAnchors: 1 },
     system: { connector: async () => ({ connected: false, detail: 'ENETUNREACH' }) },
-    updates: { download: false },
+    fetch: loopbackFetch,
+    updates: { download: false, apiBase: closedPort },
   };
 }
 
@@ -244,6 +316,8 @@ async function buildTemplates(): Promise<SeedReport> {
     sink: core.proactive,
     cards: core.proactive.cards,
     agent: core.agent,
+    attachments: core.agent.attachments,
+    settings: core.settings,
     memory: {
       write: (m) =>
         core.memory.writer.write(
@@ -277,6 +351,7 @@ async function buildTemplates(): Promise<SeedReport> {
     await core.stop();
   }
   say(`seeded in ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  pruneDreamIntermediates(live);
 
   rmSync(templates.fresh, { recursive: true, force: true });
   cpSync(live, templates.fresh, { recursive: true });
@@ -310,6 +385,17 @@ async function buildTemplates(): Promise<SeedReport> {
   return report;
 }
 
+/**
+ * Drop what the finished nights no longer need before snapshotting: each `dream/<night>/` keeps
+ * its training set (hundreds of MB of top-k targets), read again only to resume an aborted night.
+ * The seeded nights all finished, and every reset copies a template, so this keeps resets cheap.
+ */
+function pruneDreamIntermediates(dataDir: string): void {
+  const dir = dreamPaths(dataDir).dream;
+  if (!existsSync(dir)) return;
+  for (const night of readdirSync(dir)) rmSync(join(dir, night, 'dataset.jsonl'), { force: true });
+}
+
 // ---- the serving box ------------------------------------------------------------------------------
 let running: Opentruffle | null = null;
 
@@ -321,6 +407,8 @@ async function serve(): Promise<Opentruffle> {
     trustedOrigins: [baseUrl, `http://localhost:${port}`],
     listen: { controlSocket: null },
   });
+  // The devworld's coffee shop: the Home coffee card's "Order it" calls it.
+  ot.core.agent.registerProvider(devworldTools());
   running = ot;
   return ot;
 }
@@ -447,6 +535,12 @@ async function shutdown(code: number): Promise<void> {
 }
 process.once('SIGINT', () => void shutdown(0));
 process.once('SIGTERM', () => void shutdown(0));
+process.once('SIGHUP', () => void shutdown(0));
+// The runner went away without signalling (killed): shut down instead of serving an orphaned box.
+const parent = process.ppid;
+setInterval(() => {
+  if (process.ppid !== parent) void shutdown(0);
+}, 2_000).unref();
 
 try {
   report = await buildTemplates();

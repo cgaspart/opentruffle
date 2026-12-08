@@ -1,13 +1,14 @@
+import { createHash } from 'node:crypto';
 import type { Card, CardDraft, ContextItemDraft, MemoryCreate, RunStatus } from '@opentruffle/shared';
 import { THREAD_IDS } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
-import { type DevworldTarget, generateDevworld, seedDevworld, seedPlan } from '../src/index.ts';
+import { type DevworldTarget, generateDevworld, SCRIPT, seedDevworld, seedPlan } from '../src/index.ts';
 
 const NOW = Date.UTC(2026, 11, 8, 20, 0);
 const world = generateDevworld({ seed: 3, now: NOW, days: 20, eveningDays: 6, dreamNights: [4, 2] });
 
 /** A box that records what the seeder did to it, and when (by the travelled clock). */
-function fakeBox(o: { failFirstRuns?: number; status?: RunStatus } = {}) {
+function fakeBox(o: { failFirstRuns?: number; status?: RunStatus; attachments?: boolean } = {}) {
   let clock = 0;
   let failures = o.failFirstRuns ?? 0;
   let runs = 0;
@@ -33,7 +34,7 @@ function fakeBox(o: { failFirstRuns?: number; status?: RunStatus } = {}) {
         return { id: ++threads } as never;
       },
       appendNode: (id, n) => {
-        rec('node', { id, role: n.role });
+        rec('node', { id, role: n.role, attachment_ids: n.attachment_ids ?? [] });
         return {} as never;
       },
       send: async (thread, m) => {
@@ -54,6 +55,21 @@ function fakeBox(o: { failFirstRuns?: number; status?: RunStatus } = {}) {
       setProfile: async (k) => rec('profile', k),
       setCustomInstructions: (t) => {
         rec('instructions', t);
+      },
+    },
+    ...(o.attachments === false
+      ? {}
+      : {
+          attachments: {
+            put: async (bytes: Uint8Array, m: { mime?: string; filename?: string | null }) => {
+              rec('attachment', m.filename);
+              return { id: createHash('sha256').update(bytes).digest('hex') };
+            },
+          },
+        }),
+    settings: {
+      set: (k, v) => {
+        rec('setting', { [k]: v });
       },
     },
     map: { rebuild: async (o) => rec('map', o) as never },
@@ -104,6 +120,33 @@ describe('seedDevworld', () => {
     expect(box.ops('instructions')).toHaveLength(1);
     expect(report.conversations).toHaveLength(world.conversations.length);
     expect(box.ops('node')).toHaveLength(world.conversations.reduce((n, c) => n + c.messages.length, 0));
+    // The standing choices land first; each medium is uploaded once, as its message is written,
+    // and the message carries the stored ids.
+    expect(box.log[0]).toMatchObject({ op: 'setting' });
+    expect(box.ops('setting').map((l) => l.detail)).toEqual([
+      { global_permission: 'read_write' },
+      { auto_pay_under_usd: null },
+    ]);
+    expect(report.attachments).toBe(world.media.length);
+    expect(
+      box
+        .ops('attachment')
+        .map((l) => l.detail)
+        .sort(),
+    ).toEqual(world.media.map((m) => m.filename).sort());
+    const carried = box
+      .ops('node')
+      .flatMap((l) => (l.detail as { attachment_ids: string[] }).attachment_ids)
+      .sort();
+    expect(carried).toEqual(world.media.map((m) => m.sha256).sort());
+    for (const c of world.conversations) {
+      const first = c.messages[0]!;
+      if (!first.attachments) continue;
+      const uploads = box
+        .ops('attachment')
+        .filter((l) => first.attachments!.some((k) => world.media.find((m) => m.key === k)!.filename === l.detail));
+      for (const u of uploads) expect(u.at).toBe(first.at);
+    }
 
     const exchanges = world.evenings.flatMap((e) => e.exchanges);
     expect(box.ops('send').map((l) => l.detail)).toEqual(
@@ -126,6 +169,16 @@ describe('seedDevworld', () => {
     // Cards and the Map land "now", after all history.
     expect(box.ops('card')[0]!.at).toBe(NOW);
     expect(box.log.at(-1)!.op).toBe('settle');
+  });
+
+  it('writes the chats without attachments, and skips the moodboard, when the box takes no uploads', async () => {
+    const box = fakeBox({ attachments: false });
+    const report = await seedDevworld(world, box.target, { dreams: false, map: false });
+    expect(report.attachments).toBe(0);
+    for (const l of box.ops('node')) expect((l.detail as { attachment_ids: string[] }).attachment_ids).toEqual([]);
+    expect(box.ops('card').map((l) => l.detail)).toEqual(
+      world.cards.map((c) => c.dedupe_key).filter((k) => k !== SCRIPT.moodboardCard.dedupeKey),
+    );
   });
 
   it('retries a run refused while Main is busy, after letting background work finish', async () => {

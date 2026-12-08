@@ -1,12 +1,14 @@
 /**
  * @opentruffle/devworld — a synthetic "demo world" for dev and e2e (§3.1, §7.3): a fictional
- * persona with months of email, Slack, calendar, memories, side conversations, Home cards and
- * the evenings two past dreams learned from, generated deterministically from a seed.
+ * persona with months of email, Slack, calendar, images and documents, memories, side
+ * conversations, Home cards and the evenings two past dreams learned from, generated
+ * deterministically from a seed.
  *
  *   const world = generateDevworld({ seed: 1, now: Date.now(), days: 90 });
  *   await seedDevworld(world, target); // target: the box's modules behind shared interfaces
  *
- * `devworldScenarios()` adds the persona's scripted answers to mock-llm.
+ * `devworldScenarios()` adds the persona's scripted answers to mock-llm; `devworldTools()` is the
+ * outside world her cards act on (the coffee shop behind "Order it").
  */
 
 export {
@@ -31,6 +33,7 @@ export {
   type SeedExchange,
   type SeedMemory,
 } from './generate.js';
+export { encodePng, MEDIA, mediaByKey, type SeedMedia } from './media.js';
 export {
   PEOPLE,
   PERSONA,
@@ -52,8 +55,10 @@ export {
   LABEL_FOR_PROJECT,
   literalRegex,
   MAP_LABELS,
+  PROJECT_LABELS,
 } from './scenarios.js';
 export {
+  type DevworldAttachmentPort,
   type DevworldMemoryPort,
   type DevworldTarget,
   type SeedOptions,
@@ -75,3 +80,4 @@ export {
   zonedTime,
   zoneOffset,
 } from './time.js';
+export { type CoffeeOrder, type DevworldToolsOptions, devworldTools } from './tools.js';

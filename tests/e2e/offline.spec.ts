@@ -6,7 +6,11 @@ import { expect, test } from './fixtures.ts';
  * offline, and recovers when the network returns.
  */
 
-test('the app shell opens offline and reconnects when the network returns', async ({ page, context, stack }) => {
+test('the app shell opens offline and reconnects when the network returns @mobile', async ({
+  page,
+  context,
+  stack,
+}) => {
   await stack.signIn();
   await page.goto('/convo');
   await expect(page.getByRole('navigation', { name: 'Main' })).toBeVisible();

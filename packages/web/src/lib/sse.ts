@@ -176,8 +176,6 @@ export function createEventStream(o: EventStreamOptions): EventStream {
   const ct = o.clearTimeout ?? ((h: unknown) => globalThis.clearTimeout(h as ReturnType<typeof setTimeout>));
 
   let lastSeq = o.since ?? -1;
-  /** Exact events (type + data) already delivered at `lastSeq`. */
-  let seenAtLast = new Set<string>();
   let status: StreamStatus = 'idle';
   let attempt = 0;
   let opened = false;
@@ -199,19 +197,14 @@ export function createEventStream(o: EventStreamOptions): EventStream {
     const type = m.event as EventType;
     const ephemeral = EPHEMERAL_EVENTS.has(type);
     if (!ephemeral && Number.isFinite(seq)) {
-      // Replayed + live overlap: persisted seqs are strictly increasing, so anything below the
-      // cursor was already delivered. Events emitted with `persist: false` (ambient.state, Dream
-      // progress, ...) reuse the latest persisted seq and can even arrive just ahead of the
-      // persisted event carrying that seq (a listener emitting re-entrantly), so at the cursor's
-      // own seq only an exact repeat is a duplicate.
-      const key = `${type}\u0000${m.data}`;
+      // Anything below the cursor was already delivered. The cursor's own seq is not a duplicate:
+      // the server replays only seq > cursor and never repeats a live event (server/src/sse.ts),
+      // while events emitted with `persist: false` (ambient.state, Dream progress, ...) reuse the
+      // latest persisted seq, can repeat legitimately (idle → off → idle) and can even arrive just
+      // ahead of the persisted event that carries their seq (a listener emitting re-entrantly).
       if (seq < lastSeq) return;
-      if (seq === lastSeq) {
-        if (seenAtLast.has(key)) return;
-        seenAtLast.add(key);
-      } else {
+      if (seq > lastSeq) {
         lastSeq = seq;
-        seenAtLast = new Set([key]);
         o.onSeq?.(seq);
       }
     }
