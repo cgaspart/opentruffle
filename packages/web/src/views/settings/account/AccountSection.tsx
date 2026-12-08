@@ -5,7 +5,7 @@ import { useEffect, useId, useState } from 'react';
 import { Button } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
-import { api, isApiError } from '../../../lib/api';
+import { api } from '../../../lib/api';
 import { useSettings } from '../../../lib/auth';
 import { formatRelative } from '../../../lib/time';
 import { errorMessage, toast } from '../../../lib/toast';
@@ -25,6 +25,7 @@ import {
   useDialogState,
 } from '../ui';
 import { PasskeySetupError, registerPasskey } from './passkey';
+import { changePassphrase, isWrongPassphrase } from './passphrase';
 import { RecoveryCodeList } from './RecoveryCodes';
 import { TimezoneSelect } from './TimezoneSelect';
 
@@ -87,7 +88,7 @@ function PassphrasePanel() {
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState<string | null>(null);
   const change = useMutation({
-    mutationFn: () => api.call('POST /auth/passphrase', { body: { current, new: next } }),
+    mutationFn: () => changePassphrase({ current, new: next }),
     onSuccess: () => {
       setCurrent('');
       setNext('');
@@ -95,7 +96,7 @@ function PassphrasePanel() {
       setError(null);
       toast.success('Passphrase changed', { body: 'Use the new one the next time you sign in.' });
     },
-    onError: (e) => setError(isApiError(e, 401) ? 'The current passphrase is not right.' : errorMessage(e)),
+    onError: (e) => setError(isWrongPassphrase(e) ? 'The current passphrase is not right.' : errorMessage(e)),
   });
   return (
     <Panel title="Passphrase" description="Used to sign in on new devices.">

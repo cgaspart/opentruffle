@@ -1,6 +1,6 @@
 import type { App, CatalogEntry, Connection, GlobalPermission } from '@opentruffle/shared';
 import { ArrowsClockwise, MagnifyingGlass, PencilSimple, Plus, Trash } from '@phosphor-icons/react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type UseQueryResult, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useEffect, useState } from 'react';
 import { Button } from '../../../components/ui/Button';
@@ -9,9 +9,10 @@ import { Dialog } from '../../../components/ui/Overlay';
 import { api } from '../../../lib/api';
 import { useEvent } from '../../../lib/events';
 import { errorMessage, toast } from '../../../lib/toast';
-import { sk } from '../data';
+import { sk, useAirgap } from '../data';
 import { useDebounced } from '../memory/TagInput';
 import {
+  AirgapNote,
   Badge,
   ConfirmDialog,
   EmptyState,
@@ -24,7 +25,7 @@ import {
 } from '../ui';
 import { ConnectionEditor } from './ConnectionEditor';
 import { InstallFlow, useInstallStarter } from './InstallFlow';
-import { guessSourceKind, SOURCE_KIND_LABEL } from './install-model';
+import { airgapSourceVerdict, guessSourceKind, SOURCE_KIND_LABEL } from './install-model';
 import { permissionSummary, STATUS_LABEL, sortConnections, statusTone } from './permissions';
 
 export function useApps() {
@@ -145,6 +146,7 @@ function InstalledApp({
   onEdit: (c: Connection, appName: string) => void;
   onRemove: (r: Removal) => void;
 }) {
+  const airgap = useAirgap();
   const connections = useConnections(app.id);
   const list = connections.data ? sortConnections(connections.data) : [];
   const multi = app.manifest.connections === 'multi';
@@ -167,6 +169,7 @@ function InstalledApp({
                     : 'Container'}
               {app.enabled ? '' : ' · Disabled'}
             </p>
+            {airgap && app.source === 'remote_mcp' ? <Badge tone="muted">Off while air-gap is on</Badge> : null}
           </div>
         </div>
         <div className="flex flex-wrap gap-1.5">
@@ -219,6 +222,7 @@ function InstalledApp({
 }
 
 function Catalog({ starter }: { starter: ReturnType<typeof useInstallStarter> }) {
+  const airgap = useAirgap();
   const [q, setQ] = useState('');
   const debounced = useDebounced(q.trim(), 250);
   const catalog = useQuery({
@@ -227,11 +231,40 @@ function Catalog({ starter }: { starter: ReturnType<typeof useInstallStarter> })
       api.call('GET /apps/catalog', { query: debounced ? { q: debounced } : {}, signal }).then((r) => r.apps),
     placeholderData: (prev) => prev,
     staleTime: 60_000,
+    enabled: !airgap,
   });
   const pending =
     starter.start.isPending && starter.start.variables?.type === 'install' ? starter.start.variables.source : null;
   return (
     <Panel title="Add apps" description="Connect the services it can read from and act in." testId="app-catalog">
+      {airgap ? (
+        <AirgapNote>
+          The app catalog is off while air-gap is on. Apps from a folder on the box can still be added with Add MCP.
+        </AirgapNote>
+      ) : (
+        <CatalogList q={q} setQ={setQ} debounced={debounced} catalog={catalog} starter={starter} pending={pending} />
+      )}
+    </Panel>
+  );
+}
+
+function CatalogList({
+  q,
+  setQ,
+  debounced,
+  catalog,
+  starter,
+  pending,
+}: {
+  q: string;
+  setQ: (q: string) => void;
+  debounced: string;
+  catalog: UseQueryResult<CatalogEntry[]>;
+  starter: ReturnType<typeof useInstallStarter>;
+  pending: string | null;
+}) {
+  return (
+    <>
       <label className="relative mb-3 block">
         <span className="sr-only">Search apps</span>
         <MagnifyingGlass
@@ -289,7 +322,7 @@ function Catalog({ starter }: { starter: ReturnType<typeof useInstallStarter> })
           )
         }
       </Loaded>
-    </Panel>
+    </>
   );
 }
 
@@ -302,6 +335,7 @@ function AddSourceDialog({
   onClose: () => void;
   starter: ReturnType<typeof useInstallStarter>;
 }) {
+  const airgap = useAirgap();
   const [source, setSource] = useState('');
   const [label, setLabel] = useState('');
   useEffect(() => {
@@ -311,13 +345,14 @@ function AddSourceDialog({
     }
   }, [open]);
   const kind = source.trim() ? guessSourceKind(source) : null;
+  const verdict = airgap && kind ? airgapSourceVerdict(kind) : 'ok';
   return (
     <Dialog open={open} onClose={onClose} title="Add an MCP server or app" className={`max-w-lg ${SCROLL_DIALOG}`}>
       <form
         className="flex flex-col gap-4"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!kind) return;
+          if (!kind || verdict === 'blocked') return;
           starter.start.mutate(
             {
               type: 'install',
@@ -333,11 +368,18 @@ function AddSourceDialog({
           label="Where is it?"
           value={source}
           onChange={(e) => setSource(e.target.value)}
-          placeholder="https://mcp.example.com/mcp"
+          placeholder={airgap ? '/srv/apps/my-app' : 'https://mcp.example.com/mcp'}
+          error={
+            verdict === 'blocked' && kind
+              ? `${SOURCE_KIND_LABEL[kind]}: needs the internet, which air-gap blocks. Use a folder on the box.`
+              : null
+          }
           hint={
             kind
-              ? `Looks like: ${SOURCE_KIND_LABEL[kind]}`
-              : 'A remote MCP URL, a git repository, a container image or a folder on the box.'
+              ? `Looks like: ${SOURCE_KIND_LABEL[kind]}${verdict === 'cached_only' ? '. While air-gap is on, only images already on the box work.' : ''}`
+              : airgap
+                ? 'A folder on the box. Remote MCP servers, git repositories and the app catalog are off while air-gap is on.'
+                : 'A remote MCP URL, a git repository, a container image or a folder on the box.'
           }
           autoComplete="off"
           spellCheck={false}
@@ -353,7 +395,12 @@ function AddSourceDialog({
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" variant="primary" disabled={!kind} loading={starter.start.isPending}>
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={!kind || verdict === 'blocked'}
+            loading={starter.start.isPending}
+          >
             Add
           </Button>
         </div>

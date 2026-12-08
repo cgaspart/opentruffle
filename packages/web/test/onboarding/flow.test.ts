@@ -1,6 +1,7 @@
 import type { AuthStatus, CatalogEntry } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
 import {
+  type BoxProgress,
   clockIn,
   codesMatch,
   confirmIndex,
@@ -18,6 +19,8 @@ import {
 import { installPlatform, withTimeout } from '../../src/views/onboarding/install-prompt.ts';
 import { featuredApps } from '../../src/views/onboarding/SetupSteps.tsx';
 import { seedCatalog } from '../settings/fake-data.ts';
+
+const box = (p: Partial<BoxProgress>): BoxProgress => ({ onboarding_complete: false, user_name: '', ...p });
 
 const status = (p: Partial<AuthStatus>): AuthStatus => ({
   setup_complete: true,
@@ -73,14 +76,29 @@ describe('resuming', () => {
 
   it('sends signed-out people to log in, and finished ones away', () => {
     expect(resumeStep(status({ authenticated: false }), undefined, 'apps')).toEqual({ kind: 'login' });
-    expect(resumeStep(status({}), true, 'apps')).toEqual({ kind: 'done' });
+    expect(resumeStep(status({}), box({ onboarding_complete: true }), 'apps')).toEqual({ kind: 'done' });
   });
 
-  it('resumes mid-way, never before the passkey step', () => {
-    expect(resumeStep(status({}), false, 'remote')).toEqual({ kind: 'step', step: 'remote' });
-    expect(resumeStep(status({}), false, 'passphrase')).toEqual({ kind: 'step', step: 'passkey' });
-    expect(resumeStep(status({}), false, null)).toEqual({ kind: 'step', step: 'passkey' });
-    expect(resumeStep(status({}), false, 'garbage')).toEqual({ kind: 'step', step: 'passkey' });
+  it('resumes mid-way at the remembered step, never before the passkey step', () => {
+    expect(resumeStep(status({}), box({}), 'remote')).toEqual({ kind: 'step', step: 'remote' });
+    expect(resumeStep(status({}), box({}), 'passphrase')).toEqual({ kind: 'step', step: 'passkey' });
+    expect(resumeStep(status({}), box({}), null)).toEqual({ kind: 'step', step: 'passkey' });
+    expect(resumeStep(status({}), box({}), 'garbage')).toEqual({ kind: 'step', step: 'passkey' });
+    // What this browser remembers wins over what the box suggests.
+    expect(resumeStep(status({}), box({ user_name: 'Ana' }), 'you')).toEqual({ kind: 'step', step: 'you' });
+  });
+
+  it('works out the step from the box when this browser remembers none', () => {
+    // A name means the account steps and "About you" were done in another browser.
+    expect(resumeStep(status({}), box({ user_name: 'Ana' }), null)).toEqual({ kind: 'step', step: 'apps' });
+    expect(resumeStep(status({}), box({ user_name: '  ' }), null)).toEqual({ kind: 'step', step: 'passkey' });
+    // The iOS Home Screen app has its own storage: it continues at notifications, which iOS
+    // allows only there.
+    expect(resumeStep(status({}), box({ user_name: 'Ana' }), null, true)).toEqual({
+      kind: 'step',
+      step: 'notifications',
+    });
+    expect(resumeStep(status({}), box({}), null, true)).toEqual({ kind: 'step', step: 'passkey' });
   });
 });
 

@@ -1,5 +1,6 @@
-import { ArrowClockwise, WarningCircle } from '@phosphor-icons/react';
+import { ArrowClockwise, ShieldCheck, WarningCircle } from '@phosphor-icons/react';
 import type { UseQueryResult } from '@tanstack/react-query';
+import { Link } from '@tanstack/react-router';
 import { type ReactNode, type SelectHTMLAttributes, useId, useState } from 'react';
 import { Button } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
@@ -392,5 +393,23 @@ export function CopyField({ value, label }: { value: string; label: string }) {
         {copied ? 'Copied' : 'Copy'}
       </Button>
     </div>
+  );
+}
+
+/** "Off while air-gap is on", with the way back to the switch (Settings → Privacy). */
+export function AirgapNote({ children, testId = 'airgap-note' }: { children?: ReactNode; testId?: string }) {
+  return (
+    <p
+      className="flex items-start gap-2 rounded-[16px] bg-accent-soft px-3 py-2 text-[13.5px] text-ink-2"
+      data-testid={testId}
+    >
+      <ShieldCheck size={17} weight="duotone" className="mt-0.5 shrink-0 text-accent" />
+      <span>
+        {children ?? 'Off while air-gap is on.'}{' '}
+        <Link to="/settings/$section" params={{ section: 'privacy' }} className="text-accent underline">
+          Air-gap settings
+        </Link>
+      </span>
+    </p>
   );
 }

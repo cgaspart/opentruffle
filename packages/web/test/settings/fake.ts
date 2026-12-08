@@ -224,8 +224,9 @@ export class SettingsBackend extends MockBackend {
       // ---- setup and account ----
       r('POST', '/auth/setup', (c) => this.setup(c)),
       r('POST', '/auth/passphrase', ({ res, body }) => {
+        // 403, not 401: the session is fine, only the form is wrong (a 401 would sign the device out).
         if (body.current !== this.passphrase)
-          return this.err(res, 401, 'bad_credentials', 'The current passphrase is wrong.');
+          return this.err(res, 403, 'bad_credentials', 'The current passphrase is wrong.');
         if (typeof body.new !== 'string' || body.new.length < 10)
           return this.err(res, 400, 'bad_request', 'Use at least 10 characters.');
         this.passphrase = body.new;

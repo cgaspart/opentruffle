@@ -1,4 +1,4 @@
-import type { AuthStatus } from '@opentruffle/shared';
+import type { AuthStatus, Settings } from '@opentruffle/shared';
 
 /**
  * Onboarding (§5.3, §1.6 D6): welcome → passphrase → passkey → recovery codes (confirmed) →
@@ -7,7 +7,8 @@ import type { AuthStatus } from '@opentruffle/shared';
  *
  * The first two steps run before the box has an account; `POST /auth/setup` at the passphrase
  * step creates it and signs this device in, and everything after is ordinary settings writes.
- * The current step is remembered on the device so a reload resumes where the person was.
+ * The current step is remembered in this browser so a reload resumes where the person was; a
+ * browser with nothing remembered resumes from what the box knows (see `resumeStep`).
  */
 
 export const STEPS = [
@@ -58,24 +59,34 @@ export function prevStep(s: Step): Step | null {
 
 export type Resume = { kind: 'step'; step: Step } | { kind: 'login' } | { kind: 'done' } | { kind: 'loading' };
 
+/** What the box knows about onboarding progress (from `GET /settings`). */
+export type BoxProgress = Pick<Settings, 'onboarding_complete' | 'user_name'>;
+
 /**
- * Where to put the person given what the box says and what this device remembers.
+ * Where to put the person given what the box says and what this browser remembers.
  * - Not set up: the pre-account steps (welcome or passphrase).
  * - Set up but signed out: sign in first, then come back.
  * - Signed in and onboarded: leave.
- * - Signed in mid-onboarding: the remembered step, never before `passkey`.
+ * - Signed in mid-onboarding: the step this browser remembers, never before `passkey`.
+ * - Signed in mid-onboarding with nothing remembered (another browser, or the iOS Home Screen
+ *   app, which has its own storage): work it out from the box. A name means the account steps
+ *   and "About you" are done, so continue at the apps; inside the installed app the Home Screen
+ *   step is done too, so continue at notifications (iOS allows push only there, §5.3). Otherwise
+ *   start at the passkey step. The box keeps no onboarding step of its own (contract gap).
  */
 export function resumeStep(
   status: AuthStatus | undefined,
-  onboardingComplete: boolean | undefined,
+  box: BoxProgress | undefined,
   saved: string | null,
+  standalone = false,
 ): Resume {
   if (!status) return { kind: 'loading' };
   if (!status.setup_complete) return { kind: 'step', step: saved === 'passphrase' ? 'passphrase' : 'welcome' };
   if (!status.authenticated) return { kind: 'login' };
-  if (onboardingComplete === undefined) return { kind: 'loading' };
-  if (onboardingComplete) return { kind: 'done' };
+  if (box === undefined) return { kind: 'loading' };
+  if (box.onboarding_complete) return { kind: 'done' };
   if (isStep(saved) && stepIndex(saved) >= stepIndex('passkey')) return { kind: 'step', step: saved };
+  if (box.user_name.trim()) return { kind: 'step', step: standalone ? 'notifications' : 'apps' };
   return { kind: 'step', step: 'passkey' };
 }
 

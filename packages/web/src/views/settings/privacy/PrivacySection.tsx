@@ -1,5 +1,5 @@
 import type { AirgapVerify, ExportResult, Settings } from '@opentruffle/shared';
-import { ArrowClockwise, CheckCircle, DownloadSimple, ShieldCheck, WarningCircle } from '@phosphor-icons/react';
+import { ArrowClockwise, CheckCircle, DownloadSimple, Key, ShieldCheck, WarningCircle } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useId, useState } from 'react';
 import { Button, buttonClass } from '../../../components/ui/Button';
@@ -145,6 +145,47 @@ const PROVIDERS = [
   { value: 'anthropic', label: 'Anthropic' },
   { value: 'openai', label: 'OpenAI' },
 ] as const;
+const PROVIDER_LABEL = { anthropic: 'Anthropic', openai: 'OpenAI' } as const;
+
+/**
+ * Vault entries the box reads the provider keys from (inference/frontier.ts, connectors/web).
+ * The API has no route to store a vault secret or to ask whether one exists (contract gap), so
+ * this screen can only say where the key goes, not take it or show that it is there.
+ */
+export const FRONTIER_VAULT_KEY = {
+  anthropic: 'frontier.anthropic.api_key',
+  openai: 'frontier.openai.api_key',
+} as const;
+export const SEARCH_VAULT_KEY = { brave: 'brave_api_key', exa: 'exa_api_key' } as const;
+
+function VaultKeyNote({
+  what,
+  vaultKey,
+  without,
+  testId,
+}: {
+  what: string;
+  vaultKey: string;
+  without: string;
+  testId: string;
+}) {
+  return (
+    <div
+      className="flex items-start gap-2 rounded-[16px] bg-[color-mix(in_oklab,var(--amber)_16%,transparent)] px-3 py-2.5 text-[13.5px] text-ink"
+      data-testid={testId}
+    >
+      <Key
+        size={17}
+        weight="duotone"
+        className="mt-0.5 shrink-0 text-[color-mix(in_oklab,var(--amber)_60%,var(--ink))]"
+      />
+      <p>
+        {what} needs an API key, and it cannot be entered here yet. Someone with access to the box has to add it to the
+        box’s credential vault as <code className="font-mono text-[12.5px]">{vaultKey}</code>. Until then, {without}.
+      </p>
+    </div>
+  );
+}
 
 function FrontierPanel({ s }: { s: Settings }) {
   const patch = usePatchSettings();
@@ -217,9 +258,12 @@ function FrontierPanel({ s }: { s: Settings }) {
               onChange={(approval) => patch.mutate(merge(s, 'frontier', { approval }))}
             />
           </Row>
-          <p className="pt-1 text-[13px] text-ink-3">
-            The provider’s API key is kept in the box’s credential vault, not in settings.
-          </p>
+          <VaultKeyNote
+            testId="frontier-key"
+            what={`Handing off to ${PROVIDER_LABEL[f.provider ?? 'anthropic']}`}
+            vaultKey={FRONTIER_VAULT_KEY[f.provider ?? 'anthropic']}
+            without="every handoff fails with a missing-key error"
+          />
         </>
       ) : null}
     </Panel>
@@ -250,6 +294,16 @@ function WebPanel({ s }: { s: Settings }) {
           }
         />
       </Row>
+      {!s.airgap && s.web_search.provider !== 'searxng' ? (
+        <div className="pb-3">
+          <VaultKeyNote
+            testId="web-search-key"
+            what={s.web_search.provider === 'brave' ? 'Brave Search' : 'Exa'}
+            vaultKey={SEARCH_VAULT_KEY[s.web_search.provider]}
+            without="searches fall back to SearXNG on the box"
+          />
+        </div>
+      ) : null}
       <Row label="Check for updates" hint="Once a day, ask GitHub whether a new release exists. Nothing else is sent.">
         <Switch
           checked={s.update_check && !s.airgap}

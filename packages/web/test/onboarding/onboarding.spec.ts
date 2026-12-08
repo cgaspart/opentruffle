@@ -173,6 +173,62 @@ test.describe('onboarding', () => {
     await expect(page.getByLabel('Your name')).toHaveValue('Ana');
   });
 
+  test('never replaces the recovery codes behind your back', async ({ page, fake }) => {
+    await createAccount(page);
+    await step(page, 'passkey')
+      .getByRole('button', { name: /Skip for now|Continue/ })
+      .click();
+    await confirmRecovery(page);
+    await expect(step(page, 'you')).toBeVisible();
+    const original = (await fake.state()).recoveryCodes;
+
+    // After a reload the codes from setup are gone from the page; Back must not issue new ones.
+    await page.reload();
+    await expect(step(page, 'you')).toBeVisible();
+    await page.getByRole('button', { name: 'Back' }).click();
+    await expect(step(page, 'recovery')).toBeVisible();
+    await expect(page.getByTestId('recovery-code-list')).toHaveCount(0);
+    expect(await requestsTo(fake, 'POST', '/auth/recovery-codes')).toHaveLength(0);
+    expect((await fake.state()).recoveryCodes).toEqual(original);
+    await page.getByRole('button', { name: 'I have them' }).click();
+    await expect(step(page, 'you')).toBeVisible();
+
+    // A new set only on request, after a warning, and the same set when coming back to it.
+    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByRole('button', { name: 'Make a new set' }).click();
+    const ask = page.getByRole('dialog', { name: 'Make new recovery codes?' });
+    await expect(ask).toContainText('stop working');
+    await ask.getByRole('button', { name: 'Make new codes' }).click();
+    await confirmRecovery(page);
+    await expect(step(page, 'you')).toBeVisible();
+    expect(await requestsTo(fake, 'POST', '/auth/recovery-codes')).toHaveLength(1);
+    const fresh = (await fake.state()).recoveryCodes;
+    expect(fresh).not.toEqual(original);
+    await page.getByRole('button', { name: 'Back' }).click();
+    await expect(page.getByTestId('recovery-code-list').locator('li')).toHaveCount(10);
+    const shown = (await page.getByTestId('recovery-code-list').locator('li > span:last-child').allTextContents()).map(
+      (c) => c.trim(),
+    );
+    expect(shown).toEqual(fresh);
+    expect(await requestsTo(fake, 'POST', '/auth/recovery-codes')).toHaveLength(1);
+  });
+
+  test('another browser picks up from what the box knows', async ({ page }) => {
+    await createAccount(page);
+    await step(page, 'passkey')
+      .getByRole('button', { name: /Skip for now|Continue/ })
+      .click();
+    await confirmRecovery(page);
+    await page.getByLabel('Your name').fill('Ana');
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(step(page, 'apps')).toBeVisible();
+
+    // Same session, nothing remembered in this browser (like the iOS Home Screen app).
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await expect(step(page, 'apps')).toBeVisible();
+  });
+
   test('checks the passphrase before creating the account @mobile', async ({ page, fake }) => {
     await page.goto('/onboarding');
     await page.getByRole('button', { name: 'Get started' }).click();

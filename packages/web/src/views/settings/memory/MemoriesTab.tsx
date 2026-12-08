@@ -35,6 +35,12 @@ import { KIND_LABEL, MemoryEditor } from './MemoryEditor';
 import { TagChip, TagCombo, useDebounced } from './TagInput';
 
 const PAGE = 50;
+/**
+ * "True on <date>" is worked out here from every version (GET /memory/items has no `as_of`;
+ * reported as a contract gap), so that view pulls in the remaining pages by itself, up to this
+ * many, before handing over to "Load more".
+ */
+const AS_OF_MAX_PAGES = 40;
 
 const TRUST_LABEL = { user: 'You said', agent: 'Learned', external: 'From an app' } as const;
 const TRUST_TONE: Record<keyof typeof TRUST_LABEL, Tone> = { user: 'accent', agent: 'muted', external: 'warn' };
@@ -193,6 +199,18 @@ export function MemoriesTab() {
     [items, history],
   );
   const asOfTs = history ? fromDateInput(asOf) : null;
+  const asOfMode = typeof asOfTs === 'number';
+  const loadedPages = pages.data?.pages.length ?? 0;
+  const autoLoading =
+    asOfMode && pages.hasNextPage && !pages.isError && !pages.isPlaceholderData && loadedPages < AS_OF_MAX_PAGES;
+  const { fetchNextPage, isFetching } = pages;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: loadedPages re-arms the loop after each page lands
+  useEffect(() => {
+    if (autoLoading && !isFetching) void fetchNextPage();
+  }, [autoLoading, isFetching, fetchNextPage, loadedPages]);
+  /** Older versions may still be on pages not loaded yet, so the snapshot may be incomplete. */
+  const partial = asOfMode && pages.hasNextPage;
+  const initialTags = useMemo(() => (tag ? [tag] : undefined), [tag]);
   const visible = useMemo(() => {
     if (typeof asOfTs === 'number') {
       // End of the chosen day: "what was true on that date".
@@ -291,26 +309,40 @@ export function MemoriesTab() {
         <p className="py-6 text-[14px] text-ink-3" role="status">
           Loading memories…
         </p>
+      ) : autoLoading && visible.length === 0 ? (
+        <p className="py-6 text-[14px] text-ink-3" role="status">
+          Looking through every version…
+        </p>
       ) : visible.length === 0 ? (
         <EmptyState
           title={
-            q || tag
-              ? 'No memories match.'
-              : typeof asOfTs === 'number'
-                ? 'Nothing it knew was true then.'
-                : 'No memories yet.'
+            partial
+              ? 'Nothing true then among the memories loaded so far.'
+              : q || tag
+                ? 'No memories match.'
+                : asOfMode
+                  ? 'Nothing it knew was true then.'
+                  : 'No memories yet.'
           }
           body={
-            q || tag
-              ? 'Try fewer words or another tag.'
-              : 'It learns from your conversations and connected apps. You can also add one yourself.'
+            partial
+              ? 'Older versions may be further back. Load more to keep looking.'
+              : q || tag
+                ? 'Try fewer words or another tag.'
+                : 'It learns from your conversations and connected apps. You can also add one yourself.'
           }
         />
       ) : (
         <>
           {typeof asOfTs === 'number' ? (
-            <p className="mb-2 text-[13.5px] text-ink-3">
-              What it held true on {formatDate(asOfTs)}: {visible.length} {visible.length === 1 ? 'memory' : 'memories'}
+            <p className="mb-2 text-[13.5px] text-ink-3" data-testid="as-of-count" aria-live="polite">
+              What it held true on {formatDate(asOfTs)}: {partial ? 'at least ' : ''}
+              {visible.length} {visible.length === 1 ? 'memory' : 'memories'}
+              {partial
+                ? autoLoading
+                  ? ' so far (still looking through older versions…)'
+                  : ' in what is loaded (there is more)'
+                : ''}
               .
             </p>
           ) : null}
@@ -327,20 +359,21 @@ export function MemoriesTab() {
               />
             ))}
           </ul>
-          {pages.hasNextPage ? (
-            <div className="mt-4 flex justify-center">
-              <Button loading={pages.isFetchingNextPage} onClick={() => void pages.fetchNextPage()}>
-                Load more
-              </Button>
-            </div>
-          ) : null}
         </>
       )}
+      {pages.data && pages.hasNextPage && !autoLoading ? (
+        <div className="mt-4 flex flex-col items-center gap-2">
+          {pages.isFetchNextPageError ? <ErrorNote error={pages.error} /> : null}
+          <Button loading={pages.isFetchingNextPage} onClick={() => void pages.fetchNextPage()}>
+            Load more
+          </Button>
+        </div>
+      ) : null}
 
       <MemoryEditor
         open={editing !== null}
         memory={editing?.memory ?? null}
-        initialTags={tag ? [tag] : undefined}
+        initialTags={initialTags}
         onClose={() => setEditing(null)}
       />
       <ConfirmDialog

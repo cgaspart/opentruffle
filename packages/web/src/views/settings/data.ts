@@ -1,6 +1,7 @@
 import type { Settings } from '@opentruffle/shared';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../lib/api';
+import { useSettings } from '../../lib/auth';
 import { qk } from '../../lib/query';
 import { errorMessage, toast } from '../../lib/toast';
 
@@ -64,4 +65,13 @@ export function usePatchSettings() {
 /** Shallow-merge a nested settings group with the current value. */
 export function merge<K extends keyof Settings>(s: Settings, key: K, patch: Partial<Settings[K]>): Pick<Settings, K> {
   return { [key]: { ...(s[key] as object), ...(patch as object) } } as Pick<Settings, K>;
+}
+
+/**
+ * Whether air-gap mode is on (§6.3). While it is, the box runs `tailscale down` and turns off the
+ * app store, remote MCP connectors, web search, frontier models and update checks, so the
+ * controls for those are disabled everywhere they appear, not only under Privacy.
+ */
+export function useAirgap(): boolean {
+  return useSettings().data?.airgap ?? false;
 }

@@ -82,6 +82,17 @@ export const SOURCE_KIND_LABEL: Record<SourceKind, string> = {
   local: 'Folder on the box',
 };
 
+/**
+ * What an "Add from…" source can do while air-gap is on (§6.3): the app store and remote MCP
+ * servers are off, and a git clone needs the internet. A folder on the box always works; a
+ * container image works only if it is already on the box (nothing can be pulled).
+ */
+export function airgapSourceVerdict(kind: SourceKind): 'ok' | 'cached_only' | 'blocked' {
+  if (kind === 'local') return 'ok';
+  if (kind === 'oci') return 'cached_only';
+  return 'blocked';
+}
+
 /** A browser File → the `{name, data}` (base64) shape the files step accepts. */
 export async function fileToAnswer(f: File): Promise<{ name: string; data: string }> {
   const buf = new Uint8Array(await f.arrayBuffer());

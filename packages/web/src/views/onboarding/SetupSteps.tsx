@@ -14,10 +14,10 @@ import { errorMessage } from '../../lib/toast';
 import { TimezoneSelect } from '../settings/account/TimezoneSelect';
 import { AppGlyph } from '../settings/apps/AppsSection';
 import { InstallFlow, useInstallStarter } from '../settings/apps/InstallFlow';
-import { sk } from '../settings/data';
+import { sk, useAirgap } from '../settings/data';
 import { DreamWindowFields, dreamWindowError } from '../settings/dream/DreamWindowFields';
 import { RemoteAccessBody, useRemoteStatus, useSetRemote } from '../settings/remote/RemoteSection';
-import { Badge, Row, Switch } from '../settings/ui';
+import { AirgapNote, Badge, Row, Switch } from '../settings/ui';
 import type { StepProps } from './AccountSteps';
 import { detectTimezone, isValidTimezone } from './flow';
 import { canPromptInstall, installPlatform, onInstallPromptChange, promptInstall, withTimeout } from './install-prompt';
@@ -126,10 +126,12 @@ export function featuredApps(list: readonly CatalogEntry[], limit = 8): CatalogE
 }
 
 export function AppsStep({ next, back }: StepProps) {
+  const airgap = useAirgap();
   const starter = useInstallStarter();
   const catalog = useQuery({
     queryKey: sk.catalog(''),
     queryFn: ({ signal }) => api.call('GET /apps/catalog', { signal }).then((r) => r.apps),
+    enabled: !airgap,
   });
   const pending =
     starter.start.isPending && starter.start.variables?.type === 'install' ? starter.start.variables.source : null;
@@ -150,7 +152,9 @@ export function AppsStep({ next, back }: StepProps) {
         )
       }
     >
-      {catalog.isPending ? (
+      {airgap ? (
+        <AirgapNote>Connecting apps needs the internet, and air-gap is on. You can connect them later.</AirgapNote>
+      ) : catalog.isPending ? (
         <p className="flex items-center gap-2 text-[14px] text-ink-3" role="status">
           <Spinner size={14} /> Loading apps…
         </p>
@@ -209,10 +213,11 @@ export function AppsStep({ next, back }: StepProps) {
 // --- remote ------------------------------------------------------------------------------------------
 
 export function RemoteStep({ next, back }: StepProps) {
+  const airgap = useAirgap();
   const remote = useRemoteStatus();
   const set = useSetRemote();
   const r = remote.data;
-  const ready = !!r?.on && r.tailscale === 'running' && !!r.url;
+  const ready = !airgap && !!r?.on && r.tailscale === 'running' && !!r.url;
   return (
     <StepFrame
       step="remote"
@@ -229,7 +234,9 @@ export function RemoteStep({ next, back }: StepProps) {
         )
       }
     >
-      {!r ? (
+      {airgap ? (
+        <AirgapNote>Remote access is off while air-gap is on. The box answers only on your home network.</AirgapNote>
+      ) : !r ? (
         remote.isError ? (
           <p role="alert" className="text-[14px] text-stop">
             {errorMessage(remote.error)}
@@ -310,7 +317,10 @@ export function InstallStep({ next, back }: StepProps) {
           </li>
           <li className="flex items-start gap-3">
             <DeviceMobile size={20} className="mt-0.5 shrink-0 text-accent" />
-            <span>Open it from the Home Screen and sign in once more.</span>
+            <span>
+              Open it from the Home Screen and sign in once more. Then, in <strong>Settings</strong>, tap{' '}
+              <strong>Continue setup</strong> to turn on notifications there.
+            </span>
           </li>
         </ol>
       ) : (
@@ -344,7 +354,8 @@ export function NotificationsStep({ next, back }: StepProps) {
     },
     onSuccess: () => setOn(true),
   });
-  const updateCheck = settings.data?.update_check ?? false;
+  const airgap = settings.data?.airgap ?? false;
+  const updateCheck = (settings.data?.update_check ?? false) && !airgap;
   return (
     <StepFrame
       step="notifications"
@@ -393,11 +404,15 @@ export function NotificationsStep({ next, back }: StepProps) {
       )}
       <Row
         label="Tell me about updates"
-        hint="Once a day, ask GitHub whether a new version exists. Nothing else is sent."
+        hint={
+          airgap
+            ? 'Off while air-gap is on.'
+            : 'Once a day, ask GitHub whether a new version exists. Nothing else is sent.'
+        }
       >
         <Switch
           checked={updateCheck}
-          disabled={!settings.data || save.isPending}
+          disabled={!settings.data || save.isPending || airgap}
           onChange={(update_check) => save.mutate({ update_check })}
           label="Tell me about updates"
         />

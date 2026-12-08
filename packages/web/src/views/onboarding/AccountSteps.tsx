@@ -1,7 +1,7 @@
 import type { AuthStatus } from '@opentruffle/shared';
 import { Fingerprint, Sparkle } from '@phosphor-icons/react';
-import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMemo, useState } from 'react';
 import { Button } from '../../components/ui/Button';
 import { TextField } from '../../components/ui/Field';
 import { OrbMark } from '../../components/ui/OrbMark';
@@ -12,6 +12,7 @@ import { errorMessage } from '../../lib/toast';
 import { passkeysSupported } from '../../lib/webauthn';
 import { PasskeySetupError, registerPasskey } from '../settings/account/passkey';
 import { RecoveryCodeList } from '../settings/account/RecoveryCodes';
+import { ConfirmDialog } from '../settings/ui';
 import { codesMatch, confirmIndex, detectTimezone, MIN_PASSPHRASE, passphraseError, passphraseStrength } from './flow';
 import { SkipButton, StepFrame } from './StepFrame';
 
@@ -205,53 +206,74 @@ export function PasskeyStep({ next }: StepProps) {
 }
 
 /**
- * Show the ten recovery codes and ask for one back. If the page was reloaded and the codes from
- * setup are gone, issue a fresh set (the earlier ones stop working).
+ * Show the ten recovery codes from setup and ask for one back. The codes live in the parent, so
+ * Back and forward show the same set. When this browser no longer has them (a reload, another
+ * browser, the Home Screen app), nothing is issued on its own: the person either already saved
+ * them, or asks for a new set knowing the old codes stop working.
  */
-export function RecoveryStep({ next, codes: initial }: StepProps & { codes: string[] | null }) {
-  const [codes, setCodes] = useState<string[] | null>(initial);
-  const [issuing, setIssuing] = useState(false);
-  const [issueError, setIssueError] = useState<string | null>(null);
+export function RecoveryStep({
+  next,
+  codes,
+  onCodes,
+}: StepProps & { codes: string[] | null; onCodes: (codes: string[]) => void }) {
+  const [regenerated, setRegenerated] = useState(false);
+  const [asking, setAsking] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [typed, setTyped] = useState('');
   const [wrong, setWrong] = useState(false);
   const index = useMemo(() => (codes ? confirmIndex(codes) : 0), [codes]);
 
-  const issue = async () => {
-    setIssuing(true);
-    setIssueError(null);
-    try {
-      const r = await api.call('POST /auth/recovery-codes');
-      setCodes(r.recovery_codes);
-    } catch (e) {
-      setIssueError(errorMessage(e));
-    } finally {
-      setIssuing(false);
-    }
-  };
-  // Issue once on arrival without codes. The ref keeps a double-mounted effect from issuing two
-  // sets, which would show codes the second request had already invalidated.
-  const issued = useRef(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: issue() must run once, not when its identity changes
-  useEffect(() => {
-    if (initial || issued.current) return;
-    issued.current = true;
-    void issue();
-  }, []);
+  const issue = useMutation({
+    mutationFn: () => api.call('POST /auth/recovery-codes'),
+    onSuccess: (r) => {
+      onCodes(r.recovery_codes);
+      setRegenerated(true);
+      setAsking(false);
+      setConfirming(false);
+      setTyped('');
+      setWrong(false);
+    },
+  });
+
+  const regenerate = (
+    <ConfirmDialog
+      open={asking}
+      onClose={() => !issue.isPending && setAsking(false)}
+      title="Make new recovery codes?"
+      body="The codes you saved before stop working right away. Save the new ones before you continue."
+      confirmLabel="Make new codes"
+      busy={issue.isPending}
+      onConfirm={() => issue.mutate()}
+    >
+      {issue.isError ? (
+        <p role="alert" className="text-[14px] text-stop">
+          {errorMessage(issue.error)}
+        </p>
+      ) : null}
+    </ConfirmDialog>
+  );
 
   if (!codes) {
     return (
-      <StepFrame step="recovery" title="Recovery codes" lede="Preparing your codes…">
-        {issueError ? (
-          <div className="flex flex-col items-start gap-3">
-            <p role="alert" className="text-[14px] text-stop">
-              {issueError}
-            </p>
-            <Button onClick={() => void issue()} loading={issuing}>
-              Try again
+      <StepFrame
+        step="recovery"
+        title="Recovery codes"
+        lede="Your recovery codes were shown when this box was set up. If you saved them, you are done here."
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setAsking(true)}>
+              Make a new set
             </Button>
-          </div>
-        ) : null}
+            <Button variant="primary" size="lg" onClick={next} data-autofocus>
+              I have them
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[15px] text-ink-2">
+          Lost them? Make a new set. The old codes stop working as soon as the new ones exist.
+        </p>
+        {regenerate}
       </StepFrame>
     );
   }
@@ -303,9 +325,9 @@ export function RecoveryStep({ next, codes: initial }: StepProps & { codes: stri
       step="recovery"
       title="Save your recovery codes"
       lede={
-        initial
-          ? 'If you forget the passphrase and lose your passkeys, one of these gets you back in. Each works once. Keep them away from this device.'
-          : 'Here is a fresh set (any earlier codes no longer work). Each works once. Keep them away from this device.'
+        regenerated
+          ? 'Here is a fresh set (any earlier codes no longer work). Each works once. Keep them away from this device.'
+          : 'If you forget the passphrase and lose your passkeys, one of these gets you back in. Each works once. Keep them away from this device.'
       }
       footer={
         <Button variant="primary" size="lg" onClick={() => setConfirming(true)}>

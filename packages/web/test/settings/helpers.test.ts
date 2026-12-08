@@ -1,8 +1,11 @@
 import type { AirgapVerify, Connection, EngineStatus, InstallSession, RemoteStatus } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
+import { createApiClient } from '../../src/lib/api.ts';
+import { changePassphrase, isWrongPassphrase } from '../../src/views/settings/account/passphrase.ts';
 import { isEntityId, isWledUrl } from '../../src/views/settings/ambient/AmbientSection.tsx';
 import { connectionDiff, permissionOptions } from '../../src/views/settings/apps/ConnectionEditor.tsx';
 import {
+  airgapSourceVerdict,
   guessSourceKind,
   installView,
   pollInterval,
@@ -165,6 +168,59 @@ describe('install sessions', () => {
     expect(guessSourceKind('ghcr.io/acme/weather:1.2')).toBe('oci');
     expect(guessSourceKind('/srv/apps/weather')).toBe('local');
     expect(guessSourceKind('so.notion')).toBe('catalog');
+  });
+
+  it('allows only sources that need no internet while air-gap is on', () => {
+    expect(airgapSourceVerdict('local')).toBe('ok');
+    expect(airgapSourceVerdict('oci')).toBe('cached_only');
+    expect(airgapSourceVerdict('remote_mcp')).toBe('blocked');
+    expect(airgapSourceVerdict('git')).toBe('blocked');
+    expect(airgapSourceVerdict('catalog')).toBe('blocked');
+  });
+});
+
+describe('changing the passphrase', () => {
+  const answering = (status: number, code: string) =>
+    createApiClient({
+      fetch: async () =>
+        new Response(JSON.stringify({ error: { code, message: 'nope' } }), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+
+  it('keeps the device signed in when only the current passphrase is wrong', async () => {
+    for (const [status, code] of [
+      [403, 'bad_credentials'],
+      [401, 'bad_credentials'],
+      [403, 'forbidden'],
+    ] as const) {
+      const signedOut: string[] = [];
+      const err = await changePassphrase({ current: 'x', new: 'copper lantern rain' }, answering(status, code), (k) =>
+        signedOut.push(k),
+      ).catch((e: unknown) => e);
+      expect(isWrongPassphrase(err), `${status} ${code}`).toBe(true);
+      expect(signedOut, `${status} ${code}`).toEqual([]);
+    }
+  });
+
+  it('still signs the device out when the session itself has expired', async () => {
+    const signedOut: string[] = [];
+    const err = await changePassphrase(
+      { current: 'x', new: 'copper lantern rain' },
+      answering(401, 'unauthorized'),
+      (k) => signedOut.push(k),
+    ).catch((e: unknown) => e);
+    expect(isWrongPassphrase(err)).toBe(false);
+    expect(signedOut).toEqual(['POST /auth/passphrase']);
+  });
+
+  it('resolves when the box accepts the change', async () => {
+    const ok = createApiClient({
+      fetch: async () =>
+        new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    await expect(changePassphrase({ current: 'x', new: 'copper lantern rain' }, ok, () => {})).resolves.toBeUndefined();
   });
 });
 

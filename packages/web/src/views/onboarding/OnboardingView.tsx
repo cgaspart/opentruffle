@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Spinner } from '../../components/ui/Spinner';
 import { api } from '../../lib/api';
 import { settingsQuery, useAuthStatus } from '../../lib/auth';
-import { prefersReducedMotion } from '../../lib/platform';
+import { isStandalone, prefersReducedMotion } from '../../lib/platform';
 import { qk } from '../../lib/query';
 import { errorMessage } from '../../lib/toast';
 import { GradientCanvas } from '../../shell/GradientCanvas';
@@ -25,7 +25,7 @@ export function OnboardingView() {
   const [finishing, setFinishing] = useState(false);
   const [finishError, setFinishError] = useState<string | null>(null);
 
-  const resume = resumeStep(status.data, authed ? settings.data?.onboarding_complete : undefined, loadSavedStep());
+  const resume = resumeStep(status.data, authed ? settings.data : undefined, loadSavedStep(), isStandalone());
 
   // Place the person once the box has answered; afterwards the flow drives itself.
   useEffect(() => {
@@ -86,7 +86,7 @@ export function OnboardingView() {
       case 'passkey':
         return <PasskeyStep next={next} />;
       case 'recovery':
-        return <RecoveryStep next={next} codes={codes} />;
+        return <RecoveryStep next={next} codes={codes} onCodes={setCodes} />;
       case 'you':
         return <YouStep next={next} back={back} />;
       case 'apps':

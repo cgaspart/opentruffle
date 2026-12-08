@@ -1,6 +1,6 @@
 import type { Memory, MemoryKind } from '@opentruffle/shared';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '../../../components/ui/Button';
 import { TextArea } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
@@ -54,8 +54,16 @@ export function MemoryEditor({
   const kindId = useId();
   const impId = useId();
 
+  // Seed the fields when the dialog opens, or when it switches to another memory, and only then:
+  // the list behind it re-renders (and refetches on `memory.changed`) while the person types, and
+  // that must not wipe the draft. `initialTags` is read at that moment, whatever its identity.
+  const seededFor = useRef<string | null>(null);
+  const seedKey = open ? (memory?.id ?? 'new') : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: seeding follows seedKey alone (see above)
   useEffect(() => {
-    if (!open) return;
+    if (seedKey === seededFor.current) return;
+    seededFor.current = seedKey;
+    if (seedKey === null) return;
     setText(memory?.text ?? '');
     setKind(memory?.kind ?? 'fact');
     setTags(memory?.tags ?? initialTags ?? []);
@@ -63,7 +71,7 @@ export function MemoryEditor({
     setTo(toDateInput(memory?.valid_to));
     setImportance(memory?.importance ?? 0.5);
     setError(null);
-  }, [open, memory, initialTags]);
+  }, [seedKey]);
 
   const save = useMutation({
     mutationFn: async () => {

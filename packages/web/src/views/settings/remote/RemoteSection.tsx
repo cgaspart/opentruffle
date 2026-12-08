@@ -10,7 +10,7 @@ import { useSettings } from '../../../lib/auth';
 import { qk } from '../../../lib/query';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk } from '../data';
-import { Badge, CopyField, Loaded, Panel, Row, SectionHeader, Switch, type Tone } from '../ui';
+import { AirgapNote, Badge, CopyField, Loaded, Panel, Row, SectionHeader, Switch, type Tone } from '../ui';
 import { QrCode } from './QrCode';
 
 export const TAILSCALE_LABEL: Record<RemoteStatus['tailscale'], { label: string; tone: Tone }> = {
@@ -115,7 +115,7 @@ export function RemoteAccessBody({ r }: { r: RemoteStatus }) {
   );
 }
 
-function TailscalePanel({ r, loginServer }: { r: RemoteStatus; loginServer: string | null }) {
+function TailscalePanel({ r, loginServer, airgap }: { r: RemoteStatus; loginServer: string | null; airgap: boolean }) {
   const set = useSetRemote();
   const [server, setServer] = useState(loginServer ?? '');
   useEffect(() => setServer(loginServer ?? ''), [loginServer]);
@@ -124,16 +124,29 @@ function TailscalePanel({ r, loginServer }: { r: RemoteStatus; loginServer: stri
   const body = (on: boolean) => ({ on, ...(server.trim() && serverOk ? { login_server: server.trim() } : {}) });
   return (
     <Panel title="Tailscale" actions={<Badge tone={status.tone}>{status.label}</Badge>} testId="remote">
-      <Row label="Remote access" hint="Reach the box from anywhere through your own private Tailscale network.">
+      <Row
+        label="Remote access"
+        hint={
+          airgap
+            ? 'Off while air-gap is on.'
+            : 'Reach the box from anywhere through your own private Tailscale network.'
+        }
+      >
         <Switch
-          checked={r.on}
-          disabled={set.isPending || !serverOk}
+          checked={r.on && !airgap}
+          disabled={airgap || set.isPending || !serverOk}
           onChange={(on) => set.mutate(body(on))}
           label="Remote access"
         />
       </Row>
       <div className="mt-3">
-        <RemoteAccessBody r={r} />
+        {airgap ? (
+          <AirgapNote>
+            Air-gap mode has taken Tailscale down. Remote access comes back when air-gap is turned off.
+          </AirgapNote>
+        ) : (
+          <RemoteAccessBody r={r} />
+        )}
       </div>
       <details className="mt-4 text-[14px]">
         <summary className="cursor-pointer text-ink-2">Use your own control server (Headscale)</summary>
@@ -141,7 +154,7 @@ function TailscalePanel({ r, loginServer }: { r: RemoteStatus; loginServer: stri
           className="mt-3 flex flex-wrap items-end gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!serverOk) return;
+            if (!serverOk || airgap) return;
             set.mutate(body(true), { onSuccess: () => toast.success('Control server saved') });
           }}
         >
@@ -154,11 +167,12 @@ function TailscalePanel({ r, loginServer }: { r: RemoteStatus; loginServer: stri
             className="min-w-0 flex-1 basis-64"
             autoComplete="off"
             spellCheck={false}
+            disabled={airgap}
           />
           <Button
             type="submit"
             size="sm"
-            disabled={!serverOk || server.trim() === (loginServer ?? '')}
+            disabled={airgap || !serverOk || server.trim() === (loginServer ?? '')}
             loading={set.isPending}
           >
             Save and connect
@@ -213,7 +227,11 @@ export function RemoteSection() {
       <Loaded query={remote} label="Checking remote access">
         {(r) => (
           <>
-            <TailscalePanel r={r} loginServer={settings.data?.remote.login_server ?? null} />
+            <TailscalePanel
+              r={r}
+              loginServer={settings.data?.remote.login_server ?? null}
+              airgap={settings.data?.airgap ?? false}
+            />
             <LanPanel r={r} />
           </>
         )}
