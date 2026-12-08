@@ -18,10 +18,12 @@
     "test:watch": "vitest",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
-    "format": "biome format --write ."
+    "format": "biome format --write .",
+    "test:e2e": "pnpm build && playwright test"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
+    "@playwright/test": "1.65.2",
     "@types/node": "22.20.7",
     "typescript": "7.0.2",
     "vitest": "5.1.2"

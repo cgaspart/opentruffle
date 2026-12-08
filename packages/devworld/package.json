@@ -20,7 +20,22 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p ../../tests/e2e/tsconfig.json --noEmit",
+    "test": "vitest run --root ../.. --project devworld",
+    "stack": "node e2e/stack.ts",
     "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@opentruffle/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@opentruffle/dream": "workspace:*",
+    "@opentruffle/inference": "workspace:*",
+    "@opentruffle/kernel": "workspace:*",
+    "@opentruffle/mock-llm": "workspace:*",
+    "@opentruffle/server": "workspace:*",
+    "@opentruffle/speech": "workspace:*",
+    "@playwright/test": "1.65.2",
+    "@types/node": "22.20.7"
   }
 }

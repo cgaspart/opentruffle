@@ -116,7 +116,7 @@ describe('createEventStream', () => {
     expect(f.calls[0]!.headers['last-event-id']).toBeUndefined();
     f.write(frame(1, 'node.created', { node: node({ id: 1 }) }));
     f.write(frame(1, 'node.delta', { node_id: 1, run_id: 'r', channel: 'text', delta: 'hi' }));
-    f.write(frame(1, 'node.created', { node: node({ id: 1 }) })); // replayed duplicate
+    f.write(frame(0, 'node.created', { node: node({ id: 0 }) })); // replayed, below the cursor
     f.write(frame(2, 'not.a.type', {}));
     await tick();
     expect(events).toEqual([
@@ -166,6 +166,65 @@ describe('createEventStream', () => {
     timers.shift()!();
     await tick();
     expect(opens[1]).toEqual({ reconnect: true, resumed: true });
+    s.stop();
+  });
+
+  it('keeps every event at the cursor seq: unpersisted repeats and a persisted event after them', async () => {
+    const f = scriptedFetch();
+    const timers: (() => void)[] = [];
+    const events: { type: string; seq: number; state?: string }[] = [];
+    const seqs: number[] = [];
+    const s = createEventStream({
+      fetch: f.fetch,
+      onEvent: (e) =>
+        events.push({
+          type: e.type,
+          seq: e.seq,
+          ...(e.type === 'ambient.state' ? { state: (e.payload as { state: string }).state } : {}),
+        }),
+      onSeq: (n) => seqs.push(n),
+      setTimeout: (fn) => timers.push(fn),
+      clearTimeout: () => {},
+      random: () => 0.5,
+    });
+    s.start();
+    await tick();
+    const ok = { run_id: 'r', thread_id: 5, trigger: 'user', status: 'ok', error: null, slot: 2 };
+    const ambient = (state: string) => frame(8, 'ambient.state', { state, theme: 'default' });
+    f.write(frame(7, 'node.created', { node: node({ id: 1 }) }));
+    // A run.status listener emits ambient.state (persist: false) re-entrantly: it takes the
+    // run.status's seq and reaches the stream first.
+    f.write(ambient('idle'));
+    f.write(frame(8, 'run.status', ok));
+    // Unpersisted events keep that seq until the next persisted one: A → B → A is three changes.
+    f.write(ambient('off'));
+    f.write(ambient('idle'));
+    f.write(frame(7, 'node.created', { node: node({ id: 1 }) })); // replayed, below the cursor
+    await tick();
+    expect(events).toEqual([
+      { type: 'node.created', seq: 7 },
+      { type: 'ambient.state', seq: 8, state: 'idle' },
+      { type: 'run.status', seq: 8 },
+      { type: 'ambient.state', seq: 8, state: 'off' },
+      { type: 'ambient.state', seq: 8, state: 'idle' },
+    ]);
+    expect(seqs).toEqual([7, 8]);
+
+    // After a reconnect the server replays only seq > 8; a live state equal to one seen before
+    // the drop is still a change.
+    f.close();
+    await tick();
+    timers.shift()!();
+    await tick();
+    expect(f.calls[1]!.headers['last-event-id']).toBe('8');
+    f.write(ambient('idle'));
+    f.write(frame(9, 'node.created', { node: node({ id: 2 }) }));
+    await tick();
+    expect(events.slice(5)).toEqual([
+      { type: 'ambient.state', seq: 8, state: 'idle' },
+      { type: 'node.created', seq: 9 },
+    ]);
+    expect(seqs).toEqual([7, 8, 9]);
     s.stop();
   });
 

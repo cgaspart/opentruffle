@@ -28,6 +28,8 @@ export interface FailedRun {
 }
 
 const TRACE_KINDS = new Set(['thinking', 'tool_call', 'tool_result']);
+/** Run-scoped nodes the agent writes as `event`s that render inside the run's turn. */
+const RUN_EVENT_KINDS = new Set(['action', 'approval']);
 /** Context nodes worth showing to the person (the rest are internal recall/digests). */
 const VISIBLE_CONTEXT = new Set(['card_seed', 'onboarding', 'context_message']);
 
@@ -118,7 +120,9 @@ export function buildRows(
       push({ kind: 'summary', key: `n${n.id}`, node: n }, ts);
       continue;
     }
-    if (n.role === 'event') {
+    // The agent writes a run's action and approval nodes with role `event`: they still belong to
+    // the run's turn (its chip and its inline approval), not to a free-standing event line.
+    if (n.role === 'event' && !(n.run_id !== null && RUN_EVENT_KINDS.has(n.kind))) {
       group = null;
       push({ kind: 'event', key: `n${n.id}`, node: n }, ts);
       continue;
