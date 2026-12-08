@@ -149,7 +149,7 @@ describe('ProcessRunner', () => {
         env: { OT_APP_ID: 'a.b' },
         dataDir: join(dir, 'data'),
       },
-      { onStdoutLine: (l) => lines.push(l), onStderrLine: (l) => errs.push(l) },
+      { onStdoutLine: (l) => void lines.push(l), onStderrLine: (l) => void errs.push(l) },
     );
     expect(ok).toEqual({ code: 0, stderrTail: 'oops\n' });
     expect(lines[0]!.endsWith(dir.split('/').at(-1)!)).toBe(true);

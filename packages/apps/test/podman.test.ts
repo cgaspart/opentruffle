@@ -183,7 +183,7 @@ describe('PodmanRunner', () => {
         env: {},
         dataDir: '/tmp/ot-podman-test/d4',
       },
-      { onStdoutLine: (l) => lines.push(l) },
+      { onStdoutLine: (l) => void lines.push(l) },
     );
     expect(out).toEqual({ code: 0, stderrTail: 'warming up\n' });
     expect(lines).toEqual(['{"type":"context","content":"hi"}']);

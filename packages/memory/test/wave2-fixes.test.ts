@@ -393,7 +393,7 @@ describe('HI-13: filtered semantic fallback & unindexing retracted rows', () => 
     expect(indexer.isIndexed({ type: 'memory', id: m2.id })).toBe(true);
     const vecCount = (
       h.db
-        .prepare<{ n: number }>(
+        .prepare<[string, string], { n: number }>(
           'SELECT COUNT(*) AS n FROM chunks_vec WHERE rowid IN (SELECT id FROM chunks WHERE owner_id IN (?, ?))',
         )
         .get(m1.id, m3.id) ?? { n: 0 }
@@ -675,7 +675,9 @@ describe('Mediums M10-M19 & Low #20', () => {
     const upd = await app.request(`/memory/items/${m.id}`, jsonReq({ valid_from: newFrom, valid_to: newTo }, 'PATCH'));
     expect(upd.status).toBe(200);
     const chunk = h.db
-      .prepare<{ occurred_at: number }>("SELECT occurred_at FROM chunks WHERE owner_type = 'memory' AND owner_id = ?")
+      .prepare<[string], { occurred_at: number }>(
+        "SELECT occurred_at FROM chunks WHERE owner_type = 'memory' AND owner_id = ?",
+      )
       .get(m.id)!;
     expect(chunk.occurred_at).toBe(newFrom);
     const link = entities.linksOf(ent.id).find((l) => l.target_id === m.id)!;
