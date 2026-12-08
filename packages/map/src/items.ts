@@ -33,6 +33,12 @@ export interface ItemSource {
   item_type: MapItemType;
   item_id: string;
   title: string;
+  /**
+   * What the cluster labeller reads for this item when it differs from `title`: the source's own
+   * first line, connector framing included (`[Slack · Team · #atlas] …`), which says where the
+   * item comes from. The title shown on the map drops that framing.
+   */
+  labelTitle?: string;
   preview: string | null;
   thumb_id: string | null;
   occurred_at: number | null;
@@ -100,7 +106,7 @@ const CALENDAR_URI = /^webcal:|\.ics(?:[?#]|$)|calendar\.google\.com\/calendar\/
 const MAIL_APP = /mail|imap|smtp|outlook|exchange/i;
 const THREAD_PARAM = /[?&#](?:thread_ts|thread_id|threadid|thread|conversation_id|conversationid)=([^&#]+)/i;
 const THREAD_PATH = /\/(?:threads?|conversations?)\/([^/?#]+)/i;
-const HEADER_LINE = /^(?:from|to|cc|bcc|date|sent|reply-to|subject)\s*:/i;
+const HEADER_LINE = /^(?:from|to|cc|bcc|date|sent|reply-to|subject|message-id|in-reply-to|references)\s*:/i;
 const EMAIL = /[^\s<>()"',;:@]+@[^\s<>()"',;:@]+\.[^\s<>()"',;:@]+/g;
 const MSG_ID = /<([^<>\s]+)>/g;
 /** Subjects that say nothing about the conversation: never grouped by. */
@@ -219,6 +225,47 @@ export function firstLine(text: string): string | null {
     return line;
   }
   return null;
+}
+
+/** The source tag a Slack message starts with: `[Slack · team · #channel] `. */
+const SLACK_TAG = /^\[Slack(?: · [^\]]*)?\]\s*/;
+/** The thread note between a Slack reply's author and its text: ` (reply in thread "…" by X)`. */
+const SLACK_REPLY_NOTE = / \(reply in thread "[\s\S]*?" by [^():]*\)(?=:)/;
+/** A calendar connector's heading: `Calendar event: `, `Upcoming calendar event (Work): `... */
+const CALENDAR_HEADING =
+  /^(?:(?:upcoming|new)\s+)?calendar event(?:\s+(?:updated|cancelled))?(?:\s*\([^)]*\))?\s*:\s*/i;
+
+/**
+ * A context item's first line without the connector's framing, so titles say what the item is
+ * about: `[Slack · Team · #atlas] Priya Raman (reply in thread "…" by Leo): Looks good` becomes
+ * `Priya Raman: Looks good`, and `Calendar event: 1:1 with Priya` (or the CalDAV connector's
+ * `Upcoming calendar event (Work): "1:1 with Priya"`) becomes `1:1 with Priya`. The full text
+ * is still what gets embedded and searched.
+ */
+export function sourceLine(line: string): string {
+  let t = line.trim();
+  if (SLACK_TAG.test(t)) t = t.replace(SLACK_TAG, '').replace(SLACK_REPLY_NOTE, '');
+  else if (CALENDAR_HEADING.test(t)) {
+    t = t.replace(CALENDAR_HEADING, '');
+    const quoted = /^"(.*)"$/.exec(t.trim());
+    if (quoted?.[1]?.trim()) t = quoted[1];
+  }
+  return t.trim() || line.trim();
+}
+
+/**
+ * Preview text of a context item: the body without mail headers or the connector framing, and
+ * without a first line that only repeats the title (a calendar event's name above its details).
+ */
+export function previewText(content: string, title: string): string {
+  const lines = bodyText(content).split('\n');
+  const i = lines.findIndex((l) => l.trim() !== '');
+  if (i < 0) return '';
+  const lead = sourceLine(lines[i]!);
+  const norm = (v: string) => v.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (norm(lead) === norm(title)) lines.splice(i, 1);
+  else lines[i] = lead;
+  return lines.join('\n').trim();
 }
 
 function bodyText(text: string): string {
@@ -483,9 +530,11 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
     const last = g.rows[g.rows.length - 1]!;
     const key = gk.slice(g.kind.length + 1);
     const subject = subjectOf(first.content);
-    const title = subject ?? firstLine(first.content) ?? first.app_id;
+    const head = firstLine(first.content);
+    const title = subject ?? (head ? sourceLine(head) : null) ?? first.app_id;
+    const rawTitle = subject ?? head ?? first.app_id;
     const owners: ItemOwner[] = g.rows.map((r) => ({ type: 'context_item', id: r.id }));
-    const latestBody = truncate(bodyText(last.content), 280);
+    const latestBody = truncate(previewText(last.content, title), 280);
     // A picture saved with the conversation (newest first) is its thumbnail.
     let thumb: string | null = null;
     for (let i = g.rows.length - 1; i >= 0 && !thumb; i--) {
@@ -496,6 +545,7 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
       item_type: g.kind,
       item_id: key,
       title: truncate(title, 120),
+      ...(rawTitle !== title ? { labelTitle: truncate(rawTitle, 120) } : {}),
       preview: latestBody || null,
       thumb_id: thumb,
       occurred_at: g.kind === 'calendar_event' ? (last.occurred_at ?? last.ingested_at) : maxTime(g.rows),
@@ -517,7 +567,8 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
       item_type: 'memory',
       item_id: m.id,
       title: truncate(m.text, 80),
-      preview: truncate(m.text, 280),
+      // A short memory is all title: repeating it as the preview says nothing new.
+      preview: truncate(m.text, 80) === truncate(m.text, 280) ? null : truncate(m.text, 280),
       thumb_id: null,
       occurred_at: m.created_at,
       owners: [{ type: 'memory', id: m.id }],

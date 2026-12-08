@@ -15,7 +15,7 @@ import { z } from 'zod';
 import { type ClusterNode, leafPaths } from './cluster.js';
 import { type MapContext, type MapTuning, truncate } from './context.js';
 import { type CollectOptions, collectItems, type ItemSource, resolveVectors } from './items.js';
-import { breakerLabeller, type Labeller } from './label.js';
+import { breakerLabeller, disambiguateLabels, type Labeller } from './label.js';
 import {
   type ComputeOutput,
   inlineRunner,
@@ -159,13 +159,19 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
     );
     check();
     const coords = out.coords;
+    const extent = layoutExtent(coords);
 
     // 3. Stable ids, geometry and labels per view.
     const epoch = prevEpoch + 1;
     const built: Record<MapView, BuiltCluster[]> = { all: [], now: [] };
     const leafPath: Record<MapView, Map<number, string>> = { all: new Map(), now: new Map() };
     let labelled = 0;
-    const allLabelled: Array<{ centroid: Float32Array; label: string; source: BuiltCluster['label_source'] }> = [];
+    const allLabelled: Array<{
+      id: string;
+      centroid: Float32Array;
+      label: string;
+      source: BuiltCluster['label_source'];
+    }> = [];
     for (const view of ['all', 'now'] as const) {
       const tree = out.trees[view] ?? [];
       const prevClusters = repo.prevClusters(view);
@@ -174,6 +180,7 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
       const paths = new Map<ClusterNode, string>();
       const pathById = new Map<string, string>();
       const labels = new Map<string, string>();
+      const nodeById = new Map<string, ClusterNode>();
       for (const s of stable) {
         const parentPath = s.parentId ? pathById.get(s.parentId) : undefined;
         const path = parentPath ? `${parentPath}/${s.id}` : s.id;
@@ -207,7 +214,7 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
           check();
         }
         labels.set(s.id, label);
-        const geo = geometry(s.node, coords);
+        const geo = geometry(s.node, coords, extent);
         const cluster: BuiltCluster = {
           id: s.id,
           parent_id: s.parentId,
@@ -223,8 +230,17 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
           created_epoch: (s.matched ? createdEpoch.get(s.matched.id) : null) ?? epoch,
         };
         built[view].push(cluster);
-        if (view === 'all') allLabelled.push({ centroid: s.node.centroid, label, source: cluster.label_source });
+        nodeById.set(s.id, s.node);
+        if (view === 'all') {
+          allLabelled.push({ id: s.id, centroid: s.node.centroid, label, source: cluster.label_source });
+        }
       }
+      // Siblings never share a label (labelled one by one, or reused from `all` for Now, they can).
+      const renamed = uniqueSiblingLabels(built[view], (id) => {
+        const node = nodeById.get(id);
+        return node ? representativeTitles(node, items, data, tuning.labelTitles) : [];
+      });
+      for (const a of allLabelled) a.label = (view === 'all' ? renamed.get(a.id) : undefined) ?? a.label;
       for (const [row, nodes] of leafPaths(tree)) leafPath[view].set(row, paths.get(nodes[nodes.length - 1]!)!);
     }
 
@@ -289,9 +305,41 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
   return rebuilder;
 }
 
+/** Renames sibling clusters that share a label (`disambiguateLabels`), in place. */
+export function uniqueSiblingLabels(clusters: BuiltCluster[], titlesOf: (id: string) => string[]): Map<string, string> {
+  const byParent = new Map<string | null, BuiltCluster[]>();
+  for (const c of clusters) {
+    const list = byParent.get(c.parent_id);
+    if (list) list.push(c);
+    else byParent.set(c.parent_id, [c]);
+  }
+  const renamed = new Map<string, string>();
+  for (const siblings of byParent.values()) {
+    if (siblings.length < 2) continue;
+    const seen = new Set<string>();
+    let dup = false;
+    for (const c of siblings) {
+      const k = c.label.trim().toLowerCase();
+      if (seen.has(k)) dup = true;
+      seen.add(k);
+    }
+    if (!dup) continue;
+    const changed = disambiguateLabels(
+      siblings.map((c) => ({ id: c.id, label: c.label, size: c.size, titles: titlesOf(c.id) })),
+    );
+    for (const c of siblings) {
+      const next = changed.get(c.id);
+      if (next === undefined) continue;
+      c.label = next;
+      renamed.set(c.id, next);
+    }
+  }
+  return renamed;
+}
+
 const finite = (v: number | undefined): number => (v !== undefined && Number.isFinite(v) ? v : 0);
 
-/** Up to `k` distinct titles of the members closest to the centroid. */
+/** Up to `k` distinct titles (as the labeller reads them) of the members closest to the centroid. */
 export function representativeTitles(
   node: ClusterNode,
   items: readonly ItemSource[],
@@ -303,7 +351,7 @@ export function representativeTitles(
   const out: string[] = [];
   const seen = new Set<string>();
   for (const { r } of scored) {
-    const t = truncate(items[r]!.title, 120);
+    const t = truncate(items[r]!.labelTitle ?? items[r]!.title, 120);
     const key = t.toLowerCase();
     if (!t || seen.has(key)) continue;
     seen.add(key);
@@ -316,31 +364,159 @@ export function representativeTitles(
 const dotCentroid = (centroid: Float32Array, data: Float32Array, r: number): number =>
   dotRows(centroid, 0, data, r, MAP_DIM);
 
-/** Cluster centre (mean of member coordinates) and radius (90th percentile member distance). */
-export function geometry(node: ClusterNode, coords: Float64Array): { x: number; y: number; radius: number } {
-  let sx = 0;
-  let sy = 0;
-  let k = 0;
+/** Members sampled at most when looking for a cluster's dense core (keeps it O(n·k)). */
+const CORE_SAMPLE = 512;
+/** Two members are linked into one place when closer than this many typical neighbour gaps... */
+const LINK_NN = 4;
+/** ...but never less than this share of the layout's extent... */
+const LINK_MIN_SHARE = 0.03;
+/** ...nor more (a real gap between two places on the map is always wider than this). */
+const LINK_MAX_SHARE = 0.12;
+
+/** Width or height of the finite coordinates, whichever is larger. */
+export function layoutExtent(coords: Float64Array): number {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i + 1 < coords.length; i += 2) {
+    const x = coords[i]!;
+    const y = coords[i + 1]!;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  return maxX >= minX ? Math.max(maxX - minX, maxY - minY) : 0;
+}
+
+/**
+ * Cluster centre and radius, from the cluster's dense core rather than all of its members.
+ *
+ * A cluster found in embedding space can land in more than one place on the 2D layout (the
+ * projection keeps neighbourhoods, not clusters). A plain mean then falls in the empty space
+ * between the places, and a percentile radius spans the gap: the label floats over nothing and
+ * the focus circle covers half the map. So the members are linked into places (single linkage,
+ * with a gap scaled to the cluster's own neighbour spacing and to the layout's extent), and the
+ * largest place is the core: the centre is its mean and the radius its 90th-percentile member
+ * distance. A cluster in one place gets the same geometry as before.
+ *
+ * `extent` is the whole layout's size (`layoutExtent`); without it only the members' own spacing
+ * decides what counts as a gap.
+ */
+export function geometry(
+  node: ClusterNode,
+  coords: Float64Array,
+  extent?: number,
+): { x: number; y: number; radius: number } {
+  const xs: number[] = [];
+  const ys: number[] = [];
   for (const r of node.members) {
     const x = coords[2 * r]!;
     const y = coords[2 * r + 1]!;
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    sx += x;
-    sy += y;
-    k++;
+    xs.push(x);
+    ys.push(y);
   }
-  if (k === 0) return { x: 0, y: 0, radius: 1 };
-  const cx = sx / k;
-  const cy = sy / k;
-  const dists: number[] = [];
-  for (const r of node.members) {
-    const x = coords[2 * r]!;
-    const y = coords[2 * r + 1]!;
-    if (Number.isFinite(x) && Number.isFinite(y)) dists.push(Math.hypot(x - cx, y - cy));
+  const n = xs.length;
+  if (n === 0) return { x: 0, y: 0, radius: 1 };
+  const core = denseCore(xs, ys, extent);
+  let sx = 0;
+  let sy = 0;
+  for (const i of core) {
+    sx += xs[i]!;
+    sy += ys[i]!;
   }
-  dists.sort((a, b) => a - b);
+  const cx = sx / core.length;
+  const cy = sy / core.length;
+  const dists = core.map((i) => Math.hypot(xs[i]! - cx, ys[i]! - cy)).sort((a, b) => a - b);
   const p90 = dists[Math.min(dists.length - 1, Math.floor(dists.length * 0.9))] ?? 0;
   return { x: cx, y: cy, radius: Math.max(p90, 0.05) };
+}
+
+/** Indices of the members in the largest connected place (see `geometry`). */
+function denseCore(xs: readonly number[], ys: readonly number[], extent?: number): number[] {
+  const n = xs.length;
+  const all = Array.from({ length: n }, (_, i) => i);
+  if (n <= 1) return all;
+  // A deterministic sample (even stride) stands in for very large clusters.
+  const step = n > CORE_SAMPLE ? n / CORE_SAMPLE : 1;
+  const sample: number[] = [];
+  for (let k = 0; k < Math.min(n, CORE_SAMPLE); k++) sample.push(Math.floor(k * step));
+  const m = sample.length;
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < n; i++) {
+    minX = Math.min(minX, xs[i]!);
+    maxX = Math.max(maxX, xs[i]!);
+    minY = Math.min(minY, ys[i]!);
+    maxY = Math.max(maxY, ys[i]!);
+  }
+  const own = Math.max(maxX - minX, maxY - minY);
+  if (!(own > 0)) return all;
+  const ext = extent !== undefined && extent > 0 ? extent : own;
+
+  // Typical spacing: the median nearest-neighbour distance within the sample.
+  const nn = new Array<number>(m).fill(Number.POSITIVE_INFINITY);
+  for (let a = 0; a < m; a++) {
+    for (let b = a + 1; b < m; b++) {
+      const d = Math.hypot(xs[sample[a]!]! - xs[sample[b]!]!, ys[sample[a]!]! - ys[sample[b]!]!);
+      if (d < nn[a]!) nn[a] = d;
+      if (d < nn[b]!) nn[b] = d;
+    }
+  }
+  const sortedNn = nn.filter(Number.isFinite).sort((a, b) => a - b);
+  const medianNn = sortedNn[Math.floor((sortedNn.length - 1) / 2)] ?? 0;
+  // Without the layout's extent there is no scale for "a real gap", so only the spacing decides.
+  const loose = Math.max(LINK_MIN_SHARE * ext, LINK_NN * medianNn);
+  const link = extent !== undefined && extent > 0 ? Math.min(LINK_MAX_SHARE * ext, loose) : loose;
+
+  // Single linkage over the sample (union-find).
+  const parent = Array.from({ length: m }, (_, i) => i);
+  const find = (i: number): number => {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]!]!;
+      i = parent[i]!;
+    }
+    return i;
+  };
+  for (let a = 0; a < m; a++) {
+    for (let b = a + 1; b < m; b++) {
+      if (Math.hypot(xs[sample[a]!]! - xs[sample[b]!]!, ys[sample[a]!]! - ys[sample[b]!]!) > link) continue;
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
+    }
+  }
+  const counts = new Map<number, number>();
+  for (let a = 0; a < m; a++) counts.set(find(a), (counts.get(find(a)) ?? 0) + 1);
+  if (counts.size === 1) return all;
+  // The largest place wins; ties go to the one holding the earliest member (deterministic).
+  let best = -1;
+  let bestCount = -1;
+  for (const [root, c] of counts) {
+    if (c > bestCount || (c === bestCount && root < best)) {
+      best = root;
+      bestCount = c;
+    }
+  }
+  const inCore = sample.filter((_, a) => find(a) === best);
+  if (m === n) return inCore;
+  // Unsampled members join the core when they lie within the link gap of a core sample.
+  const core: number[] = [];
+  for (let i = 0; i < n; i++) {
+    for (const j of inCore) {
+      if (Math.hypot(xs[i]! - xs[j]!, ys[i]! - ys[j]!) <= link) {
+        core.push(i);
+        break;
+      }
+    }
+  }
+  return core.length > 0 ? core : inCore;
 }
 
 function depthWithinLeaf(tree: readonly ClusterNode[], data: Float32Array): Map<number, number> {

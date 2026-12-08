@@ -8,7 +8,7 @@ import { Spinner } from '../../components/ui/Spinner';
 import { CONSTELLATION_HIDE_BELOW, constellationScale } from './camera';
 import { useFlights } from './flights';
 import { ItemCard } from './items';
-import { depthOffsets, depthScale, layoutConstellation, type Size, tiltFor } from './layout';
+import { depthOffsets, depthScale, fitConstellation, type Size, tiltFor } from './layout';
 import { initials } from './model';
 import { forwardWheel, type Insets, isAlive } from './sigma-camera';
 
@@ -23,6 +23,14 @@ const PERSPECTIVE = 1600;
  * reserves that much room to keep them from touching.
  */
 const DEPTH_GROWTH = (1 + 0.08) * (PERSPECTIVE / (PERSPECTIVE - DEPTH_RANGE));
+/** Perspective also pushes the nearest cards outward from the centre by up to this factor. */
+const DEPTH_SPREAD = PERSPECTIVE / (PERSPECTIVE - DEPTH_RANGE);
+/** Room kept clear at the viewport's sides (px). */
+const SIDE_MARGIN = 12;
+/** Room kept below the breadcrumb row and above the Ask bar (px). */
+const BAND_MARGIN = 8;
+/** Height of the "People here" strip and of the "Showing N of M" pill, plus their spacing (px). */
+const STRIP_ROOM = 48;
 
 interface Layout {
   pos: Map<string, Coordinates>;
@@ -30,6 +38,8 @@ interface Layout {
   /** Camera ratio the layout was made for (cards scale relative to it). */
   ratio: number;
   card: Size;
+  /** Scale the cards were shrunk to so the whole constellation fits the free band. */
+  fit: number;
 }
 
 /** The real camera the layout is measured against, captured once it has settled on the cluster. */
@@ -52,6 +62,7 @@ export function Constellation({
   total,
   insets,
   selectedId,
+  highlighted,
   onOpen,
   more,
 }: {
@@ -62,6 +73,8 @@ export function Constellation({
   total: number;
   insets: Insets;
   selectedId: string | null;
+  /** Items an ask, search or project highlights: their cards are marked, the others recede. */
+  highlighted?: ReadonlySet<string>;
   onOpen: (item: MapItem) => void;
   /** Next page of the cluster's items, when the server has one and the cap allows it. */
   more?: { load: () => void; loading: boolean } | null;
@@ -80,6 +93,13 @@ export function Constellation({
 
   const people = useMemo(() => items.filter((i) => i.item_type === 'person'), [items]);
   const cards = useMemo(() => items.filter((i) => i.item_type !== 'person'), [items]);
+  // The strip above and the paging pill below take room from the cards' band.
+  const reserve = useRef({ top: 0, bottom: 0 });
+  reserve.current = {
+    top: people.length > 0 || loading ? STRIP_ROOM : 0,
+    bottom: total > items.length && items.length > 0 ? STRIP_ROOM : 0,
+  };
+  const anyHighlighted = !!highlighted && cards.some((c) => highlighted.has(c.id));
 
   // Lay the cards out against the camera actually showing the cluster: captured once flights
   // and zoom gestures have settled, kept while more cards arrive, re-captured on resize. Inset
@@ -110,16 +130,21 @@ export function Constellation({
         const p = sigma.graphToViewport({ x: it.x, y: it.y }, at);
         return { id: it.id, x: p.x - center.x, y: p.y - center.y };
       });
+      // The cards fill the free band (below the breadcrumb and any people strip, above the Ask
+      // bar and any paging pill), centred in it whatever the camera's framing.
+      const top = ins.top + reserve.current.top + BAND_MARGIN;
+      const bottom = height - ins.bottom - reserve.current.bottom - BAND_MARGIN;
+      const band = { x: width / 2, y: top + Math.max(0, bottom - top) / 2 };
       const room = { w: card.w * DEPTH_GROWTH, h: card.h * DEPTH_GROWTH };
-      const offsets = layoutConstellation(seeds, room, {
-        halfW: width / 2 - 16,
-        halfH: Math.max(card.h, (height - ins.top - ins.bottom) / 2 - 8),
+      const fitted = fitConstellation(seeds, room, {
+        halfW: Math.max(room.w / 2, (width / 2 - SIDE_MARGIN) / DEPTH_SPREAD),
+        halfH: Math.max(room.h / 2, Math.max(0, bottom - top) / 2 / DEPTH_SPREAD),
       });
       const pos = new Map<string, Coordinates>();
-      for (const [id, o] of offsets) {
-        pos.set(id, sigma.viewportToGraph({ x: center.x + o.x, y: center.y + o.y }, at));
+      for (const [id, o] of fitted.pos) {
+        pos.set(id, sigma.viewportToGraph({ x: band.x + o.x, y: band.y + o.y }, at));
       }
-      setLayout({ pos, depth: depthOffsets(cards, DEPTH_RANGE), ratio: ref.camera.ratio, card });
+      setLayout({ pos, depth: depthOffsets(cards, DEPTH_RANGE), ratio: ref.camera.ratio, card, fit: fitted.scale });
     };
     const settle = () => {
       if (pending) compute(false);
@@ -154,7 +179,7 @@ export function Constellation({
         if (!el) continue;
         const v = sigma.graphToViewport(p);
         const z = layout.depth.get(id) ?? 0;
-        el.style.transform = `translate3d(${v.x.toFixed(1)}px, ${v.y.toFixed(1)}px, ${z}px) translate(-50%, -50%) scale(${(scale * depthScale(z, DEPTH_RANGE)).toFixed(3)})`;
+        el.style.transform = `translate3d(${v.x.toFixed(1)}px, ${v.y.toFixed(1)}px, ${z}px) translate(-50%, -50%) scale(${(layout.fit * scale * depthScale(z, DEPTH_RANGE)).toFixed(3)})`;
       }
     };
     update();
@@ -222,14 +247,19 @@ export function Constellation({
                     type="button"
                     data-testid="constellation-card"
                     data-item-id={item.id}
+                    data-highlighted={highlighted?.has(item.id) ? 'true' : undefined}
                     onClick={() => onOpen(item)}
                     aria-label={item.title}
                     className={cx(
-                      'glass-strong pointer-events-auto block size-full overflow-hidden rounded-[18px] text-left transition-[transform,box-shadow] duration-200 ease-[var(--ease-out-quint)] hover:[transform:translateZ(60px)_scale(1.14)] focus-visible:[transform:translateZ(60px)_scale(1.14)] focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none',
-                      selectedId === item.id && 'ring-2 ring-accent',
+                      'glass-strong pointer-events-auto block size-full overflow-hidden rounded-[18px] text-left transition-[transform,box-shadow,opacity] duration-200 ease-[var(--ease-out-quint)] hover:[transform:translateZ(60px)_scale(1.14)] hover:opacity-100 focus-visible:[transform:translateZ(60px)_scale(1.14)] focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none',
+                      selectedId === item.id
+                        ? 'ring-2 ring-accent'
+                        : highlighted?.has(item.id)
+                          ? 'shadow-[0_0_0_4px_var(--accent-soft)] ring-2 ring-accent'
+                          : anyHighlighted && 'opacity-55',
                     )}
                   >
-                    <ItemCard item={item} now={now} />
+                    <ItemCard item={item} now={now} compact={layout.card === CARD_SMALL} />
                   </button>
                 </div>
               ))

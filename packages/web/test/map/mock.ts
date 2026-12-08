@@ -17,9 +17,11 @@ import { MockBackend, type MockOptions } from '../mock/server.ts';
  * side thread like the real `map_query` agent run. Only `import type` from shared, so Node runs
  * it directly with type stripping.
  *
- * Control: `POST /__mock/map` `{empty?: boolean, epoch?: number, pageSize?: number, rich?: boolean}`
+ * Control: `POST /__mock/map`
+ * `{empty?: boolean, epoch?: number, pageSize?: number, rich?: boolean, crowded?: boolean}`
  * swaps the dataset; `pageSize` caps the cluster item pages (to exercise `next_cursor` paging);
- * `rich` adds the "Fall shoot" cluster of rich items (a table with tags, a video, a mood board).
+ * `rich` adds the "Fall shoot" cluster of rich items (a table with tags, a video, a mood board);
+ * `crowded` adds eight packed little topics (colliding labels) and a 19-item "Team chat" leaf.
  *
  * M8 routes: `POST /map/projects` (with its confirmation card's File action at
  * `POST /home/cards/:id/action`) and `/map/moodboards`.
@@ -46,6 +48,23 @@ interface Spec {
   thumb?: string;
   mime?: string;
 }
+
+/** Labels of the crowded world's packed topics. */
+const CROWD = [
+  'Kitchen Renovation',
+  'Lisbon Trip',
+  'Brooklyn Half Training',
+  'Work With Priya',
+  'Atlas Status Updates',
+  'Food and Friends',
+  'Coffee Runs',
+  'Appointments',
+];
+/** Authors of the crowded world's big chat leaf (19 threads). */
+const CHAT = Array.from(
+  { length: 19 },
+  (_, i) => ['Priya Raman', 'Maya Lindqvist', 'Leo Brandt', 'Sam Okafor'][i % 4]!,
+);
 
 /** A video attachment in the world (`mime` says `video/mp4`; so does its HEAD, for older clients). */
 export const MOCK_VIDEO_SHA = 'f'.repeat(64);
@@ -78,7 +97,10 @@ function clusterOf(p: Partial<MapCluster> & Pick<MapCluster, 'id' | 'label' | 'x
 }
 
 /** A small fictional world: a product launch, home life and a photo studio. */
-export function mapWorld(now: number, o: { empty?: boolean; epoch?: number; rich?: boolean } = {}): MapWorld {
+export function mapWorld(
+  now: number,
+  o: { empty?: boolean; epoch?: number; rich?: boolean; crowded?: boolean } = {},
+): MapWorld {
   const epoch = o.epoch ?? 1;
   if (o.empty) {
     return {
@@ -99,6 +121,19 @@ export function mapWorld(now: number, o: { empty?: boolean; epoch?: number; rich
     clusterOf({ id: 'home', label: 'Home and family', x: 40, y: 25, radius: 18 }, 'all'),
     clusterOf({ id: 'studio', label: 'Studio', x: 0, y: -40, radius: 18 }, 'all'),
     ...(o.rich ? [clusterOf({ id: 'fall', label: 'Fall shoot', x: 50, y: -50, radius: 14 }, 'all')] : []),
+    // Crowded: eight small topics packed together (their labels collide at the default zoom) and
+    // one big chat leaf (its cards must fit a phone's free band).
+    ...(o.crowded
+      ? [
+          ...CROWD.map((label, i) =>
+            clusterOf(
+              { id: `crowd${i}`, label, x: -6 + (i % 4) * 4, y: 2 + Math.floor(i / 4) * 3, radius: 1.5 },
+              'all',
+            ),
+          ),
+          clusterOf({ id: 'chat', label: 'Team chat', x: 45, y: -45, radius: 12 }, 'all'),
+        ]
+      : []),
   ];
   const nowClusters: MapCluster[] = [
     clusterOf({ id: 'week', label: 'This week', x: 0, y: 0, radius: 20 }, 'now'),
@@ -160,6 +195,25 @@ export function mapWorld(now: number, o: { empty?: boolean; epoch?: number; rich
     ],
   };
   if (!o.rich) delete groups.fall;
+  if (o.crowded) {
+    CROWD.forEach((label, i) => {
+      groups[`crowd${i}`] = [
+        { id: `cr${i}a`, type: 'memory', title: `${label}: first note`, ageDays: 30 + i },
+        { id: `cr${i}b`, type: 'document', title: `${label} plan`, ageDays: 40 + i },
+      ];
+    });
+    groups.chat = CHAT.map((who, i) => ({
+      id: `ch${i}`,
+      type: i % 6 === 5 ? ('image' as const) : ('context_thread' as const),
+      title:
+        i % 6 === 5
+          ? `team-offsite-whiteboard-photo-${i}.jpg`
+          : `${who}: Reminder about the design review and the onboarding flow walkthrough (${i})`,
+      preview: `${CHAT[(i + 1) % CHAT.length]}: Sounds good, I will bring the latest prototype and the notes from the usability sessions.`,
+      ageDays: 20 + i,
+      ...(i % 6 === 5 ? { thumb: MOCK_BOARD_IMAGES[i % 4] } : {}),
+    }));
+  }
   const byId = new Map(all.map((c) => [c.id, c]));
   const items: MapItem[] = [];
   const leafAll = new Map<string, string>();
@@ -276,6 +330,7 @@ export class MapMockBackend extends MockBackend {
         epoch?: number;
         pageSize?: number;
         rich?: boolean;
+        crowded?: boolean;
       };
       this.world = mapWorld(Date.now(), b);
       this.pageSize = b.pageSize ?? null;

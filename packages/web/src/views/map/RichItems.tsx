@@ -12,10 +12,19 @@ import { type PreviewTable, type TagTone, tagColumns, tagTone } from './rich';
  * pills), and videos that play in the peek.
  */
 
-function Tile({ id, large, className }: { id: string; large?: boolean; className?: string }) {
+/**
+ * One collage image. It fills its tile wrapper (which sizes it and is the positioning context):
+ * the image is absolutely positioned, so the span has no in-flow content and must be sized by
+ * `inset-0`, never by its own `position: relative` (that collapsed it to 0px and blanked every
+ * collage).
+ */
+function Tile({ id, large }: { id: string; large?: boolean }) {
   const [failed, setFailed] = useState(false);
   return (
-    <span className={cx('relative block overflow-hidden rounded-[10px] bg-accent-soft', className)}>
+    <span
+      className="absolute inset-0 block overflow-hidden rounded-[10px] bg-accent-soft"
+      data-testid="moodboard-image"
+    >
       {failed ? null : (
         <img
           src={api.attachmentUrl(id, large ? 'full' : 'thumb')}
@@ -67,7 +76,7 @@ export function MoodboardCollage({
           className={cx('relative', strip ? 'h-full' : 'aspect-square', collage && i === 0 && 'col-span-2 row-span-2')}
           data-testid="moodboard-tile"
         >
-          <Tile id={id} large={collage && i === 0} className="absolute inset-0" />
+          <Tile id={id} large={collage && i === 0} />
           {more > 0 && i === shown.length - 1 ? (
             <span className="absolute inset-0 flex items-center justify-center rounded-[10px] bg-[var(--veil)] text-[13px] font-medium text-white">
               +{more}

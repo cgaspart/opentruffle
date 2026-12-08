@@ -222,11 +222,19 @@ test.describe('devworld journey', () => {
     const clusters = new Map(built.clusters.map((c) => [c.id, c]));
     const top = built.clusters.filter((c) => c.depth === 0);
     const topLabels = top.map((c) => c.label);
+    // Islands never share a name: a topic split in two keeps the devworld's label on the larger
+    // island and qualifies the other ("Atlas Team Chat · Onboarding").
+    expect(new Set(topLabels).size, `top-level clusters: ${topLabels.join(', ')}`).toBe(topLabels.length);
+    const baseLabel = (l: string) => l.replace(/ · [^·]+$/, '').replace(/ \(\d+\)$/, '');
     // Every island carries one of the devworld's labels (none fell back to keyword labels), and the
     // projects are islands of their own, not one blob. Mock embeddings group mail, calendar and
     // Slack by their boilerplate too, so not every project is guaranteed an island on every run.
-    for (const l of topLabels) expect(MAP_LABELS, `top-level clusters: ${topLabels.join(', ')}`).toContain(l);
-    const islands = Object.entries(PROJECT_LABELS).filter(([, labels]) => topLabels.some((l) => labels.includes(l)));
+    for (const l of topLabels) {
+      expect(MAP_LABELS, `top-level clusters: ${topLabels.join(', ')}`).toContain(baseLabel(l));
+    }
+    const islands = Object.entries(PROJECT_LABELS).filter(([, labels]) =>
+      topLabels.some((l) => labels.includes(baseLabel(l))),
+    );
     expect(islands.length, `project islands among: ${topLabels.join(', ')}`).toBeGreaterThanOrEqual(3);
     // The overlay names the same islands.
     const labelled = page.locator('[data-testid="cluster-label"][data-depth="0"]');
@@ -239,7 +247,7 @@ test.describe('devworld journey', () => {
     const island = (itemId: string) => {
       let c = clusters.get(items.get(itemId)?.[3] ?? '');
       while (c?.parent_id) c = clusters.get(c.parent_id);
-      return c?.label ?? null;
+      return c ? baseLabel(c.label) : null;
     };
     for (const m of MEDIA) {
       // Documents whose text holds a markdown table (the kitchen quote) are typed as structured tables.

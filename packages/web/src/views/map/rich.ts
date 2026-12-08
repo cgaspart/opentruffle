@@ -76,10 +76,29 @@ export function richKind(item: Pick<MapItem, 'item_type' | 'preview'>): RichKind
   return null;
 }
 
+const squash = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+
+/**
+ * Whether the preview only repeats the title: the same text, or the title (cut short with "…")
+ * as its opening. A short memory, a one-message thread or an older core's calendar event has one;
+ * lists and cards then show the title alone instead of the same words twice.
+ */
+export function repeatsTitle(item: Pick<MapItem, 'preview'> & { title?: string }): boolean {
+  if (!item.preview || !item.title) return false;
+  const preview = squash(item.preview);
+  const full = squash(item.title);
+  if (!full) return false;
+  if (preview === full) return true;
+  const cut = full.endsWith('…');
+  const title = full.replace(/…$/, '').trim();
+  // A short title opening a longer preview ("Notes" / "Notes from Monday") is not a repeat.
+  return (cut || title.length >= 24) && preview.startsWith(title);
+}
+
 /** One-line description of a preview for lists (a table becomes its shape, not its pipes). */
-export function previewLine(item: Pick<MapItem, 'preview'>): string | null {
+export function previewLine(item: Pick<MapItem, 'preview'> & { title?: string }): string | null {
   const t = parsePreviewTable(item.preview);
-  if (!t) return item.preview;
+  if (!t) return repeatsTitle(item) ? null : item.preview;
   const rows = t.rows.length + t.more;
   return `Table · ${t.header.length} columns · ${rows} row${rows === 1 ? '' : 's'} · ${t.header.join(', ')}`;
 }

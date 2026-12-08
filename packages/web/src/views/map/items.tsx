@@ -21,7 +21,7 @@ import { useMoodboard } from './create';
 import { thumbUrl } from './links';
 import { ITEM_TYPE_LABEL, initials, recencyWeight } from './model';
 import { MoodboardCollage, PlayBadge, PreviewTableView } from './RichItems';
-import { parsePreviewTable, type RichKind, richKind, richLabel } from './rich';
+import { parsePreviewTable, type RichKind, repeatsTitle, richKind, richLabel } from './rich';
 
 const ICONS: Record<MapItemType, Icon> = {
   document: FileText,
@@ -87,8 +87,12 @@ export function Thumb({ item, className }: { item: MapItem; className?: string }
  * Card body for the constellation (§5.3, M3): images, documents, messages and people, plus the
  * rich kinds — a mood board as a collage, a table-shaped document as a small table (tags as
  * pills), a video as its poster frame with a play badge.
+ *
+ * Cards have a fixed size, so the text never shrinks to fit (that sliced lines through the
+ * middle): the title and preview keep whole lines, clamped so they fit the card, and the picture
+ * takes what is left. `compact` is the phone's smaller card, with room for one preview line.
  */
-export function ItemCard({ item, now }: { item: MapItem; now: number }) {
+export function ItemCard({ item, now, compact = false }: { item: MapItem; now: number; compact?: boolean }) {
   const fresh = recencyWeight({ occurredAt: item.occurred_at, now }) > 0.5;
   if (item.item_type === 'person') {
     return (
@@ -104,28 +108,40 @@ export function ItemCard({ item, now }: { item: MapItem; now: number }) {
   if (kind === 'moodboard') return <MoodboardItemCard item={item} fresh={fresh} />;
   const table = kind === 'table' ? parsePreviewTable(item.preview) : null;
   const hasThumb = !!item.thumb_id && !table;
+  const preview = !table && !hasThumb && !repeatsTitle(item) ? item.preview : null;
   return (
     <div className="flex h-full flex-col overflow-hidden" data-rich={kind ?? undefined}>
       {hasThumb ? (
-        <span className="relative block h-[58%] w-full">
-          <Thumb item={item} className="size-full" />
+        <span className="relative block min-h-0 w-full flex-1 overflow-hidden" data-testid="card-thumb">
+          <Thumb item={item} className="absolute inset-0 size-full" />
           {kind === 'video' ? <PlayBadge className="top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" /> : null}
         </span>
       ) : null}
-      <div className="flex min-h-0 flex-1 flex-col gap-0.5 px-2.5 py-2">
+      <div className={cx('flex flex-col gap-0.5 px-2.5 py-2', hasThumb ? 'shrink-0' : 'min-h-0 flex-1')}>
         <CardKind item={item} kind={kind} fresh={fresh} />
         <span
           className={cx(
-            'text-[13px] leading-snug font-medium text-ink',
+            'shrink-0 text-[13px] leading-snug font-medium text-ink',
             hasThumb || table ? 'line-clamp-1' : 'line-clamp-2',
           )}
+          data-testid="card-title"
         >
           {item.title}
         </span>
         {table ? (
-          <PreviewTableView table={table} compact className="mt-0.5 min-h-0 overflow-hidden" />
-        ) : !hasThumb && item.preview ? (
-          <span className="line-clamp-2 text-[12px] leading-snug text-ink-2">{item.preview}</span>
+          // Rows that do not fit fade out at the card's edge instead of being cut through.
+          <PreviewTableView
+            table={table}
+            compact
+            className="mt-0.5 min-h-0 overflow-hidden [mask-image:linear-gradient(to_bottom,black_55%,transparent)]"
+          />
+        ) : preview ? (
+          <span
+            className={cx('shrink-0 text-[12px] leading-snug text-ink-2', compact ? 'line-clamp-1' : 'line-clamp-2')}
+            data-testid="card-preview"
+          >
+            {preview}
+          </span>
         ) : null}
       </div>
     </div>
@@ -134,7 +150,7 @@ export function ItemCard({ item, now }: { item: MapItem; now: number }) {
 
 function CardKind({ item, kind, fresh }: { item: MapItem; kind: RichKind; fresh: boolean }) {
   return (
-    <span className="flex items-center gap-1.5 text-[11px] text-ink-3">
+    <span className="flex shrink-0 items-center gap-1.5 text-[11px] leading-4 text-ink-3">
       <ItemIcon type={item.item_type} kind={kind} size={13} />
       <span className="truncate">{richLabel(kind) ?? ITEM_TYPE_LABEL[item.item_type]}</span>
       {fresh ? <span className="ml-auto size-1.5 shrink-0 rounded-full bg-accent" title="This week" /> : null}
@@ -148,10 +164,12 @@ function MoodboardItemCard({ item, fresh }: { item: MapItem; fresh: boolean }) {
   const ids = board.data?.attachment_ids ?? (item.thumb_id ? [item.thumb_id] : []);
   return (
     <div className="flex h-full flex-col overflow-hidden" data-rich="moodboard">
-      <MoodboardCollage ids={ids} max={3} strip className="h-[62%] w-full overflow-hidden p-1" />
-      <div className="flex min-h-0 flex-1 flex-col gap-0.5 px-2.5 py-1.5">
+      <MoodboardCollage ids={ids} max={3} strip className="min-h-0 w-full flex-1 overflow-hidden p-1" />
+      <div className="flex shrink-0 flex-col gap-0.5 px-2.5 py-1.5">
         <CardKind item={item} kind="moodboard" fresh={fresh} />
-        <span className="line-clamp-1 text-[13px] leading-snug font-medium text-ink">{item.title}</span>
+        <span className="line-clamp-1 shrink-0 text-[13px] leading-snug font-medium text-ink" data-testid="card-title">
+          {item.title}
+        </span>
       </div>
     </div>
   );

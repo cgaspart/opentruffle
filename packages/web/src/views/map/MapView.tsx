@@ -346,6 +346,7 @@ export function MapView() {
             index={index}
             focusId={focusId}
             accentCluster={askFocus}
+            insets={insets}
             onOpen={(id) => {
               useMapUi.getState().closePeek();
               go(id);
@@ -361,6 +362,7 @@ export function MapView() {
               total={constellationCluster.size}
               insets={insets}
               selectedId={peek?.id ?? null}
+              highlighted={display.highlight}
               onOpen={(item) => useMapUi.getState().openPeek(item.id, item)}
             />
           ) : null}
