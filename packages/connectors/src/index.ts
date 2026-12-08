@@ -34,5 +34,5 @@ export { FILES_BUNDLE_ID, files } from './files/index.js';
 export { GITHUB_BUNDLE_ID, github } from './github/index.js';
 export { HOMEASSISTANT_BUNDLE_ID, homeassistant } from './homeassistant/index.js';
 export { NOTION_BUNDLE_ID, notion } from './notion/index.js';
-export { type PlayerCard, SPOTIFY_BUNDLE_ID, spotify } from './spotify/index.js';
+export { SPOTIFY_BUNDLE_ID, type SpotifyPlayerData, spotify } from './spotify/index.js';
 export * from './web/index.js';

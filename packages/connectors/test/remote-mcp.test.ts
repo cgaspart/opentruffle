@@ -11,9 +11,20 @@ import {
 } from '../src/github/index.js';
 import { HA_DEFAULT_TOOLS, haBaseUrl, homeAssistantProxy, homeassistant } from '../src/homeassistant/index.js';
 import { NOTION_DEFAULT_TOOLS, notion, notionProxy } from '../src/notion/index.js';
-import { createRemoteMcpProxy } from '../src/web/mcp-proxy.js';
+import { createRemoteMcpProxy, mergeToolSpecs } from '../src/web/mcp-proxy.js';
 import { fakeConn, fakeFetch, fakeSink, json, on, run } from './helpers.js';
 import { fakeMcp } from './mcp-fake.js';
+
+/** The apps runtime's OAuthError for a refresh the authorization server rejected. */
+class OAuthError extends Error {
+  override name = 'OAuthError';
+  constructor(
+    message: string,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
 
 let seq = 0;
 const nextId = () => `conn-${++seq}`;
@@ -76,6 +87,13 @@ describe('remote MCP proxy', () => {
     const cache = JSON.parse(readFileSync(join(conn.dataDir, 'mcp-tools.json'), 'utf8'));
     expect(cache.tools).toHaveLength(3);
     expect(proxy.tools(conn).map((t) => t.name)).toEqual(['search', 'write', 'unannotated']);
+    // an indexed default the server does not list stays callable (the server answers for it)
+    const withExtra = createRemoteMcpProxy({
+      service: 'Example',
+      endpoint: async () => ({ url: 'https://mcp.example.com/mcp', headers: {} }),
+      defaults: [{ name: 'legacy', description: 'curated', inputSchema: { type: 'object' }, annotations: {} }],
+    });
+    expect(withExtra.tools(conn).map((t) => t.name)).toEqual(['search', 'write', 'unannotated', 'legacy']);
     // a fresh proxy (core restart) reads the cache from the data dir
     const again = createRemoteMcpProxy({
       service: 'Example',
@@ -102,13 +120,96 @@ describe('remote MCP proxy', () => {
     await proxy.close();
   });
 
-  it('reports a rejected token as an auth failure', async () => {
-    const { conn, proxy } = mk('stale');
+  it('reports a rejected token as an auth failure without re-sending the same token', async () => {
+    const { conn, proxy, f } = mk('stale');
     const r = await run(proxy.tools(conn), 'search', { query: 'x' });
     expect(r.isError).toBe(true);
     expect(r.content).toMatch(/rejected the stored credentials/);
     expect(conn.authFailures).toHaveLength(1);
+    // one connect attempt: a retry with the identical token could not succeed
+    expect(f.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
     await proxy.close();
+  });
+
+  it('retries once when the stored token changed after a rejection', async () => {
+    const { conn, proxy, mcp, f } = mk();
+    await proxy.refresh(conn);
+    await proxy.close();
+    // the server rotated the token; the first read still returns the old one, the next the new one
+    mcp.token = 'tok2';
+    const tokens = ['tok', 'tok2'];
+    conn.secret = async () => tokens.shift() ?? 'tok2';
+    f.calls.length = 0;
+    const r = await run(proxy.tools(conn), 'search', { query: 'pasta' });
+    expect(r).toEqual({ content: 'found pasta' });
+    expect(conn.authFailures).toHaveLength(0);
+    expect(f.calls[0]!.headers.authorization).toBe('Bearer tok');
+    expect(f.calls.at(-1)!.headers.authorization).toBe('Bearer tok2');
+    await proxy.close();
+  });
+
+  it('counts a rejected OAuth refresh as an auth failure (A5) without contacting the server', async () => {
+    const { conn, proxy, f } = mk();
+    conn.secret = async () => {
+      throw new OAuthError('refresh token revoked', 'invalid_grant');
+    };
+    const r = await run(proxy.tools(conn), 'search', { query: 'x' });
+    expect(r.isError).toBe(true);
+    expect(r.content).toMatch(/rejected the stored credentials \(sign-in expired: refresh token revoked\)/);
+    expect(conn.authFailures).toEqual(['sign-in expired: refresh token revoked']);
+    expect(f.calls).toHaveLength(0);
+    // a refresh that failed on the network is not an auth failure
+    conn.secret = async () => {
+      throw new OAuthError('token endpoint unreachable');
+    };
+    expect((await run(proxy.tools(conn), 'search', { query: 'x' })).isError).toBe(true);
+    expect(conn.authFailures).toHaveLength(1);
+    await proxy.close();
+  });
+
+  it('merges the cached server list with the curated defaults', async () => {
+    const curated = [
+      {
+        name: 'GetLiveContext',
+        description: 'curated',
+        inputSchema: { type: 'object' },
+        annotations: { readOnlyHint: true },
+      },
+      {
+        name: 'Gone',
+        description: 'curated only',
+        inputSchema: { type: 'object' },
+        annotations: { readOnlyHint: true },
+      },
+      {
+        name: 'Annotated',
+        description: 'curated',
+        inputSchema: { type: 'object' },
+        annotations: { readOnlyHint: true },
+      },
+    ];
+    const server = [
+      {
+        name: 'GetLiveContext',
+        description: 'server',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: {},
+      },
+      {
+        name: 'Annotated',
+        description: 'server',
+        inputSchema: { type: 'object' },
+        annotations: { readOnlyHint: false },
+      },
+      { name: 'New', description: 'server only', inputSchema: { type: 'object' }, annotations: {} },
+    ];
+    const merged = mergeToolSpecs(server, curated);
+    expect(merged.map((t) => [t.name, t.description, t.annotations])).toEqual([
+      ['GetLiveContext', 'server', { readOnlyHint: true }],
+      ['Annotated', 'server', { readOnlyHint: false }],
+      ['New', 'server only', {}],
+      ['Gone', 'curated only', { readOnlyHint: true }],
+    ]);
   });
 
   it('surfaces protocol errors for unknown tools', async () => {

@@ -12,7 +12,7 @@ import {
   UnauthorizedError,
 } from '@modelcontextprotocol/client';
 import type { ConnectionCtx, JSONSchema, Tool, ToolResult } from '@opentruffle/shared';
-import { type Annotations, errorResult, failureResult } from './kit.js';
+import { type Annotations, authFailureResult, errorResult, failureResult } from './kit.js';
 
 // ---------------------------------------------------------------------------
 // In-process proxy to a remote MCP server for built-in apps that are "remote MCP presets"
@@ -21,8 +21,16 @@ import { type Annotations, errorResult, failureResult } from './kit.js';
 // `BuiltinApp.foreground(conn)` is synchronous, so the tool list it returns comes from a cache
 // of the server's last `tools/list` (`<dataDir>/mcp-tools.json`), or from a curated default list
 // until the first listing has been cached. Listing runs in the background the first time the
-// tools are requested and after each new MCP session, so the next discovery (reconnect, app
-// update, restart) indexes the server's own tools and schemas.
+// tools are requested and after each new MCP session. The apps runtime re-indexes a built-in
+// app's foreground tools only on install, reconnect and label rename (it has no async discovery
+// hook for built-ins and does not re-discover them on update or restart), so the cached server
+// list reaches `tool_index` at the next reconnect at the earliest.
+//
+// Because `tool_index` can therefore hold either list, `tools()` returns their union: the cached
+// server tools (a server tool without annotations inherits the curated ones for the same name,
+// so a call is gated the way it was indexed), plus every curated tool the server did not list,
+// so a call to an already indexed curated name still reaches the server rather than failing
+// locally with "no longer offers".
 // ---------------------------------------------------------------------------
 
 export interface ProxyToolSpec {
@@ -52,7 +60,7 @@ export interface RemoteMcpProxyOptions {
 }
 
 export interface RemoteMcpProxy {
-  /** The connection's tools (cached server list, else defaults). */
+  /** The connection's tools (cached server list merged with the defaults, see above). */
   tools(conn: ConnectionCtx): Tool[];
   /** List the server's tools now and cache them. */
   refresh(conn: ConnectionCtx, signal?: AbortSignal): Promise<ProxyToolSpec[]>;
@@ -83,6 +91,23 @@ const isAuthError = (err: unknown) =>
   (err instanceof SdkError &&
     (err.code === SdkErrorCode.ClientHttpAuthentication || err.code === SdkErrorCode.ClientHttpForbidden)) ||
   (err instanceof SdkHttpError && (err.status === 401 || err.status === 403));
+
+const hasAnnotations = (a: Annotations) => a.readOnlyHint !== undefined || a.destructiveHint !== undefined;
+
+/** Cached server tools (unannotated ones take the curated annotations), then curated tools the server lacks. */
+export function mergeToolSpecs(server: ProxyToolSpec[], defaults: ProxyToolSpec[]): ProxyToolSpec[] {
+  const curated = new Map(defaults.map((d) => [d.name, d]));
+  const listed = new Set(server.map((t) => t.name));
+  return [
+    ...server.map((t) => {
+      const d = curated.get(t.name);
+      return d && !hasAnnotations(t.annotations) ? { ...t, annotations: d.annotations } : t;
+    }),
+    ...defaults.filter((d) => !listed.has(d.name)),
+  ];
+}
+
+const endpointKey = (ep: McpEndpointInfo) => `${ep.url}\n${JSON.stringify(ep.headers)}`;
 
 const isTransportFailure = (err: unknown) =>
   !(err instanceof ProtocolError) &&
@@ -130,7 +155,7 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
   const keepAlive = o.keepAliveMs ?? 10 * 60_000;
   const callTimeout = o.callTimeoutMs ?? 120_000;
   const sessions = new Map<string, Session>();
-  const connecting = new Map<string, Promise<Session>>();
+  const connecting = new Map<string, { key: string; p: Promise<Session> }>();
   const cache = new Map<string, CacheFile | null>();
   const refreshing = new Map<string, Promise<ProxyToolSpec[]>>();
   /** When a background listing was last started per connection (retried at most every 5 min). */
@@ -192,18 +217,27 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
     return s;
   };
 
-  const acquire = async (conn: ConnectionCtx): Promise<{ s: Session; ep: McpEndpointInfo; fresh: boolean }> => {
-    const ep = await o.endpoint(conn);
-    const key = `${ep.url}\n${JSON.stringify(ep.headers)}`;
+  const acquire = async (conn: ConnectionCtx, ep: McpEndpointInfo): Promise<{ s: Session; fresh: boolean }> => {
+    const key = endpointKey(ep);
     const existing = sessions.get(conn.connectionId);
-    if (existing && !existing.closed && existing.key === key) return { s: existing, ep, fresh: false };
+    if (existing && !existing.closed && existing.key === key) return { s: existing, fresh: false };
     if (existing) await drop(conn.connectionId, existing);
-    let p = connecting.get(conn.connectionId);
-    if (!p) {
-      p = connect(conn, ep, key).finally(() => connecting.delete(conn.connectionId));
-      connecting.set(conn.connectionId, p);
+    let pending = connecting.get(conn.connectionId);
+    if (pending && pending.key !== key) {
+      // A connect with other credentials is in flight (e.g. the stale token): let it settle, then
+      // drop the session it made, rather than sharing its outcome.
+      const old = await pending.p.catch(() => null);
+      if (old) await drop(conn.connectionId, old);
+      return acquire(conn, ep);
     }
-    return { s: await p, ep, fresh: true };
+    if (!pending) {
+      const p = connect(conn, ep, key).finally(() => {
+        if (connecting.get(conn.connectionId)?.p === p) connecting.delete(conn.connectionId);
+      });
+      pending = { key, p };
+      connecting.set(conn.connectionId, pending);
+    }
+    return { s: await pending.p, fresh: true };
   };
 
   const release = (id: string, s: Session) => {
@@ -257,7 +291,8 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
   };
 
   const refresh = async (conn: ConnectionCtx, signal?: AbortSignal) => {
-    const { s, ep } = await acquire(conn);
+    const ep = await o.endpoint(conn);
+    const { s } = await acquire(conn, ep);
     return refreshWith(conn, s, ep.url, signal);
   };
 
@@ -270,21 +305,44 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
   ): Promise<ToolResult> => {
     const env = { service: o.service, conn };
     const retryable = spec.annotations.readOnlyHint === true;
+    const rejected = () => authFailureResult(env, 'the MCP server refused the access token');
+    // Credentials come from the connection's secrets; a rejected OAuth refresh (revoked grant)
+    // or a missing token surfaces here and is reported as such (A5), not as a connect failure.
+    let ep: McpEndpointInfo;
+    try {
+      ep = await o.endpoint(conn);
+    } catch (err) {
+      return failureResult(err, env, { signal });
+    }
+    /**
+     * After a 401/403, try again only when the stored credentials changed meanwhile (a concurrent
+     * refresh, the user reconnected). `ConnectionCtx` cannot force a token refresh, so re-sending
+     * the same token would just fail again.
+     */
+    const credentialsChanged = async (): Promise<boolean | ToolResult> => {
+      try {
+        const next = await o.endpoint(conn);
+        if (endpointKey(next) === endpointKey(ep)) return false;
+        ep = next;
+        return true;
+      } catch (err) {
+        return failureResult(err, env, { signal });
+      }
+    };
     for (let attempt = 0; ; attempt++) {
       let acquired: Awaited<ReturnType<typeof acquire>>;
       try {
-        acquired = await acquire(conn);
+        acquired = await acquire(conn, ep);
       } catch (err) {
+        if (signal.aborted) return errorResult('cancelled');
         if (isAuthError(err)) {
-          if (attempt === 0) continue;
-          conn.authFailed(`${o.service} rejected the stored credentials`);
-          return errorResult(`${o.service} rejected the stored credentials; the user may need to reconnect it.`);
+          const changed = attempt === 0 ? await credentialsChanged() : false;
+          if (changed === true) continue;
+          return changed === false ? rejected() : changed;
         }
-        return failureResult(new Error(`cannot connect to ${o.service}'s MCP server: ${(err as Error).message}`), env, {
-          signal,
-        });
+        return errorResult(`cannot connect to ${o.service}'s MCP server: ${(err as Error).message}`);
       }
-      const { s, ep, fresh } = acquired;
+      const { s, fresh } = acquired;
       if (fresh) void refreshWith(conn, s, ep.url).catch(() => undefined);
       s.busy++;
       if (s.idle) {
@@ -312,9 +370,9 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
         if (signal.aborted) return errorResult('cancelled');
         if (isAuthError(err)) {
           await drop(conn.connectionId, s);
-          if (attempt === 0) continue;
-          conn.authFailed(`${o.service} rejected the stored credentials`);
-          return errorResult(`${o.service} rejected the stored credentials; the user may need to reconnect it.`);
+          const changed = attempt === 0 ? await credentialsChanged() : false;
+          if (changed === true) continue;
+          return changed === false ? rejected() : changed;
         }
         if (err instanceof ProtocolError) return errorResult(`${spec.name} failed: ${err.message}`);
         if (isTransportFailure(err)) {
@@ -352,13 +410,13 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
           conn.log.debug('remote MCP tool listing failed', { service: o.service, err: String(err) }),
         );
       }
-      return (cached?.tools ?? o.defaults).map((spec) => toTool(conn, spec));
+      return (cached ? mergeToolSpecs(cached.tools, o.defaults) : o.defaults).map((spec) => toTool(conn, spec));
     },
     refresh,
     async close(connectionId) {
       const ids = connectionId ? [connectionId] : [...sessions.keys()];
       for (const id of ids) {
-        await connecting.get(id)?.catch(() => undefined);
+        await connecting.get(id)?.p.catch(() => undefined);
         const s = sessions.get(id);
         if (s) await drop(id, s);
       }

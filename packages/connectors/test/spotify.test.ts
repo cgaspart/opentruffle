@@ -1,6 +1,7 @@
+import { PlayerCardData } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
 import { toSpotifyUri } from '../src/spotify/api.js';
-import { type PlayerCard, SPOTIFY_SCOPES, spotify, spotifyCycle } from '../src/spotify/index.js';
+import { SPOTIFY_SCOPES, type SpotifyPlayerData, spotify, spotifyCycle } from '../src/spotify/index.js';
 import { fakeConn, fakeFetch, fakeSink, fixtureJson, json, on, run } from './helpers.js';
 
 const API = 'api.spotify.com';
@@ -47,20 +48,28 @@ describe('Spotify tools', () => {
     expect(r.content).toBe(
       'Playing: Bohemian Rhapsody — Queen (A Night At The Opera) at 1:01 of 5:54 on Kitchen speaker. spotify:track:4u7EnebtmKWzUH433cf5Qv',
     );
-    expect(r.data as PlayerCard).toEqual({
+    expect(r.data as SpotifyPlayerData).toEqual({
+      provider: 'spotify',
+      track: 'Bohemian Rhapsody',
+      artist: 'Queen',
+      album: 'A Night At The Opera',
+      art_url: 'https://i.scdn.co/image/large.jpg',
       is_playing: true,
       progress_ms: 61000,
-      device: { id: 'dev-kitchen', name: 'Kitchen speaker', type: 'Speaker', volume_percent: 35 },
-      item: {
-        type: 'track',
-        name: 'Bohemian Rhapsody',
-        subtitle: 'Queen',
-        uri: 'spotify:track:4u7EnebtmKWzUH433cf5Qv',
+      duration_ms: 354320,
+      device: 'Kitchen speaker',
+      uri: 'spotify:track:4u7EnebtmKWzUH433cf5Qv',
+      spotify: {
+        item_type: 'track',
         url: 'https://open.spotify.com/track/4u7EnebtmKWzUH433cf5Qv',
-        image_url: 'https://i.scdn.co/image/large.jpg',
-        duration_ms: 354320,
+        device_id: 'dev-kitchen',
+        device_type: 'Speaker',
+        volume_percent: 35,
       },
     });
+    // The shared player-card contract accepts it as-is (live player cards poll this tool).
+    const { spotify: _extra, ...shared } = r.data as SpotifyPlayerData;
+    expect(PlayerCardData.parse(r.data)).toEqual(shared);
     expect(f.calls[0]!.headers.authorization).toBe('Bearer sp');
     expect(f.calls[0]!.url.searchParams.get('additional_types')).toBe('track,episode');
   });
@@ -69,7 +78,19 @@ describe('Spotify tools', () => {
     const { tools } = setup([on('GET', `${API}/v1/me/player`, () => new Response(null, { status: 204 }))]);
     const r = await run(tools, 'spotify_now_playing');
     expect(r.content).toBe('Nothing is playing on Spotify.');
-    expect((r.data as PlayerCard).item).toBeNull();
+    expect(PlayerCardData.parse(r.data)).toEqual({ provider: 'spotify', track: '', is_playing: false });
+  });
+
+  it('a revoked refresh token counts as an auth failure (A5)', async () => {
+    const { conn, tools, f } = setup();
+    conn.secret = async () => {
+      throw Object.assign(new Error('refresh token revoked'), { name: 'OAuthError', code: 'invalid_grant' });
+    };
+    const r = await run(tools, 'spotify_now_playing');
+    expect(r.isError).toBe(true);
+    expect(r.content).toMatch(/reconnect it in Settings/);
+    expect(conn.authFailures).toEqual(['sign-in expired: refresh token revoked']);
+    expect(f.calls).toHaveLength(0);
   });
 
   it('search lists results with URIs (skipping null playlists)', async () => {

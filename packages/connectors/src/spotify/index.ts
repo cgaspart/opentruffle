@@ -1,4 +1,4 @@
-import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, Tool } from '@opentruffle/shared';
+import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, PlayerCardData, Tool } from '@opentruffle/shared';
 import { z } from 'zod';
 import { HttpError } from '../web/http.js';
 import { defineTool, READ, ToolFailure, toMs, WRITE } from '../web/kit.js';
@@ -39,47 +39,49 @@ export const SPOTIFY_SCOPES = [
   'playlist-modify-public',
 ];
 
-/** Player state for the PWA's player card. */
-export interface PlayerCard {
-  is_playing: boolean;
-  progress_ms: number | null;
-  device: { id: string | null; name: string; type: string; volume_percent: number | null } | null;
-  item: {
-    type: 'track' | 'episode';
-    name: string;
-    subtitle: string;
-    uri: string;
+/**
+ * Player state for a `kind: 'player'` card: the shared `PlayerCardData` (§4.8, cards.ts), plus
+ * Spotify-only details under `spotify` (stripped by `PlayerCardData.parse`). `spotify_now_playing`
+ * is the `live.tool` for Spotify player cards. Nothing playing → `track: ''`, `is_playing: false`.
+ */
+export type SpotifyPlayerData = z.infer<typeof PlayerCardData> & {
+  spotify: {
+    item_type: 'track' | 'episode' | null;
     url: string | null;
-    image_url: string | null;
-    duration_ms: number;
-  } | null;
-}
+    device_id: string | null;
+    device_type: string | null;
+    volume_percent: number | null;
+  };
+};
 
-export function playerCard(p: SpotifyPlayback | undefined): PlayerCard {
-  if (!p) return { is_playing: false, progress_ms: null, device: null, item: null };
-  const it = p.item;
-  let item: PlayerCard['item'] = null;
+export function playerCard(p: SpotifyPlayback | undefined): SpotifyPlayerData {
+  const it = p?.item ?? null;
+  const out: SpotifyPlayerData = {
+    provider: 'spotify',
+    track: it?.name ?? '',
+    is_playing: p?.is_playing ?? false,
+    spotify: {
+      item_type: it ? (it.type === 'episode' ? 'episode' : 'track') : null,
+      url: it?.external_urls?.spotify ?? null,
+      device_id: p?.device?.id ?? null,
+      device_type: p?.device?.type ?? null,
+      volume_percent: p?.device?.volume_percent ?? null,
+    },
+  };
   if (it) {
     const episode = it.type === 'episode';
+    const artist = episode ? (it as SpotifyEpisode).show?.name : artistsOf(it as SpotifyTrack);
+    const album = episode ? undefined : (it as SpotifyTrack).album?.name;
     const images = episode ? (it as SpotifyEpisode).images : (it as SpotifyTrack).album?.images;
-    item = {
-      type: episode ? 'episode' : 'track',
-      name: it.name,
-      subtitle: episode ? ((it as SpotifyEpisode).show?.name ?? '') : artistsOf(it as SpotifyTrack),
-      uri: it.uri,
-      url: it.external_urls?.spotify ?? null,
-      image_url: images?.[0]?.url ?? null,
-      duration_ms: it.duration_ms,
-    };
+    if (artist) out.artist = artist;
+    if (album) out.album = album;
+    if (images?.[0]?.url) out.art_url = images[0].url;
+    if (Number.isInteger(it.duration_ms)) out.duration_ms = it.duration_ms;
+    out.uri = it.uri;
   }
-  return {
-    is_playing: p.is_playing,
-    progress_ms: p.progress_ms,
-    device: p.device
-      ? { id: p.device.id, name: p.device.name, type: p.device.type, volume_percent: p.device.volume_percent }
-      : null,
-    item,
-  };
+  if (p && typeof p.progress_ms === 'number') out.progress_ms = Math.round(p.progress_ms);
+  if (p?.device?.name) out.device = p.device.name;
+  return out;
 }
 
 /** Player commands fail with 404 when no device is active and 403 without Premium. */
@@ -143,12 +145,13 @@ export function spotifyTools(conn: ConnectionCtx, api: SpotifyApi = createSpotif
             signal: ctx.signal,
           });
           const card = playerCard(p);
-          if (!card.item) return { content: 'Nothing is playing on Spotify.', data: card };
-          const pos = card.progress_ms !== null ? ` at ${fmtDuration(card.progress_ms)}` : '';
+          const item = p?.item;
+          if (!item) return { content: 'Nothing is playing on Spotify.', data: card };
+          const pos = card.progress_ms !== undefined ? ` at ${fmtDuration(card.progress_ms)}` : '';
           return {
-            content: `${card.is_playing ? 'Playing' : 'Paused'}: ${describeItem(p!.item!)}${pos} of ${fmtDuration(
-              card.item.duration_ms,
-            )}${card.device ? ` on ${card.device.name}` : ''}. ${card.item.uri}`,
+            content: `${card.is_playing ? 'Playing' : 'Paused'}: ${describeItem(item)}${pos} of ${fmtDuration(
+              item.duration_ms,
+            )}${card.device ? ` on ${card.device}` : ''}. ${item.uri}`,
             data: card,
           };
         },

@@ -40,6 +40,8 @@ export interface RequestOptions {
   signal?: AbortSignal;
   /** Fetch redirect mode (default 'follow'). */
   redirect?: 'follow' | 'manual' | 'error';
+  /** undici dispatcher for this request (Node's and undici's fetch honour it). */
+  dispatcher?: unknown;
 }
 
 /** Append query parameters (arrays repeat the key; null/undefined are skipped). */
@@ -74,6 +76,7 @@ export async function request(fetchFn: typeof fetch, url: string, o: RequestOpti
     redirect: o.redirect ?? 'follow',
   };
   if (body !== undefined) init.body = body;
+  if (o.dispatcher !== undefined) Object.assign(init, { dispatcher: o.dispatcher });
   try {
     return await fetchFn(withQuery(url, o.query), init);
   } catch (err) {

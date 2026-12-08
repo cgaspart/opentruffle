@@ -1,4 +1,14 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -59,6 +69,26 @@ describe('vault helpers', () => {
     await expect(resolveInside(root, 'escape/secret.md')).rejects.toThrow(/outside/);
     await expect(resolveInside(root, 'escape/new.md', { mustExist: false })).rejects.toThrow(/outside/);
   });
+
+  it('refuses hidden entries, also behind symlinks', async () => {
+    write('.env', 'SECRET=1');
+    write('.ssh/id_ed25519', 'key');
+    await expect(resolveInside(root, '.env')).rejects.toThrow(/not accessible/);
+    await expect(resolveInside(root, '.ssh/id_ed25519')).rejects.toThrow(/not accessible/);
+    await expect(resolveInside(root, 'Recipes/../.env')).rejects.toThrow(/not accessible/);
+    symlinkSync(join(root, '.obsidian'), join(root, 'settings'));
+    await expect(resolveInside(root, 'settings/workspace.json')).rejects.toThrow(/not accessible/);
+    symlinkSync(join(root, '.env'), join(root, 'env.md'));
+    await expect(resolveInside(root, 'env.md')).rejects.toThrow(/not accessible/);
+  });
+
+  it('refuses to write through a dangling symlink', async () => {
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'ot-outside-')));
+    symlinkSync(join(outside, 'pwned.md'), join(root, 'evil.md'));
+    await expect(resolveInside(root, 'evil.md', { mustExist: false })).rejects.toThrow(/broken link/);
+    symlinkSync(join(outside, 'missing-dir'), join(root, 'gone'));
+    await expect(resolveInside(root, 'gone/x.md', { mustExist: false })).rejects.toThrow(/broken link/);
+  });
 });
 
 describe('files tools', () => {
@@ -81,6 +111,24 @@ describe('files tools', () => {
     expect(clipped.content).not.toContain('[truncated');
     const bin = await run(files.foreground!(conn({ extensions: 'png' })), 'files_read', { path: 'image.png' });
     expect(bin).toMatchObject({ isError: true });
+  });
+
+  it('does not read hidden files, other file types or special files', async () => {
+    write('.env', 'SECRET=1');
+    write('.ssh/id_ed25519', 'PRIVATE KEY');
+    write('run.sh', 'echo hi');
+    const tools = files.foreground!(conn());
+    for (const path of ['.env', '.ssh/id_ed25519', 'run.sh']) {
+      const r = await run(tools, 'files_read', { path });
+      expect(r.isError, path).toBe(true);
+      expect(r.content).not.toMatch(/SECRET|PRIVATE|echo/);
+    }
+    expect((await run(tools, 'files_list', { path: '.ssh' })).content).toMatch(/not accessible/);
+    expect((await run(tools, 'files_search', { query: 'secret', path: '.ssh' })).content).toMatch(/not accessible/);
+    execFileSync('mkfifo', [join(root, 'pipe.md')]);
+    const fifo = await run(tools, 'files_read', { path: 'pipe.md' });
+    expect(fifo).toMatchObject({ isError: true });
+    expect(fifo.content).toMatch(/not a file/);
   });
 
   it('searches with every term required', async () => {
@@ -109,6 +157,11 @@ describe('files tools', () => {
     expect(readFileSync(join(root, 'Inbox/idea.md'), 'utf8')).toBe('replaced');
     expect((await run(tools, 'files_write', { path: '../escape.md', content: 'x' })).content).toMatch(/outside/);
     expect((await run(tools, 'files_write', { path: 'run.sh', content: 'x' })).content).toMatch(/only \.md/);
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'ot-outside-')));
+    symlinkSync(join(outside, 'pwned.md'), join(root, 'evil.md'));
+    const evil = await run(tools, 'files_write', { path: 'evil.md', content: 'x', mode: 'append' });
+    expect(evil.isError).toBe(true);
+    expect(existsSync(join(outside, 'pwned.md'))).toBe(false);
     expect(files.foreground!(conn()).find((t) => t.name === 'files_write')!.annotations.readOnlyHint).toBe(false);
   });
 
@@ -137,9 +190,16 @@ describe('files watch cycle', () => {
     );
     expect(ragu.priority).toBe('low');
     expect(ragu.external_id).toMatch(/^file:Recipes\/Ragu.md:[0-9a-f]{16}$/);
-    const cur = JSON.parse(r.cursor!) as { t: number; p: string };
-    expect(cur.p).toBe('todo.txt');
-    expect(Math.abs(cur.t - (now - 3_600_000))).toBeLessThan(1_000);
+    expect(JSON.parse(r.cursor!)).toMatchObject({ v: 2 });
+    // every file is recorded, so old.md (outside the lookback) is not submitted later either
+    const manifest = JSON.parse(readFileSync(join(c.dataDir, 'files-manifest.json'), 'utf8'));
+    expect(Object.keys(manifest.files).sort()).toEqual([
+      'Journal/2026-12-07.md',
+      'Recipes/Ragu.md',
+      'old.md',
+      'todo.txt',
+    ]);
+    expect((await filesCycle(c, fakeSink(), new AbortController().signal)).items).toBe(0);
   });
 
   it('later cycles submit only what changed since the cursor', async () => {
@@ -155,7 +215,36 @@ describe('files watch cycle', () => {
       'Note "Monday" (Journal/2026-12-08.md) changed in Vault.',
       'Note "old" (old.md) changed in Vault.',
     ]);
-    expect(JSON.parse(r.cursor!).p).toBe('old.md');
+    expect(r.items).toBe(2);
+    // unchanged content with a new timestamp is not submitted again
+    write('todo.txt', 'buy parmigiano\ncall the plumber\n', 100);
+    expect((await filesCycle(c, fakeSink(), new AbortController().signal)).items).toBe(0);
+  });
+
+  it('picks up notes that sync in late with an older mtime', async () => {
+    const c = conn();
+    await filesCycle(c, fakeSink(), new AbortController().signal);
+    write('desktop.md', 'edited on the desktop at 11:00', 60 * 60_000);
+    expect((await filesCycle(c, fakeSink(), new AbortController().signal)).items).toBe(1);
+    // edited on the phone at 10:00, arrives now with its original mtime (as Syncthing keeps it)
+    write('phone.md', 'edited on the phone at 10:00', 2 * 60 * 60_000);
+    write('Recipes/Ragu.md', '# Ragù\n\nNow with pancetta.', 2 * 60 * 60_000);
+    const sink = fakeSink();
+    expect((await filesCycle(c, sink, new AbortController().signal)).items).toBe(2);
+    expect(sink.items.map((i) => i.content.split('\n')[0]).sort()).toEqual([
+      'Note "Ragù" (Recipes/Ragu.md) changed in Vault.',
+      'Note "phone" (phone.md) changed in Vault.',
+    ]);
+  });
+
+  it('upgrades from the old (mtime, path) cursor without resubmitting', async () => {
+    const c = conn();
+    // the old cursor sat at todo.txt (changed an hour ago)
+    c.cursorValue = JSON.stringify({ t: Math.floor(now - 3_600_000 + 500), p: 'todo.txt' });
+    write('new.md', 'fresh', 1_000);
+    const sink = fakeSink();
+    expect((await filesCycle(c, sink, new AbortController().signal)).items).toBe(1);
+    expect(sink.items[0]!.content).toMatch(/^Note "new"/);
   });
 
   it('caps the first sync and reports a broken folder as an error', async () => {

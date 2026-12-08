@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { appendFile, mkdir, rename, stat, writeFile } from 'node:fs/promises';
-import { dirname, extname } from 'node:path';
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, Tool } from '@opentruffle/shared';
 import { z } from 'zod';
 import { clip, DESTRUCTIVE, defineTool, READ, ToolFailure } from '../web/kit.js';
 import {
   type FileEntry,
+  hasExtension,
   parseExtensions,
   parseNote,
   readText,
@@ -31,22 +32,58 @@ export const FILES_FIRST_SYNC_MAX = 20;
 const EXCERPT_CHARS = 3_000;
 const SEARCH_MAX_FILES = 5_000;
 
-interface Cursor {
-  t: number;
-  p: string;
+/**
+ * What the watch cycle has seen per file: size, mtime and ctime (ms) plus a hash of the text it
+ * submitted. A changed stat signature marks a file for re-reading; a changed hash submits it.
+ * Kept in `<dataDir>/files-manifest.json` rather than an (mtime, path) cursor, because sync tools
+ * (Syncthing, Obsidian Sync) keep the source device's mtime: a note edited at 10:00 that arrives at
+ * 12:00 would sort before a cursor already at 11:00 and never be seen.
+ */
+interface ManifestEntry {
+  s: number;
+  m: number;
+  c: number;
+  /** Hash of the submitted text; '' when the file could not be read or was empty. */
+  h: string;
+}
+interface Manifest {
+  version: 1;
+  root: string;
+  files: Record<string, ManifestEntry>;
 }
 
-function parseCursor(raw: string | undefined): Cursor | null {
-  if (!raw) return null;
+const MANIFEST_FILE = 'files-manifest.json';
+
+async function readManifest(conn: ConnectionCtx, root: string): Promise<Manifest | null> {
   try {
-    const c = JSON.parse(raw) as Cursor;
-    return typeof c.t === 'number' && typeof c.p === 'string' ? c : null;
+    const m = JSON.parse(await readFile(join(conn.dataDir, MANIFEST_FILE), 'utf8')) as Manifest;
+    return m?.version === 1 && m.root === root && m.files && typeof m.files === 'object' ? m : null;
   } catch {
     return null;
   }
 }
 
-const after = (f: FileEntry, c: Cursor) => f.mtimeMs > c.t || (f.mtimeMs === c.t && f.rel > c.p);
+async function writeManifest(conn: ConnectionCtx, m: Manifest): Promise<void> {
+  await mkdir(conn.dataDir, { recursive: true });
+  const path = join(conn.dataDir, MANIFEST_FILE);
+  const tmp = `${path}.tmp`;
+  await writeFile(tmp, JSON.stringify(m), { mode: 0o600 });
+  await rename(tmp, path);
+}
+
+/** The pre-manifest cursor ({t: mtime, p: path}); only used to seed a manifest once. */
+function legacyCursor(raw: string | undefined): { t: number; p: string } | null {
+  if (!raw) return null;
+  try {
+    const c = JSON.parse(raw) as { t?: unknown; p?: unknown; v?: unknown };
+    return c.v === undefined && typeof c.t === 'number' && typeof c.p === 'string' ? { t: c.t, p: c.p } : null;
+  } catch {
+    return null;
+  }
+}
+
+const sameStat = (f: FileEntry, e: ManifestEntry | undefined) =>
+  !!e && e.s === f.size && e.m === f.mtimeMs && e.c === f.ctimeMs;
 const byTime = (a: FileEntry, b: FileEntry) => a.mtimeMs - b.mtimeMs || (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
 
 async function folder(conn: ConnectionCtx) {
@@ -98,8 +135,12 @@ export function filesTools(conn: ConnectionCtx): Tool[] {
         }),
         annotations: READ,
         async run(a) {
-          const { root } = await folder(conn);
+          const { root, extensions } = await folder(conn);
           const abs = await resolveInside(root, a.path);
+          if (!hasExtension(abs, extensions)) {
+            throw new ToolFailure(`only ${extensions.map((e) => `.${e}`).join(', ')} files can be read here`);
+          }
+          if (!(await stat(abs)).isFile()) throw new ToolFailure(`${a.path} is not a file`);
           const { text, truncated } = await readText(abs);
           const rel = toRel(root, abs);
           const note = parseNote(rel, text);
@@ -196,8 +237,7 @@ export function filesTools(conn: ConnectionCtx): Tool[] {
         annotations: DESTRUCTIVE,
         async run(a) {
           const { root, extensions } = await folder(conn);
-          const ext = extname(a.path).slice(1).toLowerCase();
-          if (!extensions.includes(ext)) {
+          if (!hasExtension(a.path, extensions)) {
             throw new ToolFailure(`only ${extensions.map((e) => `.${e}`).join(', ')} files can be written here`);
           }
           const abs = await resolveInside(root, a.path, { mustExist: false });
@@ -220,11 +260,22 @@ export function filesTools(conn: ConnectionCtx): Tool[] {
           }
           if (a.mode === 'append') {
             const sep = exists && (await stat(abs)).size > 0 && !a.content.startsWith('\n') ? '\n' : '';
-            await appendFile(abs, `${sep}${a.content}`);
+            // O_NOFOLLOW: a symlink swapped in after the check is refused, never written through.
+            const fh = await open(
+              abs,
+              constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
+            );
+            try {
+              await fh.appendFile(`${sep}${a.content}`);
+            } finally {
+              await fh.close();
+            }
             return exists ? `Appended to ${rel}.` : `Created ${rel}.`;
           }
           const tmp = `${abs}.ot-${process.pid}.tmp`;
-          await writeFile(tmp, a.content);
+          await rm(tmp, { force: true });
+          // O_EXCL: never write through a link planted at the temp name; rename replaces `abs` itself.
+          await writeFile(tmp, a.content, { flag: constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY });
           await rename(tmp, abs);
           return exists ? `Overwrote ${rel}.` : `Created ${rel}.`;
         },
@@ -234,7 +285,12 @@ export function filesTools(conn: ConnectionCtx): Tool[] {
   ];
 }
 
-/** Watch cycle: submit notes changed since the cursor (mtime, path), oldest first. */
+/**
+ * Watch cycle: submit new and changed notes (oldest mtime first, at most FILES_MAX_PER_CYCLE; the
+ * rest follow next cycle). Changes are detected against the manifest, so notes that sync in late
+ * with an old mtime are still picked up. The first cycle records every file and submits only the
+ * recently changed ones (no backfill).
+ */
 export async function filesCycle(conn: ConnectionCtx, sink: ContextSink, signal: AbortSignal): Promise<CycleResult> {
   let root: string;
   let extensions: string[];
@@ -244,52 +300,64 @@ export async function filesCycle(conn: ConnectionCtx, sink: ContextSink, signal:
     return { items: 0, error: (err as Error).message };
   }
   const files = (await walk(root, extensions, { signal })).sort(byTime);
-  const cursor = parseCursor(conn.cursor.get());
+  if (signal.aborted) return { items: 0 };
+  let manifest = await readManifest(conn, root);
   let todo: FileEntry[];
-  if (!cursor) {
+  if (!manifest) {
+    manifest = { version: 1, root, files: {} };
+    const legacy = legacyCursor(conn.cursor.get());
     const since = Date.now() - FILES_FIRST_SYNC_LOOKBACK_MS;
-    todo = files.filter((f) => f.mtimeMs >= since).slice(-FILES_FIRST_SYNC_MAX);
+    // Upgrading from the (mtime, path) cursor: everything up to it was handled already.
+    const seen = (f: FileEntry) =>
+      legacy ? f.mtimeMs < legacy.t || (f.mtimeMs === legacy.t && f.rel <= legacy.p) : false;
+    todo = legacy
+      ? files.filter((f) => !seen(f)).slice(0, FILES_MAX_PER_CYCLE)
+      : files.filter((f) => f.mtimeMs >= since).slice(-FILES_FIRST_SYNC_MAX);
+    const pending = new Set(legacy ? files.filter((f) => !seen(f)).map((f) => f.rel) : todo.map((f) => f.rel));
+    // Baseline: files not submitted now count as seen (their hash is unknown until they change).
+    for (const f of files) {
+      if (!pending.has(f.rel)) manifest.files[f.rel] = { s: f.size, m: f.mtimeMs, c: f.ctimeMs, h: '' };
+    }
   } else {
-    todo = files.filter((f) => after(f, cursor)).slice(0, FILES_MAX_PER_CYCLE);
+    const known = manifest.files;
+    const present = new Set(files.map((f) => f.rel));
+    for (const rel of Object.keys(known)) if (!present.has(rel)) delete known[rel];
+    todo = files.filter((f) => !sameStat(f, known[f.rel])).slice(0, FILES_MAX_PER_CYCLE);
   }
   let items = 0;
-  let processed: FileEntry | null = null;
   for (const f of todo) {
     if (signal.aborted) break;
-    processed = f;
-    let text: string;
+    let text = '';
     try {
       text = (await readText(f.abs, 256 * 1024)).text;
     } catch {
-      continue;
+      text = '';
     }
-    if (!text.trim()) continue;
-    const note = parseNote(f.rel, text);
-    const hash = createHash('sha256').update(text).digest('hex').slice(0, 16);
-    const head = [`Note "${note.title}" (${f.rel}) changed in ${conn.label}.`];
-    if (note.tags.length) head.push(`Tags: ${note.tags.join(', ')}`);
-    await sink.submit({
-      app_id: conn.appId,
-      connection_id: conn.connectionId,
-      external_id: `file:${f.rel}:${hash}`,
-      content: `${head.join('\n')}\n\n${clip(note.body, EXCERPT_CHARS)}`,
-      uris: [`file://${encodeURI(f.abs)}`],
-      priority: 'low',
-      occurred_at: f.mtimeMs,
-    });
-    items++;
+    const hash = text.trim() ? createHash('sha256').update(text).digest('hex').slice(0, 16) : '';
+    const prev = manifest.files[f.rel];
+    if (hash && hash !== prev?.h) {
+      const note = parseNote(f.rel, text);
+      const head = [`Note "${note.title}" (${f.rel}) changed in ${conn.label}.`];
+      if (note.tags.length) head.push(`Tags: ${note.tags.join(', ')}`);
+      await sink.submit({
+        app_id: conn.appId,
+        connection_id: conn.connectionId,
+        external_id: `file:${f.rel}:${hash}`,
+        content: `${head.join('\n')}\n\n${clip(note.body, EXCERPT_CHARS)}`,
+        uris: [`file://${encodeURI(f.abs)}`],
+        priority: 'low',
+        occurred_at: f.mtimeMs,
+      });
+      items++;
+    }
+    manifest.files[f.rel] = { s: f.size, m: f.mtimeMs, c: f.ctimeMs, h: hash || (prev?.h ?? '') };
   }
-  // The first cycle starts the watch at the newest file (older notes are not backfilled); later
-  // cycles resume after the last note handled, so an interrupted cycle picks up where it stopped.
-  const newest = files.at(-1);
-  const finalCursor: Cursor | null = !cursor
-    ? newest
-      ? { t: newest.mtimeMs, p: newest.rel }
-      : null
-    : processed
-      ? { t: processed.mtimeMs, p: processed.rel }
-      : cursor;
-  return finalCursor ? { items, cursor: JSON.stringify(finalCursor) } : { items };
+  try {
+    await writeManifest(conn, manifest);
+  } catch (err) {
+    return { items, error: `cannot save the watch state: ${(err as Error).message}` };
+  }
+  return { items, cursor: JSON.stringify({ v: 2, t: Date.now() }) };
 }
 
 export const files: BuiltinApp = {

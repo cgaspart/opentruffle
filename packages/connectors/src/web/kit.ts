@@ -4,7 +4,8 @@ import { HttpError } from './http.js';
 
 // ---------------------------------------------------------------------------
 // Tool and cycle helpers shared by the connectors in this package: zod-validated arguments,
-// errors mapped to `isError` results, 401s reported to the connection (A5).
+// errors mapped to `isError` results, 401s and rejected token refreshes reported to the
+// connection (A5).
 // ---------------------------------------------------------------------------
 
 export type Annotations = Tool['annotations'];
@@ -38,16 +39,32 @@ export interface ToolEnv {
   conn?: Pick<ConnectionCtx, 'authFailed' | 'log'>;
 }
 
+/**
+ * An OAuth token refresh the authorization server rejected (revoked or expired grant). The apps
+ * runtime's `ConnectionCtx.secret('access_token')` throws its `OAuthError` with the server's error
+ * code (`invalid_grant`, …); a refresh that failed on the network has no code and is not one.
+ * Matched by shape because connectors does not depend on apps.
+ */
+export function isRefreshRejection(err: unknown): err is Error & { code: string } {
+  if (!(err instanceof Error) || err.name !== 'OAuthError') return false;
+  const code = (err as Error & { code?: unknown }).code;
+  return typeof code === 'string' && code !== '';
+}
+
+/** Count an auth failure on the connection (A5) and tell the model the user has to reconnect. */
+export function authFailureResult(env: ToolEnv, detail: string): ToolResult {
+  env.conn?.authFailed(detail);
+  return errorResult(
+    `${env.service} rejected the stored credentials (${detail}). The user may need to reconnect it in Settings → Apps.`,
+  );
+}
+
 /** Turn any thrown error into a model-facing tool result. */
 export function failureResult(err: unknown, env: ToolEnv, ctx?: Pick<ToolCtx, 'signal'>): ToolResult {
   if (ctx?.signal.aborted) return errorResult('cancelled');
+  if (isRefreshRejection(err)) return authFailureResult(env, `sign-in expired: ${err.message}`);
   if (err instanceof HttpError) {
-    if (err.unauthorized) {
-      env.conn?.authFailed(err.message);
-      return errorResult(
-        `${env.service} rejected the stored credentials (${err.message}). The user may need to reconnect it in Settings → Apps.`,
-      );
-    }
+    if (err.unauthorized) return authFailureResult(env, err.message);
     return errorResult(err.message);
   }
   if (err instanceof ToolFailure) return errorResult(err.message);

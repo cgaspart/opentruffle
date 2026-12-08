@@ -1,5 +1,8 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { defaultSettings, type Settings } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
+import { guardedLookup } from '../src/web/fetch.js';
 import {
   classifyIp,
   createWebTools,
@@ -210,6 +213,81 @@ describe('web_fetch address checks', () => {
     expect(classifyIp('fd12::1')).toBe('private');
     expect(classifyIp('8.8.8.8')).toBe('public');
     expect(classifyIp('2606:4700::1111')).toBe('public');
+    // IPv4 embedded in IPv6: NAT64, IPv4-compatible, 6to4, Teredo
+    expect(classifyIp('64:ff9b::7f00:1')).toBe('local');
+    expect(classifyIp('64:ff9b::127.0.0.1')).toBe('local');
+    expect(classifyIp('64:ff9b::a9fe:a9fe')).toBe('local');
+    expect(classifyIp('64:ff9b::c0a8:101')).toBe('private');
+    expect(classifyIp('64:ff9b::808:808')).toBe('public');
+    expect(classifyIp('64:ff9b:1::808:808')).toBe('private');
+    expect(classifyIp('::127.0.0.1')).toBe('local');
+    expect(classifyIp('::7f00:1')).toBe('local');
+    expect(classifyIp('::a00:1')).toBe('private');
+    expect(classifyIp('::')).toBe('local');
+    expect(classifyIp('2002:7f00:1::')).toBe('local');
+    expect(classifyIp('2002:c0a8:101::1')).toBe('private');
+    expect(classifyIp('2002:808:808::1')).toBe('public');
+    expect(classifyIp('2001:0:4136:e378:8000:63bf:80ff:fffe')).toBe('local');
+    expect(classifyIp('0:0:0:0:0:ffff:7f00:1')).toBe('local');
+    expect(classifyIp('ff02::1')).toBe('local');
+    expect(classifyIp('fec0::1')).toBe('private');
+    // not an address: never public
+    expect(classifyIp('1.2.3')).toBe('local');
+    expect(classifyIp('::g')).toBe('local');
+  });
+
+  it('checks every address at connect time', async () => {
+    const lookup = guardedLookup({
+      lookup: async (h) =>
+        h === 'ok.example'
+          ? [
+              { address: '93.184.216.34', family: 4 },
+              { address: '2606:2800::1', family: 6 },
+            ]
+          : [
+              { address: '93.184.216.34', family: 4 },
+              { address: '127.0.0.1', family: 4 },
+            ],
+    });
+    const call = (host: string, options: Record<string, unknown>) =>
+      new Promise<unknown[]>((resolve) => {
+        (lookup as unknown as (h: string, o: unknown, cb: (...a: unknown[]) => void) => void)(host, options, (...a) =>
+          resolve(a),
+        );
+      });
+    expect(await call('ok.example', { all: true })).toEqual([
+      null,
+      [
+        { address: '93.184.216.34', family: 4 },
+        { address: '2606:2800::1', family: 6 },
+      ],
+    ]);
+    expect(await call('ok.example', { family: 6 })).toEqual([null, '2606:2800::1', 6]);
+    const [err] = await call('mixed.example', { all: true });
+    expect(String(err)).toMatch(/mixed.example resolves to a local address \(127.0.0.1\)/);
+  });
+
+  it('refuses a DNS answer that turns local between the check and the connection (rebinding)', async () => {
+    let hits = 0;
+    const server = createServer((_req, res) => {
+      hits++;
+      res.end('llama-server slots');
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address() as AddressInfo;
+    let lookups = 0;
+    const rebinding = async () => [
+      lookups++ === 0 ? { address: '93.184.216.34', family: 4 } : { address: '127.0.0.1', family: 4 },
+    ];
+    try {
+      await expect(webFetch(`http://rebind.example:${port}/slots`, { lookup: rebinding })).rejects.toThrow(
+        /resolves to a local address \(127.0.0.1\)/,
+      );
+      expect(lookups).toBeGreaterThanOrEqual(2);
+      expect(hits).toBe(0);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
   });
 
   it('refuses loopback, LAN and non-http targets, including through redirects', async () => {

@@ -1,4 +1,5 @@
-import { open, readdir, realpath, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ToolFailure } from '../web/kit.js';
 
@@ -20,6 +21,8 @@ export interface FileEntry {
   abs: string;
   size: number;
   mtimeMs: number;
+  /** Status change time: any local write or rename updates it, sync tools cannot backdate it. */
+  ctimeMs: number;
 }
 
 /** Parse the `extensions` answer ("md, txt") into lower-case extensions without dots. */
@@ -54,40 +57,63 @@ export async function resolveRoot(raw: string | undefined): Promise<string> {
 
 const within = (root: string, p: string) => p === root || p.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 
+/** A path segment the tools never touch: hidden entries (dotfiles, .git, .obsidian, …) and SKIP_DIRS. */
+const isHiddenSegment = (part: string) => part.startsWith('.') || SKIP_DIRS.has(part);
+
+function assertVisible(root: string, abs: string, rel: string) {
+  const inner = relative(root, abs);
+  if (!inner) return;
+  for (const part of inner.split(sep)) {
+    if (isHiddenSegment(part)) throw new ToolFailure(`${rel} is inside ${part}, which is not accessible`);
+  }
+}
+
+const lstatOrNull = (p: string) =>
+  lstat(p).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+    throw err;
+  });
+
 /**
- * Resolve a user/model-supplied path inside the root. Symlinks are followed and must stay inside
- * the root; `mustExist: false` allows a new file whose parent folder may not exist yet.
+ * Resolve a user/model-supplied path inside the root. Hidden entries (any segment starting with
+ * a dot, as in `walk`) are refused, before and after following symlinks; symlinks must stay
+ * inside the root. `mustExist: false` allows a new file whose parent folder may not exist yet;
+ * then no existing component may be a dangling symlink (a write would follow it out of the root).
  */
 export async function resolveInside(root: string, rel: string, o: { mustExist?: boolean } = {}): Promise<string> {
   const cleaned = rel.trim().replace(/^\/+/, '');
   const abs = resolve(root, cleaned);
   if (!within(root, abs)) throw new ToolFailure(`${rel} is outside the connected folder`);
-  for (const part of relative(root, abs).split(sep)) {
-    if (SKIP_DIRS.has(part)) throw new ToolFailure(`${rel} is inside ${part}, which is not accessible`);
-  }
+  assertVisible(root, abs, rel);
+  let real: string | null = null;
   try {
-    const real = await realpath(abs);
-    if (!within(root, real)) throw new ToolFailure(`${rel} links outside the connected folder`);
-    return real;
-  } catch (err) {
-    if (err instanceof ToolFailure) throw err;
-    if (o.mustExist !== false) throw new ToolFailure(`${rel} does not exist`);
-    // New file: the nearest existing ancestor must resolve inside the root.
-    let dir = abs;
-    for (;;) {
-      const parent = resolve(dir, '..');
-      if (parent === dir) break;
-      dir = parent;
-      try {
-        const real = await realpath(dir);
-        if (!within(root, real)) throw new ToolFailure(`${rel} links outside the connected folder`);
-        break;
-      } catch (e) {
-        if (e instanceof ToolFailure) throw e;
-      }
-    }
-    return abs;
+    real = await realpath(abs);
+  } catch {
+    real = null;
   }
+  if (real !== null) {
+    if (!within(root, real)) throw new ToolFailure(`${rel} links outside the connected folder`);
+    assertVisible(root, real, rel);
+    return real;
+  }
+  if (o.mustExist !== false) throw new ToolFailure(`${rel} does not exist`);
+  // New file: walk the existing components; each symlink must resolve inside the root.
+  let cur = root;
+  for (const part of relative(root, abs).split(sep)) {
+    cur = join(cur, part);
+    const st = await lstatOrNull(cur);
+    if (!st) break;
+    if (!st.isSymbolicLink()) continue;
+    let target: string;
+    try {
+      target = await realpath(cur);
+    } catch {
+      throw new ToolFailure(`${rel} goes through a broken link (${toRel(root, cur)}); refusing to write through it`);
+    }
+    if (!within(root, target)) throw new ToolFailure(`${rel} links outside the connected folder`);
+    assertVisible(root, target, rel);
+  }
+  return abs;
 }
 
 export const toRel = (root: string, abs: string) => relative(root, abs).split(sep).join('/');
@@ -118,7 +144,13 @@ export async function walk(
       else if (e.isFile() && exts.has(extname(e.name).slice(1).toLowerCase())) {
         try {
           const st = await stat(abs);
-          out.push({ rel: toRel(root, abs), abs, size: st.size, mtimeMs: Math.floor(st.mtimeMs) });
+          out.push({
+            rel: toRel(root, abs),
+            abs,
+            size: st.size,
+            mtimeMs: Math.floor(st.mtimeMs),
+            ctimeMs: Math.floor(st.ctimeMs),
+          });
         } catch {
           // vanished between readdir and stat
         }
@@ -129,11 +161,19 @@ export async function walk(
   return out;
 }
 
-/** Read up to `maxBytes` of a file as UTF-8; refuses binary content. */
+/** Whether `p` has one of the extensions (lower-case, without the dot). */
+export const hasExtension = (p: string, extensions: readonly string[]) =>
+  extensions.includes(extname(p).slice(1).toLowerCase());
+
+/**
+ * Read up to `maxBytes` of a regular file as UTF-8; refuses binary content and anything that is
+ * not a regular file. Opened non-blocking so a FIFO or device cannot hang the read.
+ */
 export async function readText(abs: string, maxBytes = MAX_TEXT_BYTES): Promise<{ text: string; truncated: boolean }> {
-  const fh = await open(abs, 'r');
+  const fh = await open(abs, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const st = await fh.stat();
+    if (!st.isFile()) throw new ToolFailure(`${basename(abs)} is not a regular file`);
     const len = Math.min(st.size, maxBytes);
     const buf = Buffer.alloc(len);
     const { bytesRead } = await fh.read(buf, 0, len, 0);

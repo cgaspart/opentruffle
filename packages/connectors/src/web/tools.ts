@@ -82,7 +82,6 @@ export function webSearchTool(deps: WebToolsDeps): Tool {
 }
 
 export function webFetchTool(deps: WebToolsDeps): Tool {
-  const fetchFn = deps.fetch ?? fetch;
   return defineTool(
     {
       name: 'web_fetch',
@@ -96,7 +95,7 @@ export function webFetchTool(deps: WebToolsDeps): Tool {
         const maxChars = a.max_chars ?? FETCH_DEFAULT_MAX_CHARS;
         ctx.progress(`Reading ${clip(a.url, 80)}`);
         const page = await webFetch(a.url.trim(), {
-          fetch: fetchFn,
+          ...(deps.fetch ? { fetch: deps.fetch } : {}),
           maxChars,
           signal: ctx.signal,
           ...(deps.lookup ? { lookup: deps.lookup } : {}),
