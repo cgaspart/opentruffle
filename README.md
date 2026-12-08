@@ -392,7 +392,10 @@ troubleshooting entry; this is the short version.
    `MINISIGN_PUBLIC_KEY`, then push a tag such as `v0.1.0`. The
    [release workflow](.github/workflows/release.yml) builds the engine, browser, sandbox and
    trainer images, pushes them to your GitHub Container Registry, and publishes a signed tarball
-   and an `install.sh` with your key stamped in.
+   and an `install.sh` with your key stamped in. GHCR makes newly created packages private, and
+   the installer pulls the images without registry credentials, so once the workflow finishes
+   make each `ghcr.io/<you>/*` package public (package settings → Change visibility). Otherwise
+   the image pulls fail with "unauthorized".
 3. **Check the machine** without changing anything:
 
    ```sh

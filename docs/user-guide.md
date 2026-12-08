@@ -297,7 +297,7 @@ You still sign in on every device: being on the tailnet is not enough.
 ## 13. Privacy and air-gap
 
 - **No telemetry.** The box sends no analytics or crash reports. The only optional outbound call
-  is the update check, which is off until you turn it on in Settings → System.
+  is the update check, which is off until you turn it on in Settings → Privacy (Internet panel).
 - **Everything is stored on the box**: conversations, memory, credentials (in an encrypted vault)
   and browser sessions.
 - **Air-gap mode** (**Settings → Privacy**): the box's firewall blocks every connection from
@@ -329,8 +329,11 @@ engines fail to start. `max` needs its own download (`ot models pull --profile m
 
 **Settings → System**:
 
-- **Updates**: turn on **Check for updates** to see when a new signed release is out. Applying it
-  backs up the database first and rolls back automatically if the new version does not come up.
+- **Updates**: shows the current version, a **Check now** button and, when a new signed release
+  is out, **Download and install** (or **Install and restart** once it is downloaded). Daily
+  automatic checks are turned on in **Settings → Privacy → Internet → Check for updates**.
+  Installing backs up the database first and rolls back automatically if the new version does
+  not come up.
 - **Backup**: the box backs up every night at 03:30 and keeps the last 7. **Back up now** takes
   one immediately. Models are not backed up; they can be downloaded again.
 - **Logs**: the recent log, for troubleshooting.
@@ -352,9 +355,12 @@ Restoring a backup and resetting from the shell are described in [install.md](in
 - **MCP server** at `https://<box>/mcp` with an `mcp` key lets Claude Code, Codex or another agent
   talk to the assistant, search memory and create schedules.
 - **iOS Shortcuts**: with a `shortcuts` key, `POST /api/shortcuts/ask` with `{"text": "…"}` waits
-  up to 60 seconds and returns the answer as plain text; `GET /api/shortcuts/summary` returns the
-  top Home cards. Use them in a Shortcut with "Get contents of URL" and an
-  `Authorization: Bearer <key>` header.
+  up to 60 seconds for the answer; `GET /api/shortcuts/summary` summarises the top three Home
+  cards. Both return JSON `{"text": "…"}`, with Markdown already stripped so Siri can read it.
+  In a Shortcut, use "Get contents of URL" with an `Authorization: Bearer <key>` header, then
+  "Get Dictionary Value" for the key `text`. If the answer takes longer than 60 seconds, `text`
+  is "Still working on it. I will post the answer in the app."; if the assistant needs your
+  approval for an action, the reply ends with "Open the app to approve."
 
 Ready-made instructions for coding agents are in [agent-skills/](agent-skills/README.md) and
 [llms.txt](llms.txt).

@@ -43,7 +43,10 @@ sudo bash install.sh preflight
 > **No release has been published yet.** Until the first official release, cut
 > one from your fork: set the repository secret `MINISIGN_SECRET_KEY` and the
 > variable `MINISIGN_PUBLIC_KEY`, push a `v<semver>` tag, and let
-> `.github/workflows/release.yml` build the images and the signed tarball. Then
+> `.github/workflows/release.yml` build the images and the signed tarball. GHCR
+> creates the image packages as private and the installer pulls them without
+> credentials, so make each `ghcr.io/<you>/*` package public (package settings →
+> Change visibility) or the pulls fail with "unauthorized". Then
 > download `install.sh` from your fork's release and run it with
 > `OT_GITHUB_REPO=<you>/opentruffle` (for example
 > `sudo OT_GITHUB_REPO=<you>/opentruffle bash install.sh`). Later updates from
