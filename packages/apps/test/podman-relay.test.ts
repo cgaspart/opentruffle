@@ -10,6 +10,7 @@ import {
   type ExecResult,
   MCP_RELAY_SCRIPT,
   parseContainerAddress,
+  relayEnv,
 } from '../src/index.js';
 import { until } from './helpers.js';
 import { startMockMcp } from './mock-servers.js';
@@ -53,15 +54,17 @@ function fakePodman(address: () => string) {
 /** Runs `podman unshare --rootless-netns <node> -e <relay>` as `<node> -e <relay>`. */
 function relaySpawn() {
   const argv: string[][] = [];
+  const opts: SpawnOptions[] = [];
   const children: ChildProcess[] = [];
-  const fn = ((cmd: string, args: readonly string[], opts: SpawnOptions) => {
+  const fn = ((cmd: string, args: readonly string[], o: SpawnOptions) => {
     argv.push([cmd, ...args]);
+    opts.push(o);
     expect(args.slice(0, 2)).toEqual(['unshare', '--rootless-netns']);
-    const child = spawn(args[2]!, args.slice(3), opts);
+    const child = spawn(args[2]!, args.slice(3), o);
     children.push(child);
     return child;
   }) as unknown as typeof spawn;
-  return { fn, argv, children };
+  return { fn, argv, opts, children };
 }
 
 const post = (url: string, body: unknown, token?: string) =>
@@ -161,8 +164,76 @@ describe('PodmanRunner MCP relay', () => {
     expect(p.calls.at(-1)).toEqual(expect.arrayContaining(['rm', '--force']));
     await until(() => readdirSync(relayDir).length === 0, 5000, 'relay socket removed');
     await expect(post(h.url, {}, TOKEN)).rejects.toThrow();
-    // The relay itself stays up for the next container.
+    // With no relayed container left, Podman may drop the rootless network namespace: the relay
+    // goes too, and the next container gets a fresh one inside the namespace it then runs in.
+    await until(() => s.children[0]!.exitCode !== null, 5000, 'idle relay stopped');
+    const h2 = await runner.startForeground(spec(mcpPort));
+    cleanups.push(() => h2.stop());
+    expect(s.argv).toHaveLength(2);
+    expect((await post(h2.url, { jsonrpc: '2.0', id: 3, method: 'tools/list' }, TOKEN)).status).toBe(200);
+  });
+
+  it('keeps one relay while any relayed container runs', async () => {
+    const mcp = await startMockMcp([], { token: TOKEN });
+    cleanups.push(() => mcp.close());
+    const mcpPort = Number(new URL(mcp.url).port);
+    const s = relaySpawn();
+    const runner = createPodmanRunner({
+      exec: fakePodman(() => '127.0.0.1').exec,
+      spawn: s.fn,
+      mcpAccess: 'relay',
+      relayDir,
+      monitorIntervalMs: 60_000,
+    });
+    const [a, b] = await Promise.all([
+      runner.startForeground(spec(mcpPort, '01JCONNA')),
+      runner.startForeground(spec(mcpPort, '01JCONNB')),
+    ]);
+    cleanups.push(
+      () => a.stop(),
+      () => b.stop(),
+    );
+    expect(s.argv).toHaveLength(1);
+    await a.stop();
+    // b still relays through the same process.
+    expect((await post(b.url, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, TOKEN)).status).toBe(200);
     expect(s.children[0]!.exitCode).toBeNull();
+    await b.stop();
+    await until(() => s.children[0]!.exitCode !== null, 5000, 'idle relay stopped');
+  });
+
+  it('runs the relay with the local podman even when CONTAINER_HOST points core at a socket', async () => {
+    const mcp = await startMockMcp([], { token: TOKEN });
+    cleanups.push(() => mcp.close());
+    const saved = { host: process.env.CONTAINER_HOST, conn: process.env.CONTAINER_CONNECTION };
+    process.env.CONTAINER_HOST = 'unix:///run/user/1000/podman/podman.sock';
+    process.env.CONTAINER_CONNECTION = 'remote-box';
+    cleanups.push(() => {
+      for (const [k, v] of [
+        ['CONTAINER_HOST', saved.host],
+        ['CONTAINER_CONNECTION', saved.conn],
+      ] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+    const s = relaySpawn();
+    const runner = createPodmanRunner({
+      exec: fakePodman(() => '127.0.0.1').exec,
+      spawn: s.fn,
+      mcpAccess: 'relay',
+      relayDir,
+      monitorIntervalMs: 60_000,
+    });
+    const h = await runner.startForeground(spec(Number(new URL(mcp.url).port)));
+    cleanups.push(() => h.stop());
+    // In remote mode (CONTAINER_HOST / CONTAINER_CONNECTION) podman has no `unshare`.
+    const env = s.opts[0]!.env!;
+    expect(env).toBeDefined();
+    expect('CONTAINER_HOST' in env).toBe(false);
+    expect('CONTAINER_CONNECTION' in env).toBe(false);
+    expect(env.PATH).toBe(process.env.PATH);
+    expect(relayEnv({ CONTAINER_HOST: 'x', CONTAINER_CONNECTION: 'y', HOME: '/h' })).toEqual({ HOME: '/h' });
   });
 
   it('streams responses (SSE) through the proxy as they are written', async () => {
@@ -239,24 +310,79 @@ describe('PodmanRunner MCP relay', () => {
     await expect(runner.startForeground(spec(8080))).rejects.toThrow(
       /the MCP relay did not start \(exit code 125: cannot join the rootless netns\)/,
     );
-    // Nothing was started.
-    expect(p.calls.some((c) => c.includes('run'))).toBe(false);
+    // Fails closed: the container ran unpublished and is removed again.
+    const run = p.calls.find((c) => c.includes('run'))!;
+    expect(run).not.toContain('--publish');
+    expect(p.calls.at(-1)).toEqual(expect.arrayContaining(['rm', '--force']));
+    expect(p.running.size).toBe(0);
+  });
+
+  it.runIf(process.platform === 'linux')('defaults to the relay on Linux and never publishes', async () => {
+    const failing = ((_cmd: string, args: readonly string[], opts: SpawnOptions) =>
+      spawn(args[2]!, ['-e', 'process.exit(125)'], opts)) as unknown as typeof spawn;
+    const p = fakePodman(() => '127.0.0.1');
+    const runner = createPodmanRunner({ exec: p.exec, spawn: failing, relayDir });
+    expect(runner.mcpAccessState()).toEqual({ mode: 'relay', relayError: null });
+    await expect(runner.startForeground(spec(8080))).rejects.toThrow(/the MCP relay did not start/);
+    expect(p.calls.flat()).not.toContain('--publish');
+    expect(p.calls.some((c) => c.includes('port'))).toBe(false);
   });
 
   it.runIf(process.platform === 'linux')(
-    'auto: falls back to a loopback-published port when the relay fails',
+    'auto: falls back to a loopback-published port when the relay fails, and retries it later',
     async () => {
-      const failing = ((_cmd: string, args: readonly string[], opts: SpawnOptions) =>
-        spawn(args[2]!, ['-e', 'process.exit(125)'], opts)) as unknown as typeof spawn;
+      let fail = true;
+      const s = relaySpawn();
+      const spawnFn = ((cmd: string, args: readonly string[], opts: SpawnOptions) =>
+        fail
+          ? spawn(args[2]!, ['-e', 'process.exit(125)'], opts)
+          : s.fn(cmd, args as string[], opts)) as unknown as typeof spawn;
+      const mcp = await startMockMcp([], { token: TOKEN });
+      cleanups.push(() => mcp.close());
       const p = fakePodman(() => '127.0.0.1');
       const exec: Exec = async (cmd, args, o) =>
         args.includes('port') ? { code: 0, stdout: '127.0.0.1:40123\n', stderr: '' } : p.exec(cmd, args, o);
-      const runner = createPodmanRunner({ exec, spawn: failing, relayDir, waitReady: async () => undefined });
+      const runner = createPodmanRunner({
+        exec,
+        spawn: spawnFn,
+        mcpAccess: 'auto',
+        relayDir,
+        waitReady: async () => undefined,
+      });
       const h = await runner.startForeground(spec(8080));
       expect(h.url).toBe('http://127.0.0.1:40123/mcp');
       const run = p.calls.find((c) => c.includes('run'))!;
       expect(run[run.indexOf('--publish') + 1]).toBe('127.0.0.1::8080');
+      expect(runner.mcpAccessState()).toEqual({ mode: 'auto', relayError: expect.stringMatching(/did not start/) });
       await h.stop();
+
+      // Within the retry delay: published again without another attempt.
+      fail = false;
+      const h2 = await runner.startForeground(spec(8080));
+      expect(h2.url).toBe('http://127.0.0.1:40123/mcp');
+      expect(s.argv).toHaveLength(0);
+      await h2.stop();
+
+      // Not sticky: once the delay is over (none here) the relay is tried again, and used.
+      const retrying = createPodmanRunner({
+        exec,
+        spawn: spawnFn,
+        mcpAccess: 'auto',
+        relayDir,
+        relayRetryMs: 0,
+        waitReady: async () => undefined,
+      });
+      fail = true;
+      const h3 = await retrying.startForeground(spec(8080));
+      expect(h3.url).toBe('http://127.0.0.1:40123/mcp');
+      await h3.stop();
+      fail = false;
+      const h4 = await retrying.startForeground(spec(Number(new URL(mcp.url).port)));
+      cleanups.push(() => h4.stop());
+      expect(s.argv).toHaveLength(1);
+      expect(new URL(h4.url).port).not.toBe('40123');
+      expect(retrying.mcpAccessState()).toEqual({ mode: 'auto', relayError: null });
+      expect((await post(h4.url, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, TOKEN)).status).toBe(200);
     },
   );
 

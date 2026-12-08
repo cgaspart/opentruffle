@@ -199,6 +199,78 @@ control_stub() {
   run ! grep -q 'opentruffle-core.service' <(grep -v is-active "$STUB_LOG")
 }
 
+# A core whose switch outlasts the POST /profile timeout: that request times
+# out (curl exit 28), GET /status answers CONTROL_STATUS, and the follow-up
+# POST /profile probes answer 409 profile_switch_running CONTROL_RUNNING times
+# before 200.
+slow_control_stub() {
+  ot_stub curl
+  export CONTROL_STATUS=$1 CONTROL_RUNNING=${2:-0} CONTROL_PROBES="$BATS_TEST_TMPDIR/probes"
+  STUB_BODY_curl='case "$*" in
+    *"--max-time 1800 -X POST"*"/profile"*) exit 28 ;;
+    *" POST "*"/profile"*)
+      n=$(cat "$CONTROL_PROBES" 2>/dev/null || echo 0)
+      echo $((n + 1)) >"$CONTROL_PROBES"
+      if ((n < CONTROL_RUNNING)); then
+        printf "%s\n409" "{\"error\":{\"code\":\"profile_switch_running\",\"message\":\"a profile switch is already running\"}}"
+      else
+        printf "{\"profile\":\"lean\"}\n200"
+      fi ;;
+    *" GET "*"/status"*) printf "%s\n200" "$CONTROL_STATUS" ;;
+    *) printf "{}\n200" ;;
+  esac'
+  export STUB_BODY_curl
+  export OT_CONTROL_POLL_INTERVAL=0
+}
+
+@test "profile: a switch that outlasts the request is watched until core finishes it" {
+  [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
+  profile_fixture
+  slow_control_stub '{"version":"1","profile":"lean","profile_error":null,"airgap":false}' 2
+  run "$DEPLOY_DIR/install.sh" --no-dream profile lean
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"core is still switching to the lean profile"* ]]
+  # Probed with short requests until core no longer reports the switch running.
+  [ "$(cat "$BATS_TEST_TMPDIR/probes")" = 3 ]
+  grep -q -- "--max-time 30 -X GET .*http://localhost/status" "$STUB_LOG"
+  grep -qx 'profile = "lean"' "$OT_CONFIG_FILE"
+  [ "$(cat "$OT_DATA/engines/profile")" = lean ]
+  run ! grep -q 'start --no-block ot-llm-rerank.service' "$STUB_LOG"
+}
+
+@test "profile: a switch that outlasts the request and then fails leaves the old profile" {
+  [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
+  profile_fixture
+  slow_control_stub '{"version":"1","profile":"standard","profile_error":"ot-llm-core did not become healthy","airgap":false}'
+  run "$DEPLOY_DIR/install.sh" --no-dream profile lean
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"core could not switch to the lean profile: ot-llm-core did not become healthy"* ]]
+  [[ "$output" == *"profile unchanged (standard)"* ]]
+  # No probe: the failure is in the status.
+  [ ! -e "$BATS_TEST_TMPDIR/probes" ]
+  grep -qx 'profile = "standard"' "$OT_CONFIG_FILE"
+  [ "$(cat "$OT_DATA/engines/profile")" = standard ]
+  [ "$(line_of 'stop ot-llm-rerank.service')" -lt "$(line_of 'start --no-block ot-llm-rerank.service')" ]
+}
+
+@test "profile: a switch core is still running is left to core: nothing else changes" {
+  [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
+  profile_fixture
+  export OT_CONTROL_PROFILE_WAIT=0
+  slow_control_stub '{"version":"1","profile":"lean","profile_error":null,"airgap":false}' 99
+  run "$DEPLOY_DIR/install.sh" --no-dream profile lean
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"core has not finished switching to the lean profile; nothing else was changed"* ]]
+  [[ "$output" != *"profile unchanged"* ]]
+  # Neither the toml nor the record claims a profile, and the reranker (off
+  # for lean) is not started next to the loading engine.
+  grep -qx 'profile = "standard"' "$OT_CONFIG_FILE"
+  [ "$(cat "$OT_DATA/engines/profile")" = standard ]
+  grep -qx "systemctl --user -M $OT_USER@ stop ot-llm-rerank.service" "$STUB_LOG"
+  run ! grep -q 'start --no-block ot-llm-rerank.service' "$STUB_LOG"
+  run ! grep -q 'opentruffle-core.service' <(grep -v is-active "$STUB_LOG")
+}
+
 @test "profile: a running core without a control socket (or --force) is stopped for the switch" {
   [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
   profile_fixture

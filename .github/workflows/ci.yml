@@ -2,8 +2,11 @@ name: ci
 
 # Spec §7.4: unit and integration tests on macOS and Linux, the cross-view E2E
 # journeys (Playwright: desktop Chromium on Linux, WebKit with the iPhone 15
-# profile on both), and the Dream trainer's CPU tests. The deploy checks and
-# the container images run in images.yml.
+# profile on both), and on Linux the container tier (`pnpm test:containers`:
+# the PodmanRunner and its MCP relay under rootless Podman, the sandbox and
+# browser images, the app template, GreenMail and Radicale) and the Dream
+# trainer's CPU tests. The deploy checks and the release images run in
+# images.yml.
 
 on:
   push:
@@ -93,6 +96,35 @@ jobs:
             playwright-report/
             test-results/
           retention-days: 7
+
+  containers:
+    name: containers (rootless podman)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Container engines
+        run: |
+          # Rootless Podman as on the box (the PodmanRunner, its relay in the
+          # rootless network namespace, the sandbox and browser images, the app
+          # template); GreenMail and Radicale run under Docker.
+          command -v podman >/dev/null || { sudo apt-get update && sudo apt-get install -y podman; }
+          # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor,
+          # which rootless containers (and Chromium's sandbox inside them) need.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          podman version
+          podman info --format 'rootless={{.Host.Security.Rootless}} network={{.Host.NetworkBackend}}'
+          docker version --format 'docker {{.Server.Version}}'
+      - name: Build
+        run: pnpm build
+      - name: Container tier
+        run: pnpm test:containers
 
   trainer:
     name: dream-trainer (CPU)

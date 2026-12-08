@@ -155,7 +155,13 @@ images and models while everything keeps running. Then:
   same rollback, and core keeps running. The installer then starts or stops
   the reranker for the new profile and records the profile in
   `opentruffle.toml`. If the switch fails, core has rolled back, the command
-  exits 1 with core's reason, and nothing else changes.
+  exits 1 with core's reason, and nothing else changes. When core has not
+  answered after 30 minutes (`OT_CONTROL_PROFILE_TIMEOUT`), the installer
+  watches `GET /status` for up to another 30 minutes
+  (`OT_CONTROL_PROFILE_WAIT`) and then goes on as above; if the switch is
+  still running then, it exits 1 without touching the reranker,
+  `opentruffle.toml` or the profile record, and leaves the switch to core
+  (`ot status` shows how it ended).
 - **Core stopped:** the installer records the profile, rewrites the engine
   launch environment, stops the engines the new profile does not use (and
   waits for them, so two chat engines never share memory) and starts the new
@@ -467,10 +473,11 @@ The test tiers of the workspace (spec §7.1) are root scripts:
 | `pnpm test` | macOS, Linux | Every package's unit tests (vitest), the integration suites included |
 | `pnpm test:int` | macOS, Linux | Only the integration suites: server, apps and proactive composed with `mock-llm` |
 | `pnpm test:e2e` | macOS, Linux | Builds, starts the devworld stack and runs the Playwright journeys (needs `pnpm exec playwright install chromium webkit`) |
-| `pnpm test:containers` | Linux with Podman or Docker | The container tier: sandbox and browser images, the app template, GreenMail and Radicale |
+| `pnpm test:containers` | Linux with rootless Podman and Docker | The container tier: the PodmanRunner with a real app image (its MCP port unpublished, reached through the relay, also after every app stopped), sandbox and browser images, the app template, GreenMail and Radicale |
 | `pnpm test:real` | Any machine with a model server | The engine contract suite against a real OpenAI-compatible server: `OT_ENGINE=llamacpp OT_ENGINE_URL=http://127.0.0.1:8080 pnpm test:real` (add `OT_EMBED_URL` for embeddings) |
-| `pnpm test:hw` | The installed Strix Halo box | `deploy/test/hw.sh`: the contract suite against the running engines, `ot doctor` (benchmark, memory, tool-call canary) into a scratch directory, and with `OT_HW_DREAM=1` the Dream smoke test, which restarts the engines |
+| `pnpm test:hw` | The installed Strix Halo box | `deploy/test/hw.sh`: the contract suite against the running engines; `ot doctor` (benchmark, memory, tool-call canary) into a scratch directory; the new prefill and decode rates against the installer's baseline (`engines/benchmark.json`, fails more than `OT_HW_PERF_TOLERANCE`, default 10, percent slower); the LoRA hot-swap of every adapter llama-server loaded (`POST /lora-adapters`, each read back and served, scales restored); and the Dream smoke test, which loads an adapter into llama-server and restarts the engines (`OT_HW_DREAM=0` skips it) |
 
 `.github/workflows/ci.yml` runs lint, typecheck, build and `pnpm test` on
 macOS and Linux, the E2E journeys (Chromium and WebKit on Linux, WebKit on
-macOS) and the Dream trainer's CPU tests (`uv run pytest`).
+macOS), the container tier (`pnpm test:containers`) under rootless Podman on
+Linux and the Dream trainer's CPU tests (`uv run pytest`).

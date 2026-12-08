@@ -432,6 +432,13 @@ ot_cmd_profile() {
       ot_ok "profile $profile active"
       return 0
     fi
+    if [[ $rc == "$OT_CONTROL_TIMED_OUT" ]]; then
+      # Core may still finish the switch: leave the reranker, the toml and the
+      # profile record alone (core records the profile itself when it succeeds),
+      # so neither a reranker next to the new chat engine nor a record that
+      # names the wrong profile can result.
+      ot_die "core has not finished switching to the $profile profile; nothing else was changed. Check it with 'ot status' (or Settings → Models) and run 'install.sh profile $profile' again once the switch has ended"
+    fi
     if [[ $rc != "$OT_CONTROL_UNREACHABLE" ]]; then
       # Core rolled back to the previous profile's engines; the reranker follows it.
       ot_rerank_follow "$previous"
