@@ -1,0 +1,170 @@
+{
+  "token": "discord-bot-token",
+  "now": "2026-12-08T12:00:00Z",
+  "me": { "id": "1466583692083200001", "username": "truffle", "global_name": "Truffle", "bot": true },
+  "users": [
+    { "id": "1466583692083200002", "username": "ana.s", "global_name": "Ana" },
+    { "id": "1466583692083200003", "username": "benb", "global_name": null }
+  ],
+  "guilds": [{ "id": "1454000780083200001", "name": "Makers" }, { "id": "1454000780083200002", "name": "Book club" }],
+  "channels": {
+    "1454000780083200001": [
+      {
+        "id": "1479166604083200001",
+        "type": 0,
+        "name": "general",
+        "guild_id": "1454000780083200001",
+        "last_message_id": "1579817317171200001",
+        "topic": "Anything goes"
+      },
+      {
+        "id": "1479166604083200002",
+        "type": 5,
+        "name": "announcements",
+        "guild_id": "1454000780083200001",
+        "last_message_id": "1579784601600000001"
+      },
+      {
+        "id": "1479166604083200003",
+        "type": 0,
+        "name": "mods",
+        "guild_id": "1454000780083200001",
+        "last_message_id": "1579824866918400001"
+      },
+      {
+        "id": "1479166604083200004",
+        "type": 2,
+        "name": "Lounge",
+        "guild_id": "1454000780083200001",
+        "last_message_id": null
+      },
+      { "id": "1479166604083200005", "type": 4, "name": "TEXT CHANNELS", "guild_id": "1454000780083200001" }
+    ],
+    "1454000780083200002": [
+      {
+        "id": "1479166604083200006",
+        "type": 0,
+        "name": "general",
+        "guild_id": "1454000780083200002",
+        "last_message_id": "1579804734259200001"
+      }
+    ]
+  },
+  "threads": {
+    "1454000780083200001": [
+      {
+        "id": "1579326583603200001",
+        "type": 11,
+        "name": "launch-thread",
+        "guild_id": "1454000780083200001",
+        "parent_id": "1479166604083200001",
+        "last_message_id": "1579822350336000001"
+      }
+    ]
+  },
+  "forbidden": ["1479166604083200003"],
+  "dms": [
+    {
+      "id": "1579578241843200009",
+      "type": 1,
+      "recipients": [{ "id": "1466583692083200002", "username": "ana.s", "global_name": "Ana" }],
+      "last_message_id": "1579827383500800001"
+    }
+  ],
+  "messages": {
+    "1479166604083200001": [
+      {
+        "id": "1579376915251200001",
+        "type": 0,
+        "content": "old news",
+        "author": { "id": "1466583692083200003", "username": "benb" },
+        "timestamp": "2026-12-07T06:00:00.000000+00:00",
+        "mentions": []
+      },
+      {
+        "id": "1579799701094400001",
+        "type": 0,
+        "content": "<@1466583692083200001> can you summarize <#1479166604083200002>?",
+        "author": { "id": "1466583692083200002", "username": "ana.s", "global_name": "Ana" },
+        "timestamp": "2026-12-08T10:00:00.000000+00:00",
+        "mentions": [{ "id": "1466583692083200001", "username": "truffle", "global_name": "Truffle", "bot": true }]
+      },
+      {
+        "id": "1579807250841600001",
+        "type": 0,
+        "content": "I'll remind you tomorrow.",
+        "author": { "id": "1466583692083200001", "username": "truffle", "bot": true },
+        "timestamp": "2026-12-08T10:30:00.000000+00:00",
+        "mentions": []
+      },
+      {
+        "id": "1579814800588800001",
+        "type": 19,
+        "content": "thanks! <:party:123456789012345678>",
+        "author": { "id": "1466583692083200003", "username": "benb" },
+        "timestamp": "2026-12-08T11:00:00.000000+00:00",
+        "mentions": [],
+        "message_reference": { "message_id": "1579807250841600001" },
+        "referenced_message": {
+          "id": "1579807250841600001",
+          "channel_id": "1479166604083200001",
+          "type": 0,
+          "content": "I'll remind you tomorrow.",
+          "author": { "id": "1466583692083200001", "username": "truffle", "bot": true },
+          "timestamp": "2026-12-08T10:30:00.000000+00:00",
+          "mentions": []
+        }
+      },
+      {
+        "id": "1579817317171200001",
+        "type": 7,
+        "content": "",
+        "author": { "id": "1466583692083200003", "username": "benb" },
+        "timestamp": "2026-12-08T11:10:00.000000+00:00",
+        "mentions": []
+      }
+    ],
+    "1479166604083200002": [
+      {
+        "id": "1579784601600000001",
+        "type": 0,
+        "content": "@everyone launch at <t:1796745600:R>",
+        "author": { "id": "1466583692083200002", "username": "ana.s", "global_name": "Ana" },
+        "timestamp": "2026-12-08T09:00:00.000000+00:00",
+        "mentions": [],
+        "mention_everyone": true,
+        "attachments": [{ "filename": "plan.pdf" }]
+      }
+    ],
+    "1579326583603200001": [
+      {
+        "id": "1579822350336000001",
+        "type": 0,
+        "content": "thread reply",
+        "author": { "id": "1466583692083200003", "username": "benb" },
+        "timestamp": "2026-12-08T11:30:00.000000+00:00",
+        "mentions": []
+      }
+    ],
+    "1479166604083200006": [
+      {
+        "id": "1579804734259200001",
+        "type": 0,
+        "content": "Next book?",
+        "author": { "id": "1466583692083200002", "username": "ana.s", "global_name": "Ana" },
+        "timestamp": "2026-12-08T10:20:00.000000+00:00",
+        "mentions": []
+      }
+    ],
+    "1579578241843200009": [
+      {
+        "id": "1579827383500800001",
+        "type": 0,
+        "content": "see you at 6",
+        "author": { "id": "1466583692083200002", "username": "ana.s", "global_name": "Ana" },
+        "timestamp": "2026-12-08T11:50:00.000000+00:00",
+        "mentions": []
+      }
+    ]
+  }
+}

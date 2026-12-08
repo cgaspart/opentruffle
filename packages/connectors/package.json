@@ -22,5 +22,17 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@opentruffle/apps": "workspace:*",
+    "@opentruffle/db": "workspace:*",
+    "@opentruffle/kernel": "workspace:*",
+    "undici": "7.29.1"
+  },
+  "dependencies": {
+    "@opentruffle/shared": "workspace:*",
+    "discord.js": "14.28.1",
+    "grammy": "1.48.0",
+    "zod": "4.6.7"
   }
 }

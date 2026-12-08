@@ -1,0 +1,126 @@
+{
+  "token": "xoxp-test-token",
+  "auth": {
+    "ok": true,
+    "url": "https://acme.slack.com/",
+    "team": "Acme",
+    "user": "jo",
+    "team_id": "T0ACME",
+    "user_id": "U0ME"
+  },
+  "conversations": [
+    { "id": "D0MAYA1", "is_im": true, "user": "U0MAYA" },
+    { "id": "G0MPIM1", "is_mpim": true, "is_private": true, "name": "mpdm-jo--maya--sam-1" },
+    {
+      "id": "C0DESIGN",
+      "is_channel": true,
+      "name": "design",
+      "is_member": true,
+      "topic": { "value": "Design crit, Thursdays" },
+      "num_members": 12
+    },
+    { "id": "C0RANDOM", "is_channel": true, "name": "random", "is_member": true, "num_members": 40 }
+  ],
+  "users": [
+    {
+      "id": "U0ME",
+      "name": "jo",
+      "tz": "America/Los_Angeles",
+      "profile": { "display_name": "Jo", "real_name": "Jo Park", "email": "jo@acme.test" }
+    },
+    {
+      "id": "U0MAYA",
+      "name": "maya",
+      "tz": "America/New_York",
+      "profile": { "display_name": "Maya", "real_name": "Maya Chen", "email": "maya@acme.test", "title": "Designer" }
+    },
+    {
+      "id": "U0SAM",
+      "name": "sam",
+      "profile": { "display_name": "", "real_name": "Sam Ortiz", "email": "sam@acme.test" }
+    },
+    {
+      "id": "U0LEE",
+      "name": "lee",
+      "profile": { "display_name": "Lee", "real_name": "Lee Wong", "email": "lee@acme.test" }
+    }
+  ],
+  "history": {
+    "D0MAYA1": [
+      {
+        "type": "message",
+        "user": "U0MAYA",
+        "text": "Can you review the <https://figma.com/file/abc|launch deck> before 3pm?",
+        "ts": "1796725000.000100"
+      }
+    ],
+    "G0MPIM1": [{ "type": "message", "user": "U0SAM", "text": "Lunch at noon?", "ts": "1796726000.000200" }],
+    "C0DESIGN": [
+      {
+        "type": "message",
+        "subtype": "channel_join",
+        "user": "U0SAM",
+        "text": "<@U0SAM> has joined the channel",
+        "ts": "1796700000.000100"
+      },
+      {
+        "type": "message",
+        "user": "U0MAYA",
+        "text": "New mocks are up, <@U0ME> please look &amp; comment",
+        "ts": "1796710000.000100",
+        "thread_ts": "1796710000.000100",
+        "reply_count": 2,
+        "latest_reply": "1796712000.000300",
+        "reply_users": ["U0SAM", "U0ME"]
+      },
+      { "type": "message", "user": "U0ME", "text": "Shipping the new icons today", "ts": "1796711000.000100" }
+    ],
+    "C0RANDOM": [
+      {
+        "type": "message",
+        "subtype": "bot_message",
+        "bot_id": "B0STANDUP",
+        "bot_profile": { "name": "Standup Bot" },
+        "text": "Standup in 5 <!here>",
+        "ts": "1796727000.000100"
+      },
+      {
+        "type": "message",
+        "user": "U0SAM",
+        "text": "an old message outside the backfill window",
+        "ts": "1796000000.000100"
+      }
+    ]
+  },
+  "replies": {
+    "C0DESIGN:1796710000.000100": [
+      {
+        "type": "message",
+        "user": "U0SAM",
+        "text": "Love the color update",
+        "ts": "1796711500.000200",
+        "thread_ts": "1796710000.000100"
+      },
+      {
+        "type": "message",
+        "user": "U0ME",
+        "text": "Thanks! will tweak",
+        "ts": "1796712000.000300",
+        "thread_ts": "1796710000.000100"
+      }
+    ]
+  },
+  "search": {
+    "total": 1,
+    "matches": [
+      {
+        "type": "message",
+        "user": "U0MAYA",
+        "text": "Budget for Q1 is approved",
+        "ts": "1796600000.000100",
+        "channel": { "id": "C0DESIGN", "name": "design" },
+        "permalink": "https://acme.slack.com/archives/C0DESIGN/p1796600000000100"
+      }
+    ]
+  }
+}
