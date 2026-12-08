@@ -42,6 +42,17 @@ import {
   stepsFor,
 } from './manifest.js';
 import { OAuthError, validateExternalUrl } from './oauth.js';
+import {
+  type AppUpdateInfo,
+  type AppUpdateRequest,
+  type AppUpdateResult,
+  applyUpdate,
+  defaultUpdateSource,
+  manifestChanges,
+  notUpdatable,
+  type UpdateTarget,
+  updateBlockers,
+} from './redeploy.js';
 import { installSkills, removeSkills } from './skills.js';
 import {
   completeOAuth,
@@ -68,6 +79,8 @@ export class InstallError extends Error {
   constructor(
     message: string,
     readonly code: 'not_found' | 'conflict' | 'invalid' | 'unavailable' = 'invalid',
+    /** Machine-readable detail for the HTTP error envelope (e.g. a redeploy's blockers). */
+    readonly details?: unknown,
   ) {
     super(message);
   }
@@ -86,6 +99,14 @@ export interface Installer {
   settled(id: string): Promise<InstallSession | undefined>;
   /** Wait for every in-flight session (shutdown). */
   idle(): Promise<void>;
+  /**
+   * Redeploy an installed app from a new source in place (`ot apps deploy --update`): its
+   * connections, sign-ins, permissions and data stay. Throws InstallError `conflict` with
+   * `details.blockers` when the new version needs a reinstall.
+   */
+  update(req: AppUpdateRequest): Promise<AppUpdateResult>;
+  /** Whether an app can be redeployed in place, and the source a redeploy uses by default. */
+  updateInfo(appId: string): AppUpdateInfo | undefined;
 }
 
 interface SessionRow {
@@ -386,12 +407,17 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
   const processAllowed = (origin: 'local' | 'git' | 'upload') =>
     rt.deps.config.dev || (origin === 'local' && !rt.runners.podman);
 
-  /** Local/git checkout: build or pull with Podman when possible, else run as processes. */
+  /**
+   * Local/git checkout: build or pull with Podman when possible, else run as processes.
+   * `rebuild`: a redeploy, whose image gets a tag of its own (`<version>-<random>`) so the
+   * installed image keeps its tag (and its code) until the new one is in place.
+   */
   const fromDirectory = async (
     dir: string,
     sourceRef: string,
     origin: 'local' | 'git' | 'upload',
     loaded: LoadedManifest,
+    o: { rebuild?: boolean } = {},
   ): Promise<Omit<Resolved, 'steps'>> => {
     const m = loaded.manifest;
     if (rt.runners.podman && m.build) {
@@ -402,7 +428,8 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         throw new InstallError('build.containerfile and build.context must be paths inside the app directory');
       }
       const idHash = createHash('sha256').update(m.bundle_id).digest('hex').slice(0, 8);
-      const tag = `localhost/ot-app-${slugify(m.bundle_id)}-${idHash}:${slugify(m.version, 'latest')}`;
+      const version = slugify(m.version, 'latest');
+      const tag = `localhost/ot-app-${slugify(m.bundle_id)}-${idHash}:${o.rebuild ? `${version}-${randomBytes(4).toString('hex')}` : version}`;
       const offline = rt.deps.settings.get('airgap');
       const info = await rt.runners.podman.build({ tag, containerfile, context, offline });
       return {
@@ -434,6 +461,36 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       throw new InstallError('running this app without Podman needs foreground.command in opentruffle.app.yaml');
     }
     return { ...loaded, source: 'local', runner: 'process', sourceRef, sourceDir: dir, updateStrategy: 'none' };
+  };
+
+  /** A staging folder under `<apps>/.checkout/` (removed by removeStaging unless moved into place). */
+  const stagingDir = () => {
+    mkdirSync(join(rt.appsDir, '.checkout'), { recursive: true, mode: 0o700 });
+    return join(rt.appsDir, '.checkout', randomBytes(6).toString('hex'));
+  };
+
+  /** Shallow-clone `git+url#ref` into a fresh staging folder; the caller owns (and removes) it. */
+  const gitCheckout = async (source: string): Promise<string> => {
+    if (rt.deps.settings.get('airgap')) {
+      throw new InstallError('installing apps from git is disabled in air-gap mode', 'unavailable');
+    }
+    const [url, ref] = source.replace(/^git\+/, '').split('#') as [string, string | undefined];
+    if (!processAllowed('git') && !rt.runners.podman) {
+      throw new InstallError('apps installed from git run in a container, but Podman is not available', 'unavailable');
+    }
+    const tmp = stagingDir();
+    try {
+      const res = await rt.exec('git', ['clone', '--depth', '1', ...(ref ? ['--branch', ref] : []), '--', url, tmp], {
+        timeoutMs: 10 * 60_000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      });
+      if (res.code !== 0)
+        throw new InstallError(`git clone failed: ${res.stderr.trim().split('\n').at(-1) ?? res.code}`, 'unavailable');
+      return tmp;
+    } catch (err) {
+      rmSync(tmp, { recursive: true, force: true });
+      throw err;
+    }
   };
 
   /** The source names an app that is already installed: add a connection, touch nothing else. */
@@ -506,31 +563,11 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         }
       }
     } else if (kind === 'git') {
-      if (rt.deps.settings.get('airgap')) {
-        throw new InstallError('installing apps from git is disabled in air-gap mode', 'unavailable');
-      }
-      const [url, ref] = source.replace(/^git\+/, '').split('#') as [string, string | undefined];
-      if (!processAllowed('git') && !rt.runners.podman) {
-        throw new InstallError(
-          'apps installed from git run in a container, but Podman is not available',
-          'unavailable',
-        );
-      }
       // The checkout stays in a staging directory until the install finishes; it replaces
       // nothing that is already installed (finalize moves it into place for new apps only).
-      const tmp = join(rt.appsDir, '.checkout', randomBytes(6).toString('hex'));
-      mkdirSync(join(rt.appsDir, '.checkout'), { recursive: true, mode: 0o700 });
+      const tmp = await gitCheckout(source);
       let keep = false;
       try {
-        const res = await rt.exec('git', ['clone', '--depth', '1', ...(ref ? ['--branch', ref] : []), '--', url, tmp], {
-          timeoutMs: 10 * 60_000,
-          env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-        });
-        if (res.code !== 0)
-          throw new InstallError(
-            `git clone failed: ${res.stderr.trim().split('\n').at(-1) ?? res.code}`,
-            'unavailable',
-          );
         const loaded = readManifestDir(tmp);
         if (rt.repo.app(loaded.manifest.bundle_id)) r = installedResolved(loaded, source);
         else {
@@ -887,7 +924,195 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     };
   };
 
+  // --- redeploy in place (`ot apps deploy --update`) ---------------------------------------
+
+  const updating = new Set<string>();
+  const detect = (s: string) => detectSourceKind(s, new Set(rt.builtins.keys()));
+
+  interface UpdatePlan {
+    loaded: LoadedManifest;
+    sourceRef: string;
+    /** Build or pull the new version (the slow part; never runs on a dry run). */
+    build(): Promise<UpdateTarget>;
+    /** Remove a staged checkout that was not moved into place. */
+    cleanup(): void;
+  }
+
+  /**
+   * Read the new version's manifest without building anything. Git sources and uploads are
+   * checked out into a staging folder first, like an install; `cleanup` removes it unless
+   * applyUpdate moved it to `<apps>/<id>/src`.
+   */
+  const loadUpdate = async (source: string, kind: ReturnType<typeof detect>): Promise<UpdatePlan> => {
+    const none = () => undefined;
+    if (kind === 'builtin') throw new InstallError(`${source} is built in; it updates with opentruffle itself`);
+    if (kind === 'remote_mcp') {
+      throw new InstallError('a remote MCP server has no code on the box to redeploy');
+    }
+    if (kind === 'local') {
+      const path = source.startsWith('file://')
+        ? new URL(source).pathname
+        : source.replace(/^~(?=\/)/, process.env.HOME ?? '~');
+      const dir = isAbsolute(path) ? path : resolve(path);
+      if (!existsSync(dir) || !statSync(dir).isDirectory())
+        throw new InstallError(`${dir} is not a directory`, 'not_found');
+      const loaded = readManifestDir(dir);
+      return {
+        loaded,
+        sourceRef: dir,
+        build: () => fromDirectory(dir, dir, 'local', loaded, { rebuild: true }),
+        cleanup: none,
+      };
+    }
+    if (kind === 'upload' || kind === 'git') {
+      let tmp: string;
+      if (kind === 'upload') {
+        const dir = uploadedBundleDir(rt.appsDir, source);
+        if (!dir)
+          throw new InstallError(`no uploaded bundle ${source} (upload it with POST /apps/bundles)`, 'not_found');
+        if (!processAllowed('upload') && !rt.runners.podman) {
+          throw new InstallError('uploaded apps run in a container, but Podman is not available', 'unavailable');
+        }
+        tmp = stagingDir();
+        cpSync(dir, tmp, { recursive: true, verbatimSymlinks: true });
+      } else tmp = await gitCheckout(source);
+      const cleanup = () => rmSync(tmp, { recursive: true, force: true });
+      try {
+        const loaded = readManifestDir(tmp);
+        return {
+          loaded,
+          sourceRef: source,
+          cleanup,
+          build: async () => ({
+            ...(await fromDirectory(tmp, source, kind, loaded, { rebuild: true })),
+            staging: tmp,
+          }),
+        };
+      } catch (err) {
+        cleanup();
+        throw err;
+      }
+    }
+    if (kind === 'oci') {
+      const pulled = await fromImage(source, source, undefined, 'oci');
+      return { loaded: pulled, sourceRef: source, build: async () => pulled, cleanup: none };
+    }
+    // catalog
+    if (rt.deps.settings.get('airgap')) {
+      throw new InstallError('the app catalog is disabled in air-gap mode', 'unavailable');
+    }
+    const entry = await catalog.find(source);
+    if (!entry) throw new InstallError(`no app "${source}" in the catalog`, 'not_found');
+    if (entry.builtin) throw new InstallError(`${entry.bundle_id} is built in; it updates with opentruffle itself`);
+    const loaded = await catalog.manifest(entry);
+    const image = loaded.manifest.image;
+    if (!image) throw new InstallError(`${entry.bundle_id} in the catalog has no container image to redeploy`);
+    return {
+      loaded,
+      sourceRef: entry.bundle_id,
+      build: () => fromImage(image, entry.bundle_id, loaded, 'catalog'),
+      cleanup: none,
+    };
+  };
+
   return {
+    async update(req) {
+      const target = req.app_id ? rt.repo.app(req.app_id) : undefined;
+      if (req.app_id && !target) throw new InstallError(`app ${req.app_id} is not installed`, 'not_found');
+      if (target) {
+        const why = notUpdatable(target);
+        if (why) throw new InstallError(why);
+      }
+      let source = req.source?.trim();
+      let kind = req.kind;
+      if (!source) {
+        if (!target) throw new InstallError('give the source of the new version, or the app to redeploy');
+        const d = defaultUpdateSource(target, rt.repo.runtime(target.id), detect);
+        if (!d.source) throw new InstallError(`give the source of the new version: ${d.reason}`);
+        source = d.source;
+        kind = d.kind ?? undefined;
+      }
+      const plan = await loadUpdate(source, kind ?? detect(source));
+      let locked: string | null = null;
+      try {
+        const next = plan.loaded.manifest;
+        const appId = next.bundle_id;
+        if (target && target.id !== appId) {
+          throw new InstallError(`${source} is the app ${appId}, not ${target.id}`);
+        }
+        const app = rt.repo.app(appId);
+        if (!app) {
+          throw new InstallError(
+            `${next.name} (${appId}) is not installed; deploy it without --update first`,
+            'not_found',
+          );
+        }
+        const why = notUpdatable(app);
+        if (why) throw new InstallError(why);
+        if (updating.has(appId)) throw new InstallError(`${app.name} is already being redeployed`, 'conflict');
+        updating.add(appId);
+        locked = appId;
+        const conns = rt.repo.connections(appId);
+        const connections = conns.length;
+        const answers = conns.map((c) => rt.repo.state(c.id)?.config ?? {});
+        const blockers = updateBlockers(app.manifest, next, connections, answers);
+        const base = {
+          app_id: appId,
+          from_version: app.version,
+          source: plan.sourceRef,
+          blockers,
+          connections,
+        };
+        if (req.dry_run) {
+          return {
+            ...base,
+            to_version: next.version,
+            changes: manifestChanges(app.manifest, next),
+            dry_run: true,
+            applied: false,
+          };
+        }
+        if (blockers.length) {
+          throw new InstallError(
+            `${app.name} cannot be updated in place: ${blockers.join('; ')}. Uninstall it and install the new version instead (ot apps deploy --replace).`,
+            'conflict',
+            { blockers, changes: manifestChanges(app.manifest, next) },
+          );
+        }
+        const built = await plan.build();
+        const changes = manifestChanges(app.manifest, built.manifest);
+        const res = await applyUpdate(rt, appId, built);
+        return {
+          ...base,
+          to_version: built.manifest.version,
+          changes,
+          dry_run: false,
+          applied: true,
+          tools: res.tools,
+          app: res.app,
+        };
+      } finally {
+        if (locked) updating.delete(locked);
+        plan.cleanup();
+      }
+    },
+
+    updateInfo(appId) {
+      const app = rt.repo.app(appId);
+      if (!app) return undefined;
+      const runtime = rt.repo.runtime(appId);
+      const why = notUpdatable(app);
+      const d = defaultUpdateSource(app, runtime, detect);
+      return {
+        app_id: appId,
+        updatable: why === null,
+        reason: why ?? d.reason,
+        source: d.source,
+        kind: d.kind,
+        runner: runtime?.runner ?? null,
+      };
+    },
+
     async start(req) {
       if (req.app_id) return this.addConnection(req.app_id, req.label);
       const id = create('install', '', newId(), {});

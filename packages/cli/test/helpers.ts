@@ -101,10 +101,14 @@ export async function startFakeCore(o: FakeCoreOptions = {}): Promise<FakeCore> 
     try {
       if (!url.pathname.startsWith(`${API_PREFIX}/`)) {
         if (o.extra && (await o.extra(req, res, rawBody))) return;
-        return apiError(res, 404, 'not_found', `no route ${req.method} ${url.pathname}`);
+        return apiError(res, 404, 'not_found', `no route for ${req.method} ${url.pathname}`);
       }
       const hit = compiled.find((c) => c.method === req.method && c.re.test(url.pathname));
-      if (!hit) return apiError(res, 404, 'not_found', `no route ${req.method} ${url.pathname}`);
+      if (!hit) {
+        // Package routes outside the shared table (e.g. POST /api/apps/update) go to `extra`.
+        if (o.extra && (await o.extra(req, res, rawBody))) return;
+        return apiError(res, 404, 'not_found', `no route for ${req.method} ${url.pathname}`);
+      }
       const route = routes[hit.key] as (typeof routes)[RouteKey] & {
         body?: z.ZodType;
         response?: z.ZodType;

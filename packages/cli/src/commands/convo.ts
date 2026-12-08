@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
-import { type Approval, ApprovalState, type Node, type SendMode } from '@opentruffle/shared';
+import { type Approval, ApprovalState, type Node, type SendMode, type Thread } from '@opentruffle/shared';
 import { type Args, bool, type Command, intOption, list, requirePositional, str } from '../command.js';
 import type { Ctx } from '../context.js';
 import { CliError, EXIT, errorMessage, UsageError } from '../exit.js';
@@ -353,10 +353,15 @@ async function runSend(ctx: Ctx, a: Args): Promise<number> {
 
 const REPL_HELP = `Commands:
   /help                 this help
+  /main                 switch to the Main thread
   /thread <id>          switch thread (main, bulletin, or an id)
-  /threads              list threads
+  /threads [all]        list threads (all: include hidden ones)
   /new [title]          start a side chat and switch to it
+  /rename <title>       rename the current thread
+  /hide [id]            hide a side chat (default: the current one; back to Main)
+  /restore <id>         bring back a hidden thread and switch to it
   /history [n]          show the last n messages
+  /interrupt            stop the thread's running answer
   /reset [hard]         reset the thread's context (hard also deletes its history)
   /approve <id> [note]  approve a pending tool call
   /reject <id> [note]   reject a pending tool call
@@ -380,9 +385,32 @@ async function repl(ctx: Ctx, a: Args, initialThread: number): Promise<number> {
         const arg = rest.join(' ');
         if (cmd === 'exit' || cmd === 'quit') break;
         if (cmd === 'help') ctx.err(REPL_HELP);
+        else if (cmd === 'main') threadId = 0;
         else if (cmd === 'thread') threadId = parseThreadId(arg || 'main');
-        else if (cmd === 'threads') await printThreads(ctx, client, false);
-        else if (cmd === 'new') {
+        else if (cmd === 'threads') {
+          if (arg && arg !== 'all') throw new UsageError('/threads takes no argument or "all"');
+          await printThreads(ctx, client, arg === 'all');
+        } else if (cmd === 'rename') {
+          const thread = await renameThread(client, threadId, arg);
+          ctx.err(`renamed ${threadLabel(thread.id)} to "${thread.title}"`);
+        } else if (cmd === 'hide') {
+          const id = arg ? parseThreadId(arg) : threadId;
+          await setThreadHidden(client, id, true);
+          ctx.err(`hid ${threadLabel(id)} (/restore ${id} brings it back)`);
+          if (id === threadId) {
+            threadId = 0;
+            ctx.err('switched to main');
+          }
+        } else if (cmd === 'restore') {
+          if (!arg) throw new UsageError('/restore needs a thread id (see /threads all)');
+          const id = parseThreadId(arg);
+          await setThreadHidden(client, id, false);
+          threadId = id;
+          ctx.err(`restored ${threadLabel(id)} and switched to it`);
+        } else if (cmd === 'interrupt') {
+          await client.call('POST /threads/:id/interrupt', { params: { id: threadId } });
+          ctx.err('interrupted');
+        } else if (cmd === 'new') {
           const { thread } = await client.call('POST /threads', {
             body: { kind: 'side', ...(arg ? { title: arg } : {}) },
           });
@@ -419,6 +447,25 @@ async function repl(ctx: Ctx, a: Args, initialThread: number): Promise<number> {
 }
 
 const threadLabel = (id: number) => (id === 0 ? 'main' : id === -1 ? 'bulletin' : id === -2 ? 'system' : `#${id}`);
+
+/** `PATCH /threads/:id` with a new title (1–200 characters, like the PWA). */
+export async function renameThread(client: ApiClient, threadId: number, title: string): Promise<Thread> {
+  const t = title.trim();
+  if (!t) throw new UsageError('missing the new title');
+  if (t.length > 200) throw new UsageError('a thread title is at most 200 characters');
+  return (await client.call('PATCH /threads/:id', { params: { id: threadId }, body: { title: t } })).thread;
+}
+
+/** `POST /threads/:id/hide` or `/restore` (local hide; nothing is deleted). Main, Bulletin and System cannot be hidden. */
+export async function setThreadHidden(client: ApiClient, threadId: number, hidden: boolean): Promise<Thread> {
+  if (threadId <= 0) throw new UsageError(`the ${threadLabel(threadId)} thread cannot be hidden or restored`);
+  const res = hidden
+    ? await client.call('POST /threads/:id/hide', { params: { id: threadId } })
+    : await client.call('POST /threads/:id/restore', { params: { id: threadId } });
+  // The contract types every thread action's response as `{ok} | {thread}`; hide/restore send the thread.
+  if (!('thread' in res)) throw new CliError(`core did not return the thread after ${hidden ? 'hide' : 'restore'}`);
+  return res.thread;
+}
 
 async function decide(client: ApiClient, id: string, cmd: 'approve' | 'reject', note?: string) {
   return client.call('POST /approvals/:id', {
@@ -566,6 +613,39 @@ pauses on a new approval. --return-on-approval exits 75 as soon as the run is pa
         return EXIT.ok;
       },
     },
+    {
+      name: 'rename',
+      summary: 'rename a thread',
+      usage: '<thread> <title...>',
+      description: `Examples:
+  ot convo rename 12 Trip to Lisbon
+  ot convo rename main "Everything"`,
+      async run(ctx, a) {
+        const threadId = parseThreadId(requirePositional(a, 0, 'thread id'));
+        const thread = await renameThread(ctx.client(), threadId, a.positionals.slice(1).join(' '));
+        if (ctx.json) ctx.printJson({ ok: true, thread });
+        else ctx.out(`${threadLabel(thread.id)}: ${thread.title}`);
+        return EXIT.ok;
+      },
+    },
+    ...(['hide', 'restore'] as const).map(
+      (action): Command => ({
+        name: action,
+        summary:
+          action === 'hide'
+            ? 'hide a side chat from the thread list (nothing is deleted)'
+            : 'bring back a hidden thread (`ot convo threads --all` lists them)',
+        usage: '<thread>',
+        maxPositionals: 1,
+        async run(ctx, a) {
+          const threadId = parseThreadId(requirePositional(a, 0, 'thread id'));
+          const thread = await setThreadHidden(ctx.client(), threadId, action === 'hide');
+          if (ctx.json) ctx.printJson({ ok: true, thread });
+          else ctx.out(`${threadLabel(thread.id)} ${action === 'hide' ? 'hidden' : 'restored'}`);
+          return EXIT.ok;
+        },
+      }),
+    ),
     {
       name: 'reset',
       summary: "reset a thread's context (--hard also deletes its history)",

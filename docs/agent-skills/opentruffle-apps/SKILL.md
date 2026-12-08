@@ -1,6 +1,6 @@
 ---
 name: opentruffle-apps
-description: Build and ship apps for an opentruffle box - scaffold from the Python template with `ot apps create`, check the manifest with `ot apps validate`, preview with `ot apps deploy --dry-run --json`, deploy with answers to install steps, and manage connections.
+description: Build and ship apps for an opentruffle box - scaffold from the Python template with `ot apps create`, check the manifest with `ot apps validate`, preview with `ot apps deploy --dry-run --json`, deploy with answers to install steps, redeploy new versions with `--update` (or `--replace`), and manage connections.
 ---
 
 # Building and deploying opentruffle apps
@@ -78,17 +78,39 @@ ot apps deploy https://mcp.notion.com/mcp            # a remote MCP server
 ot apps deploy dev.opentruffle.weather                # from the catalog (ot apps catalog weather)
 ```
 
-- A **local directory** is validated first and sent to core as an absolute path, which core
-  reads from its own disk. Core cannot receive an uploaded app yet, so the CLI refuses (exit 1,
-  listed in `problems`) to deploy a local directory unless core runs on the same machine
-  (`http://127.0.0.1:7300` or its unix socket). From a laptop, push to git or a registry and
-  deploy that, or copy the directory to the box and deploy it there.
+- A **local directory** is validated first. When core runs on the same machine
+  (`http://127.0.0.1:7300` or its unix socket) it is sent as an absolute path that core reads
+  from its own disk. Otherwise (or with `--upload`) the CLI packs it and uploads it to core
+  (`POST /api/apps/bundles`), then installs the uploaded bundle.
 - Install steps run in order. Text and secret fields take `--answer`. `files` steps take `--file`.
 - **Sign-in steps** (`oauth`, `device_code`, `browser_login`) need the user. The CLI prints the
   URL or code on stderr and waits up to `--sign-in-timeout` (default 600 s). Tell the user what
   to open, and do not try to complete the sign-in yourself.
 - A successful deploy exits 0 with the session (`status: "done"`, the app id, the connection id)
   and prints the welcome text. Exit 124 means a sign-in timed out. Exit 2 means an answer was missing and there was no terminal to ask.
+
+## Redeploy a new version
+
+```sh
+ot apps deploy . --update --dry-run --json     # what changes; nothing is sent for a local dir
+ot apps deploy . --update --json               # new code + manifest, same connections
+ot apps deploy . --replace --yes               # uninstall (data kept), then install from scratch
+```
+
+- `--update` (`-u`) redeploys the installed app with the manifest's `bundle_id` in place: new
+  code, image and manifest; the same connections with their answers, sign-ins, permissions,
+  schedules and data. It prints `{ok, app_id, from_version, to_version, changes, blockers,
+  connections, tools}`. It takes no `--answer`, `--file` or `--label` (exit 2).
+- It is refused (exit 1, `error.details.blockers`) when the new version cannot be applied
+  without asking the user again: a new required install step; a changed one the connections
+  cannot reuse (an OAuth step asking for more scopes or another server, a bash step that runs
+  something else, a text step whose new validator rejects a stored answer or that became
+  required); a switch to or from a remote MCP server; or `connections: single` while several
+  accounts are connected. Use `--replace` then.
+- `--replace` uninstalls the installed app (its connections and sign-ins go; what it learned
+  stays) and installs the new version, asking every install step again. It needs `--yes`
+  without a terminal. Only use it when the user agreed to reconnect their accounts.
+- A dry run of `--update` exits 1 when there are blockers or the app is not installed yet.
 
 ## After installing
 

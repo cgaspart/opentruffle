@@ -23,6 +23,8 @@ import type { z } from 'zod';
 import { appSettingsPath } from './background.js';
 import { BundleError } from './bundle-upload.js';
 import { InstallError } from './installer.js';
+import { ManifestError } from './manifest.js';
+import { type AppUpdateInfo, AppUpdateRequest, type AppUpdateResult } from './redeploy.js';
 
 // ---------------------------------------------------------------------------
 // Routes owned by apps (§3.4 Apps; schemas in shared/api.ts). Mounted by the server under
@@ -55,9 +57,22 @@ export interface AppsHttpDeps {
   setGlobalPermission(p: z.infer<(typeof routes)['PUT /permissions/global']['body']>): GlobalPermissionSetting;
   /** OAuth client ID metadata document (served when the box is publicly reachable). */
   clientMetadata(): Record<string, unknown> | null;
+  /** `POST /apps/update`: redeploy an installed app in place (absent: 501). */
+  update?(req: AppUpdateRequest): Promise<AppUpdateResult>;
+  /** `GET /apps/:id/update`: whether it can be redeployed, and from where by default. */
+  updateInfo?(appId: string): AppUpdateInfo | undefined;
   /** How long install routes wait for quick steps before answering (default 1500 ms). */
   waitMs?: number;
 }
+
+/**
+ * Package routes outside the shared route table (contract gap; see redeploy.ts). Paths are
+ * relative to `/api`, like the table's.
+ */
+export const APP_UPDATE_ROUTES = {
+  update: { method: 'POST', path: '/apps/update' },
+  info: { method: 'GET', path: '/apps/:id/update' },
+} as const;
 
 const apiError = (code: string, message: string, details?: unknown): ApiError => ({
   error: { code, message, ...(details !== undefined ? { details } : {}) },
@@ -374,7 +389,7 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
     try {
       return await fn();
     } catch (err) {
-      if (err instanceof InstallError) return fail(installErrorStatus[err.code], err.code, err.message);
+      if (err instanceof InstallError) return fail(installErrorStatus[err.code], err.code, err.message, err.details);
       throw err;
     }
   };
@@ -439,6 +454,29 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
       return c.json(await briefly({ ...s, status: 'running' }), 200);
     }),
   );
+
+  // Registered before `/apps/:id/…` patterns, like the table's literal paths.
+  app.post(APP_UPDATE_ROUTES.update.path, (c) =>
+    guard(async () => {
+      if (!d.update) return fail(501, 'not_supported', 'redeploying apps is not available here');
+      const raw = await readJson(c);
+      if (!raw.ok) return raw.res;
+      const body = AppUpdateRequest.safeParse(raw.value);
+      if (!body.success) return fail(400, 'validation_error', 'invalid update request', body.error.issues);
+      try {
+        return c.json(await d.update(body.data), 200);
+      } catch (err) {
+        if (err instanceof ManifestError) return fail(400, 'invalid_manifest', err.message, err.issues);
+        throw err;
+      }
+    }),
+  );
+
+  app.get(APP_UPDATE_ROUTES.info.path, (c) => {
+    if (!d.updateInfo) return fail(501, 'not_supported', 'redeploying apps is not available here');
+    const info = d.updateInfo(c.req.param('id'));
+    return info ? c.json(info, 200) : fail(404, 'not_found', 'app not installed');
+  });
 
   app.delete(R['DELETE /apps/:id'].path, async (c) => {
     const q = R['DELETE /apps/:id'].query.safeParse(c.req.query());

@@ -1,5 +1,5 @@
 import type { App, CatalogEntry, Connection, GlobalPermission } from '@opentruffle/shared';
-import { ArrowsClockwise, MagnifyingGlass, PencilSimple, Plus, Trash } from '@phosphor-icons/react';
+import { ArrowsClockwise, ArrowUp, MagnifyingGlass, PencilSimple, Plus, Trash } from '@phosphor-icons/react';
 import { type UseQueryResult, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
@@ -29,6 +29,7 @@ import { InstallFlow, useInstallStarter } from './InstallFlow';
 import { airgapSourceVerdict, guessSourceKind, SOURCE_KIND_LABEL } from './install-model';
 import { permissionSummary, STATUS_LABEL, sortConnections, statusTone } from './permissions';
 import { isUnofficial, UNOFFICIAL_HINT } from './provenance';
+import { UpdateDialog } from './UpdateDialog';
 
 export function useApps() {
   return useQuery({
@@ -78,6 +79,9 @@ export function UnofficialBadge() {
     </span>
   );
 }
+
+/** Apps with code on the box can be redeployed; built-in apps and remote MCP servers cannot. */
+export const canUpdate = (app: Pick<App, 'source'>) => app.source === 'local' || app.source === 'container';
 
 type Removal =
   | { kind: 'connection'; connection: Connection; appName: string }
@@ -151,6 +155,7 @@ function InstalledApp({
   onEdit,
   onRemove,
   focused,
+  onUpdate,
 }: {
   app: App;
   focused: boolean;
@@ -158,6 +163,7 @@ function InstalledApp({
   starter: ReturnType<typeof useInstallStarter>;
   onEdit: (c: Connection, appName: string) => void;
   onRemove: (r: Removal) => void;
+  onUpdate: (app: App) => void;
 }) {
   const airgap = useAirgap();
   const connections = useConnections(app.id);
@@ -200,6 +206,16 @@ function InstalledApp({
               onClick={() => starter.start.mutate({ type: 'connection', appId: app.id, title: app.name })}
             >
               Add account
+            </Button>
+          ) : null}
+          {canUpdate(app) ? (
+            <Button
+              size="sm"
+              icon={<ArrowUp size={14} />}
+              onClick={() => onUpdate(app)}
+              aria-label={`Update ${app.name}`}
+            >
+              Update
             </Button>
           ) : null}
           {app.source !== 'builtin' ? (
@@ -500,6 +516,7 @@ export function AppsSection() {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<{ connection: Connection; appName: string } | null>(null);
   const [removal, showRemoval, hideRemoval] = useDialogState<Removal>();
+  const [updating, showUpdate, hideUpdate] = useDialogState<App>();
 
   useEffect(() => {
     if (search.new !== undefined) {
@@ -564,6 +581,7 @@ export function AppsSection() {
                     starter={starter}
                     onEdit={(connection, appName) => setEditing({ connection, appName })}
                     onRemove={showRemoval}
+                    onUpdate={showUpdate}
                   />
                 ))
             )
@@ -580,6 +598,7 @@ export function AppsSection() {
         onClose={() => setEditing(null)}
       />
       <RemoveDialog removal={removal} onClose={hideRemoval} />
+      <UpdateDialog app={updating} onClose={hideUpdate} starter={starter} />
     </div>
   );
 }

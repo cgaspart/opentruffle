@@ -40,8 +40,13 @@ The CLI wraps this as `ot infer`:
 ot infer "translate to German: good morning"
 git diff | ot infer --system "Review this diff. Be brief." --json    # {ok, text, reasoning, usage, …}
 ot infer --mcp "what do you remember about Sam?"                     # the model may call the box's MCP tools
-ot infer                                                             # REPL: /mcp, /mcp on, /reset, /system, /reasoning on|off
+ot infer --attach chart.png "what does this chart show?" --json   # images: png, jpeg, gif, bmp, or an https URL
+ot infer                                                             # REPL: /mcp, /attach, /reset, /system, /reasoning on|off
 ```
+
+Images go out as `image_url` parts (local files as `data:` URLs, at most 8 per message and 20 MiB
+each); `--attach` repeats. In the REPL, `/attach <file|url>` adds an image to the next message,
+`/attach` lists them, `/detach` drops them, and `/temperature` and `/max-tokens` set the sampling.
 
 ## MCP server (`/mcp`)
 

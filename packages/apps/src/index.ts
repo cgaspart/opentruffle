@@ -73,6 +73,7 @@ export * from './manifest.js';
 export * from './mcp-manager.js';
 export * from './minisign.js';
 export * from './oauth.js';
+export * from './redeploy.js';
 export * from './runners/exec.js';
 export * from './runners/podman.js';
 export * from './runners/process.js';
@@ -516,6 +517,8 @@ export function http(deps: AppsModuleDeps & { apps?: AppsModule }): Hono {
     answer: (id, a) => m.installer.answer(id, a),
     cancel: (id) => m.installer.cancel(id),
     settled: (id) => m.installer.settled(id),
+    update: (req) => m.installer.update(req),
+    updateInfo: (id) => m.installer.updateInfo(id),
     uninstall: (id, o) => m.uninstall(id, o),
     connections: (appId) => (m.repo.app(appId) ? m.repo.connections(appId) : undefined),
     addConnection: (appId, label) => m.installer.addConnection(appId, label),

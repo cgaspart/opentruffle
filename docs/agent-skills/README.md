@@ -2,12 +2,21 @@
 
 These skills teach an external coding agent (Claude Code, Codex, or anything that can run a shell)
 to drive an opentruffle box. Each `SKILL.md` has YAML front matter (`name`, `description`) so it can
-be dropped into an agent's skills folder as is, for example:
+be dropped into an agent's skills folder as is. `ot load` installs them, self-contained (the docs
+they reference are copied into each skill's `references/`):
 
 ```sh
-mkdir -p ~/.claude/skills
-cp -r docs/agent-skills/opentruffle-* ~/.claude/skills/
+ot load skills                      # into ~/.claude/skills and/or ~/.codex/skills (whichever exist)
+ot load skills --agent codex        # or --agent claude, --agent all
+ot load skills --project            # into ./.claude/skills (and ./.codex/skills) of this project
+ot load skills --dir ./skills       # any other folder
+ot load examples                    # example apps into ./opentruffle-examples
+ot load all --dry-run --json        # both; preview first
 ```
+
+Rerun it after an update to refresh them. A skill you edited is skipped (exit 1, listed as
+`skipped`) unless you pass `--force`. Settings → Coding agents in the PWA shows the same commands
+with this box's address filled in.
 
 | Skill | Use it to |
 |-------|-----------|

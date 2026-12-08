@@ -15,7 +15,8 @@ name: release
 #   cli/                    `pnpm deploy --prod` of @opentruffle/cli (cli/dist/ot.js finds
 #                           ../../VERSION and ../../templates from there)
 #   web/                    the built PWA (packages/web/dist)
-#   templates/              app templates for `ot apps create` (templates/app-python)
+#   templates/              app templates for `ot apps create` and `ot load examples` (templates/app-python)
+#   docs/                   agent-skills/, llms.txt and app-sdk.md for `ot load skills`
 #   deploy/                 installer, units, Quadlets, engine env files (no tests)
 #   evals/                  the Dream eval pack (spec §2.3, §4.7.5: likelihood metrics,
 #                           anchors, IFEval/Hermes FC generation suites), built by
@@ -143,6 +144,12 @@ jobs:
           tar --exclude=__pycache__ --exclude=.venv --exclude=.pytest_cache --exclude=.ruff_cache \
             -cf - templates | tar -C "$stage" -xf -
 
+          # Agent skills and the docs they reference, for `ot load skills` (found two levels
+          # above cli/dist, like templates/).
+          mkdir -p "$stage/docs"
+          cp -R docs/agent-skills "$stage/docs/agent-skills"
+          cp docs/llms.txt docs/app-sdk.md "$stage/docs/"
+
           mkdir -p "$stage/deploy"
           tar -C deploy --exclude=./test --exclude=node_modules -cf - . | tar -C "$stage/deploy" -xf -
           # Units run deploy/install.sh and deploy/lib/*.sh directly (and a
@@ -153,6 +160,8 @@ jobs:
           got=$(node "$stage/cli/ot.js" --version)
           [[ "$got" == "$VERSION" ]] || { echo "::error::cli/ot.js reports version '$got', expected $VERSION"; exit 1; }
           [[ -f "$stage/templates/app-python/opentruffle.app.yaml" ]] || { echo "::error::templates/app-python is missing"; exit 1; }
+          OT_DOCS_DIR= node "$stage/cli/ot.js" load skills --dry-run --json --dir "$RUNNER_TEMP/skills-check" >/dev/null ||
+            { echo "::error::ot load skills cannot find docs/agent-skills in the release"; exit 1; }
           echo "STAGE=$stage" >>"$GITHUB_ENV"
 
       - uses: astral-sh/setup-uv@v6

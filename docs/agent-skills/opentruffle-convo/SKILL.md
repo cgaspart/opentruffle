@@ -106,10 +106,14 @@ on the approvals that are already pending, and exits 75 only for a new one
 - `--no-wait` returns at once with `{"status": "accepted", "run_id": …}`; collect later with
   `ot convo wait`.
 - `ot convo interrupt --thread 57` stops a running answer.
+- `ot convo rename 57 "Release notes v2" --json`, `ot convo hide 57` (hidden from the list, kept)
+  and `ot convo restore 57`. `ot convo threads --all --json` includes hidden threads. Main cannot
+  be hidden.
 - `ot convo reset --thread 57` starts the thread's context fresh (history kept).
   `--hard` also deletes the history and needs `--yes` without a terminal. Only do this when the user asks.
 
 ## Interactive use
 
-`ot convo` with no message on a terminal opens a REPL (`/help` lists `/thread`, `/new`,
-`/history`, `/approve`, `/reject`, `/reset`, `/thinking`). Agents should use the JSON form.
+`ot convo` with no message on a terminal opens a REPL (`/help` lists `/thread`, `/main`, `/new`,
+`/threads [all]`, `/rename`, `/hide`, `/restore`, `/history`, `/approve`, `/reject`,
+`/interrupt`, `/reset`, `/thinking`). Agents should use the JSON form.

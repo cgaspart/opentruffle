@@ -155,6 +155,14 @@ export const SECTIONS: readonly SectionDef[] = [
     component: load(() => import('./ambient/AmbientSection'), 'AmbientSection'),
   },
   {
+    id: 'developers',
+    title: 'Coding agents',
+    blurb: 'Skills and MCP for Claude Code and Codex, and building apps',
+    group: 'Box',
+    icon: Code,
+    component: load(() => import('./developers/DevelopersSection'), 'DevelopersSection'),
+  },
+  {
     id: 'system',
     title: 'System',
     blurb: 'Updates, backups, logs and factory reset',

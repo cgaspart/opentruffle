@@ -166,14 +166,17 @@ export function createAppsRepo(db: SqlDb, now: () => number) {
         image_digest?: string | null;
         enabled?: boolean;
         name?: string;
+        /** Where the code now comes from (a redeploy may move a local app into a container). */
+        source?: AppSource;
       },
     ) {
       const cur = db.prepare<AppRow>('SELECT * FROM apps WHERE id = ?').get(id);
       if (!cur) return;
       db.prepare(
-        'UPDATE apps SET name = ?, version = ?, manifest = ?, image_digest = ?, enabled = ?, updated_at = ? WHERE id = ?',
+        'UPDATE apps SET name = ?, source = ?, version = ?, manifest = ?, image_digest = ?, enabled = ?, updated_at = ? WHERE id = ?',
       ).run(
         p.name ?? cur.name,
+        p.source ?? cur.source,
         p.version ?? cur.version,
         p.manifest ? JSON.stringify(p.manifest) : cur.manifest,
         p.image_digest !== undefined ? p.image_digest : cur.image_digest,

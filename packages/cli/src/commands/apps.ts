@@ -1,11 +1,21 @@
 import { resolve } from 'node:path';
-import type { PermissionLevel, ScheduleSpec } from '@opentruffle/shared';
+import type { AppManifestParsed, InstallRequest, PermissionLevel, ScheduleSpec } from '@opentruffle/shared';
 import { type Args, bool, type Command, intOption, list, requirePositional, str } from '../command.js';
 import type { Ctx } from '../context.js';
-import { CliError, EXIT, UsageError } from '../exit.js';
+import { ApiCallError, CliError, EXIT, UsageError } from '../exit.js';
+import type { ApiClient } from '../http/client.js';
 import { formatBytes, table, truncate } from '../output.js';
 import { packAppDir } from '../tar-pack.js';
 import { checkAppDir, findTemplate, installRequestFor, planSteps, scaffoldApp } from './apps-local.js';
+import {
+  confirmReplace,
+  identifyApp,
+  installedApp,
+  localUpdatePreview,
+  postUpdate,
+  printUpdate,
+  updateRefused,
+} from './apps-update.js';
 import { driveSession, parseAnswers, parseFileAnswers, reportSession, type SessionInputs } from './install-session.js';
 
 const ANSWER_OPTIONS = {
@@ -61,7 +71,122 @@ async function runValidate(ctx: Ctx, a: Args): Promise<number> {
   return ok ? EXIT.ok : EXIT.error;
 }
 
+interface DeployPlan {
+  request: InstallRequest;
+  localDir: string | null;
+  check: Awaited<ReturnType<typeof checkAppDir>> | null;
+  problems: string[];
+  warnings: string[];
+  upload: string | null;
+}
+
+/** `ot apps deploy --update`: redeploy the installed app in place (see apps-update.ts). */
+async function runUpdate(ctx: Ctx, a: Args, p: DeployPlan): Promise<number> {
+  const dryRun = bool(a, 'dry-run');
+  const manifest = p.check?.manifest;
+  if (p.problems.length && !dryRun) {
+    for (const x of p.problems) ctx.err(`✗ ${x}`);
+    throw new CliError(`not deploying: ${p.problems.length} problem(s) (see \`ot apps validate\`)`);
+  }
+  const client = ctx.client();
+  if (dryRun) {
+    const problems = [...p.problems];
+    let preview: Awaited<ReturnType<typeof localUpdatePreview>> | null = null;
+    if (manifest) {
+      // A local directory is compared with the installed manifest here: nothing is uploaded.
+      const app = await installedApp(client, manifest.bundle_id);
+      if (app) preview = await localUpdatePreview(app, manifest, app.connection_count ?? 0);
+      else problems.push(`${manifest.bundle_id} is not installed; deploy it without --update`);
+    } else if (!p.localDir) {
+      try {
+        preview = await postUpdate(client, {
+          source: p.request.source,
+          ...(p.request.kind ? { kind: p.request.kind } : {}),
+          dry_run: true,
+        });
+      } catch (err) {
+        if (!(err instanceof ApiCallError && err.status === 404)) throw err;
+        problems.push(err.message);
+      }
+    }
+    const ok = problems.length === 0 && (preview?.blockers.length ?? 0) === 0;
+    if (ctx.json) {
+      ctx.printJson({
+        dry_run: true,
+        update: true,
+        ok,
+        request: p.request,
+        upload: p.upload !== null,
+        ...(preview ?? {}),
+        problems,
+        warnings: p.warnings,
+      });
+    } else {
+      if (preview) printUpdate(ctx, preview, { dryRun: true });
+      for (const x of problems) ctx.out(`  ✗ ${x}`);
+      for (const w of p.warnings) ctx.out(`  ! ${w}`);
+      ctx.out(ok ? 'ready to update (nothing was changed)' : 'nothing was changed');
+    }
+    return ok ? EXIT.ok : EXIT.error;
+  }
+  for (const w of p.warnings) ctx.err(`! ${w}`);
+  let body: Parameters<typeof postUpdate>[1] = {
+    source: p.request.source,
+    ...(p.request.kind ? { kind: p.request.kind } : {}),
+    ...(manifest ? { app_id: manifest.bundle_id } : {}),
+  };
+  if (p.upload) {
+    const packed = packAppDir(p.upload);
+    if (!ctx.json) ctx.err(`uploading ${p.upload} (${packed.files} files, ${formatBytes(packed.data.length)})…`);
+    const up = await client.uploadBundle(packed.data);
+    body = { ...body, source: up.source, kind: 'upload' };
+  }
+  if (!ctx.json) ctx.err(`redeploying ${manifest?.bundle_id ?? p.request.source}…`);
+  let r: Awaited<ReturnType<typeof postUpdate>>;
+  try {
+    r = await postUpdate(client, body);
+  } catch (err) {
+    updateRefused(ctx, err);
+  }
+  if (ctx.json) ctx.printJson({ ok: true, ...r });
+  else printUpdate(ctx, r, { dryRun: false });
+  return EXIT.ok;
+}
+
+/**
+ * `--replace`: uninstall the installed app (its data stays) before installing the new version.
+ * Returns false when the user declined.
+ */
+async function replaceInstalled(
+  ctx: Ctx,
+  a: Args,
+  client: ApiClient,
+  body: InstallRequest,
+  manifest: AppManifestParsed | null | undefined,
+): Promise<boolean> {
+  // A git / OCI / catalog / remote MCP source: work out which app it is without installing it.
+  const appId = manifest?.bundle_id ?? (await identifyApp(client, body));
+  const installed = appId ? await installedApp(client, appId) : undefined;
+  if (!installed) {
+    if (!ctx.json) ctx.err(`${appId ?? 'the app'} is not installed yet; installing it`);
+    return true;
+  }
+  if (installed.source === 'builtin') throw new CliError(`${installed.name} is built in and cannot be replaced`);
+  if (!(await confirmReplace(ctx, installed, bool(a, 'yes')))) return false;
+  await client.call('DELETE /apps/:id', { params: { id: installed.id }, query: { purge_data: false } });
+  if (!ctx.json) ctx.err(`uninstalled ${installed.id} ${installed.version}`);
+  return true;
+}
+
 async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
+  const update = bool(a, 'update');
+  const replace = bool(a, 'replace');
+  if (update && replace) throw new UsageError('--update and --replace exclude each other');
+  if (update && (list(a, 'answer').length || str(a, 'answers-file') || list(a, 'file').length || str(a, 'label'))) {
+    throw new UsageError(
+      '--update keeps the installed connections and their answers; --answer, --answers-file, --file and --label are for new installs (or --replace)',
+    );
+  }
   const source = a.positionals[0] ?? '.';
   const label = str(a, 'label');
   const { request, localDir } = await installRequestFor(source, {
@@ -82,6 +207,7 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
     // `POST /apps/bundles`, and installed from the returned `upload:<sha256>` source.
     if (bool(a, 'upload') || !coreIsLocal(ctx.baseUrl())) upload = localDir;
   }
+  if (update) return runUpdate(ctx, a, { request, localDir, check, problems, warnings, upload });
   const steps = check?.manifest
     ? planSteps(check.manifest.install_steps, inputs.answers, inputs.files, {
         interactive: ctx.interactive && !bool(a, 'dry-run'),
@@ -95,6 +221,7 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
     const plan = {
       dry_run: true,
       ok: problems.length === 0,
+      ...(replace ? { replace: true } : {}),
       request,
       upload: upload !== null,
       manifest: m
@@ -121,6 +248,8 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
     if (ctx.json) ctx.printJson(plan);
     else {
       if (upload) ctx.out(`Dry run: would upload ${upload} with POST /api/apps/bundles to ${ctx.baseUrl()}`);
+      if (replace)
+        ctx.out(`Dry run: would uninstall ${m?.bundle_id ?? 'the installed app'} first (its data stays), if installed`);
       ctx.out(`Dry run: would POST /api/apps/install ${JSON.stringify(request)} to ${ctx.baseUrl()}`);
       if (m) {
         ctx.out(`  app        ${m.name} (${m.bundle_id} ${m.version})`);
@@ -165,6 +294,10 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
     if (!ctx.json) ctx.err(`uploading ${upload} (${packed.files} files, ${formatBytes(packed.data.length)})…`);
     const up = await client.uploadBundle(packed.data);
     body = { source: up.source, kind: 'upload', ...(request.label ? { label: request.label } : {}) };
+  }
+  if (replace && !(await replaceInstalled(ctx, a, client, body, check?.manifest))) {
+    ctx.err('cancelled');
+    return EXIT.error;
   }
   const session = await client.call('POST /apps/install', { body });
   if (!ctx.json) ctx.err(`installing ${session.app_id} (session ${session.id})…`);
@@ -289,12 +422,32 @@ runs on this machine (loopback URL or unix socket): run it on the box, or deploy
 --dry-run validates and prints the plan (request, manifest, install steps and which answers
 are still missing) without contacting core; it exits 1 when deploying would fail.
 
+An app that is already installed is redeployed with --update (new code and manifest in place;
+its connections, sign-ins, permissions and data stay) or --replace (uninstall it, keeping
+the data, then install the new version and answer its install steps again). --update is
+refused when the new version adds install steps the connections never answered, or changes
+one they cannot reuse (more OAuth scopes, a different bash setup, a stricter text answer); use
+--replace then. With --update, --dry-run compares the manifests (it asks core which version is
+installed) and lists what would change.
+
 Examples:
   ot apps deploy ./my-app --dry-run --json
   ot apps deploy ./my-app --answer name=Ada
+  ot apps deploy ./my-app --update
+  ot apps deploy ./my-app --replace --yes --answer name=Ada
   ot apps deploy https://github.com/me/whoop-app.git --label personal`,
       options: {
         'dry-run': { type: 'boolean', short: 'n', description: 'validate and show the plan; change nothing' },
+        update: {
+          type: 'boolean',
+          short: 'u',
+          description: 'redeploy the installed app in place (keeps connections and data)',
+        },
+        replace: {
+          type: 'boolean',
+          description: 'uninstall the installed app (keeping its data), then install this version',
+        },
+        yes: { type: 'boolean', short: 'y', description: 'do not ask before --replace removes the installed app' },
         upload: {
           type: 'boolean',
           description: 'upload a local directory to core even when core runs on this machine (e.g. in a container)',
