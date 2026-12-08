@@ -4,8 +4,8 @@ import { archive } from './archive/index.js';
 import { arxiv } from './arxiv/index.js';
 import { caldavApp } from './caldav/index.js';
 import { discordApp } from './discord/index.js';
-import { feeds } from './feeds/index.js';
 import { ebay } from './ebay/index.js';
+import { feeds } from './feeds/index.js';
 import { files } from './files/index.js';
 import { github } from './github/index.js';
 import { googleApps } from './google/index.js';
@@ -58,6 +58,7 @@ export { ARXIV_BUNDLE_ID, arxiv } from './arxiv/index.js';
 export { caldavApp, createCaldavApp } from './caldav/index.js';
 export * as discord from './discord/index.js';
 export { DISCORD_APP_ID, discordApp } from './discord/index.js';
+export { EBAY_BUNDLE_ID, ebay } from './ebay/index.js';
 export * as feedsConnector from './feeds/index.js';
 export {
   FEEDS_BUNDLE_ID,
@@ -67,7 +68,6 @@ export {
   feeds,
   parseFeed,
 } from './feeds/index.js';
-export { EBAY_BUNDLE_ID, ebay } from './ebay/index.js';
 export { FILES_BUNDLE_ID, files } from './files/index.js';
 export { GITHUB_BUNDLE_ID, github } from './github/index.js';
 export { createGmailApp, createGoogleCalendarApp, gmailApp, googleApps, googleCalendarApp } from './google/index.js';

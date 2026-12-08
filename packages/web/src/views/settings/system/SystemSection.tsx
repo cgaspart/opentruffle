@@ -1,4 +1,4 @@
-import type { AuthStatus, BackupResult, UpdateInfo, UpdateLastResult } from '@opentruffle/shared';
+import type { AuthStatus, BackupResult, UpdateLastResult } from '@opentruffle/shared';
 import { Archive, ArrowClockwise, ArrowsClockwise, DownloadSimple, Warning, X } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
