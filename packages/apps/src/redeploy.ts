@@ -47,6 +47,8 @@ export interface UpdateTarget {
   /** A git or upload checkout waiting in `<apps>/.checkout/`, moved to `<apps>/<id>/src`. */
   staging?: string;
   updateStrategy?: 'catalog' | 'oci' | 'none';
+  /** The catalog entry's `unofficial` flag (catalog sources only); other sources fall back to the manifest. */
+  unofficial?: boolean;
 }
 
 /** Why an installed app cannot be redeployed at all (null: it can). */
@@ -314,6 +316,7 @@ export async function applyUpdate(
           ...(target.ext.foregroundCommand ? { foreground_command: target.ext.foregroundCommand } : {}),
           explicit_permission: target.ext.explicitPermission,
           ...(target.updateStrategy ? { update_strategy: target.updateStrategy } : {}),
+          ...(target.unofficial !== undefined ? { unofficial: target.unofficial } : {}),
         },
         ...(target.imageDigest ? { latest_digest: target.imageDigest } : {}),
       });

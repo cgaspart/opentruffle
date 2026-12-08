@@ -148,7 +148,11 @@ export const App = z.object({
   updated_at: Timestamp,
   /** Derived for the PWA. */
   connection_count: z.number().int().optional(),
-  /** Derived: the manifest marks the app unofficial (see UNOFFICIAL_CATEGORY). Absent from older cores. */
+  /**
+   * Derived: the catalog entry's `unofficial` flag when the app was installed from the catalog
+   * (so the badge does not change on install), otherwise the manifest categories
+   * (UNOFFICIAL_CATEGORY). Absent from older cores.
+   */
   unofficial: z.boolean().optional(),
 });
 export type App = z.infer<typeof App>;
@@ -256,7 +260,8 @@ export type ToolIcons = z.infer<typeof ToolIcons>;
  * "Unofficial" integrations (Truffle's privacy policy: integrations may be marked unofficial): not
  * made or endorsed by the service they connect to (a third-party app, or a site skill that drives
  * the service's website because there is no public API). A manifest or catalog index marks one
- * with this category; apps derives `CatalogEntry.unofficial` and `App.unofficial` from it.
+ * with this category; apps derives `CatalogEntry.unofficial` from it (unless the signed index sets
+ * the flag) and `App.unofficial` keeps the catalog's value for apps installed from it.
  */
 export const UNOFFICIAL_CATEGORY = 'unofficial';
 

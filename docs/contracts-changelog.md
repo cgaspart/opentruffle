@@ -230,8 +230,11 @@ the agent always returned); `POST /threads/:id/read` has its body `{node_id?}` i
   through `reportInstallEnded`/`reportReconnected`; the web refreshes Settings → Apps and tool
   icons on them.
 - **Catalog provenance**: `App.unofficial`, `CatalogEntry.unofficial`, `UNOFFICIAL_CATEGORY` and
-  `hasUnofficialCategory()`. Apps derives the flag from the manifest categories; the web reads
-  the flag and falls back to the category for older boxes.
+  `hasUnofficialCategory()`. The signed index may set `CatalogEntry.unofficial`; otherwise apps
+  derives it from the categories. An app installed or redeployed from the catalog records the
+  catalog's flag (`app_runtime.install_config.unofficial`) and `App.unofficial` reports it, so the
+  badge does not change on install; other apps use the manifest categories. The web reads the
+  flag and falls back to the category for older boxes.
 - **Map item types**: `MapItemType` adds `moodboard`, `table` and `video`
   (`ATTACHMENT_MAP_ITEM_TYPES` lists the types backed by an attachment). Map writes them, and
   migration `0502_item_types.sql` retypes rows stored by earlier builds (`mb:` ids, video

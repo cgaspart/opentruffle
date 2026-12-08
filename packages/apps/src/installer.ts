@@ -136,6 +136,8 @@ interface Resolved extends LoadedManifest {
   /** Git checkout waiting in `<apps>/.checkout/` until finalize moves it into place. */
   staging?: string;
   updateStrategy?: 'catalog' | 'oci' | 'none';
+  /** The catalog entry's `unofficial` flag (catalog installs only), recorded so `App.unofficial` matches it. */
+  unofficial?: boolean;
   steps: InstallStepParsed[];
 }
 
@@ -529,6 +531,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       else if (loaded.manifest.remote_mcp)
         r = { ...loaded, source: 'remote_mcp', runner: 'remote', sourceRef: entry.bundle_id };
       else throw new InstallError(`${entry.bundle_id}: catalog apps must ship an image or be remote MCP servers`);
+      if (entry.unofficial !== undefined) r = { ...r, unofficial: entry.unofficial };
     } else if (kind === 'oci') {
       r = await fromImage(source, source, undefined, 'oci');
     } else if (kind === 'local') {
@@ -805,6 +808,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
             ...(st.ext.foreground_command ? { foreground_command: st.ext.foreground_command } : {}),
             explicit_permission: st.ext.explicit_permission ?? false,
             ...(st.ext.update_strategy ? { update_strategy: st.ext.update_strategy } : {}),
+            ...(st.ext.unofficial !== undefined ? { unofficial: st.ext.unofficial } : {}),
           },
         });
         mkdirSync(appDataDir(rt, appId), { recursive: true, mode: 0o700 });
@@ -1015,7 +1019,10 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     return {
       loaded,
       sourceRef: entry.bundle_id,
-      build: () => fromImage(image, entry.bundle_id, loaded, 'catalog'),
+      build: async () => ({
+        ...(await fromImage(image, entry.bundle_id, loaded, 'catalog')),
+        ...(entry.unofficial !== undefined ? { unofficial: entry.unofficial } : {}),
+      }),
       cleanup: none,
     };
   };
@@ -1146,6 +1153,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
             ...(r.ext.foregroundCommand ? { foreground_command: r.ext.foregroundCommand } : {}),
             explicit_permission: r.ext.explicitPermission,
             ...(r.updateStrategy ? { update_strategy: r.updateStrategy } : {}),
+            ...(r.unofficial !== undefined ? { unofficial: r.unofficial } : {}),
           },
           label: req.label?.trim() || 'default',
           units,
