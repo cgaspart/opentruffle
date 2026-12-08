@@ -1,0 +1,157 @@
+import { NonRetryableError } from '@opentruffle/kernel';
+import type { Card, JobCtx } from '@opentruffle/shared';
+import type { EventsSource } from './calendar.js';
+import type { CardRepo } from './cards/repo.js';
+import {
+  appName,
+  type ProactiveContext,
+  profileText,
+  stateGet,
+  stateSet,
+  threadInfo,
+  userTimeZone,
+} from './context.js';
+import { renderPrompt } from './prompts.js';
+import { DAY, endOfLocalDay, humanDay, isoLocalDay, localHHMM, MINUTE, startOfLocalDay, truncate } from './util.js';
+
+/**
+ * Morning briefing (H11, §4.8 system automation, default 08:30 from `settings.briefing`): a run in
+ * the hidden "Morning briefing" automation thread (trigger 'schedule') that gets today's
+ * calendar, recent items needing attention and the user's profile, may use web_search/web_fetch
+ * and app tools for news and feeds, and answers with the briefing. Its answer becomes a Home
+ * text card for the day (`briefing:<date>`), expiring at local midnight.
+ */
+
+export const BRIEFING_WAIT_MS = 15 * MINUTE;
+const THREAD_KEY = 'briefing:thread';
+export const briefingCardKey = (day: string) => `briefing:${day}`;
+
+export interface BriefingReport {
+  skipped?: string;
+  card_id?: string;
+  run_id?: string;
+}
+
+export interface Briefing {
+  run(o?: { signal?: AbortSignal; force?: boolean }): Promise<BriefingReport>;
+  job(payload: unknown, jctx: JobCtx): Promise<BriefingReport>;
+}
+
+export function createBriefing(ctx: ProactiveContext, cards: CardRepo, events: EventsSource): Briefing {
+  const { agent, clock, db, settings } = ctx;
+
+  const thread = (): number => {
+    const saved = stateGet<number>(ctx, THREAD_KEY);
+    if (saved !== undefined && threadInfo(ctx, saved)) return saved;
+    const t = agent.createThread({ kind: 'automation', title: 'Morning briefing', hidden: true });
+    stateSet(ctx, THREAD_KEY, t.id);
+    return t.id;
+  };
+
+  const attentionItems = (since: number): string => {
+    const rows = db
+      .prepare<{ app_id: string; content: string; triage: string; triage_why: string | null }>(
+        `SELECT app_id, content, triage, triage_why FROM context_items
+         WHERE triage IN ('card','act','notify') AND COALESCE(occurred_at, ingested_at) >= ?
+         ORDER BY CASE triage_urgency WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, ingested_at DESC LIMIT 12`,
+      )
+      .all(since);
+    const lines = rows.map(
+      (r) => `- (${appName(ctx, r.app_id)}, ${r.triage}) ${truncate(r.content.replace(/\s+/g, ' '), 240)}`,
+    );
+    const active: Card[] = cards
+      .active()
+      .filter((c) => c.kind !== 'approval' && !c.dedupe_key?.startsWith('briefing:'));
+    for (const c of active.slice(0, 8))
+      lines.push(`- (Home card) ${truncate(c.title, 120)}${c.body ? `: ${truncate(c.body, 160)}` : ''}`);
+    return lines.length ? lines.join('\n') : '(nothing pending)';
+  };
+
+  const api: Briefing = {
+    async run(o = {}) {
+      const cfg = settings.get('briefing');
+      if (!cfg.enabled && !o.force) return { skipped: 'disabled' };
+      const zone = userTimeZone(ctx);
+      const now = clock.now();
+      const day = isoLocalDay(now, zone);
+      const existing = cards.byDedupeKey(briefingCardKey(day));
+      if (existing && !o.force) return { skipped: 'already briefed today', card_id: existing.id };
+
+      const today = await events.between(startOfLocalDay(now, zone), endOfLocalDay(now, zone));
+      const eventLines = today.length
+        ? today
+            .map((e) => {
+              const who = e.attendees?.length
+                ? ` with ${e.attendees
+                    .map((a) => a.name)
+                    .slice(0, 6)
+                    .join(', ')}`
+                : '';
+              return `- ${localHHMM(e.starts_at, zone)}${e.ends_at ? `–${localHHMM(e.ends_at, zone)}` : ''} ${e.title}${
+                e.location ? ` @ ${e.location}` : ''
+              }${who}`;
+            })
+            .join('\n')
+        : '(no events found)';
+      const prompt = renderPrompt(ctx.prompts.briefing, {
+        user_name: settings.get('user_name') || 'the user',
+        today: `${humanDay(now, zone, settings.get('locale'))} (${day})`,
+        timezone: zone,
+        profile: profileText(ctx),
+        events: eventLines,
+        items: attentionItems(now - DAY),
+      });
+      const runId = await agent.startRun(thread(), 'schedule', [
+        {
+          role: 'context',
+          kind: 'context_item',
+          content: prompt,
+          data: { purpose: 'briefing', day },
+          occurred_at: now,
+        },
+      ]);
+      const outcome = await agent.waitRun(runId, {
+        timeoutMs: BRIEFING_WAIT_MS,
+        ...(o.signal ? { signal: o.signal } : {}),
+      });
+      const text = outcome.finalText?.trim();
+      if (outcome.run.status !== 'ok' || !text) {
+        throw new Error(`briefing run ended ${outcome.run.status}${outcome.run.error ? `: ${outcome.run.error}` : ''}`);
+      }
+      const card = cards.upsert(
+        {
+          kind: 'text',
+          title: `Morning briefing · ${humanDay(now, zone, settings.get('locale'))}`,
+          body: truncate(
+            text
+              .split('\n')
+              .find((l) => l.trim())
+              ?.replace(/^#+\s*/, '') ?? '',
+            200,
+          ),
+          data: { markdown: text, icon: 'sun-horizon' },
+          priority: 70,
+          dedupe_key: briefingCardKey(day),
+          expires_at: endOfLocalDay(now, zone),
+          source_context_ids: today.flatMap((e) => (e.context_item_id ? [e.context_item_id] : [])),
+        },
+        { urgency: 'normal' },
+      );
+      return { card_id: card.id, run_id: runId };
+    },
+
+    async job(payload, jctx) {
+      jctx.extendLease(BRIEFING_WAIT_MS + MINUTE);
+      const force = !!payload && typeof payload === 'object' && (payload as { force?: unknown }).force === true;
+      try {
+        return await api.run({ signal: jctx.signal, force });
+      } catch (err) {
+        // A briefing that keeps failing past mid-day is no longer useful.
+        const hour = Number(localHHMM(clock.now(), userTimeZone(ctx)).slice(0, 2));
+        if (hour >= 14) throw new NonRetryableError(String(err));
+        throw err;
+      }
+    },
+  };
+  return api;
+}

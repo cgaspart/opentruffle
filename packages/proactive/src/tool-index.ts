@@ -1,0 +1,102 @@
+import { ALWAYS_WRITE_PATTERNS, type SqlDb, type ToolAnnotations } from '@opentruffle/shared';
+import { parseJson } from './util.js';
+
+/**
+ * Read-only view of the apps package's `tool_index` (§3.3): qualified app tools
+ * (`<app>.<connection>.<tool>`) with their annotations. Proactive uses it to find a connection's
+ * read-only tools (calendar events, onboarding research) and to refuse write tools where only
+ * reads are acceptable (live cards). Built-in tools are not indexed.
+ */
+
+export interface IndexedTool {
+  qualified_name: string;
+  app_id: string;
+  connection_id: string | null;
+  name: string;
+  description: string;
+  annotations: ToolAnnotations;
+}
+
+interface Row {
+  qualified_name: string;
+  app_id: string;
+  connection_id: string | null;
+  name: string;
+  description: string;
+  annotations: string;
+}
+
+const COLS = 'qualified_name, app_id, connection_id, name, description, annotations';
+const T_COLS = COLS.split(', ')
+  .map((c) => `t.${c}`)
+  .join(', ');
+
+const toTool = (r: Row): IndexedTool => ({
+  qualified_name: r.qualified_name,
+  app_id: r.app_id,
+  connection_id: r.connection_id,
+  name: r.name,
+  description: r.description,
+  annotations: parseJson<ToolAnnotations>(r.annotations, {}),
+});
+
+/** The bare tool name of a qualified `<app>.<connection>.<tool>` (or the name itself). */
+export function bareName(name: string): string {
+  const parts = name.split('.');
+  return parts.length >= 3 ? parts.slice(2).join('.') : name;
+}
+
+/** Whether an app tool only reads (mirrors the permission gate's `isWrite`, §4.3). */
+export function isReadOnlyTool(t: Pick<IndexedTool, 'name' | 'annotations'>): boolean {
+  const a = t.annotations;
+  return (
+    a.readOnlyHint === true &&
+    a.destructiveHint !== true &&
+    a.payment !== true &&
+    !ALWAYS_WRITE_PATTERNS.some((re) => re.test(bareName(t.name)))
+  );
+}
+
+/** One indexed tool by qualified name (undefined for built-ins and unknown names). */
+export function indexedTool(db: SqlDb, qualifiedName: string): IndexedTool | undefined {
+  try {
+    const r = db.prepare<Row>(`SELECT ${COLS} FROM tool_index WHERE qualified_name = ?`).get(qualifiedName);
+    return r ? toTool(r) : undefined;
+  } catch {
+    return undefined; // tool_index unavailable
+  }
+}
+
+/**
+ * Read-only indexed tools, optionally of one connection and/or with one bare name, whose
+ * connection is usable (status ok, app enabled).
+ */
+export function readOnlyTools(db: SqlDb, o: { connectionId?: string; name?: string } = {}): IndexedTool[] {
+  const where: string[] = [];
+  const vals: string[] = [];
+  if (o.connectionId !== undefined) {
+    where.push('t.connection_id = ?');
+    vals.push(o.connectionId);
+  }
+  if (o.name !== undefined) {
+    where.push('t.name = ?');
+    vals.push(o.name);
+  }
+  let rows: Row[];
+  try {
+    rows = db
+      .prepare<Row>(
+        `SELECT ${T_COLS}
+         FROM tool_index t
+         LEFT JOIN connections c ON c.id = t.connection_id
+         LEFT JOIN apps a ON a.id = t.app_id
+         WHERE COALESCE(c.status, 'ok') = 'ok' AND COALESCE(a.enabled, 1) = 1
+           ${where.length ? `AND ${where.join(' AND ')}` : ''}
+         ORDER BY t.qualified_name`,
+      )
+      .all(...vals);
+  } catch {
+    return [];
+  }
+  return rows.map(toTool).filter(isReadOnlyTool);
+}
