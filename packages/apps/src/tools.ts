@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  type App,
   BUILTIN_TOOL_ARGS,
   type Connection,
   JOB_TYPES,
@@ -14,6 +15,7 @@ import {
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { type AppsRuntime, connectionCtx, isRejectedRefresh } from './connections.js';
+import { setupRequest, signInRequest, USER_ACTION_KEY } from './convo.js';
 import { appSlug, describeManifest, qualifiedToolName } from './manifest.js';
 import { contentToText, McpAuthError, McpUnavailableError } from './mcp-manager.js';
 
@@ -281,6 +283,32 @@ export function registerToolIndexJob(rt: AppsRuntime): void {
 
 const errorResult = (content: string): ToolResult => ({ content, isError: true });
 
+const SIGN_IN_HINT = 'They can sign in again from the prompt shown in the conversation, or in Settings → Apps.';
+
+/** A failed call because the connection must be signed in again: ask the user inline (C5). */
+function signInResult(app: App, conn: Connection, content: string, detail?: string): ToolResult {
+  return {
+    content: `${content}. ${SIGN_IN_HINT}`,
+    isError: true,
+    data: { [USER_ACTION_KEY]: signInRequest({ appId: app.id, appName: app.name, connection: conn, detail }) },
+  };
+}
+
+/** A built-in tool failed and its connection now needs sign-in (A5 tripped): add the prompt. */
+function withSignInPrompt(rt: AppsRuntime, app: App, conn: Connection, res: ToolResult): ToolResult {
+  if (!res.isError || rt.repo.connection(conn.id)?.status !== 'needs_auth') return res;
+  const prompt = signInRequest({ appId: app.id, appName: app.name, connection: conn });
+  const data =
+    res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+      ? { ...(res.data as Record<string, unknown>), [USER_ACTION_KEY]: prompt }
+      : { ...(res.data !== undefined ? { result: res.data } : {}), [USER_ACTION_KEY]: prompt };
+  return {
+    ...res,
+    content: `${res.content}\n${app.name} (${conn.label}) needs the user to sign in again. ${SIGN_IN_HINT}`,
+    data,
+  };
+}
+
 /** `AppsApi.callTool`: execute an indexed app tool. The permission gate ran in the agent already. */
 export async function callAppTool(
   rt: AppsRuntime,
@@ -295,7 +323,7 @@ export async function callAppTool(
   if (!conn || !app) return errorResult(`the app behind ${qualifiedName} was removed`);
   if (!app.enabled || conn.status === 'disabled') return errorResult(`${app.name} (${conn.label}) is disabled`);
   if (conn.status === 'needs_auth') {
-    return errorResult(`${app.name} (${conn.label}) needs the user to sign in again (Settings → Apps → Reconnect)`);
+    return signInResult(app, conn, `${app.name} (${conn.label}) needs the user to sign in again`);
   }
   if (rt.deps.settings.get('airgap') && app.manifest.requires_internet) {
     return errorResult(`${app.name} needs the internet and air-gap mode is on`);
@@ -311,12 +339,12 @@ export async function callAppTool(
     try {
       const res = await tool.execute(a, { ...ctx, connectionId: conn.id });
       if (!res.isError) await rt.authOk(conn.id);
-      return res;
+      return withSignInPrompt(rt, app, conn, res);
     } catch (err) {
       // A revoked refresh token surfaces from ctx.secret('access_token'): count it (A5).
       if (isRejectedRefresh(err)) {
         await rt.authFailed(conn.id, err.message);
-        return errorResult(`${app.name} (${conn.label}) could not sign in: ${err.message}`);
+        return signInResult(app, conn, `${app.name} (${conn.label}) could not sign in: ${err.message}`, err.message);
       }
       if ((err as Error).name === 'AbortError' || ctx.signal.aborted) return errorResult('cancelled');
       return errorResult(`${entry.name} failed: ${(err as Error).message}`);
@@ -338,7 +366,7 @@ export async function callAppTool(
   } catch (err) {
     if (err instanceof McpAuthError) {
       await rt.authFailed(conn.id, err.message);
-      return errorResult(`${app.name} rejected our credentials: ${err.message}`);
+      return signInResult(app, conn, `${app.name} rejected our credentials: ${err.message}`, err.message);
     }
     if ((err as Error).name === 'AbortError' || ctx.signal.aborted) return errorResult('cancelled');
     if (err instanceof McpUnavailableError) return errorResult(err.message);
@@ -353,9 +381,16 @@ export interface AppsToolsDeps {
   search(
     q: string,
   ): Promise<{ bundle_id: string; name: string; description: string; installed?: boolean; builtin: boolean }[]>;
-  install(
-    source: string,
-  ): Promise<{ status: string; app_id: string; error: string | null; session_id: string; prompt_type: string | null }>;
+  install(source: string): Promise<{
+    status: string;
+    app_id: string;
+    /** The app's display name once the source resolved (else the app id or the source). */
+    app_name: string;
+    connection_id: string | null;
+    error: string | null;
+    session_id: string;
+    prompt_type: string | null;
+  }>;
   uninstall(appId: string): Promise<void>;
 }
 
@@ -399,7 +434,8 @@ export function appsToolProvider(d: AppsToolsDeps): ToolProvider {
       name: 'app_install',
       description:
         'Install an app: a catalog bundle id, an OCI image, a git URL, a local path or a remote MCP server URL. ' +
-        'Always needs the user’s approval. Sign-in steps are finished by the user in Settings → Apps.',
+        'Always needs the user’s approval. When the app needs the user (a sign-in, a few details), a setup prompt ' +
+        'appears in the conversation for them to finish; tell them it is there.',
       inputSchema: schema(BUILTIN_TOOL_ARGS.app_install),
       annotations: { readOnlyHint: false, destructiveHint: false },
       async execute(args) {
@@ -428,9 +464,19 @@ export function appsToolProvider(d: AppsToolsDeps): ToolProvider {
               data: s,
             };
           }
+          const prompt = setupRequest({
+            sessionId: s.session_id,
+            appId: s.app_id || p.data.source,
+            appName: s.app_name || s.app_id || p.data.source,
+            connectionId: s.connection_id,
+            promptType: s.prompt_type,
+            source: p.data.source,
+          });
           return {
-            content: `Installation of ${s.app_id || p.data.source} has started and needs the user (${s.prompt_type ?? 'setup'}): ask them to finish it in Settings → Apps.`,
-            data: s,
+            content:
+              `Installation of ${prompt.app_name} has started and needs the user (${s.prompt_type ?? 'setup'}). ` +
+              'A setup prompt is shown in the conversation: ask them to finish it there (or in Settings → Apps).',
+            data: { ...s, [USER_ACTION_KEY]: prompt },
           };
         } catch (err) {
           return errorResult(`installation failed: ${(err as Error).message}`);

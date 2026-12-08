@@ -51,6 +51,25 @@ export class ThreadError extends Error {
   }
 }
 
+/**
+ * `thread_kind` of every Convo thread. Truffle's thread JSON names the conversation backend there
+ * ("NODE": the node store Convo moved to from the legacy Chat/Task backend); opentruffle has only
+ * that backend. What the thread is for stays in `kind`.
+ */
+export const THREAD_KIND_NODE = 'NODE' as const;
+
+/**
+ * Thread JSON as the agent serves it: the shared Thread plus Truffle's `has_unread` and
+ * `thread_kind` (docs/research/truffle-site.md, API parity). Contract gap: the shared Thread schema
+ * does not list them, so a client that parses responses with it drops them; nothing in the
+ * workspace depends on them (`unread_count > 0` and `kind` carry the same information).
+ */
+export type ThreadJson = Thread & {
+  /** `unread_count > 0`. */
+  has_unread: boolean;
+  thread_kind: typeof THREAD_KIND_NODE;
+};
+
 /** Threads that never appear in the Convo list unless `include_hidden` (C3). */
 const ALWAYS_HIDDEN: readonly ThreadKind[] = ['bulletin', 'system'];
 
@@ -64,16 +83,18 @@ export class ThreadStore {
     private readonly isRunning: (threadId: number) => boolean,
   ) {}
 
-  private toThread(r: ThreadRow): Thread {
+  private toThread(r: ThreadRow): ThreadJson {
     const unread = this.db
       .prepare<{ n: number }>(
         `SELECT COUNT(*) AS n FROM nodes WHERE thread_id = ? AND id > ? AND role = 'assistant' AND kind = 'message'
            AND status <> 'streaming'`,
       )
       .get(r.id, r.last_read_node_id ?? 0);
+    const unreadCount = unread?.n ?? 0;
     return {
       id: r.id,
       kind: r.kind,
+      thread_kind: THREAD_KIND_NODE,
       title: r.title,
       parent_thread_id: r.parent_thread_id,
       parent_node_id: r.parent_node_id,
@@ -81,7 +102,8 @@ export class ThreadStore {
       hidden: r.hidden === 1,
       last_read_node_id: r.last_read_node_id,
       latest_node_id: r.latest_node_id,
-      unread_count: unread?.n ?? 0,
+      unread_count: unreadCount,
+      has_unread: unreadCount > 0,
       slot_hint: r.slot_hint === null ? null : (r.slot_hint as SlotId),
       running: this.isRunning(r.id),
       created_at: r.created_at,
@@ -89,25 +111,25 @@ export class ThreadStore {
     };
   }
 
-  get(id: number): Thread | undefined {
+  get(id: number): ThreadJson | undefined {
     const r = this.db.prepare<ThreadRow>('SELECT * FROM threads WHERE id = ?').get(id);
     return r ? this.toThread(r) : undefined;
   }
 
-  require(id: number): Thread {
+  require(id: number): ThreadJson {
     const t = this.get(id);
     if (!t) throw new ThreadError('not_found', `thread ${id} not found`);
     return t;
   }
 
-  list(o: { includeHidden?: boolean } = {}): Thread[] {
+  list(o: { includeHidden?: boolean } = {}): ThreadJson[] {
     const rows = this.db.prepare<ThreadRow>('SELECT * FROM threads ORDER BY updated_at DESC, id ASC').all();
     return rows
       .filter((r) => o.includeHidden || (r.hidden === 0 && !ALWAYS_HIDDEN.includes(r.kind)))
       .map((r) => this.toThread(r));
   }
 
-  find(q: { card_id?: string; kind?: ThreadKind }): Thread | undefined {
+  find(q: { card_id?: string; kind?: ThreadKind }): ThreadJson | undefined {
     const where: string[] = [];
     const vals: unknown[] = [];
     if (q.card_id !== undefined) {
@@ -126,7 +148,7 @@ export class ThreadStore {
     return r ? this.toThread(r) : undefined;
   }
 
-  create(input: ThreadCreate, inlinedTools: string[] = []): Thread {
+  create(input: ThreadCreate, inlinedTools: string[] = []): ThreadJson {
     const t = ThreadCreate.parse(input);
     let parentThreadId = t.parent_thread_id ?? null;
     if (t.parent_node_id !== undefined) {
@@ -164,7 +186,7 @@ export class ThreadStore {
     id: number,
     patch: Partial<{ title: string | null; hidden: boolean; last_read_node_id: number | null }>,
     o: { touch?: boolean } = {},
-  ): Thread {
+  ): ThreadJson {
     this.require(id);
     const sets: string[] = [];
     const vals: unknown[] = [];
@@ -189,7 +211,7 @@ export class ThreadStore {
   }
 
   /** Mark read up to `nodeId` (default: the latest node). Never moves the marker backwards. */
-  markRead(id: number, nodeId?: number): Thread {
+  markRead(id: number, nodeId?: number): ThreadJson {
     const t = this.require(id);
     let target: number | null;
     if (nodeId !== undefined) {
@@ -205,7 +227,7 @@ export class ThreadStore {
     return this.update(id, { last_read_node_id: target }, { touch: false });
   }
 
-  emitUpdated(id: number): Thread {
+  emitUpdated(id: number): ThreadJson {
     const thread = this.require(id);
     this.bus.emit('thread.updated', { thread });
     return thread;

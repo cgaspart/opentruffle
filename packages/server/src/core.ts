@@ -313,6 +313,8 @@ export function createCore(o: CoreOptions): Core {
     vault,
     fetch: fetchFn,
     attachments: agent.attachments,
+    // Inline setup and sign-in prompts in Convo (C5): apps reports, the agent keeps the nodes.
+    convo: agent.userActions,
     ...(podmanSocket && o.podman !== false ? { podmanSocket } : {}),
     ...(o.podman === false ? { podmanRunner: null } : {}),
     ...(o.appsProcessRunner ? { processRunner: o.appsProcessRunner } : {}),

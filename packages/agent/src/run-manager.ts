@@ -68,6 +68,7 @@ import type { ThreadStore } from './threads.js';
 import type { AgentGate } from './tools/gate.js';
 import { audit, isWriteCall } from './tools/gate.js';
 import type { Registry } from './tools/registry.js';
+import { type UserActions, userActionOf } from './user-actions.js';
 import {
   AgentError,
   type AgentLimitValues,
@@ -124,6 +125,8 @@ export interface RunManagerDeps {
   dream?: () => Pick<DreamApi, 'status' | 'wake' | 'noteActivity'>;
   /** Link previews for stored messages (C6, C14). */
   unfurler?: LinkUnfurler;
+  /** Pending sign-in/setup prompts requested by tool results (C5). */
+  userActions?: UserActions;
   newId: () => string;
   limits?: Partial<RunLimits>;
   /** How often a run waiting for Dream checks whether training finished. */
@@ -1504,6 +1507,17 @@ export class RunManager {
     this.d.nodes.patchData(actionId, { status: ok ? 'ok' : 'error', ...(progress ? { progress } : {}) });
   }
 
+  /**
+   * Finish a call's action chip from its result. A result that asks the user to do something
+   * (`data.user_action`: finish an app setup, sign in) leaves the chip waiting with
+   * `pending_user_response` set instead (C5), until apps reports the outcome.
+   */
+  private settleAction(actionId: number | undefined, result: ToolResult, progress?: string): void {
+    const req = actionId !== undefined && this.d.userActions ? userActionOf(result.data) : null;
+    if (req && actionId !== undefined && this.d.userActions?.attach(actionId, req)) return;
+    this.finishAction(actionId, result.isError !== true, progress);
+  }
+
   private onToolEnd(
     st: RunState,
     call: RuntimeToolCall,
@@ -1518,7 +1532,7 @@ export class RunManager {
       blocked: o.blocked,
       ...(resolved?.appId ? { qualified: resolved.name } : {}),
     });
-    this.finishAction(st.actions.get(call.id), result.isError !== true, st.progress.get(call.id));
+    this.settleAction(st.actions.get(call.id), result, st.progress.get(call.id));
     if (result.citations?.length) st.citations.push(...result.citations);
   }
 
@@ -1622,7 +1636,7 @@ export class RunManager {
         durationMs: Math.round(performance.now() - started),
         ...(resolved.appId ? { qualified: resolved.name } : {}),
       });
-      this.finishAction(action?.id, result.isError !== true, st.progress.get(callId));
+      this.settleAction(action?.id, result, st.progress.get(callId));
       if (result.citations?.length) st.citations.push(...result.citations);
       if (st.exec.controller.signal.aborted) return 'done';
     }
@@ -1957,6 +1971,8 @@ export class RunManager {
       });
       if (this.d.threads.get(threadId)) {
         const label = `${resolved.name} (approved)`;
+        const req = this.d.userActions ? userActionOf(result.data) : null;
+        if (req && this.d.userActions?.request(threadId, req, { tool: resolved.name, label })) return;
         this.d.nodes.insert(threadId, {
           role: NODE_ROLE_BY_KIND.action,
           kind: 'action',

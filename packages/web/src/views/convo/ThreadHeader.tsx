@@ -1,5 +1,5 @@
 import type { Thread } from '@opentruffle/shared';
-import { GitBranch, ListBullets, MagnifyingGlass } from '@phosphor-icons/react';
+import { CornersIn, GitBranch, ListBullets, MagnifyingGlass } from '@phosphor-icons/react';
 import { useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { IconButton } from '../../components/ui/Button';
@@ -7,8 +7,12 @@ import { useNode, useRenameThread, useThreads } from '../../lib/convo';
 import { threadTitle, unreadTotal } from '../../lib/convo-cache';
 import { useUiStore } from '../../lib/stores';
 import { errorMessage, toast } from '../../lib/toast';
+import { minimizeTarget } from './user-action';
 
-/** Title (tap to rename), side-chat drawer and search (§5.3 ThreadHeader). */
+/**
+ * Title (tap to rename), side-chat drawer, search and, top-right, minimize (§5.3 ThreadHeader;
+ * the Truffle demo's collapse icon): it folds the conversation back to Home, or into its card.
+ */
 export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined; threadId: number }) {
   const navigate = useNavigate();
   const setDrawer = useUiStore((s) => s.setDrawer);
@@ -109,9 +113,19 @@ export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined;
               </button>
             ) : null}
           </div>
-          <IconButton label="Search conversations" tone="glass" onClick={() => setSearch(true)}>
-            <MagnifyingGlass size={19} />
-          </IconButton>
+          <div className="flex items-center gap-1.5">
+            <IconButton label="Search conversations" tone="glass" onClick={() => setSearch(true)}>
+              <MagnifyingGlass size={19} />
+            </IconButton>
+            <IconButton
+              label={thread?.kind === 'card' ? 'Minimize to its card' : 'Minimize'}
+              tone="glass"
+              data-testid="convo-minimize"
+              onClick={() => void navigate(minimizeTarget(thread))}
+            >
+              <CornersIn size={19} />
+            </IconButton>
+          </div>
         </div>
       </div>
     </header>

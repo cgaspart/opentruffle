@@ -19,6 +19,7 @@ import {
   type ToolIndexEntry,
   type Vault,
 } from '@opentruffle/shared';
+import type { AppsConvoPort } from './convo.js';
 import { labelKey } from './manifest.js';
 import { McpAuthError, type McpPool } from './mcp-manager.js';
 import { OAuthError, type OAuthHttp, type OAuthPlan, refreshTokens, tokenExpired } from './oauth.js';
@@ -489,6 +490,8 @@ export interface AppsRuntime {
   authOk(connectionId: string): Promise<void>;
   /** Long-running background processes (`default_schedule: {kind: always}`). */
   supervisor: BackgroundSupervisor;
+  /** Convo's inline setup and sign-in prompts (AppsOptions.convo); absent → nothing to tell. */
+  convo?: AppsConvoPort;
   /** Per-runtime single-flight OAuth refresh table keyed by vault ref. */
   refreshing?: Map<string, RefreshSlot>;
 }

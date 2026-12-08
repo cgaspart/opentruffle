@@ -20,6 +20,7 @@ import {
   connectionCtx,
   isRejectedRefresh,
 } from './connections.js';
+import { notifyConvo, signInRequest } from './convo.js';
 import { McpAuthError } from './mcp-manager.js';
 import { LINE_OVERFLOW_MARKER } from './runners/exec.js';
 
@@ -109,6 +110,10 @@ export async function recordAuthFailure(rt: AppsRuntime, connectionId: string, d
   } catch (err) {
     rt.deps.log.error('could not create the sign-in card', { connection: connectionId, err: String(err) });
   }
+  // Truffle tells you in Convo when an app needs sign-in: an inline prompt in Main as well.
+  notifyConvo(rt, (c) =>
+    c.needsSignIn(signInRequest({ appId: conn.app_id, appName, connection: conn, ...(detail ? { detail } : {}) })),
+  );
   await rt.deps.notifier
     .notify({
       title: `${appName} needs you to sign in`,
