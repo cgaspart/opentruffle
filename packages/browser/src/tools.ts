@@ -135,6 +135,11 @@ export interface BrowserToolsHost {
   secrets(profile: string): Promise<Record<string, unknown> | null>;
   /** Host name resolution for the URL check (default: dns.lookup). */
   lookup?: HostLookup;
+  /**
+   * Per-site navigation grants (see site-grants.ts): null when a page of `url` may be shown in
+   * this profile, else why not. Absent: every site may be shown.
+   */
+  access?(profile: string, url: string): string | null;
 }
 
 /** Shortest secret redacted from snapshots (shorter strings would blank out ordinary text). */
@@ -148,6 +153,15 @@ const jsonSchemaOf = (s: z.ZodType): JSONSchema => {
   >;
   return rest;
 };
+
+/** The host of a URL for link text ("www.amctheatres.com"), or "the site". */
+function hostLabel(url: string): string {
+  try {
+    return new URL(url).hostname || 'the site';
+  } catch {
+    return 'the site';
+  }
+}
 
 function failure(err: unknown, profile: string): ToolResult {
   if (err instanceof BrowserError) {
@@ -204,6 +218,11 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
     typedSecrets.set(profile, set);
   };
   const where = (p: PageInfo, profile: string) => redact(profile, `${p.title || '(untitled)'} — ${p.url}`);
+  /** A page the user has not granted for a signed-in profile: report it without its content. */
+  const denied = (profile: string, url: string): ToolResult | null => {
+    const reason = host.access?.(profile, url) ?? null;
+    return reason ? { content: reason, isError: true, data: { profile, blocked: true } } : null;
+  };
 
   const tool = <S extends z.ZodType>(
     name: string,
@@ -248,11 +267,16 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
           airgap: host.airgap(),
           ...(host.lookup ? { lookup: host.lookup } : {}),
         });
+        const before = denied(profile, url.href);
+        if (before) return before;
         refsByProfile.delete(profile);
         const page = await host.driver.open(profile, url.href, signalOf(ctx));
+        const after = denied(profile, page.url || url.href);
+        if (after) return after;
         const login_url = host.loginUrl(profile, page.url || url.href);
+        const site = hostLabel(page.url || url.href);
         return {
-          content: `Opened ${where(page, profile)} (profile ${profile}). Read it with browser_snapshot. If the site asks the user to sign in, send them this link to sign in themselves: ${login_url}`,
+          content: `Opened ${where(page, profile)} (profile ${profile}). Read it with browser_snapshot. If the site asks the user to sign in, send them this Markdown link to sign in themselves: [Sign in to ${site}](${login_url})`,
           data: { ...page, profile, login_url },
         };
       },
@@ -264,6 +288,11 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       READ,
       async (_a, profile, ctx) => {
         const s = await host.driver.snapshot(profile, signalOf(ctx));
+        const blocked = denied(profile, s.url);
+        if (blocked) {
+          refsByProfile.delete(profile);
+          return blocked;
+        }
         refsByProfile.set(profile, s.refs);
         const full = redact(profile, s.text);
         const text = full.length > SNAPSHOT_CHARS ? `${full.slice(0, SNAPSHOT_CHARS)}\n… (truncated)` : full;
@@ -285,6 +314,8 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       WRITE,
       async (a, profile, ctx) => {
         const page = await host.driver.click(profile, a.ref, signalOf(ctx));
+        const blocked = denied(profile, page.url);
+        if (blocked) return blocked;
         return {
           content: `Clicked ${a.ref}. Now on ${where(page, profile)}. Take a new snapshot before using refs again.`,
           data: { url: redact(profile, page.url), title: redact(profile, page.title), profile },
@@ -341,6 +372,8 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
           ...signalOf(ctx),
         });
         for (const v of used) rememberSecret(profile, v);
+        const blocked = denied(profile, page.url);
+        if (blocked) return blocked;
         return {
           content: `Typed into ${a.ref}${a.submit ? ' and pressed Enter' : ''}. Now on ${where(page, profile)}. Take a new snapshot before using refs again.`,
           data: { url: redact(profile, page.url), title: redact(profile, page.title), profile },
@@ -354,6 +387,8 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       WRITE,
       async (a, profile, ctx) => {
         const r = await host.driver.select(profile, a.ref, a.value, signalOf(ctx));
+        const blocked = denied(profile, r.url);
+        if (blocked) return blocked;
         return {
           content: `Selected ${r.selected.join(', ') || a.value} in ${a.ref}. Now on ${where(r, profile)}.`,
           data: { url: redact(profile, r.url), title: redact(profile, r.title), selected: r.selected, profile },
@@ -367,6 +402,8 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       READ,
       async (a, profile, ctx) => {
         const shot = await host.driver.screenshot(profile, { fullPage: a.full_page === true, ...signalOf(ctx) });
+        const blocked = denied(profile, shot.url);
+        if (blocked) return blocked;
         const att = await host.saveScreenshot(shot.png, { url: shot.url, title: shot.title, profile });
         return {
           content: `Screenshot of ${where(shot, profile)} saved as attachment ${att.id} (PNG, ${Math.ceil(att.bytes / 1024)} KB).`,

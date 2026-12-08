@@ -9,6 +9,8 @@ const SECTIONS: [id: string, title: string, ready: string][] = [
   ['apps', 'Apps', 'installed-apps'],
   ['permissions', 'Permissions', 'permission-matrix'],
   ['schedules', 'Schedules', 'schedules'],
+  ['tools', 'Tools', 'user-tools'],
+  ['browser', 'Browser', 'browser-profiles'],
   ['dream', 'Dreaming', 'dream-settings'],
   ['audio', 'Audio', 'voice'],
   ['models', 'Models', 'model-profile'],

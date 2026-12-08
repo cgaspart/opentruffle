@@ -44,7 +44,7 @@ import {
 import { type ContextSocketServer, createAppsHttp, createContextSocketServer } from './http.js';
 import { createInstaller, InstallError, type Installer } from './installer.js';
 import { createMcpPool, type McpPool } from './mcp-manager.js';
-import { OAuthError } from './oauth.js';
+import { clientMetadataUrlFor, OAuthError } from './oauth.js';
 import { type Exec, nodeExec } from './runners/exec.js';
 import { CONTAINER_CONTEXT_SOCKET, createPodmanRunner, type PodmanRunner } from './runners/podman.js';
 import { createProcessRunner } from './runners/process.js';
@@ -114,8 +114,12 @@ export interface AppsOptions {
    * (default `<data_dir>/run/apps-context.sock` whenever Podman is enabled; `null` disables it).
    */
   contextSocket?: string | null;
-  /** Publish a client ID metadata document at this https URL (only when authorization servers can reach the box). */
-  clientMetadataUrl?: string;
+  /**
+   * Publish a client ID metadata document at this https URL (only when authorization servers can
+   * reach the box). Default: derived from `config.server.public_url` (clientMetadataUrlFor);
+   * `null` turns it off.
+   */
+  clientMetadataUrl?: string | null;
   keepAliveMs?: number;
   /** Install routes wait this long for quick steps (default 1500 ms). */
   httpWaitMs?: number;
@@ -173,6 +177,8 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   const fetchFn = deps.fetch ?? globalThis.fetch.bind(globalThis);
   const dataDir = deps.config.data_dir;
   const keepAliveMs = deps.keepAliveMs ?? APP_LIMITS.mcpKeepAliveMs;
+  const clientMetadataUrl =
+    deps.clientMetadataUrl === undefined ? clientMetadataUrlFor(deps.config.server.public_url) : deps.clientMetadataUrl;
   const vault =
     deps.vault ??
     createFileVault({
@@ -318,7 +324,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
       process: deps.coreUrl?.process ?? `http://127.0.0.1:${deps.config.server.port}`,
       container: deps.coreUrl?.container ?? `unix://${CONTAINER_CONTEXT_SOCKET}`,
     },
-    ...(deps.clientMetadataUrl ? { clientMetadataUrl: deps.clientMetadataUrl } : {}),
+    ...(clientMetadataUrl ? { clientMetadataUrl } : {}),
     runners: { process: deps.processRunner ?? createProcessRunner({ log }), ...(podman ? { podman } : {}) },
     pool,
     foreground,

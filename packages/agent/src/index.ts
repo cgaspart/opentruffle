@@ -377,7 +377,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
 /** The agent's HTTP routes (threads, nodes, messages, approvals, search, attachments, run events). */
 export function http(deps: AgentFactoryDeps): Hono {
   const agent = createAgent(deps);
-  return createAgentHttp({
+  const app = createAgentHttp({
     bus: deps.bus,
     log: deps.log.child({ pkg: 'agent' }),
     threads: agent.threads,
@@ -389,6 +389,12 @@ export function http(deps: AgentFactoryDeps): Hono {
     approvals: agent.approvals,
     createSide: agent.createSide,
   });
+  // A10: per-tool icons for the Convo trace. Not in the shared API contract (api.ts) yet.
+  app.get('/tools/icons', (c) => {
+    c.header('cache-control', 'private, max-age=60');
+    return c.json({ icons: agent.dynamic.toolIcons() });
+  });
+  return app;
 }
 
 /** The 'agent' tool provider (already registered on the agent's own registry). */

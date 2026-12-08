@@ -119,6 +119,7 @@ are one-shot: `packages`, `models` and `doctor` are skipped once done. Use
 | `--keep-iommu` | Uses `iommu=pt` instead of `amd_iommu=off`, for passthrough setups. GPU performance is slightly lower. `--no-keep-iommu` undoes it. |
 | `--no-dream` | Seeds `dream.enabled = false` and skips the about 114 GB Dream checkpoint and the smoke test. `--dream` undoes it. |
 | `--no-lan` | Turns off the LAN fallback (`https://opentruffle.local:7443`) and mDNS. `--lan` undoes it. |
+| `--public-url URL` | Sets `server.public_url` (an `https://` address reachable from the internet, such as a Tailscale Funnel or a reverse proxy). Links in pushes then point there, and remote MCP servers that support client ID metadata documents sign in without registering a client: the box serves `<URL>/api/oauth/client-metadata.json`. Private names (`.ts.net`, `.lan`, `.local`…) keep dynamic client registration. `OT_OAUTH_CLIENT_METADATA_URL` in the core environment overrides the derived address, or `off` disables it. |
 | `--version V` | Installs or updates to release V instead of the latest. |
 | `--release-tarball F` | Installs from a local tarball. `F.minisig` must sit next to it. Use this for offline installs. |
 | `--pubkey KEY\|FILE` | Supplies the minisign public key, for installs from a git checkout. |

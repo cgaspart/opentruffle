@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { StoredSecrets } from '../src/connections.js';
 import {
   type AppsModule,
+  appSettingsPath,
   authServerMetadataUrls,
   buildAuthorizeUrl,
   canonicalResource,
@@ -280,9 +281,18 @@ describe('installing a remote MCP server with OAuth', () => {
     expect(conn).toMatchObject({ status: 'needs_auth', consecutive_auth_failures: 3 });
     const card = h.cards.active().find((c) => c.dedupe_key === signInCardKey(id))!;
     expect(card).toMatchObject({ kind: 'action', title: 'Sign in to Notes again', connection_id: id });
-    expect(card.actions[0]).toMatchObject({ type: 'navigate', href: expect.stringContaining(`reconnect=${id}`) });
+    // A5: the card and the push open Settings → Apps (a route the PWA has) focused on the app,
+    // starting the reconnect flow of this connection.
+    const reconnectHref = `/settings/apps?id=${encodeURIComponent(conn.app_id)}&reconnect=${id}`;
+    expect(appSettingsPath(conn.app_id, id)).toBe(reconnectHref);
+    expect(card.actions[0]).toMatchObject({ type: 'navigate', href: reconnectHref });
     expect(h.notifications).toEqual([
-      expect.objectContaining({ title: 'Notes needs you to sign in', urgency: 'high', tag: signInCardKey(id) }),
+      expect.objectContaining({
+        title: 'Notes needs you to sign in',
+        urgency: 'high',
+        tag: signInCardKey(id),
+        link: reconnectHref,
+      }),
     ]);
     expect(h.events.filter((e) => e.type === 'app.needs_auth')).toHaveLength(1);
     // Further calls fail fast without contacting the server.

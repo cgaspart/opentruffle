@@ -3,6 +3,7 @@ import { CheckCircle, WarningCircle } from '@phosphor-icons/react';
 import { cx } from '../../components/ui/cx';
 import { Spinner } from '../../components/ui/Spinner';
 import { useStreamBuffer } from '../../lib/stores';
+import { ToolIcon, useToolIcons } from './ToolIcon';
 
 /** Inline status chip for an action ("Booking a table for 7pm", §1.2 C8). */
 export function ActionChip({ node }: { node: Node }) {
@@ -10,6 +11,7 @@ export function ActionChip({ node }: { node: Node }) {
   const buf = useStreamBuffer(node.id);
   const status = d.status ?? (node.status === 'error' ? 'error' : node.status === 'streaming' ? 'running' : 'ok');
   const progress = buf?.progress || d.progress;
+  const icons = useToolIcons();
   return (
     <div
       className={cx(
@@ -34,6 +36,11 @@ export function ActionChip({ node }: { node: Node }) {
           <WarningCircle size={16} weight="fill" />
         )}
       </span>
+      {d.tool ? (
+        <span className="text-ink-3" title={d.tool}>
+          <ToolIcon name={d.tool} icons={icons} size={13} />
+        </span>
+      ) : null}
       <span className="truncate font-medium">{d.label ?? (node.content || 'Working')}</span>
       {progress && status === 'running' ? <span className="truncate text-ink-3">{progress}</span> : null}
     </div>

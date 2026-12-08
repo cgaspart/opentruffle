@@ -1014,7 +1014,9 @@ export class MockBackend {
     const safe = normalize(decodeURIComponent(path)).replace(/^(\.\.[/\\])+/, '');
     let file = join(dir, safe);
     if (!file.startsWith(dir) || !existsSync(file) || statSync(file).isDirectory()) {
-      if (extname(safe) && extname(safe) !== '.html') {
+      // Like the box (server static.ts): a missing file of a static type is a 404; other dotted
+      // paths are client routes ending in an id (`/settings/apps/com.slack`).
+      if (extname(safe) && extname(safe) !== '.html' && extname(safe).toLowerCase() in MIME) {
         this.err(res, 404, 'not_found', path);
         return;
       }

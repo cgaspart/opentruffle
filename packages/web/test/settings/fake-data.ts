@@ -14,6 +14,7 @@ import type {
   ProfileEntry,
   Schedule,
   Settings,
+  UserTool,
 } from '@opentruffle/shared';
 
 /**
@@ -427,6 +428,87 @@ export function seedCatalog(): CatalogEntry[] {
     entry('org.telegram', 'Telegram', 'Chat with your assistant from Telegram.', ['chat']),
     entry('com.github', 'GitHub', 'Issues, pull requests and notifications.', ['dev']),
     entry('io.homeassistant', 'Home Assistant', 'Lights and sensors in your home.', ['home']),
+  ];
+}
+
+/** A third-party catalog app marked unofficial (MISSING-2). Not in seedCatalog: onboarding counts those. */
+export function seedUnofficialEntry(): CatalogEntry {
+  return {
+    bundle_id: 'dev.community.whoop',
+    name: 'Whoop (community)',
+    description: 'Recovery, sleep and strain from your Whoop account.',
+    version: '0.4.0',
+    manifest_url: 'https://raw.githubusercontent.com/opentruffle/apps/main/dev.community.whoop/manifest.json',
+    categories: ['health', 'unofficial'],
+    builtin: false,
+  };
+}
+
+// --- self-authored tools, skills and browser profiles (A13, A15, A16) ------------------------------
+
+export function seedUserTools(now: number): UserTool[] {
+  const tool = (name: string, description: string, input_schema: UserTool['input_schema'], version: number) => ({
+    id: `ut_${name}`,
+    name,
+    description,
+    input_schema,
+    path: `/var/lib/opentruffle/tools/${name}`,
+    version,
+    created_by_node_id: null,
+    enabled: true,
+    created_at: now - 3 * DAY,
+  });
+  return [
+    tool('prs_waiting', 'Gate: wake when GitHub PRs wait for my review', { type: 'object', properties: {} }, 2),
+    tool(
+      'weekly_digest',
+      'Summarise the week from mail and calendar',
+      { type: 'object', properties: { since: { type: 'string' } } },
+      1,
+    ),
+  ];
+}
+
+export const USER_TOOL_CODE: Record<string, string> = {
+  prs_waiting:
+    'def run(args, ot):\n    prs = ot.call_tool("github.me.list_review_requests", {}).json()\n    return {"wake": bool(prs), "context": f"{len(prs)} PRs wait for you"}\n',
+  weekly_digest: 'def run(args, ot):\n    return "digest"\n',
+};
+
+export function seedSkills(): {
+  name: string;
+  description: string;
+  source: 'installed' | 'data' | 'bundled';
+  app_id: string | null;
+}[] {
+  return [
+    { name: 'amc-tickets', description: 'Buy movie tickets on amctheatres.com', source: 'bundled', app_id: null },
+    {
+      name: 'led-effects',
+      description: 'Colour patterns for the LED ring',
+      source: 'installed',
+      app_id: 'dev.example.led',
+    },
+  ];
+}
+
+export interface FakeProfileAccess {
+  profile: string;
+  signed_in: boolean;
+  signed_in_at: number | null;
+  sites: { site: string; granted_at: number }[];
+}
+
+export function seedBrowserProfiles(now: number): FakeProfileAccess[] {
+  return [
+    {
+      profile: 'amc',
+      signed_in: true,
+      signed_in_at: now - 2 * DAY,
+      sites: [{ site: 'amctheatres.com', granted_at: now - 2 * DAY }],
+    },
+    { profile: 'default', signed_in: false, signed_in_at: null, sites: [] },
+    { profile: 'robinhood', signed_in: true, signed_in_at: now - DAY, sites: [] },
   ];
 }
 

@@ -46,10 +46,35 @@ ot_config_sync_repo() {
   ot_ok "releases now come from github.com/$repo ([updates] repo in $OT_CONFIG_FILE)"
 }
 
+# The box's public https base URL (--public-url): scheme, host and optional
+# port only. Core derives OAuth redirect and client-metadata URLs from it (A6).
+ot_valid_public_url() {
+  [[ "$1" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?/?$ ]]
+}
+
+# $OT_PUBLIC_URL without a trailing slash; dies on a malformed value.
+ot_public_url() {
+  ot_valid_public_url "$OT_PUBLIC_URL" || ot_die "invalid public URL '$OT_PUBLIC_URL'; expected https://host[:port]"
+  printf '%s' "${OT_PUBLIC_URL%/}"
+}
+
+# Record an explicit $OT_PUBLIC_URL as [server] public_url in an existing config.
+ot_config_sync_public_url() {
+  [[ -n "${OT_PUBLIC_URL:-}" && -f "$OT_CONFIG_FILE" ]] || return 0
+  local url
+  url=$(ot_public_url) || return 1
+  [[ "$(ot_toml_get server public_url 2>/dev/null || true)" == "$url" ]] && return 0
+  ot_config_update server public_url "\"$url\""
+  ot_ok "public URL set to $url ([server] public_url in $OT_CONFIG_FILE)"
+}
+
 # ot_render_toml PROFILE LAN_ENABLED(true|false) DREAM_ENABLED(true|false|'') UID [TRAINER_IMAGE]
 ot_render_toml() {
-  local profile=$1 lan=$2 dream=$3 uid=$4 trainer=${5:-} repo
+  local profile=$1 lan=$2 dream=$3 uid=$4 trainer=${5:-} repo public_url=''
   repo=$(ot_github_repo) || return 1
+  if [[ -n "${OT_PUBLIC_URL:-}" ]]; then
+    public_url=$(ot_public_url) || return 1
+  fi
   cat <<EOF
 # opentruffle configuration (spec §2.3), written by deploy/install.sh.
 # Restart core after editing:
@@ -61,6 +86,11 @@ log_level = "info"
 [server]
 host = "127.0.0.1"
 port = $OT_PORT_CORE
+EOF
+  if [[ -n "$public_url" ]]; then
+    printf '# Public https URL: OAuth redirects and the OAuth client metadata document.\npublic_url = "%s"\n' "$public_url"
+  fi
+  cat <<EOF
 
 [lan]
 enabled = $lan
@@ -182,6 +212,7 @@ ot_config_write() {
   if [[ -f "$OT_CONFIG_FILE" ]]; then
     ot_ok "keeping existing $OT_CONFIG_FILE"
     ot_config_sync_repo
+    ot_config_sync_public_url
     if [[ "$explicit_profile" == 1 ]]; then
       ot_config_update '' profile "\"$profile\""
     fi
@@ -193,6 +224,7 @@ ot_config_write() {
   # Validated here, outside the pipeline: a bad repository must stop the
   # install, not leave an empty config behind.
   ot_github_repo >/dev/null
+  if [[ -n "${OT_PUBLIC_URL:-}" ]]; then ot_public_url >/dev/null; fi
   ot_render_toml "$profile" "$lan" "$dream" "$uid" "$trainer" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
 }
 

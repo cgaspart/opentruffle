@@ -200,7 +200,12 @@ do not change.
 
 - **Built-in apps**: Gmail and Google Calendar (with Contacts), any IMAP/SMTP mailbox, CalDAV and
   CardDAV, Slack, Telegram, Discord, Spotify, Notion, GitHub, Home Assistant, a Files/Obsidian
-  folder, Alpha Vantage, arXiv and the Internet Archive.
+  folder, Alpha Vantage, arXiv, the Internet Archive, Mercury (business banking, with an API
+  token) and eBay (search and item details, with a developer keyset).
+- **Unofficial** marks integrations that do not use a public API the service offers for this
+  (community apps, and the bundled site skills, such as Robinhood, Kalshi, Booking.com, Uber and
+  AMC, that drive the website in the box browser). They can break when the site changes, and the
+  site's terms may not allow automation.
 - **Add an MCP server or app**: connect any remote MCP server by URL (with OAuth sign-in when it
   needs one), or install an app from a git URL, a container image or a local folder. You can
   also ask in Convo ("install the Whoop app"); installs always need your approval. The curated
@@ -230,11 +235,21 @@ sign-in card on Home and sends you a notification.
 
 **Signing in to websites.** For sites without an app, the assistant uses its own browser on the
 box. When it needs you to sign in, a card opens the browser in the app so you can log in
-yourself. Your cookies stay on the box, with a separate profile per site.
+yourself. Your cookies stay on the box, with a separate profile per site. A sign-in link the
+assistant posts in Convo opens the same page.
+
+Signing in does not by itself let the assistant browse with that account. In **Settings →
+Browser** each profile you signed in with lists the sites it may visit (tick "Let the assistant
+browse … with this sign-in" when you sign in, or add a site later); anything else is refused
+until you allow it. There you can also sign in again, stop allowing a site or delete a profile
+with its cookies. A profile you never signed in with, such as the default one, may browse
+anywhere.
 
 **Tools it writes itself.** Ask the assistant to automate something and it can write a small
 Python tool that combines your existing apps. Creating a tool always needs your approval. Tools
 run in an isolated container and call other apps only through the same permissions.
+**Settings → Tools** lists them with their code: turn one off, or delete it. It also lists the
+skills the assistant can read (bundled site skills, skills from apps and ones added on the box).
 
 **Frontier models** (off by default): in **Settings → Privacy** you can add an Anthropic or
 OpenAI key so the assistant can hand a hard question to a cloud model. It asks before each use
@@ -252,7 +267,8 @@ built-in automations. A schedule runs a prompt (or a tool) at:
 - a **cron** expression.
 
 An optional **gate** tool runs first; when it answers `wake: false`, the run is skipped without
-using the model. That makes cheap polling possible ("every 5 minutes, if a PR is assigned to me,
+using the model. The gate can be an app tool or a tool the assistant wrote itself. That makes
+cheap polling possible ("every 5 minutes, if a PR is assigned to me,
 message me on Slack").
 
 Missed runs while the box was off are combined into one run, and a schedule never overlaps

@@ -47,6 +47,11 @@ describe('static PWA serving', () => {
     expect(route.status).toBe(200);
     expect(await route.text()).toContain('opentruffle');
     expect((await app.request('/assets/index-old.js')).status).toBe(404);
+    expect((await app.request('/icons/missing.PNG')).status).toBe(404);
+    // A route ending in a dotted id (an app's bundle id) is a client route, not a file.
+    const app_ = await app.request('/settings/apps/com.slack?reconnect=conn_1');
+    expect(app_.status).toBe(200);
+    expect(await app_.text()).toContain('opentruffle');
     expect(await (await app.request('/api/nope')).json()).toEqual({ api: '/api/nope' });
     expect(await (await app.request('/v1/models')).json()).toEqual({ api: '/v1/models' });
     expect(await (await app.request('/mcp')).json()).toEqual({ api: '/mcp' });

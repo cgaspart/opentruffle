@@ -222,3 +222,28 @@ setup() {
   grep -q -- '--with-key=host --uid' "$STUB_LOG"
   [ "$(cat "$OT_VAPID_CRED")" = sealed ]
 }
+
+@test "toml: --public-url records server.public_url; a malformed one is refused" {
+  OT_PUBLIC_URL=https://box.example.com/ run ot_render_toml standard true "" 991
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'[server]\nhost = "127.0.0.1"\nport = 7300\n# Public https URL: OAuth redirects and the OAuth client metadata document.\npublic_url = "https://box.example.com"\n\n[lan]'* ]]
+  run ot_render_toml standard true "" 991
+  [[ "$output" != *'public_url'* ]]
+  ot_valid_public_url https://box.example.com:8443
+  ! ot_valid_public_url http://box.example.com
+  ! ot_valid_public_url 'https://box.example.com/path'
+  ! ot_valid_public_url 'https://user@box.example.com'
+  run env OT_PUBLIC_URL='http://insecure' bash -c "source '$DEPLOY_DIR/lib/common.sh'; source '$DEPLOY_DIR/lib/config.sh'; ot_config_write standard true '' 0"
+  [ "$status" -ne 0 ]
+  [ ! -f "$OT_CONFIG_FILE" ]
+}
+
+@test "config write: an existing config picks up a new --public-url once" {
+  ot_config_write standard true "" 0
+  [ -z "$(ot_toml_get server public_url 2>/dev/null || true)" ]
+  OT_PUBLIC_URL=https://box.example.com ot_config_write standard true "" 0
+  [ "$(ot_toml_get server public_url)" = https://box.example.com ]
+  [ "$(ot_toml_get server port)" = 7300 ]
+  OT_PUBLIC_URL=https://box.example.com ot_config_write standard true "" 0
+  [ "$(grep -c '^public_url = ' "$OT_CONFIG_FILE")" -eq 1 ]
+}
