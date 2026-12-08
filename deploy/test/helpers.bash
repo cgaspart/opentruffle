@@ -43,7 +43,7 @@ ot_load() {
 }
 
 ot_load_all() {
-  ot_load common preflight packages user kernel release config images models units airgap backup update reset steps
+  ot_load common preflight packages user kernel release config engines images models units airgap backup update reset steps
   ot_env_load "$DEPLOY_DIR/engines/versions.env"
   OT_SRC_DEPLOY=$DEPLOY_DIR
   OT_SELF="$DEPLOY_DIR/install.sh"
@@ -75,6 +75,41 @@ EOF
 }
 
 stub_calls() { cat "$STUB_LOG" 2>/dev/null || true; }
+
+# Value following FLAG in OT_ENGINE_ARGS of the launch env file FILE.
+engine_flag() {
+  local file=$1 flag=$2 args=() i
+  mapfile -d '' -t args < <(ot_shell_split "$(ot_env_text_get "$(cat "$file")" OT_ENGINE_ARGS)")
+  for ((i = 0; i + 1 < ${#args[@]}; i++)); do
+    if [[ "${args[i]}" == "$flag" ]]; then
+      printf '%s' "${args[i + 1]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Value of KEY in the env file FILE (quotes and escapes resolved).
+env_value() { ot_env_text_get "$(cat "$1")" "$2"; }
+
+# A model manifest as `ot models pull` writes it, for every profile's files
+# (shards listed out of order; local paths relative to $OT_DATA/models).
+write_test_manifest() {
+  mkdir -p "$OT_DATA/models"
+  jq -n '{version: 1, profile: "standard", updated_at: 0, files: [
+    {role: "core", local_path: "core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"},
+    {role: "core", local_path: "core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"},
+    {role: "core", local_path: "core/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"},
+    {role: "core", local_path: "core/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"},
+    {role: "mmproj", local_path: "core/Qwen4-35B-A3B/mmproj-BF16.gguf"},
+    {role: "embed", local_path: "embed/harrier-oss-v1-0.6b.Q8_0.gguf"},
+    {role: "max", local_path: "max/Qwen3.8-Flash-Next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf"},
+    {role: "max", local_path: "max/Qwen3.8-Flash-Next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"},
+    {role: "max", local_path: "max/Qwen3.8-Flash-Next/mmproj-BF16.gguf"},
+    {role: "max", local_path: "max/Qwen3.8-Flash-Next/draft/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf"},
+    {role: "stt", local_path: "speech/parakeet/model.onnx"}
+  ]}' >"$OT_DATA/models/manifest.json"
+}
 
 # Generate a minisign key pair (no password) into $BATS_TEST_TMPDIR/keys.
 ot_test_keys() {
@@ -110,6 +145,10 @@ ot_test_release() {
       "sandbox": { ref: "ghcr.io/opentruffle/sandbox:1", digest: $d4 }
     }
   }' | jq "$manifest_filter" >"$stage/release-manifest.json"
+  # Optional: change the staged release tree (run in it) before it is packed.
+  if [[ -n "${OT_TEST_RELEASE_HOOK:-}" ]]; then
+    (cd "$stage" && eval "$OT_TEST_RELEASE_HOOK")
+  fi
   local asset="$dir/v$version/opentruffle-$version-linux-x64.tar.zst"
   tar -C "$stage" -cf - . | zstd -q -o "$asset" -f
   minisign -S -s "$KEY_DIR/sec" -m "$asset" >/dev/null 2>&1

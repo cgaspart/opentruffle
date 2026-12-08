@@ -60,19 +60,62 @@ channel = "stable"
 EOF
 }
 
-# Set a root-table key (before the first [section]) in TOML text from stdin.
-ot_toml_set_root_key() {
-  local key=$1 value=$2
-  awk -v k="$key" -v v="$value" '
-    BEGIN { done = 0; in_root = 1 }
+# Set KEY = VALUE (VALUE already TOML-encoded) in table SECTION ('' is the root
+# table) of the TOML text on stdin. An existing assignment is replaced in
+# place; otherwise the key is added at the end of the table (before its
+# trailing blank lines), and a missing table is appended. Only the flat
+# key = value tables this installer writes are understood.
+ot_toml_set() {
+  local section=$1 key=$2 value=$3
+  [[ "$key" =~ ^[A-Za-z0-9_-]+$ && "$section" =~ ^[A-Za-z0-9_.-]*$ ]] || ot_die "invalid TOML key '$section.$key'"
+  [[ "$value" != *$'\n'* ]] || ot_die "TOML value for $key contains a newline"
+  awk -v sec="$section" -v k="$key" -v v="$value" '
+    function header(line) { sub(/^[[:space:]]*\[[[:space:]]*/, "", line); sub(/[[:space:]]*\].*$/, "", line); return line }
+    function flush() { printf "%s", held; held = "" }
+    BEGIN { cur = ""; done = 0; held = "" }
     /^[[:space:]]*\[/ {
-      if (in_root && !done) { print k " = " v; done = 1 }
-      in_root = 0
+      if (cur == sec && !done) { print k " = " v; done = 1 }
+      flush(); cur = header($0); print; next
     }
-    in_root && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { if (!done) { print k " = " v; done = 1 }; next }
-    { print }
-    END { if (!done) print k " = " v }
+    cur == sec && !done && $0 ~ ("^[[:space:]]*" k "[[:space:]]*=") { flush(); print k " = " v; done = 1; next }
+    cur == sec && !done && /^[[:space:]]*$/ { held = held $0 "\n"; next }
+    { flush(); print }
+    END {
+      if (!done && cur == sec) { print k " = " v; flush(); exit }
+      flush()
+      if (!done) { if (sec != "") { print ""; print "[" sec "]" } print k " = " v }
+    }
   '
+}
+
+# Set a root-table key (before the first [section]) in TOML text from stdin.
+ot_toml_set_root_key() { ot_toml_set '' "$1" "$2"; }
+
+# Value of KEY in table SECTION of FILE (default: the config file), with the
+# quotes of a basic string removed. Returns 1 when it is not set.
+ot_toml_get() {
+  local section=$1 key=$2 file=${3:-$OT_CONFIG_FILE} raw
+  [[ -r "$file" ]] || return 1
+  raw=$(awk -v sec="$section" -v k="$key" '
+    /^[[:space:]]*\[/ { line = $0; sub(/^[[:space:]]*\[[[:space:]]*/, "", line); sub(/[[:space:]]*\].*$/, "", line); cur = line; next }
+    cur == sec && $0 ~ ("^[[:space:]]*" k "[[:space:]]*=") { v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); val = v; found = 1 }
+    END { if (found) print val; else exit 1 }
+  ' "$file") || return 1
+  if [[ "$raw" =~ ^\"([^\"]*)\" ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    raw=${raw%%#*}
+    raw=${raw%"${raw##*[![:space:]]}"}
+    printf '%s' "$raw"
+  fi
+}
+
+# Set SECTION.KEY = VALUE (TOML-encoded) in the existing config file.
+ot_config_update() {
+  local section=$1 key=$2 value=$3 updated
+  [[ -f "$OT_CONFIG_FILE" ]] || ot_die "no $OT_CONFIG_FILE to update"
+  updated=$(ot_toml_set "$section" "$key" "$value" <"$OT_CONFIG_FILE") || ot_die "cannot update $OT_CONFIG_FILE"
+  printf '%s\n' "$updated" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
 }
 
 ot_config_write() {
@@ -82,22 +125,44 @@ ot_config_write() {
   if [[ -f "$OT_CONFIG_FILE" ]]; then
     ot_ok "keeping existing $OT_CONFIG_FILE"
     if [[ "$explicit_profile" == 1 ]]; then
-      local updated
-      updated=$(ot_toml_set_root_key profile "\"$profile\"" <"$OT_CONFIG_FILE")
-      printf '%s\n' "$updated" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
+      ot_config_update '' profile "\"$profile\""
+    fi
+    if [[ -n "$trainer" ]]; then
+      ot_config_set_trainer_image "$trainer"
     fi
     return 0
   fi
   ot_render_toml "$profile" "$lan" "$dream" "$uid" "$trainer" | ot_write_file "$OT_CONFIG_FILE" 0640 root "$OT_USER"
 }
 
+# Pin [dream] trainer_image to REF (image@sha256:...). Every release pins its
+# own trainer build (§6.1 step 8, §7.4), so installs, resumes, updates and
+# rollbacks all rewrite it from the active release's manifest.
+ot_config_set_trainer_image() {
+  local ref=$1
+  [[ "$ref" =~ ^[A-Za-z0-9._/:-]+@sha256:[0-9a-f]{64}$ ]] || ot_die "invalid dream-trainer image reference '$ref'"
+  [[ -f "$OT_CONFIG_FILE" ]] || return 0
+  [[ "$(ot_toml_get dream trainer_image 2>/dev/null || true)" == "$ref" ]] && return 0
+  ot_config_update dream trainer_image "\"$ref\""
+  ot_ok "dream trainer image pinned to $ref"
+}
+
+# Pin the trainer image from a release manifest (no-op when it lists none).
+ot_config_pin_trainer_image() {
+  local manifest=$1 ref
+  ref=$(ot_manifest_image_ref "$manifest" dream-trainer 2>/dev/null) || {
+    ot_debug "no dream-trainer image in $manifest"
+    return 0
+  }
+  ot_config_set_trainer_image "$ref"
+}
+
 # Profile from the existing config (or the default).
 ot_config_profile() {
-  local p=''
-  if [[ -r "$OT_CONFIG_FILE" ]]; then
-    p=$(sed -n '/^\[/q; s/^[[:space:]]*profile[[:space:]]*=[[:space:]]*"\([a-z]*\)".*/\1/p' "$OT_CONFIG_FILE" | head -n 1)
-  fi
-  printf '%s' "${p:-standard}"
+  local p
+  p=$(ot_toml_get '' profile 2>/dev/null || true)
+  ot_valid_profile "$p" || p=standard
+  printf '%s' "$p"
 }
 
 # ---------------------------------------------------------------------------

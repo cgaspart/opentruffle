@@ -11,7 +11,7 @@ checks what is done, resumes where it stopped, and changes only what differs.
 | --- | --- | --- |
 | CPU | AMD Ryzen AI MAX (Strix Halo), x86_64 | `preflight` (warns on other CPUs, fails on other architectures) |
 | Memory | 128 GB (120 GiB usable) | `preflight` |
-| OS | Ubuntu 26.04 LTS (primary) or Fedora 44 | `preflight` |
+| OS | Ubuntu 26.04 LTS (primary) or Fedora 43/44. Ubuntu 24.04 is not supported, even with the HWE kernel: its systemd 255 cannot seal the vault key for the service user and its Podman 4.9 has no Quadlet health notifications. Upgrade it with `sudo do-release-upgrade` first. | `preflight` |
 | Kernel | 6.18.4 or newer. On Ubuntu, HWE 6.17.0-19.19+ or OEM 6.14.0-1018+ also work. | `preflight` |
 | Kernel config | `CONFIG_HSA_AMD_SVM=y` (all stock kernels) | `preflight` |
 | linux-firmware | any version except 20251125, which breaks the GPU | `preflight` |
@@ -63,22 +63,30 @@ The installer runs these steps in order. Progress is recorded in
 | 1 | preflight | Hardware, kernel, firmware, BIOS carve-out and disk checks |
 | 2 | packages | Podman, passt, avahi, nftables, minisign, Mesa Vulkan, Tailscale (pinned) |
 | 3 | user | Creates the `opentruffle` system user, sets up subuid/subgid, adds it to `render`/`video` and enables linger. Creates `/var/lib/opentruffle` (mode 0700). |
-| 4 | kernel | Sets `amd_iommu=off ttm.pages_limit=29360128`. Ubuntu gets a GRUB drop-in; Fedora uses `grubby`. |
+| 4 | kernel | Sets `amd_iommu=off ttm.pages_limit=29360128`. Ubuntu gets a GRUB drop-in (the installer stops if `/etc/default/grub` or another drop-in sets the conflicting IOMMU option or `amdgpu.gttsize`); Fedora uses `grubby` on every boot entry (`grubby` is required). |
 | 5 | power | Selects the performance power profile when `powerprofilesctl` is available |
 | 6 | runtime | Installs the release (`/opt/opentruffle/current`), Node.js 26 (verified by sha256), and `/usr/local/bin/ot` |
 | 7 | config | Writes `/etc/opentruffle/opentruffle.toml`, creates the vault and VAPID keys with `systemd-creds`, and sets up the LAN CA and certificate |
 | 8 | images | Pulls the engine and tool images by digest into the service user's rootless Podman |
 | 9 | models | Runs `ot models pull` for the profile. It resumes and verifies sha256. |
-| 10 | units | Installs the Quadlets, the systemd user and root units, the polkit rule and the Avahi service |
+| 10 | units | Installs the Quadlets, the systemd user and root units, the polkit rule and the Avahi service, and writes the engine launch environment for the profile |
 | 11 | start | Starts the engines and core, enables Tailscale with `opentruffle` as operator, and enables mDNS |
-| 12 | doctor | Runs `ot doctor`, plus `ot dream doctor` (the Dream smoke test) |
+| 12 | doctor | Runs `ot doctor` (lowering the core context to 393216 when the benchmark measures more than 16 GB of KV cache and compute), plus `ot dream doctor` (the Dream smoke test) |
 | 13 | finish | Prints the onboarding URLs and a QR code for the LAN address |
 
 ### Exit code 10: reboot, then run again
 
 The first run writes the kernel parameters and exits with code **10**. Reboot
 the machine, then run `sudo bash /opt/opentruffle/current/deploy/install.sh`.
-It continues from step 4 and confirms the parameters are active.
+It continues from step 4 and confirms the parameters are active. You do not
+need to repeat the options: `--profile`, `--keep-iommu`, `--no-dream` and
+`--no-lan` are remembered in the state file. Give an option again, or its
+negation (`--no-keep-iommu`, `--dream`, `--lan`), to change it.
+
+If the parameters are still missing after a reboot, the installer stops with
+the running kernel command line instead of asking for another reboot. This
+happens when another boot loader setting overrides them, or when the machine
+booted an entry the installer did not update.
 
 Every other step is idempotent and repeats cheaply on each run. A few steps
 are one-shot: `packages`, `models` and `doctor` are skipped once done. Use
@@ -91,13 +99,16 @@ are one-shot: `packages`, `models` and `doctor` are skipped once done. Use
 | `-n`, `--dry-run` | Prints every command and every file it would write, and changes nothing. Failed checks become warnings. |
 | `-y`, `--yes` | Answers yes to prompts. |
 | `--profile NAME` | Selects the engine profile for a new install: `standard` (default), `lean`, `turbo` or `max`. |
-| `--keep-iommu` | Uses `iommu=pt` instead of `amd_iommu=off`, for passthrough setups. GPU performance is slightly lower. |
-| `--no-dream` | Seeds `dream.enabled = false` and skips the about 114 GB Dream checkpoint and the smoke test. |
-| `--no-lan` | Turns off the LAN fallback (`https://opentruffle.local:7443`) and mDNS. |
+| `--keep-iommu` | Uses `iommu=pt` instead of `amd_iommu=off`, for passthrough setups. GPU performance is slightly lower. `--no-keep-iommu` undoes it. |
+| `--no-dream` | Seeds `dream.enabled = false` and skips the about 114 GB Dream checkpoint and the smoke test. `--dream` undoes it. |
+| `--no-lan` | Turns off the LAN fallback (`https://opentruffle.local:7443`) and mDNS. `--lan` undoes it. |
 | `--version V` | Installs or updates to release V instead of the latest. |
 | `--release-tarball F` | Installs from a local tarball. `F.minisig` must sit next to it. Use this for offline installs. |
 | `--pubkey KEY\|FILE` | Supplies the minisign public key, for installs from a git checkout. |
-| `--force` | Continues even though preflight checks failed. This is unsupported. |
+| `--force` | Continues even though preflight checks failed. This is unsupported. With `profile`, switches while core is running (see below). |
+
+Options that take a value accept `--option value` and `--option=value`; a
+missing value is a usage error.
 
 Exit codes: 0 success, 1 failure, 2 usage error, 10 reboot required.
 
@@ -110,9 +121,16 @@ Exit codes: 0 success, 1 failure, 2 usage error, 10 reboot required.
 | `turbo` | Gufo on ROCm (`ot-gufo`, port 7303), `qwen4-35b-a3b` | llama.cpp |
 | `max` | Gufo on ROCm, `qwen3.8-flash-next` | llama.cpp |
 
-Switch profiles later with `sudo install.sh profile turbo` or from Settings.
-A switch pulls any missing images and models, updates the engine markers and
-restarts the engines.
+Switch profiles later in **Settings → Engines**. Core checks that the models
+are downloaded and fit in memory, swaps the engines, remembers the profile
+and rolls back if the new engines do not come up.
+
+From the shell, `sudo install.sh profile turbo` works while core is stopped.
+While core is running it refuses and points you to Settings, because the shell
+has no way to ask core to switch. `sudo install.sh profile turbo --force` stops
+core, pulls any missing images and models first, writes the profile to
+`opentruffle.toml`, rewrites the engine launch environment, swaps the engines
+and starts core again.
 
 ## What gets installed where
 
@@ -126,24 +144,39 @@ restarts the engines.
 | `/var/lib/opentruffle/` | Data: database, models, adapters, backups and so on. Mode 0700, owned by `opentruffle`. |
 | `~opentruffle/.config/containers/systemd/` | Quadlets: `ot-llm-core`, `ot-llm-embed`, `ot-gufo` and the `ot-apps` network |
 | `~opentruffle/.config/systemd/user/opentruffle-core.service` | Core, as a systemd user unit |
+| `~opentruffle/.config/systemd/user/opentruffle-engines.service` | Starts the chat engine at boot (see below) |
 | `/etc/systemd/system/opentruffle-*.service` | Root helpers: air-gap, air-gap status, LAN mDNS, update, reset |
 | `/etc/polkit-1/rules.d/50-opentruffle.rules` | Lets `opentruffle` start exactly those helpers |
+| `/etc/opentruffle/installed-files` | What the installer installed, so an update can remove files a release dropped |
+| `/var/cache/opentruffle/downloads/` | Release tarballs the installer downloads (root only) |
 
-### Engine overrides
+### Engine launch environment
 
-The packaged engine settings live in
-`~opentruffle/.config/opentruffle/engines/*.env`, and each release replaces
-them. Changes at run time go in `/var/lib/opentruffle/engines/<unit>.env`,
-which loads afterwards and wins. Examples are `OT_CORE_MODEL`, `OT_CORE_CTX`,
-`OT_LORA_ARGS` and `OT_GUFO_MODEL`. The installer writes the model paths there
-from `models/manifest.json`. The core supervisor writes the LoRA adapter
-arguments there.
+Each engine Quadlet runs the command line in its launch environment,
+`/var/lib/opentruffle/engines/<unit>.env`:
 
-Marker files in the same directory decide which engines start at boot:
+| Unit | Variables |
+| --- | --- |
+| `ot-llm-core` | `OT_ENGINE_ARGS` (the whole `llama-server` command line, including the Dream adapters), `OT_LORA_ARGS`, `OT_LORA_SCALES` |
+| `ot-llm-embed` | `OT_ENGINE_ARGS` |
+| `ot-gufo` | `OT_GUFO_MODEL`, `OT_GUFO_MODEL_PATH`, `OT_GUFO_MMPROJ`, `OT_GUFO_DRAFT_PATH`, `OT_GUFO_HOST`, `OT_GUFO_PORT`, `OT_GUFO_SLOTS`, `OT_GUFO_EXTRA_ARGS` |
 
-- `ot-llm-core.disabled` stops the llama.cpp core engine. The turbo and max
-  profiles create it.
-- `ot-gufo.enabled` starts Gufo.
+Core's engine supervisor rewrites the file before every engine start, from
+the profile, `models/manifest.json` (the first shard of the profile's quant)
+and `[engines]` in `opentruffle.toml`. The installer writes the same file the
+same way at install, on a profile switch from the shell, after an update
+(releases can change engine flags) and after a factory reset. Edit
+`opentruffle.toml`, not these files: core overwrites them.
+
+The packaged defaults in `~opentruffle/.config/opentruffle/engines/*.env`
+load first, so an engine still starts with the default command line (standard
+profile) when no launch environment exists. Each release replaces them.
+
+`ot-llm-embed` starts at boot in every profile. The chat engine, `ot-llm-core`
+or `ot-gufo`, records itself in `/var/lib/opentruffle/engines/chat-engine`
+each time it comes up healthy, whoever started it, and
+`opentruffle-engines.service` starts the recorded one at boot. After a
+profile switch from Settings, the next boot therefore starts the right engine.
 
 ## Remote access
 
@@ -157,8 +190,8 @@ certificate, so the PWA can be installed and receive push notifications.
 ### LAN fallback
 
 Without Tailscale, the PWA is served at `https://opentruffle.local:7443`.
-Avahi advertises that name (`opentruffle-lan-mdns.service` follows address
-changes).
+Avahi advertises that name. `opentruffle-lan-mdns.service` follows address
+changes and reissues the server certificate for the new addresses.
 
 The certificate comes from a local CA that the installer creates. The CA is
 name-constrained: it can only sign `.local` names, `localhost` and private
@@ -171,9 +204,13 @@ To set it up on a device:
    Trust Settings.
 3. Open the URL.
 
-The server certificate is valid for 825 days, which is Apple's limit. It is
-renewed whenever the machine's LAN addresses change, and you can renew it with
-`sudo install.sh lan-cert`.
+The server certificate is valid for 825 days, which is Apple's limit. It
+names `opentruffle.local`, the host's own `.local` name and every LAN
+address. It is reissued within a minute of a change to the machine's LAN
+addresses, and you can renew it with `sudo install.sh lan-cert`. Core loads the
+certificate when it starts, so it serves a reissued certificate after its next
+restart. Until then `https://opentruffle.local:7443` keeps working, and only
+URLs that use the new IP address directly show a warning.
 
 ## Air-gap mode
 
@@ -197,6 +234,11 @@ Rootless Podman runs under that UID, so the engines and app containers are
 covered too. The rule survives reboots: the `/var/lib/opentruffle/airgap.on`
 marker and `opentruffle-airgap.service` restore it.
 
+The marker is the single source of truth for air-gap mode. The Settings
+toggle and the shell commands both set or remove it and load or unload the
+rules. Core reads the marker when it starts, so `install.sh airgap on|off`
+restarts core (when it is running) to bring Settings in line.
+
 The drop counter feeds the Verify panel through
 `/run/opentruffle-airgap/status.json`. Tailscale is taken down while air-gap
 is on.
@@ -210,16 +252,27 @@ choose Apply, core downloads the release into
 
 The update then proceeds as follows:
 
-1. Verifies the minisign signature. A bad signature changes nothing.
+1. Copies the download to a root-only directory and verifies the minisign
+   signature there. A bad signature changes nothing.
 2. Backs up the database with `VACUUM INTO` (`backups/pre-update-*.sqlite.zst`).
-3. Pulls the new images by digest and keeps the old ones tagged `:previous`.
-4. Switches `current` and installs the new units.
-5. Restarts the engines whose image changed, then restarts core.
+3. Keeps the running images tagged `:previous`.
+4. Runs the **new** release's installer, which pulls its images by digest,
+   installs its Node.js, switches `current`, installs its units, pins its Dream
+   trainer image (`[dream] trainer_image`) and rewrites the engine launch
+   environment.
+5. Restarts the engines whose image or unit definitions changed, then restarts
+   core.
 6. Waits up to 5 minutes for core to answer `/api/auth/status`.
+7. Runs `ot dream doctor` (the Dream smoke test) on the standard and lean
+   profiles with Dream on. A failure does not fail the update: Dream switches
+   to insights-only mode.
 
-If any step fails, it rolls back: it restores the release symlink, the units,
-the images and the database, then restarts, and records the result in
-`updates/last-result.json`.
+If any step before the health check fails, it rolls back: it restores the
+release symlink, Node.js, the images and the database, and the previous
+release's installer puts back its units, trainer image pin and launch
+environment. Then it restarts. The result is in
+`updates/last-result.json`:
+`{"ok", "from", "to", "error", "dream_doctor": "passed"|"failed"|"skipped"|null, "finished_at"}`.
 
 From the shell:
 
@@ -263,18 +316,23 @@ state in both modes. It regenerates the vault key and restarts core into
 onboarding.
 
 A reset keeps the configuration file, the TLS material, the releases and the
-images. After `--mode all`, the engines stay stopped until
-`sudo /opt/opentruffle/current/deploy/install.sh` downloads the models again.
+images. With `keep-models`, the profile's engines come back with a fresh
+launch environment. After `--mode all`, no chat engine is started (also not
+at boot) until `sudo /opt/opentruffle/current/deploy/install.sh` downloads the
+models again.
 
 ## Troubleshooting
 
 | Symptom | What to do |
 | --- | --- |
 | Install stops with exit code 10 | Reboot and rerun. Check `cat /proc/cmdline` for `ttm.pages_limit=29360128`. |
+| Parameters still not active after the reboot | Look for `iommu=`, `amd_iommu=` or `amdgpu.gttsize=` in `/etc/default/grub` and `/etc/default/grub.d/` (Ubuntu), or check `sudo grubby --info=DEFAULT` (Fedora), then rerun. |
+| `preflight`: Ubuntu 24.04 not supported | `sudo do-release-upgrade` to 26.04, then rerun. |
 | `preflight`: kernel too old | Ubuntu: `sudo apt install linux-generic-hwe-26.04`. Fedora: `sudo dnf upgrade --refresh kernel`. |
 | `preflight`: firmware 20251125 | Upgrade linux-firmware, or downgrade it if no newer version exists. That release hangs the GPU. |
 | `preflight`: UMA carve-out too large | Lower the BIOS UMA frame buffer to 512 MB. |
-| Engines do not start | `sudo systemctl --user -M opentruffle@ status ot-llm-core` and `journalctl --user -M opentruffle@ -u ot-llm-core` |
+| Engines do not start | `sudo systemctl --user -M opentruffle@ status ot-llm-core` and `journalctl --user -M opentruffle@ -u ot-llm-core`. The command line is in `/var/lib/opentruffle/engines/ot-llm-core.env`. |
+| Wrong chat engine after a reboot | `cat /var/lib/opentruffle/engines/chat-engine`. Switch the profile in Settings, or rerun `install.sh`. |
 | Quadlet errors | `sudo -u opentruffle /usr/libexec/podman/quadlet -dryrun -user` |
 | Core is unhealthy | `journalctl --user -M opentruffle@ -u opentruffle-core -n 200`, then `ot doctor` |
 | A step failed midway | Fix the cause and rerun `install.sh`. It resumes. Add `-v` for debug output. |
@@ -289,7 +347,7 @@ images. After `--mode all`, the engines stay stopped until
 | `lint` | shellcheck |
 | `bats [ubuntu\|fedora]` | The bats suite, in Ubuntu 26.04 and Fedora 44 containers |
 | `dry-run [ubuntu\|fedora]` | `install.sh --dry-run` on stock images, and proves nothing on disk changed |
-| `flags` | Checks that the Quadlet and engine env flags match `packages/shared/src/config.ts` |
+| `flags` | Runs the inference supervisor's launch environment and the installer's (`deploy/lib/engines.sh`) through the Quadlet `Exec=` lines and `ot-gufo-serve`, and checks them against each other and `packages/shared/src/config.ts` |
 
 CI runs all of these through `.github/workflows/images.yml`, which also builds
 the engine images. `.github/workflows/release.yml` builds, pins and signs

@@ -15,27 +15,46 @@ setup() {
   export OT_RELEASE_BASE_URL="file://$MIRROR" OT_UPDATE_HEALTH_TIMEOUT=2 HEALTH_OK=1
   cp "$KEY_DIR/pub" "$OT_PUBKEY_FILE"
 
-  ot_test_release 1.0.0 "$MIRROR" >/dev/null
-  ot_test_release 1.1.0 "$MIRROR" >/dev/null
+  # Each release pins its own Dream trainer build (digest aaa… for 1.0.0, bbb… for 1.1.0).
+  local trainer='.images["dream-trainer"] = {ref: ("ghcr.io/opentruffle/dream-trainer:" + .version),
+    digest: ("sha256:" + ((if .version == "1.0.0" then "a" else "b" end) * 64))}'
+  ot_test_release 1.0.0 "$MIRROR" "$trainer" >/dev/null
+  ot_test_release 1.1.0 "$MIRROR" "$trainer" >/dev/null
 
-  # Fake Node runtime already installed at the manifest's version.
+  # Fake Node runtime already installed at the manifest's version. It logs the
+  # `ot` commands it runs and fails `ot dream doctor` when DREAM_FAIL=1.
   mkdir -p "$OT_OPT/node-v26.14.0/bin"
-  printf '#!/bin/sh\necho v26.14.0\n' >"$OT_OPT/node-v26.14.0/bin/node"
+  cat >"$OT_OPT/node-v26.14.0/bin/node" <<'EOF'
+#!/bin/sh
+case "$*" in
+  --version) echo v26.14.0 ;;
+  *"dream doctor"*)
+    echo "$*" >>"$NODE_LOG"
+    [ "${DREAM_FAIL:-0}" = 1 ] && exit 1
+    ;;
+  *) echo "$*" >>"$NODE_LOG"; echo v26.14.0 ;;
+esac
+exit 0
+EOF
   chmod +x "$OT_OPT/node-v26.14.0/bin/node"
   ln -s node-v26.14.0 "$OT_OPT/node"
+  export NODE_LOG="$BATS_TEST_TMPDIR/node.log"
 
   install_stubs
 
-  # An installed 1.0.0 with its images and a database.
+  # An installed 1.0.0 with its images, config and a database.
   ot_pubkey_resolve
   ot_release_extract 1.0.0 "$(ot_release_download 1.0.0)"
   ot_release_activate 1.0.0 >/dev/null
   ot_dirs_ensure
   ot_units_install "$OT_OPT/current/deploy"
   ot_images_ensure "$OT_OPT/current/release-manifest.json" standard
+  ot_config_write standard true "" 0 "$(ot_manifest_image_ref "$OT_OPT/current/release-manifest.json" dream-trainer)"
   sqlite3 "$OT_DATA/db/opentruffle.sqlite" "CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('original');"
   : >"$STUB_LOG"
 }
+
+trainer_pin() { ot_toml_get dream trainer_image; }
 
 install_stubs() {
   export PODMAN_STATE="$BATS_TEST_TMPDIR/podman"
@@ -87,6 +106,56 @@ stage_update() {
   grep -qx "systemctl --user -M $OT_USER@ restart opentruffle-core.service" "$STUB_LOG"
   [ "$(db_value)" = migrated ]
   [ -d "$OT_OPT/releases/1.0.0" ] # kept for rollback
+  # The new release pins its trainer image and regenerates the launch environment.
+  [ "$(trainer_pin)" = "ghcr.io/opentruffle/dream-trainer@sha256:$(printf 'b%.0s' {1..64})" ]
+  [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-llm-core ]
+  [ -n "$(env_value "$OT_DATA/engines/ot-llm-core.env" OT_ENGINE_ARGS)" ]
+  # Dream smoke test after the update (standard profile, Dream on).
+  grep -q 'dream doctor' "$NODE_LOG"
+  [ "$(jq -r .dream_doctor "$OT_DATA/updates/last-result.json")" = passed ]
+}
+
+@test "the install phase runs the NEW release's installer" {
+  export PHASE_LOG="$BATS_TEST_TMPDIR/phase.log"
+  OT_TEST_RELEASE_HOOK='sed -i "/^set -euo pipefail$/a [[ \"\${1:-}\" != __update-install ]] || echo \"new installer: \$*\" >>\"\$PHASE_LOG\"" deploy/install.sh'
+  ot_test_release 1.2.0 "$MIRROR" >/dev/null
+  run ot_update_apply 1.2.0 "$MIRROR/v1.2.0/opentruffle-1.2.0-linux-x64.tar.zst"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$PHASE_LOG")" = "new installer: __update-install 1.2.0 standard 26.14.0" ]
+  [ "$(readlink "$OT_OPT/current")" = releases/1.2.0 ]
+}
+
+@test "a new release whose installer fails is rolled back" {
+  OT_TEST_RELEASE_HOOK='sed -i "/^set -euo pipefail$/a [[ \"\${1:-}\" != __update-install ]] || exit 3" deploy/install.sh'
+  ot_test_release 1.2.0 "$MIRROR" >/dev/null
+  run ot_update_apply 1.2.0 "$MIRROR/v1.2.0/opentruffle-1.2.0-linux-x64.tar.zst"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"installing release 1.2.0 failed"* ]]
+  [ "$(readlink "$OT_OPT/current")" = releases/1.0.0 ]
+  [ "$(db_value)" = original ]
+  [ "$(jq -r .ok "$OT_DATA/updates/last-result.json")" = false ]
+}
+
+@test "a failing Dream smoke test does not fail the update and is recorded" {
+  export DREAM_FAIL=1
+  run ot_update_apply 1.1.0 "$MIRROR/v1.1.0/opentruffle-1.1.0-linux-x64.tar.zst"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"insights-only"* ]]
+  [ "$(jq -r .ok "$OT_DATA/updates/last-result.json")" = true ]
+  [ "$(jq -r .dream_doctor "$OT_DATA/updates/last-result.json")" = failed ]
+}
+
+@test "the Dream smoke test is skipped without Dream or outside llama.cpp profiles" {
+  OT_NO_DREAM=1
+  run ot_update_apply 1.1.0 "$MIRROR/v1.1.0/opentruffle-1.1.0-linux-x64.tar.zst"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(jq -r .dream_doctor "$OT_DATA/updates/last-result.json")" = skipped ]
+  run ! grep -q 'dream doctor' "$NODE_LOG"
+  OT_NO_DREAM=0
+  [ "$(ot_update_dream_doctor turbo)" = skipped ]
+  # Dream turned off in opentruffle.toml (Settings) counts too.
+  ot_config_update dream enabled false
+  [ "$(ot_update_dream_doctor standard)" = skipped ]
 }
 
 @test "a failed health check rolls back release, database and images" {
@@ -100,6 +169,9 @@ stage_update() {
   [ "$(local_digest llama-vulkan)" = "$(manifest_digest 1.0.0 llama-vulkan)" ]
   [ "$(jq -r .ok "$OT_DATA/updates/last-result.json")" = false ]
   [[ "$(jq -r .error "$OT_DATA/updates/last-result.json")" == *"did not become healthy"* ]]
+  [ "$(jq -r .dream_doctor "$OT_DATA/updates/last-result.json")" = null ]
+  # The previous release's trainer image is pinned again.
+  [ "$(trainer_pin)" = "ghcr.io/opentruffle/dream-trainer@sha256:$(printf 'a%.0s' {1..64})" ]
 }
 
 @test "updating to the running version is a no-op" {

@@ -6,23 +6,25 @@
 ot_quadlet_dir() { printf '%s/.config/containers/systemd' "$OT_HOME"; }
 ot_user_unit_dir() { printf '%s/.config/systemd/user' "$OT_HOME"; }
 ot_engine_env_dir() { printf '%s/.config/opentruffle/engines' "$OT_HOME"; }
-ot_installed_list() { printf '%s/.config/opentruffle/installed-files' "$OT_HOME"; }
+# Root-owned record of what the installer installed (root removes stale
+# entries, so the list must not be writable by the service user).
+ot_installed_list() { printf '%s/installed-files' "$OT_ETC"; }
+ot_legacy_installed_list() { printf '%s/.config/opentruffle/installed-files' "$OT_HOME"; }
 
-# Root units shipped in deploy/systemd (everything except the user unit).
-OT_ROOT_UNITS=(opentruffle-airgap.service opentruffle-airgap-status.service opentruffle-lan-mdns.service
-  opentruffle-update.service opentruffle-reset@.service)
-OT_USER_UNITS=(opentruffle-core.service)
+# User units shipped in deploy/systemd; every other unit there is a root unit.
+OT_USER_UNITS=(opentruffle-core.service opentruffle-engines.service)
 
-# Engine units per profile (§2.4); embeddings run in every profile.
-ot_engine_units_for_profile() {
-  case "$1" in
-    standard | lean) printf '%s\n' ot-llm-core ot-llm-embed ;;
-    turbo | max) printf '%s\n' ot-gufo ot-llm-embed ;;
-    *) return 1 ;;
-  esac
+# Root units (and timers/targets) in a release's deploy/systemd directory.
+ot_root_units() {
+  local src=$1 f name u user
+  for f in "$src"/systemd/*.service "$src"/systemd/*.timer "$src"/systemd/*.target "$src"/systemd/*.socket; do
+    [[ -f "$f" ]] || continue
+    name=$(basename "$f")
+    user=0
+    for u in "${OT_USER_UNITS[@]}"; do [[ "$u" == "$name" ]] && user=1; done
+    [[ $user == 1 ]] || printf '%s\n' "$name"
+  done
 }
-
-ot_valid_profile() { [[ "$1" =~ ^(standard|lean|turbo|max)$ ]]; }
 
 ot_podman_check() {
   local v
@@ -81,10 +83,10 @@ ot_units_install() {
     ot_install_file "$src/systemd/$name" "$(ot_user_unit_dir)/$name" 0644 "$OT_USER" "$OT_USER"
     installed+=("$(ot_user_unit_dir)/$name")
   done
-  for name in "${OT_ROOT_UNITS[@]}"; do
+  while read -r name; do
     ot_install_file "$src/systemd/$name" "$OT_SYSTEMD_SYSTEM_DIR/$name" 0644
     installed+=("$OT_SYSTEMD_SYSTEM_DIR/$name")
-  done
+  done < <(ot_root_units "$src")
   ot_mkdir "$OT_POLKIT_DIR" 0755 root root
   ot_install_file "$src/polkit/50-opentruffle.rules" "$OT_POLKIT_DIR/50-opentruffle.rules" 0644
   installed+=("$OT_POLKIT_DIR/50-opentruffle.rules")
@@ -95,9 +97,19 @@ ot_units_install() {
   installed+=("$OT_BIN_DIR/ot")
 
   ot_units_remove_stale "${installed[@]}"
-  printf '%s\n' "${installed[@]}" | ot_write_file "$(ot_installed_list)" 0644 "$OT_USER" "$OT_USER"
+  ot_mkdir "$(dirname "$(ot_installed_list)")" 0750 root "$OT_USER"
+  printf '%s\n' "${installed[@]}" | ot_write_file "$(ot_installed_list)" 0644 root root
+  # Lists from before it moved to $OT_ETC lived in the user's home, where the
+  # user could have edited them: never act on it, just drop it.
+  ot_rm_file "$(ot_legacy_installed_list)"
   ot_quadlet_validate
   ot_run systemctl daemon-reload
+  # Regenerate the Quadlet units so the next (re)start runs the new definitions,
+  # and enable the user units (also those a release adds, on update).
+  if id -u "$OT_USER" >/dev/null 2>&1 || ot_is_dry_run; then
+    ot_user_systemctl daemon-reload || ot_warn "the $OT_USER user manager did not reload (is linger enabled?)"
+    ot_user_systemctl enable "${OT_USER_UNITS[@]}" || ot_warn "could not enable ${OT_USER_UNITS[*]} for $OT_USER"
+  fi
   ot_ok "units installed from $src"
 }
 
@@ -105,40 +117,37 @@ ot_units_install() {
 ot_units_remove_stale() {
   local list old keep f
   list=$(ot_installed_list)
-  [[ -r "$list" ]] || return 0
+  [[ -r "$list" && ! -L "$list" ]] || return 0
   while IFS= read -r old; do
-    [[ -n "$old" ]] || continue
+    [[ "$old" == /* ]] || continue
     keep=0
     for f in "$@"; do
       [[ "$f" == "$old" ]] && keep=1 && break
     done
-    if [[ $keep == 0 && -e "$old" ]]; then
-      ot_run rm -f "$old"
+    if [[ $keep == 0 ]]; then
+      ot_rm_file "$old"
     fi
   done <"$list"
 }
 
-# Profile markers read by the engine Quadlets' Condition*= lines, plus the Gufo
-# model override (§2.4).
+# Make PROFILE's engines the ones that run (§2.4): its chat engine is the one
+# opentruffle-engines.service starts at boot, and every engine's launch
+# environment follows the profile and the model manifest. Markers from older
+# releases (Condition*= files the supervisor never maintained) are removed.
 ot_profile_apply() {
-  local profile=$1 engines="$OT_DATA/engines" model
+  local profile=$1 marker
   ot_valid_profile "$profile" || ot_die "unknown profile '$profile' (standard|lean|turbo|max)"
-  case "$profile" in
-    standard | lean)
-      [[ -e "$engines/ot-llm-core.disabled" ]] && ot_run rm -f "$engines/ot-llm-core.disabled"
-      [[ -e "$engines/ot-gufo.enabled" ]] && ot_run rm -f "$engines/ot-gufo.enabled"
-      ;;
-    turbo | max)
-      : | ot_write_file "$engines/ot-llm-core.disabled" 0644 "$OT_USER" "$OT_USER"
-      : | ot_write_file "$engines/ot-gufo.enabled" 0644 "$OT_USER" "$OT_USER"
-      local key=OT_GUFO_MODEL_TURBO
-      [[ "$profile" == max ]] && key=OT_GUFO_MODEL_MAX
-      model=$(ot_env_get "$(ot_engine_env_dir)/gufo.env" "$key" 2>/dev/null ||
-        ot_env_get "$OT_SRC_DEPLOY/engines/gufo.env" "$key")
-      ot_env_set "$(ot_engine_override ot-gufo)" OT_GUFO_MODEL "$model" 0644 "$OT_USER" "$OT_USER"
-      ;;
-  esac
-  return 0
+  for marker in ot-llm-core.disabled ot-gufo.enabled ot-llm-embed.disabled; do
+    ot_rm_file "$(ot_engines_dir)/$marker"
+  done
+  ot_chat_engine_set "$(ot_profile_chat_unit "$profile")"
+  ot_engines_write_launch_env "$profile"
+}
+
+# Whether core runs right now (a real probe, also in dry-run mode).
+ot_core_running() {
+  id -u "$OT_USER" >/dev/null 2>&1 || return 1
+  systemctl --user -M "${OT_USER}@" is-active --quiet opentruffle-core.service 2>/dev/null
 }
 
 # Quadlet-backed units that exist for this install (other chunks ship
@@ -162,11 +171,11 @@ ot_units_start() {
   fi
   ot_tailscale_operator
 
-  # User side (§6.1 step 11). Quadlet units are generated, so they are started
-  # (their [Install] section enables them at boot), not enabled.
+  # User side (§6.1 step 11). Quadlet units are generated, so they are started,
+  # not enabled: ot-llm-embed (and the tool containers) start at boot through
+  # their [Install] section; the chat engine through opentruffle-engines.service.
   ot_user_systemctl daemon-reload
   ot_user_systemctl enable --now podman.socket
-  ot_user_systemctl enable opentruffle-core.service
   local engines=()
   mapfile -t engines < <(ot_engine_units_for_profile "$profile")
   for u in "${engines[@]}" ot-searxng ot-browser; do

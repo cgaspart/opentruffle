@@ -41,8 +41,36 @@ GRUB_CMDLINE_LINUX_DEFAULT="\${GRUB_CMDLINE_LINUX_DEFAULT} $params"
 EOF
 }
 
+: "${OT_GRUB_DEFAULT:=/etc/default/grub}"
+
 ot_proc_cmdline() {
   cat "$OT_SYSROOT/proc/cmdline" 2>/dev/null || true
+}
+
+# Identifier of the running boot (changes with every reboot).
+ot_boot_id() {
+  tr -d '[:space:]' <"$OT_SYSROOT/proc/sys/kernel/random/boot_id" 2>/dev/null || true
+}
+
+# GRUB configuration files (other than ours) that set a kernel command line
+# containing the whole token TOKEN (iommu=pt never matches amd_iommu=pt).
+ot_grub_files_with_token() {
+  local token=$1 f line word
+  for f in "$OT_GRUB_DEFAULT" "$(dirname "$OT_GRUB_DROPIN")"/*.cfg; do
+    [[ -r "$f" && "$f" != "$OT_GRUB_DROPIN" ]] || continue
+    while IFS= read -r line; do
+      [[ "$line" =~ ^[[:space:]]*GRUB_CMDLINE_LINUX(_DEFAULT)?=(.*)$ ]] || continue
+      line=${BASH_REMATCH[2]}
+      line=${line//\"/ }
+      line=${line//\'/ }
+      for word in $line; do
+        if [[ "$word" == "$token" || "$word" == "$token="* ]]; then
+          printf '%s\n' "$f"
+          break 2
+        fi
+      done
+    done <"$f"
+  done
 }
 
 # Configure the boot loader. Returns 0 when the running kernel already has the
@@ -61,22 +89,26 @@ ot_kernel_configure() {
     return 0
   fi
 
-  if [[ "$OT_PKG" == dnf ]] && { ot_have grubby || ot_is_dry_run; }; then
+  if [[ "$OT_PKG" == dnf ]]; then
+    # Fedora boots BLS entries; grubby edits every entry (and the default for
+    # new kernels). Its grub2-mkconfig does not read /etc/default/grub.d/, so a
+    # drop-in would silently do nothing there.
+    ot_have grubby || ot_is_dry_run || ot_die "grubby is not installed (dnf install grubby), so the kernel parameters cannot be set; add '$params' to the kernel command line manually and rerun"
     ot_run grubby --update-kernel=ALL --remove-args="$conflict amdgpu.gttsize"
     ot_run grubby --update-kernel=ALL --args="$params"
   elif [[ "$OT_PKG" == apt ]] || ot_have update-grub; then
+    # A conflicting token elsewhere in the GRUB config would stay on the
+    # command line next to ours, and the check above would never pass.
+    local bad f
+    for bad in "$conflict" amdgpu.gttsize; do
+      f=$(ot_grub_files_with_token "$bad")
+      [[ -z "$f" ]] || ot_die "$(echo "$f" | tr '\n' ' ')sets '$bad' on the kernel command line; remove it there (it conflicts with '$params'), then rerun install.sh"
+    done
     ot_mkdir "$(dirname "$OT_GRUB_DROPIN")" 0755 root root
     ot_grub_dropin_render "$params" | ot_write_file "$OT_GRUB_DROPIN" 0644
-    if [[ -n "$(grep -s "$conflict" /etc/default/grub || true)" ]]; then
-      ot_warn "/etc/default/grub contains '$conflict'; remove it so the IOMMU mode is unambiguous"
-    fi
     ot_run update-grub
-  elif ot_have grub2-mkconfig; then
-    ot_mkdir "$(dirname "$OT_GRUB_DROPIN")" 0755 root root
-    ot_grub_dropin_render "$params" | ot_write_file "$OT_GRUB_DROPIN" 0644
-    ot_run grub2-mkconfig -o /boot/grub2/grub.cfg
   else
-    ot_die "no supported boot loader tool (grubby, update-grub, grub2-mkconfig); add '$params' to the kernel command line manually and rerun"
+    ot_die "no supported boot loader tool (grubby on Fedora, update-grub on Ubuntu); add '$params' to the kernel command line manually and rerun"
   fi
   return "$OT_EXIT_REBOOT"
 }

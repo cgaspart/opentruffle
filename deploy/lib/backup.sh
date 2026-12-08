@@ -45,7 +45,7 @@ ot_backup_rotate() {
   local i=0
   for f in "${files[@]}"; do
     i=$((i + 1))
-    ((i > keep)) && ot_run rm -f "$f"
+    ((i > keep)) && ot_rm_file "$f"
   done
   return 0
 }

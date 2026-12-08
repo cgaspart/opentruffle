@@ -9,10 +9,18 @@
 # The service user owns those files, so root copies them into a private
 # directory and verifies the minisign signature there before using them.
 #
-# Apply: verify, extract, online SQLite backup, snapshot + pull image digests,
-# Node runtime, stop core, swap `current`, reinstall units, restart, health
-# check. Any failure restores the previous release, database, images and Node.
-# The outcome is written to /var/lib/opentruffle/updates/last-result.json.
+# Apply: verify, extract, online SQLite backup, snapshot images, then the NEW
+# release's installer (`<release>/deploy/install.sh __update-install`, covered
+# by the signature) pulls the new image digests, installs Node, stops core,
+# swaps `current`, installs that release's units, pins its trainer image and
+# rewrites the engine launch environment. Then restart, health check and the
+# Dream smoke test (§4.7.3). Any failure before the health check passes
+# restores the previous release (through the previous release's own
+# installer), database, images and Node. The outcome is written to
+# /var/lib/opentruffle/updates/last-result.json.
+#
+# `install.sh __update-install VERSION PROFILE NODE_VERSION` is an interface
+# between releases: an older installer calls a newer one with these arguments.
 
 : "${OT_UPDATE_HEALTH_TIMEOUT:=300}"
 
@@ -24,7 +32,7 @@ ot_update_staged_version() {
   local f v
   f=$(ot_update_staged_file)
   [[ -f "$f" && ! -L "$f" ]] || ot_die "no staged update ($f)"
-  v=$(head -c 64 "$f" | head -n 1 | tr -d '[:space:]')
+  v=$(ot_user_cat "$f" 2>/dev/null | head -c 64 | head -n 1 | tr -d '[:space:]')
   ot_valid_release_version "$v" || ot_die "staged update names an invalid version '$v'"
   printf '%s' "$v"
 }
@@ -38,23 +46,14 @@ ot_update_check() {
   [[ "$current" != "$latest" ]] && ot_version_ge "$latest" "${current/none/0.0.0}"
 }
 
-# Download and verify VERSION into the updates dir and mark it staged.
-ot_update_download() {
-  local version=$1 tarball
-  tarball=$(ot_release_download "$version")
-  if ! ot_is_dry_run; then
-    chown -R "$OT_USER:$OT_USER" "$(ot_update_dir)/$version" 2>/dev/null || true
-  fi
-  printf '%s\n' "$version" | ot_write_file "$(ot_update_staged_file)" 0644 "$OT_USER" "$OT_USER"
-  ot_ok "update $version downloaded and verified: $tarball"
-}
-
-# Write the outcome for core (Settings → System → Updates).
+# Write the outcome for core (Settings → System → Updates):
+# {ok, from, to, error, dream_doctor: passed|failed|skipped|null, finished_at}
 ot_update_result() {
-  local ok=$1 from=$2 to=$3 error=${4:-}
-  jq -n --argjson ok "$ok" --arg from "$from" --arg to "$to" --arg error "$error" \
+  local ok=$1 from=$2 to=$3 error=${4:-} dream=${5:-}
+  jq -n --argjson ok "$ok" --arg from "$from" --arg to "$to" --arg error "$error" --arg dream "$dream" \
     --argjson at "$(($(date +%s) * 1000))" \
-    '{ok: $ok, from: $from, to: $to, error: (if $error == "" then null else $error end), finished_at: $at}' |
+    '{ok: $ok, from: $from, to: $to, error: (if $error == "" then null else $error end),
+      dream_doctor: (if $dream == "" then null else $dream end), finished_at: $at}' |
     ot_write_file "$(ot_update_dir)/last-result.json" 0644 "$OT_USER" "$OT_USER"
 }
 
@@ -68,9 +67,16 @@ ot_units_for_image() {
   esac
 }
 
-# Fingerprint of the installed Quadlets and engine env files.
+# Fingerprint of the installed Quadlets, the packaged engine env files and the
+# engine launch environment (comments ignored, so a file rewritten with the
+# same settings by another writer does not count as a change).
 ot_units_fingerprint() {
-  cat "$(ot_quadlet_dir)"/* "$(ot_engine_env_dir)"/* 2>/dev/null | ot_sha256 /dev/stdin
+  local f
+  for f in "$(ot_quadlet_dir)"/* "$(ot_engine_env_dir)"/* "$(ot_engines_dir)"/*.env; do
+    [[ -f "$f" ]] || continue
+    printf '%s\n' "$f"
+    grep -v '^[[:space:]]*#' "$f" 2>/dev/null | LC_ALL=C sort || true
+  done | ot_sha256 /dev/stdin
 }
 
 # Restart engines whose image or unit definitions changed, then core.
@@ -103,6 +109,24 @@ ot_core_active() {
   systemctl --user -M "${OT_USER}@" is-active --quiet opentruffle-core.service
 }
 
+# The Dream smoke test after an update (§4.7.3): only where Dream can update
+# weights. Never fatal: on failure `ot dream doctor` itself switches Dream to
+# insights-only mode. Prints passed, failed or skipped.
+ot_update_dream_doctor() {
+  local profile=$1 enabled
+  enabled=$(ot_toml_get dream enabled 2>/dev/null || true)
+  if ! ot_dream_enabled || [[ "$enabled" == false ]] || [[ "$profile" != standard && "$profile" != lean ]]; then
+    printf 'skipped'
+    return 0
+  fi
+  if ot_cli dream doctor >&2; then
+    printf 'passed'
+  else
+    ot_warn "the Dream smoke test failed after the update; Dream runs in insights-only mode (see Settings → Dream)"
+    printf 'failed'
+  fi
+}
+
 # Apply VERSION from TARBALL (verified here). Returns 1 after a rollback.
 ot_update_apply() {
   local version=$1 src=$2
@@ -113,7 +137,7 @@ ot_update_apply() {
   prev=$(ot_current_version || true)
   if [[ "$prev" == "$version" ]]; then
     ot_ok "already running $version"
-    [[ -f "$(ot_update_staged_file)" ]] && ot_run rm -f "$(ot_update_staged_file)"
+    ot_rm_file "$(ot_update_staged_file)"
     return 0
   fi
 
@@ -130,9 +154,9 @@ ot_update_apply() {
   fi
   ot_minisign_verify "$tarball" "$tarball.minisig"
   ot_release_extract "$version" "$tarball"
-  [[ -n "${work:-}" ]] && rm -rf "$work"
+  [[ -z "${work:-}" ]] || rm -rf "$work"
 
-  local new_manifest profile images=() backup='' prev_node new_node fp_before fp_after
+  local new_manifest profile images=() backup='' prev_node new_node fp_before fp_after installer
   new_manifest="$(ot_release_dir "$version")/release-manifest.json"
   profile=$(ot_config_profile)
   mapfile -t images < <(ot_images_for_profile "$profile")
@@ -149,10 +173,21 @@ ot_update_apply() {
   new_node=$(ot_manifest_query "$new_manifest" '.node.version' 2>/dev/null || printf '%s' "${OT_NODE_VERSION:-}")
   fp_before=$(ot_units_fingerprint)
 
-  # The install phase runs in a child process so `set -e` and ot_die inside it
-  # turn into a clean failure here (and a rollback) instead of exiting.
+  # The new release installs itself: its units, Quadlets, polkit rule, engine
+  # flags and deploy steps are what it was signed and tested with. It runs as
+  # a child process, so `set -e` and ot_die in it turn into a clean failure
+  # here (and a rollback) instead of exiting.
+  installer="$(ot_release_dir "$version")/deploy/install.sh"
+  if [[ ! -f "$installer" ]] && ot_is_dry_run; then
+    printf '+ %s __update-install %s %s %s\n' "$installer" "$version" "$profile" "$new_node"
+    installer=$OT_SELF
+  fi
   local failure=''
-  "$OT_SELF" __update-install "$version" "$profile" "$new_node" || failure="installing release $version failed"
+  if [[ ! -f "$installer" ]]; then
+    failure="release $version has no deploy/install.sh"
+  else
+    bash "$installer" __update-install "$version" "$profile" "$new_node" || failure="installing release $version failed"
+  fi
 
   if [[ -z "$failure" ]]; then
     fp_after=$(ot_units_fingerprint)
@@ -168,10 +203,12 @@ ot_update_apply() {
   fi
 
   if [[ -z "$failure" ]]; then
-    ot_update_result true "$prev" "$version"
-    [[ -f "$(ot_update_staged_file)" ]] && ot_run rm -f "$(ot_update_staged_file)"
+    local dream_doctor
+    dream_doctor=$(ot_update_dream_doctor "$profile")
+    ot_update_result true "$prev" "$version" '' "$dream_doctor"
+    ot_rm_file "$(ot_update_staged_file)"
     ot_release_prune "$version" "$prev"
-    [[ -n "$new_node" && -n "$prev_node" ]] && ot_node_prune "${prev_node#node-v}"
+    [[ -z "$new_node" || -z "$prev_node" ]] || ot_node_prune "${prev_node#node-v}"
     ot_ok "updated to $version"
     return 0
   fi
@@ -179,7 +216,7 @@ ot_update_apply() {
   ot_err "$failure; rolling back to ${prev:-the previous state}"
   ot_update_rollback "$prev" "$backup" "$prev_node" "$profile" "${images[@]}"
   ot_update_result false "$prev" "$version" "$failure"
-  [[ -f "$(ot_update_staged_file)" ]] && ot_run rm -f "$(ot_update_staged_file)"
+  ot_rm_file "$(ot_update_staged_file)"
   return 1
 }
 
@@ -197,6 +234,8 @@ ot_update_rollback() {
     ot_restore_db "$backup" || ot_err "database restore failed; the backup is at $backup"
   fi
   ot_images_restore_previous "$@"
+  # The previous release's installer puts back its own units, trainer image
+  # pin and engine launch environment.
   "$OT_SELF" __units-install "$profile" || ot_err "reinstalling the previous units failed"
   ot_update_restart "$profile" 1 "$@" || true
   if ot_wait_core_healthy "$OT_UPDATE_HEALTH_TIMEOUT"; then
@@ -206,15 +245,28 @@ ot_update_rollback() {
   fi
 }
 
-# Child-process phase of ot_update_apply (install.sh __update-install).
+# Child-process phase of ot_update_apply, run by the NEW release's installer
+# (install.sh __update-install VERSION PROFILE NODE_VERSION).
 ot_update_install_phase() {
   local version=$1 profile=$2 node=${3:-} manifest
+  ot_valid_release_version "$version" || ot_die "invalid version '$version'"
+  ot_valid_profile "$profile" || ot_die "invalid profile '$profile'"
   manifest="$(ot_release_dir "$version")/release-manifest.json"
   ot_images_ensure "$manifest" "$profile"
   [[ -z "$node" ]] || ot_node_install "$node" "$manifest"
   ot_user_systemctl stop opentruffle-core.service
   ot_release_activate "$version" >/dev/null
+  ot_units_reinstall "$profile"
+}
+
+# Install the active release's units and re-pin what the release pins: its
+# Quadlets and helpers, the Dream trainer image, and the engine launch
+# environment for PROFILE (new engine flags ship with releases, §6.4). Used
+# by updates and, from the previous release, by rollbacks.
+ot_units_reinstall() {
+  local profile=$1
   ot_units_install "$OT_OPT/current/deploy"
+  ot_config_pin_trainer_image "$OT_OPT/current/release-manifest.json"
   ot_profile_apply "$profile"
 }
 

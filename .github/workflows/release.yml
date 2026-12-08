@@ -62,6 +62,9 @@ jobs:
     with:
       push: true
       version: ${{ needs.meta.outputs.version }}
+      # A workflow_dispatch runs on a branch: build the images from the tag
+      # being released, like the release job below.
+      ref: ${{ needs.meta.outputs.tag }}
 
   release:
     needs: [meta, images]
@@ -123,7 +126,9 @@ jobs:
 
           mkdir -p "$stage/deploy"
           tar -C deploy --exclude=./test --exclude=node_modules -cf - . | tar -C "$stage/deploy" -xf -
-          chmod 0755 "$stage/deploy/install.sh" "$stage/deploy/lib/airgap.sh" "$stage/deploy/lib/mdns.sh"
+          # Units run deploy/install.sh and deploy/lib/*.sh directly (and a
+          # newer release's install.sh is run by an older one on update).
+          chmod 0755 "$stage/deploy/install.sh" "$stage"/deploy/lib/*.sh "$stage"/deploy/engines/*.sh
           echo "STAGE=$stage" >>"$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4

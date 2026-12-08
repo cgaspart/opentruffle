@@ -19,26 +19,45 @@ setup() {
     cmp "$DEPLOY_DIR/engines/$f" "$OT_HOME/.config/opentruffle/engines/$f"
   done
   [ ! -e "$OT_HOME/.config/opentruffle/engines/versions.env" ]
-  cmp "$DEPLOY_DIR/systemd/opentruffle-core.service" "$OT_HOME/.config/systemd/user/opentruffle-core.service"
+  for f in opentruffle-core.service opentruffle-engines.service; do
+    cmp "$DEPLOY_DIR/systemd/$f" "$OT_HOME/.config/systemd/user/$f"
+    [ ! -e "$OT_SYSTEMD_SYSTEM_DIR/$f" ]
+  done
+  # Every other unit in deploy/systemd is a root unit (new ones included).
   for f in opentruffle-airgap.service opentruffle-airgap-status.service opentruffle-lan-mdns.service \
     opentruffle-update.service opentruffle-reset@.service; do
     cmp "$DEPLOY_DIR/systemd/$f" "$OT_SYSTEMD_SYSTEM_DIR/$f"
   done
+  [ "$(ot_root_units "$DEPLOY_DIR" | wc -l)" -eq "$(($(find "$DEPLOY_DIR/systemd" -name '*.service' | wc -l) - 2))" ]
   cmp "$DEPLOY_DIR/polkit/50-opentruffle.rules" "$OT_POLKIT_DIR/50-opentruffle.rules"
   cmp "$DEPLOY_DIR/systemd/opentruffle.avahi-service" "$OT_AVAHI_SERVICES_DIR/opentruffle.service"
   [ -x "$OT_BIN_DIR/ot" ]
   grep -qx 'systemctl daemon-reload' "$STUB_LOG"
+  # The user manager regenerates the Quadlets and enables the user units.
+  grep -qx "systemctl --user -M $OT_USER@ daemon-reload" "$STUB_LOG"
+  grep -qx "systemctl --user -M $OT_USER@ enable opentruffle-core.service opentruffle-engines.service" "$STUB_LOG"
 }
 
 @test "units install removes files an older release installed but the new one dropped" {
   ot_units_install "$DEPLOY_DIR"
-  echo "$OT_HOME/.config/containers/systemd/ot-legacy.container" >>"$OT_HOME/.config/opentruffle/installed-files"
+  [ "$(stat -c '%U %a' "$OT_ETC/installed-files")" = "root 644" ]
+  echo "$OT_HOME/.config/containers/systemd/ot-legacy.container" >>"$OT_ETC/installed-files"
   touch "$OT_HOME/.config/containers/systemd/ot-legacy.container"
   touch "$OT_HOME/.config/containers/systemd/user-owned.container"
   ot_units_install "$DEPLOY_DIR"
   [ ! -e "$OT_HOME/.config/containers/systemd/ot-legacy.container" ]
   [ -e "$OT_HOME/.config/containers/systemd/user-owned.container" ]
-  run ! grep -q ot-legacy "$OT_HOME/.config/opentruffle/installed-files"
+  run ! grep -q ot-legacy "$OT_ETC/installed-files"
+}
+
+@test "a list in the service user's home (older releases) is never acted on, only removed" {
+  ot_units_install "$DEPLOY_DIR"
+  mkdir -p "$OT_HOME/.config/opentruffle"
+  echo "$BATS_TEST_TMPDIR/precious" >"$OT_HOME/.config/opentruffle/installed-files"
+  echo keep >"$BATS_TEST_TMPDIR/precious"
+  ot_units_install "$DEPLOY_DIR"
+  [ -f "$BATS_TEST_TMPDIR/precious" ]
+  [ ! -e "$OT_HOME/.config/opentruffle/installed-files" ]
 }
 
 @test "quadlets shipped by other chunks are installed too" {
@@ -60,18 +79,28 @@ setup() {
   [ "$status" -eq 1 ]
 }
 
-@test "profile markers and the Gufo model follow the profile" {
+@test "the boot chat engine and the launch environment follow the profile; old markers go" {
   ot_dirs_ensure
   ot_units_install "$DEPLOY_DIR"
+  write_test_manifest
+  touch "$OT_DATA/engines/ot-llm-core.disabled" "$OT_DATA/engines/ot-gufo.enabled" "$OT_DATA/engines/ot-llm-embed.disabled"
   ot_profile_apply max
-  [ -e "$OT_DATA/engines/ot-llm-core.disabled" ]
-  [ -e "$OT_DATA/engines/ot-gufo.enabled" ]
-  [ "$(ot_env_get "$OT_DATA/engines/ot-gufo.env" OT_GUFO_MODEL)" = qwen3.8-flash-next ]
-  ot_profile_apply turbo
-  [ "$(ot_env_get "$OT_DATA/engines/ot-gufo.env" OT_GUFO_MODEL)" = qwen4-35b-a3b ]
-  ot_profile_apply standard
+  [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-gufo ]
   [ ! -e "$OT_DATA/engines/ot-llm-core.disabled" ]
   [ ! -e "$OT_DATA/engines/ot-gufo.enabled" ]
+  [ ! -e "$OT_DATA/engines/ot-llm-embed.disabled" ]
+  [ "$(env_value "$OT_DATA/engines/ot-gufo.env" OT_GUFO_MODEL)" = qwen3.8-flash-next ]
+  [ "$(env_value "$OT_DATA/engines/ot-gufo.env" OT_GUFO_MODEL_PATH)" = /models/max/Qwen3.8-Flash-Next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf ]
+  [ "$(env_value "$OT_DATA/engines/ot-gufo.env" OT_GUFO_DRAFT_PATH)" = /models/max/Qwen3.8-Flash-Next/draft/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf ]
+  ot_profile_apply turbo
+  [ "$(env_value "$OT_DATA/engines/ot-gufo.env" OT_GUFO_MODEL)" = qwen4-35b-a3b ]
+  run ! env_value "$OT_DATA/engines/ot-gufo.env" OT_GUFO_DRAFT_PATH
+  ot_profile_apply lean
+  [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-llm-core ]
+  [ "$(engine_flag "$OT_DATA/engines/ot-llm-core.env" -m)" = /models/core/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf ]
+  ot_profile_apply standard
+  [ "$(engine_flag "$OT_DATA/engines/ot-llm-core.env" -m)" = /models/core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf ]
+  [ "$(stat -c '%U %a' "$OT_DATA/engines/ot-llm-core.env")" = "$OT_USER 640" ]
   run ot_profile_apply huge
   [ "$status" -eq 1 ]
 }
@@ -92,7 +121,6 @@ setup() {
     "tailscale set --operator=$OT_USER"
     "systemctl --user -M $OT_USER@ daemon-reload"
     "systemctl --user -M $OT_USER@ enable --now podman.socket"
-    "systemctl --user -M $OT_USER@ enable opentruffle-core.service"
     "systemctl --user -M $OT_USER@ start --no-block ot-llm-core.service"
     "systemctl --user -M $OT_USER@ start --no-block ot-llm-embed.service"
     "systemctl --user -M $OT_USER@ stop ot-gufo.service"
@@ -156,15 +184,26 @@ setup() {
   [ "$status" -eq 1 ]
 }
 
-@test "airgap on/off: marker, unit and tailscale" {
+@test "airgap on/off: marker, unit, tailscale, and core restarted to pick it up" {
   ot_dirs_ensure
   ot_airgap_on
   [ -e "$OT_DATA/airgap.on" ]
   grep -qx 'systemctl start opentruffle-airgap.service' "$STUB_LOG"
   grep -qx 'tailscale down' "$STUB_LOG"
+  [ "$(grep -cx "systemctl --user -M $OT_USER@ restart opentruffle-core.service" "$STUB_LOG")" -eq 1 ]
   ot_airgap_off
   [ ! -e "$OT_DATA/airgap.on" ]
   grep -qx 'systemctl stop opentruffle-airgap.service' "$STUB_LOG"
+  [ "$(grep -cx "systemctl --user -M $OT_USER@ restart opentruffle-core.service" "$STUB_LOG")" -eq 2 ]
+}
+
+@test "airgap on/off leaves a stopped core stopped" {
+  ot_dirs_ensure
+  STUB_BODY_systemctl='[[ "$*" == *is-active* ]] && exit 3; exit 0'
+  export STUB_BODY_systemctl
+  ot_airgap_on
+  ot_airgap_off
+  run ! grep -q 'restart opentruffle-core.service' "$STUB_LOG"
 }
 
 @test "airgap.nft passes nft --check (needs root, nft and CAP_NET_ADMIN)" {

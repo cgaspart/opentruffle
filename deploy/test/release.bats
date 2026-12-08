@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# Signed releases, Node runtime, image references and model paths
+# Signed releases, Node runtime, image references and model downloads
 # (§6.1 steps 6, 8, 9).
 
 load helpers
@@ -225,37 +225,6 @@ fake_node_mirror() {
   [ "$(ot_manifest_image_ref "$BATS_TEST_TMPDIR/m.json" dream-trainer)" = "ghcr.io/opentruffle/dream-trainer@sha256:$(printf '%064d' 0)" ]
   run ot_manifest_image_ref "$BATS_TEST_TMPDIR/m.json" nope
   [ "$status" -eq 1 ]
-}
-
-@test "models: manifest paths map into the engine containers" {
-  [ "$(ot_models_container_path "$OT_DATA/models/core/x.gguf")" = /models/core/x.gguf ]
-  [ "$(ot_models_container_path core/x.gguf)" = /models/core/x.gguf ]
-  [ "$(ot_models_container_path /models/embed/e.gguf)" = /models/embed/e.gguf ]
-  run ot_models_container_path /etc/passwd
-  [ "$status" -eq 1 ]
-}
-
-@test "models: the first split shard and the vision projector are written to the overrides" {
-  mkdir -p "$OT_DATA/models" "$OT_DATA/engines"
-  jq -n --arg m "$OT_DATA/models" '{version: 1, profile: "standard", updated_at: 0, files: [
-    {role: "core", local_path: ($m + "/core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00003.gguf")},
-    {role: "core", local_path: ($m + "/core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00003.gguf")},
-    {role: "mmproj", local_path: ($m + "/core/Qwen4-35B-A3B/mmproj-BF16.gguf")},
-    {role: "embed", local_path: "embed/harrier-oss-v1-0.6b.Q8_0.gguf"},
-    {role: "stt", local_path: "speech/parakeet/model.onnx"}
-  ]}' >"$OT_DATA/models/manifest.json"
-  ot_models_apply_manifest
-  [ "$(ot_env_get "$OT_DATA/engines/ot-llm-core.env" OT_CORE_MODEL)" = /models/core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00003.gguf ]
-  [ "$(ot_env_get "$OT_DATA/engines/ot-llm-core.env" OT_CORE_MMPROJ)" = /models/core/Qwen4-35B-A3B/mmproj-BF16.gguf ]
-  [ "$(ot_env_get "$OT_DATA/engines/ot-llm-embed.env" OT_EMBED_MODEL)" = /models/embed/harrier-oss-v1-0.6b.Q8_0.gguf ]
-}
-
-@test "models: a manifest without a core model is an error" {
-  mkdir -p "$OT_DATA/models"
-  echo '{"version":1,"profile":"standard","updated_at":0,"files":[]}' >"$OT_DATA/models/manifest.json"
-  run ot_models_apply_manifest
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"no 'core' GGUF"* ]]
 }
 
 @test "models: Dream checkpoint is pulled only when Dream is on and confirmed" {

@@ -3,14 +3,22 @@
 # `opentruffle` user. Port 7303 is published on loopback only: Gufo ignores API
 # keys, so every request goes through core.
 #
-# Starts at boot only when /var/lib/opentruffle/engines/ot-gufo.enabled exists
-# (created by the profile switch); in those profiles ot-llm-core is stopped and
-# Dream weight updates are unavailable.
+# The launch environment the inference supervisor (and the installer,
+# deploy/lib/engines.sh) writes to /var/lib/opentruffle/engines/ot-gufo.env
+# names the model and its files (OT_GUFO_MODEL, OT_GUFO_MODEL_PATH,
+# OT_GUFO_MMPROJ, OT_GUFO_DRAFT_PATH, OT_GUFO_HOST, OT_GUFO_PORT,
+# OT_GUFO_SLOTS, OT_GUFO_EXTRA_ARGS). Every OT_GUFO_* variable is passed into
+# the container, where /opt/gufo/bin/ot-gufo-serve (deploy/engines/gufo-serve.sh)
+# turns them into the `gufo serve` command line.
+#
+# No [Install] section: the supervisor starts it on a switch to turbo or max,
+# and at boot opentruffle-engines.service starts whichever chat engine last
+# came up healthy (recorded below). In these profiles ot-llm-core is stopped
+# and Dream weight updates are unavailable.
 
 [Unit]
 Description=opentruffle Gufo engine (profiles turbo/max)
 Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
-ConditionPathExists=/var/lib/opentruffle/engines/ot-gufo.enabled
 
 [Container]
 ContainerName=ot-gufo
@@ -30,15 +38,15 @@ HealthTimeout=10s
 HealthRetries=3
 HealthStartPeriod=20m
 Notify=healthy
-Exec=serve --model ${OT_GUFO_MODEL} $OT_GUFO_ARGS
+PodmanArgs=--env=OT_GUFO_*
+Entrypoint=/opt/gufo/bin/ot-gufo-serve
 
 [Service]
 EnvironmentFile=%h/.config/opentruffle/engines/gufo.env
 EnvironmentFile=-/var/lib/opentruffle/engines/ot-gufo.env
+# Runs once the container is healthy (Notify=healthy): this is the chat engine to start at boot.
+ExecStartPost=-/opt/opentruffle/current/deploy/lib/engines.sh record ot-gufo
 Restart=always
 RestartSec=5
 TimeoutStartSec=30min
 TimeoutStopSec=60
-
-[Install]
-WantedBy=default.target

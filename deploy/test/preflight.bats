@@ -32,10 +32,14 @@ setup() {
   [ "$status" -eq 1 ]
 }
 
-@test "os-release: Ubuntu 24.04 is accepted (kernel check enforces HWE)" {
+@test "os-release: Ubuntu 24.04 is rejected (systemd 255, Podman 4.9) with the upgrade path" {
   ot_parse_os_release "$FIXTURES/os-release/ubuntu-24.04"
-  ot_check_distro "$OT_OS_ID" "$OT_OS_VERSION_ID"
-  [[ "$OT_CHECK_MSG" == *HWE* ]]
+  run ot_check_distro "$OT_OS_ID" "$OT_OS_VERSION_ID"
+  [ "$status" -eq 1 ]
+  ot_check_distro "$OT_OS_ID" "$OT_OS_VERSION_ID" || true
+  [[ "$OT_CHECK_MSG" == *"systemd 255"* ]]
+  [[ "$OT_CHECK_MSG" == *"systemd >= $OT_MIN_SYSTEMD"* ]]
+  [[ "$OT_CHECK_MSG" == *"Ubuntu 26.04"* ]]
 }
 
 @test "os-release: single-quoted values parse and Debian is rejected" {

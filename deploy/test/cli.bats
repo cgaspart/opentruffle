@@ -32,6 +32,112 @@ setup() {
   [[ "$output" == *"--mode keep-models|all"* ]]
   run "$DEPLOY_DIR/install.sh" --dry-run profile huge
   [ "$status" -eq 2 ]
+  # Options that take a value refuse a missing one instead of eating the next option.
+  run "$DEPLOY_DIR/install.sh" --profile
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--profile needs a value"* ]]
+  run "$DEPLOY_DIR/install.sh" --version --dry-run
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--version needs a value"* ]]
+  run "$DEPLOY_DIR/install.sh" --dry-run=yes
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--dry-run does not take a value"* ]]
+  run "$DEPLOY_DIR/install.sh" --profile=lean --help
+  [ "$status" -eq 0 ]
+}
+
+@test "install options are remembered across the reboot and can be negated" {
+  ot_load_all
+  ot_options() {
+    OT_KEEP_IOMMU=0 OT_NO_DREAM=0 OT_NO_LAN=0 OT_PROFILE='' OT_PROFILE_EXPLICIT=0
+    OT_KEEP_IOMMU_SET=0 OT_NO_DREAM_SET=0 OT_NO_LAN_SET=0
+    for a in "$@"; do
+      case "$a" in
+        --keep-iommu) OT_KEEP_IOMMU=1 OT_KEEP_IOMMU_SET=1 ;;
+        --no-keep-iommu) OT_KEEP_IOMMU=0 OT_KEEP_IOMMU_SET=1 ;;
+        --no-dream) OT_NO_DREAM=1 OT_NO_DREAM_SET=1 ;;
+        --no-lan) OT_NO_LAN=1 OT_NO_LAN_SET=1 ;;
+        --lan) OT_NO_LAN=0 OT_NO_LAN_SET=1 ;;
+        --profile=*) OT_PROFILE=${a#*=} OT_PROFILE_EXPLICIT=1 ;;
+      esac
+    done
+  }
+  # First run (stops for the reboot).
+  ot_options --keep-iommu --no-dream --no-lan --profile=turbo
+  ot_options_resolve 1
+  # The run after the reboot, without options.
+  ot_options
+  ot_options_resolve 1
+  [ "$OT_KEEP_IOMMU" = 1 ] && [ "$OT_NO_DREAM" = 1 ] && [ "$OT_NO_LAN" = 1 ]
+  [ "$OT_PROFILE" = turbo ]
+  # Negations replace the remembered values.
+  ot_options --no-keep-iommu --lan
+  ot_options_resolve 1
+  ot_options
+  ot_options_resolve 1
+  [ "$OT_KEEP_IOMMU" = 0 ] && [ "$OT_NO_LAN" = 0 ] && [ "$OT_NO_DREAM" = 1 ]
+  # Once the config exists it owns the profile.
+  mkdir -p "$(dirname "$OT_CONFIG_FILE")"
+  echo 'profile = "lean"' >"$OT_CONFIG_FILE"
+  ot_options
+  ot_options_resolve 0
+  [ -z "$OT_PROFILE" ]
+  # Other commands read but never record.
+  ot_options --keep-iommu
+  ot_options_resolve 0
+  ot_options
+  ot_options_resolve 0
+  [ "$OT_KEEP_IOMMU" = 0 ]
+}
+
+@test "kernel step: parameters that are still missing after the reboot stop the installer" {
+  ot_load_all
+  OT_SYSROOT="$TEST_ROOT/sys"
+  mkdir -p "$OT_SYSROOT/proc/sys/kernel/random"
+  echo "ro quiet" >"$OT_SYSROOT/proc/cmdline"
+  ot_kernel_configure() { return "$OT_EXIT_REBOOT"; }
+  echo boot-1 >"$OT_SYSROOT/proc/sys/kernel/random/boot_id"
+  run ot_step_kernel
+  [ "$status" -eq "$OT_EXIT_REBOOT" ]
+  [ "$(ot_state_get kernel_reboot_boot_id)" = boot-1 ]
+  # Same boot (rerun without rebooting): still asks for the reboot.
+  run ot_step_kernel
+  [ "$status" -eq "$OT_EXIT_REBOOT" ]
+  # Rebooted, and the parameters are still not there: no endless reboot loop.
+  echo boot-2 >"$OT_SYSROOT/proc/sys/kernel/random/boot_id"
+  run ot_step_kernel
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"still not active after the reboot"* ]]
+  [ -z "$(ot_state_get kernel_reboot_boot_id)" ]
+}
+
+@test "profile: refuses while core runs unless --force, then switches with core stopped" {
+  [ "$(id -u)" = 0 ] || skip "needs root (run through deploy/test/run.sh bats)"
+  ot_stub systemctl podman
+  export OT_TEST_CORE_ACTIVE=1
+  STUB_BODY_systemctl='[[ "$*" == *is-active* ]] && { [ "$OT_TEST_CORE_ACTIVE" = 1 ]; exit $?; }; exit 0'
+  export STUB_BODY_systemctl
+  mkdir -p "$OT_OPT/current" "$OT_DATA/engines" "$OT_OPT/node/bin"
+  jq -n --arg d "sha256:$(printf '0%.0s' {1..64})" \
+    '{images: {"llama-vulkan": {ref: "ghcr.io/opentruffle/llama-vulkan:b1", digest: $d}}}' >"$OT_OPT/current/release-manifest.json"
+  # `ot models pull` (the CLI runs on the release's Node): log it like a stub.
+  printf '#!/bin/sh\necho "node $*" >>"$STUB_LOG"\n' >"$OT_OPT/node/bin/node"
+  chmod +x "$OT_OPT/node/bin/node"
+  run "$DEPLOY_DIR/install.sh" profile lean
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Settings"*"--force"* ]]
+  run ! grep -q 'stop opentruffle-core.service' "$STUB_LOG"
+  : >"$STUB_LOG"
+  run "$DEPLOY_DIR/install.sh" --no-dream profile lean --force
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  grep -q "stop opentruffle-core.service" "$STUB_LOG"
+  grep -q "restart --no-block ot-llm-core.service" "$STUB_LOG"
+  grep -q "stop ot-gufo.service" "$STUB_LOG"
+  grep -q "restart opentruffle-core.service" "$STUB_LOG"
+  grep -qx 'profile = "lean"' "$OT_CONFIG_FILE"
+  [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-llm-core ]
+  # The models are pulled before core is stopped.
+  [ "$(grep -n 'models pull' "$STUB_LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -n 'stop opentruffle-core.service' "$STUB_LOG" | cut -d: -f1)" ]
 }
 
 @test "operations that change the system refuse to run unprivileged" {

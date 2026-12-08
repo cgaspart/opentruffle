@@ -1,19 +1,22 @@
 # opentruffle core LLM: llama-server (Vulkan RADV) serving Qwen4-35B-A3B (spec §2.4).
 # Rootless Podman Quadlet for the `opentruffle` user, installed to
 # ~opentruffle/.config/containers/systemd/. Port 7301 is published on loopback
-# only; core is the only client. Tunables come from the engine env files below;
-# deploy/test/engine-flags.test.ts checks every flag against
-# packages/shared/src/config.ts.
+# only; core is the only client.
 #
-# Profiles: runs in `standard` and `lean`. The supervisor (and the installer)
-# create /var/lib/opentruffle/engines/ot-llm-core.disabled for `turbo`/`max`,
-# which keeps this unit from starting at boot; it removes the marker before
-# starting the unit again.
+# The command line is OT_ENGINE_ARGS from the launch environment that core's
+# inference supervisor writes to /var/lib/opentruffle/engines/ot-llm-core.env
+# before every start (model path from the manifest, context, LoRA adapters);
+# the installer writes the same file with deploy/lib/engines.sh. The packaged
+# llama-core.env holds the §2.4 defaults for a start without it.
+# deploy/test/engine-flags.test.ts runs both generators through this Exec line.
+#
+# Profiles: runs in `standard` and `lean`. No [Install] section: the supervisor
+# starts and stops it on profile switches, and at boot opentruffle-engines.service
+# starts whichever chat engine last came up healthy (recorded below).
 
 [Unit]
 Description=opentruffle core LLM (llama-server, Vulkan)
 Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
-ConditionPathExists=!/var/lib/opentruffle/engines/ot-llm-core.disabled
 
 [Container]
 ContainerName=ot-llm-core
@@ -33,28 +36,16 @@ HealthTimeout=10s
 HealthRetries=3
 HealthStartPeriod=15m
 Notify=healthy
-Exec=--host 0.0.0.0 --port 7301 --alias core \
-  -m ${OT_CORE_MODEL} \
-  --mmproj ${OT_CORE_MMPROJ} \
-  -ot per_layer_token_embd=CPU \
-  -ngl 999 -fa on --no-mmap --jinja \
-  -c ${OT_CORE_CTX} -np ${OT_CORE_PARALLEL} \
-  -b ${OT_CORE_BATCH} -ub ${OT_CORE_UBATCH} \
-  --spec-type draft-mtp --spec-draft-n-max ${OT_CORE_SPEC_DRAFT_N_MAX} \
-  --cache-reuse ${OT_CORE_CACHE_REUSE} \
-  --slot-save-path /cache/slots \
-  --reasoning-format ${OT_CORE_REASONING_FORMAT} \
-  --metrics --slots \
-  $OT_LORA_ARGS
+# systemd splits a bare $VAR into words, removing the quotes shellJoin added.
+Exec=$OT_ENGINE_ARGS
 
 [Service]
 EnvironmentFile=%h/.config/opentruffle/engines/llama-core.env
 EnvironmentFile=-/var/lib/opentruffle/engines/ot-llm-core.env
+# Runs once the container is healthy (Notify=healthy): this is the chat engine to start at boot.
+ExecStartPost=-/opt/opentruffle/current/deploy/lib/engines.sh record ot-llm-core
 Restart=always
 RestartSec=5
 # Loading 52 GB with --no-mmap plus the health start period.
 TimeoutStartSec=20min
 TimeoutStopSec=60
-
-[Install]
-WantedBy=default.target

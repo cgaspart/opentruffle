@@ -30,15 +30,19 @@ ot_check_distro() {
       return 0
       ;;
     ubuntu:24.04)
-      OT_CHECK_MSG="Ubuntu $ver (requires the HWE or OEM kernel; checked below)"
-      return 0
+      # Spec §6.1 lists 24.04 HWE, but its userland cannot run the appliance:
+      # systemd 255 has no user-scoped credentials (systemd-creds --uid, needed
+      # for the vault key core decrypts as its own user) and Podman 4.9 has no
+      # Quadlet Notify=healthy. The HWE kernel alone does not change that.
+      OT_CHECK_MSG="Ubuntu 24.04 is not supported: its systemd 255 cannot seal the vault key for the opentruffle user (needs systemd >= $OT_MIN_SYSTEMD) and its Podman 4.9 lacks Quadlet health notifications (needs Podman 5); upgrade to Ubuntu 26.04 (sudo do-release-upgrade)"
+      return 1
       ;;
     fedora:43 | fedora:44)
       OT_CHECK_MSG="Fedora $ver"
       return 0
       ;;
     *)
-      OT_CHECK_MSG="unsupported distribution '${id:-unknown} ${ver}'; supported: Ubuntu 26.04, Ubuntu 24.04 HWE, Fedora 43/44"
+      OT_CHECK_MSG="unsupported distribution '${id:-unknown} ${ver}'; supported: Ubuntu 26.04, Fedora 43/44"
       return 1
       ;;
   esac

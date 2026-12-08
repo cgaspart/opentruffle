@@ -13,7 +13,10 @@
 : "${OT_RELEASE_BASE_URL:=https://github.com/$OT_GITHUB_REPO/releases/download}"
 : "${OT_RELEASE_LATEST_URL:=https://api.github.com/repos/$OT_GITHUB_REPO/releases/latest}"
 : "${OT_NODE_DIST_BASE:=https://nodejs.org/dist}"
-: "${OT_DOWNLOAD_DIR:=$OT_DATA/updates}"
+# Root's own download directory: root never downloads into $OT_DATA, which the
+# service user owns (it could plant symlinks there). Staged updates that core
+# downloads are copied out of $OT_DATA before verification (update.sh).
+: "${OT_DOWNLOAD_DIR:=$OT_CACHE_DIR/downloads}"
 
 # Set by ot_pubkey_resolve: the minisign public key (base64 key line).
 OT_MINISIGN_PUBKEY_VALUE=''
@@ -28,7 +31,7 @@ ot_fetch() {
     printf '+ fetch %s -> %s\n' "$url" "$out"
     return 0
   fi
-  mkdir -p "$(dirname "$out")"
+  (umask 077 && mkdir -p "$(dirname "$out")")
   local -a resume=()
   [[ -s "$out.part" ]] && resume=(-C -)
   curl -fL --retry 3 --retry-delay 2 --proto '=https,file' -sS "${resume[@]}" -o "$out.part" "$url"

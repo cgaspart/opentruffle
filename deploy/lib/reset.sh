@@ -49,13 +49,17 @@ ot_factory_reset() {
   ot_heading "regenerating the vault key"
   ot_vault_key_ensure 1
 
+  # The engine launch environment and the boot chat engine were wiped with
+  # engines/. With the models kept, the profile's engines come back as before;
+  # without them no chat engine is recorded, so none starts at boot until the
+  # installer has downloaded the models again.
   profile=$(ot_config_profile)
-  if [[ "$mode" == keep-models && -r "$OT_DATA/models/manifest.json" ]]; then
-    ot_models_apply_manifest
+  if [[ "$mode" == keep-models ]]; then
+    ot_profile_apply "$profile"
   else
     ot_state_clear models
+    ot_engines_write_launch_env "$profile"
   fi
-  ot_profile_apply "$profile"
 
   ot_heading "restarting"
   local u
