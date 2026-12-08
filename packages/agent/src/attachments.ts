@@ -513,13 +513,20 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
     }
   }
 
-  /** Extract text now (optionally a page range for PDFs). Throws for unsupported types. */
-  async extract(id: string, pages?: string): Promise<{ text: string; pages: number | null; truncated?: boolean }> {
+  /**
+   * Extract text now (optionally a page range for PDFs). Throws for unsupported types. PDFs stop
+   * at MAX_EXTRACT_CHARS / MAX_PDF_PAGES unless `limits` raises them (long-context jobs).
+   */
+  async extract(
+    id: string,
+    pages?: string,
+    limits?: { maxChars?: number; maxPages?: number },
+  ): Promise<{ text: string; pages: number | null; truncated?: boolean }> {
     const meta = this.get(id);
     if (!meta) throw new Error(`attachment ${id} not found`);
     const bytes = this.read(id);
     if (!bytes) throw new Error(`attachment ${id} has no stored content`);
-    if (isPdfMime(meta.mime)) return pdfPages(bytes, pages);
+    if (isPdfMime(meta.mime)) return pdfPages(bytes, pages, limits);
     if (isDocxMime(meta.mime)) return { text: await docxText(bytes), pages: null };
     if (isTextMime(meta.mime)) return { text: bytes.toString('utf8'), pages: null };
     throw new Error(`cannot extract text from ${meta.mime}`);

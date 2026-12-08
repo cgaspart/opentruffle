@@ -354,6 +354,8 @@ export interface HarnessOptions {
   /** Reuse a database (restart tests). */
   db?: Db;
   dataDir?: string;
+  /** Require the likelihood eval pack in `<data>/evals` as the container trainer does. */
+  requireEvalPack?: boolean;
 }
 
 /** Small thresholds so a handful of seeded lessons can train. */
@@ -406,6 +408,7 @@ export function harness(o: HarnessOptions = {}): Harness {
     ...(o.supervisorProfile ? {} : { profile: () => profile }),
     tuning: { ...TEST_TUNING, ...o.tuning },
     autoStart: o.autoStart ?? false,
+    ...(o.requireEvalPack !== undefined ? { requireEvalPack: o.requireEvalPack } : {}),
   });
   return {
     db,

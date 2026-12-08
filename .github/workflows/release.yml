@@ -17,10 +17,15 @@ name: release
 #   web/                    the built PWA (packages/web/dist)
 #   templates/              app templates for `ot apps create` (templates/app-python)
 #   deploy/                 installer, units, Quadlets, engine env files (no tests)
+#   evals/                  the Dream likelihood eval pack (spec §2.3, §4.7.5), built by
+#                           scripts/build-evals-pack.py from evals/manifest.json; the
+#                           installer copies it into /var/lib/opentruffle/evals
+#                           (deploy/lib/evals.sh). The box never downloads eval data.
 #
 # Secrets: MINISIGN_SECRET_KEY (the secret key file contents, created without a
-# password: minisign -G -W) and the repository variable MINISIGN_PUBLIC_KEY
-# (the base64 key line of minisign.pub).
+# password: minisign -G -W), HF_TOKEN (a Hugging Face read token from an account
+# that accepted the FLORES+ terms: the pack's gated multilingual metric) and the
+# repository variable MINISIGN_PUBLIC_KEY (the base64 key line of minisign.pub).
 
 on:
   push:
@@ -148,6 +153,35 @@ jobs:
           [[ "$got" == "$VERSION" ]] || { echo "::error::cli/ot.js reports version '$got', expected $VERSION"; exit 1; }
           [[ -f "$stage/templates/app-python/opentruffle.app.yaml" ]] || { echo "::error::templates/app-python is missing"; exit 1; }
           echo "STAGE=$stage" >>"$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: scripts/build-evals-pack.py
+      - name: Cache the eval sources (pinned revisions)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ot-evals-cache
+          key: ot-evals-${{ hashFiles('evals/manifest.json', 'scripts/build-evals-pack.py') }}
+      - name: Build the Dream eval pack
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "$HF_TOKEN" ]] || { echo "::error::secret HF_TOKEN is not set (the pack's FLORES+ metric is gated)"; exit 1; }
+          uv run scripts/build-evals-pack.py --manifest evals/manifest.json --out "$STAGE/evals" \
+            --cache "$RUNNER_TEMP/ot-evals-cache"
+          # Fail closed like the trainer: every likelihood metric of §4.7.5 and
+          # the anchors, built (item count + sha256) and matching their files.
+          # Then the same check the installer runs (deploy/lib/evals.sh).
+          bash -c 'set -euo pipefail
+            OT_DRY_RUN=0
+            source deploy/lib/common.sh
+            source deploy/lib/release.sh
+            source deploy/lib/evals.sh
+            ot_evals_verify "$1"
+            jq -e ".anchors.count > 0" "$1/manifest.json" >/dev/null' _ "$STAGE/evals"
+          du -sh "$STAGE/evals"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

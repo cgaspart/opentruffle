@@ -991,7 +991,10 @@ export class RunManager {
     }
     const ids: number[] = [];
     let memoryIds: string[] = [];
-    if (thread.id === THREAD_IDS.main) {
+    // Every context hears what the others did since its last turn (§4.4 item 7, L2): Main, side,
+    // card, meeting, automation and Bulletin threads alike. System threads run fixed-format
+    // maintenance tasks whose output a digest would only pollute.
+    if (thread.kind !== 'system') {
       const digest = this.digest(thread.id);
       if (digest) {
         ids.push(
@@ -1111,8 +1114,12 @@ export class RunManager {
         }
         return null;
       }
-      case 'card.upserted':
-        return `${at} Home card: ${e.payload.card.title}`;
+      case 'card.upserted': {
+        const card = e.payload.card;
+        // A card thread does not need to hear about its own card.
+        if (card.thread_id !== null && card.thread_id === self) return null;
+        return `${at} Home card: ${card.title}`;
+      }
       case 'approval.created': {
         const a = e.payload.approval;
         if (a.thread_id === self) return null;

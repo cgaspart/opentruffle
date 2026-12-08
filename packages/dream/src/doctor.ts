@@ -4,6 +4,7 @@ import { DreamDoctorCheck, DreamDoctorReport, SLOTS } from '@opentruffle/shared'
 import { z } from 'zod';
 import { type AdapterRegistry, adapterGguf, adapterIdOfPath, scalesFor } from './adapters.js';
 import { CONTAINER, type DreamContext } from './context.js';
+import { evalPackReason, verifyEvalPack } from './evalpack.js';
 import type { DoctorRunOptions } from './trainer-client.js';
 import { errorMessage } from './util.js';
 
@@ -46,6 +47,19 @@ export async function runDoctor(
   o: { signal?: AbortSignal; steps?: number; maxSeqLen?: number; onLine?: (line: unknown) => void } = {},
 ): Promise<DoctorOutcome> {
   const signal = o.signal ?? new AbortController().signal;
+  // The trainer cannot evaluate a candidate without the likelihood eval pack (§4.7.5): check it
+  // (every file against its sha256) before stopping the engines for the smoke test. A missing pack
+  // fails the smoke test, because every night would fail the same way.
+  if (ctx.evalPack) {
+    const pack = await verifyEvalPack(ctx.paths.evals);
+    if (!pack.ok) {
+      const reason = evalPackReason(pack);
+      const dream = ctx.settings.get('dream');
+      ctx.settings.set('dream', { ...dream, mode: 'insights_only', mode_reason: reason });
+      ctx.log.warn('dream doctor: the eval pack is not usable', { problems: pack.problems });
+      return { ok: false, mode: 'insights_only', reason, report: null, serveCheck: null };
+    }
+  }
   const workDir = join(ctx.paths.dream, 'doctor');
   rmSync(workDir, { recursive: true, force: true });
   mkdirSync(workDir, { recursive: true });

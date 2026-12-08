@@ -172,7 +172,14 @@ chat template. Qwen4 is not in transformers 5.4; Qwen3.5-MoE is the closest avai
 hybrid attention, module names and llama.cpp `qwen35moe` conversion path. It lacks Qwen4's n-gram
 embeddings and MTP head, which the trainer freezes and the adapter converter skips.
 
-The eval pack is built with `uv run scripts/build-evals-pack.py --out /var/lib/opentruffle/evals`
-from the pinned dataset revisions in `evals/manifest.json` (FLORES+ is gated: set `HF_TOKEN`). Besides
-the 15 metric files it writes `anchors.jsonl`, the bundled anchor-replay records (`--only anchors`
-rebuilds just those). The tests build a small pack from fixture rows with the same script.
+The eval pack is built with `uv run scripts/build-evals-pack.py --out <dir>` from the pinned dataset
+revisions in `evals/manifest.json` (FLORES+ is gated: set `HF_TOKEN`). Besides the 15 metric files it
+writes `anchors.jsonl`, the bundled anchor-replay records (`--only anchors` rebuilds just those). The
+tests build a small pack from fixture rows with the same script.
+
+On a box nobody runs the script: the release workflow (`.github/workflows/release.yml`) builds the
+pack into the signed release tarball as `evals/`, and the installer's `evals` step
+(`deploy/lib/evals.sh`, also run on every update) verifies it against its manifest and copies it into
+`/var/lib/opentruffle/evals`. Without a usable pack core reports Dream as insights-only with the
+reason, and `ot dream doctor` fails before stopping the engines, instead of letting every night fail
+in the trainer. `sudo install.sh --redo evals` repairs a missing or damaged pack.

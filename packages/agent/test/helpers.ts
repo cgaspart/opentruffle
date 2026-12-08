@@ -25,6 +25,7 @@ import {
   type MemoryApi,
   type Notifier,
   OtConfig,
+  type OtConfigInput,
   type Retriever,
   type Settings,
   type SettingsRepo,
@@ -60,6 +61,8 @@ export interface HarnessOptions extends AgentOptions {
   dream?: () => Pick<DreamApi, 'status' | 'wake' | 'noteActivity'>;
   /** Wrap the engine (e.g. to observe calls). */
   wrapChat?: (c: ChatEngine) => ChatEngine;
+  /** Config overrides (e.g. a smaller per-slot context). */
+  config?: OtConfigInput;
 }
 
 /** A full agent on an in-memory database against mock-llm over HTTP. */
@@ -73,7 +76,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
   const bus = createEventBus({ db, clock, log });
   const jobs = createJobQueue({ db, clock, log, newId: createIdGenerator(clock) });
   const settings = createSettings({ db, clock, log, ...(o.settings ? { seed: o.settings } : {}) });
-  const config = OtConfig.parse({});
+  const config = OtConfig.parse(o.config ?? {});
   const engine = createLlamaCppEngine({ clock: systemClock, log, config, baseUrl: srv.url, retries: 0 });
   const chat = o.wrapChat ? o.wrapChat(engine) : engine;
   const blobsDir = mkdtempSync(join(tmpdir(), 'ot-agent-blobs-'));
@@ -100,6 +103,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
     ...(o.limits ? { limits: o.limits } : {}),
     ...(o.recover !== undefined ? { recover: o.recover } : {}),
     ...(o.dreamPollMs !== undefined ? { dreamPollMs: o.dreamPollMs } : {}),
+    ...(o.longContext ? { longContext: o.longContext } : {}),
   });
   return {
     agent,

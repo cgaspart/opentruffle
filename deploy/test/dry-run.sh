@@ -46,8 +46,8 @@ snapshot() {
 before=$(snapshot)
 
 run_dry --dry-run --yes
-expect "==> [1/13] preflight"
-expect "==> [13/13] finish"
+expect "==> [1/14] preflight"
+expect "==> [14/14] finish"
 expect "+ useradd --system --user-group --create-home --home-dir /home/opentruffle"
 expect "+ loginctl enable-linger opentruffle"
 expect "+ write /etc/opentruffle/opentruffle.toml (mode 0640, root:opentruffle)"
@@ -78,6 +78,7 @@ expect "+ write /var/lib/opentruffle/engines/profile (mode 0644, opentruffle:ope
 expect "+ tailscale set --operator=opentruffle"
 expect "ot.js models pull --profile standard"
 expect "ot.js models pull --profile standard --include-dream-base"
+expect "+ verify the Dream eval pack /opt/opentruffle/current/evals (sha256) and install it into /var/lib/opentruffle/evals"
 expect "ot.js dream doctor"
 expect "amd_iommu=off ttm.pages_limit=29360128"
 reject "amdgpu.gttsize="

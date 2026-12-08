@@ -107,7 +107,7 @@ export function buildQuery(query: Record<string, unknown> | undefined): string {
   return s ? `?${s}` : '';
 }
 
-async function errorFrom(res: Response): Promise<ApiRequestError> {
+export async function errorFrom(res: Response): Promise<ApiRequestError> {
   let body: unknown = null;
   try {
     body = await res.json();

@@ -3,6 +3,7 @@
  * files are needed, whether Dream can update weights, and the memory each unit is admitted with.
  */
 import {
+  CORE_ENGINE_DEFAULTS,
   EMBED_ENGINE_DEFAULTS,
   type EngineProfile,
   type EngineUnit,
@@ -138,6 +139,17 @@ export const PROFILES: Record<EngineProfile, ProfileSpec> = {
     memoryBytes: { 'ot-gufo': 105 * GB, 'ot-llm-embed': EMBED_BYTES },
   },
 };
+
+/**
+ * KV cache + compute per context token of the core engine, from the §2.6 estimate the profiles
+ * admit with (≤14 GB for 4 × 131K f16 slots; hybrid linear attention keeps it small).
+ */
+export const CORE_KV_BYTES_PER_TOKEN = (14 * GB) / CORE_ENGINE_DEFAULTS.ctxTotal;
+
+/** GTT the core engine needs beyond its profile's estimate when launched with `ctxTotal` instead of `baseCtx`. */
+export function extraKvBytes(ctxTotal: number, baseCtx: number = CORE_ENGINE_DEFAULTS.ctxTotal): number {
+  return Math.max(0, ctxTotal - baseCtx) * CORE_KV_BYTES_PER_TOKEN;
+}
 
 export function profileSpec(p: EngineProfile): ProfileSpec {
   return PROFILES[p];

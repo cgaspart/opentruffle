@@ -95,6 +95,16 @@ export {
   toContainerAdapterPath,
 } from './llamacpp.js';
 export {
+  createLongContextEngine,
+  LONG_CONTEXT_TOKENS,
+  type LongContextEngine,
+  LongContextError,
+  type LongContextOptions,
+  type LongContextPhase,
+  longContextArgs,
+} from './long-context.js';
+export {
+  CORE_KV_BYTES_PER_TOKEN,
   CORE_MODEL_DIR,
   CORE_REPO,
   type CoreQuant,
@@ -102,6 +112,7 @@ export {
   coreModelFiles,
   DEFAULT_REVISIONS,
   DREAM_BASE_REPO,
+  extraKvBytes,
   firstGgufSplit,
   GTT_BUDGET_BYTES,
   GUFO_MAX_PACKAGE,

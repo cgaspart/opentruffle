@@ -17,6 +17,7 @@ describe('SystemService', () => {
   let connects: string[];
   let night: DreamRunStatus | null;
 
+  let longJob = false;
   const service = (o: { systemd: boolean; statusFile?: string; recentLogs?: (n: number) => string[] }) => {
     const clock = createFakeClock();
     const db = openDb();
@@ -34,6 +35,7 @@ describe('SystemService', () => {
         status: () =>
           ({ current: night ? ({ id: 'd1', status: night } as DreamStatus['current']) : null }) as DreamStatus,
       }),
+      longContextActive: () => longJob,
       version: '1.2.3',
       startedAt: clock.now(),
       systemd: o.systemd,
@@ -208,6 +210,24 @@ describe('SystemService', () => {
       expect(sys.profile()).toBe('standard');
       night = 'awaiting_review';
       await sys.setProfile('turbo').done;
+      expect(supervisor.applied).toEqual(['turbo']);
+    });
+
+    it('refuses to switch while a long-context job runs core with its own launch (§1.4 L4)', async () => {
+      const sys = service({ systemd: false });
+      longJob = true;
+      try {
+        expect(() => sys.setProfile('turbo')).toThrow(
+          expect.objectContaining({ status: 409, code: 'long_context_job' }),
+        );
+        expect(supervisor.applied).toEqual([]);
+      } finally {
+        longJob = false;
+      }
+      const r = sys.setProfile('turbo');
+      expect(sys.profileSwitching()).toBe(true);
+      await r.done;
+      expect(sys.profileSwitching()).toBe(false);
       expect(supervisor.applied).toEqual(['turbo']);
     });
 

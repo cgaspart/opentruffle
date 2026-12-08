@@ -88,6 +88,14 @@ older turns are summarised, and the assistant can still open the originals when 
   Tap one to see the quoted source.
 - **Attachments.** Paste or drop images and files. Images are read with the model's vision. PDF,
   DOCX and text files are extracted so the assistant can read them.
+- **Long jobs.** For material too long to read piece by piece, such as a whole book, a bundle of
+  contracts or months of a conversation, ask for it to be read in one pass. The assistant starts
+  a long job and keeps chatting with you; the answer appears in the same conversation (with a
+  push notification) when it is ready. Material beyond a normal conversation's 131K tokens, up to
+  about 1M tokens, restarts the model with its full context for that one job: conversations pause
+  for about a minute before and after it. Long jobs wait while a Dream holds the engines, and
+  need the `standard` or `lean` profile for the 1M mode. **Settings → System → Long-context
+  jobs** lists recent jobs and can cancel one.
 - **Approvals.** When the assistant wants to do something that writes (send a message, buy
   something, change a calendar), you see an approval card in the conversation and get a push
   notification. Approve or reject it; when you reject, you can add a note on what you wanted
@@ -190,9 +198,10 @@ In **Settings → Dreaming** you can turn Dream on or off, set the window, choos
 lessons for your approval before training.
 
 A Dream is skipped ("still gathering") until there are enough lessons. Weight updates need the
-`standard` or `lean` profile. If the install-time smoke test failed, a banner explains that
-Dream runs in **insights-only** mode: lessons and the gallery still work, but the model's weights
-do not change.
+`standard` or `lean` profile. If the install-time smoke test failed, or the evaluation pack that
+every night is tested against is missing or damaged, a banner explains that Dream runs in
+**insights-only** mode and why: lessons and the gallery still work, but the model's weights do not
+change. Reinstall the evaluation pack with `sudo install.sh --redo evals`.
 
 ## 8. Apps and permissions
 

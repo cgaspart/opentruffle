@@ -196,7 +196,7 @@ describe('abort', () => {
 describe('compaction rescue', () => {
   const long = (i: number) => `Message number ${i}: ${'lorem ipsum dolor sit amet '.repeat(12)}`;
 
-  // The test system prompt and toolset alone are ~1.5K tokens; 24 long nodes add ~2.3K.
+  // The test system prompt and toolset alone are ~1.7K tokens; 24 long nodes add ~2.2K.
   it('compacts before the run when the context is over the request limit', async () => {
     h = await harness({
       limits: {
@@ -235,7 +235,7 @@ describe('compaction rescue', () => {
   it('the compaction job keeps compacting until the thread is below the trigger', async () => {
     h = await harness({
       recover: false,
-      limits: { compactionTriggerTokens: 2400, compactionChunkTokens: 400, summaryRecompactTokens: 100_000 },
+      limits: { compactionTriggerTokens: 2700, compactionChunkTokens: 400, summaryRecompactTokens: 100_000 },
     });
     for (let i = 0; i < 12; i++) {
       h.agent.appendNode(MAIN, { role: 'user', kind: 'message', content: long(i) });

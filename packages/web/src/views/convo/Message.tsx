@@ -2,6 +2,7 @@ import type { MessageNodeData, Node } from '@opentruffle/shared';
 import {
   ArrowBendUpLeft,
   ArrowClockwise,
+  BookOpenText,
   CaretDown,
   ChatsCircle,
   Copy,
@@ -15,6 +16,7 @@ import { memo, useMemo, useState } from 'react';
 import { cx } from '../../components/ui/cx';
 import { Dots } from '../../components/ui/Spinner';
 import { liveContent, useCreateSideThread } from '../../lib/convo';
+import { formatTokens, longJobHeading } from '../../lib/long-jobs';
 import { closeOpenFence, renderMarkdown } from '../../lib/markdown';
 import { useStreamBuffer } from '../../lib/stores';
 import { formatClock, formatSeparator } from '../../lib/time';
@@ -241,8 +243,43 @@ export function EventRow({ node }: { node: Node }) {
   );
 }
 
+/** A long-context job's answer: Markdown, not clamped (it is the job's whole result). */
+function LongJobRow({ node }: { node: Node }) {
+  const html = useMemo(() => renderMarkdown(node.content), [node.content]);
+  const d = (node.data ?? {}) as { status?: string; mode?: string; input_tokens?: number };
+  const failed = d.status === 'failed';
+  return (
+    <article
+      className="glass max-w-[68ch] rounded-[18px] px-4 py-3"
+      data-node-id={node.id}
+      data-testid="long-job-result"
+    >
+      <header className="flex items-center gap-1.5 text-[13px] font-medium text-ink-2">
+        <BookOpenText size={15} weight="duotone" aria-hidden />
+        <span className={cx(failed ? 'text-stop' : 'text-ink')}>{longJobHeading(node.data)}</span>
+        {!failed && typeof d.input_tokens === 'number' ? (
+          <span className="font-normal text-ink-3">
+            · {formatTokens(d.input_tokens)}
+            {d.mode === 'long' ? ', long context' : ''}
+          </span>
+        ) : null}
+      </header>
+      {failed ? (
+        <p className="mt-1 whitespace-pre-wrap text-[14px] text-ink-2">{node.content}</p>
+      ) : (
+        <div
+          className="prose-ot mt-1.5"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitised by DOMPurify in renderMarkdown
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      )}
+    </article>
+  );
+}
+
 export function ContextRow({ node }: { node: Node }) {
   const purpose = (node.data as { purpose?: string } | null)?.purpose;
+  if (purpose === 'long_job') return <LongJobRow node={node} />;
   return (
     <div className="flex justify-center" data-node-id={node.id}>
       <div className="glass max-w-[62ch] rounded-[18px] px-4 py-2.5 text-[13.5px] text-ink-2">

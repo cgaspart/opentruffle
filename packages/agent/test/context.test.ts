@@ -141,6 +141,84 @@ describe('prefix stability (§4.4)', () => {
     const last = (h.mock.requests.at(-1)!.body as unknown as Body).messages.at(-1)!;
     expect(last.content).toBe('ok');
   });
+
+  it('notifies side, card and meeting contexts of what the other contexts did (L2)', async () => {
+    h = await harness();
+    const side = h.agent.createSide({ title: 'Trip planning' });
+    const meeting = h.agent.createThread({ kind: 'meeting', title: 'Standup' });
+    const card = h.agent.createThread({ kind: 'card', title: 'Coffee order', card_id: 'card-1' });
+    const lastUser = () => {
+      const msgs = (h!.mock.requests.at(-1)!.body as unknown as Body).messages;
+      return JSON.stringify(msgs.at(-1)!.content);
+    };
+    // First turns set each thread's cursor; nothing to report yet.
+    for (const t of [side.id, meeting.id, card.id]) {
+      const r = await h.agent.send(t, { text: 'hi' });
+      await h.agent.waitRun(r.runId, { timeoutMs: 5000 });
+      expect(lastUser()).not.toContain('<bulletin_digest>');
+    }
+
+    // Activity elsewhere: a Main run finishes and the Bulletin receives an email.
+    const main = await h.agent.send(MAIN, { text: 'remember the dentist' });
+    await h.agent.waitRun(main.runId, { timeoutMs: 5000 });
+    h.agent.appendNode(THREAD_IDS.bulletin, {
+      role: 'context',
+      kind: 'context_item',
+      content: 'Email from Ana: the flight moved to 9:40',
+      source_app: 'gmail',
+    });
+
+    const sideTurn = await h.agent.send(side.id, { text: 'any news?' });
+    await h.agent.waitRun(sideTurn.runId, { timeoutMs: 5000 });
+    const sideText = lastUser();
+    expect(sideText).toContain('<bulletin_digest>');
+    expect(sideText).toContain('Since your last turn:');
+    expect(sideText).toMatch(/finished work in [^(]*\(user\)/);
+    expect(sideText).toContain('received from gmail: Email from Ana: the flight moved to 9:40');
+    // The other contexts' own turns are activity too: the meeting hears about the side chat.
+    const meetingTurn = await h.agent.send(meeting.id, { text: 'notes?' });
+    await h.agent.waitRun(meetingTurn.runId, { timeoutMs: 5000 });
+    const meetingText = lastUser();
+    expect(meetingText).toContain('<bulletin_digest>');
+    expect(meetingText).toContain('finished work in Trip planning (user)');
+    expect(meetingText).toContain('Email from Ana');
+    // A context never hears about its own runs.
+    expect(meetingText).not.toContain('finished work in Standup');
+
+    const cardTurn = await h.agent.send(card.id, { text: 'and?' });
+    await h.agent.waitRun(cardTurn.runId, { timeoutMs: 5000 });
+    expect(lastUser()).toContain('finished work in Standup (user)');
+    // Reported once per context.
+    const again = await h.agent.send(side.id, { text: 'ok' });
+    await h.agent.waitRun(again.runId, { timeoutMs: 5000 });
+    expect(lastUser()).not.toContain('Email from Ana');
+  });
+
+  it('keeps System threads free of digests', async () => {
+    h = await harness();
+    const first = await h.agent.send(MAIN, { text: 'hello' });
+    await h.agent.waitRun(first.runId, { timeoutMs: 5000 });
+    const sys = THREAD_IDS.system;
+    const run1 = await h.agent.startRun(sys, 'worker', [{ role: 'user', kind: 'message', content: 'task one' }]);
+    await h.agent.waitRun(run1, { timeoutMs: 5000 });
+    h.agent.appendNode(THREAD_IDS.bulletin, {
+      role: 'context',
+      kind: 'context_item',
+      content: 'Email from Ana: lunch?',
+      source_app: 'gmail',
+    });
+    const run2 = await h.agent.startRun(sys, 'worker', [{ role: 'user', kind: 'message', content: 'task two' }]);
+    await h.agent.waitRun(run2, { timeoutMs: 5000 });
+    const msgs = (h.mock.requests.at(-1)!.body as unknown as Body).messages;
+    expect(JSON.stringify(msgs.slice(1))).not.toContain('<bulletin_digest>');
+    expect(JSON.stringify(msgs)).not.toContain('Since your last turn');
+    expect(
+      h.agent.nodes.query(
+        "SELECT * FROM nodes WHERE thread_id = ? AND json_extract(data, '$.purpose') = 'bulletin_digest'",
+        sys,
+      ),
+    ).toHaveLength(0);
+  });
 });
 
 describe('reconstructPrompt', () => {

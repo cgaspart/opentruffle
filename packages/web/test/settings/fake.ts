@@ -731,6 +731,13 @@ export class SettingsBackend extends MockBackend {
         this.st.updates = { ...this.st.updates, downloaded: true };
         this.json(res, 202, this.st.updates);
       }),
+      // Long-context jobs (§1.4 L4; agent-local contract, see src/lib/long-jobs.ts).
+      r('GET', '/long-jobs', ({ res }) =>
+        this.json(res, 200, {
+          jobs: [],
+          engine: { available: true, reason: null, active: false, max_tokens: 1_048_576, slot_tokens: 131_072 },
+        }),
+      ),
       r('POST', '/system/backup', ({ res }) => {
         const now = Date.now();
         this.json(res, 200, {

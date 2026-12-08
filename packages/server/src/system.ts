@@ -124,6 +124,8 @@ export interface SystemDeps {
   run: CommandRunner;
   supervisor: ServerSupervisor;
   dream: () => Pick<DreamApi, 'status'> | undefined;
+  /** Core runs a one-off long-context job (§1.4 L4) and restarts with its normal context after it. */
+  longContextActive?: () => boolean;
   version: string;
   startedAt: number;
   /** Talk to systemd/polkit units and Tailscale (default: config.engines.supervisor === 'systemd'). */
@@ -284,6 +286,11 @@ export class SystemService {
    * `PUT /system/profile` (202): switch in the background. The supervisor checks model files and
    * the memory budget, swaps the engines and rolls back on failure; its onProfileChange persists.
    */
+  /** A profile switch is in progress (long-context jobs wait for it). */
+  profileSwitching(): boolean {
+    return this.profileSwitch !== null;
+  }
+
   setProfile(profile: EngineProfile): { started: boolean; done: Promise<void> } {
     if (this.profileSwitch) throw new SystemError(409, 'profile_switch_running', 'a profile switch is already running');
     if (profile === this.d.supervisor.profile()) return { started: false, done: Promise.resolve() };
@@ -296,6 +303,15 @@ export class SystemService {
         409,
         'dreaming',
         `a Dream is ${night.status}; wake it (POST /dreams/wake) or wait for it to finish before switching profile`,
+      );
+    }
+    // A long-context job runs core with its own launch arguments and restores the profile's
+    // normal launch when it ends; switching under it would leave the wrong engine running.
+    if (this.d.longContextActive?.()) {
+      throw new SystemError(
+        409,
+        'long_context_job',
+        'a long-context job is running on the core engine; cancel it or wait for it to finish before switching profile',
       );
     }
     this.pendingProfile = profile;

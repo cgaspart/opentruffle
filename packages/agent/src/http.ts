@@ -13,6 +13,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
 import { ApprovalError, type ApprovalStore } from './approvals.js';
 import { type AttachmentStore, hasPdfMagic, MAX_ATTACHMENT_BYTES, VISION_IMAGE_MIMES } from './attachments.js';
+import { LongJobCreate, type LongJobs } from './long-jobs.js';
 import type { NodeStore } from './nodes.js';
 import type { RunManager } from './run-manager.js';
 import type { RunStore } from './runs.js';
@@ -31,6 +32,7 @@ export interface AgentHttpDeps {
   search: Search;
   approvals: ApprovalStore;
   createSide(input: { parent_node_id?: number; title?: string }): Thread;
+  longJobs: LongJobs;
 }
 
 class HttpError extends Error {
@@ -538,6 +540,45 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
             off();
           }
         });
+      }),
+    );
+  }
+
+  // ---- long-context jobs (§1.4 L4; local contract: long-jobs.ts) ------------------------------
+  {
+    const listQuery = z.object({
+      limit: z.coerce.number().int().min(1).max(200).optional(),
+      thread_id: z.coerce.number().int().optional(),
+    });
+    const idParams = z.object({ id: z.string().min(1).max(64) });
+    app.get('/long-jobs', (c) =>
+      handle(() => {
+        const q = parse(listQuery, c.req.query(), 'query');
+        return c.json({
+          jobs: d.longJobs.list({
+            ...(q.limit !== undefined ? { limit: q.limit } : {}),
+            ...(q.thread_id !== undefined ? { threadId: q.thread_id } : {}),
+          }),
+          engine: d.longJobs.engineState(),
+        });
+      }),
+    );
+    app.get('/long-jobs/:id', (c) =>
+      handle(() => {
+        const p = parse(idParams, c.req.param(), 'params');
+        return c.json({ job: d.longJobs.require(p.id) });
+      }),
+    );
+    app.post('/long-jobs', (c) =>
+      handle(async () => {
+        const b = parse(LongJobCreate, await jsonBody(c), 'body');
+        return c.json({ job: d.longJobs.create(b) }, 202);
+      }),
+    );
+    app.post('/long-jobs/:id/cancel', (c) =>
+      handle(() => {
+        const p = parse(idParams, c.req.param(), 'params');
+        return c.json({ job: d.longJobs.cancel(p.id) });
       }),
     );
   }

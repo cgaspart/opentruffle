@@ -282,9 +282,40 @@ export function createCore(o: CoreOptions): Core {
   // ---- domain packages ------------------------------------------------------------------------
   let proactive: proactivePkg.ProactiveModule | undefined;
   let dream: dreamPkg.DreamModule | undefined;
+  /** Set once the SystemService exists (the long-context runner asks it about profile switches). */
+  let systemRef: SystemService | undefined;
   const memory = memoryPkg.createMemory({ ...kernel, chat, embed, cards: () => requireProactive().cards });
   const notifyDeps: notifyPkg.NotifyModuleDeps = { ...kernel, vault, fetch: fetchFn };
   const notifier = notifyPkg.createNotifier(notifyDeps);
+  // One-off long-context jobs (§1.4 L4): core restarts with the native 1M context for one job.
+  // The restart goes through Dream's engine lock, so it never overlaps a night, a smoke test or an
+  // adapter change; while either holds the engines the job waits and retries.
+  const longEngine = inference.createLongContextEngine({ clock, log, config, supervisor, dataDir });
+  const longContext: agentPkg.LongContextRunner = {
+    maxTokens: longEngine.maxTokens,
+    available: () => longEngine.available(),
+    active: () => longEngine.active(),
+    async run(fn, ro) {
+      if (systemRef?.profileSwitching()) {
+        throw new agentPkg.LongContextBusyError('an engine profile switch is running', 60_000);
+      }
+      let entered = false;
+      try {
+        return await requireDream().orchestrator.exclusive('a long-context job', () => {
+          entered = true;
+          return longEngine.run(fn, ro);
+        });
+      } catch (err) {
+        if (!entered && err instanceof dreamPkg.DreamConflictError) {
+          throw new agentPkg.LongContextBusyError(err.message);
+        }
+        if (err instanceof inference.LongContextError && err.code === 'busy') {
+          throw new agentPkg.LongContextBusyError(err.message, 60_000);
+        }
+        throw err;
+      }
+    },
+  };
   const agentDeps: agentPkg.AgentFactoryDeps = {
     ...kernel,
     chat,
@@ -294,6 +325,7 @@ export function createCore(o: CoreOptions): Core {
     dream: () => requireDream(),
     blobsDir: join(dataDir, DATA_SUBDIRS.blobs),
     ...(o.agentLimits ? { limits: o.agentLimits } : {}),
+    longContext,
   };
   const agent = agentPkg.createAgent(agentDeps);
   proactive = proactivePkg.createProactive({ ...kernel, agent, retriever: memory.retriever, memory, notifier, chat });
@@ -427,10 +459,12 @@ export function createCore(o: CoreOptions): Core {
     run,
     supervisor,
     dream: () => dream,
+    longContextActive: () => longEngine.active() !== null,
     version,
     startedAt,
     ...o.system,
   });
+  systemRef = system;
   const updates = new Updates({
     dataDir,
     version,
@@ -575,6 +609,11 @@ export function createCore(o: CoreOptions): Core {
       }
       jobs.start();
       requireProactive().start();
+      // A core process that died mid long-context job left core on the long launch: restore it
+      // (under the engine lock, taken before Dream can start a night).
+      void requireDream()
+        .orchestrator.exclusive('restoring the core context', () => longEngine.recover())
+        .catch((err: unknown) => log.warn('could not restore the core engine context', { err }));
       if (o.dreamAutoStart !== false) requireDream().start();
       auth.sessions.prune();
       log.info('core started', { version, profile: supervisor.profile(), airgap: settings.get('airgap') });
