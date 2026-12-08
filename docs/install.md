@@ -489,7 +489,7 @@ models again.
 | A step failed midway | Fix the cause and rerun `install.sh`. It resumes. Add `-v` for debug output. |
 | See everything without changing anything | `sudo bash install.sh --dry-run` |
 | LAN address shows a certificate warning | Check that the device trusts the CA (compare its fingerprint with `ot status`). After an address change, `journalctl -u opentruffle-lan-mdns` shows the reissue; `sudo install.sh lan-cert` renews by hand. |
-| Videos are never captioned | Core extracts keyframes and audio with `ffmpeg`, which the installer does not install: `sudo apt install ffmpeg` on Ubuntu, or `ffmpeg` from RPM Fusion on Fedora (Fedora's own `ffmpeg-free` cannot decode H.264 video), then restart core. |
+| Videos are never captioned, or dictation from an iPhone fails | Core extracts video keyframes and audio, and decodes the MP4/AAC audio that older iOS Safari records for dictation and voice input, with `ffmpeg`, which the installer does not install: `sudo apt install ffmpeg` on Ubuntu, or `ffmpeg` from RPM Fusion on Fedora (Fedora's own `ffmpeg-free` cannot decode H.264 video). Core looks for it on each use, so no restart is needed. |
 | Low disk space warning | Settings → System → Storage and `ot doctor` warn under 50 GiB free in `/var/lib/opentruffle` and fail under 5 GiB. Remove unused models or old exports. |
 
 ## For developers

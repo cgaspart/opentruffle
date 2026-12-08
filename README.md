@@ -283,11 +283,13 @@ Things that exist but are incomplete, unpublished or untested in the way you mig
 - **The `turbo` and `max` profiles run Gufo**, which cannot serve LoRA adapters, so Dream's
   adapters are inactive there. Long-context jobs larger than one conversation slot also need the
   `standard` or `lean` profile.
-- **Video captions need `ffmpeg` on the box's `PATH`.** The installer does not install it; add it
-  yourself if you want videos captioned (see the
-  [install troubleshooting](docs/install.md#troubleshooting)).
+- **Video captions and MP4 dictation need `ffmpeg` on the box's `PATH`.** Core decodes MP4/AAC
+  audio, which older iOS Safari records for dictation and voice input, only through `ffmpeg`, and
+  extracts video keyframes and soundtracks with it. The installer does not install it; add it
+  yourself (see the [install troubleshooting](docs/install.md#troubleshooting)).
 - **Meeting notes need a browser that records WebM, Ogg or WAV audio.** Browsers that only record
-  MP4 audio (older iOS Safari) cannot take meeting notes. Dictation accepts MP4 too.
+  MP4 audio (older iOS Safari) cannot take meeting notes. Dictation and voice input from those
+  browsers need `ffmpeg` on the box, like video captions.
 - **Commerce and finance services without a public API** (Uber, Robinhood, Kalshi and the like)
   work only through the unofficial site skills in the box browser, on a best-effort basis, and
   break when the site changes. Mercury and eBay have API connectors.

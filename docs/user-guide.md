@@ -95,7 +95,8 @@ older turns are summarised, and the assistant can still open the originals when 
   vision. PDF, DOCX and text files are extracted so the assistant can read them. Videos are
   described from a few frames and their soundtrack, so you can find one later from a vague
   description ("the clip where we talk about the tiles"). Video descriptions need `ffmpeg` on the
-  box, which the installer does not add.
+  box, which the installer does not add; so does dictation from browsers that record only MP4
+  audio (older iOS Safari).
 - **Long jobs.** For material too long to read piece by piece, such as a whole book, a bundle of
   contracts or months of a conversation, ask for it to be read in one pass. The assistant starts
   a long job and keeps chatting with you; the answer appears in the same conversation (with a
@@ -459,7 +460,7 @@ needs setup answers the accounts never gave, it offers **Reinstall** instead.
 | No notifications on iPhone | Notifications only work from the Home Screen app, after allowing them there. Check quiet hours. |
 | Voice does not work | Allow the microphone for the app; check Settings → Audio. |
 | "Meeting notes are not supported in this browser" | That browser records only MP4 audio. Use Chrome, Edge, Firefox or a newer Safari. |
-| Videos are never described or found | The box needs `ffmpeg`, which the installer does not add (see the [install troubleshooting](install.md#troubleshooting)). |
+| Videos are never described or found, or dictation fails on an iPhone | The box needs `ffmpeg`, which the installer does not add. It describes videos and decodes the MP4 audio that older iOS Safari records (see the [install troubleshooting](install.md#troubleshooting)). |
 | Settings → System says storage is low | Delete the model files of profiles you do not use (`ot models list` shows them) or old exports, or add disk space. Dream, backups and updates need room. |
 
 For problems with the installation itself, see the troubleshooting table in
