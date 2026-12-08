@@ -3,7 +3,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import { create } from 'zustand';
 import { hub } from '../../lib/events';
 import { type DreamsOverview, dk } from './data';
-import { statusForPhase } from './format';
+import { advanceStatus, isActiveRun } from './format';
 
 /**
  * Live Dream state from the app-wide event stream (§3.4 `dream.progress`, `dream.finished`).
@@ -69,27 +69,51 @@ export function liveProgress(
   return { phase: live.phase ?? snapshot.phase, pct: live.pct ?? snapshot.pct, lines: live.lines };
 }
 
+/**
+ * Refetch the status snapshot without piling up requests: progress ticks can arrive faster than
+ * GET /dreams answers, and cancelling the running fetch on every tick would never let it land.
+ */
+function refreshOverview(qc: QueryClient): void {
+  if (qc.isFetching({ queryKey: dk.overview, exact: true }) > 0) return;
+  void qc.invalidateQueries({ queryKey: dk.overview, exact: true }, { cancelRefetch: false });
+}
+
 /** Apply one Dream event to the caches and the progress store. Exported for tests. */
 export function applyDreamEvent(qc: QueryClient, e: BusEvent, at = Date.now()): void {
   if (e.type === 'dream.progress') {
     const p = e.payload;
-    useDreamProgress.getState().apply(p, at);
     const overview = qc.getQueryData<DreamsOverview>(dk.overview);
+    const cur = overview?.status.current;
+    const isCurrent = !!cur && cur.id === p.dream_id;
+    const known = isCurrent ? cur : overview?.dreams.find((d) => d.id === p.dream_id);
+    // A night that has already ended (`restoring` after Wake, `summarising` after the gate, or a
+    // replayed burst): the server's final status stands, and its lines would only replace the
+    // stream of a night that is still running. `dream.finished` brings the rest.
+    if (known && !isActiveRun(known.status)) return;
+    useDreamProgress.getState().apply(p, at);
     if (!overview) return;
-    const cur = overview.status.current;
-    if (!cur || cur.id !== p.dream_id) {
+    if (!cur || !isCurrent) {
       // A dream we have not seen yet (run-now from another device, the nightly start).
-      void qc.invalidateQueries({ queryKey: dk.overview });
+      refreshOverview(qc);
       return;
     }
-    const status = statusForPhase(p.phase);
+    // Phases only move a running night forward (never back from evaluating, never out of an end).
+    const status = advanceStatus(cur.status, p.phase);
     qc.setQueryData<DreamsOverview>(dk.overview, {
       ...overview,
-      status: { ...overview.status, phase: p.phase, pct: p.pct, current: { ...cur, status } },
-      dreams: overview.dreams.map((d) => (d.id === p.dream_id ? { ...d, status } : d)),
+      status: {
+        ...overview.status,
+        phase: p.phase,
+        pct: p.pct,
+        current: status === cur.status ? cur : { ...cur, status },
+      },
+      dreams:
+        status === cur.status
+          ? overview.dreams
+          : overview.dreams.map((d) => (d.id === p.dream_id ? { ...d, status } : d)),
     });
     // A new stage of the night (training stops the core and sets `back_by`): take the full snapshot.
-    if (status !== cur.status) void qc.invalidateQueries({ queryKey: dk.overview });
+    if (status !== cur.status) refreshOverview(qc);
     return;
   }
   if (e.type === 'dream.finished') {

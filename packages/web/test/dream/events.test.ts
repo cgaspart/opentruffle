@@ -1,6 +1,6 @@
 import type { BusEvent, DreamDetail } from '@opentruffle/shared';
-import { QueryClient } from '@tanstack/react-query';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { hub } from '../../src/lib/events.ts';
 import {
   cachedLessonRejected,
@@ -136,6 +136,85 @@ describe('dream events', () => {
     qc.setQueryData(dk.overview, overview());
     applyDreamEvent(qc, ev('dream.progress', { dream_id: 'other', phase: 'generating', pct: 1 }));
     expect(isStale(qc, dk.overview)).toBe(true);
+  });
+
+  it('does not move a night back from evaluating', () => {
+    const o = overview();
+    qc.setQueryData<DreamsOverview>(dk.overview, {
+      ...o,
+      status: { ...o.status, current: { ...o.status.current!, status: 'evaluating' } },
+    });
+    applyDreamEvent(qc, ev('dream.progress', { dream_id: 'dr6', phase: 'converting', pct: 80 }));
+    applyDreamEvent(qc, ev('dream.progress', { dream_id: 'dr6', phase: 'summarising', pct: 98 }));
+    const after = qc.getQueryData<DreamsOverview>(dk.overview)!;
+    expect(after.status.current?.status).toBe('evaluating');
+    expect(after.status.phase).toBe('summarising');
+    expect(isStale(qc, dk.overview)).toBe(false);
+  });
+
+  for (const [end, phase] of [
+    ['aborted', 'restoring'],
+    ['promoted', 'summarising'],
+    ['rejected', 'restoring'],
+  ] as const) {
+    it(`keeps ${end} when ${phase} progress arrives after it`, () => {
+      const o = overview();
+      const ended = { ...o.status.current!, status: end };
+      const before: DreamsOverview = {
+        ...o,
+        status: { ...o.status, current: ended, phase: null, pct: null },
+        dreams: o.dreams.map((d) => (d.id === 'dr6' ? ended : d)),
+      };
+      qc.setQueryData(dk.overview, before);
+      applyDreamEvent(qc, ev('dream.progress', { dream_id: 'dr6', phase, pct: 99, line: 'Waking up' }));
+      applyDreamEvent(qc, ev('dream.progress', { dream_id: 'dr6', phase, pct: 100 }));
+      expect(qc.getQueryData(dk.overview)).toBe(before);
+      expect(isStale(qc, dk.overview)).toBe(false);
+      expect(useDreamProgress.getState().lines).toEqual([]);
+    });
+  }
+
+  it('ignores a replayed burst for a night that already ended', () => {
+    const before = overview();
+    qc.setQueryData(dk.overview, before);
+    applyDreamEvent(qc, ev('dream.progress', { dream_id: 'dr6', phase: 'training', pct: 40, line: 'Tonight' }));
+    const patched = qc.getQueryData(dk.overview);
+    // dr2 is an older, finished night in the seed.
+    const old = before.dreams.find((d) => d.id === 'dr2')!;
+    expect(['promoted', 'rejected', 'skipped', 'aborted', 'failed']).toContain(old.status);
+    for (let i = 0; i < 5; i++) {
+      applyDreamEvent(qc, ev('dream.progress', { dream_id: 'dr2', phase: 'gating', pct: 90 + i, line: `old ${i}` }));
+    }
+    expect(qc.getQueryData(dk.overview)).toBe(patched);
+    expect(useDreamProgress.getState().lines.map((l) => l.text)).toEqual(['Tonight']);
+  });
+
+  it('does not cancel or stack refetches while one is running', async () => {
+    let calls = 0;
+    let release: () => void = () => {};
+    const fetched = overview();
+    qc.setQueryData(dk.overview, overview());
+    // An observer makes invalidation refetch, as the mounted Dream view does.
+    const unsub = new QueryObserver(qc, {
+      queryKey: dk.overview,
+      staleTime: Number.POSITIVE_INFINITY,
+      queryFn: () => {
+        calls++;
+        return new Promise<DreamsOverview>((resolve) => {
+          release = () => resolve(fetched);
+        });
+      },
+    }).subscribe(() => {});
+    void qc.refetchQueries({ queryKey: dk.overview });
+    expect(qc.isFetching({ queryKey: dk.overview })).toBe(1);
+    for (let i = 0; i < 5; i++) {
+      applyDreamEvent(qc, ev('dream.progress', { dream_id: `new${i}`, phase: 'generating', pct: i }));
+    }
+    expect(calls).toBe(1);
+    release();
+    await vi.waitFor(() => expect(qc.isFetching({ queryKey: dk.overview })).toBe(0));
+    expect(qc.getQueryState(dk.overview)?.status).toBe('success');
+    unsub();
   });
 
   it('finishes: patches the night, clears progress and refetches everything Dream', () => {

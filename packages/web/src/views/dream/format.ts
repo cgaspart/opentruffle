@@ -61,8 +61,13 @@ export const PHASE_LABEL: Record<DreamPhase, string> = {
   restoring: 'Waking up',
 };
 
-/** Which run status a progress phase belongs to (§4.7.1): the trainer container runs teacher → likelihood evals → export. */
-export function statusForPhase(phase: DreamPhase): DreamRunStatus {
+/**
+ * Which run status a progress phase belongs to (§4.7.1): the trainer container runs teacher →
+ * likelihood evals → export; core then restarts with both adapters for the generation evals and
+ * the gate. Returns null for the phases after the gate has decided (`summarising`) or after Wake
+ * (`restoring`): only the server knows whether that night was promoted, rejected or aborted.
+ */
+export function statusForPhase(phase: DreamPhase): DreamRunStatus | null {
   switch (phase) {
     case 'generating':
     case 'linting':
@@ -74,9 +79,37 @@ export function statusForPhase(phase: DreamPhase): DreamRunStatus {
     case 'evals_likelihood':
     case 'converting':
       return 'training';
-    default:
+    case 'evals_generation':
+    case 'gating':
       return 'evaluating';
+    default:
+      return null;
   }
+}
+
+/** Order of the statuses a night moves through while it runs; anything else has ended. */
+const ACTIVE_ORDER: Partial<Record<DreamRunStatus, number>> = {
+  scheduled: 0,
+  generating: 1,
+  awaiting_review: 2,
+  training: 3,
+  evaluating: 4,
+};
+
+/** The night has not ended yet (it may still be waiting for its window or a review). */
+export const isActiveRun = (s: DreamRunStatus): boolean => ACTIVE_ORDER[s] !== undefined;
+
+/**
+ * The status a progress event moves a night to. Phases only move a running night forward
+ * (generating → training → evaluating); an ended night (promoted, rejected, aborted, failed,
+ * skipped) keeps the status the server gave it, since `summarising` and `restoring` still report
+ * progress after the gate or a Wake.
+ */
+export function advanceStatus(current: DreamRunStatus, phase: DreamPhase): DreamRunStatus {
+  const from = ACTIVE_ORDER[current];
+  const target = statusForPhase(phase);
+  if (from === undefined || target === null) return current;
+  return (ACTIVE_ORDER[target] ?? 0) > from ? target : current;
 }
 
 export const CATEGORY_LABEL: Record<LessonCategory, string> = {
@@ -162,8 +195,8 @@ export function modeBanner(status: Pick<DreamStatus, 'mode' | 'mode_reason'>): M
     case 'disabled_profile':
       return {
         tone: 'info',
-        title: 'Dreaming is paused for this engine profile',
-        body: 'The Turbo and Max profiles need the memory that dreaming uses. Switch back to Standard to dream again; your lessons are kept until then.',
+        title: 'Weight updates require the standard profile',
+        body: 'The Turbo and Max engines can’t load dream adapters, so my dreams are inactive and no new ones run. Switch back to Standard to dream again; every dream and lesson stays saved until then.',
         reason,
         link: { to: '/settings/models', label: 'Engine profile' },
       };
@@ -248,7 +281,8 @@ export function galleryItems(
       const adapter = dream.adapter_id ? (byId.get(dream.adapter_id) ?? null) : null;
       const kept = !!adapter && KEPT_ADAPTER.includes(adapter.status);
       // A night still forming grows out of the version serving now: it shows that orb's colours.
-      const forming = !adapter && (isInProgress(dream.status) || dream.status === 'awaiting_review');
+      // Training already points `adapter_id` at its `candidate`, which has no palette of its own yet.
+      const forming = !kept && (isInProgress(dream.status) || dream.status === 'awaiting_review');
       const source = kept ? adapter : forming ? serving : null;
       const palette = kept ? (dream.palette ?? adapter?.palette ?? null) : (source?.palette ?? null);
       return {
@@ -269,6 +303,26 @@ const KEPT_ADAPTER: readonly Adapter['status'][] = ['active', 'previous', 'retir
 export function canRollBackTo(adapter: Adapter | null, activeAdapterId: string | null): boolean {
   return !!adapter && adapter.id !== activeAdapterId && KEPT_ADAPTER.includes(adapter.status);
 }
+
+/**
+ * Whether the selected adapter actually serves in this mode. The Turbo and Max profiles run
+ * Gufo, which cannot load LoRA adapters (§2, §4.1), so the selection only applies again under
+ * Standard.
+ */
+export const adaptersServe = (mode: DreamMode): boolean => mode !== 'disabled_profile';
+
+/** Badge for the selected version: "Active", or "Selected" while the profile serves the bare model. */
+export const selectedLabel = (mode: DreamMode): string => (adaptersServe(mode) ? 'Active' : 'Selected');
+
+/** Explains what selecting the version means right now (detail sheet). */
+export function selectedNote(mode: DreamMode): string {
+  return adaptersServe(mode)
+    ? 'This is the version you are talking to now.'
+    : 'This version is selected, but the Turbo and Max engines can’t load it. It applies again when you switch back to the Standard profile.';
+}
+
+/** Appended to the roll back / reset confirmation and toast while the selection would not serve. */
+export const DEFERRED_SWITCH = 'It takes effect when you switch back to the Standard profile.';
 
 // ---------------------------------------------------------------------------
 // Eval deltas (§4.7.5)

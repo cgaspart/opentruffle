@@ -154,10 +154,21 @@ test.describe('Dream', () => {
   test('pauses under the Turbo and Max profiles', async ({ page, mock }) => {
     await scenario(page, { mode: 'disabled_profile' });
     await openDream(page, mock);
-    await expect(page.getByTestId('dream-mode-banner')).toContainText('Dreaming is paused for this engine profile');
+    await expect(page.getByTestId('dream-mode-banner')).toContainText('Weight updates require the standard profile');
     await expect(page.getByRole('link', { name: 'Engine profile' })).toHaveAttribute('href', '/settings/models');
     await expect(page.getByRole('button', { name: 'Dream now' })).toHaveCount(0);
     await expect(page.getByText(/Next dream/)).toHaveCount(0);
+    // The engine serves the bare model: the chosen version is selected, not active.
+    const gallery = page.getByTestId('orb-gallery');
+    await expect(gallery.getByRole('button', { name: /, active$/ })).toHaveCount(0);
+    await expect(gallery.getByRole('button', { name: /, selected$/ })).toHaveCount(1);
+    await page.getByTestId('dream-orb-dr4').click();
+    const sheet = page.getByRole('dialog');
+    await expect(sheet.getByText('Selected', { exact: true })).toBeVisible();
+    await expect(sheet.getByText('This is the version you are talking to now.')).toHaveCount(0);
+    await expect(sheet.getByText(/switch back to the Standard profile/)).toBeVisible();
+    await sheet.getByRole('button', { name: 'Reset to base' }).click();
+    await expect(sheet.getByText(/It takes effect when you switch back to the Standard profile\./)).toBeVisible();
   });
 
   test('streams progress while training, and wakes', async ({ page, mock }) => {

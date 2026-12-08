@@ -6,7 +6,7 @@ import { Button } from '../../components/ui/Button';
 import { errorMessage } from '../../lib/toast';
 import { DreamDetailSheet } from './DreamDetail';
 import { useDreamSettings, useDreams } from './data';
-import { galleryItems } from './format';
+import { galleryItems, selectedLabel } from './format';
 import { OrbGallery } from './OrbGallery';
 import { ModeNotice, NowCard } from './StatusPanel';
 import { TonightLessons } from './TonightLessons';
@@ -85,6 +85,7 @@ export function DreamView() {
             <OrbGallery
               items={items}
               baseActive={data.status.active_adapter_id === null}
+              activeLabel={selectedLabel(data.status.mode)}
               selected={selected}
               onSelect={select}
             />

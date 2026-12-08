@@ -2,7 +2,7 @@ import type { DreamDetail, DreamStatus, Lesson, RouteResponse } from '@opentruff
 import { type QueryClient, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { errorMessage, toast } from '../../lib/toast';
-import { isInProgress } from './format';
+import { adaptersServe, DEFERRED_SWITCH, isInProgress } from './format';
 
 /** Queries and mutations over the Dream routes (§3.4 Dream). */
 
@@ -139,7 +139,8 @@ export function useActivateAdapter() {
     onSuccess: async (status, adapterId) => {
       setStatus(qc, status);
       toast.success(adapterId === null ? 'Back to the base model' : 'Rolled back', {
-        body: 'I’m restarting with it now. This takes about a minute.',
+        // Under Turbo/Max the engine serves the bare model: nothing restarts until Standard.
+        body: adaptersServe(status.mode) ? 'I’m restarting with it now. This takes about a minute.' : DEFERRED_SWITCH,
       });
       await qc.invalidateQueries({ queryKey: dk.all });
     },

@@ -1,4 +1,4 @@
-import type { Adapter, Dream, DreamDetail as DreamDetailData, Lesson } from '@opentruffle/shared';
+import type { Adapter, Dream, DreamDetail as DreamDetailData, DreamMode, Lesson } from '@opentruffle/shared';
 import { ArrowCounterClockwise, ClockCounterClockwise } from '@phosphor-icons/react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { Button } from '../../components/ui/Button';
@@ -9,7 +9,9 @@ import { errorMessage } from '../../lib/toast';
 import { type DreamsOverview, useActivateAdapter, useDreamDetail, useLessonToggle, usePendingLessonIds } from './data';
 import { EvalBars } from './EvalBars';
 import {
+  adaptersServe,
   canRollBackTo,
+  DEFERRED_SWITCH,
   formatCount,
   formatNightLong,
   formatNightShort,
@@ -18,6 +20,8 @@ import {
   isInProgress,
   STATUS_DETAIL,
   STATUS_LABEL,
+  selectedLabel,
+  selectedNote,
 } from './format';
 import { LessonList } from './LessonList';
 import { Orb } from './Orb';
@@ -54,13 +58,14 @@ export function DreamDetailSheet({ selected, overview, items, onClose }: DreamDe
 
 function BaseDetail({ overview, onDone }: { overview: DreamsOverview; onDone(): void }) {
   const active = overview.status.active_adapter_id === null;
+  const serves = adaptersServe(overview.status.mode);
   const base = overview.adapters[0]?.base_model;
   return (
     <div className="flex flex-col gap-4 outline-none" data-testid="dream-detail" data-autofocus tabIndex={-1}>
       <div className="flex items-center gap-4">
         <Orb palette={null} size={64} />
         <div className="min-w-0">
-          <p className="text-[15px] text-ink">{active ? 'Active now' : 'Not active'}</p>
+          <p className="text-[15px] text-ink">{active ? (serves ? 'Active now' : 'Selected') : 'Not active'}</p>
           {base ? <p className="truncate font-mono text-[12px] text-ink-3">{base}</p> : null}
         </div>
       </div>
@@ -68,7 +73,7 @@ function BaseDetail({ overview, onDone }: { overview: DreamsOverview; onDone(): 
         The model as it was installed, before any dream. Resetting turns every dream off at once; they all stay saved,
         so you can roll forward to any of them again.
       </p>
-      {active ? null : <ResetAction onDone={onDone} />}
+      {active ? null : <ResetAction deferred={!serves} onDone={onDone} />}
     </div>
   );
 }
@@ -126,6 +131,7 @@ function DreamDetailContent({
     (dream.adapter_id ? overview.adapters.find((a) => a.id === dream.adapter_id) : undefined) ?? data.adapter;
   const activeId = overview.status.active_adapter_id;
   const isActive = !!adapter && adapter.id === activeId;
+  const mode = overview.status.mode;
   const gate = dream.evals ?? adapter?.metrics?.gate ?? null;
   const toggle = useLessonToggle();
   const pending = usePendingLessonIds();
@@ -146,7 +152,7 @@ function DreamDetailContent({
             <span data-testid="dream-status">{STATUS_LABEL[dream.status]}</span>
             {isActive ? (
               <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[11.5px] font-medium text-accent">
-                Active
+                {selectedLabel(mode)}
               </span>
             ) : null}
             {adapter?.metrics?.consolidation ? (
@@ -179,7 +185,7 @@ function DreamDetailContent({
         </Section>
       ) : null}
 
-      <Actions dream={dream} adapter={adapter} activeId={activeId} isActive={isActive} onDone={onClose} />
+      <Actions dream={dream} adapter={adapter} activeId={activeId} isActive={isActive} mode={mode} onDone={onClose} />
     </div>
   );
 }
@@ -244,42 +250,46 @@ function Actions({
   adapter,
   activeId,
   isActive,
+  mode,
   onDone,
 }: {
   dream: Dream;
   adapter: Adapter | null;
   activeId: string | null;
   isActive: boolean;
+  mode: DreamMode;
   onDone(): void;
 }) {
   const rollBack = canRollBackTo(adapter, activeId);
+  const deferred = !adaptersServe(mode);
   if (!rollBack && activeId === null) return null;
   return (
     <div className="flex flex-col gap-2 border-t border-line pt-4">
-      {isActive ? <p className="text-[13.5px] text-ink-2">This is the version you are talking to now.</p> : null}
+      {isActive ? <p className="text-[13.5px] text-ink-2">{selectedNote(mode)}</p> : null}
       {rollBack && adapter ? (
         <ConfirmAction
           label="Roll back to this"
           icon={<ClockCounterClockwise size={16} />}
           confirmLabel="Roll back"
-          question={`Switch to the version from ${formatNightShort(dream.night)}? Later dreams stay saved, so you can switch again any time.`}
+          question={`Switch to the version from ${formatNightShort(dream.night)}? Later dreams stay saved, so you can switch again any time.${deferred ? ` ${DEFERRED_SWITCH}` : ''}`}
           adapterId={adapter.id}
           variant="primary"
           onDone={onDone}
         />
       ) : null}
-      {activeId !== null ? <ResetAction onDone={onDone} /> : null}
+      {activeId !== null ? <ResetAction deferred={deferred} onDone={onDone} /> : null}
     </div>
   );
 }
 
-function ResetAction({ onDone }: { onDone(): void }) {
+/** `deferred`: the engine profile serves the bare model, so the switch applies under Standard. */
+function ResetAction({ deferred, onDone }: { deferred: boolean; onDone(): void }) {
   return (
     <ConfirmAction
       label="Reset to base"
       icon={<ArrowCounterClockwise size={16} />}
       confirmLabel="Reset"
-      question="Go back to the model as it was installed? Every dream stays saved, so you can roll forward again."
+      question={`Go back to the model as it was installed? Every dream stays saved, so you can roll forward again.${deferred ? ` ${DEFERRED_SWITCH}` : ''}`}
       adapterId={null}
       variant="quiet"
       onDone={onDone}

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  adaptersServe,
+  advanceStatus,
   backByLine,
   canRollBackTo,
   canRunNow,
@@ -17,6 +19,8 @@ import {
   modeBanner,
   nextWindowLine,
   nightDate,
+  selectedLabel,
+  selectedNote,
   statusForPhase,
 } from '../../src/views/dream/format.ts';
 import { adapter, dream, dreamWorld, evalResult, promotedGate, status } from './seed.ts';
@@ -75,7 +79,9 @@ describe('status', () => {
     expect(statusForPhase('converting')).toBe('training');
     expect(statusForPhase('evals_generation')).toBe('evaluating');
     expect(statusForPhase('gating')).toBe('evaluating');
-    expect(statusForPhase('restoring')).toBe('evaluating');
+    // After the gate or a Wake only the server knows how the night ended.
+    expect(statusForPhase('summarising')).toBeNull();
+    expect(statusForPhase('restoring')).toBeNull();
     expect(isInProgress('training')).toBe(true);
     expect(isInProgress('awaiting_review')).toBe(false);
     expect(isInProgress(null)).toBe(false);
@@ -88,10 +94,40 @@ describe('status', () => {
     expect(io?.title).toMatch(/insights-only/);
     expect(io?.reason).toBe('grouped_mm crashed on gfx1151');
     const prof = modeBanner(status({ mode: 'disabled_profile' }));
-    expect(prof?.title).toMatch(/paused/);
+    expect(prof?.title).toBe('Weight updates require the standard profile');
+    expect(prof?.body).toMatch(/can’t load dream adapters/);
     expect(prof?.link?.to).toBe('/settings/models');
     expect(prof?.reason).toBeNull();
     expect(modeBanner(status({ mode: 'disabled' }))?.link?.to).toBe('/settings/dream');
+  });
+
+  it('only moves a running night forward', () => {
+    expect(advanceStatus('scheduled', 'generating')).toBe('generating');
+    expect(advanceStatus('generating', 'teacher')).toBe('training');
+    expect(advanceStatus('awaiting_review', 'stopping_engines')).toBe('training');
+    expect(advanceStatus('training', 'gating')).toBe('evaluating');
+    // Never backwards.
+    expect(advanceStatus('evaluating', 'converting')).toBe('evaluating');
+    expect(advanceStatus('awaiting_review', 'exporting')).toBe('awaiting_review');
+    // Post-gate and post-Wake phases keep the status as it is.
+    expect(advanceStatus('evaluating', 'summarising')).toBe('evaluating');
+    expect(advanceStatus('training', 'restoring')).toBe('training');
+    // An ended night never comes back.
+    for (const end of ['promoted', 'rejected', 'aborted', 'failed', 'skipped'] as const) {
+      for (const phase of ['generating', 'training', 'gating', 'summarising', 'restoring'] as const) {
+        expect(advanceStatus(end, phase)).toBe(end);
+      }
+    }
+  });
+
+  it('says when the selected version cannot serve under the engine profile', () => {
+    expect(adaptersServe('weights')).toBe(true);
+    expect(adaptersServe('disabled_profile')).toBe(false);
+    expect(selectedLabel('weights')).toBe('Active');
+    expect(selectedLabel('disabled_profile')).toBe('Selected');
+    expect(selectedNote('weights')).toMatch(/talking to now/);
+    expect(selectedNote('disabled_profile')).not.toMatch(/talking to now/);
+    expect(selectedNote('disabled_profile')).toMatch(/Standard profile/);
   });
 
   it('offers Dream now only when a dream could start', () => {
@@ -146,6 +182,24 @@ describe('galleryItems', () => {
     expect(last.kept).toBe(false);
     // After a reset there is nothing to grow from.
     expect(galleryItems([forming], w.adapters, null)[0]?.palette).toBeNull();
+  });
+
+  it('colours a night training its candidate like the version it grows from', () => {
+    const candidate = adapter({ id: 'ad6', status: 'candidate', parent_id: 'ad4', palette: [] });
+    for (const s of ['training', 'evaluating'] as const) {
+      const forming = dream({ id: 'dr6', night: '2026-12-09', status: s, adapter_id: 'ad6' });
+      const last = galleryItems([...w.dreams, forming], [...w.adapters, candidate], 'ad4').at(-1)!;
+      expect(last.adapter?.id).toBe('ad6');
+      expect(last.kept).toBe(false);
+      expect(last.active).toBe(false);
+      expect(last.palette).toEqual(w.adapters.find((a) => a.id === 'ad4')?.palette);
+      expect(last.depth).toBe(3);
+    }
+    // Once the gate rejects it, the night is hollow again.
+    const rejected = dream({ id: 'dr6', night: '2026-12-09', status: 'rejected', adapter_id: 'ad6' });
+    const gone = galleryItems([rejected], [...w.adapters, { ...candidate, status: 'rejected' }], 'ad4')[0]!;
+    expect(gone.palette).toBeNull();
+    expect(gone.depth).toBe(0);
   });
 
   it('orders two runs of one night by start time', () => {

@@ -10,6 +10,11 @@ interface OrbGalleryProps {
   items: GalleryItem[];
   /** No adapter is active: the base model is serving. */
   baseActive: boolean;
+  /**
+   * Badge for the selected version: "Active", or "Selected" under a profile whose engine cannot
+   * load dream adapters (the selection applies again under Standard).
+   */
+  activeLabel?: string;
   selected: string | null;
   onSelect(id: string): void;
 }
@@ -18,7 +23,7 @@ interface OrbGalleryProps {
  * Every night as an orb, oldest first, starting from the grey base model (§5.3). The strip
  * scrolls horizontally with snap points and opens scrolled to the newest night.
  */
-export function OrbGallery({ items, baseActive, selected, onSelect }: OrbGalleryProps) {
+export function OrbGallery({ items, baseActive, activeLabel = 'Active', selected, onSelect }: OrbGalleryProps) {
   const ref = useRef<HTMLUListElement>(null);
   const newest = items[items.length - 1]?.dream.id ?? null;
 
@@ -39,10 +44,10 @@ export function OrbGallery({ items, baseActive, selected, onSelect }: OrbGallery
       <li className="shrink-0">
         <GalleryButton
           label="Base model"
-          sub={baseActive ? 'Active' : 'Original'}
+          sub={baseActive ? activeLabel : 'Original'}
           active={baseActive}
           selected={selected === BASE_SELECTION}
-          ariaLabel={`Base model${baseActive ? ', active' : ''}`}
+          ariaLabel={`Base model${baseActive ? `, ${activeLabel.toLowerCase()}` : ''}`}
           onClick={() => onSelect(BASE_SELECTION)}
         >
           <Orb palette={null} size={84} />
@@ -52,7 +57,7 @@ export function OrbGallery({ items, baseActive, selected, onSelect }: OrbGallery
         const status = it.dream.status;
         const live = isInProgress(status);
         const date = formatNightShort(it.dream.night);
-        const sub = it.active ? 'Active' : STATUS_LABEL[status];
+        const sub = it.active ? activeLabel : STATUS_LABEL[status];
         return (
           <li key={it.dream.id} className="shrink-0">
             <GalleryButton
