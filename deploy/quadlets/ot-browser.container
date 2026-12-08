@@ -1,0 +1,43 @@
+# opentruffle local browser (spec §4.10, A16): agent-browser + Chromium with persistent
+# per-site profiles, and Xvfb/x11vnc/websockify for the noVNC sign-in handoff. Rootless Podman
+# Quadlet for the `opentruffle` user.
+#
+# Port 7305 is the control server (bearer token from /profiles/.control-token, which core and
+# the container share); 7306 is websockify serving noVNC. Both are published on loopback only:
+# core proxies the sign-in view behind its own auth (GET /api/browser/vnc).
+#
+# UserNS=keep-id runs the container as the opentruffle user, so the profiles and the control
+# token on the volume stay owned by it and core reads the same files.
+
+[Unit]
+Description=opentruffle local browser (agent-browser + noVNC)
+Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+
+[Container]
+ContainerName=ot-browser
+Image=localhost/opentruffle/browser:current
+Pull=never
+UserNS=keep-id
+PublishPort=127.0.0.1:7305:7305
+PublishPort=127.0.0.1:7306:7306
+Volume=/var/lib/opentruffle/browser-profiles:/profiles:Z
+Tmpfs=/tmp:rw,size=512m,mode=1777
+ShmSize=1g
+DropCapability=ALL
+NoNewPrivileges=true
+Label=io.opentruffle.unit=ot-browser
+HealthCmd=/usr/local/bin/ot-browser health
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=60s
+Notify=healthy
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=5min
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

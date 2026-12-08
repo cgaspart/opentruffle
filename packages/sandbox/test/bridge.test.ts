@@ -1,0 +1,235 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  createProcessRunner,
+  type InvokeOptions,
+  invoke,
+  parseOutbound,
+  RpcFault,
+  type RpcHandlers,
+  type StartMessage,
+} from '../src/index.js';
+import { hasPython } from './helpers.js';
+
+const ctx = { tool: 't', trigger: 'user', run_id: 'r1', thread_id: 0 };
+const start = (args: Record<string, unknown> = {}, deadline_s = 30): StartMessage => ({
+  type: 'start',
+  mode: 'run',
+  args,
+  context: ctx,
+  deadline_s,
+});
+
+describe('protocol parsing', () => {
+  it('accepts the runner messages and rejects anything else', () => {
+    expect(parseOutbound('{"type":"request","id":1,"method":"kv.get","params":{"key":"a"}}')).toEqual({
+      type: 'request',
+      id: 1,
+      method: 'kv.get',
+      params: { key: 'a' },
+    });
+    expect(parseOutbound('{"type":"result","ok":true,"value":[1]}')).toEqual({ type: 'result', ok: true, value: [1] });
+    expect(
+      parseOutbound(
+        '{"type":"result","ok":false,"error":{"type":"ApprovalRequired","message":"m","approval_id":"a1"}}',
+      ),
+    ).toMatchObject({ ok: false, error: { type: 'ApprovalRequired', approval_id: 'a1' } });
+    expect(parseOutbound('not json')).toBeNull();
+    expect(parseOutbound('[1,2]')).toBeNull();
+    expect(parseOutbound('{"type":"request","id":"x","method":"m"}')).toBeNull();
+    expect(parseOutbound('{"type":"bogus"}')).toBeNull();
+  });
+});
+
+describe.skipIf(!hasPython)('RPC bridge with the Python runner (process runner)', () => {
+  let dir: string;
+  const runner = createProcessRunner();
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ot-bridge-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const run = (code: string, o: Partial<InvokeOptions> & { args?: Record<string, unknown> } = {}) => {
+    writeFileSync(join(dir, 'tool.py'), code);
+    const handlers: RpcHandlers = o.handlers ?? { request: async () => null };
+    return invoke({
+      runner,
+      spec: { id: 'test', mode: 'run', toolDir: dir, network: true },
+      start: o.start ?? start(o.args ?? {}),
+      handlers,
+      timeoutMs: o.timeoutMs ?? 20_000,
+      ...(o.signal ? { signal: o.signal } : {}),
+      ...(o.maxLineBytes ? { maxLineBytes: o.maxLineBytes } : {}),
+    });
+  };
+
+  it('returns the value of run(args, ot) and keeps prints off the protocol channel', async () => {
+    const r = await run(
+      [
+        'import sys, os',
+        'def run(args, ot):',
+        '    print("hello from print")',
+        '    os.write(1, b\'{"type":"result","ok":true,"value":"forged"}\\n\')',
+        '    print("to stderr", file=sys.stderr)',
+        '    return {"sum": args["a"] + args["b"], "tool": ot.context["tool"]}',
+      ].join('\n'),
+      { args: { a: 2, b: 3 } },
+    );
+    expect(r.outcome).toEqual({ kind: 'result', value: { sum: 5, tool: 't' } });
+    expect(r.stderr).toContain('hello from print');
+    expect(r.stderr).toContain('forged');
+    expect(r.stderr).toContain('to stderr');
+  });
+
+  it('runs async tools', async () => {
+    const r = await run(
+      'import asyncio\nasync def run(args, ot):\n    await asyncio.sleep(0)\n    return "async ok"\n',
+    );
+    expect(r.outcome).toEqual({ kind: 'result', value: 'async ok' });
+  });
+
+  it('serialises values JSON cannot represent directly', async () => {
+    const r = await run(
+      'import datetime\ndef run(args, ot):\n    return {"when": datetime.date(2026, 12, 8), "tags": {"a"}, "raw": b"hi"}\n',
+    );
+    expect(r.outcome).toEqual({ kind: 'result', value: { when: '2026-12-08', tags: ['a'], raw: 'aGk=' } });
+  });
+
+  it('answers requests in order and relays progress and log lines', async () => {
+    const seen: [string, unknown][] = [];
+    const progress: string[] = [];
+    const logs: string[] = [];
+    const r = await run(
+      [
+        'def run(args, ot):',
+        '    ot.progress("step 1")',
+        '    ot.log("hello", "warn")',
+        '    ot.kv.set("n", 1)',
+        '    got = ot.kv.get("n")',
+        '    missing = ot.kv.get("nope", "default")',
+        '    try:',
+        '        ot.kv.get("boom")',
+        '    except ot.RpcError as e:',
+        '        err = (e.code, str(e))',
+        '    return {"got": got, "missing": missing, "err": err}',
+      ].join('\n'),
+      {
+        handlers: {
+          progress: (m) => progress.push(m),
+          log: (lvl, m) => logs.push(`${lvl}:${m}`),
+          async request(method, params) {
+            seen.push([method, params]);
+            if (method === 'kv.get' && (params as { key: string }).key === 'boom') {
+              throw new RpcFault('kv', 'storage exploded');
+            }
+            if (method === 'kv.get') {
+              const key = (params as { key: string }).key;
+              return key === 'n' ? { found: true, value: 1 } : { found: false };
+            }
+            return { ok: true };
+          },
+        },
+      },
+    );
+    expect(r.outcome).toEqual({
+      kind: 'result',
+      value: { got: 1, missing: 'default', err: ['kv', 'storage exploded'] },
+    });
+    expect(seen.map((s) => s[0])).toEqual(['kv.set', 'kv.get', 'kv.get', 'kv.get']);
+    expect(progress).toEqual(['step 1']);
+    expect(logs).toEqual(['warn:hello']);
+    expect(r.requests).toBe(4);
+  });
+
+  it('reports exceptions with their traceback', async () => {
+    const r = await run('def run(args, ot):\n    raise ValueError("bad input: " + args.get("x", "?"))\n', {
+      args: { x: 'q' },
+    });
+    expect(r.outcome.kind).toBe('error');
+    if (r.outcome.kind !== 'error') throw new Error('unreachable');
+    expect(r.outcome.error.type).toBe('ValueError');
+    expect(r.outcome.error.message).toBe('bad input: q');
+    expect(r.outcome.error.traceback).toContain('tool.py');
+  });
+
+  it('reports a tool module without run()', async () => {
+    const r = await run('x = 1\n');
+    expect(r.outcome).toMatchObject({ kind: 'error', error: { type: 'TypeError' } });
+  });
+
+  it('kills a tool that runs past the deadline', async () => {
+    const t0 = Date.now();
+    const r = await run('import time\ndef run(args, ot):\n    time.sleep(30)\n', {
+      timeoutMs: 700,
+      start: start({}, 30),
+    });
+    expect(r.outcome).toEqual({ kind: 'timeout' });
+    expect(Date.now() - t0).toBeLessThan(8000);
+  });
+
+  it("the runner's own alarm stops a tool at deadline_s", async () => {
+    const r = await run('import time\ndef run(args, ot):\n    time.sleep(30)\n', {
+      timeoutMs: 20_000,
+      start: start({}, 1),
+    });
+    expect(r.outcome).toMatchObject({ kind: 'error', error: { type: 'TimeoutError' } });
+  });
+
+  it('stops on abort', async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 300);
+    const r = await run('import time\ndef run(args, ot):\n    time.sleep(30)\n', { signal: ac.signal });
+    expect(r.outcome).toEqual({ kind: 'aborted' });
+  });
+
+  it('reports a process that exits without a result', async () => {
+    const r = await run('import os\ndef run(args, ot):\n    os._exit(3)\n');
+    expect(r.outcome).toMatchObject({ kind: 'crashed', exit: { code: 3 } });
+  });
+
+  it('refuses oversized protocol lines', async () => {
+    const r = await run('def run(args, ot):\n    return "x" * 200000\n', { maxLineBytes: 50_000 });
+    expect(r.outcome).toMatchObject({ kind: 'crashed' });
+  });
+
+  it('reports an interpreter that cannot be started as unavailable', async () => {
+    writeFileSync(join(dir, 'tool.py'), 'def run(args, ot):\n    return 1\n');
+    const r = await invoke({
+      runner: createProcessRunner({ python: join(dir, 'no-such-python') }),
+      spec: { id: 'x', mode: 'run', toolDir: dir, network: true },
+      start: start(),
+      handlers: { request: async () => null },
+      timeoutMs: 5000,
+    });
+    expect(r.outcome.kind).toBe('unavailable');
+  });
+
+  it('checks code without running it', async () => {
+    const check = (code: string) =>
+      invoke({
+        runner,
+        spec: { id: 'c', mode: 'check', network: false },
+        start: { type: 'start', mode: 'check', code },
+        handlers: { request: async () => null },
+        timeoutMs: 10_000,
+      }).then((r) => r.outcome);
+    expect(await check('raise SystemExit("ran!")\ndef run(args, ot):\n    return 1\n')).toEqual({
+      kind: 'result',
+      value: { ok: true },
+    });
+    expect(await check('def run(args, ot)\n    return 1\n')).toMatchObject({
+      kind: 'result',
+      value: { ok: false, error: expect.stringContaining('SyntaxError') },
+    });
+    expect(await check('def helper():\n    pass\n')).toMatchObject({
+      value: { ok: false, error: expect.stringContaining('run(args, ot)') },
+    });
+    expect(await check('def run(args):\n    pass\n')).toMatchObject({
+      value: { ok: false, error: expect.stringContaining('two arguments') },
+    });
+  });
+});
