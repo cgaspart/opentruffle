@@ -8,9 +8,18 @@
  *   await seedDevworld(world, target); // target: the box's modules behind shared interfaces
  *
  * `devworldScenarios()` adds the persona's scripted answers to mock-llm; `devworldTools()` is the
- * outside world her cards act on (the coffee shop behind "Order it").
+ * outside world her cards act on (the coffee shop behind "Order it"); `devworldApps()` are the
+ * apps installed on her box (the old weather app, table reservations).
  */
 
+export {
+  DEVWORLD_APP_IDS,
+  type DevworldAppsOptions,
+  devworldApps,
+  OLD_WEATHER_BUNDLE_ID,
+  RESY_BUNDLE_ID,
+  type TableBooking,
+} from './apps.js';
 export {
   type Address,
   type CalendarEvent,

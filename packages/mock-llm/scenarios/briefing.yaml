@@ -1,0 +1,15 @@
+# The morning briefing (§4.8): the scheduled run gets the briefing prompt as a context block
+# (<context purpose="briefing" ...>). A short, generic briefing that invents no events or news;
+# without it the run would fall back to echoing the whole prompt onto the Home card.
+scenarios:
+  - name: briefing-text
+    description: Write the morning briefing from the prompt's material.
+    match:
+      last_user_regex: '^\s*<context\b[^>]*\bpurpose="briefing"'
+      has_tool_result: false
+    steps:
+      - think: The briefing prompt lists the calendar, the feeds and what needs attention. Keep it short.
+      - text: |-
+          A clear morning: nothing on the calendar needs preparing.
+
+          **Open loops**: the cards on Home are the things still waiting for you.

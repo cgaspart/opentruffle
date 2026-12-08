@@ -2,7 +2,14 @@ import { createHash } from 'node:crypto';
 import type { Card, CardDraft, ContextItemDraft, MemoryCreate, RunStatus } from '@opentruffle/shared';
 import { THREAD_IDS } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
-import { type DevworldTarget, generateDevworld, SCRIPT, seedDevworld, seedPlan } from '../src/index.ts';
+import {
+  DEVWORLD_APP_IDS,
+  type DevworldTarget,
+  generateDevworld,
+  SCRIPT,
+  seedDevworld,
+  seedPlan,
+} from '../src/index.ts';
 
 const NOW = Date.UTC(2026, 11, 8, 20, 0);
 const world = generateDevworld({ seed: 3, now: NOW, days: 20, eveningDays: 6, dreamNights: [4, 2] });
@@ -72,6 +79,11 @@ function fakeBox(o: { failFirstRuns?: number; status?: RunStatus; attachments?: 
         rec('setting', { [k]: v });
       },
     },
+    apps: {
+      install: async (id) => {
+        rec('app', id);
+      },
+    },
     map: { rebuild: async (o) => rec('map', o) as never },
     dream: {
       runNow: async () => rec('dream') as never,
@@ -118,6 +130,12 @@ describe('seedDevworld', () => {
     expect(report.memories).toBe(world.memories.length);
     expect(report.profile).toBe(world.profile.length);
     expect(box.ops('instructions')).toHaveLength(1);
+    // The persona's apps are installed before anything arrives, so the demo's app flows (the
+    // approval to uninstall the old weather app, booking The Donna) act on apps that exist.
+    expect(report.apps).toEqual([...DEVWORLD_APP_IDS]);
+    expect(box.ops('app').map((l) => l.detail)).toEqual([...DEVWORLD_APP_IDS]);
+    expect(DEVWORLD_APP_IDS).toContain(SCRIPT.approvalAppId);
+    expect(box.log.findIndex((l) => l.op === 'app')).toBeLessThan(box.log.findIndex((l) => l.op === 'context'));
     expect(report.conversations).toHaveLength(world.conversations.length);
     expect(box.ops('node')).toHaveLength(world.conversations.reduce((n, c) => n + c.messages.length, 0));
     // The standing choices land first; each medium is uploaded once, as its message is written,

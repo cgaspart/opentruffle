@@ -70,6 +70,16 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const escapeHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+/** The answer to "compare …": a Markdown table with short columns next to a long one. */
+export const COMPARE_TABLE = [
+  'Here are the two tiles side by side:',
+  '',
+  '| Option | Price | Notes |',
+  '| --- | ---: | --- |',
+  '| Zellige | $1,900 | handmade, glossy, slower to install and costs more overall |',
+  '| Subway | $1,200 | matte, clean |',
+].join('\n');
+
 export class MockBackend {
   server: Server;
   url = '';
@@ -323,9 +333,11 @@ export class MockBackend {
     if (t === 'aborted') return this.finishInterrupted(run, thinking);
     this.complete(thinking);
 
-    const body = slow
-      ? `Here is a longer answer, told slowly. ${'The fig tree on the balcony has been leaning toward the light all week, and the new leaves are wider than your hand. '.repeat(4)}That is the whole story.`
-      : `Here is what I found about “${text}”. It sounds like a good idea, and I can help with the next step whenever you are ready.`;
+    const body = /\bcompare\b/.test(text.toLowerCase())
+      ? COMPARE_TABLE
+      : slow
+        ? `Here is a longer answer, told slowly. ${'The fig tree on the balcony has been leaning toward the light all week, and the new leaves are wider than your hand. '.repeat(4)}That is the whole story.`
+        : `Here is what I found about “${text}”. It sounds like a good idea, and I can help with the next step whenever you are ready.`;
     let msg = this.addNode({
       thread_id: run.threadId,
       run_id: run.id,

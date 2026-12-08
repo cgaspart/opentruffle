@@ -1,7 +1,8 @@
 /**
  * Scenario engine (§7.2). A scenario matches a chat request on
  * `{system_contains?, last_user_regex?, has_tool_result?, tool_names_include?, slot?}` (plus the
- * mock-only extensions `last_tool_name?`, `response_format?` and `schema_name?`) and emits a
+ * mock-only extensions `last_tool_name?`, `tool_result_regex?`, `response_format?` and
+ * `schema_name?`) and emits a
  * scripted sequence of steps: `think`, `text`, `tool_call {name, args}` or `json`.
  *
  * Selection: every condition a scenario states must hold. Among matches the highest `priority`
@@ -54,6 +55,12 @@ export const ScenarioMatch = z
     slot: z.number().int().optional(),
     /** Mock extension: the name of the most recent tool result. */
     last_tool_name: z.string().optional(),
+    /**
+     * Mock extension: regex tested against the content of the most recent tool result (after the
+     * last user message; never matches without one). Lets a scenario tell a tool's success from
+     * its failure, which the chat request carries only as the result text.
+     */
+    tool_result_regex: z.string().optional(),
     /** Mock extension: the request's response_format type. */
     response_format: z.enum(['text', 'json_object', 'json_schema']).optional(),
     /** Mock extension: the json_schema `name` (exact). */
@@ -109,6 +116,7 @@ export function parseScenarios(yamlText: string, source = '<yaml>'): Scenario[] 
   for (const s of list) {
     // Validate regexes and fault specs early so a typo fails at load, not mid-test.
     if (s.match.last_user_regex !== undefined) compileRegex(s.match.last_user_regex, 'i', `${source}#${s.name}`);
+    if (s.match.tool_result_regex !== undefined) compileRegex(s.match.tool_result_regex, 'i', `${source}#${s.name}`);
   }
   return list;
 }
@@ -275,6 +283,12 @@ export function scenarioMatches(s: Scenario, ctx: RequestContext): boolean {
   }
   if (m.slot !== undefined && m.slot !== ctx.slot) return false;
   if (m.last_tool_name !== undefined && m.last_tool_name !== ctx.lastToolName) return false;
+  if (
+    m.tool_result_regex !== undefined &&
+    (!ctx.hasToolResult || !compileRegex(m.tool_result_regex, 'i').test(ctx.toolResult))
+  ) {
+    return false;
+  }
   if (m.response_format !== undefined && m.response_format !== ctx.responseFormat) return false;
   if (m.schema_name !== undefined && m.schema_name !== ctx.schemaName) return false;
   return true;

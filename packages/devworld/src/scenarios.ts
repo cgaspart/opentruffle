@@ -21,6 +21,7 @@ export interface DevworldScenario {
     has_tool_result?: boolean;
     tool_names_include?: string | string[];
     last_tool_name?: string;
+    tool_result_regex?: string;
     response_format?: 'text' | 'json_object' | 'json_schema';
   };
   /** Streaming pace (tokens per second) for this scenario; the server default otherwise. */

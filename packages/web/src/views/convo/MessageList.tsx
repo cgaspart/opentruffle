@@ -155,6 +155,24 @@ export function MessageList({
     return () => cancelAnimationFrame(id);
   }, [totalSize, scrollToEnd]);
 
+  // The list's own height changes without a scroll event or a new row: the on-screen keyboard
+  // opening (Android resizes the layout viewport; iOS moves the list's bottom edge through
+  // --keyboard-inset, see useKeyboardInset), a window resize, rotation. Follow the bottom then
+  // too, or the newest message ends up under the composer.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let height = el.clientHeight;
+    const ro = new ResizeObserver(() => {
+      const next = el.clientHeight;
+      if (next === height) return;
+      height = next;
+      if (initialised.current && atBottom.current) scrollToEnd();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [scrollToEnd]);
+
   // Jump to a node: page back (in large pages, a bounded number of times) until the loaded range
   // covers it, then centre and flash its row. Nodes without a row of their own (internal
   // context, system notes) land on the nearest row; nodes inside a collapsed trace flash their
@@ -221,7 +239,7 @@ export function MessageList({
       <div
         ref={scrollRef}
         onScroll={onScroll}
-        className="no-scrollbar fixed inset-0 overflow-y-auto overscroll-contain"
+        className="no-scrollbar fixed inset-x-0 top-0 bottom-[var(--keyboard-inset,0px)] overflow-y-auto overscroll-contain"
         data-testid="message-list"
         aria-label="Conversation"
         role="log"
@@ -276,7 +294,7 @@ export function MessageList({
               scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
             }}
             className="glass-strong fixed left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] font-medium text-ink"
-            style={{ bottom: bottomInset + 8 }}
+            style={{ bottom: `calc(var(--keyboard-inset, 0px) + ${bottomInset + 8}px)` }}
           >
             <ArrowDown size={14} weight="bold" /> Latest
           </motion.button>

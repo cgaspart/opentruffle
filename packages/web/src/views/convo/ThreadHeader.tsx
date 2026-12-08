@@ -42,8 +42,8 @@ export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined;
   };
 
   return (
-    <header className="safe-top pointer-events-none fixed inset-x-0 top-0 z-20">
-      <div className="h-full bg-gradient-to-b from-[color-mix(in_oklab,var(--canvas)_85%,transparent)] to-transparent px-3 pb-6">
+    <header className="header-scrim pointer-events-none fixed inset-x-0 top-0 z-20" data-testid="thread-header">
+      <div className="safe-top px-3 pb-6">
         <div className="pointer-events-auto mx-auto flex max-w-[820px] items-center gap-2">
           <div className="relative">
             <IconButton label="Conversations" tone="glass" onClick={() => setDrawer(true)}>

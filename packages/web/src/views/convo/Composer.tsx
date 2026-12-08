@@ -133,14 +133,37 @@ export function Composer({
     return () => clearTimeout(t);
   }, [threadId, text, replyTo]);
 
-  // Auto-size the textarea.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure whenever the text changes
-  useLayoutEffect(() => {
+  const placeholder = runActive ? (runMode === 'steer' ? 'Steer the reply…' : 'Queue a message…') : `Ask ${name}`;
+
+  // Auto-size the textarea to its text. An empty field is one line whatever its placeholder: a
+  // placeholder that wraps (a long assistant name on a phone, or the "opentruffle" fallback shown
+  // until settings load) would otherwise count in scrollHeight and leave the field two lines tall.
+  const fit = useCallback(() => {
     const el = areaRef.current;
     if (!el) return;
+    if (!el.value) {
+      el.style.height = '';
+      return;
+    }
     el.style.height = '0px';
     el.style.height = `${Math.min(el.scrollHeight, Math.round(window.innerHeight * 0.38))}px`;
-  }, [text]);
+  }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure whenever the text or placeholder changes
+  useLayoutEffect(fit, [text, placeholder, fit]);
+  // The same text wraps differently at another width (rotation, a resized window, the composer
+  // growing a Stop button while a reply runs).
+  useEffect(() => {
+    const el = areaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let width = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      fit();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [fit]);
 
   useEffect(() => {
     if (replyTo) areaRef.current?.focus();
@@ -365,9 +388,9 @@ export function Composer({
             }}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
-            placeholder={runActive ? (runMode === 'steer' ? 'Steer the reply…' : 'Queue a message…') : `Ask ${name}`}
+            placeholder={placeholder}
             enterKeyHint={isTouchPrimary() ? 'enter' : 'send'}
-            className="no-scrollbar max-h-[38vh] min-h-10 min-w-0 flex-1 resize-none bg-transparent px-1 py-[9px] text-[16px] leading-[22px] text-ink outline-none placeholder:text-ink-3"
+            className="composer-field no-scrollbar max-h-[38vh] min-h-10 min-w-0 flex-1 resize-none bg-transparent px-1 py-[9px] text-[16px] leading-[22px] text-ink outline-none placeholder:text-ink-3"
           />
           <VoiceInput
             key={threadId}

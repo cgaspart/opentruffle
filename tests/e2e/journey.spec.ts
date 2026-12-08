@@ -210,6 +210,26 @@ test.describe('devworld journey', () => {
     expect(searched[0]!.content).toContain(`${PEOPLE.sam.name}'s restaurant recommendation`);
     expect(await stack.scenarios()).toEqual(expect.arrayContaining(['donna-recall-search', 'donna-recall-answer']));
 
+    // ...then books it through the reservation app the devworld installed, and says so only
+    // because the booking went through.
+    await send(page, 'Yes, book it');
+    await expect(lastAnswer(page)).toContainText('You have a table for 2 at The Donna');
+    await expect(lastAnswer(page)).toHaveAttribute('data-status', 'ok');
+    const afterBooking = await nodesOf(page, 0);
+    const booked = afterBooking.filter((n) => n.kind === 'tool_result' && n.data?.name === 'app_call').at(-1);
+    expect(booked?.data?.is_error ?? false).toBe(false);
+    expect(booked?.content).toMatch(/^Booked: a table for 2 at The Donna/);
+
+    // A question about something else is not taken for the demo, even though the recall now
+    // quotes the Donna answer back on every turn.
+    const seen = (await stack.scenarios()).length;
+    await send(page, 'Can you summarise my week?');
+    await expect(lastAnswer(page)).toContainText('Can you summarise my week?');
+    await expect(lastAnswer(page)).toHaveAttribute('data-status', 'ok');
+    expect((await stack.scenarios()).slice(seen)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^donna-/)]),
+    );
+
     // ---- Map: the project clusters, the images and documents, then an ask -------------------------
     await page.goto('/map');
     const map = page.getByTestId('map-view');
