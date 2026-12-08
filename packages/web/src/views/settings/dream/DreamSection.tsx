@@ -5,6 +5,7 @@ import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
 import { Button, buttonClass } from '../../../components/ui/Button';
 import { api } from '../../../lib/api';
+import { useBoxTimeZone } from '../../../lib/auth';
 import { useEvent } from '../../../lib/events';
 import { qk } from '../../../lib/query';
 import { errorMessage, toast } from '../../../lib/toast';
@@ -103,6 +104,7 @@ function SettingsPanel({ value }: { value: DreamSettings }) {
 
 function AdaptersPanel({ status, adapters }: { status: DreamStatus; adapters: Adapter[] }) {
   const qc = useQueryClient();
+  const tz = useBoxTimeZone();
   const [confirmReset, setConfirmReset] = useState(false);
   const done = (msg: string) => (next: DreamStatus) => {
     qc.setQueryData(sk.dreams, (d: { status: DreamStatus } | undefined) => (d ? { ...d, status: next } : d));
@@ -156,7 +158,9 @@ function AdaptersPanel({ status, adapters }: { status: DreamStatus; adapters: Ad
               >
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[14.5px] font-medium text-ink">{formatWhen(a.created_at)}</span>
+                    <span className="text-[14.5px] font-medium text-ink">
+                      {formatWhen(a.created_at, Date.now(), undefined, tz)}
+                    </span>
                     <Badge tone={st.tone}>{st.label}</Badge>
                   </div>
                   <p className="mt-0.5 truncate text-[12.5px] text-ink-3">
@@ -203,6 +207,9 @@ export function DreamSection() {
   useEvent('dream.finished', () => void qc.invalidateQueries({ queryKey: sk.dreams }));
   const note = dreams.data ? dreamModeNote(dreams.data.status) : null;
   const status = dreams.data?.status;
+  // The window below is box-local wall-clock time, so the next night is shown in the box's zone.
+  const tz = useBoxTimeZone();
+  const when = (ts: number) => formatWhen(ts, Date.now(), undefined, tz);
   return (
     <div>
       <SectionHeader
@@ -227,10 +234,12 @@ export function DreamSection() {
       {status?.current && status.phase !== null ? (
         <p className="mb-4 text-[14px] text-ink-2" role="status">
           Dreaming now{status.pct !== null ? ` · ${Math.round(status.pct)}%` : ''}
-          {status.back_by ? ` · back by ${formatWhen(status.back_by)}` : ''}
+          {status.back_by ? ` · back by ${when(status.back_by)}` : ''}
         </p>
       ) : status?.next_window_start ? (
-        <p className="mb-4 text-[14px] text-ink-2">Next night: {formatWhen(status.next_window_start)}</p>
+        <p className="mb-4 text-[14px] text-ink-2" data-testid="dream-next-night">
+          Next night: {when(status.next_window_start)}
+        </p>
       ) : null}
       <Loaded query={settings} label="Loading Dream settings">
         {(v) => <SettingsPanel value={v} />}

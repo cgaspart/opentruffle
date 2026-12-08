@@ -4,7 +4,8 @@ import { Link } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 import { Button } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
-import { formatClock } from '../../lib/time';
+import { useBoxTimeZone } from '../../lib/auth';
+import { formatWallClock } from '../../lib/time';
 import { DreamProgress } from './DreamProgress';
 import { useRunNow, useWake } from './data';
 import { liveProgress, useDreamProgress } from './events';
@@ -95,7 +96,7 @@ function Card({ children }: { children: ReactNode }) {
 function Dreaming({ status, dream }: { status: DreamStatus; dream: Dream }) {
   const progress = liveProgress(useDreamProgress(), dream.id, status);
   const wake = useWake();
-  const back = backByLine(status);
+  const back = backByLine(status, undefined, useBoxTimeZone());
   return (
     <Card>
       <div className="flex flex-col gap-4">
@@ -125,9 +126,10 @@ function Resting({
 }) {
   const run = useRunNow();
   const enabled = canRunNow(status);
-  const next = nextWindowLine(status.next_window_start);
+  // The window and next_window_start are both in the box's zone; show them in it so they agree.
+  const next = nextWindowLine(status.next_window_start, Date.now(), undefined, useBoxTimeZone());
   const windowText = settings
-    ? `I dream between ${formatClock(clockToday(settings.window[0]))} and ${formatClock(clockToday(settings.window[1]))} when you have been away a while.`
+    ? `I dream between ${formatWallClock(settings.window[0])} and ${formatWallClock(settings.window[1])} when you have been away a while.`
     : null;
   const pending = status.pending_lessons;
   return (
@@ -167,12 +169,4 @@ function Resting({
       </div>
     </Card>
   );
-}
-
-/** Today's timestamp at a `HH:MM` local time (for locale-aware clock formatting). */
-export function clockToday(hhmm: string): number {
-  const [h, m] = hhmm.split(':').map(Number);
-  const d = new Date();
-  d.setHours(h ?? 0, m ?? 0, 0, 0);
-  return d.getTime();
 }

@@ -7,6 +7,7 @@ import { forgetEventCursor } from './events';
 import { useMeetingStore } from './meeting';
 import { qk } from './query';
 import { useRunStore, useStreamStore } from './stores';
+import { safeZone } from './time';
 import { credentialToJSON, passkeysSupported, requestOptionsFromJSON } from './webauthn';
 
 export const authStatusQuery = queryOptions({
@@ -25,6 +26,16 @@ export const settingsQuery = queryOptions({
 
 export function useSettings() {
   return useQuery(settingsQuery);
+}
+
+/**
+ * The box's IANA time zone (Settings.timezone), or undefined (device zone) until settings load or
+ * when it is not one Intl knows. Dream windows and schedules run in this zone on the server, so
+ * their times are shown in it, whatever zone this device is in.
+ */
+export function useBoxTimeZone(): string | undefined {
+  const { data } = useSettings();
+  return safeZone((data as Settings | undefined)?.timezone);
 }
 
 /** "Ask <name>" placeholder and greetings use the onboarding-chosen assistant name. */

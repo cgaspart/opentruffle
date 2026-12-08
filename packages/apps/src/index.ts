@@ -413,13 +413,19 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
          FROM context_items GROUP BY app_id, connection_id ORDER BY app_id, connection_id`,
       )
       .all();
+    // Uninstalled apps whose files (settings, data) are all that is left. Their manifest also
+    // names a removed app that still has items, so the list never falls back to a bare bundle id.
+    const leftovers = leftoverAppDirs(rt.appsDir, (id) => repo.app(id) !== undefined);
+    const leftoverNames = new Map(leftovers.map((d) => [d.id, d.name]));
+    const nameOf = (appId: string): string | null =>
+      repo.app(appId)?.name ?? leftoverNames.get(appId) ?? rt.builtins.get(appId)?.manifest.name ?? null;
     const sources: DataSource[] = rows.map((r) => {
       const app = repo.app(r.app_id);
       const conn = r.connection_id ? repo.connection(r.connection_id) : undefined;
       const live = r.connection_id ? conn !== undefined : app !== undefined;
       return {
         app_id: r.app_id,
-        app_name: app?.name ?? null,
+        app_name: nameOf(r.app_id),
         connection_id: r.connection_id,
         label: conn?.label ?? null,
         items: r.n,
@@ -428,13 +434,12 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
         status: live ? 'connected' : 'removed',
       };
     });
-    // Uninstalled apps whose files (settings, data) are all that is left.
     const listed = new Set(sources.map((x) => x.app_id));
-    for (const d of leftoverAppDirs(rt.appsDir, (id) => repo.app(id) !== undefined)) {
+    for (const d of leftovers) {
       if (listed.has(d.id)) continue;
       sources.push({
         app_id: d.id,
-        app_name: d.name,
+        app_name: nameOf(d.id),
         connection_id: null,
         label: null,
         items: 0,

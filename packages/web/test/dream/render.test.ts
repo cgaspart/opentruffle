@@ -1,8 +1,10 @@
+import type { Settings } from '@opentruffle/shared';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router';
 import { createElement as h, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { qk } from '../../src/lib/query.ts';
 import { DreamProgress, VISIBLE_LINES } from '../../src/views/dream/DreamProgress.tsx';
 import { dk, type PendingLessons } from '../../src/views/dream/data.ts';
 import { EvalBars } from '../../src/views/dream/EvalBars.tsx';
@@ -187,6 +189,32 @@ describe('status', () => {
     expect(html).toContain('Next dream');
     expect(html).toContain('1 lesson gathered for the next dream.');
     expect(html).toContain('Dream now');
+  });
+
+  it('shows the next dream and the window in the box’s time zone, so they agree', async () => {
+    // 2026-12-09T06:00Z opens a 01:00–07:00 window in New York (2:00 PM in Manila).
+    const props = {
+      status: status({ next_window_start: Date.UTC(2026, 11, 9, 6, 0) }),
+      settings: {
+        window: ['01:00', '07:00'] as [string, string],
+        duration: 'regular' as const,
+        review_before: false,
+        enabled: true,
+      },
+      latest: null,
+    };
+    const inZone = async (timezone: string) => {
+      const qc = new QueryClient();
+      qc.setQueryData(qk.settings, { timezone } as Settings);
+      return render(h(NowCard, props), qc);
+    };
+    const ny = await inZone('America/New_York');
+    expect(ny).toMatch(/Next dream \w+ at 1:00\sAM/);
+    expect(ny).toMatch(/I dream between 1:00\sAM and 7:00\sAM/);
+    const manila = await inZone('Asia/Manila');
+    expect(manila).toMatch(/Next dream \w+ at 2:00\sPM/);
+    // The window is the box's wall-clock time as set, never shifted through a zone.
+    expect(manila).toMatch(/I dream between 1:00\sAM and 7:00\sAM/);
   });
 
   it('offers no Dream now while the profile disables Dream', async () => {

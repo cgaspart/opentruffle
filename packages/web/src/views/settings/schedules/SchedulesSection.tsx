@@ -5,7 +5,7 @@ import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useEffect, useId, useMemo, useState } from 'react';
 import { Button } from '../../../components/ui/Button';
 import { api } from '../../../lib/api';
-import { useSettings } from '../../../lib/auth';
+import { useBoxTimeZone, useSettings } from '../../../lib/auth';
 import { useEvent } from '../../../lib/events';
 import { errorMessage, toast } from '../../../lib/toast';
 import { merge, sk, usePatchSettings } from '../data';
@@ -87,6 +87,9 @@ function ScheduleRow({ s, onEdit, onDelete }: { s: Schedule; onEdit: () => void;
     onError: (e) => toast.error('Could not run it', { body: errorMessage(e) }),
   });
   const failing = s.last_status === 'error';
+  // Specs like "At 00:30" are box-local, so Next/Last are shown in the box's zone to match them.
+  const tz = useBoxTimeZone();
+  const when = (ts: number) => formatWhen(ts, Date.now(), undefined, tz);
   return (
     <li
       className="flex flex-col gap-2 border-line py-3 first:pt-0 last:pb-0 [&+&]:border-t sm:flex-row sm:items-start sm:justify-between"
@@ -103,13 +106,13 @@ function ScheduleRow({ s, onEdit, onDelete }: { s: Schedule; onEdit: () => void;
           {failing ? <Badge tone="stop">Last run failed</Badge> : null}
         </div>
         <p className="mt-0.5 text-[13.5px] text-ink-2" data-testid="schedule-when">
-          {describeSpec(s.spec)}
+          {describeSpec(s.spec, undefined, tz)}
         </p>
         <p className="mt-0.5 line-clamp-2 text-[13px] text-ink-3">{describeAction(s.action)}</p>
-        <p className="mt-1 text-[12.5px] text-ink-3">
-          {s.enabled && s.next_run_at !== null ? `Next: ${formatWhen(s.next_run_at)}` : 'Not scheduled'}
+        <p className="mt-1 text-[12.5px] text-ink-3" data-testid="schedule-next">
+          {s.enabled && s.next_run_at !== null ? `Next: ${when(s.next_run_at)}` : 'Not scheduled'}
           {s.last_run_at !== null
-            ? ` · Last: ${formatWhen(s.last_run_at)}${s.last_status ? ` (${RUN_STATUS_LABEL[s.last_status]})` : ''}`
+            ? ` · Last: ${when(s.last_run_at)}${s.last_status ? ` (${RUN_STATUS_LABEL[s.last_status]})` : ''}`
             : ''}
         </p>
       </div>

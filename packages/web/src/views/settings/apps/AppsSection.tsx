@@ -7,8 +7,10 @@ import { Button } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
 import { api, isApiError } from '../../../lib/api';
+import { useBoxTimeZone } from '../../../lib/auth';
 import { useEvent } from '../../../lib/events';
 import { errorMessage, toast } from '../../../lib/toast';
+import { appLabel } from '../../home/format';
 import { sk, useAirgap } from '../data';
 import { reconnectRequest, withoutReconnect } from '../deep-link';
 import { useDebounced } from '../memory/TagInput';
@@ -601,6 +603,7 @@ function ForgetDialog({ target, onClose }: { target: Forget | null; onClose: () 
 /** What removed apps and accounts left behind: revoking access does not erase data (O10). */
 function LeftoverData({ sources, onForget }: { sources: DataSource[]; onForget: (f: Forget) => void }) {
   const removed = sources.filter((x) => x.status === 'removed');
+  const tz = useBoxTimeZone();
   if (!removed.length) return null;
   return (
     <Panel
@@ -610,7 +613,8 @@ function LeftoverData({ sources, onForget }: { sources: DataSource[]; onForget: 
     >
       <ul>
         {removed.map((x) => {
-          const app = x.app_name ?? x.app_id;
+          // The box names removed apps it still knows; anything else gets a readable name, not its id.
+          const app = x.app_name ?? appLabel(x.app_id);
           const name = x.connection_id ? `${app} · removed account` : `${app} (uninstalled)`;
           return (
             <li
@@ -622,7 +626,7 @@ function LeftoverData({ sources, onForget }: { sources: DataSource[]; onForget: 
                 <div className="text-[14.5px] font-medium text-ink">{name}</div>
                 <div className="text-[13px] text-ink-3">
                   {x.items ? itemsLabel(x.items) : 'Settings and files only'}
-                  {x.last_at ? ` · last ${formatWhen(x.last_at)}` : ''}
+                  {x.last_at ? ` · last ${formatWhen(x.last_at, Date.now(), undefined, tz)}` : ''}
                 </div>
               </div>
               <Button
@@ -716,7 +720,15 @@ export function AppsSection() {
         <Loaded query={apps} label="Loading apps">
           {(list) =>
             list.length === 0 ? (
-              <EmptyState title="No apps yet" body="Install one below, or add any MCP server by its URL." />
+              sources.data?.some((x) => x.status === 'removed') ? (
+                // Not "yet": apps were here before, and what they brought in is listed below.
+                <EmptyState
+                  title="No apps installed"
+                  body="Install one below, or add any MCP server by its URL. What removed apps brought in is still on the box, under Data from removed apps."
+                />
+              ) : (
+                <EmptyState title="No apps yet" body="Install one below, or add any MCP server by its URL." />
+              )
             ) : (
               [...list]
                 .sort((a, b) => a.name.localeCompare(b.name))

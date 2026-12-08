@@ -65,6 +65,17 @@ describe('durations and words', () => {
     expect(formatWhen(new Date(2026, 11, 7, 7, 0).getTime(), NOW, 'en-US')).toBe('Yesterday 7:00 AM');
     expect(formatWhen(new Date(2027, 0, 20, 7, 0).getTime(), NOW, 'en-US')).toMatch(/^Jan 20, 2027/);
   });
+
+  it('shows times in the box’s zone, so they match "At 00:30 every day"', () => {
+    // Box in New York, device anywhere: 2026-12-09T05:30Z is 00:30 in New York (13:30 in Manila).
+    const now = Date.UTC(2026, 11, 8, 15, 0); // Dec 8, 10:00 AM in New York
+    const run = Date.UTC(2026, 11, 9, 5, 30);
+    expect(formatWhen(run, now, 'en-US', 'America/New_York')).toBe('Tomorrow 12:30 AM');
+    expect(formatWhen(run, now, 'en-US', 'Asia/Manila')).toBe('Tomorrow 1:30 PM');
+    expect(formatWhen(Date.UTC(2026, 11, 8, 4, 0), now, 'en-US', 'America/New_York')).toBe('Yesterday 11:00 PM');
+    expect(formatWhen(Date.UTC(2026, 11, 11, 17, 0), now, 'en-US', 'America/New_York')).toBe('Fri, Dec 11 12:00 PM');
+    expect(describeSpec({ kind: 'once', at: run }, 'en-US', 'America/New_York')).toBe('Once, Dec 9, 2026, 12:30 AM');
+  });
 });
 
 describe('the builder model', () => {
@@ -125,6 +136,22 @@ describe('the builder model', () => {
     expect(toLocalInput(ts)).toBe('2026-03-13T09:05');
     expect(fromLocalInput('2026-03-13T09:05')).toBe(ts);
     expect(fromLocalInput('tomorrow')).toBeNull();
+  });
+
+  it('reads and writes a one-off’s date and time in the box’s zone', () => {
+    const at = Date.UTC(2026, 11, 9, 5, 30); // 00:30 in New York
+    expect(toLocalInput(at, 'America/New_York')).toBe('2026-12-09T00:30');
+    expect(fromLocalInput('2026-12-09T00:30', 'America/New_York')).toBe(at);
+    // Across the March DST change (EDT, UTC-4) and in a zone east of UTC.
+    expect(fromLocalInput('2026-03-13T09:05', 'America/New_York')).toBe(Date.UTC(2026, 2, 13, 13, 5));
+    expect(fromLocalInput('2026-12-09T13:30', 'Asia/Manila')).toBe(at);
+    const once: Schedule = {
+      ...seedSchedules(NOW)[0]!,
+      spec: { kind: 'once', at },
+    };
+    const d = draftFromSchedule(once, NOW, 'America/New_York');
+    expect(d.onceAt).toBe('2026-12-09T00:30');
+    expect(specFromDraft(d)).toEqual({ kind: 'once', at });
   });
 });
 

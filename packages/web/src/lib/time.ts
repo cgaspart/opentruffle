@@ -27,6 +27,11 @@ export function validTimeZone(tz: unknown): string | undefined {
   return ok ? tz : undefined;
 }
 
+/** An IANA zone Intl accepts, or undefined (the device's zone). */
+export function safeZone(timeZone: string | null | undefined): string | undefined {
+  return validTimeZone(timeZone);
+}
+
 const partsFormatters = new Map<string, Intl.DateTimeFormat>();
 
 export interface ZonedParts {
@@ -36,11 +41,13 @@ export interface ZonedParts {
   day: number;
   /** 0–23 */
   hour: number;
+  minute: number;
 }
 
-/** Wall-clock calendar parts of `ts` in `timeZone` (the browser's zone when undefined). */
+/** Wall-clock calendar parts of `ts` in `timeZone` (the browser's zone when undefined or invalid). */
 export function zonedParts(ts: number, timeZone?: string): ZonedParts {
-  const key = timeZone ?? '';
+  const zone = validTimeZone(timeZone);
+  const key = zone ?? '';
   let f = partsFormatters.get(key);
   if (!f) {
     f = new Intl.DateTimeFormat('en-US', {
@@ -48,18 +55,45 @@ export function zonedParts(ts: number, timeZone?: string): ZonedParts {
       month: 'numeric',
       day: 'numeric',
       hour: 'numeric',
+      minute: 'numeric',
       hourCycle: 'h23',
-      ...(timeZone ? { timeZone } : {}),
+      ...(zone ? { timeZone: zone } : {}),
     });
     partsFormatters.set(key, f);
   }
-  const out: ZonedParts = { year: 0, month: 0, day: 0, hour: 0 };
+  const out: ZonedParts = { year: 0, month: 0, day: 0, hour: 0, minute: 0 };
   for (const p of f.formatToParts(ts)) {
-    if (p.type === 'year' || p.type === 'month' || p.type === 'day' || p.type === 'hour') out[p.type] = Number(p.value);
+    if (p.type === 'year' || p.type === 'month' || p.type === 'day' || p.type === 'hour' || p.type === 'minute')
+      out[p.type] = Number(p.value);
   }
   // Some engines print midnight as 24 even with h23.
   if (out.hour === 24) out.hour = 0;
   return out;
+}
+
+/**
+ * Epoch ms of a wall-clock time in `timeZone` (the device's zone when omitted). In a DST gap the
+ * nearest valid instant wins, as with `new Date(y, m, d, h, mi)`.
+ */
+export function zonedTime(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone?: string,
+): number {
+  const zone = validTimeZone(timeZone);
+  if (!zone) return new Date(year, month - 1, day, hour, minute).getTime();
+  const wall = Date.UTC(year, month - 1, day, hour, minute);
+  const offsetAt = (ts: number) => {
+    const p = zonedParts(ts, zone);
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - Math.floor(ts / 60_000) * 60_000;
+  };
+  // Two passes settle the zone's offset even when the first guess lands across a DST change.
+  let ts = wall - offsetAt(wall);
+  ts = wall - offsetAt(ts);
+  return ts;
 }
 
 /** The calendar day of `ts` in `timeZone` as a day count (consecutive days differ by one). */
@@ -84,11 +118,29 @@ export function hourOf(ts: number, timeZone?: string): number {
 
 /** `{ timeZone }` for an `Intl` options object, or nothing (the browser's zone). */
 export function zoneOption(timeZone?: string): { timeZone?: string } {
-  return timeZone ? { timeZone } : {};
+  const zone = validTimeZone(timeZone);
+  return zone ? { timeZone: zone } : {};
 }
 
+/**
+ * Clock time ("1:00 AM"). Pass the box's `timeZone` (Settings.timezone) for anything the box
+ * schedules or writes (dream windows, schedules, updates, Home cards): the server computes those
+ * in its own zone, so showing them in the device's zone gives a travelling user the wrong hour.
+ */
 export function formatClock(ts: number, locale?: string, timeZone?: string): string {
   return new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit', ...zoneOption(timeZone) }).format(ts);
+}
+
+/**
+ * A `HH:MM` wall-clock time ("01:00" → "1:00 AM") in the user's locale. Such times (dream
+ * windows, quiet hours) are already in the box's zone, so they are formatted as written and never
+ * shifted through the device's zone.
+ */
+export function formatWallClock(hhmm: string, locale?: string): string {
+  const [h, m] = hhmm.split(':').map(Number);
+  return new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }).format(
+    Date.UTC(2000, 0, 1, h || 0, m || 0),
+  );
 }
 
 /** "Today 9:52 AM", "Yesterday 6:10 PM", "Mon, Dec 1 8:02 AM", "Mar 3, 2025 8:02 AM". */

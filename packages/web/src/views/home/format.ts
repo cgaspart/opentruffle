@@ -330,8 +330,13 @@ export function hueOf(s: string): number {
   return Math.abs(h) % 360;
 }
 
-/** "spotify" → "Spotify", "home_assistant" → "Home assistant". */
+/**
+ * "spotify" → "Spotify", "home_assistant" → "Home assistant". A bundle id is named by its last
+ * part: "dev.opentruffle.gmail" → "Gmail".
+ */
 export function appLabel(appId: string): string {
+  const dot = appId.lastIndexOf('.');
+  if (dot >= 0 && dot < appId.length - 1) return appLabel(appId.slice(dot + 1));
   const known: Record<string, string> = {
     gmail: 'Gmail',
     google: 'Google',
