@@ -92,7 +92,17 @@ export class MockBackend {
   passphrase = PASSPHRASE;
   recoveryCodes = [...RECOVERY_CODES];
   setupComplete = true;
-  meetings = new Map<string, { id: string; thread_id: number; started_at: number; chunks: number }>();
+  meetings = new Map<
+    string,
+    {
+      id: string;
+      thread_id: number;
+      started_at: number;
+      chunks: number;
+      title: string | null;
+      calendar_event_id: string | null;
+    }
+  >();
   tokenMs: number;
 
   constructor(opts: MockOptions = {}) {
@@ -748,10 +758,11 @@ export class MockBackend {
       const id = `mtg_${randomUUID().slice(0, 8)}`;
       const tid = this.nextThreadId++;
       const now = Date.now();
+      const title = typeof b.title === 'string' && b.title.trim() ? b.title.trim() : null;
       this.threads.set(tid, {
         id: tid,
         kind: 'meeting',
-        title: 'Meeting notes',
+        title: title ?? 'Meeting notes',
         parent_thread_id: null,
         parent_node_id: null,
         card_id: null,
@@ -763,11 +774,18 @@ export class MockBackend {
         created_at: now,
         updated_at: now,
       });
-      this.meetings.set(id, { id, thread_id: tid, started_at: now, chunks: 0 });
+      this.meetings.set(id, {
+        id,
+        thread_id: tid,
+        started_at: now,
+        chunks: 0,
+        title,
+        calendar_event_id: typeof b.calendar_event_id === 'string' ? b.calendar_event_id : null,
+      });
       this.emit('thread.updated', { thread: this.thread(tid) });
       return this.json(res, 201, {
         id,
-        title: null,
+        title,
         mode: (b.mode as string) ?? 'in_person',
         thread_id: tid,
         audio_attachment_id: null,

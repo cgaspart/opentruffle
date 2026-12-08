@@ -113,4 +113,40 @@ test.describe('schedules', () => {
     await expect(page.getByTestId('schedule-row').filter({ hasText: 'Morning inbox sweep' })).toHaveCount(0);
     expect((await fake.state()).schedules.some((s) => s.name === 'Morning inbox sweep')).toBe(false);
   });
+  test('the morning briefing follows news feeds: add, list and remove', async ({ page, fake, settings }) => {
+    await settings('/settings/schedules');
+    const feeds = page.getByTestId('briefing-feeds');
+    await expect(feeds).toContainText('No feeds yet');
+    const input = feeds.getByLabel('Feed or website address');
+
+    await input.fill('intranet');
+    await feeds.getByRole('button', { name: 'Add feed' }).click();
+    await expect(feeds.getByRole('alert')).toContainText('no domain');
+    expect(await requestsTo(fake, 'POST', '/apps/install')).toHaveLength(0);
+
+    // The first feed installs the built-in feeds app and answers its form.
+    await input.fill('news.example.com/rss');
+    await feeds.getByRole('button', { name: 'Add feed' }).click();
+    await expect(feeds.getByTestId('briefing-feed')).toHaveText(['news.example.com/rssRemove']);
+    const [install] = await requestsTo(fake, 'POST', '/apps/install');
+    expect(install?.body).toMatchObject({
+      source: 'dev.opentruffle.feeds',
+      kind: 'catalog',
+      label: 'news.example.com/rss',
+    });
+    const steps = await requestsTo(fake, 'POST', /^\/apps\/install\/[^/]+\/step$/);
+    expect(steps.at(-1)?.body).toEqual({ answers: { feeds: 'https://news.example.com/rss' } });
+    await expect(input).toHaveValue('');
+
+    // The next one is another connection of the installed app.
+    await input.fill('https://jo.example.org/atom.xml');
+    await input.press('Enter');
+    await expect(feeds.getByTestId('briefing-feed')).toHaveCount(2);
+    expect(await requestsTo(fake, 'POST', '/apps/dev.opentruffle.feeds/connections')).toHaveLength(1);
+
+    await feeds.getByRole('button', { name: 'Remove news.example.com/rss' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
+    await expect(feeds.getByTestId('briefing-feed')).toHaveCount(1);
+    await expect(feeds.getByTestId('briefing-feed')).toContainText('jo.example.org/atom.xml');
+  });
 });

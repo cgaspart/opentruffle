@@ -156,7 +156,7 @@ describe('apps and install helpers', () => {
       'Notion',
       'Telegram',
     ]);
-    expect(featuredApps(list).length).toBe(7);
+    expect(featuredApps(list).length).toBe(8);
   });
 
   it('detects the install platform', () => {

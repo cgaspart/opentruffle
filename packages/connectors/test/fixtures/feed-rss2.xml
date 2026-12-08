@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [ <!ENTITY lol "lol"> <!ENTITY lol2 "&lol;&lol;&lol;&lol;"> ]>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <atom:link href="https://news.example.com/rss" rel="self" type="application/rss+xml" />
+    <title>Example News &amp; Views</title>
+    <link>https://news.example.com/</link>
+    <description>Daily &lt;b&gt;headlines&lt;/b&gt;</description>
+    <item>
+      <title>Strix Halo boxes ship &#8212; finally</title>
+      <link>https://news.example.com/2026/12/08/strix-halo</link>
+      <guid isPermaLink="false">news-1001</guid>
+      <pubDate>Tue, 08 Dec 2026 07:00:00 GMT</pubDate>
+      <dc:creator>Ana Lima</dc:creator>
+      <description><![CDATA[<p>The <b>first</b> boxes are out.&nbsp;Reviews follow.</p><script>alert(1)</script>]]></description>
+    </item>
+    <item>
+      <title>Local models get faster</title>
+      <link>/2026/12/07/local-models</link>
+      <guid>https://news.example.com/2026/12/07/local-models</guid>
+      <pubDate>Mon, 07 Dec 2026 18:30:00 +0000</pubDate>
+      <content:encoded><![CDATA[<div>Speculative decoding lands in more engines.</div>]]></content:encoded>
+    </item>
+    <item>
+      <title>Old news</title>
+      <link>javascript:alert(1)</link>
+      <pubDate>Mon, 30 Nov 2026 09:00:00 GMT</pubDate>
+      <description>From last week</description>
+    </item>
+  </channel>
+</rss>

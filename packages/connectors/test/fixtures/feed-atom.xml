@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title type="html">Jo&#8217;s &lt;em&gt;blog&lt;/em&gt;</title>
+  <subtitle>Notes on tools</subtitle>
+  <link href="https://jo.example.org/" rel="alternate" type="text/html"/>
+  <link href="https://jo.example.org/atom.xml" rel="self"/>
+  <id>urn:uuid:60a76c80-d399-11d9-b93C-0003939e0af6</id>
+  <updated>2026-12-08T09:00:00Z</updated>
+  <author><name>Jo Park</name></author>
+  <entry>
+    <title>Feeds are back</title>
+    <link rel="alternate" href="/posts/feeds-are-back"/>
+    <link rel="replies" href="/posts/feeds-are-back#comments"/>
+    <id>tag:jo.example.org,2026:feeds-are-back</id>
+    <published>2026-12-08T08:15:00+01:00</published>
+    <updated>2026-12-08T09:00:00Z</updated>
+    <summary type="html">&lt;p&gt;Why I read everything through a feed reader.&lt;/p&gt;</summary>
+  </entry>
+  <entry>
+    <title>Untitled draft</title>
+    <link href="https://jo.example.org/posts/draft"/>
+    <id>tag:jo.example.org,2026:draft</id>
+    <updated>2026-12-01T10:00:00Z</updated>
+    <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">A draft.</div></content>
+    <author><name>Guest Writer</name></author>
+  </entry>
+</feed>

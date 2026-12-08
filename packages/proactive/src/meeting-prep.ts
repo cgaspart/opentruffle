@@ -40,10 +40,11 @@ export interface MeetingPrep {
 
 /**
  * The "Join to take notes" link: the Home route (which the PWA serves) with a `meeting=start`
- * request carrying the MeetingCreate fields (`mode`, `title`, `calendar_event_id`) for the
- * client to start its recorder with (`POST /meetings`). Contract gap: no shared contract defines
- * a navigate href that starts a meeting; this convention needs the PWA (chunks 13a/13b) to handle
- * it, and belongs in the CardAction href conventions of shared/cards.ts.
+ * request carrying the MeetingCreate fields (`mode`, `title`, `calendar_event_id`). The PWA's Home
+ * view (views/home/MeetingStartDialog.tsx) reads it and asks for one click to start recording
+ * (capture needs a user gesture), then creates the meeting with those fields (`POST /meetings`),
+ * so its notes are tied to the calendar event. The convention is not in shared/cards.ts's
+ * CardAction href rules (a contract gap), so both ends name it here and in web/views/home.
  */
 export const MEETING_START_PATH = '/';
 
@@ -144,7 +145,7 @@ export function createMeetingPrep(ctx: ProactiveContext, cards: CardRepo, events
         title: `${truncate(ev.title, 80)} at ${localHHMM(ev.starts_at, zone)}`,
         body: truncate(body.split('\n')[0] ?? '', 160),
         urgency: 'normal',
-        link: `/home?card=${encodeURIComponent(card.id)}`,
+        link: `/?card=${encodeURIComponent(card.id)}`,
         tag: `meeting:${ev.key}`,
       })
       .catch((err: unknown) => log.warn('meeting prep notification failed', { err: errorMessage(err) }));

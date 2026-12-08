@@ -29,6 +29,7 @@ import { type CardInteractions, createCardInteractions } from './cards/interact.
 import { createLivePoller, type LivePoller } from './cards/live.js';
 import { type CardRepo, createCardRepo } from './cards/repo.js';
 import type { ProactiveContext } from './context.js';
+import { type FeedsSource, toolFeeds } from './feeds.js';
 import { createProactiveHttp } from './http.js';
 import { createIngest, type Ingest } from './ingest.js';
 import { createMeetingPrep, type MeetingPrep } from './meeting-prep.js';
@@ -48,6 +49,7 @@ export * from './cards/live.js';
 export * from './cards/repo.js';
 export * from './cards/score.js';
 export * from './context.js';
+export * from './feeds.js';
 export * from './http.js';
 export * from './ingest.js';
 export * from './meeting-prep.js';
@@ -87,6 +89,8 @@ export interface ProactiveOptions {
   automations?: boolean;
   /** Calendar events for the briefing and meeting prep (default: connected calendars' list_events tools, plus JSON events in context items). */
   events?: EventsSource;
+  /** Feed headlines for the briefing (default: connected feeds apps' feeds_recent tools). */
+  feeds?: FeedsSource;
   /** Id generator (default: ULIDs on the injected clock). */
   newId?: () => string;
 }
@@ -110,6 +114,7 @@ export interface ProactiveModule extends ProactiveApi {
   onboarding: OnboardingResearch;
   automations: Automations;
   events: EventsSource;
+  feeds: FeedsSource;
   toolProvider: ToolProvider;
   routes(): Hono;
   /** Start timers and listeners (scheduler, live cards, pending triage). */
@@ -144,7 +149,8 @@ function buildModule(deps: ProactiveModuleDeps): ProactiveModule {
   const live = createLivePoller(ctx, cards);
   const curation = createCuration(ctx, cards);
   const events = deps.events ?? defaultEvents(ctx);
-  const briefing = createBriefing(ctx, cards, events);
+  const feeds = deps.feeds ?? toolFeeds(ctx);
+  const briefing = createBriefing(ctx, cards, events, feeds);
   const meetingPrep = createMeetingPrep(ctx, cards, events);
   const onboarding = createOnboardingResearch(ctx, cards, ingest);
   const core = createScheduler(ctx);
@@ -199,6 +205,7 @@ function buildModule(deps: ProactiveModuleDeps): ProactiveModule {
     onboarding,
     automations,
     events,
+    feeds,
     toolProvider,
     routes: () => createProactiveHttp({ ctx, cards, interactions, scheduler: core }),
     start,

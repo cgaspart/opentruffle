@@ -23,6 +23,7 @@ import {
   TimeInput,
   useDialogState,
 } from '../ui';
+import { BriefingFeeds } from './BriefingFeeds';
 import { ScheduleEditor } from './ScheduleEditor';
 import {
   describeAction,
@@ -169,6 +170,13 @@ function BriefingPanel({ s }: { s: Settings }) {
           disabled={!b.enabled}
           onChange={(time) => time && patch.mutate(merge(s, 'briefing', { time }))}
         />
+      </Row>
+      <Row
+        label="News feeds"
+        hint="RSS and Atom feeds it reads for the “Worth knowing” part, alongside web search and your calendar."
+        stack
+      >
+        <BriefingFeeds disabled={!b.enabled} />
       </Row>
     </Panel>
   );

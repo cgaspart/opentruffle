@@ -1037,6 +1037,21 @@ export class SettingsBackend extends MockBackend {
           { type: 'oauth', authorize_url: `${origin}/__fake/oauth/SESSION` },
           welcome(appId.endsWith('gmail') ? 'Gmail' : 'Google Calendar'),
         ];
+      case 'dev.opentruffle.feeds':
+        // The built-in feeds app asks for its URLs and has no welcome note.
+        return [
+          {
+            type: 'form',
+            fields: [
+              {
+                id: 'feeds',
+                label: 'Feed URLs',
+                secret: false,
+                placeholder: 'https://example.com/feed.xml https://blog.example.org',
+              },
+            ],
+          },
+        ];
       case 'com.slack':
         return [{ type: 'form', fields: [{ id: 'token', label: 'Slack token', secret: true }] }, welcome('Slack')];
       default:

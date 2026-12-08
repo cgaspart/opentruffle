@@ -1,0 +1,21 @@
+{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": "Micro posts",
+  "home_page_url": "https://micro.example.com/",
+  "items": [
+    {
+      "id": "2",
+      "url": "https://micro.example.com/2",
+      "content_text": "Shipping a feed reader today.",
+      "date_published": "2026-12-08T10:00:00Z",
+      "authors": [{ "name": "Sam" }]
+    },
+    {
+      "id": "1",
+      "title": "Hello <i>world</i>",
+      "url": "https://micro.example.com/1",
+      "content_html": "<p>First post</p>",
+      "date_published": "2026-12-01T10:00:00Z"
+    }
+  ]
+}

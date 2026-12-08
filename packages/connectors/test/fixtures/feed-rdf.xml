@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel rdf:about="https://science.example.net/rss">
+    <title>Science Daily-ish</title>
+    <link>https://science.example.net/</link>
+    <description>Research news</description>
+  </channel>
+  <item rdf:about="https://science.example.net/a/1">
+    <title>A new battery chemistry</title>
+    <link>https://science.example.net/a/1</link>
+    <description>Sodium cells reach parity.</description>
+    <dc:date>2026-12-08T06:00:00Z</dc:date>
+    <dc:creator>Lab Team</dc:creator>
+  </item>
+</rdf:RDF>

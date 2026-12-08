@@ -248,6 +248,67 @@ test.describe('card actions', () => {
   });
 });
 
+/** A fake microphone: getUserMedia returns an oscillator stream (no device, no prompt). */
+async function fakeMic(page: Page) {
+  await page.addInitScript(() => {
+    const md = navigator.mediaDevices ?? ({} as MediaDevices);
+    Object.defineProperty(navigator, 'mediaDevices', { value: md, configurable: true });
+    md.getUserMedia = async () => {
+      const ctx = new AudioContext();
+      const osc = ctx.createOscillator();
+      const dest = ctx.createMediaStreamDestination();
+      osc.connect(dest);
+      osc.start();
+      void ctx.resume();
+      return dest.stream;
+    };
+  });
+}
+
+test.describe('meeting prep: join to take notes (§4.8)', () => {
+  const JOIN = '/?meeting=start&mode=in_person&title=Studio+design+review&calendar_event_id=gcal%3Ac1%3Areview';
+
+  test('the card link asks once, then records notes tied to the calendar event', async ({ page, home, mock }) => {
+    await fakeMic(page);
+    await home({ only: ['card_review'] });
+    const review = await cardJson(page, 'card_review');
+    await mock.upsert({
+      ...review,
+      actions: [
+        { type: 'navigate', id: 'join', label: 'Join to take notes', style: 'primary', icon: 'microphone', href: JOIN },
+      ],
+    });
+    await canvasCard(page, 'card_review').getByRole('button', { name: 'Join to take notes' }).click();
+    const dialog = page.getByTestId('meeting-start');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Studio design review');
+    // Nothing is created before the click that grants capture.
+    expect((await mock.requests()).some((r) => r.path === '/api/meetings')).toBe(false);
+    await dialog.getByRole('button', { name: 'Start notes' }).click();
+    await expect(page).toHaveURL(/\/convo\/\d+$/);
+    await expect(page.getByTestId('meeting-bar')).toContainText('Recording meeting notes');
+    const req = (await mock.requests()).find((r) => r.path === '/api/meetings' && r.method === 'POST');
+    expect(req?.body).toEqual({
+      mode: 'in_person',
+      title: 'Studio design review',
+      calendar_event_id: 'gcal:c1:review',
+    });
+    await page.getByTestId('meeting-bar').getByRole('button', { name: 'End' }).click();
+    await expect(page.getByText('Meeting ended')).toBeVisible();
+  });
+
+  test('Not now leaves Home as it was', async ({ page, home, mock }) => {
+    await home({ only: ['card_review'], path: JOIN });
+    const dialog = page.getByTestId('meeting-start');
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Not now' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(canvasCard(page, 'card_review')).toBeVisible();
+    expect((await mock.requests()).some((r) => r.path === '/api/meetings')).toBe(false);
+  });
+});
+
 test.describe('talking to a card', () => {
   test('asks about a card and streams the answer inline @mobile', async ({ page, home, mock }) => {
     await home({ only: ['card_watchlist', 'card_money'] });

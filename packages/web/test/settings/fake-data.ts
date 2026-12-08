@@ -427,6 +427,15 @@ export function seedCatalog(): CatalogEntry[] {
     entry('org.telegram', 'Telegram', 'Chat with your assistant from Telegram.', ['chat']),
     entry('com.github', 'GitHub', 'Issues, pull requests and notifications.', ['dev']),
     entry('io.homeassistant', 'Home Assistant', 'Lights and sensors in your home.', ['home']),
+    {
+      ...entry(
+        'dev.opentruffle.feeds',
+        'RSS & Atom feeds',
+        'Follow news sites and blogs by their RSS, Atom or JSON feeds.',
+        ['news'],
+      ),
+      builtin: true,
+    },
   ];
 }
 

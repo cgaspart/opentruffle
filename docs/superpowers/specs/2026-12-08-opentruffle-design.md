@@ -101,7 +101,14 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | H8 | Background context can trigger action in any app (Instagram message leads to Amazon add-to-cart) | The proactive run has the full tool index. Writes follow permissions, and proactive writes default to an approval card. | v1 | |
 | H9 | "Takes more initiative"; can spot repetitive workflows and automate them | Weekly review mines repeated manual sequences and proposes an automation card | v1 | |
 | H10 | Onboarding card "I've been getting to know you from Gmail, Slack and Notion"; app install triggers background research | An `onboarding-research` job runs per new connection over 90 days of history and produces profile, memories, entities and a summary card | v1 | |
-| H11 | Daily News (9am curated digest) | A built-in system automation, "Morning briefing" (web search, RSS and calendar), configurable time | v1 | |
+| H11 | Daily News (9am curated digest) | A built-in system automation, "Morning briefing" (web search, RSS and calendar), configurable time | v1 | RSS/Atom/JSON feeds are the built-in "RSS & Atom feeds" app (`connectors/src/feeds`, one connection per subscription, managed from Settings → Schedules → Morning briefing or Settings → Apps). The briefing reads every connection's `feeds_recent` (last 24 h) through `proactive/src/feeds.ts`; the hourly cycle also ingests new posts so triage can surface them on Home. |
+| H12 | Suggests next tasks "in your style" (truffle-site) | Bulletin runs (H1) and the weekly review (H9): `bulletin.md` asks for a next-step suggestion on `act` items, phrased the way the user works (profile, insights and custom instructions are in its context) | v1 | No separate task engine; quality depends on the model and on learned insights (§4.6, §4.7) |
+| H13 | Invoicing and accounting with records kept on device | N/A as a built-in feature. Invoices that arrive by mail are ordinary context items (triage, cards, memory); bookkeeping goes through an accounting app's MCP server or a user-built app (§4.10), and all data stays on the box anyway (§1.7) | v2 | A first-party ledger is out of scope for v1 |
+| H14 | Gathers scattered chats into one place | Gmail/IMAP, Slack, Discord and Telegram connectors ingest into one `context_items` index: one search (`GET /search`), one Map and one triage feed across them | v1 (partial) | A unified inbox view with per-chat threads is v2 |
+| H15 | Drafts replies in your voice to edit before sending (as a Home card flow) | Triage `act` → Bulletin prepares the draft with the app's tool, written in the user's voice (`bulletin.md`; Dream learns the voice from `draft_edit` lessons, §4.7.2); the send becomes an approval card (§4.3) showing the draft, which the user approves, or rejects with a note saying what to change (Ask on the card revises it) | v1 (partial) | Editing the draft text inside the approval card needs `ApprovalDecision` to carry edited arguments (only `decision` and `note` today): v1.x |
+| H16 | Cards "cycle in and out in sets" | Curation (H6): at most 12 active cards ranked by score, hourly rescoring and expiry, so the visible set changes through the day | v1 (by curation) | Timed rotation between card sets on screen is v2 |
+| H17 | Flags incoming payments (Mercury wire received) | General pipeline (H7): bank notification emails through Gmail/IMAP, or the Mercury API / Browser skill (A24), triaged to `card`/`notify` | v1 (best effort) | No first-party Mercury connector; depends on A24 |
+| H18 | X app that browses and surfaces interesting posts | Browser skill on a logged-in x.com profile (§4.10), or an X MCP server, writing to ingest like any app | v2 | The X API is paid and rate-limited; no first-party connector in v1 |
 
 ### 1.2 Convo
 | # | Truffle claim | opentruffle equivalent | Rel. | Notes |
@@ -187,7 +194,7 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | A19 | Schedules UI, Create Schedule, scheduled tasks, automations (e.g. dim LEDs 8pm–6am) | `schedules` with `prompt`, plus a Schedules screen | v1 | |
 | A20 | Hybrid inference: hand off to frontier models; optional Claude/ChatGPT integrations | `ask_frontier` tool (Anthropic or OpenAI key, approval per use or per policy); off by default, blocked in air-gap | v1 | |
 | A21 | Meetings online and in person | In person: PWA mic. Online: desktop browser tab or system audio via `getDisplayMedia`. Live transcript, notes and summary. | v1 | A bot that joins calls is v2 |
-| A22 | Named catalogue: Gmail (multi), Google Calendar, Slack (multi-workspace), Notion, GitHub, Spotify, Obsidian, Home Assistant, Telegram, Discord, Calendly, Linear, Granola, Figma, Whoop, Alpha Vantage, Internet Archive, arXiv, Exa, Firecrawl, Viator, Pinterest… | Built in: Google (Gmail, Calendar, Contacts), IMAP/SMTP, CalDAV/CardDAV, Slack, Telegram, Spotify, Notion (remote MCP), GitHub (remote MCP), Home Assistant (MCP), Files/Obsidian, Web search/fetch, Alpha Vantage, arXiv, Internet Archive. Everything else through any MCP server ("Add MCP +") or Browser skills. | v1 | |
+| A22 | Named catalogue: Gmail (multi), Google Calendar, Slack (multi-workspace), Notion, GitHub, Spotify, Obsidian, Home Assistant, Telegram, Discord, Calendly, Linear, Granola, Figma, Whoop, Alpha Vantage, Internet Archive, arXiv, Exa, Firecrawl, Viator, Pinterest… | Built in: Google (Gmail, Calendar, Contacts), IMAP/SMTP, CalDAV/CardDAV, Slack, Telegram, Spotify, Notion (remote MCP), GitHub (remote MCP), Home Assistant (MCP), Files/Obsidian, Web search/fetch, Alpha Vantage, arXiv, Internet Archive, RSS & Atom feeds. Everything else through any MCP server ("Add MCP +") or Browser skills. | v1 | |
 | A23 | iMessage, WhatsApp, Discord | Discord bot (v1). iMessage via a BlueBubbles bridge on a Mac (v1.x). WhatsApp via Baileys, opt-in with a ban-risk warning (v1.x). | mixed | |
 | A24 | Commerce and finance apps (Uber Eats, Erewhon, AMC, eBay, Robinhood, Mercury, Kalshi, Booking) | Browser skills for logged-in sites; official APIs where public (Mercury API token, eBay Browse) | v1 (best effort) | No public APIs for most of these |
 | A25 | Multiple Truffles interacting socially | none | out of scope | |
@@ -900,8 +907,8 @@ Idle means no user message, PWA foreground ping or `/v1` request for 45 minutes.
 - **Live cards (`cards/live.ts`):** poll the `live.tool` until `until` or completion, then emit `card.upserted` updates (for example a delivery ETA or now-playing state).
 - **Card threads:** Ask on a card creates or reuses a `kind='card'` thread whose first context node is the card JSON plus its source context items.
 - **System automations:**
-  - Morning briefing (08:30, configurable)
-  - Meeting prep (T−15 min before calendar events with attendees: briefing card plus "Join to take notes" action)
+  - Morning briefing (08:30, configurable): today's calendar (`list_events`), the last 24 h of the user's feeds (`feeds_recent` of each RSS & Atom feeds connection), pending items and the profile, plus web search for more news
+  - Meeting prep (T−15 min before calendar events with attendees: briefing card plus "Join to take notes" action). The action opens Home at `/?meeting=start&mode=&title=&calendar_event_id=`; Home asks for one click (capture needs a user gesture), then `POST /meetings` with the event's title and id and opens the meeting thread
   - Weekly review
   - Map rebuild (every 6h incremental, nightly full)
   - Backups (03:30)
@@ -958,6 +965,7 @@ Idle means no user message, PWA foreground ping or `/v1` request for 45 minutes.
   - Files/Obsidian (folder watch)
   - Web (SearXNG plus fetch)
   - Alpha Vantage, arXiv, Internet Archive (simple HTTP)
+  - RSS & Atom feeds (RSS 2.0, RSS 1.0, Atom, JSON Feed, HTML autodiscovery; hourly digest cycle; `feeds_recent` for the morning briefing)
 - **App Store:** `https://raw.githubusercontent.com/opentruffle/apps/main/index.json`. It lists manifests with image digests, signed with minisign, verified on fetch. It is disabled in air-gap mode.
 
 ### 4.10 Browser and self-authored tools
