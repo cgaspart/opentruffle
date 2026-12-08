@@ -16,11 +16,22 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "src/python"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node --input-type=module -e \"import { cpSync, rmSync } from 'node:fs'; rmSync('dist/skills', { recursive: true, force: true }); cpSync('../../skills/sites', 'dist/skills/sites', { recursive: true, filter: (p) => !/(^|\\/)\\./.test(p.slice('../../skills/sites'.length)) });\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@opentruffle/kernel": "workspace:*",
+    "@opentruffle/shared": "workspace:*",
+    "hono": "4.13.23",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@opentruffle/agent": "workspace:*",
+    "@opentruffle/db": "workspace:*"
   }
 }
