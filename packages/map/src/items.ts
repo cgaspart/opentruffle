@@ -55,9 +55,37 @@ export interface ConversationKey {
   kind: 'context_thread' | 'calendar_event';
   /** Items with the same key form one map item. */
   key: string;
+  /**
+   * Set when the key is a heuristic (a mail subject) rather than a real thread id. Rows sharing
+   * such a key only join one conversation when the sender already took part in it and the gaps
+   * stay short (see `SubjectGrouping`); otherwise they start a new one.
+   */
+  heuristic?: { from: string | null; participants: readonly string[] };
 }
 
-export type ConversationKeyFn = (row: ContextRow) => ConversationKey;
+/** What the grouping knows about the whole corpus (mail thread roots referenced by replies). */
+export interface ConversationKeyContext {
+  /** Message-IDs (without angle brackets) that some message's References/In-Reply-To point at. */
+  threadRoots: ReadonlySet<string>;
+}
+
+export type ConversationKeyFn = (row: ContextRow, ctx?: ConversationKeyContext) => ConversationKey;
+
+/** Limits for heuristic (subject) conversations. */
+export interface SubjectGrouping {
+  /** A message more than this long after the conversation's latest one starts a new one. */
+  maxGapMs: number;
+  /** A conversation spans at most this long. */
+  maxSpanMs: number;
+  /** Messages per conversation at most. */
+  maxMembers: number;
+}
+
+export const DEFAULT_SUBJECT_GROUPING: SubjectGrouping = {
+  maxGapMs: 30 * 86_400_000,
+  maxSpanMs: 90 * 86_400_000,
+  maxMembers: 50,
+};
 
 const CALENDAR_APP = /calendar|caldav|ical|gcal/i;
 const CALENDAR_URI = /^webcal:|\.ics(?:[?#]|$)|calendar\.google\.com\/calendar\/(?:event|r\/eventedit)/i;
@@ -65,6 +93,10 @@ const MAIL_APP = /mail|imap|smtp|outlook|exchange/i;
 const THREAD_PARAM = /[?&#](?:thread_ts|thread_id|threadid|thread|conversation_id|conversationid)=([^&#]+)/i;
 const THREAD_PATH = /\/(?:threads?|conversations?)\/([^/?#]+)/i;
 const HEADER_LINE = /^(?:from|to|cc|bcc|date|sent|reply-to|subject)\s*:/i;
+const EMAIL = /[^\s<>()"',;:@]+@[^\s<>()"',;:@]+\.[^\s<>()"',;:@]+/g;
+const MSG_ID = /<([^<>\s]+)>/g;
+/** Subjects that say nothing about the conversation: never grouped by. */
+const PLACEHOLDER_SUBJECTS = new Set(['', '(no subject)', 'no subject', '(none)', 'none', '(empty)', 'untitled', '-']);
 
 /** Mail subject without reply/forward prefixes, normalised for grouping. */
 export function normalizeSubject(s: string): string {
@@ -78,16 +110,59 @@ export function normalizeSubject(s: string): string {
 }
 
 export function subjectOf(content: string): string | null {
-  const m = /^subject\s*:\s*(.+)$/im.exec(content);
+  const m = /^subject[ \t]*:[ \t]*(.*)$/im.exec(headBlock(content));
   return m?.[1]?.trim() || null;
+}
+
+/** The header block of a message (everything before the first blank line). */
+function headBlock(content: string): string {
+  const i = content.search(/\n\s*\n/);
+  return i < 0 ? content : content.slice(0, i);
+}
+
+/** Value of a header line in the message's header block. */
+export function headerOf(content: string, name: string): string | null {
+  const m = new RegExp(`^${name}[ \\t]*:[ \\t]*(.*)$`, 'im').exec(headBlock(content));
+  return m?.[1]?.trim() || null;
+}
+
+const addresses = (v: string | null): string[] => (v ? (v.match(EMAIL) ?? []).map((a) => a.toLowerCase()) : []);
+const messageIds = (v: string | null): string[] => (v ? [...v.matchAll(MSG_ID)].map((m) => m[1]!) : []);
+
+/** Sender and all participants (From, To, Cc, Reply-To) of a mail message. */
+export function mailParticipants(content: string): { from: string | null; participants: string[] } {
+  const from = addresses(headerOf(content, 'from'))[0] ?? null;
+  const all = new Set<string>(from ? [from] : []);
+  for (const h of ['to', 'cc', 'reply-to']) for (const a of addresses(headerOf(content, h))) all.add(a);
+  return { from, participants: [...all].sort() };
+}
+
+/** The thread root a reply points at: the first References id, else its In-Reply-To. */
+export function threadRootOf(content: string): string | null {
+  return messageIds(headerOf(content, 'references'))[0] ?? messageIds(headerOf(content, 'in-reply-to'))[0] ?? null;
+}
+
+/** A message's own Message-ID (IMAP external ids `msgid:<...>`, `mid:` URIs, or the header). */
+export function ownMessageId(row: ContextRow): string | null {
+  const ext = row.external_id?.startsWith('msgid:') ? messageIds(row.external_id.slice(6))[0] : undefined;
+  if (ext) return ext;
+  for (const u of row.uris) {
+    if (/^mid:/i.test(u)) {
+      const id = decodeSafe(u.slice(4)).replace(/^<|>$/g, '');
+      if (id) return id;
+    }
+  }
+  return messageIds(headerOf(row.content, 'message-id'))[0] ?? null;
 }
 
 /**
  * Default conversation grouping: calendar apps and calendar URIs are events; thread URIs
- * (`thread_ts=`, `/threads/<id>`) group chat and forum messages; mail groups by normalised
- * subject; anything else is its own conversation.
+ * (`thread_ts=`, `/threads/<id>`) group chat and forum messages. Mail groups by a real thread id
+ * when there is one (a Thread-Id header, or the root Message-ID from References/In-Reply-To),
+ * otherwise heuristically by normalised subject (split by sender and time, see
+ * `SubjectGrouping`); placeholder subjects and anything else are their own conversation.
  */
-export const defaultConversationKey: ConversationKeyFn = (row) => {
+export const defaultConversationKey: ConversationKeyFn = (row, kctx) => {
   const scope = `${row.app_id}|${row.connection_id ?? ''}`;
   if (CALENDAR_APP.test(row.app_id) || row.uris.some((u) => CALENDAR_URI.test(u))) {
     return { kind: 'calendar_event', key: `${scope}|e:${row.external_id ?? row.id}` };
@@ -97,8 +172,17 @@ export const defaultConversationKey: ConversationKeyFn = (row) => {
     if (m?.[1]) return { kind: 'context_thread', key: `${scope}|t:${decodeSafe(m[1])}` };
   }
   if (MAIL_APP.test(row.app_id)) {
+    const threadId = headerOf(row.content, 'thread-id') ?? headerOf(row.content, 'x-gm-thrid');
+    if (threadId) return { kind: 'context_thread', key: `${scope}|t:${threadId}` };
+    const root = threadRootOf(row.content);
+    if (root) return { kind: 'context_thread', key: `${scope}|m:${root}` };
+    const own = ownMessageId(row);
+    if (own && kctx?.threadRoots.has(own)) return { kind: 'context_thread', key: `${scope}|m:${own}` };
     const subj = subjectOf(row.content);
-    if (subj) return { kind: 'context_thread', key: `${scope}|s:${normalizeSubject(subj)}` };
+    const norm = subj ? normalizeSubject(subj) : '';
+    if (!PLACEHOLDER_SUBJECTS.has(norm)) {
+      return { kind: 'context_thread', key: `${scope}|s:${norm}`, heuristic: mailParticipants(row.content) };
+    }
   }
   return { kind: 'context_thread', key: `${scope}|i:${row.external_id ?? row.id}` };
 };
@@ -174,6 +258,15 @@ function signature(parts: readonly unknown[]): string {
 export interface CollectOptions {
   conversationKey?: ConversationKeyFn;
   maxChunksPerItem?: number;
+  subjectGrouping?: SubjectGrouping;
+}
+
+interface Segment {
+  key: string;
+  start: number;
+  last: number;
+  count: number;
+  participants: Set<string>;
 }
 
 /** Collect every map item from the source tables, ordered by id. */
@@ -261,12 +354,49 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
     `SELECT id, app_id, connection_id, external_id, substr(content, 1, 2000) AS content, uris, occurred_at, ingested_at
      FROM context_items WHERE triage <> 'noise' ORDER BY COALESCE(occurred_at, ingested_at), id`,
   );
+  const rows: ContextRow[] = [];
+  const threadRoots = new Set<string>();
   for (const r of ctxRows.iterate()) {
     const row: ContextRow = { ...r, uris: parseJsonArray(r.uris) };
-    const k = convKey(row);
-    const g = groups.get(`${k.kind}|${k.key}`);
+    rows.push(row);
+    const root = threadRootOf(row.content);
+    if (root) threadRoots.add(root);
+  }
+  const sg = o.subjectGrouping ?? DEFAULT_SUBJECT_GROUPING;
+  const segments = new Map<string, Segment[]>();
+  const add = (kind: ConversationKey['kind'], key: string, row: ContextRow) => {
+    const g = groups.get(`${kind}|${key}`);
     if (g) g.rows.push(row);
-    else groups.set(`${k.kind}|${k.key}`, { kind: k.kind, rows: [row] });
+    else groups.set(`${kind}|${key}`, { kind, rows: [row] });
+  };
+  for (const row of rows) {
+    const k = convKey(row, { threadRoots });
+    if (!k.heuristic) {
+      add(k.kind, k.key, row);
+      continue;
+    }
+    // Heuristic key: join the latest open conversation the sender takes part in, else start one.
+    const t = row.occurred_at ?? row.ingested_at;
+    const { from, participants } = k.heuristic;
+    const list = segments.get(`${k.kind}|${k.key}`) ?? [];
+    let seg: Segment | undefined;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const s = list[i]!;
+      if (t - s.last > sg.maxGapMs || t - s.start > sg.maxSpanMs || s.count >= sg.maxMembers) continue;
+      if (from ? s.participants.has(from) : s.participants.size === 0) {
+        seg = s;
+        break;
+      }
+    }
+    if (!seg) {
+      seg = { key: `${k.key}|@${row.id}`, start: t, last: t, count: 0, participants: new Set() };
+      list.push(seg);
+      segments.set(`${k.kind}|${k.key}`, list);
+    }
+    seg.last = Math.max(seg.last, t);
+    seg.count++;
+    for (const p of participants) seg.participants.add(p);
+    add(k.kind, seg.key, row);
   }
   for (const [gk, g] of groups) {
     const first = g.rows[0]!;

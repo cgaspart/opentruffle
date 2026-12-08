@@ -32,6 +32,12 @@ export const ProjectCreateArgs = BUILTIN_TOOL_ARGS.project_create.extend({
     .max(500)
     .optional()
     .describe('Map item ids to file (from a previous project_create proposal); omit to propose candidates.'),
+  entity_id: z
+    .string()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe('Project entity id reserved by the proposal (pass it back unchanged with item_ids).'),
 });
 
 function parse<S extends z.ZodType>(
@@ -115,9 +121,9 @@ export function mapTools(d: MapToolDeps): Tool[] {
   const projectCreate: Tool = {
     name: 'project_create',
     description:
-      'Start a project from one sentence: creates (or reuses) the project entity and gathers the related Map items. ' +
+      'Start a project from one sentence: gathers the related Map items for a new (or existing) project entity. ' +
       'Without item_ids it proposes the candidates and puts a confirmation card on Home; call again with ' +
-      'item_ids (after the user agrees) to file exactly those items into the project.',
+      'item_ids (and the proposed entity_id) after the user agrees to create the project and file exactly those items.',
     inputSchema: schema(ProjectCreateArgs),
     annotations: { readOnlyHint: false, destructiveHint: false },
     async execute(args, ctx) {
@@ -132,6 +138,8 @@ export function mapTools(d: MapToolDeps): Tool[] {
           name: p.data.name,
           query: p.data.query,
           ...(p.data.item_ids ? { item_ids: p.data.item_ids } : {}),
+          ...(p.data.entity_id ? { entity_id: p.data.entity_id } : {}),
+          ...(ctx.cardId ? { card_id: ctx.cardId } : {}),
         });
         const data = {
           entity_id: r.entity_id,
@@ -139,7 +147,10 @@ export function mapTools(d: MapToolDeps): Tool[] {
           card_id: r.card_id,
           filed: r.filed,
         };
-        const head = `${r.created ? 'Created' : 'Using'} project "${p.data.name.trim()}" [entity:${r.entity_id}].`;
+        const name = p.data.name.trim();
+        const head = r.pending
+          ? `Proposed project "${name}" [entity:${r.entity_id}]; it is created once the items are filed.`
+          : `${r.created ? 'Created' : 'Using'} project "${name}" [entity:${r.entity_id}].`;
         if (p.data.item_ids) {
           return { content: `${head} Filed ${r.filed} of ${p.data.item_ids.length} items into it.`, data };
         }
@@ -148,7 +159,7 @@ export function mapTools(d: MapToolDeps): Tool[] {
         }
         const list = r.candidates.slice(0, 20).map((c) => `- ${describeItem(c)}`);
         const tail = r.card_id
-          ? 'A confirmation card is on Home. If the user agrees here, call project_create again with these item_ids.'
+          ? `A confirmation card is on Home. If the user agrees here, call project_create again with these item_ids${r.pending ? ` and entity_id "${r.entity_id}"` : ''}.`
           : `Filed ${r.filed} items.`;
         return { content: [head, `Candidates (${r.candidates.length}):`, ...list, tail].join('\n'), data };
       } catch (err) {

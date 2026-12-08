@@ -10,6 +10,8 @@ import { type ComputeInput, type ComputeOutput, computeMap, WORKER_MARKER } from
 
 if (!isMainThread && parentPort && (workerData as { marker?: string } | null)?.marker === WORKER_MARKER) {
   const port = parentPort;
+  // The module (and computeMap's dependencies) loaded: from here on, failures are computation failures.
+  port.postMessage({ ready: true });
   port.once('message', (input: ComputeInput) => {
     try {
       const out: ComputeOutput = computeMap(input);

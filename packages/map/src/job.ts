@@ -15,13 +15,14 @@ import { z } from 'zod';
 import { type ClusterNode, leafPaths } from './cluster.js';
 import { type MapContext, type MapTuning, truncate } from './context.js';
 import { type CollectOptions, collectItems, type ItemSource, resolveVectors } from './items.js';
-import type { Labeller } from './label.js';
+import { breakerLabeller, type Labeller } from './label.js';
 import {
   type ComputeOutput,
   inlineRunner,
   type LayoutMode,
   type ProjectionParams,
   type ProjectionRunner,
+  ProjectionStartError,
 } from './project.js';
 import type { BuiltCluster, BuiltItem, Repo } from './repo.js';
 import { assignStableIds, KEEP_ID_COSINE } from './stable-ids.js';
@@ -64,10 +65,16 @@ export interface RebuilderDeps {
   clusterSeed?: number;
 }
 
+/**
+ * Above this many items a projection is never computed on the server's main thread: a worker that
+ * cannot start makes the rebuild fail (and the job retry) instead of blocking HTTP and SSE.
+ */
+export const INLINE_FALLBACK_MAX_ITEMS = 2000;
+
 const abortError = () => Object.assign(new Error('map rebuild aborted'), { name: 'AbortError' });
 
 export function createRebuilder(d: RebuilderDeps): Rebuilder {
-  const { ctx, repo, labeller, tuning } = d;
+  const { ctx, repo, tuning } = d;
   const log = ctx.log;
   // Rebuilds never overlap: each one starts after the previous settles.
   let chain: Promise<unknown> = Promise.resolve();
@@ -77,14 +84,23 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
       return await d.runner.run(input, signal);
     } catch (err) {
       if (signal?.aborted || (err as Error)?.name === 'AbortError') throw err;
-      if (d.runner === inlineRunner) throw err;
-      log.warn('map: projection worker failed; computing in-process', { err: String(err) });
+      // Only a worker that never started is retried in-process, and only for small maps: a
+      // computation that failed (or ran out of memory) in the worker would fail the same way here,
+      // and a large one would block the server's event loop for minutes.
+      if (d.runner === inlineRunner || !(err instanceof ProjectionStartError) || input.n > INLINE_FALLBACK_MAX_ITEMS) {
+        throw err;
+      }
+      log.warn('map: projection worker could not start; computing in-process', { err: String(err), n: input.n });
       return inlineRunner.run(input, signal);
     }
   }
 
   async function run(o: RebuildOptions): Promise<RebuildResult> {
     const started = ctx.clock.now();
+    const labeller = breakerLabeller(d.labeller, log, {
+      maxFailures: tuning.labelMaxFailures,
+      timeoutMs: tuning.labelTimeoutMs,
+    });
     const check = () => {
       if (o.signal?.aborted) throw abortError();
       o.heartbeat?.();

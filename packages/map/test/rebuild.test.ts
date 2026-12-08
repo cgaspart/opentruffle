@@ -1,6 +1,13 @@
-import { JOB_TYPES } from '@opentruffle/shared';
+import { type ChatResult, JOB_TYPES } from '@opentruffle/shared';
 import { describe, expect, it, vi } from 'vitest';
-import { CLUSTER_LABEL_SYSTEM } from '../src/index.js';
+import {
+  CLUSTER_LABEL_SYSTEM,
+  createLabeller,
+  INLINE_FALLBACK_MAX_ITEMS,
+  inlineRunner,
+  type ProjectionRunner,
+  ProjectionStartError,
+} from '../src/index.js';
 import { DAY, harness, seedTopics } from './helpers.js';
 
 // Projection and clustering are CPU-bound; leave headroom when the whole workspace runs at once.
@@ -203,6 +210,9 @@ describe('map rebuild', () => {
       new RegExp(['wedding', 'venue', 'florist', 'bride', 'catering', 'invitations', 'bouquet', 'ceremony'].join('|')),
     );
     expect(h.logs.some((l) => l.msg.includes('cluster label generation failed'))).toBe(true);
+    // Circuit breaker: after 3 consecutive failures the rebuild stops asking the model.
+    expect(labelCalls(h)).toHaveLength(3);
+    expect(h.logs.some((l) => l.msg.includes('labelling paused'))).toBe(true);
 
     h.chat.fail = false;
     h.chat.reply = () => ({ label: '"Big Day Plans."' });
@@ -210,6 +220,70 @@ describe('map rebuild', () => {
     const relabelled = h.map.repo.clusters('all');
     expect(relabelled.every((c) => c.label_source === 'llm')).toBe(true);
     expect(relabelled.find((c) => c.id === wedding.id)?.label).toBe('Big Day Plans');
+  });
+
+  it('times out a hung label call and falls back to a keyword label', async () => {
+    const h = harness();
+    const hung = {
+      ...h.chat,
+      complete: (_req: unknown, o?: { signal?: AbortSignal }) =>
+        new Promise<ChatResult>((_res, rej) => o?.signal?.addEventListener('abort', () => rej(o.signal!.reason))),
+    };
+    const labeller = createLabeller(hung, h.map.ctx.log);
+    const r = await labeller.label({ titles: ['Wedding venue', 'Wedding florist'], parentLabel: null }, undefined, {
+      timeoutMs: 20,
+    });
+    expect(r).toMatchObject({ source: 'fallback', failed: true });
+    expect(r.label.toLowerCase()).toContain('wedding');
+    expect(h.logs.some((l) => l.msg.includes('cluster label generation failed'))).toBe(true);
+    // The job's own abort is not swallowed.
+    const ac = new AbortController();
+    const p = labeller.label({ titles: ['x title'], parentLabel: null }, ac.signal, { timeoutMs: 10_000 });
+    ac.abort();
+    await expect(p).rejects.toBeTruthy();
+  });
+
+  it('computes in-process only when the worker cannot start and the map is small', async () => {
+    const calls: number[] = [];
+    const failing = (err: () => Error): ProjectionRunner => ({
+      async run(input) {
+        calls.push(input.n);
+        throw err();
+      },
+    });
+    // The worker could not start: a small map is computed in-process.
+    const h = harness({ runner: failing(() => new ProjectionStartError('no worker')) });
+    seedTopics(h, { topics: ['wedding', 'lisbon'], perTopic: 6 });
+    const inlineSpy = vi.spyOn(inlineRunner, 'run');
+    await h.map.rebuildNow({ full: true });
+    expect(h.map.repo.currentEpoch()).toBe(1);
+    expect(inlineSpy).toHaveBeenCalledTimes(1);
+    expect(h.logs.some((l) => l.msg.includes('could not start'))).toBe(true);
+
+    // A computation that failed inside the worker (or ran out of memory) is never repeated in-process.
+    for (const err of [
+      () => new Error('map projection failed: boom'),
+      () => Object.assign(new Error('out of memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }),
+    ]) {
+      const h2 = harness({ runner: failing(err) });
+      seedTopics(h2, { topics: ['wedding', 'lisbon'], perTopic: 6 });
+      inlineSpy.mockClear();
+      await expect(h2.map.rebuildNow({ full: true })).rejects.toThrow(err().message);
+      expect(inlineSpy).not.toHaveBeenCalled();
+      expect(h2.map.repo.currentEpoch()).toBe(0);
+    }
+
+    // A large map is never computed on the main thread, even when the worker cannot start.
+    const big = harness({ runner: failing(() => new ProjectionStartError('no worker')) });
+    seedTopics(big, {
+      topics: ['wedding', 'lisbon', 'garden', 'finance'],
+      perTopic: INLINE_FALLBACK_MAX_ITEMS / 4 + 1,
+    });
+    inlineSpy.mockClear();
+    await expect(big.map.rebuildNow({ full: true })).rejects.toBeInstanceOf(ProjectionStartError);
+    expect(inlineSpy).not.toHaveBeenCalled();
+    expect(calls.at(-1)).toBeGreaterThan(INLINE_FALLBACK_MAX_ITEMS);
+    inlineSpy.mockRestore();
   });
 
   it('reuses stored embeddings while an item is unchanged and skips items with nothing to embed', async () => {

@@ -316,48 +316,92 @@ export const WORKER_URL = new URL(
 export const WORKER_MARKER = 'opentruffle-map-projection';
 
 /**
- * A fresh worker thread per computation (rebuilds are hours apart, so there is nothing to keep
- * warm). Aborting terminates the worker. Typed arrays are transferred, not copied.
+ * The projection worker could not start (construction failed, or it failed or exited before its
+ * module loaded and it reported ready). Distinct from a computation that failed inside a running
+ * worker, which is never worth repeating elsewhere.
  */
-export function workerRunner(o: { resourceLimits?: { maxOldGenerationSizeMb?: number } } = {}): ProjectionRunner {
+export class ProjectionStartError extends Error {
+  override name = 'ProjectionStartError';
+}
+
+type WorkerMessage = { ready: true } | { ok: true; out: ComputeOutput } | { ok: false; error: string };
+
+/**
+ * A fresh worker thread per computation (rebuilds are hours apart, so there is nothing to keep
+ * warm). Aborting terminates the worker. Typed arrays are transferred, not copied. The worker
+ * posts `{ready}` once its module has loaded; a failure before that is a `ProjectionStartError`.
+ */
+export function workerRunner(
+  o: {
+    resourceLimits?: { maxOldGenerationSizeMb?: number };
+    /** Worker entry (defaults to `WORKER_URL`). */
+    url?: URL;
+  } = {},
+): ProjectionRunner {
   return {
     run(input, signal) {
       return new Promise<ComputeOutput>((resolve, reject) => {
         if (signal?.aborted) return reject(abortError());
-        const worker = new Worker(WORKER_URL, {
-          workerData: { marker: WORKER_MARKER },
-          ...(o.resourceLimits ? { resourceLimits: o.resourceLimits } : {}),
-        });
+        let worker: Worker;
+        try {
+          worker = new Worker(o.url ?? WORKER_URL, {
+            workerData: { marker: WORKER_MARKER },
+            ...(o.resourceLimits ? { resourceLimits: o.resourceLimits } : {}),
+          });
+        } catch (err) {
+          return reject(
+            new ProjectionStartError(`map projection worker could not start: ${errText(err)}`, { cause: err }),
+          );
+        }
+        let ready = false;
         let settled = false;
         const finish = (fn: () => void) => {
           if (settled) return;
           settled = true;
           signal?.removeEventListener('abort', onAbort);
+          worker.off('message', onMessage);
           fn();
           void worker.terminate();
         };
+        const fail = (err: Error) =>
+          finish(() =>
+            reject(
+              ready || (err as { code?: string }).code === 'ERR_WORKER_OUT_OF_MEMORY'
+                ? err
+                : new ProjectionStartError(`map projection worker could not start: ${err.message}`, { cause: err }),
+            ),
+          );
         const onAbort = () => finish(() => reject(abortError()));
         signal?.addEventListener('abort', onAbort, { once: true });
-        worker.once('message', (msg: { ok: true; out: ComputeOutput } | { ok: false; error: string }) =>
-          finish(() => (msg.ok ? resolve(msg.out) : reject(new Error(`map projection failed: ${msg.error}`)))),
-        );
-        worker.once('error', (err) => finish(() => reject(err)));
-        worker.once('exit', (code) =>
-          finish(() => reject(new Error(`map projection worker exited with code ${code}`))),
-        );
-        const transfer: ArrayBuffer[] = [];
-        // Copy so the caller's buffers stay usable after the transfer.
-        const msg: ComputeInput = {
-          ...input,
-          data: input.data.slice(),
-          prev: input.prev ? input.prev.slice() : null,
-          views: input.views.map((v) => ({ ...v, rows: v.rows.slice() })),
+        const onMessage = (msg: WorkerMessage) => {
+          if ('ready' in msg) {
+            ready = true;
+            return;
+          }
+          finish(() => (msg.ok ? resolve(msg.out) : reject(new Error(`map projection failed: ${msg.error}`))));
         };
-        transfer.push(msg.data.buffer as ArrayBuffer);
-        if (msg.prev) transfer.push(msg.prev.buffer as ArrayBuffer);
-        for (const v of msg.views) transfer.push(v.rows.buffer as ArrayBuffer);
-        worker.postMessage(msg, transfer);
+        worker.on('message', onMessage);
+        worker.once('error', (err) => fail(err));
+        worker.once('exit', (code) => fail(new Error(`map projection worker exited with code ${code}`)));
+        try {
+          const transfer: ArrayBuffer[] = [];
+          // Copy so the caller's buffers stay usable after the transfer.
+          const msg: ComputeInput = {
+            ...input,
+            data: input.data.slice(),
+            prev: input.prev ? input.prev.slice() : null,
+            views: input.views.map((v) => ({ ...v, rows: v.rows.slice() })),
+          };
+          transfer.push(msg.data.buffer as ArrayBuffer);
+          if (msg.prev) transfer.push(msg.prev.buffer as ArrayBuffer);
+          for (const v of msg.views) transfer.push(v.rows.buffer as ArrayBuffer);
+          worker.postMessage(msg, transfer);
+        } catch (err) {
+          finish(() => reject(err));
+        }
       });
     },
   };
 }
+
+const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));

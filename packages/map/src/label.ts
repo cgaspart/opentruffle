@@ -84,19 +84,32 @@ export interface LabelRequest {
 export interface LabelResult {
   label: string;
   source: 'llm' | 'fallback';
+  /** The model call itself failed (error or timeout), as opposed to an empty or unusable answer. */
+  failed?: boolean;
+}
+
+export interface LabelOptions {
+  /** Per-call timeout; a call that runs longer falls back to the keyword label. */
+  timeoutMs?: number;
 }
 
 export interface Labeller {
-  label(req: LabelRequest, signal?: AbortSignal): Promise<LabelResult>;
+  label(req: LabelRequest, signal?: AbortSignal, o?: LabelOptions): Promise<LabelResult>;
 }
+
+/** Default per-call label timeout: a label is 32 tokens with reasoning off. */
+export const LABEL_TIMEOUT_MS = 30_000;
 
 /** Labels through the core model on slot 3 (json_schema output, reasoning off). */
 export function createLabeller(chat: ChatEngine, log: Logger, system: string = CLUSTER_LABEL_SYSTEM): Labeller {
   return {
-    async label(req, signal) {
+    async label(req, signal, o = {}) {
       const titles = [...new Set(req.titles.map((t) => t.trim()).filter(Boolean))];
       const fallback = (): LabelResult => ({ label: fallbackLabel(titles, req.parentLabel), source: 'fallback' });
       if (titles.length === 0) return fallback();
+      if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+      const timeout = AbortSignal.timeout(o.timeoutMs ?? LABEL_TIMEOUT_MS);
+      const callSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
       const user = [
         req.parentLabel ? `Parent cluster: ${req.parentLabel}` : 'Top-level cluster.',
         '',
@@ -118,16 +131,56 @@ export function createLabeller(chat: ChatEngine, log: Logger, system: string = C
             temperature: 0.2,
             max_tokens: 32,
           },
-          { slot: 3, ...(signal ? { signal } : {}) },
+          { slot: 3, signal: callSignal },
         );
         const label = sanitizeLabel(parseLabel(res.json, res.text));
         if (!label) return fallback();
         return { label, source: 'llm' };
       } catch (err) {
         if (signal?.aborted) throw err;
-        log.warn('map: cluster label generation failed; using a keyword label', { err: errorMessage(err) });
-        return fallback();
+        log.warn('map: cluster label generation failed; using a keyword label', {
+          err: timeout.aborted ? 'timed out' : errorMessage(err),
+        });
+        return { ...fallback(), failed: true };
       }
+    },
+  };
+}
+
+/**
+ * Circuit breaker for one rebuild: after `maxFailures` consecutive failed model calls (engine
+ * down, hung or busy), the remaining clusters get keyword labels straight away. They keep the
+ * `fallback` source, so the next rebuild retries them with the model.
+ */
+export function breakerLabeller(
+  inner: Labeller,
+  log: Logger,
+  o: { maxFailures: number; timeoutMs: number },
+): Labeller & { readonly tripped: boolean } {
+  let consecutive = 0;
+  let tripped = false;
+  return {
+    get tripped() {
+      return tripped;
+    },
+    async label(req, signal) {
+      if (tripped) {
+        const titles = [...new Set(req.titles.map((t) => t.trim()).filter(Boolean))];
+        return { label: fallbackLabel(titles, req.parentLabel), source: 'fallback' };
+      }
+      const res = await inner.label(req, signal, { timeoutMs: o.timeoutMs });
+      if (res.failed) {
+        consecutive++;
+        if (consecutive >= o.maxFailures) {
+          tripped = true;
+          log.warn('map: cluster labelling paused for this rebuild after repeated model failures', {
+            failures: consecutive,
+          });
+        }
+      } else {
+        consecutive = 0;
+      }
+      return res;
     },
   };
 }

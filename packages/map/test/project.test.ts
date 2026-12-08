@@ -7,6 +7,7 @@ import {
   MAP_DIM,
   NeighborIndex,
   normalizeInPlace,
+  ProjectionStartError,
   workerRunner,
 } from '../src/index.js';
 import { rng } from './helpers.js';
@@ -165,5 +166,34 @@ describe('projection runners', () => {
     const p = workerRunner().run(input, ac.signal);
     ac.abort();
     await expect(p).rejects.toThrow(/aborted/);
+  }, 30_000);
+
+  it('reports a worker that cannot start as ProjectionStartError, a failed computation as a plain error', async () => {
+    const input: ComputeInput = {
+      data: blobs(2, 4),
+      n: 8,
+      dim: MAP_DIM,
+      prev: null,
+      mode: 'full',
+      views: [{ name: 'all', rows: Int32Array.from({ length: 8 }, (_, i) => i), cluster: {} }],
+    };
+    const missing = workerRunner({ url: new URL('./does-not-exist.worker.ts', import.meta.url) }).run(input);
+    await expect(missing).rejects.toBeInstanceOf(ProjectionStartError);
+
+    // The worker started, then its computation failed or it crashed: not a start failure.
+    for (const [file, msg] of [
+      ['./fixtures/failing.worker.mjs', /^map projection failed: boom/],
+      ['./fixtures/crashing.worker.mjs', /crashed/],
+    ] as const) {
+      const err = await workerRunner({ url: new URL(file, import.meta.url) })
+        .run(input)
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(ProjectionStartError);
+      expect((err as Error).message).toMatch(msg);
+    }
   }, 30_000);
 });

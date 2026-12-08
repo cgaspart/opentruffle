@@ -51,6 +51,10 @@ export interface MapTuning {
   labelTitles: number;
   /** Max chunk vectors averaged per item (most recent first). */
   maxChunksPerItem: number;
+  /** Per-call timeout of a cluster label request. */
+  labelTimeoutMs: number;
+  /** Consecutive failed label calls after which a rebuild stops asking the model. */
+  labelMaxFailures: number;
 }
 
 export const DEFAULT_TUNING: MapTuning = {
@@ -63,6 +67,8 @@ export const DEFAULT_TUNING: MapTuning = {
   projectCandidates: 40,
   labelTitles: 12,
   maxChunksPerItem: 64,
+  labelTimeoutMs: 30_000,
+  labelMaxFailures: 3,
 };
 
 export const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));

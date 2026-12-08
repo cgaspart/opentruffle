@@ -176,16 +176,29 @@ export function fakeAgent(): FakeAgent {
   return a;
 }
 
-export function fakeCards(): CardStore & { drafts: CardDraft[] } {
+export function fakeCards(): CardStore & { drafts: CardDraft[]; removed: string[] } {
   const drafts: CardDraft[] = [];
+  const removed: string[] = [];
+  const live = new Map<string, Card>();
   return {
     drafts,
+    removed,
     upsert(c) {
       drafts.push(c);
-      return { id: `card-${drafts.length}`, ...c } as unknown as Card;
+      const prev = c.dedupe_key ? [...live.values()].find((x) => x.dedupe_key === c.dedupe_key) : undefined;
+      const card = {
+        ...c,
+        id: prev?.id ?? `card-${drafts.length}`,
+        dedupe_key: c.dedupe_key ?? null,
+      } as unknown as Card;
+      live.set(card.id, card);
+      return card;
     },
-    remove() {},
-    active: () => [],
+    remove(id) {
+      removed.push(id);
+      live.delete(id);
+    },
+    active: () => [...live.values()],
   };
 }
 

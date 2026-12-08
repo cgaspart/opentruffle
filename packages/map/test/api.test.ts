@@ -188,7 +188,9 @@ describe('map http', () => {
     expect(pr.filed).toBe(0);
     expect(pr.card_id).toBe('card-1');
     expect(pr.candidate_item_ids.every((id) => id.startsWith('mem:m-wedding-'))).toBe(true);
-    expect(h.cards!.drafts[0]).toMatchObject({ kind: 'action', dedupe_key: `project:${pr.entity_id}` });
+    expect(h.cards!.drafts[0]).toMatchObject({ kind: 'action', dedupe_key: 'project:wedding' });
+    // Only proposed: the entity is created on confirmation.
+    expect(h.db.prepare('SELECT 1 FROM entities WHERE id = ?').get(pr.entity_id)).toBeUndefined();
     expect((await app.request('/map/projects', json({ name: ' ', query: 'x' }))).status).toBe(400);
   });
 
@@ -239,7 +241,26 @@ describe('map tools', () => {
     expect(data.card_id).toBe('card-1');
     expect(data.candidate_item_ids).toContain(`att:${'a'.repeat(64)}`);
     expect(data.candidate_item_ids.every((id) => /^(mem:m-wedding-|att:)/.test(id))).toBe(true);
-    expect(proposal.content).toContain('Created project "Wedding"');
+    expect(proposal.content).toContain('Proposed project "Wedding"');
+    // Proposing writes nothing: no entity, no alias, no index entry, no memory event, no rebuild.
+    expect(h.db.prepare('SELECT 1 FROM entities WHERE id = ?').get(data.entity_id)).toBeUndefined();
+    expect(h.db.prepare("SELECT 1 FROM entities WHERE kind = 'project'").get()).toBeUndefined();
+    expect(h.retriever.indexed.some((x) => x.type === 'entity')).toBe(false);
+    expect(h.events.some((e) => e.type === 'memory.changed')).toBe(false);
+    expect(h.jobs.list({ type: 'map.rebuild' })).toHaveLength(0);
+    const card = h.cards!.drafts[0]! as { actions: Array<{ type: string; tool?: string; args?: unknown }> };
+    const action = card.actions.find((a) => a.type === 'tool')!;
+    expect(action).toMatchObject({
+      tool: 'project_create',
+      args: { name: 'Wedding', item_ids: data.candidate_item_ids, entity_id: data.entity_id },
+    });
+    expect(h.cards!.active().map((c) => c.id)).toEqual(['card-1']);
+
+    // The card action (confirmation) creates the project and files exactly those items.
+    const filed = await t.execute(action.args, toolCtx({ trigger: 'card', cardId: 'card-1' }));
+    expect((filed.data as { filed: number }).filed).toBe(data.candidate_item_ids.length);
+    expect(filed.content).toContain('Created project "Wedding"');
+    expect((filed.data as { entity_id: string }).entity_id).toBe(data.entity_id);
     const entity = h.db.prepare('SELECT kind, name FROM entities WHERE id = ?').get(data.entity_id);
     expect(entity).toEqual({ kind: 'project', name: 'Wedding' });
     expect(h.retriever.indexed).toContainEqual({
@@ -247,17 +268,9 @@ describe('map tools', () => {
       id: data.entity_id,
       text: 'Wedding\nProject: wedding bouquet florist venue',
     });
-    const card = h.cards!.drafts[0]! as { actions: Array<{ type: string; tool?: string; args?: unknown }> };
-    const action = card.actions.find((a) => a.type === 'tool')!;
-    expect(action).toMatchObject({
-      tool: 'project_create',
-      args: { name: 'Wedding', item_ids: data.candidate_item_ids },
-    });
-
-    // The card action (confirmation) files exactly those items.
-    const filed = await t.execute(action.args, toolCtx({ trigger: 'card', cardId: 'card-1' }));
-    expect((filed.data as { filed: number }).filed).toBe(data.candidate_item_ids.length);
-    expect(filed.content).toContain('Using project "Wedding"');
+    // Filing dismisses the confirmation card.
+    expect(h.cards!.removed).toContain('card-1');
+    expect(h.cards!.active().some((c) => c.dedupe_key === 'project:wedding')).toBe(false);
     const links = h.db
       .prepare(
         "SELECT target_type, target_id FROM entity_links WHERE entity_id = ? AND rel = 'project_item' ORDER BY target_type, target_id",
@@ -282,7 +295,49 @@ describe('map tools', () => {
     const again = await t.execute({ name: 'wedding', query: 'wedding bouquet florist venue' }, toolCtx());
     const d2 = again.data as { entity_id: string; candidate_item_ids: string[] };
     expect(d2.entity_id).toBe(data.entity_id);
+    expect(again.content).toContain('Using project "wedding"');
     for (const id of data.candidate_item_ids) expect(d2.candidate_item_ids).not.toContain(id);
+  });
+
+  it('filing from chat (no card id) also removes the pending confirmation card', async () => {
+    const h = harness();
+    seedTopics(h, { topics: ['wedding', 'lisbon', 'garden', 'finance'], perTopic: 6 });
+    await h.map.rebuildNow({ full: true });
+    const t = h.map.toolProvider.tools({ threadKind: 'main' }).find((x) => x.name === 'project_create')!;
+    const proposal = await t.execute({ name: 'Trip', query: 'lisbon offsite flights hotel' }, toolCtx());
+    const data = proposal.data as { entity_id: string; candidate_item_ids: string[]; card_id: string };
+    expect(h.cards!.active().map((c) => c.id)).toEqual([data.card_id]);
+    const filed = await t.execute(
+      { name: 'Trip', query: 'lisbon offsite flights hotel', item_ids: data.candidate_item_ids.slice(0, 2) },
+      toolCtx(),
+    );
+    expect((filed.data as { filed: number }).filed).toBe(2);
+    expect(h.cards!.removed).toEqual([data.card_id]);
+    expect(h.cards!.active()).toEqual([]);
+    // Without the reserved id the project still gets created, under a fresh id.
+    expect(h.db.prepare("SELECT name FROM entities WHERE kind = 'project'").all()).toEqual([{ name: 'Trip' }]);
+  });
+
+  it('a proposal nobody confirms leaves no project behind', async () => {
+    const h = harness();
+    seedTopics(h, { topics: ['wedding', 'lisbon', 'garden', 'finance'], perTopic: 6 });
+    await h.map.rebuildNow({ full: true });
+    const r = await h.map.projects.create({ name: 'Garden', query: 'garden tomatoes compost' });
+    expect(r.pending).toBe(true);
+    expect(r.card_id).not.toBeNull();
+    await h.map.rebuildNow({ full: false });
+    expect(h.db.prepare("SELECT 1 FROM entities WHERE kind = 'project'").get()).toBeUndefined();
+    expect(h.map.repo.items([`ent:${r.entity_id}`], 'all')).toEqual([]);
+  });
+
+  it('starts the project at once when nothing matches yet', async () => {
+    const h = harness();
+    const r = await h.map.projects.create({ name: 'Novel', query: 'novel manuscript chapters' });
+    expect(r).toMatchObject({ candidate_item_ids: [], card_id: null, filed: 0, created: true, pending: false });
+    expect(h.db.prepare('SELECT kind, name FROM entities WHERE id = ?').get(r.entity_id)).toEqual({
+      kind: 'project',
+      name: 'Novel',
+    });
   });
 
   it('files at once when there is no card store', async () => {
@@ -291,6 +346,7 @@ describe('map tools', () => {
     await h.map.rebuildNow({ full: true });
     const r = await h.map.projects.create({ name: 'Trip', query: 'lisbon offsite flights hotel' });
     expect(r.card_id).toBeNull();
+    expect(r.created).toBe(true);
     expect(r.filed).toBe(r.candidate_item_ids.length);
     expect(r.filed).toBeGreaterThan(0);
   });

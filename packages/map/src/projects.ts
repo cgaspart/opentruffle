@@ -1,13 +1,16 @@
 /**
  * `project_create` (M8): one sentence starts a project and files the related items into it.
  *
- * 1. Find or create the `project` entity (with its canonical alias, and indexed for recall).
+ * 1. Look up an existing `project` entity by name.
  * 2. Gather candidates semantically from the Map.
  * 3. Confirmation: with a card store, an action card proposes the candidates and its "File" action
  *    calls `project_create` again with the exact `item_ids`; without one, items are filed at once.
+ *    Nothing is written while only proposing: a new project's entity id is reserved and carried in
+ *    the card action's args, and the entity is created on confirmation (with its canonical alias,
+ *    indexed for recall). When nothing matches yet, the project is created straight away.
  * 4. Filing links the project entity to every chunk owner behind each item (`entity_links`,
  *    rel `project_item`), so recall's entity-graph leg reaches them; filing two or more saved
- *    images also builds the project's mood board card.
+ *    images also builds the project's mood board card. Filing removes the confirmation card.
  */
 import type { CardStore, MapItem, MapProjectResult, SqlDb } from '@opentruffle/shared';
 import { errorMessage, type MapContext, type MapTuning, truncate } from './context.js';
@@ -23,9 +26,22 @@ export interface ProjectRequest {
   query: string;
   /** File exactly these map item ids (the confirmation step); otherwise candidates are proposed. */
   item_ids?: readonly string[];
+  /** Entity id reserved by the proposal (card action args); used when the project is created now. */
+  entity_id?: string;
+  /** The confirmation card the call came from (ToolCtx.cardId); removed once the items are filed. */
+  card_id?: string;
 }
 
-export type ProjectOutcome = MapProjectResult & { candidates: MapItem[]; created: boolean };
+export type ProjectOutcome = MapProjectResult & {
+  candidates: MapItem[];
+  /** The project entity was created by this call. */
+  created: boolean;
+  /** Only proposed: `entity_id` is reserved and the entity is created on confirmation. */
+  pending: boolean;
+};
+
+/** Dedupe key of a project's confirmation card. */
+export const projectCardKey = (name: string): string => `project:${normalizeAlias(name)}`;
 
 export interface Projects {
   create(req: ProjectRequest): Promise<ProjectOutcome>;
@@ -70,8 +86,9 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning): 
     return rows.find((r) => normalizeAlias(r.name) === norm)?.id ?? null;
   }
 
-  function createProject(name: string, query: string): string {
-    const id = ctx.newId();
+  function createProject(name: string, query: string, reserved?: string): string {
+    const taken = reserved ? !!db.prepare('SELECT 1 FROM entities WHERE id = ?').get(reserved) : true;
+    const id = reserved && !taken ? reserved : ctx.newId();
     const now = ctx.clock.now();
     db.transaction(() => {
       db.prepare(
@@ -93,21 +110,23 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning): 
     return id;
   }
 
-  async function gather(query: string, entityId: string): Promise<MapItem[]> {
+  async function gather(query: string, entityId: string | null): Promise<MapItem[]> {
     let v: Float32Array | undefined;
     try {
       [v] = await ctx.embed.embed([query], 'query');
     } catch (err) {
       ctx.log.warn('map: project query embedding failed', { err: errorMessage(err) });
     }
-    const self = `ent:${entityId}`;
+    const self = entityId ? `ent:${entityId}` : null;
     const linked = new Set(
-      db
-        .prepare<{ target_type: string; target_id: string }>(
-          'SELECT target_type, target_id FROM entity_links WHERE entity_id = ? AND rel = ? AND valid_to IS NULL',
-        )
-        .all(entityId, PROJECT_LINK_REL)
-        .map((r) => `${r.target_type}:${r.target_id}`),
+      entityId
+        ? db
+            .prepare<{ target_type: string; target_id: string }>(
+              'SELECT target_type, target_id FROM entity_links WHERE entity_id = ? AND rel = ? AND valid_to IS NULL',
+            )
+            .all(entityId, PROJECT_LINK_REL)
+            .map((r) => `${r.target_type}:${r.target_id}`)
+        : [],
     );
     let ids: string[];
     if (v && v.length > 0) {
@@ -170,49 +189,78 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning): 
     });
   }
 
+  /** Remove the confirmation card(s) once their items are filed. */
+  function dismissConfirmation(cards: CardStore, name: string, cardId: string | undefined): void {
+    const key = projectCardKey(name);
+    const ids = new Set<string>(cardId ? [cardId] : []);
+    try {
+      for (const c of cards.active()) if (c.dedupe_key === key) ids.add(c.id);
+    } catch (err) {
+      ctx.log.warn('map: listing active cards failed', { err: errorMessage(err) });
+    }
+    for (const id of ids) {
+      try {
+        cards.remove(id);
+      } catch (err) {
+        ctx.log.warn('map: removing the project confirmation card failed', { id, err: errorMessage(err) });
+      }
+    }
+  }
+
   return {
     async create(req) {
       const name = req.name.trim();
       const query = req.query.trim();
       if (!name) throw new Error('project name is required');
       if (!query) throw new Error('project query is required');
-      let entityId = findProject(name);
-      const created = !entityId;
-      if (!entityId) entityId = createProject(name, query);
+      const existing = findProject(name);
       const cards = ctx.cards?.();
 
-      const finish = (items: MapItem[], filed: number, cardId: string | null): ProjectOutcome => {
+      const outcome = (
+        entityId: string,
+        items: MapItem[],
+        filed: number,
+        cardId: string | null,
+        created: boolean,
+        pending = false,
+      ): ProjectOutcome => {
         if (filed > 0 || created) enqueueRebuild(ctx, false);
         return {
-          entity_id: entityId!,
+          entity_id: entityId,
           candidate_item_ids: items.map((i) => i.id),
           card_id: cardId,
           filed,
           candidates: items,
           created,
+          pending,
         };
       };
+      const ensure = (): { id: string; created: boolean } =>
+        existing ? { id: existing, created: false } : { id: createProject(name, query, req.entity_id), created: true };
 
-      // Confirmation step (or an explicit list): file exactly these items.
+      // Confirmation step (or an explicit list): create the project if needed and file exactly these items.
       if (req.item_ids) {
         const items = repo.items(req.item_ids, 'all');
-        const filed = file(entityId, items);
+        const p = ensure();
+        const filed = file(p.id, items);
         if (cards) {
           try {
-            moodboard(cards, entityId, name, items);
+            moodboard(cards, p.id, name, items);
           } catch (err) {
             ctx.log.warn('map: mood board card failed', { err: errorMessage(err) });
           }
+          dismissConfirmation(cards, name, req.card_id);
         }
-        return finish(items, filed, null);
+        return outcome(p.id, items, filed, null, p.created);
       }
 
-      const candidates = await gather(query, entityId);
-      if (candidates.length === 0) return finish([], 0, null);
-      if (!cards) {
-        // No confirmation surface: file at once.
-        return finish(candidates, file(entityId, candidates), null);
+      const candidates = await gather(query, existing);
+      if (candidates.length === 0 || !cards) {
+        // Nothing to confirm (no matches yet, or no confirmation surface): start the project and file at once.
+        const p = ensure();
+        return outcome(p.id, candidates, candidates.length ? file(p.id, candidates) : 0, null, p.created);
       }
+      const entityId = existing ?? ctx.newId();
       const card = cards.upsert({
         kind: 'action',
         title: truncate(`File ${candidates.length} item${candidates.length === 1 ? '' : 's'} into “${name}”?`, 120),
@@ -230,7 +278,12 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning): 
             style: 'primary',
             icon: 'FolderSimplePlus',
             tool: 'project_create',
-            args: { name, query, item_ids: candidates.map((c) => c.id) },
+            args: {
+              name,
+              query,
+              item_ids: candidates.map((c) => c.id),
+              ...(existing ? {} : { entity_id: entityId }),
+            },
           },
           {
             type: 'navigate',
@@ -241,9 +294,9 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning): 
           },
         ],
         priority: 60,
-        dedupe_key: `project:${entityId}`,
+        dedupe_key: projectCardKey(name),
       });
-      return finish(candidates, 0, card.id);
+      return outcome(entityId, candidates, 0, card.id, false, !existing);
     },
   };
 }
