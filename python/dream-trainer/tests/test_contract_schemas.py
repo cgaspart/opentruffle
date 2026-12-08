@@ -16,7 +16,6 @@ import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from conftest import FIXTURES, dataset_lines
-from ot_dream.doctor import DoctorReport
 from ot_dream.config import (
     DATASET_RECORD,
     TRAINER_LINE,
@@ -32,6 +31,7 @@ from ot_dream.config import (
     TrainerEvalsFile,
     TrainerMetricsFile,
 )
+from ot_dream.doctor import DoctorReport
 
 PAIRS: dict[str, Any] = {
     "trainer-config": TrainerConfig,

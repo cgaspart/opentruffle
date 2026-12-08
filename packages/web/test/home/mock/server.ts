@@ -67,6 +67,7 @@ export class HomeMockBackend extends MockBackend {
   resetHome(mode: 'seed' | 'empty'): void {
     const now = this.now();
     this.cards.clear();
+    for (const id of this.homeApprovals.keys()) this.approvals.delete(id);
     this.homeApprovals.clear();
     this.failCards = false;
     this.actionDelayMs = 60;
@@ -86,9 +87,10 @@ export class HomeMockBackend extends MockBackend {
       })) {
         this.cards.set(c.id, c);
       }
+      // The core's `GET /approvals/:id` only learns of the fixture approval once it is announced,
+      // so a card whose approval was never announced stays blind (see announce-approvals).
       const a = fixtureApproval(now);
       this.homeApprovals.set(a.id, a);
-      this.approvals.set(a.id, a);
     }
     if (this.liveTimer) clearInterval(this.liveTimer);
     this.liveTimer = this.liveMs ? setInterval(() => this.tick(), this.liveMs) : null;
@@ -319,7 +321,10 @@ export class HomeMockBackend extends MockBackend {
         this.removeCard(String(b.id), (b.reason as CardRemoveReason) ?? 'removed');
         return this.json(res, 200, { ok: true });
       case '/__mock/home/announce-approvals':
-        for (const a of this.homeApprovals.values()) this.emit('approval.created', { approval: a });
+        for (const a of this.homeApprovals.values()) {
+          this.approvals.set(a.id, a);
+          this.emit('approval.created', { approval: a });
+        }
         return this.json(res, 200, { ok: true });
       case '/__mock/home/tick':
         return this.json(res, 200, { ok: true, card: this.tick() });
