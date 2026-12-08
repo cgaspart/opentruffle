@@ -61,6 +61,13 @@ const TOP_LABELS: { label: string; words: string }[] = [
   { label: 'Appointments', words: 'dentist|appointment|cleaning' },
 ];
 
+/**
+ * The top-level label for an island none of TOP_LABELS' words name. The mock embeddings sometimes
+ * split off a small island of notes about the persona ("Maya is a product designer at …"); without
+ * this the built-in "Related Notes" answers.
+ */
+const OTHER_TOP_LABEL = 'Notes and Memories';
+
 const SUB_LABELS: { label: string; words: string }[] = [
   { label: 'Team Chat', words: 'Slack|#atlas' },
   { label: 'Calendar', words: 'Calendar event|review|1:1|Long run with|install|visit' },
@@ -260,6 +267,17 @@ export function devworldScenarios(): DevworldScenario[] {
       steps: [{ json: { label: l.label } }],
     });
   });
+  out.push({
+    name: 'devworld-map-label-other',
+    description: `Top-level cluster label when no other one matches: ${OTHER_TOP_LABEL}.`,
+    priority: 1,
+    match: {
+      system_contains: ['cluster', 'label'],
+      response_format: 'json_schema',
+      last_user_regex: '^Top-level cluster\\.',
+    },
+    steps: [{ json: { label: OTHER_TOP_LABEL } }],
+  });
   SUB_LABELS.forEach((l, i) => {
     out.push({
       name: `devworld-map-sublabel-${i + 1}`,
@@ -278,7 +296,7 @@ export function devworldScenarios(): DevworldScenario[] {
 }
 
 /** Every top-level label the Map can show for the devworld (for assertions). */
-export const MAP_LABELS: readonly string[] = TOP_LABELS.map((l) => l.label);
+export const MAP_LABELS: readonly string[] = [...TOP_LABELS.map((l) => l.label), OTHER_TOP_LABEL];
 
 /** Sanity: every project has a top-level label. */
 export const LABEL_FOR_PROJECT: Record<keyof typeof PROJECTS, string> = {

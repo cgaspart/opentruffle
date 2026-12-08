@@ -128,6 +128,37 @@ export function usePendingLessonIds(): ReadonlySet<string> {
   return new Set(ids.filter(Boolean));
 }
 
+/** How often, and for how long, the gallery checks that a rollback or reset has landed. */
+export const ACTIVATE_POLL_MS = 1_000;
+export const ACTIVATE_POLL_LIMIT_MS = 120_000;
+
+/**
+ * Refetch the Dream overview until the box reports `adapterId` (null: the base model) as active.
+ * Activation runs in the background after the 202 (an instant swap of adapter scales, or a core
+ * restart of about a minute) and emits no event, so the refetch right after the request can land
+ * first and leave the gallery marking the old adapter active. Stops early when nothing shows the
+ * overview any more. Exported for tests.
+ */
+export async function awaitActivation(
+  qc: QueryClient,
+  adapterId: string | null,
+  o: { intervalMs?: number; limitMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<boolean> {
+  const interval = o.intervalMs ?? ACTIVATE_POLL_MS;
+  const until = Date.now() + (o.limitMs ?? ACTIVATE_POLL_LIMIT_MS);
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const landed = () => qc.getQueryData<DreamsOverview>(dk.overview)?.status.active_adapter_id === adapterId;
+  while (!landed()) {
+    if (Date.now() >= until) return false;
+    if ((qc.getQueryCache().find({ queryKey: dk.overview, exact: true })?.getObserversCount() ?? 0) === 0) return false;
+    await sleep(interval);
+    await qc.refetchQueries({ queryKey: dk.overview, exact: true });
+  }
+  // The adapters' statuses (active, previous, retired) changed with it.
+  await qc.invalidateQueries({ queryKey: dk.all });
+  return true;
+}
+
 /** Roll back to an adapter, or reset to the base model with `null` (§1.4 L19). */
 export function useActivateAdapter() {
   const qc = useQueryClient();
@@ -143,6 +174,7 @@ export function useActivateAdapter() {
         body: adaptersServe(status.mode) ? 'I’m restarting with it now. This takes about a minute.' : DEFERRED_SWITCH,
       });
       await qc.invalidateQueries({ queryKey: dk.all });
+      if (status.active_adapter_id !== adapterId) void awaitActivation(qc, adapterId);
     },
     onError: (e, adapterId) =>
       toast.error(adapterId === null ? 'Could not reset to the base model' : 'Could not roll back', {

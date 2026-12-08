@@ -137,6 +137,9 @@ describe('devworldScenarios', () => {
     );
     // Without a match on the lead title, the most specific label for any title wins.
     expect(await top(['Untitled', 'Lisbon itinerary', 'Dinner with Sam at The Donna'])).toBe('Food and Friends');
+    // An island no project word names still gets a devworld label, never the built-in "Related Notes".
+    expect(await top(['Maya is a product designer at Fieldnote in Brooklyn.'])).toBe('Notes and Memories');
+    expect(MAP_LABELS).toContain('Notes and Memories');
     expect(
       await label(
         ['Parent cluster: Atlas Redesign', '', 'Representative titles:', '- Slack thread in #atlas'].join('\n'),
