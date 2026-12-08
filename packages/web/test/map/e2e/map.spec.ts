@@ -1,0 +1,198 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from '../../e2e/fixtures.ts';
+
+/** Chunk 13c (§5.3 Map): zoom, breadcrumb, constellation, ask highlight, All time / Now, search. */
+
+const label = (page: Page, text: string) =>
+  page.locator('[data-testid="cluster-label"][data-shown="true"]').filter({ hasText: text });
+const breadcrumb = (page: Page) => page.getByTestId('map-breadcrumb');
+const current = (page: Page) => page.getByTestId('crumb-current');
+
+async function openMap(
+  page: Page,
+  mock: { signIn(): Promise<void>; state(): Promise<{ sse: number }> },
+  path = '/map',
+) {
+  await mock.signIn();
+  await page.goto(path);
+  await expect(page.getByTestId('map-view')).toBeVisible();
+  await expect(page.locator('.sigma-container canvas').first()).toBeVisible();
+  await expect.poll(async () => (await mock.state()).sse).toBeGreaterThan(0);
+}
+
+test.describe('Map', () => {
+  test('shows the clusters with labels and a Home button', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await expect(label(page, 'Spring launch')).toBeVisible();
+    await expect(label(page, 'Home and family')).toBeVisible();
+    await expect(label(page, 'Studio')).toBeVisible();
+    await expect(current(page)).toHaveText('All');
+    await expect(page.getByRole('link', { name: 'Home' })).toBeVisible();
+    await expect(page.getByRole('radio', { name: 'All time' })).toBeChecked();
+  });
+
+  test('clicking labels zooms in, pushes breadcrumbs and opens the constellation', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await label(page, 'Spring launch').click();
+    await expect(page).toHaveURL(/c=launch/);
+    await expect(current(page)).toHaveText('Spring launch');
+    await expect(breadcrumb(page)).toContainText('All');
+    // Sub-clusters take over the labels once zoomed in.
+    await expect(label(page, 'Press')).toBeVisible();
+    await expect(label(page, 'Campaign assets')).toBeVisible();
+    await expect(label(page, 'Spring launch')).toHaveCount(0);
+
+    await label(page, 'Press').click();
+    await expect(page).toHaveURL(/c=press/);
+    await expect(current(page)).toHaveText('Press');
+    const constellation = page.getByTestId('constellation');
+    await expect(constellation).toHaveAttribute('data-visible', 'true');
+    const cards = page.getByTestId('constellation-card');
+    await expect(cards).toHaveCount(5);
+    // People get their own strip ("People on this shoot").
+    const people = page.getByTestId('constellation-people');
+    await expect(people.getByRole('button', { name: 'Marguerite Duval' })).toBeVisible();
+    await expect(people.getByRole('button', { name: 'Tomás Reyes' })).toBeVisible();
+
+    // Cards do not overlap.
+    const boxes = await cards.evaluateAll((els) =>
+      els.map((e) => {
+        const r = e.getBoundingClientRect();
+        return { x: r.x, y: r.y, w: r.width, h: r.height };
+      }),
+    );
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i]!;
+        const b = boxes[j]!;
+        const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        expect(ox <= 12 || oy <= 12, `cards ${i} and ${j} overlap`).toBe(true);
+      }
+    }
+
+    // Hover enlarges a card; clicking opens the peek.
+    const card = cards.filter({ hasText: 'Press release draft v3' });
+    const before = await card.boundingBox();
+    await card.hover();
+    await expect.poll(async () => (await card.boundingBox())!.width).toBeGreaterThan(before!.width * 1.05);
+    await card.click();
+    await expect(page.getByTestId('item-peek-title')).toHaveText('Press release draft v3');
+    await expect(page.getByTestId('item-peek')).toContainText('Embargoed until March 3.');
+
+    // Back walks up the breadcrumb; the root crumb returns to All.
+    await page.goBack();
+    await expect(current(page)).toHaveText('Spring launch');
+    await expect(page.getByTestId('constellation')).toHaveCount(0);
+    await breadcrumb(page).getByRole('button', { name: 'All' }).click();
+    await expect(current(page)).toHaveText('All');
+    await expect(label(page, 'Studio')).toBeVisible();
+  });
+
+  test('zooming out by hand pops the breadcrumb', async ({ page, mock }) => {
+    await openMap(page, mock, '/map?c=press');
+    await expect(current(page)).toHaveText('Press');
+    const canvas = page.locator('.sigma-container');
+    const box = (await canvas.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await expect
+      .poll(
+        async () => {
+          await page.mouse.wheel(0, 600);
+          await page.waitForTimeout(120);
+          return current(page).textContent();
+        },
+        { timeout: 15_000 },
+      )
+      .toBe('All');
+    await expect(page).not.toHaveURL(/c=/);
+  });
+
+  test('All time / Now switches to the recent map', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await page.getByText('Now', { exact: true }).click();
+    await expect(page).toHaveURL(/view=now/);
+    await expect(page.getByRole('radio', { name: 'Now' })).toBeChecked();
+    await expect(page.getByTestId('map-view')).toHaveAttribute('data-view', 'now');
+    await expect(label(page, 'This week')).toBeVisible();
+    await expect(label(page, 'Spring launch')).toHaveCount(0);
+    const reqs = await mock.requests();
+    expect(reqs.some((r) => r.path === '/api/map' && (r.body as { view?: string }).view === 'now')).toBe(true);
+    await page.getByText('All time', { exact: true }).click();
+    await expect(label(page, 'Spring launch')).toBeVisible();
+  });
+
+  test('asking highlights matches, flies to the focus cluster and streams a cited answer', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await page.getByTestId('map-ask-input').fill('what about the press release embargo?');
+    await page.getByTestId('map-ask-send').click();
+
+    const sheet = page.getByTestId('map-answer');
+    await expect(sheet).toBeVisible();
+    await expect(page.getByTestId('map-view')).not.toHaveAttribute('data-highlight', '0');
+    await expect(current(page)).toHaveText('Press');
+    await expect(page).toHaveURL(/c=press/);
+    await expect(page.getByTestId('map-answer-text')).toContainText('You were working on the spring launch');
+    await expect(sheet).toHaveAttribute('data-phase', 'done');
+    await expect(sheet.getByRole('button', { name: /Sources/ })).toBeVisible();
+    await expect(page.getByTestId('map-answer-continue')).toHaveAttribute('href', /\/convo\/\d+/);
+
+    const reqs = await mock.requests();
+    const q = reqs.find((r) => r.path === '/api/map/query');
+    expect(q?.body).toEqual({ q: 'what about the press release embargo?', view: 'all' });
+
+    await page.getByTestId('map-answer-close').click();
+    await expect(sheet).toHaveCount(0);
+    await expect(page.getByTestId('map-view')).toHaveAttribute('data-highlight', '0');
+  });
+
+  test('an ask with no matches says so', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await page.getByTestId('map-ask-input').fill('zebras quantum');
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('map-answer')).toHaveAttribute('data-phase', 'no_answer');
+    await expect(page.getByTestId('map-answer')).toContainText('Nothing on the map matched that.');
+  });
+
+  test('search lists matches across everything and zooms to a pick', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await page.keyboard.press('/');
+    const panel = page.getByTestId('map-search');
+    await expect(panel).toBeVisible();
+    await page.getByTestId('map-search-input').fill('studio');
+    const results = page.getByTestId('map-search-result');
+    await expect(results.first()).toBeVisible();
+    await expect(page.getByTestId('map-view')).not.toHaveAttribute('data-highlight', '0');
+    await results.filter({ hasText: 'Studio lease renewal' }).click();
+    await expect(panel).toHaveCount(0);
+    await expect(page.getByTestId('item-peek-title')).toHaveText('Studio lease renewal');
+    await expect(current(page)).toHaveText('Studio');
+    await expect(page.getByTestId('constellation-card').filter({ hasText: 'Studio lease renewal' })).toBeVisible();
+  });
+
+  test('a rebuild refreshes the map', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await expect(page.getByTestId('map-view')).toHaveAttribute('data-epoch', '1');
+    const res = await page.request.post('/__mock/map', { data: { epoch: 2 } });
+    expect(res.ok()).toBe(true);
+    await mock.emit('map.updated', { view: 'all', epoch: 2, full: true });
+    await expect(page.getByTestId('map-view')).toHaveAttribute('data-epoch', '2');
+  });
+
+  test('an empty map explains itself', async ({ page, mock }) => {
+    await mock.signIn();
+    await page.request.post('/__mock/map', { data: { empty: true } });
+    await page.goto('/map');
+    await expect(page.getByTestId('map-empty')).toContainText('Your map is still being drawn.');
+  });
+
+  test('works on a phone @mobile', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await label(page, 'Spring launch').click();
+    await expect(current(page)).toHaveText('Spring launch');
+    await page.getByTestId('map-search-open').click();
+    await page.getByTestId('map-search-input').fill('billboard');
+    await page.getByTestId('map-search-result').first().click();
+    await expect(page.getByTestId('item-peek-title')).toHaveText('Billboard mockup');
+  });
+});
