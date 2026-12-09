@@ -19,7 +19,7 @@ import { CliError, EXIT, errorMessage, UsageError } from '../exit.js';
 import { findTemplate } from './apps-local.js';
 
 /**
- * `ot load all|skills|examples` (§1.6 D9/D10, the `truffile load` equivalent): install the agent
+ * `ot load all|skills|examples` (§1.6 D9/D10): install the agent
  * skills in docs/agent-skills into Claude Code's and Codex's skills folders, and copy the example
  * apps (templates/) into a working directory, so a coding agent can drive the box and build apps
  * for it. The files come from the release (`/opt/opentruffle/current/docs`, `…/templates`) or from
@@ -117,7 +117,7 @@ function containsSymlink(root: string, skipNames?: ReadonlySet<string>, rel = ''
   return false;
 }
 
-/** Write a file atomically via temp+rename, refusing to overwrite a symlink target (N-HI-1). */
+/** Write a file atomically via temp+rename, refusing to overwrite a symlink target. */
 function writeFileAtomic(path: string, data: string | Buffer): void {
   try {
     if (lstatSync(path).isSymbolicLink()) throw new CliError(`refusing to overwrite symbolic link: ${path}`);

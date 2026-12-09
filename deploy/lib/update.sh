@@ -51,7 +51,7 @@ ot_update_check() {
   current=$(ot_current_version || echo none)
   latest=$(ot_release_latest_version)
   printf 'current=%s latest=%s\n' "$current" "$latest"
-  [[ "$current" != "$latest" ]] && ot_version_ge "$latest" "${current/none/0.0.0}"
+  [[ "$current" == none ]] || ot_version_newer "$latest" "$current"
 }
 
 # Write the outcome for core (Settings → System → Updates):
@@ -179,6 +179,10 @@ ot_update_apply() {
     tarball=$src
   else
     work=$(mktemp -d /var/tmp/opentruffle-update.XXXXXX)
+    # ot_die in the checks below exits: the copy (up to OT_UPDATE_MAX_BYTES of
+    # it) goes then too, or every refused update would leave one in /var/tmp.
+    # shellcheck disable=SC2064 # expanded now on purpose: $work is a local
+    trap "rm -rf -- $(printf '%q' "$work")" EXIT
     tarball="$work/$(ot_release_asset_name "$version")"
     # Read as the service user when it staged them (root only writes into its
     # private directory), bounded so a link to an endless file cannot fill it.
@@ -193,7 +197,10 @@ ot_update_apply() {
   fi
   ot_minisign_verify "$tarball" "$tarball.minisig"
   ot_release_extract "$version" "$tarball"
-  [[ -z "${work:-}" ]] || rm -rf "$work"
+  if [[ -n "${work:-}" ]]; then
+    rm -rf "$work"
+    trap - EXIT
+  fi
 
   local new_manifest profile images=() backup='' prev_node new_node fp_before fp_after installer
   new_manifest="$(ot_release_dir "$version")/release-manifest.json"
@@ -322,8 +329,21 @@ ot_units_reinstall() {
   ot_engines_write_launch_env "$profile"
 }
 
+# The staged file and the download belong to the service user, and every
+# release ever signed still verifies. So this path only moves forward:
+# otherwise whoever controls that account (core, or anything that got into it)
+# could have root install an old release with known flaws. Going back on
+# purpose stays possible for root: install.sh update --version VERSION.
 ot_update_apply_staged() {
-  local version
-  version=$(ot_update_staged_version)
+  local version current
+  # ot_die in the substitution only ends its subshell: stop here on its behalf,
+  # before an empty version reaches the check below.
+  version=$(ot_update_staged_version) || return 1
+  current=$(ot_current_version || true)
+  if [[ -n "$current" && "$current" != "$version" ]] && ! ot_version_newer "$version" "$current"; then
+    ot_update_result false "$current" "$version" "refused: $version is not newer than the installed $current"
+    ot_rm_file "$(ot_update_staged_file)"
+    ot_die "refusing the staged update: $version is not newer than the installed $current (to go back on purpose, run as root: install.sh update --version $version)"
+  fi
   ot_update_apply "$version" "$(ot_update_dir)/$version/$(ot_release_asset_name "$version")"
 }

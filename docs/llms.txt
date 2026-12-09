@@ -24,16 +24,22 @@ Key facts for agents:
 - [Installing and operating](install.md): requirements, install.sh, profiles, remote access, air-gap, updates, backups, factory reset, troubleshooting
 - [App SDK](app-sdk.md): the `opentruffle.app.yaml` manifest, MCP foreground servers, background cycles, install steps, permissions
 - [HTTP route table](../packages/shared/src/api.ts): every `/api` route with its auth and zod request/response schemas (the source of truth)
-- [Design spec](superpowers/specs/2026-12-08-opentruffle-design.md): architecture, data model, agent design, deployment
+- [Architecture](architecture.md): processes, packages, storage, how a message becomes an answer, memory, Dream, security
+- [User guide](user-guide.md): what the PWA does and how its settings are organised
+- [Features](features.md): what each area does, with code paths; the permission gate's rules; what "forget" removes
+- [Project status](status.md): what is tested and how, what has never run on hardware, what is not built, known limits
+- [Privacy](privacy.md): every outbound connection with its trigger, what air-gap mode blocks, where data is stored
+- [Development](development.md): running on a laptop (`pnpm dev`, the seeded devworld demo), repository layout, commands, test tiers and their environment variables
+- [Design spec](design-spec.md): the design the project was built from; where it differs from the code, the code is right
 
 ## CLI commands
 
 - `ot scan` / `ot connect <host>` / `ot login [url]` / `ot logout` / `ot whoami`: find and connect to a box
-- `ot convo [--thread id] [--json] [--timeout s] <message>`; `ot convo wait|threads [--all]|history|new|rename|hide|restore|reset [--hard]|interrupt|search`; `ot approvals approve|reject <id>`
+- `ot convo [--thread id] [--json] [--timeout s] <message>`; `ot convo wait|threads [--all]|history|new|rename|hide|restore|reset [--hard]|interrupt|search`; `ot approvals list|approve|reject <id>`
 - `ot infer [--mcp] [--attach image]... [--json] [prompt]`: direct model calls over /v1 (with image input), or a REPL with `/mcp` and `/attach`
-- `ot apps list|catalog|create|validate|deploy [--dry-run] [--update|--replace]|remove`; `ot connections list|add|set|reconnect|remove`
+- `ot apps list|catalog|create|validate|deploy [--dry-run] [--update|--replace]|remove|data|forget`; `ot connections list|add|set|reconnect|remove|forget`
 - `ot load all|skills|examples [--agent claude|codex|all] [--project] [--dry-run]`: install these agent skills into Claude Code / Codex and copy the example apps
-- `ot status`, `ot doctor [--no-benchmark] [--out-dir d]`, `ot models pull|list|verify`, `ot profile [name] [--wait]`, `ot airgap on|off|status`, `ot remote on|off|status`
+- `ot status`, `ot doctor [--no-benchmark] [--out-dir d]`, `ot models pull|list|verify`, `ot profile [get|list|set <name>] [--wait]`, `ot airgap on|off|status`, `ot remote on|off|status`
 - `ot backup`, `ot restore <file|date|latest> [--extras]`, `ot reset [--all]`, `ot update check|status|download|apply`, `ot logs`, `ot settings get|set`, `ot keys list|create|revoke`, `ot devices list|remove|clear-other` (alias `ot users`)
 - `ot dream status|run-now|wake|activate <id|base>|doctor`
 - `ot help <command>`, `ot help exit-codes`

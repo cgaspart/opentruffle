@@ -383,7 +383,7 @@ describe.skipIf(!hasPython)('self-authored tools', () => {
     expect((await run('counter', { reset: true })).data).toEqual({ n: 3, keys: [], has: false });
     await create('other', 'def run(args, ot):\n    return ot.kv.get("n")\n');
     expect((await run('other')).data).toBeNull();
-    // KV persists outside the container-mounted `/tool` dir (MD-12).
+    // KV persists outside the container-mounted `/tool` dir.
     expect(JSON.parse(readFileSync(join(h.dataDir, 'tools', '.kv', 'counter.json'), 'utf8'))).toEqual({});
   });
 

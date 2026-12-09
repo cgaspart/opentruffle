@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   createFakeClock,
   createJobQueue,
+  createMemoryLogger,
   exponentialBackoff,
   type FakeClock,
   flushPromises,
@@ -631,5 +632,96 @@ describe('start/stop (polling worker)', () => {
     expect(attempt).toBe(3);
     expect(restarted.get(id)).toMatchObject({ state: 'done', attempts: 3, result: 'ok' });
     expect(calls).toBe(3);
+  });
+});
+
+describe('a failing database does not take the process down', () => {
+  /**
+   * The database with one kind of write made to fail on demand, the way SQLite reports a full disk
+   * or a write lock it could not get. `failing` holds a fragment of the statement to break.
+   */
+  function flakyDb(): { db: Db; fail(fragment: string | null): void } {
+    let failing: string | null = null;
+    const boom = () => Object.assign(new Error('database or disk is full'), { code: 'SQLITE_FULL' });
+    const wrapped = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            return new Proxy(stmt, {
+              get(st, p) {
+                const v = Reflect.get(st, p, st) as unknown;
+                if (typeof v !== 'function') return v;
+                return (...args: unknown[]) => {
+                  if (failing !== null && sql.includes(failing) && (p === 'run' || p === 'get')) throw boom();
+                  return (v as (...a: unknown[]) => unknown).apply(st, args);
+                };
+              },
+            });
+          };
+        }
+        const v = Reflect.get(target, prop, target) as unknown;
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    return {
+      db: wrapped,
+      fail(fragment) {
+        failing = fragment;
+      },
+    };
+  }
+
+  it('logs a failed lease after an enqueue and picks the job up on the next poll', async () => {
+    const flaky = flakyDb();
+    const { log, records } = createMemoryLogger('warn');
+    const q = makeQueue({ db: flaky.db, log });
+    const ran: string[] = [];
+    q.register('t', async (p: string) => {
+      ran.push(p);
+    });
+    q.start();
+    await flushPromises();
+
+    flaky.fail("SET state = 'running'");
+    q.enqueue('t', 'a');
+    // The enqueue schedules a pump in a microtask, where nothing catches a throw.
+    await flushPromises();
+    expect(ran).toEqual([]);
+    expect(records.some((r) => r.msg === 'job pump failed')).toBe(true);
+
+    flaky.fail(null);
+    await clock.advanceAsync(1000);
+    expect(ran).toEqual(['a']);
+    await q.stop();
+  });
+
+  it('logs a failed lease renewal and renews on the next tick', async () => {
+    const flaky = flakyDb();
+    const { log, records } = createMemoryLogger('warn');
+    const q = makeQueue({ db: flaky.db, log });
+    const gate = deferred();
+    q.register('long', async () => {
+      await gate.promise;
+      return 'ok';
+    });
+    const id = q.enqueue('long', {});
+    q.start();
+    await flushPromises();
+    expect(q.get(id)?.state).toBe('running');
+    const leasedUntil = q.get(id)!.locked_until!;
+
+    flaky.fail('SET locked_until = MAX');
+    await clock.advanceAsync(LEASE / 2);
+    expect(records.some((r) => r.msg === 'job lease renewal failed')).toBe(true);
+    expect(q.get(id)!.locked_until).toBe(leasedUntil);
+
+    flaky.fail(null);
+    await clock.advanceAsync(LEASE / 2);
+    expect(q.get(id)!.locked_until).toBeGreaterThan(leasedUntil);
+    gate.resolve();
+    await flushPromises();
+    expect(q.get(id)).toMatchObject({ state: 'done', result: 'ok' });
+    await q.stop();
   });
 });

@@ -37,7 +37,35 @@ export interface McpPoolOptions {
   /** Per-request timeout (default 120 s for tools/call, 30 s for tools/list). */
   callTimeoutMs?: number;
   fetch?: typeof fetch;
+  /** Most bytes read from one HTTP response of an MCP server (default MAX_MCP_RESPONSE_BYTES). */
+  maxResponseBytes?: number;
   clientInfo?: { name: string; version: string };
+}
+
+/** Largest HTTP response body read from an app's MCP server: one JSON-RPC answer or one SSE stream. */
+export const MAX_MCP_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * `baseFetch` with a ceiling on how much of each response body is read. The MCP client parses a
+ * whole answer in memory, so without one an app container or a remote server could make core
+ * buffer as much as it cares to send.
+ */
+export function boundedFetch(baseFetch: typeof fetch, maxBytes: number): typeof fetch {
+  return async (input, init) => {
+    const res = await baseFetch(input, init);
+    if (!res.body) return res;
+    let total = 0;
+    const body = res.body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          total += chunk.byteLength;
+          if (total > maxBytes) controller.error(new Error(`the response is larger than ${maxBytes} bytes`));
+          else controller.enqueue(chunk);
+        },
+      }),
+    );
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  };
 }
 
 /** The server rejected our credentials and refreshing them did not help. */
@@ -140,6 +168,10 @@ export function createMcpPool(o: McpPoolOptions): McpPool {
   const entries = new Map<string, Entry>();
   const connecting = new Map<string, Promise<Entry>>();
   const log = o.log;
+  const poolFetch = boundedFetch(
+    (input, init) => (o.fetch ?? globalThis.fetch)(input, init),
+    o.maxResponseBytes ?? MAX_MCP_RESPONSE_BYTES,
+  );
 
   const drop = async (id: string, entry: Entry, why: string) => {
     if (entry.closed) return;
@@ -158,7 +190,7 @@ export function createMcpPool(o: McpPoolOptions): McpPool {
     const transport = new StreamableHTTPClientTransport(new URL(endpoint.url), {
       ...(endpoint.auth ? { authProvider: endpoint.auth } : {}),
       ...(endpoint.headers ? { requestInit: { headers: endpoint.headers } } : {}),
-      ...(o.fetch ? { fetch: o.fetch } : {}),
+      fetch: poolFetch,
     });
     const client = new Client(o.clientInfo ?? { name: 'opentruffle', version: '1.0.0' }, { capabilities: {} });
     try {

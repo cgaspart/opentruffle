@@ -74,7 +74,7 @@ describe('card repo', () => {
     expect(h.p.cards.upsert(text('app-auth:c1', { expires_at: T0 - 1 })).state).toBe('done');
   });
 
-  it('rejects live cards that poll a write tool, unknown tool, dangerous built-in, or user tool (CR-1, N-MD-12)', () => {
+  it('rejects live cards that poll a write tool, unknown tool, dangerous built-in, or user tool', () => {
     const h = harness();
     const index = h.db.prepare(
       `INSERT INTO tool_index(qualified_name, app_id, connection_id, name, description, input_schema, annotations, updated_at)
@@ -108,7 +108,7 @@ describe('card repo', () => {
     expect(h.p.cards.upsert(live('schedule_list')).live!.tool).toBe('schedule_list');
   });
 
-  it('rejects unsafe URL schemes in card actions and data server-side (MD-5)', () => {
+  it('rejects unsafe URL schemes in card actions and data server-side', () => {
     const h = harness();
     expect(() =>
       h.p.cards.upsert(
@@ -157,6 +157,17 @@ describe('card repo', () => {
     // The lowest-priority ones went.
     expect(h.p.cards.byDedupeKey('c0')!.state).toBe('expired');
     expect(h.p.cards.byDedupeKey(`c${MAX_ACTIVE_CARDS + 2}`)!.state).toBe('active');
+  });
+
+  it('does not push a card out to make room for one that is already past its expiry', () => {
+    const h = harness();
+    h.p.cards.upsert(text('due', { priority: 90, expires_at: T0 + HOUR }));
+    for (let i = 0; i < MAX_ACTIVE_CARDS - 1; i++) h.p.cards.upsert(text(`c${i}`, { priority: 10 + i }));
+    h.clock.advance(HOUR);
+    h.p.cards.upsert(text('new', { priority: 50 }));
+    expect(h.p.cards.byDedupeKey('due')!.state).toBe('expired');
+    expect(h.p.cards.byDedupeKey('c0')!.state).toBe('active');
+    expect(h.p.cards.active()).toHaveLength(MAX_ACTIVE_CARDS);
   });
 
   it('orders by score: priority, urgency from source items, staleness', () => {
@@ -345,7 +356,7 @@ describe('live cards', () => {
     expect(h.p.live.tracked()).toEqual([]);
   });
 
-  it('resumes live cards on start and stops polling if the tool disappears from the index (CR-1)', async () => {
+  it('resumes live cards on start and stops polling if the tool disappears from the index', async () => {
     const h = harness({ automations: false });
     indexReadOnly(h);
     const c = h.p.cards.upsert(tracker());
@@ -389,7 +400,7 @@ describe('card ask and actions', () => {
     expect(h.agent.appended.filter((a) => a.threadId === thread.id)).toHaveLength(1);
   });
 
-  it('tool actions route writes as proactive-originated and reads as card-originated, and reject inactive cards (HI-3, MD-5)', async () => {
+  it('tool actions route writes as proactive-originated and reads as card-originated, and reject inactive cards', async () => {
     const h = harness();
     h.db
       .prepare(
@@ -414,7 +425,7 @@ describe('card ask and actions', () => {
       args: { pr: 12 },
       ctx: { trigger: 'card', cardId: c.id },
     });
-    // Write / unindexed action uses trigger 'proactive' so PermissionGate enforces approval (HI-3).
+    // Write / unindexed action uses trigger 'proactive' so PermissionGate enforces approval.
     expect(await h.p.interactions.action(c.id, 'merge')).toEqual({ status: 'done', result: { sha: 'abc' } });
     expect(h.agent.toolCalls[1]).toMatchObject({
       name: 'github.c1.merge_pr',
@@ -451,12 +462,12 @@ describe('card ask and actions', () => {
     await expect(h.p.interactions.action(c.id, 'open')).rejects.toBeInstanceOf(CardActionError);
     await expect(h.p.interactions.action(c.id, 'nope')).rejects.toBeInstanceOf(CardActionError);
 
-    // Dismissed/expired/done cards refuse actions (MD-5).
+    // Dismissed/expired/done cards refuse actions.
     h.p.cards.dismiss(c.id);
     await expect(h.p.interactions.action(c.id, 'view')).rejects.toBeInstanceOf(CardActionError);
   });
 
-  it('escapes </card> and </item> delimiters in cardContext (MD-5)', async () => {
+  it('escapes </card> and </item> delimiters in cardContext', async () => {
     const h = harness();
     const item = h.p.ingest.ingest({
       app_id: 'gmail',
@@ -509,7 +520,7 @@ describe('card ask and actions', () => {
         run_id: 'r',
         thread_id: thread.id,
         node_id: 41,
-        tool: 'devocion_order',
+        tool: 'tucan_order',
         args: { item: 'oat flat white', price_usd: 6.5 },
         connection_id: null,
         // As the permission gate words it: lower case, no full stop.
@@ -523,7 +534,7 @@ describe('card ask and actions', () => {
     });
     await settle();
     const ap = h.p.cards.byDedupeKey(approvalCardKey('pay1'))!;
-    expect(ap.title).toBe('Approve Devocion order?');
+    expect(ap.title).toBe('Approve Tucan order?');
     expect(ap.body).toBe('Payments need approval. From the card “Your usual coffee order”.');
     expect(ap.actions).toMatchObject([{ type: 'navigate', label: 'Open in Convo', href: '/convo?node=41' }]);
   });

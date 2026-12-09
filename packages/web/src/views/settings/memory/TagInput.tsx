@@ -59,6 +59,8 @@ export function TagCombo({ label, placeholder, exclude, onPick, allowNew, onBack
   // biome-ignore lint/correctness/useExhaustiveDependencies: typing moves the highlight back to the first suggestion
   useEffect(() => setActive(0), [text]);
 
+  const listShown = open && options.length > 0;
+
   const pick = (tag: string) => {
     onPick(tag);
     setText('');
@@ -72,7 +74,7 @@ export function TagCombo({ label, placeholder, exclude, onPick, allowNew, onBack
         ref={inputRef}
         role="combobox"
         aria-label={label}
-        aria-expanded={open && options.length > 0}
+        aria-expanded={listShown}
         aria-controls={listId}
         aria-autocomplete="list"
         aria-activedescendant={open && options[active] ? `${listId}-${active}` : undefined}
@@ -99,18 +101,18 @@ export function TagCombo({ label, placeholder, exclude, onPick, allowNew, onBack
               e.preventDefault();
               pick(chosen ?? typed);
             }
-          } else if (e.key === 'Escape') {
-            if (open) {
-              e.stopPropagation();
-              setOpen(false);
-            }
+          } else if (e.key === 'Escape' && listShown) {
+            // Escape closes the suggestions, not the dialog around them: a dialog leaves the key
+            // alone once a control inside it has taken it.
+            e.preventDefault();
+            setOpen(false);
           } else if (e.key === 'Backspace' && text === '') {
             onBackspaceEmpty?.();
           }
         }}
-        className="h-9 w-full min-w-[8rem] bg-transparent px-1 text-[15px] text-ink outline-none placeholder:text-ink-3"
+        className="h-9 w-full min-w-[8rem] bg-transparent px-1 text-[16px] text-ink outline-none placeholder:text-ink-3 sm:text-[15px]"
       />
-      {open && options.length > 0 ? (
+      {listShown ? (
         <ul
           id={listId}
           // biome-ignore lint/a11y/noNoninteractiveElementToInteractiveRole: ARIA 1.2 combobox pattern; the input owns focus

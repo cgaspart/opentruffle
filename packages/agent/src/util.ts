@@ -25,14 +25,11 @@ function sortKeys(v: unknown): unknown {
 }
 
 /**
- * Token estimate used for budgets and the compaction trigger. The engine's tokenizer is not
- * reachable from core, so this is a conservative chars/4 heuristic (Qwen averages ~3.8–4.2
- * characters per token on English prose) plus a small per-message overhead for template tokens.
+ * Token estimate used for budgets and the compaction trigger (`estimateTokens` in
+ * @opentruffle/shared, so memory and dream count the same way), plus a small per-message overhead
+ * for template tokens.
  */
-export function estimateTokens(text: string): number {
-  if (!text) return 0;
-  return Math.ceil(text.length / 4);
-}
+export { estimateTokens } from '@opentruffle/shared';
 export const MESSAGE_OVERHEAD_TOKENS = 4;
 
 export function parseJsonObject(s: string | null | undefined): Record<string, unknown> | null {

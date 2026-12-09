@@ -49,6 +49,8 @@ export interface RegistryOptions extends InferenceDeps {
   hfToken?: string;
   /** Revision overrides per repo (branch, tag or commit). */
   revisions?: Record<string, string>;
+  /** Pinned sha256 per release asset, `<tag>/<asset>` (default DEFAULT_ASSET_DIGESTS in profiles.ts). */
+  assetDigests?: Record<string, string>;
   /** Extract a .tar.bz2 archive into an empty directory (default: `tar -xjf`). */
   extract?: (archive: string, destDir: string) => Promise<void>;
   /** Attempts per file after a network error (default 4). */
@@ -319,8 +321,21 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
     }>(`${gh}/repos/${src.repo}/releases/tags/${encodeURIComponent(src.tag)}`, false, signal);
     const asset = body.assets?.find((a) => a.name === src.asset);
     if (!asset) throw new RegistryError(`${src.repo} release ${src.tag} has no asset ${src.asset}`);
-    const digest =
+    const published =
       asset.digest && /^sha256:[0-9a-f]{64}$/i.test(asset.digest) ? asset.digest.slice(7).toLowerCase() : undefined;
+    // A pinned digest (profiles.ts DEFAULT_ASSET_DIGESTS) is the one the file must hash to. A pin
+    // that is not a sha256 is an error, never "no pin"; a release that now publishes another digest
+    // has had the asset replaced: refuse before downloading it.
+    const pinned = src.sha256?.trim().toLowerCase();
+    if (pinned !== undefined && !/^[0-9a-f]{64}$/.test(pinned)) {
+      throw new RegistryError(`${src.repo} ${src.tag}/${src.asset}: the pinned sha256 is not 64 hex characters`);
+    }
+    if (pinned && published && published !== pinned) {
+      throw new RegistryError(
+        `${src.repo} release ${src.tag}: ${src.asset} is not the pinned file (the release publishes sha256 ${published}, pinned ${pinned})`,
+      );
+    }
+    const digest = pinned ?? published;
     return {
       role: src.role,
       repo: src.repo,
@@ -547,6 +562,7 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
         const sources = modelSourcesFor(profile, {
           ...(po.includeDreamBase !== undefined ? { includeDreamBase: po.includeDreamBase } : {}),
           ...(o.revisions ? { revisions: o.revisions } : {}),
+          ...(o.assetDigests ? { assetDigests: o.assetDigests } : {}),
           // A plain pull uses the release-pinned commits; `update` follows each repo's main.
           ...(po.update ? { track: true } : {}),
         });

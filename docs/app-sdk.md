@@ -54,6 +54,8 @@ Each app needs at least one of `foreground`, `background` or `remote_mcp`. A `re
 
 `permissions_default` only takes effect when the manifest sets it explicitly. Without it, new connections follow the global permission (`default`).
 
+`network.egress` is a declaration, not an enforced allowlist. opentruffle does not filter an app's connections per host today: a container app on the `ot-apps` network can reach any address, whatever the list says. The list has one effect. A background-only app that declares `network` with an empty `egress` list, or that sets `requires_internet: false` and lists no hosts, runs its cycle with `--network none`. `ot apps validate` warns when `requires_internet` is true and the list is empty. List the hosts your app really contacts, so the person installing it can see them, and do not rely on the list to contain an app you do not trust.
+
 `default_schedule` takes the same forms as schedules elsewhere:
 
 - `{kind: interval, every: 15m, daily_window: ["08:00", "22:00"]}`
@@ -103,7 +105,7 @@ For `files` steps, the PWA sends each answer as `{"<id>": [{"name": "cert.pem", 
 
   Images larger than 200 MiB are refused. Secret values reach the container as `-e NAME` flags, with the values taken from the podman client's environment, so they never appear in `ps` or on disk.
 
-  Under rootless Podman the `ot-apps` bridge is only reachable inside Podman's network namespace, so the MCP port is published on `127.0.0.1` with a random host port (`podman port`), and core connects there. Every request carries the connection's app token.
+  On Linux the MCP port is never published to the host. Under rootless Podman the `ot-apps` bridge is only reachable inside Podman's network namespace, so core runs a small relay inside that namespace (`podman unshare --rootless-netns`). For each foreground container the relay listens on a Unix socket in a private directory and forwards to the container's `ot-apps` address; core reaches the socket through an in-process proxy on an ephemeral `127.0.0.1` port that only forwards requests carrying the connection's app token. An app whose port cannot be relayed is not started. Only where there is no rootless network namespace to enter (a remote Podman client, such as a Podman machine on macOS during development) is the port published on `127.0.0.1` with a random host port instead. Either way, every request carries the connection's app token.
 - **Process** runs the app as plain host processes. It gives no isolation beyond a scrubbed environment, so it is used only in dev mode, or for an explicit local path on a box without Podman. Code from a git URL always runs in a container outside dev mode: it needs Podman and a `build` or `image`, and the install is refused otherwise. The app runs as a child process:
   - with a scrubbed environment (only `PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR` and the `OT_*` variables);
   - in its source directory, as its own process group;
@@ -251,11 +253,13 @@ example apps to start from.
   - in dev mode, in a `0600` key file.
 
   Apps never see the vault. They get only their own connection's values, through the environment.
-- **Removing a connection.** This deletes its secrets, tools and schedule. "Purge data" also deletes its context items and files.
+- **Removing a connection.** This deletes its secrets, tools and schedule. What it brought in stays unless the removal also asks for it to be deleted ("Also delete what it brought in" in Settings → Apps, `purge_data=true` on the API), which deletes its context items and files as well.
 
 ## 5. The catalog
 
-The App Store index, `opentruffle/apps` → `index.json`, is a `CatalogIndex`. Each entry pins the image digest. The index is signed with minisign as `index.json.minisig` and verified against `/etc/opentruffle/minisign.pub`, or `$OT_APPS_PUBKEY`.
+No catalog has been published yet, so the App Store in Settings → Apps is empty; this section describes the format core expects.
+
+The App Store index is an `index.json` holding a `CatalogIndex`. Core fetches it from a built-in address (`DEFAULT_CATALOG_URL` in `packages/apps/src/catalog.ts`, an `apps` repository next to the release repository). Each entry pins the image digest. The index is signed with minisign as `index.json.minisig` and verified against `/etc/opentruffle/minisign.pub` (the release key the installer placed there), or `$OT_APPS_PUBKEY`.
 
 The manifests are covered too. Give each entry a `manifest_sha256` (hex SHA-256 of the manifest file) inside the signed index, or publish a detached `<manifest>.minisig` signed with the same key; a manifest that matches neither is refused. Outside dev mode, entries for image apps must pin `digest`.
 

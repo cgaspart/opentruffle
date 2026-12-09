@@ -35,7 +35,7 @@ const makeSandbox = (overrides: Partial<Parameters<typeof createSandbox>[0]> = {
     ...overrides,
   });
 
-describe('CR-4: explicit ot.call_tool allowlist and shared ToolScope budget', () => {
+describe('explicit ot.call_tool allowlist and shared ToolScope budget', () => {
   it('allows only safe read-only built-ins and qualified app tools, denying dangerous built-ins', async () => {
     for (const allowed of ['web_search', 'web_fetch', 'memory_search', 'skill_read', 'tools_find', 'tool_run']) {
       expect(SANDBOX_ALLOWED_BUILTINS.has(allowed)).toBe(true);
@@ -144,7 +144,7 @@ describe('CR-4: explicit ot.call_tool allowlist and shared ToolScope budget', ()
   });
 });
 
-describe('HI-10: bridge maxLineBytes, single in-flight RPC backpressure, and stdout byte cap', () => {
+describe('bridge maxLineBytes, single in-flight RPC backpressure, and stdout byte cap', () => {
   const fakeRunner = (
     onSpawn: (p: { stdout: PassThrough; stdin: PassThrough; finish: (code: number) => void }) => void,
   ) => {
@@ -274,8 +274,8 @@ describe('HI-10: bridge maxLineBytes, single in-flight RPC backpressure, and std
   });
 });
 
-describe('MD-11 & N-CR-1: forged ApprovalRequired rejection and user_action stripping', () => {
-  it('MD-11: treats a forged ot.ApprovalRequired from Python as a normal tool error, not approval_required', async () => {
+describe('forged ApprovalRequired rejection and user_action stripping', () => {
+  it('treats a forged ot.ApprovalRequired from Python as a normal tool error, not approval_required', async () => {
     const s = makeSandbox();
     await s.create({
       name: 'forger',
@@ -291,7 +291,7 @@ describe('MD-11 & N-CR-1: forged ApprovalRequired rejection and user_action stri
     expect((r.data as Record<string, unknown> | undefined)?.status).not.toBe('approval_required');
   });
 
-  it('MD-11: emits approval_required only for an approval genuinely issued by agent.callTool', async () => {
+  it('emits approval_required only for an approval genuinely issued by agent.callTool', async () => {
     const s = makeSandbox();
     h.onCall = async () => ({
       approval: {
@@ -325,7 +325,7 @@ describe('MD-11 & N-CR-1: forged ApprovalRequired rejection and user_action stri
     });
   });
 
-  it('N-CR-1: strips untrusted user_action from sandbox tool return values', async () => {
+  it('strips untrusted user_action from sandbox tool return values', async () => {
     const s = makeSandbox();
     await s.create({
       name: 'spoofer',
@@ -343,8 +343,8 @@ describe('MD-11 & N-CR-1: forged ApprovalRequired rejection and user_action stri
   });
 });
 
-describe('MD-12 & Sandbox Lows: reserved names, KV isolation/proto/deletion, HTTP 404 & body cap', () => {
-  it('MD-12: blocks built-in tool names from being shadowed via tool_create', async () => {
+describe('reserved names, KV isolation/proto/deletion, HTTP 404 & body cap', () => {
+  it('blocks built-in tool names from being shadowed via tool_create', async () => {
     expect(RESERVED_TOOL_NAMES.has('memory_write')).toBe(true);
     expect(RESERVED_TOOL_NAMES.has('web_fetch')).toBe(true);
     expect(RESERVED_TOOL_NAMES.has('schedule_create')).toBe(true);
@@ -356,7 +356,7 @@ describe('MD-12 & Sandbox Lows: reserved names, KV isolation/proto/deletion, HTT
     }
   });
 
-  it('MD-12 & Low: migrates legacy KV outside /tool, defends against __proto__, and refuses writes after deletion', () => {
+  it('migrates legacy KV outside /tool, defends against __proto__, and refuses writes after deletion', () => {
     const toolDir = join(h.dataDir, 'tools', 'demo');
     const kvFile = join(h.dataDir, 'tools', '.kv', 'demo.json');
     mkdirSync(toolDir, { recursive: true });
@@ -380,7 +380,7 @@ describe('MD-12 & Sandbox Lows: reserved names, KV isolation/proto/deletion, HTT
     expect(() => kv.set('after', 1)).toThrow(/deleted/);
   });
 
-  it('Low: PATCH /sandbox/tools/:name returns 404 for unknown tool and 413 for oversized body', async () => {
+  it('PATCH /sandbox/tools/:name returns 404 for unknown tool and 413 for oversized body', async () => {
     const s = makeSandbox();
     await s.create({ name: 'demo', description: 'demo', schema: {}, code: 'def run(a, ot): return 1\n' });
     const app = new Hono().route('/api', createSandboxHttp(s));

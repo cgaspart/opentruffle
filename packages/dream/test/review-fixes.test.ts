@@ -334,6 +334,14 @@ describe('nights that cannot be judged', () => {
     expect(night(h)?.error).toMatch(/authorship_margin 3/);
     expect(h.dream.store.countPending()).toBe(6);
   });
+
+  it('train on fewer held-out items only when the tuning lowers the pre-check (the demo stack does)', async () => {
+    h = harness({ tuning: { minJudgeItems: 3 } });
+    seedHistory(h, { authored: 3 });
+    await runNight(h);
+    expect(night(h)?.error ?? '').not.toMatch(/held-out personalization items/);
+    expect(h.trainer.calls.length).toBeGreaterThan(0);
+  });
 });
 
 describe('promotion and the core restart', () => {

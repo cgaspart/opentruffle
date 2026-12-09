@@ -64,7 +64,7 @@ function makeSettings(overrides: Partial<Settings> = {}): Settings {
   } as Settings;
 }
 
-describe('CR-10: Tailscale not_installed renders even when r.on is false', () => {
+describe('Tailscale not_installed renders even when r.on is false', () => {
   const notInstalled: RemoteStatus = {
     on: false,
     tailscale: 'not_installed',
@@ -89,7 +89,7 @@ describe('CR-10: Tailscale not_installed renders even when r.on is false', () =>
   });
 });
 
-describe('HI-19: AppGlyph icon validation, air-gap suppression & referrerPolicy', () => {
+describe('AppGlyph icon validation, air-gap suppression & referrerPolicy', () => {
   it('allows only constrained attachment/icon paths, raster data URIs, and https when not air-gapped', () => {
     expect(safeAppIconSrc(`/api/attachments/${'a'.repeat(32)}`, false)).toBe(`/api/attachments/${'a'.repeat(32)}`);
     expect(safeAppIconSrc(`/api/attachments/${'a'.repeat(32)}/thumb`, true)).toBe(
@@ -129,7 +129,7 @@ describe('HI-19: AppGlyph icon validation, air-gap suppression & referrerPolicy'
   });
 });
 
-describe('HI-20: href validation (isHttpUrl, safeVncUrl) & rel="noopener noreferrer"', () => {
+describe('href validation (isHttpUrl, safeVncUrl) & rel="noopener noreferrer"', () => {
   it('validates vnc_url strictly to same-origin /api/browser/vnc', () => {
     expect(safeVncUrl('/api/browser/vnc?profile=amc')).toBe('/api/browser/vnc?profile=amc');
     expect(safeVncUrl('/api/browser/vnc')).toBe('/api/browser/vnc');
@@ -171,7 +171,7 @@ describe('HI-20: href validation (isHttpUrl, safeVncUrl) & rel="noopener norefer
   });
 });
 
-describe('HI-21 & Web Low: clearLocalSession tears down every cache, draft and store', () => {
+describe('clearLocalSession tears down every cache, draft and store', () => {
   it('clears drafts, onboarding step, dream progress, image consent, stores and query cache', () => {
     const storage = new Map<string, string>();
     const prevStorage = globalThis.localStorage;
@@ -227,7 +227,7 @@ describe('HI-21 & Web Low: clearLocalSession tears down every cache, draft and s
   });
 });
 
-describe('HI-24 & MD-24: unified Dream query keys and accurate profile guidance', () => {
+describe('unified Dream query keys and accurate profile guidance', () => {
   it('shares identical Dream query keys between Dream view, Settings and Onboarding', () => {
     expect(dk.all).toEqual(qk.dreamAll);
     expect(dk.overview).toEqual(qk.dreamOverview);
@@ -244,7 +244,7 @@ describe('HI-24 & MD-24: unified Dream query keys and accurate profile guidance'
   });
 });
 
-describe('MD-27 & HI-3: CardActions confirmation displays real tool and summarized args', () => {
+describe('CardActions confirmation displays real tool and summarized args', () => {
   it('summarizes tool args cleanly and renders tool name inside ConfirmStrip', async () => {
     expect(summarizeToolArgs(undefined)).toBeNull();
     expect(summarizeToolArgs({})).toBeNull();
@@ -274,7 +274,7 @@ describe('MD-27 & HI-3: CardActions confirmation displays real tool and summariz
   });
 });
 
-describe('N-CR-1 & N-HI-20: UserActionInline security, source display, air-gap & session error handling', () => {
+describe('UserActionInline security, source display, air-gap & session error handling', () => {
   const baseNode: Node = {
     id: 1,
     thread_id: 0,
@@ -366,8 +366,8 @@ describe('N-CR-1 & N-HI-20: UserActionInline security, source display, air-gap &
   });
 });
 
-describe('N-MD-23, N-MD-25, N-MD-27 & Web Lows', () => {
-  it('UpdatesPanel has id="updates", shows AirgapNote and disables Check now under air-gap (N-MD-23)', async () => {
+describe('web robustness fixes', () => {
+  it('UpdatesPanel has id="updates", shows AirgapNote and disables Check now under air-gap', async () => {
     const qc = createQueryClient();
     qc.setQueryData(qk.settings, makeSettings({ airgap: true }));
     qc.setQueryData(sk.updates, {
@@ -390,7 +390,7 @@ describe('N-MD-23, N-MD-25, N-MD-27 & Web Lows', () => {
     expect(html).toContain('Update checks and downloads are off while air-gap is on.');
   });
 
-  it('suppresses https tool icons under air-gap while preserving data:image icons and invalidates globally on app events (N-MD-25)', async () => {
+  it('suppresses https tool icons under air-gap while preserving data:image icons and invalidates globally on app events', async () => {
     const qcAirgap = createQueryClient();
     qcAirgap.setQueryData(qk.settings, makeSettings({ airgap: true }));
     const remoteHtml = await render(
@@ -424,7 +424,7 @@ describe('N-MD-23, N-MD-25, N-MD-27 & Web Lows', () => {
     expect(spy).toHaveBeenCalledTimes(2);
   });
 
-  it('linkBrowserSignIn skips inline backtick code spans including spaces and double backticks (N-MD-27)', () => {
+  it('linkBrowserSignIn skips inline backtick code spans including spaces and double backticks', () => {
     expect(linkBrowserSignIn('Run `open /api/browser/vnc?profile=amc` to test.')).toBe(
       'Run `open /api/browser/vnc?profile=amc` to test.',
     );
@@ -436,7 +436,7 @@ describe('N-MD-23, N-MD-25, N-MD-27 & Web Lows', () => {
     );
   });
 
-  it('includes seconds in EVERY_UNITS for ScheduleEditor (Web Low)', () => {
+  it('includes seconds in EVERY_UNITS for ScheduleEditor', () => {
     expect(EVERY_UNITS.map((u) => u.unit)).toContain('s');
   });
 

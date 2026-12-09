@@ -16,7 +16,16 @@ export type CredentialKind = z.infer<typeof CredentialKind>;
 export const ApiKeyScope = z.enum(['infer', 'mcp', 'shortcuts', 'api', 'admin']);
 export type ApiKeyScope = z.infer<typeof ApiKeyScope>;
 
-export const Passphrase = z.string().min(10).max(1024);
+/**
+ * A new passphrase. The server hashes at most 1024 UTF-8 bytes, which non-ASCII text reaches well
+ * before 1024 characters, so the byte length is checked here too: a longer one is a validation
+ * error instead of a failure after the request has taken effect (a recovery code already spent).
+ */
+export const Passphrase = z
+  .string()
+  .min(10)
+  .max(1024)
+  .refine((s) => new TextEncoder().encode(s).length <= 1024, { message: 'passphrase is longer than 1024 bytes' });
 
 export const SetupRequest = z.object({
   passphrase: Passphrase,

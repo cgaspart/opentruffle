@@ -91,7 +91,7 @@ describe('a night that promotes', () => {
     expect(dataset.some((r) => r.type === 'anchor' && r.source === 'user_unchanged')).toBe(true);
     const lessonRec = dataset.find((r) => r.type === 'lesson');
     expect(JSON.stringify(lessonRec?.teacher_prompt)).toContain('<lesson>');
-    // Plaintext training dataset is purged once the night reaches a terminal state (MD-18).
+    // Plaintext training dataset is purged once the night reaches a terminal state.
     expect(existsSync(join(h.dataDir, 'dream', d.night, 'dataset.jsonl'))).toBe(false);
 
     // Lessons are consumed by this night.
@@ -477,6 +477,28 @@ describe('wake and resume', () => {
     expect(h2.supervisor.calls.map((c) => c.op)).toEqual(['restartCore', 'start']);
     await h2.close();
     await h.dream.wake();
+  });
+
+  it('a resumed night that then fails leaves no checkpoint behind', async () => {
+    h = harness({ outcome: 'hang', start: Date.UTC(2026, 11, 9, 1, 0) });
+    seedHistory(h, { before: T0 });
+    h.clock.advance(46 * MIN);
+    await h.dream.orchestrator.tick();
+    await h.trainer.started();
+    h.dream.noteActivity('user_message');
+    await h.dream.wake();
+    const dir = join(h.dataDir, 'dream', '2026-12-09');
+    expect(existsSync(join(dir, 'checkpoint', 'step.json'))).toBe(true);
+
+    // The resumed run crashes: the night is over, so its checkpoint (weights and optimizer state
+    // trained on the lessons) goes with the dataset.
+    h.trainer.outcome = 'fail';
+    h.clock.advance(46 * MIN);
+    await h.dream.orchestrator.tick();
+    await h.dream.whenIdle();
+    expect(night(h)?.status).toBe('failed');
+    expect(existsSync(join(dir, 'dataset.jsonl'))).toBe(false);
+    expect(existsSync(join(dir, 'checkpoint'))).toBe(false);
   });
 
   it('gives up resuming an aborted night after two attempts', async () => {

@@ -248,9 +248,13 @@ export class SettingsBackend extends MockBackend {
     this.routes = this.table();
   }
 
+  /** False: the box has no journal (no systemd), and `GET /system/logs` answers 501 like the box. */
+  private journal = true;
+
   override reset(): void {
     super.reset();
     this.st = freshState(false);
+    this.journal = true;
   }
 
   /** A brand-new box: not set up, nothing connected. */
@@ -367,10 +371,17 @@ export class SettingsBackend extends MockBackend {
         this.json(res, 200, { ok: true });
       }),
       r('POST', '/devices/:id/push', ({ res, m }) => {
+        // Like the box: the subscription is stored, `notify` is left as it was.
         const d = this.ensureDevice(m[1]!);
         d.has_push = true;
-        d.notify = true;
         this.json(res, 200, { ...d, current: d.id === 'dev_mock' });
+      }),
+      // Like the box: signing a device out forgets its push subscription.
+      r('POST', '/auth/logout', ({ req, res }) => {
+        for (const d of this.st.devices) if (d.id === 'dev_mock') d.has_push = false;
+        const s = this.session(req);
+        if (s) this.sessions.delete(s);
+        this.json(res, 200, { ok: true }, { 'set-cookie': 'ot_session=; Path=/; Max-Age=0' });
       }),
       r('GET', '/push/vapid', ({ res }) =>
         this.json(res, 200, {
@@ -1029,6 +1040,7 @@ export class SettingsBackend extends MockBackend {
         res.end(data);
       }),
       r('GET', '/system/logs', ({ res, url }) => {
+        if (!this.journal) return this.err(res, 501, 'journal_unavailable', 'journalctl: command not found');
         const unit = url.searchParams.get('unit') ?? 'opentruffle-core';
         const tail = Math.min(5000, Number(url.searchParams.get('tail') ?? 200));
         const n = Math.min(tail, 40);
@@ -1064,7 +1076,9 @@ export class SettingsBackend extends MockBackend {
   private newCodes(prefix: string): string[] {
     return Array.from(
       { length: 10 },
-      (_, k) => `${prefix}${String(k + 1).padStart(2, '0')}-${randomUUID().slice(0, 4).toUpperCase()}`,
+      // As long as the box's own codes (`XXXX-XXXX-XXXX`), so layouts are tested at the real width.
+      (_, k) =>
+        `${prefix}${String(k + 1).padStart(2, '0')}-${randomUUID().slice(0, 4)}-${randomUUID().slice(0, 4)}`.toUpperCase(),
     );
   }
 
@@ -1594,6 +1608,10 @@ export class SettingsBackend extends MockBackend {
     if (path === '/__fake/updates') {
       this.st.updates = { ...this.st.updates, ...(b as Partial<FakeUpdates>) };
       return this.json(res, 200, this.st.updates);
+    }
+    if (path === '/__fake/journal') {
+      this.journal = b.available !== false;
+      return this.json(res, 200, { available: this.journal });
     }
     if (path === '/__fake/state') {
       return this.json(res, 200, {

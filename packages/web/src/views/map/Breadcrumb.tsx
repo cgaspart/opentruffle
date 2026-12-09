@@ -4,7 +4,13 @@ import { Fragment } from 'react';
 import { cx } from '../../components/ui/cx';
 import { crumbsFor } from './model';
 
-/** Breadcrumb pill (§5.3, M2). The last crumb is where the map is; earlier ones zoom back out. */
+/**
+ * Breadcrumb pill (§5.3, M2). The last crumb is where the map is; earlier ones zoom back out.
+ *
+ * On a phone the pill shares its row with the time toggle and has room for little more than one
+ * label, so there the root is its icon alone and the crumbs between it and the last fold into "…".
+ * Before, two levels down, the crumbs ran on underneath the toggle and hid where the map was.
+ */
 export function Breadcrumb({
   path,
   onGo,
@@ -13,6 +19,7 @@ export function Breadcrumb({
   onGo: (id: string | null) => void;
 }) {
   const crumbs = crumbsFor(path);
+  const hasGap = crumbs.includes('gap');
   return (
     <nav
       aria-label="Map location"
@@ -30,9 +37,10 @@ export function Breadcrumb({
             );
           }
           const last = i === crumbs.length - 1;
+          const middle = i > 0 && !last;
           return (
             <Fragment key={c.id ?? 'all'}>
-              <li className={cx('flex min-w-0 items-center', !last && 'shrink-0')}>
+              <li className={cx('flex min-w-0 items-center', !last && 'shrink-0', middle && 'max-sm:hidden')}>
                 {last ? (
                   <span
                     aria-current="location"
@@ -53,12 +61,18 @@ export function Breadcrumb({
                     {c.id === null ? (
                       <DotsNine size={16} weight="bold" className="shrink-0" aria-hidden="true" />
                     ) : null}
-                    <span className="truncate">{c.label}</span>
+                    <span className={cx('truncate', c.id === null && 'max-sm:sr-only')}>{c.label}</span>
                   </button>
                 )}
               </li>
               {!last ? (
-                <li aria-hidden="true" className="shrink-0 text-ink-3">
+                <li aria-hidden="true" className={cx('shrink-0 text-ink-3', middle && 'max-sm:hidden')}>
+                  <CaretRight size={12} />
+                </li>
+              ) : null}
+              {i === 0 && !hasGap && crumbs.length > 2 ? (
+                <li aria-hidden="true" className="flex shrink-0 items-center gap-0.5 text-ink-3 sm:hidden">
+                  <span>…</span>
                   <CaretRight size={12} />
                 </li>
               ) : null}

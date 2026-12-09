@@ -128,7 +128,7 @@ describe('integration: full server against mock-llm', { timeout: 60_000 }, () =>
     const card = b.ot.core.proactive.cards.upsert({
       kind: 'text',
       title: 'Your usual coffee order',
-      body: 'Oat flat white from Devoción.',
+      body: 'Oat flat white from Tucán.',
       data: { markdown: '**Oat flat white**' },
       dedupe_key: 'it-coffee',
     });

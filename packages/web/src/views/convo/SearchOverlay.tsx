@@ -7,6 +7,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { IconButton } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
+import { useModalFocus } from '../../components/ui/Overlay';
 import { Spinner } from '../../components/ui/Spinner';
 import { api } from '../../lib/api';
 import { useThreads } from '../../lib/convo';
@@ -34,6 +35,7 @@ export function SearchOverlay() {
   const [scope, setScope] = useState<'all' | 'thread'>('all');
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const listId = useId();
   const navigate = useNavigate();
   const { data: threads } = useThreads();
@@ -55,6 +57,8 @@ export function SearchOverlay() {
   });
   const hits: SearchHit[] = query ? (data ?? []) : [];
 
+  // It is a modal dialog: Tab stays inside it and focus goes back to where it was on close.
+  const onModalKey = useModalFocus(open, panelRef, () => setOpen(false), true);
   useEffect(() => {
     if (open) {
       setActive(0);
@@ -103,6 +107,7 @@ export function SearchOverlay() {
             onClick={() => setOpen(false)}
           />
           <motion.div
+            ref={panelRef}
             role="dialog"
             aria-modal="true"
             aria-label="Search conversations"
@@ -111,7 +116,12 @@ export function SearchOverlay() {
             exit={{ opacity: 0, y: -8, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 460, damping: 36 }}
             className="glass-strong relative flex max-h-[min(640px,80dvh)] w-full max-w-[640px] flex-col self-start overflow-hidden rounded-[28px]"
-            onKeyDown={onKeyDown}
+            // The search's own keys first (Escape included), then the modal's, which keeps the key
+            // from the page beneath.
+            onKeyDown={(e) => {
+              onKeyDown(e);
+              onModalKey(e);
+            }}
           >
             <div className="flex items-center gap-2 border-b border-line p-2 pl-4">
               {isFetching ? (

@@ -257,11 +257,12 @@ const xml = new XMLParser({
   parseTagValue: false,
   parseAttributeValue: false,
   trimValues: true,
-  // Reject DOCTYPE/ENTITY outright before parsing and bound built-in entity expansion in parser.
+  // DOCTYPE/ENTITY declarations are rejected before parsing (FORBIDDEN_XML_DECL), so only the
+  // built-in entities (`&lt;`, `&amp;`, …) are ever expanded. Those only shrink the text, and a
+  // feed that carries its HTML escaped has hundreds per entry, so their number is not capped.
   processEntities: {
     enabled: true,
     maxEntityCount: 0,
-    maxTotalExpansions: 10_000,
     maxExpandedLength: 65_536,
   },
   htmlEntities: false,
@@ -544,7 +545,9 @@ const FEED_TYPES = /^application\/(rss\+xml|atom\+xml|rdf\+xml|feed\+json|json)$
 
 function attrs(tag: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const m of tag.matchAll(/([a-z_:][-a-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi)) {
+  // The lookbehind makes a name start only where a name can start; without it a long run of name
+  // characters with no `=` is rescanned from every position in the run.
+  for (const m of tag.matchAll(/(?<![-a-z0-9_:.])([a-z_:][-a-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi)) {
     out[m[1]!.toLowerCase()] = decodeEntities(m[2] ?? m[3] ?? m[4] ?? '');
   }
   return out;
@@ -552,7 +555,9 @@ function attrs(tag: string): Record<string, string> {
 
 /** Feed URLs an HTML page advertises with `<link rel="alternate" type="application/rss+xml">`. */
 export function discoverFeeds(html: string, pageUrl: string): string[] {
-  const head = html.slice(0, 256 * 1024);
+  // Nothing after the last `>` is a complete tag; leaving it out keeps the scan linear on `<link<link…`.
+  const start = html.slice(0, 256 * 1024);
+  const head = start.slice(0, start.lastIndexOf('>') + 1);
   const found: string[] = [];
   for (const m of head.matchAll(/<link\b[^>]*>/gi)) {
     const a = attrs(m[0]);

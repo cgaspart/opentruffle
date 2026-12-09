@@ -37,7 +37,7 @@ import { generateLessons } from './datagen.js';
 import { loadGenerationSuite, runGenerationEvals } from './evalgen.js';
 import { type EvalPackStatus, evalPackReason } from './evalpack.js';
 import { exportExtras, exportLessons, writeDataset } from './export.js';
-import { decide, expectedMetrics, MIN_JUDGE_ITEMS } from './gate.js';
+import { decide, expectedMetrics } from './gate.js';
 import { createIdleTracker, dreamWindow, type IdleTracker, localDate } from './idle.js';
 import { derivePalette } from './palette.js';
 import { type DreamRecord, type LessonRecord, publicDream } from './store.js';
@@ -204,9 +204,11 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
 
   function purgeTrainingArtifacts(night: string): void {
     const nightDir = join(ctx.paths.dream, night);
-    for (const file of ['dataset.jsonl', 'teacher_topk.safetensors']) {
+    // `checkpoint` holds the partly trained weights and optimizer state of an interrupted run (the
+    // trainer only clears it when it finishes); the `.tmp` file is a teacher cache cut off mid-write.
+    for (const file of ['dataset.jsonl', 'teacher_topk.safetensors', 'teacher_topk.safetensors.tmp', 'checkpoint']) {
       try {
-        rmSync(join(nightDir, file), { force: true });
+        rmSync(join(nightDir, file), { recursive: true, force: true });
       } catch (e) {
         log.warn('dream: could not purge training artifact', { night, file, err: errorMessage(e) });
       }
@@ -337,7 +339,6 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
         store.updateAdapter(row.adapter_id, { status: 'rejected' });
       }
       purgeTrainingArtifacts(night);
-      rmSync(join(ctx.paths.dream, night, 'checkpoint'), { recursive: true, force: true });
     }
     if (!row) {
       row = store.insertDream({ id: ctx.newId(), night, status: 'generating', duration, at });
@@ -478,7 +479,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
         // The gate promotes only on a personalization metric judged on enough held-out items:
         // without them the night cannot promote, so the lessons wait for a night that can.
         const judgeable = extras.personalizationMetrics.filter(
-          (k) => (extras.personalizationItems[k] ?? 0) >= MIN_JUDGE_ITEMS,
+          (k) => (extras.personalizationItems[k] ?? 0) >= ctx.tuning.minJudgeItems,
         );
         if (judgeable.length === 0) {
           const have = Object.entries(extras.personalizationItems)
@@ -488,7 +489,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
             summary: unjudgeableSummary(lx.exported.length),
             lessons_count: lx.exported.length,
             scored_tokens: lx.scoredTokens,
-            error: `still gathering: no held-out personalization items to judge a candidate (need ${MIN_JUDGE_ITEMS}${have ? `; have ${have}` : ''})`,
+            error: `still gathering: no held-out personalization items to judge a candidate (need ${ctx.tuning.minJudgeItems}${have ? `; have ${have}` : ''})`,
           });
           return;
         }

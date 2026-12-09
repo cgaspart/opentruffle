@@ -16,6 +16,7 @@ import { formatBytes } from '../../lib/time';
 import { errorMessage, toast } from '../../lib/toast';
 import { AskCapsule } from '../../shell/BottomBar';
 import { QuickMenu } from '../../shell/QuickMenu';
+import { quoteText } from './format';
 import { useConvoUi } from './store';
 import { VoiceInput } from './VoiceInput';
 
@@ -40,7 +41,7 @@ function ReplyPreview({ nodeId, onClear }: { nodeId: number; onClear: () => void
       data-testid="reply-preview"
     >
       <span className="shrink-0 text-ink-3">Replying to</span>
-      <span className="min-w-0 flex-1 truncate text-ink">{node?.content || '…'}</span>
+      <span className="min-w-0 flex-1 truncate text-ink">{(node && quoteText(node)) || '…'}</span>
       <IconButton label="Cancel reply" size="sm" onClick={onClear}>
         <X size={14} />
       </IconButton>
@@ -300,7 +301,7 @@ export function Composer({
                   aria-checked={runMode === m}
                   onClick={() => setMode(m)}
                   className={cx(
-                    'rounded-full px-3 py-1 font-medium transition-colors',
+                    "relative rounded-full px-3 py-1 font-medium transition-colors [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:-inset-y-2 [@media(pointer:coarse)]:after:content-['']",
                     runMode === m ? 'bg-ink text-canvas' : 'text-ink-2 hover:text-ink',
                   )}
                 >
@@ -380,6 +381,7 @@ export function Composer({
           <textarea
             ref={areaRef}
             id={`composer-${threadId}`}
+            data-bar-field=""
             rows={1}
             value={text}
             onChange={(e) => {
@@ -392,8 +394,11 @@ export function Composer({
             enterKeyHint={isTouchPrimary() ? 'enter' : 'send'}
             className="composer-field no-scrollbar max-h-[38vh] min-h-10 min-w-0 flex-1 resize-none bg-transparent px-1 py-[9px] text-[16px] leading-[22px] text-ink outline-none placeholder:text-ink-3"
           />
+          {/* On a phone, Stop and Send together leave no room for the text: the mic steps aside
+              until the draft is sent or cleared. */}
           <VoiceInput
             key={threadId}
+            stepAside={runActive && canSend}
             onTranscript={(t, how) => {
               if (how === 'hold') {
                 submit({ text: t, voice: true });

@@ -135,7 +135,7 @@ writable. Run it with `--group-add keep-groups` so that user's `video`/`render` 
 `/dev/kfd` and `/dev/dri`, and mount the eval pack read-only at `/evals`:
 
 ```
-podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups --memory 96g \
+podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups --memory 96g --network none \
   -v models/core-hf:/base:ro -v dream/<night>:/work -v adapters:/adapters -v evals:/evals:ro \
   ot-dream-trainer ot-dream run --config /work/config.json
 ```

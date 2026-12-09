@@ -104,7 +104,7 @@ describe('nextTick', () => {
     expect(ticksBetween({ kind: 'times', run_times: ['09:00'] }, T0, T0 + 3 * DAY, 'UTC')).toBe(3);
   });
 
-  it('fitAllowed advances times and cron on disallowed days to the next scheduled time, not midnight (MD-4)', () => {
+  it('fitAllowed advances times and cron on disallowed days to the next scheduled time, not midnight', () => {
     // 2026-12-12 is a Saturday.
     const sat = utc(12, 10, 30);
     const times = { kind: 'times', run_times: ['09:00'], forbidden_days: ['sat', 'sun'] } satisfies ScheduleSpec;

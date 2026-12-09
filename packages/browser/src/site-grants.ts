@@ -17,9 +17,9 @@ import { DEFAULT_PROFILE, PROFILE_RE } from './driver.js';
 import { blockedIp, isLocalNetworkHost, normaliseHost } from './urls.js';
 
 // ---------------------------------------------------------------------------
-// Per-site navigation grants (Truffle Browser terms: the assistant uses authenticated sites
-// "only after you have explicitly logged into those sites and granted it permission to navigate
-// them"). Signing in is not enough: once a profile holds a sign-in (the user opened the noVNC
+// Per-site navigation grants: the assistant uses a site the user is signed in to only after the
+// user has signed in there and has also allowed it to browse that site.
+// Signing in is not enough: once a profile holds a sign-in (the user opened the noVNC
 // sign-in for it), the browser tools only show pages of sites the user granted for that profile.
 // Profiles nobody signed in to browse anonymously, as before.
 //
@@ -372,7 +372,7 @@ export interface SiteGrants {
 export function createSiteGrants(o: { profilesDir: string; grantsFile?: string; now: () => number }): SiteGrants {
   const profilesDir = resolve(o.profilesDir);
   // Store grants outside `/profiles` by default so an un-sandboxed browser inside the container
-  // cannot rewrite its own permissions (N-CR-3).
+  // cannot rewrite its own permissions.
   const file = resolve(o.grantsFile ?? join(dirname(profilesDir), SITE_GRANTS_FILE));
   const legacyFile = join(profilesDir, LEGACY_SITE_GRANTS_FILE);
   let cache: FileShape | null = null;

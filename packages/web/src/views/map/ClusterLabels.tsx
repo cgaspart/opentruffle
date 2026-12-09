@@ -3,7 +3,7 @@ import { motion, useReducedMotion } from 'motion/react';
 import { useEffect, useMemo, useRef } from 'react';
 import { cx } from '../../components/ui/cx';
 import { REVEAL_MS } from './animate';
-import { compareLabels, labelOpacity, placeLabels } from './camera';
+import { compareLabels, labelLift, labelOpacity, placeLabels } from './camera';
 import { childrenOf, clusterColor, labelCandidates, type MapIndex } from './model';
 import { ensureProcessed, forwardWheel, type Insets, isAlive, screenRadius } from './sigma-camera';
 
@@ -11,8 +11,10 @@ const NO_INSETS: Insets = { top: 0, bottom: 0 };
 
 /**
  * Cluster labels (§5.3 `ClusterLabels`): an HTML overlay positioned with `graphToViewport` on
- * every sigma frame, fading by zoom level. Positions are written straight to the DOM so panning
- * never re-renders React. Labels never overlap (`placeLabels`): a less important one that would
+ * every sigma frame, fading by zoom level. The pill of a cluster that is small on screen sits
+ * just above its dots (`labelLift`); a big cluster's sits on its centre. Positions are written
+ * straight to the DOM so panning never re-renders React.
+ * Labels never overlap (`placeLabels`): a less important one that would
  * collide is hidden until zooming in separates them, so every visible pill can be read and a tap
  * opens the cluster it names.
  */
@@ -52,17 +54,20 @@ export function ClusterLabels({
         if (el) sizes.set(c.id, { w: el.offsetWidth, h: el.offsetHeight });
       }
       const state = candidates.map((c) => {
-        const p = sigma.graphToViewport({ x: c.x, y: c.y });
-        const onScreen = p.x > -80 && p.x < width + 80 && p.y > -40 && p.y < height + 40;
+        const centre = sigma.graphToViewport({ x: c.x, y: c.y });
+        const onScreen = centre.x > -80 && centre.x < width + 80 && centre.y > -40 && centre.y < height + 40;
+        const radiusPx = onScreen ? screenRadius(sigma, c) : 0;
         const opacity = onScreen
           ? labelOpacity({
-              radiusPx: screenRadius(sigma, c),
+              radiusPx,
               depth: c.depth,
               hasChildren: childrenOf(index, c.id).length > 0,
               viewportMin: vmin,
               focusDepth,
             })
           : 0;
+        // A small cluster's pill sits just above its dots, not on top of them.
+        const p = { x: centre.x, y: centre.y - labelLift(radiusPx, sizes.get(c.id)?.h ?? 0) };
         return { c, p, opacity };
       });
       // Labels that would overlap a more important one step aside until zooming separates them.
@@ -132,11 +137,16 @@ export function ClusterLabels({
             onClick={() => onOpen(c.id)}
             style={{ visibility: 'hidden', opacity: 0 }}
             className={cx(
-              'pointer-events-auto absolute top-0 left-0 inline-flex max-w-[260px] items-center gap-1.5 rounded-full px-3 whitespace-nowrap transition-[background,box-shadow] duration-150 will-change-transform focus-visible:outline-2 focus-visible:outline-accent',
+              'pointer-events-auto absolute top-0 left-0 inline-flex max-w-[min(320px,calc(100%-12px))] items-center gap-1.5 rounded-full px-3 whitespace-nowrap transition-[background,box-shadow] duration-150 will-change-transform focus-visible:outline-2 focus-visible:outline-accent',
               top
                 ? 'glass h-9 font-serif text-[16.5px] text-ink hover:bg-glass-strong'
                 : 'h-7 bg-[color-mix(in_oklab,var(--glass-strong)_75%,transparent)] text-[12.5px] font-medium text-ink-2 hover:text-ink',
-              accentCluster === c.id && 'shadow-[0_0_0_3px_var(--accent-soft)] ring-1 ring-accent',
+              // On the glass pill the mark is one shadow that replaces the surface's own, so it
+              // carries the float too.
+              accentCluster === c.id &&
+                (top
+                  ? 'shadow-[0_0_0_1px_var(--accent),0_0_0_4px_var(--accent-soft),var(--shadow-float)]'
+                  : 'shadow-[0_0_0_3px_var(--accent-soft)] ring-1 ring-accent'),
             )}
             aria-label={`${c.label}, ${c.size} item${c.size === 1 ? '' : 's'}`}
           >

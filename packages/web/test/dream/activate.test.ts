@@ -65,7 +65,7 @@ describe('awaitActivation (a rollback lands after its 202)', () => {
     expect(fetches()).toBe(before);
   });
 
-  it('skips polling when adapters do not serve under the current profile (N-MD-21)', async () => {
+  it('skips polling when adapters do not serve under the current profile', async () => {
     const { qc, fetches } = setup(() => 'a-new', { mode: 'disabled_profile' });
     await qc.refetchQueries({ queryKey: dk.overview });
     const before = fetches();
@@ -73,14 +73,14 @@ describe('awaitActivation (a rollback lands after its 202)', () => {
     expect(fetches()).toBe(before);
   });
 
-  it('stops immediately on fetch error instead of looping for 120 s (N-MD-21)', async () => {
+  it('stops immediately on fetch error instead of looping for 120 s', async () => {
     const { qc, fetches } = setup(() => 'a-new', { failOnCall: 2 });
     await qc.refetchQueries({ queryKey: dk.overview });
     expect(await awaitActivation(qc, 'a-old', { sleep: noSleep })).toBe(false);
     expect(fetches()).toBe(2);
   });
 
-  it('cancels an older polling loop when a newer activation or cancel starts (N-MD-21)', async () => {
+  it('cancels an older polling loop when a newer activation or cancel starts', async () => {
     let releaseFirst!: () => void;
     const gate = new Promise<void>((r) => {
       releaseFirst = r;
@@ -96,7 +96,7 @@ describe('awaitActivation (a rollback lands after its 202)', () => {
     expect(fetches()).toBe(before);
   });
 
-  it('honors AbortSignal immediately (N-MD-21)', async () => {
+  it('honors AbortSignal immediately', async () => {
     const ac = new AbortController();
     ac.abort();
     const { qc, fetches } = setup(() => 'a-new');

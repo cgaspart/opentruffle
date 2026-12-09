@@ -98,6 +98,23 @@ describe('app bundle uploads', () => {
     );
   });
 
+  it('refuses the unpacked upload given as a local path outside dev mode', async () => {
+    h = harness({ dev: false });
+    const appsDir = join(h.dataDir, 'apps');
+    const up = storeBundle(appsDir, tar([{ name: 'opentruffle.app.yaml', data: MANIFEST }]));
+    const dir = uploadedBundleDir(appsDir, up.source)!;
+    m = apps(h);
+    // Without Podman an explicit local path runs as a host process; the folder an upload was
+    // unpacked into must not count as one.
+    for (const req of [{ source: dir }, { source: dir, kind: 'local' as const }, { source: `file://${dir}` }]) {
+      const s = await m.install(req);
+      const done = await m.installer.settled(s.id);
+      expect(done, JSON.stringify(req)).toMatchObject({ status: 'error' });
+      expect(done?.error).toMatch(/inside opentruffle's data directory/);
+    }
+    expect(m.repo.app('dev.example.uploaded')).toBeFalsy();
+  });
+
   it('serves POST /apps/bundles with media type and size checks', async () => {
     h = harness();
     m = apps(h);

@@ -236,10 +236,15 @@ test.describe('onboarding', () => {
     await page.getByLabel('Repeat it').fill('short');
     await page.getByRole('button', { name: 'Create passphrase' }).click();
     await expect(page.getByText(/at least 10 characters/)).toBeVisible();
+    // The length rule is about the first field, so that is the one marked.
+    await expect(page.getByLabel('Passphrase', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.getByLabel('Repeat it')).not.toHaveAttribute('aria-invalid', 'true');
     await page.getByLabel('Passphrase', { exact: true }).fill(NEW_PASSPHRASE);
     await page.getByLabel('Repeat it').fill(`${NEW_PASSPHRASE}!`);
     await page.getByRole('button', { name: 'Create passphrase' }).click();
     await expect(page.getByText(/do not match/)).toBeVisible();
+    await expect(page.getByLabel('Repeat it')).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.getByLabel('Passphrase', { exact: true })).not.toHaveAttribute('aria-invalid', 'true');
     expect(await requestsTo(fake, 'POST', '/auth/setup')).toHaveLength(0);
     expect((await fake.state()).setupComplete).toBe(false);
   });

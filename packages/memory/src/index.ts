@@ -197,6 +197,18 @@ function buildModule(deps: MemoryModuleDeps): MemoryModuleFull {
 /** Build the memory module and register its jobs (`memory.reflect|embed|sweep|weekly_review|caption`). */
 export const createMemory = ((deps: MemoryModuleDeps): MemoryModuleFull => {
   const m = buildModule(deps);
+  // Deleting a source's data (packages/apps purge.ts) drops an entity's summary and the search
+  // chunk that carried it, and has no indexer: write the name-and-aliases chunk again here. A no-op
+  // for this module's own summary changes, whose chunk is already right.
+  deps.bus.on('memory.changed', (e) => {
+    const { entity, op, id, cause } = e.payload;
+    if (entity !== 'entity' || op !== 'update' || cause !== 'summary' || !id) return;
+    try {
+      m.entities.reindex(id);
+    } catch (err) {
+      m.ctx.log.warn('could not reindex an entity whose summary changed', { err: String(err), id });
+    }
+  });
   if (deps.registerJobs !== false) {
     deps.jobs.register(JOB_TYPES.memoryReflect, (p, jctx) => m.reflector.job(p, jctx), { concurrency: 1 });
     deps.jobs.register(JOB_TYPES.memoryEmbed, (p, jctx) => m.indexer.embedJob(p, jctx), { concurrency: 1 });

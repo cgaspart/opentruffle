@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { newId as kernelNewId, RetryAfterError } from '@opentruffle/kernel';
 import {
+  AGENT_LIMITS,
   type AgentDeps,
   type AgentModule,
   type Approval,
@@ -24,7 +25,13 @@ import { createAgentHttp } from './http.js';
 import { LinkUnfurler } from './link-previews.js';
 import { LONG_JOB_THREAD_KINDS, type LongContextRunner, LongJobs, longJobTool } from './long-jobs.js';
 import { NodeStore } from './nodes.js';
-import { ANSWER_RESERVE_TOKENS, COMPACTION_JOB_PRIORITY, type RunLimits, RunManager } from './run-manager.js';
+import {
+  ANSWER_RESERVE_TOKENS,
+  COMPACTION_JOB_PRIORITY,
+  DEFAULT_CONTEXT_LIMIT_TOKENS,
+  type RunLimits,
+  RunManager,
+} from './run-manager.js';
 import { RunStore } from './runs.js';
 import { createPiRuntime } from './runtime/pi.js';
 import type { AgentRuntime } from './runtime/types.js';
@@ -137,7 +144,7 @@ export interface AgentOptions {
   newId?: () => string;
   /** Mark runs interrupted by a restart fence-lost and resume queued runs (default true). */
   recover?: boolean;
-  /** Defer boot recovery until the composition root calls `agent.recover()` (N-CR-4). */
+  /** Defer boot recovery until the composition root calls `agent.recover()`. */
   deferRecover?: boolean;
   /** How often a run held back by Dream training re-checks (default 15 s). */
   dreamPollMs?: number;
@@ -265,6 +272,23 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     prompt: prompt('reviewer.md'),
   });
   const gate = createPermissionGate({ db, clock, settings, log, reviewer });
+  // The request limit follows the engine's real per-slot context (ctx_total / parallel, §2.4).
+  const engines = deps.config?.engines;
+  const slotCtx =
+    engines && engines.parallel > 0
+      ? Math.floor(engines.ctx_total / engines.parallel)
+      : CORE_ENGINE_DEFAULTS.ctxPerSlot;
+  const contextLimitTokens = deps.limits?.contextLimitTokens ?? Math.max(8192, slotCtx - ANSWER_RESERVE_TOKENS);
+  // The §4.5 budgets are sized for a 131K slot. On a smaller one (the installer lowers ctx_total
+  // on machines short of KV memory) they shrink with it: a trigger above the request limit would
+  // never fire, and every run on a thread between the two would fail as too long.
+  const ctxScale = Math.min(1, contextLimitTokens / DEFAULT_CONTEXT_LIMIT_TOKENS);
+  const compactionLimits: Partial<CompactionLimits> = {
+    compactionTriggerTokens: Math.floor(AGENT_LIMITS.compactionTriggerTokens * ctxScale),
+    compactionChunkTokens: Math.floor(AGENT_LIMITS.compactionChunkTokens * ctxScale),
+    summaryRecompactTokens: Math.floor(AGENT_LIMITS.summaryRecompactTokens * ctxScale),
+    ...(deps.limits ?? {}),
+  };
   const compactor = new Compactor({
     nodes,
     threads,
@@ -276,7 +300,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     log,
     prompt: prompt('compaction.md'),
     isThreadActive: (id) => manager?.isRunning(id) ?? false,
-    ...(deps.limits ? { limits: deps.limits } : {}),
+    limits: compactionLimits,
   });
   const unfurler = new LinkUnfurler({ nodes, registry, settings, log });
   const userActions = new UserActions({ db, nodes, threads, clock, log });
@@ -295,16 +319,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       log.warn('could not resolve user actions after an install', { app: e.payload.app_id, err: String(err) });
     }
   });
-  // The request limit follows the engine's real per-slot context (ctx_total / parallel, §2.4).
-  const engines = deps.config?.engines;
-  const slotCtx =
-    engines && engines.parallel > 0
-      ? Math.floor(engines.ctx_total / engines.parallel)
-      : CORE_ENGINE_DEFAULTS.ctxPerSlot;
-  const runLimits: Partial<RunLimits> = {
-    contextLimitTokens: Math.max(8192, slotCtx - ANSWER_RESERVE_TOKENS),
-    ...(deps.limits ?? {}),
-  };
+  const runLimits: Partial<RunLimits> = { ...(deps.limits ?? {}), contextLimitTokens };
   const mgr = new RunManager({
     db,
     bus,

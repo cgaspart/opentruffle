@@ -51,7 +51,13 @@ export function QuickMenu({ open, onClose, lead }: { open: boolean; onClose: () 
       const t = e.target as HTMLElement;
       if (el && !el.contains(t) && !t.closest('[aria-label="Quick actions"]')) onClose();
     };
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const opener = document.activeElement as HTMLElement | null;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      onClose();
+      // The menu took focus when it opened; Escape hands it back to the button that opened it.
+      opener?.focus?.({ preventScroll: true });
+    };
     document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
     const first = ref.current?.querySelector<HTMLElement>('[role="menuitem"]');

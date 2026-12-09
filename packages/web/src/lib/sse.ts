@@ -152,6 +152,13 @@ export interface EventStreamOptions {
   onSeq?: (seq: number) => void;
   /** Backoff schedule in ms; the last value repeats. Jitter of ±20% is applied. */
   backoff?: readonly number[];
+  /**
+   * Drop and reopen a connection that has delivered nothing for this long (default 45 s; 0 turns
+   * the check off). The box writes a keep-alive comment every 15 s, so silence means the
+   * connection is dead even when the socket never reports it (a phone that changed networks or
+   * woke from sleep).
+   */
+  idleTimeoutMs?: number;
   random?: () => number;
   setTimeout?: (fn: () => void, ms: number) => unknown;
   clearTimeout?: (h: unknown) => void;
@@ -167,6 +174,7 @@ export interface EventStream {
 }
 
 const DEFAULT_BACKOFF = [500, 1000, 2000, 4000, 8000, 15000, 30000] as const;
+const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
 
 export function createEventStream(o: EventStreamOptions): EventStream {
   const doFetch = (...a: Parameters<typeof fetch>) => (o.fetch ?? globalThis.fetch)(...a);
@@ -174,6 +182,7 @@ export function createEventStream(o: EventStreamOptions): EventStream {
   const rand = o.random ?? Math.random;
   const st = o.setTimeout ?? ((fn: () => void, ms: number) => globalThis.setTimeout(fn, ms));
   const ct = o.clearTimeout ?? ((h: unknown) => globalThis.clearTimeout(h as ReturnType<typeof setTimeout>));
+  const idleMs = o.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
 
   let lastSeq = o.since ?? -1;
   let status: StreamStatus = 'idle';
@@ -245,10 +254,29 @@ export function createEventStream(o: EventStreamOptions): EventStream {
     if (!running) return;
     ctrl = new AbortController();
     const myCtrl = ctrl;
+    // Idle watchdog (see `idleTimeoutMs`): armed while connecting and again on every chunk.
+    let stalled = false;
+    let idle: ReturnType<typeof globalThis.setTimeout> | null = null;
+    const disarm = () => {
+      if (idle !== null) globalThis.clearTimeout(idle);
+      idle = null;
+    };
+    const arm = () => {
+      if (idleMs <= 0) return;
+      disarm();
+      idle = globalThis.setTimeout(() => {
+        idle = null;
+        stalled = true;
+        myCtrl.abort();
+      }, idleMs);
+    };
+    /** stop() or reconnect() took over; an abort by the watchdog alone still reconnects from here. */
+    const superseded = () => !running || ctrl !== myCtrl || (myCtrl.signal.aborted && !stalled);
     setStatus(opened ? 'reconnecting' : 'connecting');
     const headers: Record<string, string> = { accept: 'text/event-stream' };
     const resumed = lastSeq >= 0;
     if (resumed) headers['last-event-id'] = String(lastSeq);
+    arm();
     let res: Response;
     try {
       res = await doFetch(`${o.baseUrl ?? ''}${API_PREFIX}/events`, {
@@ -258,21 +286,26 @@ export function createEventStream(o: EventStreamOptions): EventStream {
         signal: myCtrl.signal,
       });
     } catch {
-      if (myCtrl.signal.aborted) return;
+      disarm();
+      if (superseded()) return;
       schedule();
       return;
     }
     if (myCtrl.signal.aborted || !running) {
+      disarm();
       void res.body?.cancel().catch(() => {});
+      if (!superseded()) schedule();
       return;
     }
     if (res.status === 401) {
+      disarm();
       void res.body?.cancel().catch(() => {});
       running = false;
       setStatus('unauthorized');
       return;
     }
     if (!res.ok || !res.body) {
+      disarm();
       void res.body?.cancel().catch(() => {});
       schedule();
       return;
@@ -285,19 +318,22 @@ export function createEventStream(o: EventStreamOptions): EventStream {
     if (wasOpened) o.onReconnect?.();
     const parser = new SseParser(handle);
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    arm();
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
+        arm();
         parser.push(value);
       }
     } catch {
       // network drop: fall through to reconnect
     } finally {
+      disarm();
       void reader.cancel().catch(() => {});
       parser.end();
     }
-    if (myCtrl.signal.aborted || !running) return;
+    if (superseded()) return;
     schedule();
   }
 

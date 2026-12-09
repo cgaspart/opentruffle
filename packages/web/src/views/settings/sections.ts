@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   SpeakerHigh,
   UserCircle,
+  Wrench,
 } from '@phosphor-icons/react';
 import { type ComponentType, type LazyExoticComponent, lazy } from 'react';
 
@@ -95,7 +96,7 @@ export const SECTIONS: readonly SectionDef[] = [
     title: 'Tools',
     blurb: 'Tools it wrote for itself and the skills it reads',
     group: 'Assistant',
-    icon: Code,
+    icon: Wrench,
     component: load(() => import('./tools/ToolsSection'), 'ToolsSection'),
   },
   {
@@ -109,7 +110,7 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'dream',
     title: 'Dreaming',
-    blurb: 'Nightly learning window, duration and adapters',
+    blurb: 'Nightly learning window, how deep it goes and saved versions',
     group: 'Assistant',
     icon: MoonStars,
     component: load(() => import('./dream/DreamSection'), 'DreamSection'),

@@ -75,6 +75,11 @@ ot remote on [--login-server https://headscale.example]
 Turning air-gap off or remote access on changes the box's exposure. Do it only on the user's
 explicit request.
 
+Air-gap mode blocks the internet for the service user and its containers. The local network
+stays reachable, and turning it on also turns remote access off, so a session over Tailscale
+ends. `ot airgap status` and every switch make one test connection to `1.1.1.1:443`: it must
+fail while air-gap is on.
+
 ## Backups and restore
 
 ```sh
@@ -93,6 +98,14 @@ file path) it stops `opentruffle-core`, puts the backup in place and starts core
 the current database is kept as `db/opentruffle.sqlite.pre-restore-<timestamp>` (with its WAL). It
 discards everything since the backup from the live database, so restore only when the user asks for
 it.
+
+Tell the user two things before a restore. The passphrase and the recovery codes go back to what
+they were when the backup was made. Through core, devices, API keys and passkeys revoked since the
+backup stay revoked; a restore done on the box puts the database back exactly as it was, so
+anything revoked since then has to be revoked again.
+
+Backups are not encrypted, are kept on the box's own disk and do not include attachments. Copy
+them elsewhere if the user wants protection against a failed disk.
 
 ## Factory reset, updates
 

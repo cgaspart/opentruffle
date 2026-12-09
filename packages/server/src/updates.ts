@@ -23,11 +23,11 @@ import type { ServerState } from './state.js';
 
 const VERSION_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/;
 const MAX_NOTES = 8000;
-/** Max release metadata JSON size (1 MiB, N-HI-2). */
+/** Max release metadata JSON size (1 MiB). */
 export const MAX_RELEASE_JSON_BYTES = 1024 * 1024;
-/** Max minisign signature file size (64 KiB, N-HI-2). */
+/** Max minisign signature file size (64 KiB). */
 export const MAX_SIG_BYTES = 64 * 1024;
-/** Max release tarball size (8 GiB, N-HI-2). */
+/** Max release tarball size (8 GiB). */
 export const MAX_TARBALL_BYTES = 8 * 1024 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 
@@ -67,7 +67,7 @@ function isPrivateOrSpecialIp(ip: string): boolean {
   return true;
 }
 
-/** Validate that an update/download URL is a public `https:` URL (blocking HTTP downgrade & SSRF, N-HI-2). */
+/** Validate that an update/download URL is a public `https:` URL (blocking HTTP downgrade & SSRF). */
 export async function assertPublicHttpsUrl(raw: string, resolveDns: boolean): Promise<URL> {
   let u: URL;
   try {
@@ -269,7 +269,7 @@ export class Updates {
   private readonly dir: string;
   /** The download in flight (one at a time, shared by the daily check and the owner's buttons). */
   private inflight: { version: string; done: Promise<void>; controller: AbortController } | null = null;
-  /** Single-flight guard for `startDownload()` refresh + stage initiation (N-HI-2). */
+  /** Single-flight guard for `startDownload()` refresh + stage initiation. */
   private startingDownload: Promise<UpdateStatus> | null = null;
   private downloadError: string | null = null;
   private applyAfterDownload = false;
@@ -283,7 +283,7 @@ export class Updates {
     if (this.repo !== DEFAULT_GITHUB_REPO) d.log.info('release updates come from a fork', { repo: this.repo });
   }
 
-  /** Abort any active download (called when air-gap is enabled or on shutdown, N-HI-2). */
+  /** Abort any active download (called when air-gap is enabled or on shutdown). */
   abortDownload(): void {
     this.applyAfterDownload = false;
     this.inflight?.controller.abort(new UpdateError('airgap', 'updates are off in air-gap mode'));
@@ -359,7 +359,7 @@ export class Updates {
     }
   }
 
-  /** Fetch a public `https:` URL with manual redirect validation and air-gap enforcement (N-HI-2). */
+  /** Fetch a public `https:` URL with manual redirect validation and air-gap enforcement. */
   private async fetchPublicHttps(
     rawUrl: string,
     o: { headers?: Record<string, string>; signal: AbortSignal },
@@ -458,8 +458,8 @@ export class Updates {
 
   /**
    * Download the release's tarball and signature into `<data>/updates/<v>/` and mark it staged.
-   * The owner is told when it starts (Truffle's "notified while downloading") and when it is
-   * ready. Throws when the release has no linux-x64 assets or a download fails.
+   * The owner is told when it starts and when it is ready. Throws when the release has no
+   * linux-x64 assets or a download fails.
    */
   private stage(rel: GithubRelease, latest: string): Promise<void> {
     if (this.inflight) {
@@ -617,7 +617,7 @@ export class Updates {
       this.followDownload(this.inflight.done);
       return this.status();
     }
-    // Single-flight across concurrent `startDownload()` calls so only one refresh+stage runs (N-HI-2).
+    // Single-flight across concurrent `startDownload()` calls so only one refresh+stage runs.
     if (this.startingDownload) {
       await this.startingDownload;
       return this.status();

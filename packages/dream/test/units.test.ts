@@ -39,10 +39,24 @@ import {
   type TermIndex,
   zonedTime,
 } from '../src/index.js';
+import { completionTokens, estimateTokens } from '../src/util.js';
 
 // ---------------------------------------------------------------------------
 // lint
 // ---------------------------------------------------------------------------
+
+describe('token estimate', () => {
+  it('counts CJK and other non-Latin text the way the agent does, not as four characters per token', () => {
+    expect(estimateTokens('lorem ipsum dolor sit amet')).toBe(7);
+    expect(estimateTokens('今天的会议改到下午三点'.repeat(100))).toBe(1100);
+    expect(estimateTokens('안녕하세요'.repeat(10))).toBe(50);
+    expect(estimateTokens('Привет'.repeat(10))).toBe(30);
+    expect(estimateTokens(null)).toBe(0);
+    expect(estimateTokens(undefined)).toBe(0);
+    // What the trainer is budgeted for: a Chinese completion is not a quarter of its size.
+    expect(completionTokens({ role: 'assistant', content: '好的，我明天上午十点提醒你。' })).toBe(14);
+  });
+});
 
 describe('lint', () => {
   const none: TermIndex = { seenBy: () => false, seenAfter: () => false };
@@ -442,6 +456,8 @@ describe('trainer client', () => {
       'keep-groups',
       '--memory',
       '96g',
+      '--network',
+      'none',
       '-v',
       '/models/qwen:/base:ro',
       '-v',
@@ -458,6 +474,21 @@ describe('trainer client', () => {
     ]);
     const docker = createContainerTrainer({ image: 'img:1', paths, log, bin: '/usr/bin/docker' });
     expect(docker.runArgs('/data/dream/n/config.json')).not.toContain('keep-groups');
+  });
+
+  it('gives the trainer no network unless the run flags name one', () => {
+    const { log } = createMemoryLogger('warn');
+    const args = (extraRunArgs?: string[]) =>
+      createContainerTrainer({ image: 'img:1', paths, log, ...(extraRunArgs ? { extraRunArgs } : {}) }).runArgs(
+        '/data/dream/n/config.json',
+      );
+    const networkOf = (a: string[]) => a.filter((x, i) => x.startsWith('--network') || a[i - 1] === '--network');
+    expect(networkOf(args())).toEqual(['--network', 'none']);
+    expect(networkOf(args(['--cpus', '8']))).toEqual(['--network', 'none']);
+    // The flags come before the image, so they apply to the container, not to the trainer command.
+    expect(args().indexOf('--network')).toBeLessThan(args().indexOf('img:1'));
+    expect(networkOf(args(['--network', 'slirp4netns']))).toEqual(['--network', 'slirp4netns']);
+    expect(networkOf(args(['--network=host']))).toEqual(['--network=host']);
   });
 
   function fakeSpawn(script: (argv: string[], child: FakeChild) => void) {

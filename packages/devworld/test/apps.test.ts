@@ -40,12 +40,12 @@ describe('devworldApps', () => {
     // The app part of a qualified tool name is the bundle id's last segment.
     expect(RESY_BUNDLE_ID.split('.').at(-1)).toBe('resy');
     const book = app?.foreground?.({} as never).find((t) => t.name === 'book_table');
-    const ok = await book!.execute({ venue: 'The Donna', party_size: 2, date: 'friday', time: '19:00' }, ctx);
+    const ok = await book!.execute({ venue: 'The Pergola', party_size: 2, date: 'friday', time: '19:00' }, ctx);
     expect(ok.isError).toBeUndefined();
-    // mock-llm's donna-book-confirm only confirms a result that says it is booked.
-    expect(ok.content).toMatch(/^Booked: a table for 2 at The Donna, friday at 19:00 \(confirmation RT-\d+\)\.$/);
+    // mock-llm's pergola-book-confirm only confirms a result that says it is booked.
+    expect(ok.content).toMatch(/^Booked: a table for 2 at The Pergola, friday at 19:00 \(confirmation RT-\d+\)\.$/);
     expect(booked).toHaveLength(1);
-    const bad = await book!.execute({ venue: 'The Donna', party_size: 0, date: 'friday', time: '19:00' }, ctx);
+    const bad = await book!.execute({ venue: 'The Pergola', party_size: 0, date: 'friday', time: '19:00' }, ctx);
     expect(bad.isError).toBe(true);
   });
 });

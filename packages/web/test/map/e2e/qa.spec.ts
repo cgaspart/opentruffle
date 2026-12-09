@@ -79,6 +79,31 @@ test.describe('Map visual QA', () => {
     await expect(page.getByTestId('crumb-current')).toHaveText(name);
   });
 
+  test('the Ask bar takes the whole row while it is in use @mobile', async ({ page, mock, isMobile }) => {
+    await openMap(page, mock);
+    const nav = page.getByRole('navigation', { name: 'Main' });
+    const sides = nav.getByRole('link');
+    const field = page.getByTestId('map-ask-input');
+    const fieldWidth = async () => Math.round((await field.boundingBox())!.width);
+    await expect(sides).toHaveCount(2);
+    const idle = await fieldWidth();
+    await field.fill('what was I working on last week?');
+    if (!isMobile) {
+      await expect(sides).toHaveCount(2);
+      expect(await fieldWidth()).toBe(idle);
+      return;
+    }
+    // Home and Settings step aside for the question, and stay aside while it is there.
+    await expect(sides).toHaveCount(0);
+    await expect.poll(fieldWidth).toBe(idle + 112);
+    await field.blur();
+    await expect(sides).toHaveCount(0);
+    await field.fill('');
+    await field.blur();
+    await expect(sides).toHaveCount(2);
+    await expect.poll(fieldWidth).toBe(idle);
+  });
+
   test('a big leaf fits between the breadcrumb and the Ask bar @mobile', async ({ page, mock }) => {
     await openMap(page, mock, '/map?c=chat', { crowded: true });
     const cards = page.getByTestId('constellation-card');
@@ -100,6 +125,29 @@ test.describe('Map visual QA', () => {
         expect(overlap(boxes[i]!, boxes[j]!), `cards ${i} and ${j} overlap`).toBe(false);
       }
     }
+  });
+
+  test('the breadcrumb keeps where you are in view beside the time toggle @mobile', async ({ page, mock }) => {
+    // Two levels down ("All › Spring launch › Press") the crumbs used to run on underneath the
+    // toggle on a phone, with the current one hidden behind it.
+    await openMap(page, mock, '/map?c=press');
+    const current = page.getByTestId('crumb-current');
+    await expect(current).toHaveText('Press');
+    const [crumbs, toggle] = await Promise.all([
+      page.getByTestId('map-breadcrumb').boundingBox(),
+      page.getByTestId('time-toggle').boundingBox(),
+    ]);
+    expect(crumbs!.x + crumbs!.width).toBeLessThanOrEqual(toggle!.x);
+    // The current crumb is whole and on top: nothing covers its middle or its right end.
+    const shown = await current.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const top = (x: number) => el.contains(document.elementFromPoint(x, r.y + r.height / 2));
+      return r.width > 20 && top(r.x + r.width / 2) && top(r.right - 3);
+    });
+    expect(shown).toBe(true);
+    // The way back out stays one tap away.
+    await page.getByTestId('map-breadcrumb').getByRole('button', { name: 'All' }).click();
+    await expect(current).toHaveText('All');
   });
 
   test('cards show whole lines of text, never lines cut in half @mobile', async ({ page, mock }) => {
@@ -149,8 +197,18 @@ test.describe('Map visual QA', () => {
     await expect(page.getByTestId('crumb-current')).toHaveText('Press');
     const card = page.getByTestId('constellation-card').filter({ hasText: 'Press release draft v3' });
     await expect(card).toHaveAttribute('data-highlighted', 'true');
+    // The mark is painted, not only an attribute: the glass surface's own shadow used to replace it.
+    const plain = page.getByTestId('constellation-card').filter({ hasText: 'Prefers embargo dates' });
+    await expect(plain).not.toHaveAttribute('data-highlighted', 'true');
+    const shadow = (el: ReturnType<Page['getByTestId']>) => el.evaluate((e) => getComputedStyle(e).boxShadow);
+    await expect.poll(async () => (await shadow(card)) !== (await shadow(plain))).toBe(true);
     await page.getByTestId('map-answer-close').click();
     await expect(card).not.toHaveAttribute('data-highlighted', 'true');
+    await expect.poll(async () => (await shadow(card)) === (await shadow(plain))).toBe(true);
+    // The open card is ringed too.
+    await card.click();
+    await expect(page.getByTestId('item-peek')).toBeVisible();
+    await expect.poll(async () => (await shadow(card)) !== (await shadow(plain))).toBe(true);
   });
 
   test('mood board images fill their tiles in the peek and on cards @mobile', async ({ page, mock }) => {
@@ -174,6 +232,27 @@ test.describe('Map visual QA', () => {
     for (const t of await tileHeights(peek)) {
       expect(t.tile).toBeGreaterThan(20);
       expect(Math.abs(t.image - t.tile)).toBeLessThan(1);
+    }
+  });
+
+  test('the create panel shows each example whole, never cut mid-word @mobile', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await page.getByTestId('map-create-open').click();
+    const panel = page.getByTestId('map-create');
+    for (const mode of ['Project', 'Mood board']) {
+      await panel.getByRole('tab', { name: mode }).click();
+      // An example fits when the same text typed into the field would not scroll it.
+      const cut = await panel.locator('input').evaluateAll((els) =>
+        (els as HTMLInputElement[])
+          .filter((el) => {
+            el.value = el.placeholder;
+            const over = el.scrollWidth > el.clientWidth;
+            el.value = '';
+            return over;
+          })
+          .map((el) => el.placeholder),
+      );
+      expect(cut, `${mode}: examples that do not fit`).toEqual([]);
     }
   });
 });

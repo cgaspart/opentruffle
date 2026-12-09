@@ -1,6 +1,6 @@
 import { ArrowUp, DotsNine, GearSix, House, Plus } from '@phosphor-icons/react';
 import { Link, useMatches, useNavigate } from '@tanstack/react-router';
-import { type ReactNode, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { IconButton } from '../components/ui/Button';
 import { cx } from '../components/ui/cx';
 import { useAssistantName } from '../lib/auth';
@@ -10,42 +10,109 @@ import { useUiStore } from '../lib/stores';
 import { errorMessage, toast } from '../lib/toast';
 import { VoiceInput } from '../views/convo/VoiceInput';
 import { QuickMenu } from './QuickMenu';
+import { ConnectionPill, InstallHint } from './StatusLayer';
 
 const roundLink =
   'glass inline-flex size-12 shrink-0 items-center justify-center rounded-full text-ink transition-transform duration-150 hover:bg-glass-strong active:scale-[0.92]';
 
 /**
- * Bottom bar frame (§5.2): Map (or Home, on the Map) on the left, the Ask bar in the centre,
- * Settings on the right. Views that need a richer centre (Convo's composer) pass their own.
+ * The bar's text field is focused or holds text: on a phone the two round buttons are aside then
+ * (`.bar-row` in theme.css, which is where this is decided; the field carries `data-bar-field`).
  */
-export function BottomBarFrame({ children, above }: { children: ReactNode; above?: ReactNode }) {
+const FIELD_BUSY = ':has([data-bar-field]:is(:focus, :not(:placeholder-shown)))';
+/** How long the row keeps its shape after a finger lifts, so the tap's own effect lands first. */
+const HOLD_MS = 320;
+
+/**
+ * A tap on the mic, Send or + takes the focus from the field, which would bring the round buttons
+ * back and slide the capsule's buttons away from under the finger. So while a pointer is down on a
+ * row that has stepped aside, and for a moment after, the row stays as it is (`data-hold`).
+ */
+function useRowHold() {
+  const row = useRef<HTMLElement>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const onPointerDown = useCallback(() => {
+    const el = row.current;
+    let aside = false;
+    try {
+      aside = !!el?.matches(FIELD_BUSY);
+    } catch {
+      // No `:has()`: the row never steps aside in this browser.
+    }
+    if (!el || (!aside && !el.hasAttribute('data-hold'))) return;
+    clearTimeout(timer.current);
+    el.setAttribute('data-hold', '');
+    const release = () => {
+      window.removeEventListener('pointerup', release, true);
+      window.removeEventListener('pointercancel', release, true);
+      clearTimeout(timer.current);
+      timer.current = setTimeout(() => el.removeAttribute('data-hold'), HOLD_MS);
+    };
+    window.addEventListener('pointerup', release, true);
+    window.addEventListener('pointercancel', release, true);
+  }, []);
+  return { row, onPointerDown };
+}
+
+/**
+ * Bottom bar frame (§5.2): Map (or Home, on the Map) on the left, the Ask bar in the centre,
+ * Settings on the right. Views that need a richer centre (Convo's composer) pass their own. On a
+ * phone the two round buttons step aside while the centre's field is in use.
+ */
+export function BottomBarFrame({
+  children,
+  above,
+  frost = false,
+}: {
+  children: ReactNode;
+  above?: ReactNode;
+  /** Blur what scrolls under the bar (Convo, where long text runs beneath it). */
+  frost?: boolean;
+}) {
   const matches = useMatches();
   const left = matches.reduce<'map' | 'home'>((acc, m) => m.staticData?.leftIcon ?? acc, 'map');
   // Stay above the on-screen keyboard where the browser does not resize the layout for it (iOS).
   useKeyboardInset();
+  const hold = useRowHold();
   return (
     <div
-      className="pointer-events-none fixed inset-x-0 bottom-[var(--keyboard-inset,0px)] z-30"
+      className={cx(
+        // Clipped sideways: the round buttons leave towards the screen's edges on a phone.
+        'pointer-events-none fixed inset-x-0 bottom-[var(--keyboard-inset,0px)] z-30 overflow-x-clip',
+        frost && 'bar-frost',
+      )}
       data-testid="bottom-bar"
     >
       <div className="h-10 bg-gradient-to-b from-transparent to-[color-mix(in_oklab,var(--canvas)_70%,transparent)]" />
       <div className="safe-bottom bg-[color-mix(in_oklab,var(--canvas)_70%,transparent)] px-3">
         <div className="pointer-events-auto mx-auto flex max-w-[820px] flex-col gap-2">
+          <InstallHint />
+          <ConnectionPill />
           {above}
-          <nav aria-label="Main" className="flex items-end gap-2 sm:gap-3">
-            {left === 'home' ? (
-              <Link to="/" aria-label="Home" title="Home" className={roundLink}>
-                <House size={20} weight="duotone" />
-              </Link>
-            ) : (
-              <Link to="/map" aria-label="Map" title="Map" className={roundLink}>
-                <DotsNine size={22} weight="bold" />
-              </Link>
-            )}
+          <nav
+            ref={hold.row}
+            aria-label="Main"
+            className="bar-row flex items-end"
+            onPointerDownCapture={hold.onPointerDown}
+          >
+            <div className="bar-side bar-side-start">
+              {left === 'home' ? (
+                <Link to="/" aria-label="Home" title="Home" className={roundLink}>
+                  <House size={20} weight="duotone" />
+                </Link>
+              ) : (
+                <Link to="/map" aria-label="Map" title="Map" className={roundLink}>
+                  <DotsNine size={22} weight="bold" />
+                </Link>
+              )}
+            </div>
             <div className="min-w-0 flex-1">{children}</div>
-            <Link to="/settings" aria-label="Settings" title="Settings" className={roundLink}>
-              <GearSix size={21} weight="duotone" />
-            </Link>
+            <div className="bar-side bar-side-end">
+              <Link to="/settings" aria-label="Settings" title="Settings" className={roundLink}>
+                <GearSix size={21} weight="duotone" />
+              </Link>
+            </div>
           </nav>
         </div>
       </div>
@@ -114,6 +181,7 @@ export function AskBar() {
           <input
             ref={inputRef}
             id="ask-input"
+            data-bar-field=""
             value={text}
             onChange={(e) => {
               setText(e.target.value);

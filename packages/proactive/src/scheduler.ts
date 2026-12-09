@@ -51,7 +51,7 @@ export const ALWAYS_WATCHDOG_MS = 5 * MINUTE;
 export const RUN_WAIT_MS = 30 * MINUTE;
 /** Interval schedules may not fire more often than this. */
 export const MIN_INTERVAL_MS = 30_000;
-/** Stagger between overdue schedules armed at boot/wake to prevent catch-up storms (MD-4). */
+/** Stagger between overdue schedules armed at boot/wake to prevent catch-up storms. */
 export const OVERDUE_STAGGER_MS = 2_000;
 const MAX_OVERDUE_STAGGER_MS = 60_000;
 

@@ -332,7 +332,7 @@ describe('system, remote and dream', () => {
     expect((await api.call('POST /adapters/reset')).active_adapter_id).toBeNull();
   });
 
-  it('rejects update download and un-staged apply with 409 while air-gap is on (N-MD-23)', async () => {
+  it('rejects update download and un-staged apply with 409 while air-gap is on', async () => {
     await login();
     await api.call('POST /system/airgap', { body: { on: true } });
     await expect(api.call('POST /system/updates/check')).rejects.toMatchObject({ status: 409, code: 'airgap' });

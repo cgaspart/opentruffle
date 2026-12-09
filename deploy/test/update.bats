@@ -290,6 +290,7 @@ settings_switch() {
   run ot_update_apply_staged
   [ "$status" -eq 1 ]
   [[ "$output" == *"invalid version"* ]]
+  [[ "$output" != *"refusing the staged update"* ]] # it stops at the name, before any comparison
   rm "$OT_DATA/updates/staged"
   echo 1.1.0 >"$BATS_TEST_TMPDIR/elsewhere"
   ln -s "$BATS_TEST_TMPDIR/elsewhere" "$OT_DATA/updates/staged"
@@ -307,6 +308,58 @@ settings_switch() {
   printf '{"tag_name":"v1.0.0"}' >"$BATS_TEST_TMPDIR/latest.json"
   run ot_update_check
   [ "$status" -eq 1 ]
+  # A pre-release of the running version is older than it, not an update.
+  printf '{"tag_name":"v1.0.0-rc.1"}' >"$BATS_TEST_TMPDIR/latest.json"
+  run ot_update_check
+  [ "$status" -eq 1 ]
+  [ "$output" = "current=1.0.0 latest=1.0.0-rc.1" ]
+}
+
+@test "apply-staged never goes back: an older signed release staged by the service user is refused" {
+  run ot_update_apply 1.1.0 "$MIRROR/v1.1.0/opentruffle-1.1.0-linux-x64.tar.zst"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  : >"$STUB_LOG"
+  # 1.0.0 is genuinely signed, so the signature check alone lets it through.
+  stage_update 1.0.0
+  run ot_update_apply_staged
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"1.0.0 is not newer than the installed 1.1.0"* ]]
+  [ "$(readlink "$OT_OPT/current")" = releases/1.1.0 ]
+  [ ! -e "$OT_DATA/updates/staged" ]
+  [ ! -s "$STUB_LOG" ] # nothing was stopped, pulled or restarted
+  [ "$(jq -r .ok "$OT_DATA/updates/last-result.json")" = false ]
+  [[ "$(jq -r .error "$OT_DATA/updates/last-result.json")" == refused:* ]]
+  # The same holds for a pre-release of what is installed.
+  ot_test_release 1.1.0-rc.1 "$MIRROR" >/dev/null
+  stage_update 1.1.0-rc.1
+  run ot_update_apply_staged
+  [ "$status" -eq 1 ]
+  [ "$(readlink "$OT_OPT/current")" = releases/1.1.0 ]
+  # Root can still go back on purpose.
+  run ot_update_apply 1.0.0 "$MIRROR/v1.0.0/opentruffle-1.0.0-linux-x64.tar.zst"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(readlink "$OT_OPT/current")" = releases/1.0.0 ]
+}
+
+@test "install.sh update without --version does not downgrade to an older 'latest'" {
+  run ot_update_apply 1.1.0 "$MIRROR/v1.1.0/opentruffle-1.1.0-linux-x64.tar.zst"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  : >"$STUB_LOG"
+  printf '{"tag_name":"v1.0.0"}' >"$BATS_TEST_TMPDIR/latest.json"
+  run env OT_RELEASE_LATEST_URL="file://$BATS_TEST_TMPDIR/latest.json" "$DEPLOY_DIR/install.sh" update --yes
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"nothing to do: 1.1.0 is installed and the latest release is 1.0.0"* ]]
+  [ "$(readlink "$OT_OPT/current")" = releases/1.1.0 ]
+  run ! grep -E "stop opentruffle-core|podman.* pull" "$STUB_LOG"
+}
+
+@test "a refused update leaves no copy of the download behind in /var/tmp" {
+  stage_update 1.1.0
+  printf 'evil' >>"$OT_DATA/updates/1.1.0/opentruffle-1.1.0-linux-x64.tar.zst"
+  run ot_update_apply_staged
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"signature verification FAILED"* ]]
+  [ -z "$(find /var/tmp -maxdepth 1 -name 'opentruffle-update.*')" ]
 }
 
 @test "install.sh update --apply-staged runs as the systemd unit would" {

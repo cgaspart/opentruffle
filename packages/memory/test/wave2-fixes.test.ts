@@ -32,7 +32,7 @@ const jsonReq = (body: unknown, method = 'POST') => ({
   body: JSON.stringify(body),
 });
 
-describe('CR-5: mixed-trust anti-poisoning gate', () => {
+describe('mixed-trust anti-poisoning gate', () => {
   it('downgrades uncited, assistant-only, and unsupported claims in mixed windows to external', async () => {
     const h = harness();
     const { repo } = h.memory;
@@ -181,7 +181,7 @@ describe('CR-5: mixed-trust anti-poisoning gate', () => {
   });
 });
 
-describe('HI-10: weekly review trust isolation, user_edit insights, and merge gate', () => {
+describe('weekly review trust isolation, user_edit insights, and merge gate', () => {
   it('excludes external and needs_review memories from review context and entity summaries', async () => {
     const h = harness();
     const { repo, insights, entities, weeklyReview } = h.memory;
@@ -279,7 +279,7 @@ describe('HI-10: weekly review trust isolation, user_edit insights, and merge ga
   });
 });
 
-describe('HI-11 & HI-12: placeInChain through corrected rows and closeLinksTo shortening', () => {
+describe('placeInChain through corrected rows and closeLinksTo shortening', () => {
   it('traverses through retracted corrected predecessors and shortens predecessor entity links', () => {
     const h = harness();
     const { repo, entities } = h.memory;
@@ -316,7 +316,7 @@ describe('HI-11 & HI-12: placeInChain through corrected rows and closeLinksTo sh
     expect(repo.getMemory(c.id)).toMatchObject({ valid_from: mar, valid_to: jun, superseded_by: b2.id });
     expect(repo.getMemory(b2.id)).toMatchObject({ valid_from: jun, valid_to: null, retired_at: null });
 
-    // HI-12: entity link for `a` was already closed at `jun`, and must now be shortened to `mar`.
+    // Entity link for `a` was already closed at `jun`, and must now be shortened to `mar`.
     const linkA = entities.linksOf(person.id).find((l) => l.target_id === a.id)!;
     expect(linkA.valid_to).toBe(mar);
 
@@ -342,7 +342,7 @@ describe('HI-11 & HI-12: placeInChain through corrected rows and closeLinksTo sh
   });
 });
 
-describe('HI-13: filtered semantic fallback & unindexing retracted rows', () => {
+describe('filtered semantic fallback & unindexing retracted rows', () => {
   it('finds memories semantically even when >200 document chunks saturate global KNN', async () => {
     const h = harness();
     const { repo, indexer, retriever } = h.memory;
@@ -402,7 +402,7 @@ describe('HI-13: filtered semantic fallback & unindexing retracted rows', () => 
   });
 });
 
-describe('HI-14: reflector transient vs deterministic failure handling', () => {
+describe('reflector transient vs deterministic failure handling', () => {
   it('rethrows transient engine errors without advancing cursor or burning tries', async () => {
     const h = harness();
     const n1 = addNode(h, { content: 'I moved to Lisbon' });
@@ -459,7 +459,7 @@ describe('HI-14: reflector transient vs deterministic failure handling', () => {
   });
 });
 
-describe('HI-15: temporal and graph legs', () => {
+describe('temporal and graph legs', () => {
   it('returns profile_entries in as_of, catches full-span overlaps, enforces strict half-open boundary, and balances types', async () => {
     const h = harness({ timezone: 'UTC' });
     const { repo, indexer, retriever } = h.memory;
@@ -555,7 +555,7 @@ describe('HI-15: temporal and graph legs', () => {
   });
 });
 
-describe('HI-16: reflector approvals.note and standalone rejections', () => {
+describe('reflector approvals.note and standalone rejections', () => {
   it('renders approvals.note separately from gate reason and reflects standalone rejections', async () => {
     const h = harness();
     // Simulate 0100_agent.sql adding the `note` column on `approvals`.
@@ -600,7 +600,7 @@ describe('HI-16: reflector approvals.note and standalone rejections', () => {
   });
 });
 
-describe('HI-17: entity resolution strong-alias priority & vector tie-breaking', () => {
+describe('entity resolution strong-alias priority & vector tie-breaking', () => {
   it('matches strong alias before weak first name and never steals strong aliases owned elsewhere', async () => {
     const h = harness();
     const { entities, writer, weeklyReview } = h.memory;
@@ -627,8 +627,8 @@ describe('HI-17: entity resolution strong-alias priority & vector tie-breaking',
   });
 });
 
-describe('Mediums M10-M19 & Low #20', () => {
-  it('M10: graphLeg bounds hub fan-out and prioritizes highest-weight edges', () => {
+describe('retrieval, validation and time-range fixes', () => {
+  it('graphLeg bounds hub fan-out and prioritizes highest-weight edges', () => {
     const h = harness();
     const { entities } = h.memory;
     const hub = entities.resolve({ kind: 'topic', name: 'MegaHub' }).entity;
@@ -642,7 +642,7 @@ describe('Mediums M10-M19 & Low #20', () => {
     expect(hits.map((x) => x.owner.id)).toContain('m-155');
   });
 
-  it('M11 & M12: HTTP validation, key-rename conflict, retired PATCH 409, validity sync, and tool edge cases', async () => {
+  it('HTTP validation, key-rename conflict, retired PATCH 409, validity sync, and tool edge cases', async () => {
     const h = harness();
     const app = h.memory.routes();
     const { repo, entities } = h.memory;
@@ -663,7 +663,7 @@ describe('Mediums M10-M19 & Low #20', () => {
     expect((await app.request(`/memory/profile/${p1.id}`, jsonReq({ key: 'home_city' }, 'PATCH'))).status).toBe(409);
     expect((await app.request(`/memory/profile/${p1.id}`, jsonReq({ value: '   ' }, 'PATCH'))).status).toBe(400);
 
-    // M12: validity edits sync chunks.occurred_at and entity_links, reject valid_from > valid_to, and 409 on retired.
+    // Validity edits sync chunks.occurred_at and entity_links, reject valid_from > valid_to, and 409 on retired.
     const ent = entities.resolve({ kind: 'person', name: 'Leo' }).entity;
     const mRes = await app.request('/memory/items', jsonReq({ text: 'Leo works at Acme', entity_ids: [ent.id] }));
     const m = (await mRes.json()) as Memory;
@@ -699,7 +699,7 @@ describe('Mediums M10-M19 & Low #20', () => {
     expect(upRetired.content).toContain('Target was retired');
   });
 
-  it('M13 & M14: explicit date ranges, DST-safe boundaries, and invalid IANA timezone fallback', () => {
+  it('explicit date ranges, DST-safe boundaries, and invalid IANA timezone fallback', () => {
     const now = Date.UTC(2026, 11, 8, 12);
     const isoRange = parseTemporal('trips from 2025-03-01 to 2025-06-15', now, 'UTC');
     expect(isoRange.from).toBe(Date.UTC(2025, 2, 1));
@@ -720,14 +720,14 @@ describe('Mediums M10-M19 & Low #20', () => {
     expect(wk.from).toBe(zonedMidnight(2026, 3, 7, 'America/New_York'));
     expect(wk.to).toBe(zonedMidnight(2026, 3, 9, 'America/New_York') - 1);
 
-    // M14: invalid timezone never throws in tzOffset, zonedParts, zonedMidnight, or nextSunday0200.
+    // Invalid timezone never throws in tzOffset, zonedParts, zonedMidnight, or nextSunday0200.
     expect(tzOffset(now, 'Invalid/Zone')).toBe(0);
     expect(zonedParts(now, 'Invalid/Zone').y).toBe(2026);
     expect(zonedMidnight(2026, 12, 8, 'Invalid/Zone')).toBe(Date.UTC(2026, 11, 8));
     expect(nextSunday0200(now, 'Invalid/Zone')).toBe(Date.UTC(2026, 11, 13, 2));
   });
 
-  it('M15: sweeper literalRewrite $ safety, profile no-op dedupe, and corrected valid_to preservation', async () => {
+  it('sweeper literalRewrite $ safety, profile no-op dedupe, and corrected valid_to preservation', async () => {
     expect(literalRewrite('price is $5', '$5', '$& / $$10')).toBe('price is $& / $$10');
 
     const h = harness();
@@ -763,14 +763,14 @@ describe('Mediums M10-M19 & Low #20', () => {
     expect(fixed.valid_to).toBe(T0 + 365 * DAY);
   });
 
-  it('M16: extractJson strips <think>, preserves fenced strings inside valid JSON, and wraps SyntaxError', () => {
+  it('extractJson strips <think>, preserves fenced strings inside valid JSON, and wraps SyntaxError', () => {
     expect(extractJson('<think>consider {a: 1}</think>\n{"ok": true}')).toEqual({ ok: true });
     const withFence = JSON.stringify({ note: 'Example:\n```json\n{"inner": 1}\n```' });
     expect(extractJson(withFence)).toEqual({ note: 'Example:\n```json\n{"inner": 1}\n```' });
     expect(() => extractJson('prefix {not valid json} suffix')).toThrow(LlmOutputError);
   });
 
-  it('M17: retrieval applies 0.85 external trust weight to context_items and external nodes', async () => {
+  it('retrieval applies 0.85 external trust weight to context_items and external nodes', async () => {
     const h = harness();
     const { indexer, retriever } = h.memory;
     const userNode = addNode(h, { role: 'user', kind: 'message', content: 'Project zephyr status report' });
@@ -796,7 +796,7 @@ describe('Mediums M10-M19 & Low #20', () => {
     expect(eItem.score).toBeGreaterThan(cItem.score);
   });
 
-  it('M18: writer treats external restatements of trusted memories as read-only no-ops and preserves kind on concurrent retire', async () => {
+  it('writer treats external restatements of trusted memories as read-only no-ops and preserves kind on concurrent retire', async () => {
     const h = harness();
     const { repo, writer } = h.memory;
     const orig = repo.createMemory({
@@ -839,7 +839,7 @@ describe('Mediums M10-M19 & Low #20', () => {
     expect(u.memory!.kind).toBe('decision');
   });
 
-  it('M19: activeContextStart honors reset_node_id and recallFor avoids memory/history starvation', async () => {
+  it('activeContextStart honors reset_node_id and recallFor avoids memory/history starvation', async () => {
     const h = harness();
     const { repo, indexer } = h.memory;
     h.db.exec('CREATE TABLE agent_thread_state(thread_id INTEGER PRIMARY KEY, reset_node_id INTEGER)');
@@ -869,7 +869,7 @@ describe('Mediums M10-M19 & Low #20', () => {
     expect(pack.history.map((i) => i.owner.id)).not.toContain(String(postReset));
   });
 
-  it('Low #20: rerank validates URL scheme, non-null JSON objects, and finite scores / integer indices', async () => {
+  it('rerank validates URL scheme, non-null JSON objects, and finite scores / integer indices', async () => {
     const deps = {
       clock: createFakeClock(T0),
       log: createMemoryLogger('silent').log,

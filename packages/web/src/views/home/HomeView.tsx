@@ -1,9 +1,9 @@
 import type { Card, Settings } from '@opentruffle/shared';
-import { ArrowClockwise } from '@phosphor-icons/react';
-import { useNavigate, useRouter, useSearch } from '@tanstack/react-router';
+import { ArrowClockwise, ArrowRight } from '@phosphor-icons/react';
+import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router';
 import { AnimatePresence } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSettings } from '../../lib/auth';
+import { useAssistantName, useSettings } from '../../lib/auth';
 import { useEvent } from '../../lib/events';
 import { errorMessage, toast } from '../../lib/toast';
 import { CardCanvas } from './CardCanvas';
@@ -31,6 +31,36 @@ function Greeting({ now }: { now: number }) {
         {user ? `, ${user}` : ''}
       </h1>
     </header>
+  );
+}
+
+/**
+ * Home with no cards: where the first card will sit, one quiet card in its shape that says what
+ * will turn up here and how to give it something to notice. It goes when a card arrives.
+ */
+function EmptyHome() {
+  const name = useAssistantName();
+  return (
+    <section
+      aria-labelledby="home-empty-title"
+      className="glass flex max-w-[26rem] flex-col items-start rounded-[26px] px-4 pt-3.5 pb-4"
+      data-testid="home-empty"
+    >
+      <h2 id="home-empty-title" className="font-serif text-[20px] leading-[1.22] tracking-[-0.01em] text-ink">
+        Nothing needs you right now
+      </h2>
+      <p className="mt-1 text-pretty text-[14px] leading-[1.5] text-ink-2">
+        Cards turn up here as {name} notices things in your connected apps and schedules: a reply that is waiting, a
+        meeting coming up, something worth a look.
+      </p>
+      <Link
+        to="/settings/apps"
+        // A line of text to look at, 44px to a finger.
+        className="relative mt-3 inline-flex items-center gap-1.5 font-medium text-[14px] text-accent hover:underline [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:-inset-y-3 [@media(pointer:coarse)]:after:content-['']"
+      >
+        Connect an app in Settings <ArrowRight size={14} weight="bold" />
+      </Link>
+    </section>
   );
 }
 
@@ -139,14 +169,16 @@ export function HomeView() {
 
   return (
     <main
-      className="safe-top mx-auto min-h-dvh w-full px-3 pt-6 pb-40 sm:px-6 sm:pt-10"
+      className="mx-auto min-h-dvh w-full px-3 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[calc(10rem+var(--bar-notice,0px))] sm:px-6 sm:pt-[max(2.5rem,env(safe-area-inset-top))]"
       style={{ maxWidth: CANVAS_MAX + 48 }}
       data-testid="home"
       data-state={q.isLoading ? 'loading' : q.isError && !q.data ? 'error' : empty ? 'empty' : 'ready'}
     >
       {empty ? (
-        // Empty state: only the canvas and the Ask bar (H2).
-        <h1 className="sr-only">Home. Nothing needs you right now.</h1>
+        <>
+          <Greeting now={now} />
+          <EmptyHome />
+        </>
       ) : q.isError && !q.data ? (
         <div className="flex min-h-[60dvh] items-center justify-center">
           <div className="glass-strong flex max-w-sm flex-col items-start gap-2 rounded-[24px] p-5" role="alert">

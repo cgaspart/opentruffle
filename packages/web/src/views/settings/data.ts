@@ -1,5 +1,5 @@
 import type { Settings } from '@opentruffle/shared';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { useSettings } from '../../lib/auth';
 import { qk } from '../../lib/query';
@@ -45,26 +45,44 @@ export const sk = {
 /** Every key of a settings value that is itself an object: PUT replaces it whole. */
 type Patch = Partial<Settings>;
 
+const SETTINGS_SAVE = ['settings', 'save'] as const;
+
+/** The mutation behind `usePatchSettings` (exported for tests). */
+export function patchSettingsOptions(
+  qc: QueryClient,
+  put: (patch: Patch) => Promise<Settings> = (patch) => api.call('PUT /settings', { body: patch }),
+) {
+  return {
+    mutationKey: SETTINGS_SAVE,
+    mutationFn: put,
+    onMutate: async (patch: Patch) => {
+      await qc.cancelQueries({ queryKey: qk.settings });
+      const prev = qc.getQueryData<Settings>(qk.settings);
+      if (prev) qc.setQueryData<Settings>(qk.settings, { ...prev, ...patch });
+      return { prev };
+    },
+    onError: (e: unknown, _patch: Patch, ctx: { prev: Settings | undefined } | undefined) => {
+      if (ctx?.prev) qc.setQueryData(qk.settings, ctx.prev);
+      // What was rolled back to may predate a save that went through meanwhile: ask the box.
+      void qc.invalidateQueries({ queryKey: qk.settings });
+      toast.error('Setting not saved', { body: errorMessage(e) });
+    },
+    onSuccess: (next: Settings) => {
+      // Several saves can be in flight (two switches in a row, a time typed digit by digit). An
+      // earlier answer does not hold the later changes, and writing it would flick those controls
+      // back; the answer to the last save holds them all.
+      if (qc.isMutating({ mutationKey: SETTINGS_SAVE }) === 1) qc.setQueryData(qk.settings, next);
+    },
+  };
+}
+
 /**
  * `PUT /settings` with an optimistic cache update. Nested groups (quiet hours, audio, ambient…)
  * must be sent complete; `merge` helps build them from the current value.
  */
 export function usePatchSettings() {
   const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (patch: Patch) => api.call('PUT /settings', { body: patch }),
-    onMutate: async (patch) => {
-      await qc.cancelQueries({ queryKey: qk.settings });
-      const prev = qc.getQueryData<Settings>(qk.settings);
-      if (prev) qc.setQueryData<Settings>(qk.settings, { ...prev, ...patch });
-      return { prev };
-    },
-    onError: (e, _patch, ctx) => {
-      if (ctx?.prev) qc.setQueryData(qk.settings, ctx.prev);
-      toast.error('Setting not saved', { body: errorMessage(e) });
-    },
-    onSuccess: (next) => qc.setQueryData(qk.settings, next),
-  });
+  return useMutation(patchSettingsOptions(qc));
 }
 
 /** Shallow-merge a nested settings group with the current value. */

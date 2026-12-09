@@ -50,8 +50,8 @@ that profile on the box.
 2. Fill the order form (order type, shares or dollars, limit price) with `browser_type` and
    `browser_select`, then click "Review Order" and snapshot the review.
 3. Report the review exactly (estimated cost, fees, order type) and ask for confirmation.
-4. Only after the user confirms, click the submit button. The permission gate asks the user to
-   approve that click; that is expected. Snapshot the confirmation and report the order status.
+4. Only after the user confirms, click the submit button. The permission gate may also ask the
+   user to approve that click; that is expected. Snapshot the confirmation and report the order status.
 
 ## When things go wrong
 

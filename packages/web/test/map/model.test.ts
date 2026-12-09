@@ -243,6 +243,26 @@ describe('pointDisplay', () => {
     expect(pointDisplay('i1', attrs('i1'), s).opacity).toBe(0.14);
   });
 
+  it('keeps matched and selected dots behind the cards too (the cards carry those marks)', () => {
+    const s = {
+      ...EMPTY_DISPLAY,
+      focus: subtreeIds(index, 'press'),
+      constellation: 'press',
+      highlight: new Set(['i1', 'i7']),
+      selected: 'i2',
+      accent: '#123456',
+    };
+    // A match under the cards: accent colour, but neither enlarged nor raised.
+    const match = pointDisplay('i1', attrs('i1'), s);
+    expect(match).toEqual({ color: '#123456', opacity: 0.14 });
+    // The selected item's card has the ring; its dot stays back.
+    expect(pointDisplay('i2', attrs('i2'), s)).toEqual({ opacity: 0.14 });
+    // Matches elsewhere on the map still stand out.
+    expect(pointDisplay('i7', attrs('i7'), s)).toMatchObject({ highlighted: true, zIndex: 3 });
+    // Hovering a dot still brings it forward.
+    expect(pointDisplay('i2', attrs('i2'), s, true)).toMatchObject({ zIndex: 4 });
+  });
+
   it('enlarges hovered and selected points', () => {
     expect(pointDisplay('i1', attrs('i1'), EMPTY_DISPLAY, true)).toMatchObject({ zIndex: 4 });
     const sel = pointDisplay('i1', attrs('i1'), { ...EMPTY_DISPLAY, selected: 'i1', highlight: new Set(['x']) });

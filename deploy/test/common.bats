@@ -163,6 +163,31 @@ EOF
   run ! ot_version_ge 1.98.0 1.106.4
 }
 
+@test "release versions compare by semver precedence: a pre-release is older than its release" {
+  ot_version_newer 1.1.0 1.0.0
+  ot_version_newer 1.0.10 1.0.9
+  ot_version_newer 2.0.0 1.99.99
+  run ! ot_version_newer 1.0.0 1.0.0
+  run ! ot_version_newer 1.0.0 1.1.0
+  # What sort -V gets backwards: 1.2.3-rc.1 comes BEFORE 1.2.3.
+  ot_version_newer 1.2.3 1.2.3-rc.1
+  run ! ot_version_newer 1.2.3-rc.1 1.2.3
+  ot_version_newer 1.2.4-rc.1 1.2.3
+  ot_version_newer 1.2.3-rc.2 1.2.3-rc.1
+  ot_version_newer 1.2.3-rc.10 1.2.3-rc.9
+  ot_version_newer 1.2.3-rc.1 1.2.3-beta.4
+  ot_version_newer 1.2.3-rc.1.1 1.2.3-rc.1
+  ot_version_newer 1.2.3-alpha 1.2.3-1
+  run ! ot_version_newer 1.2.3-rc.1 1.2.3-rc.1
+  run ! ot_version_newer 1.2.3-rc.1 1.2.3-rc.2
+  # Leading zeros are numbers, not octal.
+  ot_version_newer 1.0.09 1.0.8
+  # Anything that is not a release version is never an upgrade.
+  run ! ot_version_newer 9.9.9 none
+  run ! ot_version_newer "" 1.0.0
+  run ! ot_version_newer '../../etc' 1.0.0
+}
+
 @test "release version validation blocks path tricks" {
   ot_valid_release_version 1.2.3
   ot_valid_release_version 1.2.3-rc.1

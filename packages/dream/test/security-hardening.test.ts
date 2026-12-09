@@ -31,7 +31,6 @@ import {
   addLesson,
   addMoment,
   addNode,
-  DAY,
   type Harness,
   HOUR,
   harness,
@@ -71,7 +70,7 @@ class FakeChild extends EventEmitter {
   }
 }
 
-describe('CR-6 & CR-7 & CR-9: container lifecycle, orphan recovery and mount safety', () => {
+describe('container lifecycle, orphan recovery and mount safety', () => {
   it('stopOrphans stops and removes only ot-dream-trainer-* and ot-dream-doctor containers', async () => {
     const { log } = createMemoryLogger('warn');
     const calls: string[][] = [];
@@ -219,7 +218,7 @@ describe('CR-6 & CR-7 & CR-9: container lifecycle, orphan recovery and mount saf
   });
 });
 
-describe('CR-8 & MD-19 & N-HI-18 & N-MD-16: gate fail-closed, generation evals and eval-pack verification', () => {
+describe('gate fail-closed, generation evals and eval-pack verification', () => {
   const mkRes = (o: Partial<EvalResult> & Pick<EvalResult, 'metric' | 'candidate' | 'best'>): EvalResult => ({
     kind: 'likelihood',
     measure: 'ppl',
@@ -405,7 +404,7 @@ describe('CR-8 & MD-19 & N-HI-18 & N-MD-16: gate fail-closed, generation evals a
   });
 });
 
-describe('HI-14: anti-poisoning datagen filters, tool_error sanitization and XML delimiters', () => {
+describe('anti-poisoning datagen filters, tool_error sanitization and XML delimiters', () => {
   it('excludes background/app triggers & external source_app nodes and strips external tool error payloads', async () => {
     h = harness();
     const at = T0 - 2 * HOUR;
@@ -462,7 +461,7 @@ describe('HI-14: anti-poisoning datagen filters, tool_error sanitization and XML
   });
 });
 
-describe('HI-15 & MD-14: runDoctor profile guard, stop/restore safety and ot-llm-rerank', () => {
+describe('runDoctor profile guard, stop/restore safety and ot-llm-rerank', () => {
   it('rejects turbo/max in runDoctor without touching supervisor and restores core if stop(embed) fails', async () => {
     h = harness({ profile: 'turbo' });
     await expect(runDoctor(h.dream.ctx, h.dream.registry, h.trainer)).rejects.toBeInstanceOf(DreamConflictError);
@@ -503,7 +502,7 @@ describe('HI-15 & MD-14: runDoctor profile guard, stop/restore safety and ot-llm
   });
 });
 
-describe('HI-16 & MD-18: historical insights isolation, consecutive user turn safety and 0600 dataset', () => {
+describe('historical insights isolation, consecutive user turn safety and 0600 dataset', () => {
   it('uses manifest.insights_asof for student and applies only the lesson own insight_change to teacher', async () => {
     h = harness();
     const day = noonOf('train');
@@ -577,7 +576,7 @@ describe('HI-16 & MD-18: historical insights isolation, consecutive user turn sa
   });
 });
 
-describe('MD-15 & MD-16 & MD-17 & N-MD-17: rollback, resume, lint and HTTP guards', () => {
+describe('rollback, resume, lint and HTTP guards', () => {
   it('restores live scales when activate(null) restartCore fails and persists OT_LORA_SCALES on instant rollback', async () => {
     h = harness();
     for (const [id, status, at] of [
@@ -704,7 +703,6 @@ describe('MD-15 & MD-16 & MD-17 & N-MD-17: rollback, resume, lint and HTTP guard
     expect(idx.seenBy('Zürich', T0)).toBe(true);
     expect(idx.seenBy('Élodie', T0)).toBe(true);
     expect(idx.seenBy('Zanzibar', T0)).toBe(false);
-    expect(DAY).toBeGreaterThan(0);
   });
 
   it('review_before + wake resumes the older aborted night in the same window and keeps short-window resumes aborted', async () => {

@@ -33,9 +33,8 @@ registerRoute(
 );
 
 self.addEventListener('message', (event) => {
-  const data = event.data as { type?: string; count?: number } | null;
+  const data = event.data as { type?: string } | null;
   if (data?.type === 'SKIP_WAITING') void self.skipWaiting();
-  if (data?.type === 'SET_BADGE' && typeof data.count === 'number') void setBadge(data.count);
 });
 
 clientsClaim();

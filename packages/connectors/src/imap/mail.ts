@@ -215,7 +215,9 @@ export function replySubject(s: string): string {
 
 /** References for a reply: the parent's references plus its Message-ID. */
 export function replyReferences(parent: Pick<MailMessage, 'messageId' | 'references'>): string[] {
-  const refs: string[] = [...((parent.references ?? '').match(/<[^>]+>/g) ?? [])];
+  // Nothing after the last `>` is a reference; leaving it out keeps the scan linear on `<<<<…`.
+  const raw = parent.references ?? '';
+  const refs: string[] = [...(raw.slice(0, raw.lastIndexOf('>') + 1).match(/<[^>]+>/g) ?? [])];
   if (parent.messageId && !refs.includes(parent.messageId)) refs.push(parent.messageId);
   return refs.slice(-20);
 }

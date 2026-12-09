@@ -257,11 +257,11 @@ export type ToolIcons = z.infer<typeof ToolIcons>;
 // --- catalog (App Store, §4.9) -----------------------------------------------
 
 /**
- * "Unofficial" integrations (Truffle's privacy policy: integrations may be marked unofficial): not
- * made or endorsed by the service they connect to (a third-party app, or a site skill that drives
- * the service's website because there is no public API). A manifest or catalog index marks one
- * with this category; apps derives `CatalogEntry.unofficial` from it (unless the signed index sets
- * the flag) and `App.unofficial` keeps the catalog's value for apps installed from it.
+ * "Unofficial" integrations: not made or endorsed by the service they connect to (a third-party
+ * app, or a site skill that drives the service's website because there is no public API). A
+ * manifest or catalog index marks one with this category; apps derives `CatalogEntry.unofficial`
+ * from it (unless the signed index sets the flag) and `App.unofficial` keeps the catalog's value
+ * for apps installed from it.
  */
 export const UNOFFICIAL_CATEGORY = 'unofficial';
 
@@ -587,7 +587,7 @@ export const FeedsRecentResult = z.object({
 });
 export type FeedsRecentResult = z.infer<typeof FeedsRecentResult>;
 
-// --- redeploying an installed app (§1.6 D9, `truffile deploy --update`) ---------
+// --- redeploying an installed app (§1.6 D9) ------------------------------------
 
 /** `POST /apps/update`: new code and manifest for an app that keeps its connections and data. */
 export const AppUpdateRequest = z.object({

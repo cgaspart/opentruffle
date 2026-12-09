@@ -1,0 +1,83 @@
+name: Bug report
+description: Something does not work the way the documentation or the UI says it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report.
+
+        **Do not report security problems here.** Use the repository's Security tab → "Report a vulnerability" (see SECURITY.md).
+
+        Results from a real Strix Halo box (install logs, `ot doctor`, benchmarks) go in the **Hardware report** template.
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where did it happen?
+      options:
+        - Development on a laptop (pnpm dev)
+        - The devworld demo (pnpm --filter @opentruffle/devworld stack)
+        - An installed Strix Halo box
+        - Tests or CI
+        - Documentation
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Conversation
+        - Home feed
+        - Memory
+        - Map
+        - Dream
+        - Apps, connectors and permissions
+        - Browser and self-authored tools
+        - Voice and meetings
+        - PWA
+        - ot CLI
+        - APIs (/api, /v1, /mcp)
+        - Installer, updates and operations
+        - Other
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence that shows the problem. Commands are best.
+      placeholder: |
+        1. pnpm dev
+        2. Open Settings → Apps
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Version or commit
+      description: The output of `git rev-parse --short HEAD`, or the release version (`ot status`).
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, Node.js version (`node --version`), browser and device for PWA problems, and the engine profile on a box.
+      placeholder: |
+        macOS, Node 26.14.0, Safari on an iPhone
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and output
+      description: >-
+        The relevant lines from the terminal, `ot logs`, or `ot doctor --json`.
+        Read them first and remove host names, addresses, keys and personal content.
+      render: text

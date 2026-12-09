@@ -21,6 +21,7 @@ import { sk } from '../data';
 import { Badge, ConfirmDialog, EmptyState, ErrorNote, inputClass, Switch, type Tone, useDialogState } from '../ui';
 import {
   buildChains,
+  endOfLocalDay,
   formatDate,
   formatValidity,
   fromDateInput,
@@ -42,8 +43,6 @@ const PAGE = 50;
  * before handing over to "Load more".
  */
 const AS_OF_MAX_PAGES = 40;
-/** "True on <date>": the end of that local day. */
-const endOfDay = (dayStart: number) => dayStart + 86_399_999;
 
 const TRUST_LABEL = { user: 'You said', agent: 'Learned', external: 'From an app' } as const;
 const TRUST_TONE: Record<keyof typeof TRUST_LABEL, Tone> = { user: 'accent', agent: 'muted', external: 'warn' };
@@ -199,7 +198,7 @@ export function MemoriesTab() {
   const tag = tagFilter ?? parsed.tag;
   const asOfTs = history ? fromDateInput(asOf) : null;
   const asOfMode = typeof asOfTs === 'number';
-  const asOfEnd = asOfMode ? endOfDay(asOfTs) : null;
+  const asOfEnd = asOfMode ? endOfLocalDay(asOfTs) : null;
   const pages = useMemoryPages(q, tag, history, asOfEnd);
   /** Core filtered the pages to `as_of` itself (it echoes the instant); older cores do not. */
   const serverAsOf = asOfEnd !== null && !pages.isPlaceholderData && pages.data?.pages[0]?.as_of === asOfEnd;
@@ -254,7 +253,7 @@ export function MemoriesTab() {
             placeholder="Search, or #tag"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            className="h-11 min-w-0 flex-1 bg-transparent text-[15px] text-ink outline-none placeholder:text-ink-3"
+            className="h-11 min-w-0 flex-1 bg-transparent text-[16px] text-ink outline-none placeholder:text-ink-3 sm:text-[15px]"
           />
         </div>
         <Button variant="primary" icon={<Plus size={15} />} onClick={() => setEditing({ memory: null })}>
@@ -304,7 +303,7 @@ export function MemoriesTab() {
               value={asOf}
               max={toDateInput(Date.now())}
               onChange={(e) => setAsOf(e.target.value)}
-              className={inputClass('h-9 w-[10.5rem] text-[14px]')}
+              className={inputClass('h-9 w-[11rem] text-[16px] sm:w-[10.5rem] sm:text-[14px]')}
             />
             {asOf ? (
               <Button size="sm" variant="ghost" onClick={() => setAsOf('')}>

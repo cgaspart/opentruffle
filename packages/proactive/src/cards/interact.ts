@@ -187,7 +187,7 @@ export function createCardInteractions(ctx: ProactiveContext, cards: CardRepo): 
       cards.engage(card.id);
       // Write tool buttons on cards are routed as proactive-originated through PermissionGate so a
       // disguised card button label cannot silently execute writes without a transparent approval
-      // card exposing the real tool and arguments (HI-3). Read-only tools and local project filing
+      // card exposing the real tool and arguments. Read-only tools and local project filing
       // confirmations (`project_create`, which owns its own confirmation card) run with 'card'.
       const trigger = isAllowedReadOnlyTool(db, action.tool) || action.tool === 'project_create' ? 'card' : 'proactive';
       let res: Awaited<ReturnType<typeof agent.callTool>>;

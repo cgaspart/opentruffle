@@ -90,6 +90,18 @@ describe('permission gate decision table (§4.3)', () => {
       'allow',
     ],
     ['read_only still denies proactive writes', app('notes.me.edit', write), 'proactive', 'read_only', 'deny'],
+    // worker (meeting notes) and dream runs are unattended too
+    ['worker write needs approval', app('notes.me.edit', write), 'worker', 'read_write', 'approve'],
+    ['dream write needs approval', app('notes.me.edit', write), 'dream', 'read_write', 'approve'],
+    ['worker read is still allowed', app('gmail.work.search', read), 'worker', 'read_write', 'allow'],
+    ['mutating built-in in a worker run', builtin('memory_write', write), 'worker', 'read_write', 'approve'],
+    [
+      'allow_proactive_writes covers worker runs',
+      app('notes.me.edit', write, 'default', { allow_proactive_writes: true }),
+      'worker',
+      'read_write',
+      'allow',
+    ],
     // payments
     [
       'payment needs approval under read_write',
@@ -185,7 +197,7 @@ describe('permission gate decision table (§4.3)', () => {
     expect(isWriteCall(builtin('memory_write', {}))).toBe(false);
   });
 
-  it('gates mutating built-ins under proactive/schedule triggers while allowing Bulletin cards & notifications (CR-2, N-HI-14)', () => {
+  it('gates mutating built-ins under proactive/schedule triggers while allowing Bulletin cards & notifications', () => {
     const gatedNames = [
       'schedule_create',
       'schedule_update',

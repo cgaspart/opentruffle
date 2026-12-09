@@ -89,7 +89,7 @@ function watched(cals: CalendarInfo[], cfg: DavConfig): CalendarInfo[] {
 
 /**
  * Resolve which calendar owns an event URL by canonicalizing both URLs and requiring identical
- * origin plus a slash-terminated path prefix (HI-5: prevents prefix/path-traversal confusion).
+ * origin plus a slash-terminated path prefix (prevents prefix/path-traversal confusion).
  */
 export function calendarOf(cals: CalendarInfo[], url: string): CalendarInfo | undefined {
   let target: URL;
@@ -432,6 +432,7 @@ async function caldavCycle(
       const markers: Record<string, string> = {};
       const listed: CalEvent[] = [];
       const refreshed = new Set<string>();
+      const unreadable: ConnectorError[] = [];
       const fullEvery = o.fullRefreshMs ?? 6 * 3600_000;
       for (const c of cals) {
         if (signal.aborted) return { items: 0 };
@@ -443,10 +444,23 @@ async function caldavCycle(
           markers[c.url] = before!;
           continue;
         }
-        listed.push(...eventsIn(await s.objects(c, { start: now, end: windowEnd }), c, cfg, tz, now, windowEnd));
+        let objs: CalObject[];
+        try {
+          objs = await s.objects(c, { start: now, end: windowEnd });
+        } catch (err) {
+          // One calendar the server will not list (a withdrawn share, a broken subscription) must not
+          // stop the others. It gets no marker, so the next cycle tries it again.
+          if (!(err instanceof ConnectorError) || err.auth || signal.aborted) throw err;
+          conn.log.warn('could not read calendar; skipping it this cycle', { calendar: c.name, err: err.message });
+          unreadable.push(err);
+          continue;
+        }
+        listed.push(...eventsIn(objs, c, cfg, tz, now, windowEnd));
         refreshed.add(c.url);
         markers[c.url] = `${c.ctag ?? ''}|${now}`;
       }
+      // Every calendar failed: that is the account or the server, so report it.
+      if (cals.length && unreadable.length === cals.length) throw unreadable[0];
       const { changes, deferred, cursor } = await reconcile({
         prev,
         listed,

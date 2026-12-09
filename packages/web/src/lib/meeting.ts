@@ -24,7 +24,7 @@ import {
  *
  * Pause/Resume use `MediaRecorder.pause()/resume()` on one recorder, so the uploaded chunks form
  * a single container. Only a reload (or a lost tab share) starts a new recorder, and so a new
- * container, mid-stream; see the contract gap noted in the chunk report.
+ * container, mid-stream.
  *
  * In person records the mic. Online (desktop) records a shared tab's audio via
  * `getDisplayMedia`, mixed with the mic so the person's own voice is in the notes.

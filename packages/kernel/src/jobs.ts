@@ -269,7 +269,13 @@ export function createJobQueue(o: JobQueueOptions): JobQueueControl {
     const renewEvery = Math.max(1, Math.floor(leaseMs / 2));
     const scheduleRenew = () => {
       cancelRenew = clock.setTimeout(() => {
-        renewTo(clock.now() + leaseMs);
+        // Nothing catches a throw from a timer: a write that fails here (disk full, database busy)
+        // would take the whole process down. Keep the handler running and try again next time.
+        try {
+          renewTo(clock.now() + leaseMs);
+        } catch (err) {
+          jobLog.warn('job lease renewal failed', { err });
+        }
         if (!leaseLost) scheduleRenew();
       }, renewEvery);
     };
@@ -355,7 +361,13 @@ export function createJobQueue(o: JobQueueOptions): JobQueueControl {
     pumpScheduled = true;
     queueMicrotask(() => {
       pumpScheduled = false;
-      if (started && !stopping) pump();
+      if (!started || stopping) return;
+      // Nothing catches a throw from a microtask either; the next poll leases what this one missed.
+      try {
+        pump();
+      } catch (err) {
+        log.error('job pump failed', { err });
+      }
     });
   }
 

@@ -257,7 +257,7 @@ export function filesTools(conn: ConnectionCtx): Tool[] {
           if (!hasExtension(a.path, extensions)) {
             throw new ToolFailure(`only ${extensions.map((e) => `.${e}`).join(', ')} files can be written here`);
           }
-          // Refuse writing through a symlink at the target path before resolution (MD-1).
+          // Refuse writing through a symlink at the target path before resolution.
           const lexical = resolve(root, a.path.trim().replace(/^\/+/, ''));
           const lexicalStat = await lstat(lexical).catch((err: NodeJS.ErrnoException) => {
             if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
@@ -267,7 +267,7 @@ export function filesTools(conn: ConnectionCtx): Tool[] {
             throw new ToolFailure(`${a.path} is a symbolic link; refusing to write through it`);
           }
           const abs = await resolveInside(root, a.path, { mustExist: false });
-          // Re-check extension after canonical resolution (MD-1).
+          // Re-check extension after canonical resolution.
           if (!hasExtension(abs, extensions)) {
             throw new ToolFailure(`only ${extensions.map((e) => `.${e}`).join(', ')} files can be written here`);
           }

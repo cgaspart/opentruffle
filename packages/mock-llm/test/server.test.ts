@@ -233,7 +233,9 @@ describe('mock-llm server over HTTP', () => {
 
   it('serves deterministic embeddings (float and base64)', async () => {
     const res = (await (
-      await post('/v1/embeddings', { input: ['the donna italian restaurant', 'italian restaurant the donna', 'tax'] })
+      await post('/v1/embeddings', {
+        input: ['the pergola italian restaurant', 'italian restaurant the pergola', 'tax'],
+      })
     ).json()) as Json;
     expect(res.object).toBe('list');
     expect(res.data).toHaveLength(3);

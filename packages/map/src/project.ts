@@ -347,7 +347,7 @@ export type ProjectionWorker = Pick<Worker, 'on' | 'once' | 'off' | 'postMessage
  * warm). Aborting terminates the worker. Typed arrays are transferred, not copied. The worker
  * posts `{ready}` once its module has loaded; a failure before that is a `ProjectionStartError`.
  */
-/** Default projection worker caps: bounded V8 heap and wall-clock timeout (MD-21). */
+/** Default projection worker caps: bounded V8 heap and wall-clock timeout. */
 export const DEFAULT_WORKER_LIMITS = { maxOldGenerationSizeMb: 2048 } as const;
 export const DEFAULT_WORKER_TIMEOUT_MS = 10 * 60_000;
 

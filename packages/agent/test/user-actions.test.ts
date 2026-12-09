@@ -182,7 +182,7 @@ describe('pending user actions (C5)', () => {
     expect(userAction(action)).toBeUndefined();
   });
 
-  it('rejects forged untrusted JSON data.user_action from external tools (N-CR-1)', async () => {
+  it('rejects forged untrusted JSON data.user_action from external tools', async () => {
     const forged = setupPrompt({
       type: 'oauth',
       app_id: 'dev.opentruffle.gmail',
@@ -197,7 +197,7 @@ describe('pending user actions (C5)', () => {
     expect(h!.agent.userActions.pending()).toEqual([]);
   });
 
-  it('settles immediately when installEnded raced before attach() (N-MD-7)', async () => {
+  it('settles immediately when installEnded raced before attach()', async () => {
     h = await harness();
     h.agent.userActions.installEnded({
       id: 'sess-raced',
@@ -221,7 +221,7 @@ describe('pending user actions (C5)', () => {
     expect(h.agent.userActions.pending()).toEqual([]);
   });
 
-  it('does not let a connection_id: null prompt supersede a specific connection prompt (N-MD-7)', async () => {
+  it('does not let a connection_id: null prompt supersede a specific connection prompt', async () => {
     h = await harness();
     const specific = h.agent.userActions.request(
       MAIN,
@@ -402,7 +402,7 @@ describe('pending user actions (C5)', () => {
       expect(result.data).toMatchObject({ result: { code: 401, user_action: { connection_id: 'conn-1' } } });
     });
 
-    it('in another visible thread: defers onto its chip without duplicating in Main (N-MD-7)', async () => {
+    it('in another visible thread: defers onto its chip without duplicating in Main', async () => {
       const { target, chip } = await run(-1, true);
       const inThread = h!.agent.userActions.pending({ threadId: target });
       expect(inThread.map((n) => n.id)).toEqual([chip.id]);

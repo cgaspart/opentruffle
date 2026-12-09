@@ -131,7 +131,7 @@ describe('seedDevworld', () => {
     expect(report.profile).toBe(world.profile.length);
     expect(box.ops('instructions')).toHaveLength(1);
     // The persona's apps are installed before anything arrives, so the demo's app flows (the
-    // approval to uninstall the old weather app, booking The Donna) act on apps that exist.
+    // approval to uninstall the old weather app, booking The Pergola) act on apps that exist.
     expect(report.apps).toEqual([...DEVWORLD_APP_IDS]);
     expect(box.ops('app').map((l) => l.detail)).toEqual([...DEVWORLD_APP_IDS]);
     expect(DEVWORLD_APP_IDS).toContain(SCRIPT.approvalAppId);

@@ -70,7 +70,7 @@ export interface BrowserModule extends BrowserApi {
   loginUrl(profile: string, url?: string): string;
   /** Profiles with stored browser data. */
   profiles(): string[];
-  /** Per-site navigation grants of signed-in profiles (MISSING-1). */
+  /** Per-site navigation grants of signed-in profiles. */
   readonly grants: SiteGrants;
   /** Shared coordinator for headed noVNC login sessions and short-lived WS tokens. */
   readonly vncSessions: VncSessionManager;

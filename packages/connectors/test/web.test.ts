@@ -443,8 +443,8 @@ describe('web tools provider', () => {
     expect(r.content).toContain('exa is selected but no API key is stored');
   });
 
-  it('bounds ensureOk/requestJson reads, handles deep HTML & unsafe schemes, validates code points & IPv6 ranges (HI-1, HI-2, MD-6, MD-7)', async () => {
-    // HI-1: ensureOk bounds non-2xx body reads and requestJson rejects oversized payloads.
+  it('bounds ensureOk/requestJson reads, handles deep HTML & unsafe schemes, validates code points & IPv6 ranges', async () => {
+    // EnsureOk bounds non-2xx body reads and requestJson rejects oversized payloads.
     const hugeErr = new Response('x'.repeat(200_000), { status: 500 });
     await expect(ensureOk(hugeErr, 'test')).rejects.toThrow(/test answered 500/);
     const bigFetch = fakeFetch(on('GET', 'api.example.com/big', () => json({ pad: 'a'.repeat(4096) })));
@@ -452,23 +452,31 @@ describe('web tools provider', () => {
       /exceeded 512 bytes/,
     );
 
-    // HI-2: deep nesting and nested <ul> do not overflow stack or blow up quadratically; javascript:/data: URLs dropped.
+    // Deep nesting and nested <ul> do not overflow stack or blow up quadratically; javascript:/data: URLs dropped.
     const deep = `${'<div>'.repeat(160)}${'<ul>'.repeat(80)}<li>ok</li>${'</ul>'.repeat(80)}${'</div>'.repeat(160)}`;
     const html = `<html><head><link rel="canonical" href="javascript:alert(1)"><meta property="og:image" content="data:image/svg+xml,boom"></head><body>${deep}</body></html>`;
     const extracted = extractPage(html, 'https://example.com/page');
     expect(extracted.meta.canonical).toBeUndefined();
     expect(extracted.meta.image).toBeUndefined();
 
-    // MD-6: out-of-range numeric entities do not throw RangeError (left unexpanded).
+    // Out-of-range numeric entities do not throw RangeError (left unexpanded).
     expect(stripTags('hello &#999999999; &#x110000; &#xD800; world')).toBe(
       'hello &#999999999; &#x110000; &#xD800; world',
     );
 
-    // MD-7: additional special IPv4/IPv6 ranges classified as local.
+    // Additional special IPv4/IPv6 ranges classified as local.
     expect(classifyIp('192.0.0.1')).toBe('local');
     expect(classifyIp('198.18.0.1')).toBe('local');
     expect(classifyIp('::ffff:0:127.0.0.1')).toBe('local');
     expect(classifyIp('100::1')).toBe('local');
     expect(classifyIp('fd00:ec2::254')).toBe('local');
+  });
+
+  it('strips tags from a snippet full of unclosed tags in linear time', () => {
+    // archive.org descriptions are written by uploaders; `<b<b<b…` took seconds here.
+    const unclosed = '<b'.repeat(60_000);
+    const t0 = performance.now();
+    expect(stripTags(`<strong>Strix</strong> &amp; more ${unclosed}`)).toBe(`Strix & more ${unclosed}`);
+    expect(performance.now() - t0).toBeLessThan(1_000);
   });
 });

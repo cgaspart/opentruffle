@@ -85,8 +85,8 @@ export const TRAINING_PLANS: readonly MailTemplate[] = [
 ];
 
 export const COFFEE_RECEIPT: MailTemplate = {
-  subject: 'Your Devoción receipt',
-  body: `Thanks for your order at ${PLACES.devocion.name} (${PLACES.devocion.address}).\n\n1 x Oat flat white   $5.75\n{{extra}}Total: {{total}}\n\nOrder ahead in the app to skip the line.`,
+  subject: 'Your Tucán receipt',
+  body: `Thanks for your order at ${PLACES.tucan.name} (${PLACES.tucan.address}).\n\n1 x Oat flat white   $5.75\n{{extra}}Total: {{total}}\n\nOrder ahead in the app to skip the line.`,
 };
 
 export const COFFEE_EXTRAS: readonly { line: string; price: number }[] = [

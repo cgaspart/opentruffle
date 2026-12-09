@@ -1,11 +1,11 @@
 import { type App, type CatalogEntry, hasUnofficialCategory, type SkillInfo } from '@opentruffle/shared';
 
 /**
- * "Unofficial" integrations (Truffle's privacy policy: integrations may be marked unofficial).
- * An integration is unofficial when it is not made or endorsed by the service it connects to:
- * a third-party app, or a site skill that drives the service's website through the local browser
- * because there is no public API. The box says so in `CatalogEntry.unofficial` and
- * `App.unofficial` (shared apps.ts); site skills are unofficial by nature.
+ * "Unofficial" integrations. An integration is unofficial when it is not made or endorsed by the
+ * service it connects to: a third-party app, or a site skill that drives the service's website
+ * through the local browser because there is no public API. The box says so in
+ * `CatalogEntry.unofficial` and `App.unofficial` (shared apps.ts); site skills are unofficial by
+ * nature.
  */
 
 export { UNOFFICIAL_CATEGORY } from '@opentruffle/shared';

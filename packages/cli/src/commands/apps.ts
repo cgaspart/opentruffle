@@ -197,7 +197,7 @@ async function runUpdate(ctx: Ctx, a: Args, p: DeployPlan): Promise<number> {
 }
 
 /**
- * `--replace`: find and confirm replacing the installed app BEFORE uploading a bundle (N-MD-3),
+ * `--replace`: find and confirm replacing the installed app BEFORE uploading a bundle,
  * then return the installed app to uninstall (or null if not installed yet, or `'cancelled'`).
  */
 async function prepareReplace(
@@ -330,7 +330,7 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
   for (const w of warnings) ctx.err(`! ${w}`);
   const client = ctx.client();
   let body = request;
-  // Confirm --replace BEFORE uploading a bundle so a declined prompt never leaves an orphan upload (N-MD-3).
+  // Confirm --replace BEFORE uploading a bundle so a declined prompt never leaves an orphan upload.
   let toUninstall: Awaited<ReturnType<typeof installedApp>>;
   if (replace) {
     const prep = await prepareReplace(ctx, a, client, body, check?.manifest);

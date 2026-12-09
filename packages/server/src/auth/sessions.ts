@@ -138,6 +138,15 @@ export class SessionStore {
     return { id, deviceId: row.device_id, expiresAt, createdAt: row.created_at, refreshed };
   }
 
+  /**
+   * Whether a session still exists and has not expired. Unlike `resolve` it changes nothing (no
+   * sliding, no last-seen write): long-lived connections use it to notice a sign-out.
+   */
+  isLive(sessionId: string): boolean {
+    const row = this.db.prepare<{ expires_at: number }>('SELECT expires_at FROM sessions WHERE id = ?').get(sessionId);
+    return row !== undefined && row.expires_at > this.clock.now();
+  }
+
   private pruneTouch(now: number): void {
     for (const [k, ts] of this.lastTouch) {
       if (now - ts >= TOUCH_EVERY_MS) this.lastTouch.delete(k);
@@ -155,10 +164,43 @@ export class SessionStore {
     this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
   }
 
-  /** Sign out every session except `keepSessionId` (after a passphrase change or recovery). */
+  /**
+   * The owner signing a device out (`revoke` alone is for swapping a session on the same device).
+   * When that leaves the device with no live session its push subscription is forgotten too:
+   * notifications carry message text and must stop arriving on a browser that was signed out.
+   */
+  signOut(token: string): void {
+    const id = hashToken(token);
+    this.db.transaction(() => {
+      const row = this.db.prepare<{ device_id: string | null }>('SELECT device_id FROM sessions WHERE id = ?').get(id);
+      this.revokeById(id);
+      if (!row?.device_id) return;
+      this.db
+        .prepare(
+          `UPDATE devices SET push_endpoint = NULL, push_p256dh = NULL, push_auth = NULL
+           WHERE id = ? AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = devices.id AND s.expires_at > ?)`,
+        )
+        .run(row.device_id, this.clock.now());
+    })();
+  }
+
+  /**
+   * Sign out every session except `keepSessionId` (after a passphrase change or recovery). Every
+   * device left without a session stops receiving push notifications (a lost phone must not keep
+   * showing them); it subscribes again when the owner signs in on it.
+   */
   revokeAllExcept(keepSessionId: string | null): number {
     this.lastTouch.clear();
-    return this.db.prepare('DELETE FROM sessions WHERE id IS NOT ?').run(keepSessionId).changes;
+    return this.db.transaction(() => {
+      const n = this.db.prepare('DELETE FROM sessions WHERE id IS NOT ?').run(keepSessionId).changes;
+      this.db
+        .prepare(
+          `UPDATE devices SET push_endpoint = NULL, push_p256dh = NULL, push_auth = NULL
+           WHERE id NOT IN (SELECT device_id FROM sessions WHERE device_id IS NOT NULL)`,
+        )
+        .run();
+      return n;
+    })();
   }
 
   prune(): number {
@@ -177,6 +219,15 @@ export function sessionCookie(token: string, o: { expiresAt: number; now: number
 export function clearSessionCookie(secure: boolean): string {
   return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
 }
+
+/**
+ * `Clear-Site-Data` for the response that signs this browser out. Attachments are served
+ * `private, immutable` for a year (packages/agent/src/http.ts), so without it the next person at
+ * the browser opens them from its HTTP cache by URL, with no request the server could refuse.
+ * `"cache"` is the HTTP cache only: the offline shell lives in CacheStorage, which is `"storage"`,
+ * and stays. Browsers honour the header on HTTPS and localhost only.
+ */
+export const CLEAR_SITE_CACHE = '"cache"';
 
 /** The session token from a Cookie header. Malformed percent-encoding returns null instead of throwing. */
 export function readSessionCookie(header: string | undefined): string | null {

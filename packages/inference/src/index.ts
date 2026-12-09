@@ -110,6 +110,7 @@ export {
   type CoreQuant,
   chatEngineUrl,
   coreModelFiles,
+  DEFAULT_ASSET_DIGESTS,
   DEFAULT_REVISIONS,
   DREAM_BASE_REPO,
   extraKvBytes,

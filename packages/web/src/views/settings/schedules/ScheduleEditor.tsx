@@ -286,7 +286,7 @@ export function ScheduleEditor({
                 type="datetime-local"
                 value={d.onceAt}
                 onChange={(e) => set('onceAt', e.target.value)}
-                className={inputClass('w-full max-w-xs')}
+                className={inputClass('w-full sm:max-w-xs')}
                 aria-invalid={shown.onceAt ? true : undefined}
               />
               <FieldError>{shown.onceAt}</FieldError>
@@ -304,7 +304,7 @@ export function ScheduleEditor({
                 onChange={(e) => set('cron', e.target.value)}
                 spellCheck={false}
                 autoComplete="off"
-                className={inputClass('w-full max-w-xs font-mono')}
+                className={inputClass('w-full font-mono sm:max-w-xs')}
                 aria-invalid={shown.cron ? true : undefined}
               />
               <FieldError>{shown.cron}</FieldError>
@@ -345,7 +345,7 @@ export function ScheduleEditor({
                 rows={4}
                 placeholder="Check my inbox for anything urgent and tell me only if something needs me today."
                 aria-invalid={shown.prompt ? true : undefined}
-                className="resize-y rounded-2xl border border-line bg-glass-strong px-4 py-3 text-[15px] text-ink outline-none placeholder:text-ink-3 focus:border-accent focus:shadow-[0_0_0_4px_var(--accent-soft)]"
+                className="resize-y rounded-2xl border border-line bg-glass-strong px-4 py-3 text-[16px] text-ink outline-none placeholder:text-ink-3 focus:border-accent sm:text-[15px] focus:shadow-[0_0_0_4px_var(--accent-soft)]"
               />
               <FieldError>{shown.prompt}</FieldError>
             </div>
@@ -358,7 +358,7 @@ export function ScheduleEditor({
                 value={d.threadId === null ? '' : String(d.threadId)}
                 options={threadOptions}
                 onChange={(e) => set('threadId', e.target.value === '' ? null : Number(e.target.value))}
-                className="max-w-xs"
+                className="sm:max-w-xs"
               />
             </div>
           </div>
@@ -379,7 +379,7 @@ export function ScheduleEditor({
               placeholder="gmail.work.has_unread"
               spellCheck={false}
               autoComplete="off"
-              className={inputClass('w-full font-mono text-[14px]')}
+              className={inputClass('w-full font-mono text-[16px] sm:text-[14px]')}
             />
             <p className="text-[12.5px] text-ink-3">
               Runs first; when it answers wake: false, the run is skipped without using the model.

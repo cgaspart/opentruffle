@@ -132,13 +132,19 @@ export function pointDisplay(id: string, a: PointAttrs, s: DisplayState, hovered
   let size = a.size;
   let opacity = 1;
   let zIndex = 0;
+  // The item cards stand in for these dots, and carry the highlight and selection marks: a dot
+  // enlarged behind them (dots are big this far in) only shows as a blob poking out from under a
+  // card.
+  const underCards = s.constellation !== null && a.cluster === s.constellation;
 
   if (s.highlight.size > 0) {
     if (s.highlight.has(id)) {
       out.color = s.accent;
-      out.highlighted = true;
-      size *= 1.9;
-      zIndex = 3;
+      if (!underCards) {
+        out.highlighted = true;
+        size *= 1.9;
+        zIndex = 3;
+      }
     } else {
       opacity = 0.2;
     }
@@ -146,12 +152,9 @@ export function pointDisplay(id: string, a: PointAttrs, s: DisplayState, hovered
     opacity = 0.28;
   }
 
-  if (s.constellation !== null && a.cluster === s.constellation && !s.highlight.has(id)) {
-    // The item cards stand in for these dots.
-    opacity = Math.min(opacity, 0.14);
-  }
+  if (underCards) opacity = Math.min(opacity, 0.14);
 
-  if (hovered || id === s.selected) {
+  if (hovered || (id === s.selected && !underCards)) {
     size *= 1.7;
     opacity = 1;
     zIndex = 4;

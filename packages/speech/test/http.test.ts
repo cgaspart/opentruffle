@@ -238,7 +238,7 @@ describe('speech routes', () => {
     expect(res.status).toBe(503);
   });
 
-  it('rejects prototype voice names with 400 unknown_voice (HI-28)', async () => {
+  it('rejects prototype voice names with 400 unknown_voice', async () => {
     const { app } = setup();
     for (const voice of ['constructor', '__proto__', 'toString']) {
       const res = await post(app, '/speech/tts', json({ text: 'hello', voice }));
@@ -247,7 +247,7 @@ describe('speech routes', () => {
     }
   });
 
-  it('aborts chunked uploads without Content-Length once past the byte limit and caps JSON bodies at 64 KiB (HI-29)', async () => {
+  it('aborts chunked uploads without Content-Length once past the byte limit and caps JSON bodies at 64 KiB', async () => {
     const { speech, app } = setup();
     const small = createSpeechHttp(speech, { maxTranscribeBytes: 512 });
 

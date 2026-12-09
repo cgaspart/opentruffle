@@ -38,8 +38,8 @@ Eats orders use the `ubereats-track` skill instead.
 ## Requesting a ride (only when asked and confirmed)
 
 1. Select the confirmed ride type and check the payment method shown.
-2. After the user confirms, click "Request"; the permission gate asks the user to approve that
-   click. Snapshot and report the driver, car, plate and pickup ETA.
+2. After the user confirms, click "Request"; the permission gate may also ask the user to
+   approve that click. Snapshot and report the driver, car, plate and pickup ETA.
 3. Tracking: snapshot `https://m.uber.com/` again when asked; the trip status, driver
    position text and arrival time are on the page. A `browser_screenshot` shows the map.
 

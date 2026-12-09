@@ -26,8 +26,18 @@ type Mode = 'passphrase' | 'recovery' | 'codes';
 export function loginErrorMessage(e: unknown): string {
   if (isApiError(e, 401)) return 'That passphrase is not right.';
   if (isApiError(e, 429)) return 'Too many attempts. Wait a minute, then try again.';
-  if (isApiError(e, 400) || isApiError(e, 422)) return errorMessage(e);
   return errorMessage(e);
+}
+
+/** Where a failure is shown: under the field it is about, or under the form when it is about none. */
+type ErrorAt = 'passphrase' | 'code' | 'next' | 'confirm' | 'form';
+
+function FormError({ text }: { text: string | null }) {
+  return text ? (
+    <p className="text-[13px] text-stop" role="alert">
+      {text}
+    </p>
+  ) : null;
 }
 
 function DeviceName({ value, onChange }: { value: string; onChange: (v: string) => void }) {
@@ -66,16 +76,17 @@ function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void 
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   return (
-    <div className="flex flex-col gap-5" data-testid="recovery-codes">
+    <div className="@container flex flex-col gap-5" data-testid="recovery-codes">
       <div>
         <h1 className="font-serif text-[34px] leading-[1.08] tracking-[-0.015em] text-ink">Your new recovery codes</h1>
         <p className="mt-2 text-[15.5px] text-ink-2">
           The old codes no longer work. Each of these works once. Keep them somewhere safe, away from this device.
         </p>
       </div>
-      <ol className="glass grid grid-cols-2 gap-x-6 gap-y-2 rounded-[22px] px-5 py-4 font-mono text-[15px] text-ink">
+      {/* Two columns where two whole codes fit; one on a narrow phone, so no code breaks. */}
+      <ol className="glass grid @xs:grid-cols-2 grid-cols-1 gap-x-6 gap-y-2 rounded-[22px] px-5 py-4 font-mono text-[15px] text-ink">
         {codes.map((c) => (
-          <li key={c} className="tabular-nums">
+          <li key={c} className="whitespace-nowrap tabular-nums">
             {c}
           </li>
         ))}
@@ -127,7 +138,8 @@ export function LoginView() {
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState<'pass' | 'key' | 'recovery' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ at: ErrorAt; text: string } | null>(null);
+  const errorAt = (at: ErrorAt) => (error?.at === at ? error.text : null);
   const [codes, setCodes] = useState<string[]>([]);
 
   const go = () => void navigate({ href: target, replace: true });
@@ -147,7 +159,7 @@ export function LoginView() {
       await loginWithPassphrase(qc, passphrase, device);
       go();
     } catch (err) {
-      setError(loginErrorMessage(err));
+      setError({ at: 'passphrase', text: loginErrorMessage(err) });
       setBusy(null);
     }
   };
@@ -159,7 +171,8 @@ export function LoginView() {
       await loginWithPasskey(qc, device);
       go();
     } catch (err) {
-      setError(err instanceof PasskeyError ? err.message : loginErrorMessage(err));
+      // Not the passphrase field's doing: a passkey failure is shown under the form.
+      setError({ at: 'form', text: err instanceof PasskeyError ? err.message : loginErrorMessage(err) });
       setBusy(null);
     }
   };
@@ -167,11 +180,11 @@ export function LoginView() {
   const recover = async (e: React.FormEvent) => {
     e.preventDefault();
     if (next.length < 10) {
-      setError('Use at least 10 characters for the new passphrase.');
+      setError({ at: 'next', text: 'Use at least 10 characters for the new passphrase.' });
       return;
     }
     if (next !== confirm) {
-      setError('The two passphrases do not match.');
+      setError({ at: 'confirm', text: 'The two passphrases do not match.' });
       return;
     }
     setBusy('recovery');
@@ -181,7 +194,11 @@ export function LoginView() {
       setCodes(fresh);
       setMode('codes');
     } catch (err) {
-      setError(isApiError(err, 401) ? 'That recovery code is not valid or was already used.' : loginErrorMessage(err));
+      setError(
+        isApiError(err, 401)
+          ? { at: 'code', text: 'That recovery code is not valid or was already used.' }
+          : { at: 'form', text: loginErrorMessage(err) },
+      );
     } finally {
       setBusy(null);
     }
@@ -192,7 +209,7 @@ export function LoginView() {
   return (
     <div className="relative min-h-dvh">
       <GradientCanvas mood={busy ? 'thinking' : 'idle'} />
-      <main className="safe-top safe-bottom relative z-10 mx-auto flex min-h-dvh w-full max-w-[440px] flex-col justify-center px-6 py-10">
+      <main className="relative z-10 mx-auto flex min-h-dvh w-full max-w-[440px] flex-col justify-center px-6 pt-[max(2.5rem,env(safe-area-inset-top))] pb-[max(2.5rem,env(safe-area-inset-bottom))]">
         {status.isLoading ? (
           <div className="flex justify-center text-ink-3">
             <Spinner size={22} />
@@ -239,7 +256,7 @@ export function LoginView() {
                         autoComplete="current-password"
                         value={passphrase}
                         onChange={(e) => setPassphrase(e.target.value)}
-                        error={error}
+                        error={errorAt('passphrase')}
                         data-autofocus
                         autoFocus
                       />
@@ -264,6 +281,7 @@ export function LoginView() {
                           Sign in with a passkey
                         </Button>
                       ) : null}
+                      <FormError text={errorAt('form')} />
                       <button
                         type="button"
                         className="self-start text-[14px] font-medium text-accent hover:underline"
@@ -284,6 +302,7 @@ export function LoginView() {
                         autoComplete="one-time-code"
                         autoCapitalize="characters"
                         spellCheck={false}
+                        error={errorAt('code')}
                         required
                         autoFocus
                       />
@@ -294,6 +313,7 @@ export function LoginView() {
                         value={next}
                         onChange={(e) => setNext(e.target.value)}
                         hint="At least 10 characters. A few unrelated words work well."
+                        error={errorAt('next')}
                         required
                       />
                       <TextField
@@ -302,10 +322,11 @@ export function LoginView() {
                         autoComplete="new-password"
                         value={confirm}
                         onChange={(e) => setConfirm(e.target.value)}
-                        error={error}
+                        error={errorAt('confirm')}
                         required
                       />
                       <DeviceName value={device} onChange={setDevice} />
+                      <FormError text={errorAt('form')} />
                       <Button
                         type="submit"
                         variant="primary"

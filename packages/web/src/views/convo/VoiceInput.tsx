@@ -2,6 +2,7 @@ import { Check, Microphone, X } from '@phosphor-icons/react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { IconButton } from '../../components/ui/Button';
+import { cx } from '../../components/ui/cx';
 import { Waveform } from '../../components/ui/Waveform';
 import { api } from '../../lib/api';
 import { useSettings } from '../../lib/auth';
@@ -21,7 +22,14 @@ type Phase = 'idle' | 'starting' | 'recording' | 'transcribing';
  * in the composer); hold to talk and release to send. While listening the canvas sweeps
  * peach → pink → violet and a live waveform covers the field.
  */
-export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode: 'tap' | 'hold') => void }) {
+export function VoiceInput({
+  onTranscript,
+  stepAside = false,
+}: {
+  onTranscript: (text: string, mode: 'tap' | 'hold') => void;
+  /** On a phone, hide the idle mic button (never a dictation in progress) to make room. */
+  stepAside?: boolean;
+}) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [elapsed, setElapsed] = useState(0);
   const rec = useRef<Recording | null>(null);
@@ -173,7 +181,7 @@ export function VoiceInput({ onTranscript }: { onTranscript: (text: string, mode
         onContextMenu={(e) => e.preventDefault()}
         pressed={active}
         data-testid="mic"
-        className="touch-none"
+        className={cx('touch-none', stepAside && !active && 'max-sm:hidden')}
       >
         <Microphone size={20} weight={active ? 'fill' : 'regular'} />
       </IconButton>

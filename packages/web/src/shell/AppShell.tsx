@@ -12,7 +12,6 @@ import { SearchOverlay } from '../views/convo/SearchOverlay';
 import { AskBar, BottomBarFrame } from './BottomBar';
 import { GradientCanvas } from './GradientCanvas';
 import { MemoryDialog } from './MemoryDialog';
-import { ConnectionPill, InstallHint } from './StatusLayer';
 
 /** Signed-in shell: canvas, live events, presence, bottom bar and global overlays. */
 export function AppShell() {
@@ -45,8 +44,6 @@ export function AppShell() {
   return (
     <div className="relative min-h-dvh">
       <GradientCanvas mood={mood} />
-      <ConnectionPill />
-      <InstallHint />
       <div className="relative z-10">
         <Outlet />
       </div>

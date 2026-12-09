@@ -99,6 +99,8 @@ export const ANSWER_RESERVE_TOKENS = 8192;
 export const DEFAULT_CONTEXT_LIMIT_TOKENS = CORE_ENGINE_DEFAULTS.ctxPerSlot - ANSWER_RESERVE_TOKENS;
 /** Job priority of `agent.compact`. */
 export const COMPACTION_JOB_PRIORITY = 40;
+/** `runs.error` of a run cut off by a clean shutdown (it is fence-lost and retried at the next start). */
+const SHUTDOWN_ERROR = 'the assistant shut down during the run';
 
 export interface RunManagerDeps {
   db: SqlDb;
@@ -761,7 +763,7 @@ export class RunManager {
         return;
       }
       // Abort and wait for any background compaction on this thread before acquiring the slot
-      // or reading thread state/window, so compaction never races a live run (HI-8).
+      // or reading thread state/window, so compaction never races a live run.
       this.d.compactor.abortThread(threadId);
       await untilAborted(this.d.compactor.waitForThread(threadId), exec.controller.signal);
       // A fence-lost retry: the engine restarts (crash, model reload) far slower than the
@@ -859,8 +861,10 @@ export class RunManager {
           onToolProgress: (call, msg) => this.onToolProgress(state, call, msg),
           onToolDeferred: (call) => this.onToolDeferred(state, call),
           onToolEnd: (call, result, o) => this.onToolEnd(state, call, result, o),
-          pollSteering: async () => this.deliverPending(threadId, 'steer') > 0,
-          pollFollowUp: async () => this.deliverPending(threadId, 'steer') > 0,
+          // An aborted run takes no more input: a steer delivered now would never be answered
+          // (it stays pending instead, and afterTerminal starts a run for it).
+          pollSteering: async () => !exec.controller.signal.aborted && this.deliverPending(threadId, 'steer') > 0,
+          pollFollowUp: async () => !exec.controller.signal.aborted && this.deliverPending(threadId, 'steer') > 0,
         });
       }
       this.finish(state, outcome);
@@ -962,14 +966,28 @@ export class RunManager {
       this.d.runs.update(run.id, { status: 'queued' });
       return;
     }
-    const status: RunStatus = aborted ? (exec.reason === 'timeout' ? 'timeout' : 'interrupted') : 'error';
+    const shutdown = aborted && exec.reason === 'shutdown';
+    // Stopped while it still waited (for its slot, compaction or the engine): nothing ran, so it
+    // keeps its status and the next start runs it (recover kicks queued runs and resumes parked ones).
+    if (shutdown && run.status !== 'running') return;
+    const status: RunStatus = shutdown
+      ? 'fence_lost'
+      : aborted
+        ? exec.reason === 'timeout'
+          ? 'timeout'
+          : 'interrupted'
+        : 'error';
     if (!aborted) this.d.log.error('run failed', { run: run.id, err: errorMessage(err) });
-    this.closeOpenCalls(run.id, status === 'error' ? 'the run failed' : 'the run was interrupted');
+    this.closeOpenCalls(
+      run.id,
+      status === 'error' ? 'the run failed' : shutdown ? 'the assistant restarted' : 'the run was interrupted',
+    );
     this.expireApprovals(run.id);
+    if (shutdown) this.retryFor(run);
     this.d.runs.update(run.id, {
       status,
       ended_at: this.d.clock.now(),
-      error: aborted ? (exec.reason ?? 'interrupted') : errorMessage(err),
+      error: shutdown ? SHUTDOWN_ERROR : aborted ? (exec.reason ?? 'interrupted') : errorMessage(err),
       ...(st ? { metrics: this.metricsAtEnd(st) } : {}),
     });
     this.afterTerminal(run.thread_id);
@@ -1332,8 +1350,17 @@ export class RunManager {
     // once the engine is back.
     const fence = end.error !== undefined && (isFenceLost(end.error) || this.engineHeld() !== null);
     if (fence) st.fenceLost = true;
+    // Output cut off by a shutdown is dropped like output lost to a crash: the run is retried.
     const status =
-      end.finish === 'abort' ? 'interrupted' : end.finish === 'error' ? (fence ? 'fence_lost' : 'error') : 'ok';
+      end.finish === 'abort'
+        ? st.exec.reason === 'shutdown'
+          ? 'fence_lost'
+          : 'interrupted'
+        : end.finish === 'error'
+          ? fence
+            ? 'fence_lost'
+            : 'error'
+          : 'ok';
     for (const id of [cur.thinking, cur.text]) {
       if (id === undefined) continue;
       const n = this.d.nodes.get(id);
@@ -1510,6 +1537,10 @@ export class RunManager {
       progress,
     };
     const tool = resolved.tool;
+    // Recorded before the tool runs: if the process dies now, the retry must not be told that the
+    // call never ran (closeOpenCalls).
+    const callNode = st.callNodes.get(callId);
+    if (callNode !== undefined) this.d.nodes.patchData(callNode, { started: true }, null);
     return this.d.userActions
       ? this.d.userActions.runCall(st.thread.id, () => runTool(tool, resolved.args, ctx))
       : runTool(tool, resolved.args, ctx);
@@ -1663,6 +1694,7 @@ export class RunManager {
         }
       }
       st.resolved.set(callId, resolved);
+      st.callNodes.set(callId, callNode.id);
       const started = performance.now();
       const result = await this.executeCall(st, callId, st.exec.controller.signal, (msg) =>
         this.onToolProgress(st, call, msg),
@@ -1686,7 +1718,11 @@ export class RunManager {
     return 'done';
   }
 
-  /** Complete tool calls of a run that never got a result get one, so the context stays valid. */
+  /**
+   * Complete tool calls of a run that never got a result get one, so the context stays valid. A
+   * call that had started (the process died or stopped while the tool ran) may have taken effect:
+   * its result says so, or the retry would repeat a send or a payment it was told never happened.
+   */
   private closeOpenCalls(runId: string, why: string): void {
     const calls = this.d.nodes.query(
       `SELECT c.* FROM nodes c WHERE c.run_id = ? AND c.kind = 'tool_call' AND c.status = 'ok'
@@ -1700,7 +1736,13 @@ export class RunManager {
         { threadId: c.thread_id, runId, step: typeof c.data?.step === 'number' ? c.data.step : undefined },
         callId,
         String(c.data?.name ?? 'tool'),
-        { content: `Not executed: ${why}.`, isError: true },
+        {
+          content:
+            c.data?.started === true
+              ? `Interrupted: ${why}. The call had started and may have taken effect; check before calling it again.`
+              : `Not executed: ${why}.`,
+          isError: true,
+        },
         {},
       );
       const action = this.d.nodes.query(
@@ -1754,11 +1796,15 @@ export class RunManager {
         status = 'ok';
         break;
       case 'aborted':
-        status = exec.reason === 'timeout' ? 'timeout' : 'interrupted';
+        // A clean shutdown ends the run like a crash would (recover): fence-lost, retried once at
+        // the next start. Only the user's own stop is 'interrupted'.
+        status = exec.reason === 'timeout' ? 'timeout' : exec.reason === 'shutdown' ? 'fence_lost' : 'interrupted';
         error =
           exec.reason === 'timeout'
             ? `wall clock limit (${Math.round(this.limits.wallClockMs / 1000)} s) reached`
-            : null;
+            : exec.reason === 'shutdown'
+              ? SHUTDOWN_ERROR
+              : null;
         break;
       case 'max_steps':
         status = 'error';
@@ -1775,13 +1821,23 @@ export class RunManager {
         ? 'the run hit its time limit'
         : status === 'ok'
           ? 'the run ended'
-          : 'the run was interrupted',
+          : exec.reason === 'shutdown'
+            ? 'the assistant restarted'
+            : 'the run was interrupted',
     );
     this.expireApprovals(runId);
     this.attachCitations(st);
     if (status === 'fence_lost') {
       const retry = this.retryFor(st.run);
-      if (retry) this.d.log.warn('engine lost mid-run; retrying once', { run: runId, retry: retry.id });
+      if (retry) {
+        this.d.log.warn(
+          exec.reason === 'shutdown' ? 'run cut off by shutdown; retrying once' : 'engine lost mid-run; retrying once',
+          {
+            run: runId,
+            retry: retry.id,
+          },
+        );
+      }
     }
     this.d.runs.update(runId, { status, error, ended_at: now, metrics });
     if (status === 'ok') {

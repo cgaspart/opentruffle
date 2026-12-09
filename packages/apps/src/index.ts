@@ -388,11 +388,20 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
       for (const id of r.retiredMemories) {
         deps.bus.emit('memory.changed', { entity: 'memory', op: 'retire', id, cause: 'deleted' });
       }
+      // Memory writes the entity's search chunk again without the summary; the map forgets its item.
+      for (const id of r.clearedSummaries) {
+        deps.bus.emit('memory.changed', { entity: 'entity', op: 'update', id, cause: 'summary' });
+      }
       if (r.mapItems > 0) {
         const views = hasTable(deps.db, 'map_state')
           ? deps.db.prepare<{ view: 'all' | 'now'; epoch: number }>('SELECT view, epoch FROM map_state').all()
           : [];
         for (const v of views) deps.bus.emit('map.updated', { view: v.view, epoch: v.epoch, full: false });
+      }
+      // Whether or not a stored map item went: a rebuild in flight collected its items before this
+      // purge and commits the ones that were not on the map yet. An enqueue during that run queues
+      // one follow-up rebuild, which no longer finds them.
+      if (r.items + r.nodes + r.retiredMemories.length + r.deletedAttachments.length > 0) {
         deps.jobs.enqueue(JOB_TYPES.mapRebuild, { full: false }, { dedupeKey: 'map.rebuild', priority: 20 });
       }
       log.info('context purged', {
@@ -427,7 +436,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
          FROM context_items GROUP BY app_id, connection_id ORDER BY app_id, connection_id`,
       )
       .all();
-    // Self-authored sandbox tools ingest context under `app_id = 'tool.<name>'` (N-MD-9).
+    // Self-authored sandbox tools ingest context under `app_id = 'tool.<name>'`.
     const liveTools = hasTable(deps.db, 'user_tools')
       ? new Map(
           deps.db

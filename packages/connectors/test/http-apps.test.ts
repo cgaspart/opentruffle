@@ -349,7 +349,7 @@ describe('Internet Archive', () => {
     expect(saved.content).toBe('Saved: https://web.archive.org/web/20261208000000/https://example.com/');
     expect(tools.find((t) => t.name === 'wayback_save')!.annotations.readOnlyHint).toBe(false);
 
-    // HI-5: dot-segment identifiers rejected.
+    // Dot-segment identifiers rejected.
     expect((await run(tools, 'archive_item', { identifier: '..' })).isError).toBe(true);
     expect((await run(tools, 'archive_item', { identifier: '.' })).isError).toBe(true);
 

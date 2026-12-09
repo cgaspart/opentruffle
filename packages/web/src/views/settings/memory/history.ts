@@ -169,6 +169,15 @@ export function toDateInput(ts: number | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+/**
+ * The last millisecond of the local day that starts at `dayStart`. Not `dayStart + 24 h`: the day
+ * the clocks change is 23 or 25 hours long.
+ */
+export function endOfLocalDay(dayStart: number): number {
+  const d = new Date(dayStart);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime() - 1;
+}
+
 /** `YYYY-MM-DD` → local midnight in epoch ms; empty → null; garbage → undefined. */
 export function fromDateInput(s: string): number | null | undefined {
   if (!s.trim()) return null;

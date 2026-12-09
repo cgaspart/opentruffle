@@ -1,5 +1,5 @@
 import type { Device, Settings, Urgency } from '@opentruffle/shared';
-import { Bell, BellSlash, MoonStars } from '@phosphor-icons/react';
+import { Bell, BellSlash } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useState } from 'react';
 import { Button } from '../../../components/ui/Button';
@@ -7,7 +7,7 @@ import { TextField } from '../../../components/ui/Field';
 import { api } from '../../../lib/api';
 import { useAuthStatus, useSettings } from '../../../lib/auth';
 import { isIOS, isStandalone } from '../../../lib/platform';
-import { disablePush, enablePush, PushError, pushSupport } from '../../../lib/push';
+import { PushError, pushSupport, turnOffPush, turnOnPush } from '../../../lib/push';
 import { errorMessage, toast } from '../../../lib/toast';
 import { merge, sk, usePatchSettings } from '../data';
 import { SecretField } from '../secrets';
@@ -28,7 +28,7 @@ function ThisDevicePanel() {
     mutationFn: () => {
       const id = auth?.device_id ?? me?.id;
       if (!id) throw new PushError('This device is not signed in.');
-      return enablePush(id);
+      return turnOnPush(id);
     },
     onSuccess: () => {
       toast.success('Notifications are on for this device');
@@ -37,10 +37,7 @@ function ThisDevicePanel() {
     onError: (e) => toast.error('Notifications not turned on', { body: errorMessage(e) }),
   });
   const disable = useMutation({
-    mutationFn: async () => {
-      await disablePush();
-      if (me) await api.call('PATCH /devices/:id', { params: { id: me.id }, body: { notify: false } });
-    },
+    mutationFn: () => turnOffPush(me?.id),
     onSuccess: () => {
       toast.success('Notifications are off for this device');
       void qc.invalidateQueries({ queryKey: sk.devices });
@@ -212,11 +209,11 @@ function ChannelsPanel({ s }: { s: Settings }) {
         }}
       >
         <TextField
-          label="Telegram chat id"
+          label="Telegram chat ID"
           value={telegram}
           onChange={(e) => setTelegram(e.target.value)}
           placeholder="123456789"
-          hint="Needs a bot token (below) or the Telegram app connected. Send /start to your bot to find the id."
+          hint="Needs a bot token (below) or the Telegram app connected. Send /start to your bot to find the ID."
           inputMode="numeric"
         />
         <div className="grid gap-3 sm:grid-cols-2">
@@ -297,12 +294,7 @@ export function NotificationsSection() {
     <div>
       <SectionHeader
         title="Notifications"
-        description={
-          <>
-            Where and when it may reach you. <MoonStars size={15} className="inline align-[-2px]" /> Quiet hours hold
-            everything but urgent messages.
-          </>
-        }
+        description="Where and when it may reach you. Quiet hours hold everything but urgent messages."
       />
       <ThisDevicePanel />
       <DevicesNotifyPanel />

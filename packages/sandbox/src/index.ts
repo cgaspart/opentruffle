@@ -157,7 +157,7 @@ export function toolResultFor(
   const stderrTail = r.stderr.trim() ? `\n\nOutput (stderr, last lines):\n${r.stderr.trim().slice(-1500)}` : '';
   switch (o.kind) {
     case 'result': {
-      // Strip any untrusted `user_action` key from sandbox return values (N-CR-1).
+      // Strip any untrusted `user_action` key from sandbox return values.
       const safeValue = stripUntrustedUserAction(o.value);
       const data = boundedData(safeValue);
       return { content: truncate(formatValue(safeValue), RESULT_CHARS), ...(data !== undefined ? { data } : {}) };
@@ -165,7 +165,7 @@ export function toolResultFor(
     case 'error': {
       const e = o.error;
       // Only emit `status: 'approval_required'` when the approval_id was actually issued by
-      // core's PermissionGate during this invocation (MD-11).
+      // core's PermissionGate during this invocation.
       const verified = e.approval_id ? issuedApprovals?.get(e.approval_id) : undefined;
       if (verified) {
         return {
@@ -322,7 +322,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
         return { content: `${name} was not started: its parent tool is about to run out of time.`, isError: true };
       }
       const deadline = now + budgetMs;
-      // Share one mutable RPC budget across nested tool_run invocations (CR-4).
+      // Share one mutable RPC budget across nested tool_run invocations.
       const counts = parent?.counts ?? createRpcBudget();
       const handlers = createRpcHandlers(
         name,

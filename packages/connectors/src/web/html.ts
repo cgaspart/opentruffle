@@ -115,7 +115,7 @@ type WalkFrame = { kind: 'node'; node: DomNode; depth: number; listDepth: number
 /**
  * Iteratively flatten an element tree to text with paragraph breaks, `#` headings, `-` list items
  * and fenced code. Bounded in depth, total visited nodes, and list indentation to prevent stack
- * overflow or O(N^2) nested-list DoS on adversarial HTML (HI-2).
+ * overflow or O(N^2) nested-list DoS on adversarial HTML.
  */
 export function nodeToText(root: DomNode): string {
   const out: string[] = [];
@@ -282,7 +282,7 @@ export function extractPage(html: string, url: string): ExtractedPage {
   let byline: string | undefined;
   if (html.length <= MAX_READABILITY_HTML_BYTES) {
     try {
-      // Readability mutates the document it reads, so it gets its own copy (skipped for very large HTML, HI-2).
+      // Readability mutates the document it reads, so it gets its own copy (skipped for very large HTML).
       const { document: copy } = parseHTML(html) as unknown as { document: DomDocument };
       const parsed = new Readability<DomNode>(copy as never, {
         serializer: (n: unknown) => n as DomNode,

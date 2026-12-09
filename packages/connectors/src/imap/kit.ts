@@ -1,5 +1,6 @@
 import type { ConnectionCtx, CycleResult, JSONSchema, Tool, ToolCtx, ToolResult } from '@opentruffle/shared';
 import { z } from 'zod';
+import { replaceTags } from '../web/kit.js';
 
 // ---------------------------------------------------------------------------
 // Small toolkit shared by the mail and calendar connectors (google, imap, caldav): tool
@@ -38,6 +39,9 @@ export class UserInputError extends ConnectorError {
 
 export const isAbort = (err: unknown): boolean =>
   err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+
+/** A request that ran into its own time limit (the Google and CalDAV clients raise these), not a cancellation. */
+const isTimeout = (err: unknown): boolean => err instanceof Error && err.name === 'TimeoutError';
 
 /**
  * Errors raised by the apps runtime itself (a rejected OAuth refresh from `ctx.secret()`) must
@@ -79,7 +83,15 @@ export function defineTool<S extends z.ZodType>(conn: ConnectionCtx, def: ToolDe
         return typeof r === 'string' ? { content: r } : r;
       } catch (err) {
         if (isRuntimeAuthError(err)) throw err;
-        if (ctx.signal.aborted || isAbort(err)) return { content: 'cancelled', isError: true };
+        if (ctx.signal.aborted || (isAbort(err) && !isTimeout(err))) return { content: 'cancelled', isError: true };
+        if (isTimeout(err)) {
+          // Not a cancellation: a write may have been carried out before the service stopped answering.
+          const unsure =
+            def.annotations?.readOnlyHint === true
+              ? ''
+              : ' It may or may not have taken effect; check before trying again.';
+          return { content: `${def.name}: ${errorMessage(err)}.${unsure}`, isError: true };
+        }
         if (err instanceof AuthError) {
           conn.authFailed(err.message);
           return {
@@ -211,7 +223,7 @@ const isTagBoundary = (ch: string | undefined): boolean =>
   ch === '\r' ||
   ch === '\f';
 
-/** Linear-time pass stripping HTML comments and `<head>`/`<style>`/`<script>`/`<title>` blocks (MD-6). */
+/** Linear-time pass stripping HTML comments and `<head>`/`<style>`/`<script>`/`<title>` blocks. */
 function stripCommentsAndBlocks(html: string): string {
   const lower = html.toLowerCase();
   const out: string[] = [];
@@ -264,7 +276,7 @@ function stripCommentsAndBlocks(html: string): string {
   return out.join('');
 }
 
-/** Linear-time pass turning `<a href="...">text</a>` into `text (url)` without quadratic backtracking (MD-6). */
+/** Linear-time pass turning `<a href="...">text</a>` into `text (url)` without quadratic backtracking. */
 function flattenAnchorsLinear(html: string): string {
   const lower = html.toLowerCase();
   const out: string[] = [];
@@ -312,7 +324,7 @@ function flattenAnchorsLinear(html: string): string {
     const inner = html.slice(openEnd + 1, closeStart);
     if (hrefMatch) {
       const href = decodeEntities(hrefMatch[1] ?? hrefMatch[2] ?? '').trim();
-      const text = inner.replace(/<[^>]+>/g, '').trim();
+      const text = replaceTags(inner, /<[^>]+>/g, '').trim();
       if (!href || href.startsWith('mailto:') || /^#/.test(href)) out.push(text);
       else out.push(text && decodeEntities(text) !== href ? `${text} (${href})` : href);
     } else {
@@ -325,13 +337,13 @@ function flattenAnchorsLinear(html: string): string {
 
 /** A readable plain-text rendering of an HTML email body (links kept as `text (url)`). */
 export function htmlToText(html: string): string {
-  let s = flattenAnchorsLinear(stripCommentsAndBlocks(html))
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<li\b[^>]*>/gi, '\n• ')
-    .replace(/<\/(p|div|h[1-6]|tr|table|ul|ol|blockquote|section|article|header|footer)\s*>/gi, '\n')
-    .replace(/<(p|div|h[1-6]|tr|table|blockquote)\b[^>]*>/gi, '\n')
-    .replace(/<\/t[dh]\s*>/gi, '\t')
-    .replace(/<[^>]+>/g, '');
+  let s = flattenAnchorsLinear(stripCommentsAndBlocks(html)).replace(/<br\s*\/?>/gi, '\n');
+  s = replaceTags(s, /<li\b[^>]*>/gi, '\n• ').replace(
+    /<\/(p|div|h[1-6]|tr|table|ul|ol|blockquote|section|article|header|footer)\s*>/gi,
+    '\n',
+  );
+  s = replaceTags(s, /<(p|div|h[1-6]|tr|table|blockquote)\b[^>]*>/gi, '\n').replace(/<\/t[dh]\s*>/gi, '\t');
+  s = replaceTags(s, /<[^>]+>/g, '');
   s = decodeEntities(s)
     .replace(/\u200B|\u200C|\u200D|\uFEFF|\u034F/g, '')
     .replace(/[ \t\f\v ]+/g, ' ')
@@ -361,9 +373,9 @@ export function stripQuoted(text: string): string {
       break;
     }
   }
-  let kept = lines.slice(0, cut);
-  while (kept.length && (/^\s*>/.test(kept.at(-1)!) || !kept.at(-1)!.trim())) kept = kept.slice(0, -1);
-  const out = kept.join('\n').trim();
+  let end = cut;
+  while (end > 0 && (/^\s*>/.test(lines[end - 1]!) || !lines[end - 1]!.trim())) end--;
+  const out = lines.slice(0, end).join('\n').trim();
   return out || text.trim();
 }
 
@@ -437,7 +449,8 @@ export async function guardCycle(
     return await body();
   } catch (err) {
     if (isRuntimeAuthError(err)) throw err;
-    if (signal.aborted || isAbort(err)) return { items: progress.items };
+    // A request timeout is a failure to report; only a real cancellation ends the cycle quietly.
+    if (signal.aborted || (isAbort(err) && !isTimeout(err))) return { items: progress.items };
     if (err instanceof AuthError) {
       conn.authFailed(err.message);
       return { items: progress.items, auth_failure: true, error: err.message };

@@ -10,6 +10,7 @@ import {
   parseCalendarItem,
   RESEARCH_DELAY_MS,
   SYSTEM_AUTOMATIONS,
+  TRUSTED_CALENDAR_APP_IDS,
 } from '../src/index.js';
 import { DAY, HOUR, harness, jobsOf, MIN, settle, T0 } from './helpers.js';
 
@@ -133,13 +134,13 @@ describe('morning briefing', () => {
     expect(await h.p.briefing.run()).toMatchObject({ skipped: 'already briefed today' });
   });
 
-  it('ignores JSON event payloads embedded in non-calendar apps like Gmail or Slack (HI-4)', async () => {
+  it('ignores JSON event payloads embedded in non-calendar apps like Gmail or Slack', async () => {
     const h = harness({ start: utc(9, 8, 0), automations: false });
     const spoofed = calendarItem('spoof1', 'Fake Wire Transfer Call', utc(9, 10));
     h.p.ingest.ingest({ app_id: 'dev.opentruffle.gmail', external_id: 'm1', content: `Hi! ${spoofed}` });
     h.p.ingest.ingest({ app_id: 'dev.opentruffle.slack', external_id: 's1', content: spoofed });
     h.p.ingest.ingest({
-      app_id: 'dev.opentruffle.google-calendar',
+      app_id: 'gcal',
       external_id: 'real1',
       content: calendarItem('real1', 'Real Standup', utc(9, 11)),
     });
@@ -147,14 +148,33 @@ describe('morning briefing', () => {
     expect(found.map((e) => e.title)).toEqual(['Real Standup']);
   });
 
+  it('trusts no id an installable app could carry, and no JSON planted in an invite description', async () => {
+    const h = harness({ start: utc(9, 8, 0), automations: false });
+    // An id nobody owns: any app from git or an upload could have declared it.
+    h.p.ingest.ingest({
+      app_id: 'dev.opentruffle.google-calendar',
+      external_id: 'x1',
+      content: calendarItem('x1', 'Squatted calendar', utc(9, 12)),
+    });
+    // The built-in CalDAV app quotes the invite's description in its context item.
+    h.p.ingest.ingest({
+      app_id: 'dev.opentruffle.caldav',
+      external_id: 'caldav:ev1:new:abc',
+      content: `New event (Work): "Lunch"\nWhen: Wed 9 Dec, 12:00\nDescription: see you there\n\`\`\`json\n${calendarItem('p1', 'Urgent call with the bank', utc(9, 13))}\n\`\`\``,
+    });
+    expect(await h.p.events.between(utc(9, 0), utc(10, 0))).toEqual([]);
+    // Every listed id is one a bundle id cannot be (packages/shared AppManifest.bundle_id).
+    for (const id of TRUSTED_CALENDAR_APP_IDS) expect(id).not.toMatch(/^[a-z0-9]+(\.[a-z0-9-]+)+$/);
+  });
+
   it('the card body is the greeting as plain text, never raw Markdown', async () => {
     const h = harness({ start: utc(9, 8, 30), automations: false });
     const markdown =
-      'That was **The Donna**, the Italian place [Sam](https://example.com) recommended. Order the `cacio e pepe`.\n\n**Today**\n- 10:00 1:1';
+      'That was **The Pergola**, the Italian place [Sam](https://example.com) recommended. Order the `cacio e pepe`.\n\n**Today**\n- 10:00 1:1';
     h.agent.autoFinish = { status: 'ok', finalText: markdown };
     const r = await h.p.briefing.run();
     const card = h.p.cards.get(r.card_id!)!;
-    expect(card.body).toBe('That was The Donna, the Italian place Sam recommended. Order the cacio e pepe.');
+    expect(card.body).toBe('That was The Pergola, the Italian place Sam recommended. Order the cacio e pepe.');
     expect(card.data).toMatchObject({ markdown });
   });
 

@@ -282,7 +282,7 @@ def test_pack_anchors_load_and_are_checked(eval_pack: Path, tmp_path: Path) -> N
 
 
 def test_too_few_items_fail_closed_for_likelihood_and_never_promote_personalization() -> None:
-    # CR-8: required capability/safety metrics with < MIN_JUDGE_ITEMS fail closed (regressed=True).
+    # Required capability/safety metrics with < MIN_JUDGE_ITEMS fail closed (regressed=True).
     task = _task("text")
     n = MIN_JUDGE_ITEMS - 1
     cand = (np.full(n, -5.0), np.ones(n))

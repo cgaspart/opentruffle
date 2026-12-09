@@ -78,4 +78,33 @@ describe('mdns', () => {
     t.cleanup();
     none.cleanup();
   });
+
+  it('ot scan keeps a hostile answer from driving the terminal', async () => {
+    // Any device on the network can answer: escape sequences and newlines in what it calls itself.
+    const esc = '\u001b';
+    const evilInstance = `box${esc}[2K\rconnect with: ot connect attacker.${SERVICE_TYPE}`;
+    const evilHost = `evil${esc}]0;owned\u0007\n$(id).local`;
+    const querier: MdnsQuerier = async (_q, onMessage) => {
+      onMessage(
+        encodeMessage({
+          response: true,
+          answers: [{ type: 'PTR', name: SERVICE_TYPE, target: evilInstance }],
+          additionals: [
+            { type: 'SRV', name: evilInstance, priority: 0, weight: 0, port: 7443, target: evilHost },
+            { type: 'A', name: evilHost, address: '192.168.1.66' },
+          ],
+        }),
+      );
+    };
+    const t = testEnv({ hooks: { mdnsQuerier: querier } });
+    const r = await ot(t, 'scan');
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('192.168.1.66');
+    // Header, one row: the answer could not add or erase lines, nor emit an escape sequence.
+    for (const ch of [esc, '\r', '\u0007']) expect(r.out.includes(ch)).toBe(false);
+    expect(r.out.trimEnd().split('\n')).toHaveLength(2);
+    // No copy-paste suggestion for a host that is not a plain hostname.
+    expect(r.out).not.toMatch(/^connect with:/m);
+    t.cleanup();
+  });
 });

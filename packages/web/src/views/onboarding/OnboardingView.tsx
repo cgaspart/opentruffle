@@ -112,7 +112,7 @@ export function OnboardingView() {
   return (
     <div className="relative min-h-dvh" data-testid="onboarding">
       <GradientCanvas mood={finishing ? 'thinking' : 'idle'} />
-      <main className="safe-top safe-bottom relative z-10 mx-auto flex min-h-dvh w-full max-w-[520px] flex-col justify-center px-5 py-10 sm:px-6">
+      <main className="relative z-10 mx-auto flex min-h-dvh w-full max-w-[520px] flex-col justify-center px-5 pt-[max(2.5rem,env(safe-area-inset-top))] pb-[max(2.5rem,env(safe-area-inset-bottom))] sm:px-6">
         <AnimatePresence mode="wait" initial={false}>
           <motion.div
             key={step ?? 'loading'}

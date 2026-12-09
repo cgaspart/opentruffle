@@ -78,6 +78,11 @@ export type ModelSource =
       /** File path, or the directory an archive is extracted to. */
       localPath: string;
       extract?: 'tar.bz2';
+      /**
+       * Pinned sha256 of the asset (64 hex), from DEFAULT_ASSET_DIGESTS. When set, the download
+       * must hash to it: the registry refuses anything else, whatever the release says.
+       */
+      sha256?: string;
     };
 
 export interface ProfileSpec {
@@ -179,10 +184,31 @@ export const DEFAULT_REVISIONS: Record<string, string> = {
   [MAX_DRAFT_REPO]: '4f5a39be8f0a9e9a573ac9824251830a8f4096d9',
 };
 
+/**
+ * Release-pinned sha256 of every GitHub release asset (the speech models), keyed `<tag>/<asset>`.
+ * A Hugging Face revision above is a commit, so the files behind it cannot change. A release tag
+ * is only a name: its owner can replace an asset under it, and the digest the release API
+ * publishes comes from the same place as the file. A digest listed here is what the download must
+ * hash to; a mismatch refuses the file (`resolveGithub` and `installFile` in registry.ts).
+ *
+ * NOT PINNED YET: the three speech assets (keys below) are downloaded with only the digest GitHub
+ * publishes for them, and where it publishes none the downloaded hash is just recorded. To pin
+ * one, hash a copy you trust with `sha256sum` and fill its line in. A value that is not 64 hex
+ * characters stops the pull instead of counting as "no pin".
+ * `ot models pull --update` follows upstream and does not apply these pins, like the revisions.
+ */
+export const DEFAULT_ASSET_DIGESTS: Record<string, string> = {
+  // 'asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2': '<64 hex characters>',
+  // 'asr-models/ten-vad.onnx': '<64 hex characters>',
+  // 'tts-models/kokoro-multi-lang-v1_0.tar.bz2': '<64 hex characters>',
+};
+
 export interface ModelSourceOptions {
   includeDreamBase?: boolean;
   /** Per-repo revision overrides (branch, tag or commit). */
   revisions?: Record<string, string>;
+  /** Pinned sha256 per release asset, `<tag>/<asset>` (default DEFAULT_ASSET_DIGESTS). */
+  assetDigests?: Record<string, string>;
   /** Follow each repo's `main` instead of the release-pinned commits (explicit model update). */
   track?: boolean;
   /** Gufo package for the `max` profile (default GUFO_MAX_PACKAGE). */
@@ -193,6 +219,11 @@ export interface ModelSourceOptions {
 export function modelSourcesFor(profile: EngineProfile, o: ModelSourceOptions = {}): ModelSource[] {
   const spec = PROFILES[profile];
   const rev = (repo: string) => o.revisions?.[repo] ?? (o.track ? undefined : DEFAULT_REVISIONS[repo]) ?? 'main';
+  const pin = (tag: string, asset: string) => {
+    const sha256 =
+      o.assetDigests?.[`${tag}/${asset}`] ?? (o.track ? undefined : DEFAULT_ASSET_DIGESTS[`${tag}/${asset}`]);
+    return sha256 !== undefined ? { sha256 } : {};
+  };
   const out: ModelSource[] = [];
   if (spec.coreQuant) {
     out.push({
@@ -250,6 +281,7 @@ export function modelSourcesFor(profile: EngineProfile, o: ModelSourceOptions = 
       repo: SHERPA_REPO,
       tag: 'asr-models',
       asset: 'sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2',
+      ...pin('asr-models', 'sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2'),
       localPath: 'speech/parakeet-tdt-0.6b-v3-int8',
       extract: 'tar.bz2',
     },
@@ -259,6 +291,7 @@ export function modelSourcesFor(profile: EngineProfile, o: ModelSourceOptions = 
       repo: SHERPA_REPO,
       tag: 'asr-models',
       asset: 'ten-vad.onnx',
+      ...pin('asr-models', 'ten-vad.onnx'),
       localPath: 'speech/ten-vad.onnx',
     },
     {
@@ -267,6 +300,7 @@ export function modelSourcesFor(profile: EngineProfile, o: ModelSourceOptions = 
       repo: SHERPA_REPO,
       tag: 'tts-models',
       asset: 'kokoro-multi-lang-v1_0.tar.bz2',
+      ...pin('tts-models', 'kokoro-multi-lang-v1_0.tar.bz2'),
       localPath: 'speech/kokoro-multi-lang-v1_0',
       extract: 'tar.bz2',
     },

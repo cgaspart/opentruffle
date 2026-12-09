@@ -40,7 +40,11 @@ export class FakeTelegram {
       case 'getMe':
         return ok(this.fx.me);
       case 'getUpdates': {
-        const offset = typeof p.offset === 'number' ? p.offset : undefined;
+        let offset = typeof p.offset === 'number' ? p.offset : undefined;
+        // Like the Bot API server: an offset more than 10 past the newest update is not honoured and
+        // the pending updates are returned from the oldest one.
+        const newest = Math.max(0, ...this.updates.map((u) => u.update_id));
+        if (offset !== undefined && this.updates.length && offset > newest + 10) offset = undefined;
         // Like Telegram: an offset confirms (drops) every earlier update.
         if (offset !== undefined) this.updates = this.updates.filter((u) => u.update_id >= offset);
         return ok(this.updates.slice(0, typeof p.limit === 'number' ? p.limit : 100));

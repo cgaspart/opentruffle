@@ -19,7 +19,7 @@ import { commitPreparedSkills, installSkills, type PreparedSkills, prepareSkills
 import { discoverTools } from './tools.js';
 
 // ---------------------------------------------------------------------------
-// Redeploying an installed app in place (§1.6 D9, `truffile deploy --update`): new code and a
+// Redeploying an installed app in place (§1.6 D9, `ot apps deploy --update`): new code and a
 // new manifest for an app that keeps its connections, sign-ins, permissions, schedules and data.
 // The installer resolves and builds the new source; this module compares the manifests, decides
 // whether the update can be applied without asking the user anything, and swaps it in.

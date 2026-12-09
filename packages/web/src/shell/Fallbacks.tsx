@@ -10,7 +10,7 @@ function Frame({ title, body, children }: { title: string; body: string; childre
       <main className="relative z-10 mx-auto flex min-h-dvh max-w-md flex-col items-start justify-center gap-4 px-6">
         <OrbMark size={44} />
         <h1 className="font-serif text-[34px] leading-[1.1] tracking-[-0.015em] text-ink">{title}</h1>
-        <p className="text-[15.5px] text-ink-2">{body}</p>
+        <p className="max-w-full text-[15.5px] text-ink-2 [overflow-wrap:anywhere]">{body}</p>
         <div className="mt-2 flex flex-wrap gap-2">{children}</div>
       </main>
     </div>
@@ -22,7 +22,7 @@ export function NotFound() {
   return (
     <Frame
       title="Nothing lives here"
-      body={`There is no screen at ${loc.pathname}. It may not be part of this build yet.`}
+      body={`There is no screen at ${loc.pathname}. Check the address, or go back to Convo.`}
     >
       <Link to="/convo" className={buttonClass('primary')}>
         Open Convo

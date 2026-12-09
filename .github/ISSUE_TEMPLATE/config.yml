@@ -1,0 +1,7 @@
+# Issues are opened through one of the templates in this directory.
+#
+# Security reports do not belong in issues: GitHub adds a "Report a security
+# vulnerability" entry to the issue chooser when private vulnerability reporting
+# is enabled for the repository (Settings → Code security), and SECURITY.md says
+# the same.
+blank_issues_enabled: false

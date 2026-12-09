@@ -372,7 +372,7 @@ export async function callAppTool(
       idempotent: entry.annotations.readOnlyHint === true || entry.annotations.idempotentHint === true,
     });
     await rt.authOk(conn.id);
-    // Strip untrusted `user_action` from remote/container MCP structuredContent (N-CR-1).
+    // Strip untrusted `user_action` from remote/container MCP structuredContent.
     const safeStructured =
       r.structuredContent !== undefined ? stripUntrustedUserAction(r.structuredContent) : undefined;
     return {

@@ -18,7 +18,7 @@ export const TOOL_LIMITS = {
   maxSchemaBytes: 64 * 1024,
 } as const;
 
-/** Names that would shadow the agent's own built-in tools (MD-12). */
+/** Names that would shadow the agent's own built-in tools. */
 export const RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
   ...Object.keys(BUILTIN_TOOL_ARGS),
   'tool_create',
@@ -250,7 +250,7 @@ export function createUserToolStore(db: SqlDb, clock: Clock, root: string): User
           writeAtomic(toolPy, v.code.endsWith('\n') ? v.code : `${v.code}\n`, 0o644);
           writeAtomic(toolJson, `${JSON.stringify(manifest, null, 2)}\n`, 0o644);
         } catch (err) {
-          // Restore disk state before the transaction rolls back DB changes (MD-12).
+          // Restore disk state before the transaction rolls back DB changes.
           try {
             if (prevPy !== null) writeAtomic(toolPy, prevPy, 0o644);
             else rmSync(toolPy, { force: true });

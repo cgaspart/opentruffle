@@ -190,7 +190,7 @@ export interface SystemDeps {
   sysfs?: string;
   /** `tailscale serve` target (default the core port on loopback). */
   serveTarget?: string;
-  /** Shared engine mutual-exclusion lock (wired to Dream's `orchestrator.exclusive`, N-CR-4). */
+  /** Shared engine mutual-exclusion lock (wired to Dream's `orchestrator.exclusive`). */
   engineLock?: <T>(label: string, fn: () => Promise<T>) => Promise<T>;
   /** Synchronous check for whether another engine owner (Dream doctor, adapter switch, recover) holds the lock. */
   engineBusy?: () => string | null;
@@ -216,7 +216,7 @@ export class SystemService {
   private profileSwitch: Promise<void> | null = null;
   private pendingProfile: EngineProfile | null = null;
   private lastProfileError: string | null = null;
-  /** Serializes `setAirgap` and `setRemote` transitions so concurrent calls never interleave (MD-31, N-HI-5). */
+  /** Serializes `setAirgap` and `setRemote` transitions so concurrent calls never interleave. */
   private networkLock: Promise<void> = Promise.resolve();
   readonly systemd: boolean;
 
@@ -478,7 +478,7 @@ export class SystemService {
           try {
             await this.systemctl(on ? 'start' : 'stop', 'opentruffle-airgap.service');
           } catch (err) {
-            // Keep the marker and the unit in step: restore the exact prior marker state (MD-31).
+            // Keep the marker and the unit in step: restore the exact prior marker state.
             if (existed) {
               mkdirSync(dirname(marker), { recursive: true });
               writeFileSync(marker, '', { mode: 0o644 });
@@ -491,7 +491,7 @@ export class SystemService {
       }
       this.d.settings.set('airgap', on);
       if (on) {
-        // Invalidate any in-flight `setRemote`/`ensureServe` and abort active update downloads (N-HI-5, N-HI-2).
+        // Invalidate any in-flight `setRemote`/`ensureServe` and abort active update downloads.
         this.remoteGen++;
         this.pendingLogin = null;
         this.serving = false;

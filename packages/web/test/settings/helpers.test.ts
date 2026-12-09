@@ -1,6 +1,15 @@
-import type { AirgapVerify, Connection, EngineStatus, InstallSession, RemoteStatus } from '@opentruffle/shared';
-import { describe, expect, it } from 'vitest';
+import type {
+  AirgapVerify,
+  Connection,
+  EngineStatus,
+  InstallSession,
+  RemoteStatus,
+  Settings,
+} from '@opentruffle/shared';
+import { QueryClient } from '@tanstack/react-query';
+import { describe, expect, it, vi } from 'vitest';
 import { createApiClient } from '../../src/lib/api.ts';
+import { qk } from '../../src/lib/query.ts';
 import { changePassphrase, isWrongPassphrase } from '../../src/views/settings/account/passphrase.ts';
 import { isEntityId, isWledUrl } from '../../src/views/settings/ambient/AmbientSection.tsx';
 import { connectionDiff, permissionOptions } from '../../src/views/settings/apps/ConnectionEditor.tsx';
@@ -19,6 +28,7 @@ import {
   statusTone,
 } from '../../src/views/settings/apps/permissions.ts';
 import { voiceOptions } from '../../src/views/settings/audio/AudioSection.tsx';
+import { patchSettingsOptions } from '../../src/views/settings/data.ts';
 import { dreamModeNote } from '../../src/views/settings/dream/DreamSection.tsx';
 import { dreamWindowError } from '../../src/views/settings/dream/DreamWindowFields.tsx';
 import { estimateTokens } from '../../src/views/settings/instructions/InstructionsSection.tsx';
@@ -30,7 +40,7 @@ import {
   minutesOf,
   windowLength,
 } from '../../src/views/settings/notifications/quiet.ts';
-import { airgapHolds, featureLabel } from '../../src/views/settings/privacy/PrivacySection.tsx';
+import { airgapHolds, featureLabel, reachedRemotely } from '../../src/views/settings/privacy/PrivacySection.tsx';
 import { isLoginServer, remotePollInterval } from '../../src/views/settings/remote/RemoteSection.tsx';
 import { findSection, GROUPS, SECTIONS } from '../../src/views/settings/sections.ts';
 import {
@@ -224,6 +234,48 @@ describe('changing the passphrase', () => {
   });
 });
 
+describe('saving settings', () => {
+  const base = { airgap: false, user_name: 'Sam' } as unknown as Settings;
+  const setup = () => {
+    const qc = new QueryClient();
+    qc.setQueryData(qk.settings, base);
+    const answers: { resolve: (s: Settings) => void; reject: (e: unknown) => void }[] = [];
+    const options = patchSettingsOptions(
+      qc,
+      () => new Promise<Settings>((resolve, reject) => answers.push({ resolve, reject })),
+    );
+    const save = (patch: Partial<Settings>) => qc.getMutationCache().build(qc, options).execute(patch);
+    return { qc, answers, save };
+  };
+
+  it('keeps a later change on screen when the answer to an earlier save arrives', async () => {
+    const { qc, answers, save } = setup();
+    const first = save({ user_name: 'Alix' });
+    const second = save({ airgap: true });
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    expect(qc.getQueryData(qk.settings)).toMatchObject({ user_name: 'Alix', airgap: true });
+
+    // The box answers the first save with the settings as they were then: without the second.
+    answers[0]!.resolve({ ...base, user_name: 'Alix' });
+    await first;
+    expect(qc.getQueryData(qk.settings)).toMatchObject({ user_name: 'Alix', airgap: true });
+
+    answers[1]!.resolve({ ...base, user_name: 'Alix', airgap: true });
+    await second;
+    expect(qc.getQueryData(qk.settings)).toEqual({ ...base, user_name: 'Alix', airgap: true });
+  });
+
+  it('puts the old value back when a save fails', async () => {
+    const { qc, answers, save } = setup();
+    const failed = save({ user_name: 'Alix' }).catch((e: unknown) => e);
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    expect(qc.getQueryData(qk.settings)).toMatchObject({ user_name: 'Alix' });
+    answers[0]!.reject(new Error('the box said no'));
+    expect(await failed).toBeInstanceOf(Error);
+    expect(qc.getQueryData(qk.settings)).toEqual(base);
+  });
+});
+
 describe('quiet hours and windows', () => {
   it('handles windows that wrap midnight', () => {
     expect(minutesOf('07:30')).toBe(450);
@@ -261,6 +313,10 @@ describe('system, remote, privacy, models', () => {
     expect(formatRate(3120)).toBe('3120 tok/s');
     expect(formatMs(2400)).toBe('2.4 s');
     expect(formatMs(61_000)).toBe('1 min 1 s');
+    // Rounding never produces a 60th second or a 1000th millisecond.
+    expect(formatMs(119_600)).toBe('2 min 0 s');
+    expect(formatMs(59_960)).toBe('1 min 0 s');
+    expect(formatMs(999.7)).toBe('1.0 s');
     expect(formatBytesShort(96_310)).toBe('94 KB');
   });
 
@@ -282,6 +338,15 @@ describe('system, remote, privacy, models', () => {
     expect(isLoginServer('')).toBe(true);
     expect(isLoginServer('https://headscale.example.com')).toBe(true);
     expect(isLoginServer('headscale.example.com')).toBe(false);
+  });
+
+  it('knows when the page itself came through the remote address that air-gap takes down', () => {
+    expect(reachedRemotely('https://box.tail1234.ts.net', 'box.tail1234.ts.net')).toBe(true);
+    expect(reachedRemotely('https://Box.Tail1234.ts.net/', 'box.tail1234.ts.net')).toBe(true);
+    expect(reachedRemotely('https://box.tail1234.ts.net', 'opentruffle.local:7443')).toBe(false);
+    expect(reachedRemotely('https://box.tail1234.ts.net:8443', 'box.tail1234.ts.net')).toBe(false);
+    expect(reachedRemotely(null, 'box.tail1234.ts.net')).toBe(false);
+    expect(reachedRemotely('not a url', 'box.tail1234.ts.net')).toBe(false);
   });
 
   it('only calls air-gap verified when the rules hold and the test was blocked', () => {

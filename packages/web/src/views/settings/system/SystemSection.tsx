@@ -7,7 +7,7 @@ import { Button } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
 import { Spinner } from '../../../components/ui/Spinner';
-import { api } from '../../../lib/api';
+import { api, isApiError } from '../../../lib/api';
 import { clearLocalSession, useBoxTimeZone } from '../../../lib/auth';
 import { longJobDetail, longJobEngineText, longJobOpen, longJobStatusText } from '../../../lib/long-job-text';
 import { renderMarkdown } from '../../../lib/markdown';
@@ -308,6 +308,12 @@ function BackupPanel() {
   );
 }
 
+/**
+ * The box answers 501 when it has no journal to read (no systemd, as on a development machine).
+ * That is not a failure to retry: it will be the same answer every time.
+ */
+const noJournal = (e: unknown): boolean => isApiError(e, 501);
+
 function LogsPanel() {
   const unitId = useId();
   const tailId = useId();
@@ -317,9 +323,13 @@ function LogsPanel() {
   const query = useQuery({
     queryKey: [...sk.logs(unit), tail],
     queryFn: ({ signal }) => api.call('GET /system/logs', { query: { unit, tail: Number(tail) }, signal }),
-    refetchInterval: 5000,
+    // Asked once where there is no journal (it used to be asked again every five seconds, with
+    // two retries each time, under an error that could not be fixed from here).
+    retry: (count, e) => !noJournal(e) && count < 2,
+    refetchInterval: (q) => (noJournal(q.state.error) ? false : 5000),
     placeholderData: (prev) => prev,
   });
+  const unavailable = noJournal(query.error);
   const lines = query.data?.lines;
   // Stick to the bottom unless the person scrolled up to read.
   useEffect(() => {
@@ -351,21 +361,27 @@ function LogsPanel() {
         </label>
         <Select id={tailId} value={tail} options={TAILS} onChange={(e) => setTail(e.target.value)} />
       </div>
-      <Loaded query={query} label="Loading logs">
-        {(r) => (
-          <pre
-            ref={pre}
-            role="log"
-            // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrollable region must be reachable by keyboard
-            tabIndex={0}
-            aria-label={`Log of ${r.unit}`}
-            data-testid="log-lines"
-            className="max-h-[50vh] overflow-auto rounded-[16px] bg-[color-mix(in_oklab,var(--ink)_92%,transparent)] p-3 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-all text-canvas"
-          >
-            {r.lines.length ? r.lines.join('\n') : 'No log lines yet.'}
-          </pre>
-        )}
-      </Loaded>
+      {unavailable ? (
+        <p className="text-[14px] text-ink-3" data-testid="logs-unavailable">
+          This service keeps no log that can be read here: the box has no system journal for it.
+        </p>
+      ) : (
+        <Loaded query={query} label="Loading logs">
+          {(r) => (
+            <pre
+              ref={pre}
+              role="log"
+              // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrollable region must be reachable by keyboard
+              tabIndex={0}
+              aria-label={`Log of ${r.unit}`}
+              data-testid="log-lines"
+              className="max-h-[50vh] overflow-auto rounded-[16px] bg-[color-mix(in_oklab,var(--ink)_92%,transparent)] p-3 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-all text-canvas"
+            >
+              {r.lines.length ? r.lines.join('\n') : 'No log lines yet.'}
+            </pre>
+          )}
+        </Loaded>
+      )}
     </Panel>
   );
 }
@@ -412,7 +428,8 @@ function FactoryResetPanel() {
           }}
         >
           <p className="text-[15px] text-ink-2">
-            This cannot be undone. Make a backup first if you might want anything back.
+            Every conversation, memory, app, connected account and setting on this box is erased, and the box starts
+            over at setup. This cannot be undone. Make a backup first if you might want anything back.
           </p>
           <label className="flex items-start gap-3 text-[14.5px] text-ink">
             <input

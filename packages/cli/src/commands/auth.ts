@@ -123,7 +123,7 @@ function resolveTarget(ctx: Ctx, a: Args, positional?: string): Target {
     try {
       url = ctx.baseUrl();
     } catch {
-      // Corrupt cli.json must not prevent `ot login` recovery: fall back to config/loopback (MD-34).
+      // Corrupt cli.json must not prevent `ot login` recovery: fall back to config/loopback.
       const c = ctx.configLenient();
       const host = c.server.host === '0.0.0.0' || c.server.host === '::' ? '127.0.0.1' : c.server.host;
       url = `http://${host.includes(':') ? `[${host}]` : host}:${c.server.port ?? PORTS.core}`;
@@ -234,7 +234,7 @@ async function probe(ctx: Ctx, t: Target, a?: Args): Promise<{ status: AuthStatu
   const expectedFp = a ? str(a, 'ca-fingerprint') : undefined;
   const fetchCa = a ? bool(a, 'fetch-ca') : false;
   // Whenever --ca-fingerprint is explicitly provided, ALWAYS verify the CA fingerprint BEFORE
-  // probing or sending credentials, even if OS/public roots or a local CA would otherwise succeed (N-HI-6).
+  // probing or sending credentials, even if OS/public roots or a local CA would otherwise succeed.
   if (expectedFp) {
     if (!t.url.startsWith('https://')) {
       throw new UsageError('--ca-fingerprint requires an https:// URL');
@@ -304,8 +304,35 @@ async function passphrase(ctx: Ctx, a: Args): Promise<string> {
   return p;
 }
 
+/**
+ * What to tell someone who signs in over plain HTTP to another machine: the passphrase and the API
+ * key would cross the network unencrypted. Null for https, a unix socket and loopback.
+ */
+export function plaintextWarning(url: string): string | null {
+  if (!/^http:\/\//i.test(url)) return null;
+  let host: string;
+  try {
+    host = new URL(url).hostname
+      .toLowerCase()
+      .replace(/^\[|\]$/g, '')
+      .replace(/\.$/, '');
+  } catch {
+    return null;
+  }
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127\.\d+\.\d+\.\d+$/.test(host)) {
+    return null;
+  }
+  return (
+    `${url} is not encrypted: the passphrase and the API key cross the network in clear text. ` +
+    `Use the box's https:// address (port ${PORTS.lan}) unless the path to it is already encrypted (an SSH tunnel, a VPN).`
+  );
+}
+
 /** Sign in, mint a key and store it. Shared by `ot login` and `ot connect`. */
 async function login(ctx: Ctx, a: Args, target: Target): Promise<number> {
+  // Before anything is sent or asked for, so the passphrase is not typed into a clear-text sign-in unawares.
+  const plain = plaintextWarning(target.url);
+  if (plain) ctx.err(`! ${plain}`);
   const probed = await probe(ctx, target, a);
   const status = probed.status;
   const t = probed.target;
@@ -362,13 +389,13 @@ async function login(ctx: Ctx, a: Args, target: Target): Promise<number> {
       body: { label: `ot CLI (${ctx.deps.hostname})`.slice(0, 100), scopes },
     });
   } finally {
-    // Clean up both the temporary device row and session created only to mint the key (MD-34).
+    // Clean up both the temporary device row and session created only to mint the key.
     if (tempDeviceId) {
       await client.call('DELETE /devices/:id', { params: { id: tempDeviceId } }).catch(() => undefined);
     }
     await client.call('POST /auth/logout').catch(() => undefined);
   }
-  // Ignore a corrupt cli.json so `ot login` can always recover and save the newly minted key (MD-34).
+  // Ignore a corrupt cli.json so `ot login` can always recover and save the newly minted key.
   const previous = readCredentialsLenient(file);
   writeCredentials(file, {
     url: t.url,

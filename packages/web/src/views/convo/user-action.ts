@@ -115,7 +115,7 @@ export function settledText(state: Exclude<PromptState, 'pending'>, ua: UserActi
 }
 
 /**
- * Where Convo's minimize control goes (the Truffle demo's collapse icon, top-right): a card's
+ * Where Convo's minimize control (the collapse icon, top-right) goes: a card's
  * thread folds back into its card on Home (H4: the mini-thread under the focused card), any
  * other conversation back to Home. The draft stays (C12) and the thread keeps streaming.
  */

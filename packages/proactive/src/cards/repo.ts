@@ -263,6 +263,8 @@ export function createCardRepo(ctx: ProactiveContext): CardRepo {
 
   /** Keep at most MAX_ACTIVE_CARDS active; approval cards are never pushed out. */
   const enforceCap = (): void => {
+    // Cards past their expiry go first, or one of them would hold a place while a live card is pushed out.
+    expireDue();
     const active = activeRows();
     if (active.length <= MAX_ACTIVE_CARDS) return;
     const keepApprovals = active.filter((c) => c.kind === 'approval').length;
@@ -283,7 +285,7 @@ export function createCardRepo(ctx: ProactiveContext): CardRepo {
       const r = CardDraft.safeParse(input);
       if (!r.success) throw new CardValidationError(`invalid card: ${z.prettifyError(r.error)}`, r.error.issues);
       const d: CardDraftParsed = r.data;
-      // Defense-in-depth server-side URL scheme validation for actions and card data (MD-5).
+      // Defense-in-depth server-side URL scheme validation for actions and card data.
       for (const a of d.actions) {
         if (a.type === 'navigate' && !isSafeCardHref(a.href)) {
           throw new CardValidationError(`invalid card: unsafe action href ${a.href}`, [
@@ -294,7 +296,7 @@ export function createCardRepo(ctx: ProactiveContext): CardRepo {
       validateCardDataUrls(d.data);
       if (d.live) {
         // Background polls run unattended: fail closed unless the tool is a known read-only app tool
-        // or in the explicit local read-only built-in allowlist (CR-1, N-MD-12).
+        // or in the explicit local read-only built-in allowlist.
         if (!isAllowedReadOnlyTool(db, d.live.tool)) {
           throw new CardValidationError(`invalid card: live.tool ${d.live.tool} is not a read-only tool`, [
             { path: ['live', 'tool'], message: 'live cards can only poll known read-only tools' },

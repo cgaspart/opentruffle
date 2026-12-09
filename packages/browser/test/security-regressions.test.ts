@@ -37,7 +37,7 @@ import { ctx, type Harness, harness } from './helpers.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
-describe('CR-3: browser URL, IPv6, DNS, and container SSRF hardening', () => {
+describe('browser URL, IPv6, DNS, and container SSRF hardening', () => {
   it('blocks trailing-dot hosts, *.internal, host.containers.internal, and full IPv6 special-use ranges', () => {
     for (const bad of [
       'http://localhost./',
@@ -125,7 +125,7 @@ describe('CR-3: browser URL, IPv6, DNS, and container SSRF hardening', () => {
   });
 });
 
-describe('CR-5, N-CR-3, N-HI-7, N-MD-9: SiteGrants isolation, eTLD, scheme/port, pre-action checks', () => {
+describe('SiteGrants isolation, eTLD, scheme/port, pre-action checks', () => {
   let h: Harness;
   beforeEach(() => {
     h = harness();
@@ -225,14 +225,14 @@ describe('CR-5, N-CR-3, N-HI-7, N-MD-9: SiteGrants isolation, eTLD, scheme/port,
   });
 });
 
-describe('HI-9, HI-12, HI-13, MD-8, MD-9: payment classification, LRU profiles, credential redaction, caps & container URL checks', () => {
+describe('payment classification, LRU profiles, credential redaction, caps & container URL checks', () => {
   let h: Harness;
   beforeEach(() => {
     h = harness();
   });
   afterEach(() => h.close());
 
-  it('HI-9: classifies payment links (<a role="link">Buy now</a>) as payment: true', () => {
+  it('classifies payment links (<a role="link">Buy now</a>) as payment: true', () => {
     const cls = classifyBrowserCall('browser_click', { ref: 'e1' }, { role: 'link', name: 'Buy now' });
     expect(cls.payment).toBe(true);
     expect(cls.readOnlyHint).toBe(false);
@@ -242,7 +242,33 @@ describe('HI-9, HI-12, HI-13, MD-8, MD-9: payment classification, LRU profiles, 
     expect(nav.destructiveHint).toBe(false);
   });
 
-  it('HI-12: evicts least-recently-used open browser profiles once maxOpenProfiles is exceeded', async () => {
+  it('classifies the final money-moving buttons the bundled site skills name as payments', () => {
+    // uber-ride "Request", booking-search "Complete booking", kalshi-markets and robinhood-portfolio
+    // "Submit" / "Sell" / "Transfer": under read_write a plain button click runs without asking,
+    // so these must be payments for the approval the skills promise to happen.
+    for (const name of [
+      'Request',
+      'Request UberX',
+      'Complete booking',
+      'Submit',
+      'Submit order',
+      'Sell',
+      'Trade',
+      'Transfer',
+      'Transfer to bank',
+      'Withdraw',
+      'Deposit funds',
+    ]) {
+      const cls = classifyBrowserCall('browser_click', { ref: 'e1' }, { role: 'button', name });
+      expect(cls, name).toEqual({ readOnlyHint: false, destructiveHint: true, payment: true });
+    }
+    // Ordinary controls still are not payments.
+    for (const name of ['Next', 'Show more', 'Close', 'Requests', 'Bookings', 'Resubmitted']) {
+      expect(classifyBrowserCall('browser_click', { ref: 'e1' }, { role: 'button', name }).payment, name).toBeFalsy();
+    }
+  });
+
+  it('evicts least-recently-used open browser profiles once maxOpenProfiles is exceeded', async () => {
     const cli = fakeCli(SHOP);
     const driver = createAgentBrowserDriver({
       profilesDir: join(h.dataDir, 'browser-profiles'),
@@ -256,7 +282,7 @@ describe('HI-9, HI-12, HI-13, MD-8, MD-9: payment classification, LRU profiles, 
     expect(cli.calls.some((c) => c.global.session === 'ot-p1' && c.cmd[0] === 'close')).toBe(true);
   });
 
-  it('HI-13: remembers secrets before typing, blocks non-secret search/comment fields, redacts URLs, and clears on deleteProfile', async () => {
+  it('remembers secrets before typing, blocks non-secret search/comment fields, redacts URLs, and clears on deleteProfile', async () => {
     const cli = fakeCli({
       'https://shop.example.com/login': {
         title: 'Sign in https://shop.example.com/?pw=super-secret-value',
@@ -304,7 +330,7 @@ describe('HI-9, HI-12, HI-13, MD-8, MD-9: payment classification, LRU profiles, 
     expect(afterDelete.content).toContain('super-secret-value');
   });
 
-  it('MD-8: rejects oversized screenshots in storeAttachment', () => {
+  it('rejects oversized screenshots in storeAttachment', () => {
     const huge = Buffer.alloc(MAX_SCREENSHOT_BYTES + 1, 0);
     expect(() =>
       storeAttachment(h.db, h.clock, join(h.dataDir, 'blobs'), huge, {
@@ -315,7 +341,7 @@ describe('HI-9, HI-12, HI-13, MD-8, MD-9: payment classification, LRU profiles, 
     ).toThrow(/exceeds .* limit/);
   });
 
-  it('MD-9: container control server validates http(s) URLs and rejects flags/file/chrome schemes', async () => {
+  it('container control server validates http(s) URLs and rejects flags/file/chrome schemes', async () => {
     const cli = fakeCli(SHOP);
     const driver = createAgentBrowserDriver({
       profilesDir: join(h.dataDir, 'browser-profiles'),
@@ -353,7 +379,7 @@ describe('HI-9, HI-12, HI-13, MD-8, MD-9: payment classification, LRU profiles, 
   });
 });
 
-describe('HI-8, HI-11, MD-10: noVNC malformed URL, single-use profile-bound WS tokens, and proxy hardening', () => {
+describe('noVNC malformed URL, single-use profile-bound WS tokens, and proxy hardening', () => {
   let novnc: Server;
   let upstream: TcpServer;
   let novncUrl: string;
@@ -393,7 +419,7 @@ describe('HI-8, HI-11, MD-10: noVNC malformed URL, single-use profile-bound WS t
     h.close();
   });
 
-  it('HI-8: returns 400 cleanly on malformed WebSocket upgrade URLs instead of throwing', async () => {
+  it('returns 400 cleanly on malformed WebSocket upgrade URLs instead of throwing', async () => {
     const handler = createVncUpgradeHandler({
       novncUrl: upstreamUrl,
       authorize: () => true,
@@ -412,7 +438,7 @@ describe('HI-8, HI-11, MD-10: noVNC malformed URL, single-use profile-bound WS t
     expect(chunks.join('')).toContain('400 Bad Request');
   });
 
-  it('HI-11: enforces single-use profile-bound WS tokens and auto-calls finishLogin on WS close', async () => {
+  it('enforces single-use profile-bound WS tokens and auto-calls finishLogin on WS close', async () => {
     const finished: string[] = [];
     const sessions = createVncSessionManager({
       driver: {
@@ -489,7 +515,7 @@ describe('HI-8, HI-11, MD-10: noVNC malformed URL, single-use profile-bound WS t
     }
   });
 
-  it('MD-10: refuses redirects and sets security headers on /novnc/* assets', async () => {
+  it('refuses redirects and sets security headers on /novnc/* assets', async () => {
     const cli = fakeCli(SHOP);
     const driver = createAgentBrowserDriver({
       profilesDir: join(h.dataDir, 'browser-profiles'),

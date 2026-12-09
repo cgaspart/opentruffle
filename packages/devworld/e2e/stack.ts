@@ -255,7 +255,7 @@ function fakes(dataDir: string) {
     podman: false,
     mapRunner: 'inline' as const,
     argon2: { memoryCost: 1024, timeCost: 1, parallelism: 1 },
-    dreamTuning: { minLessons: 1, minScoredTokens: 1, minUserAnchors: 1 },
+    dreamTuning: { minLessons: 1, minScoredTokens: 1, minUserAnchors: 1, minJudgeItems: 1 },
     system: { connector: async () => ({ connected: false, detail: 'ENETUNREACH' }) },
     fetch: loopbackFetch,
     updates: { download: false, apiBase: closedPort },
@@ -267,34 +267,29 @@ function fakes(dataDir: string) {
 // ---- build the seeded box once ------------------------------------------------------------------
 /**
  * Pick the two past nights (days ago of the evening before each) so both can promote whatever
- * today's date: Dream judges a candidate on the user's messages from held-out days (§4.7.5: 15 %
- * of days, by date hash) in the 30 days before the night, and trains on lessons from train days
- * since the previous night. Most dates keep the default [5, 2].
+ * today's date. A night trains on the lessons from train days since the previous night and is
+ * judged on the lessons from held-out days in that same stretch (§4.7.5: 15 % of days, by date
+ * hash). The persona's evenings give one lesson a day, so each night needs a train day and a
+ * held-out day of its own; `minJudgeItems: 1` in the tuning above lets one held-out lesson do.
+ * Most dates keep the default [5, 2].
  */
 function dreamNights(now: number): number[] {
   const today = localDate(PERSONA.timezone, now);
   const eveningDays = Math.min(DEFAULT_EVENING_DAYS, days - 1);
   const split = (n: number) => splitForDay(isoDate(addDays(today, -n)));
   const chatted = (n: number) => n >= 1 && n <= eveningDays;
-  const judgeable = (night: number) => {
-    for (let n = night; n < night + 30; n++) if (chatted(n) && split(n) === 'heldout') return true;
+  /** Whether a chatted day with this split lies in [newer, older) days ago. */
+  const between = (kind: 'train' | 'heldout', newer: number, older: number) => {
+    for (let n = newer; n < older; n++) if (chatted(n) && split(n) === kind) return true;
     return false;
   };
-  const trainsBetween = (newer: number, older: number) => {
-    for (let n = newer; n < older; n++) if (chatted(n) && split(n) === 'train') return true;
-    return false;
-  };
+  const canPromote = (newer: number, older: number) =>
+    between('train', newer, older) && between('heldout', newer, older);
   const [older0, newer0] = DEFAULT_DREAM_NIGHTS as [number, number];
   for (let newer = newer0; newer <= 12; newer++) {
-    for (let older = Math.max(newer + 2, older0); older <= newer + 10; older++) {
-      if (
-        judgeable(older) &&
-        judgeable(newer) &&
-        trainsBetween(newer, older) &&
-        trainsBetween(older, eveningDays + 1)
-      ) {
-        return [older, newer];
-      }
+    // The older night only has to leave both kinds of day behind it; search as far back as that allows.
+    for (let older = Math.max(newer + 2, older0); older <= eveningDays - 2; older++) {
+      if (canPromote(newer, older) && canPromote(older, eveningDays + 1)) return [older, newer];
     }
   }
   say('no pair of nights can promote on this date; using the defaults');

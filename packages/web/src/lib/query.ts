@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/react-query';
 import { isApiError } from './api';
 
-/** Query keys shared by every view (other chunks patch the same caches). */
+/** Query keys shared by every view (they patch the same caches). */
 export const qk = {
   authStatus: ['auth', 'status'] as const,
   settings: ['settings'] as const,

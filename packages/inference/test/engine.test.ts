@@ -479,6 +479,25 @@ describe('wire helpers', () => {
     expect(out).toEqual(['{"a":1}', 'line1\nline2', '[DONE]']);
   });
 
+  it('keeps text held back as a possible <think> tag when structured reasoning starts', async () => {
+    const events = [
+      { choices: [{ delta: { content: 'a <' } }] },
+      { choices: [{ delta: { reasoning_content: 'hm' } }] },
+      { choices: [{ delta: { content: ' b' }, finish_reason: 'stop' }] },
+    ];
+    const engine = createLlamaCppEngine({
+      ...deps(),
+      baseUrl: 'http://core.local',
+      fetch: async () =>
+        new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, {
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+    });
+    const res = await collectChat(engine.chat({ messages: [{ role: 'user', content: 'hi' }] }));
+    expect(res.text).toBe('a < b');
+    expect(res.thinking).toBe('hm');
+  });
+
   it('maps usage, kwargs, slot names, JSON answers and metrics', () => {
     expect(mapUsage(undefined, { prompt_n: 10, cache_n: 90, predicted_n: 5, prompt_ms: 12, predicted_ms: 40 })).toEqual(
       {

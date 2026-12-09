@@ -45,11 +45,20 @@ export interface Sweeper {
 
 const MAX_CANDIDATES = 12;
 
-/** Case-insensitive literal replacement (the fallback when the LLM verdict is unavailable). */
+const WORD_CHAR = /[\p{L}\p{N}]/u;
+
+/**
+ * Case-insensitive literal replacement (the fallback when the LLM verdict is unavailable). Only
+ * whole-word occurrences are replaced: correcting "Ann" to "Anne" must not turn "Annual" into
+ * "Anneual".
+ */
 export function literalRewrite(text: string, oldText: string, newText: string): string | null {
   const needle = oldText.trim();
   if (!needle) return null;
-  const re = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lead = WORD_CHAR.test(needle[0] as string) ? '(?<![\\p{L}\\p{N}])' : '';
+  const trail = WORD_CHAR.test(needle.at(-1) as string) ? '(?![\\p{L}\\p{N}])' : '';
+  const re = new RegExp(`${lead}${escaped}${trail}`, 'giu');
   if (!re.test(text)) return null;
   const rep = newText.trim();
   return text.replace(re, () => rep);
@@ -145,6 +154,8 @@ export function createSweeper(d: {
       if (v.target_id !== t.id || v.target_type !== t.type) return { ...v, target_id: t.id, target_type: t.type };
       return v;
     } catch (err) {
+      // Stopped (shutdown, job timeout): the LLM did not fail, so do not rewrite without its verdict.
+      if (signal?.aborted) return { target_type: t.type, target_id: t.id, action: 'no_change', reason: 'aborted' };
       ctx.log.warn('sweeper verdict failed; using literal rewrite', { err: String(err), target: t.id });
       const lit = literalRewrite(t.type === 'profile' ? t.text.slice(t.text.indexOf(':') + 1) : t.text, c.old, c.new);
       return lit

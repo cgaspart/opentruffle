@@ -22,7 +22,7 @@ const baseDeps = () => {
 };
 
 describe('Chunk 1 review regression tests', () => {
-  it('CR-6: rejects adapter path traversal, control/newline/backslash injection and non-GGUF paths', () => {
+  it('rejects adapter path traversal, control/newline/backslash injection and non-GGUF paths', () => {
     expect(toContainerAdapterPath('/var/lib/opentruffle/adapters/a1/adapter.gguf', '/var/lib/opentruffle')).toBe(
       '/adapters/a1/adapter.gguf',
     );
@@ -35,7 +35,7 @@ describe('Chunk 1 review regression tests', () => {
     expect(() => toContainerAdapterPath('/adapters/a1/adapter.bin', '/var/lib/opentruffle')).toThrow();
   });
 
-  it('HI-1: rerankEngineArgs matches §2.4 and createRerankEngine works against mock-llm /v1/rerank', async () => {
+  it('rerankEngineArgs matches §2.4 and createRerankEngine works against mock-llm /v1/rerank', async () => {
     const argv = rerankEngineArgs();
     expect(argv).toContain('--reranking');
     expect(argv).toContain('--pooling');
@@ -57,7 +57,7 @@ describe('Chunk 1 review regression tests', () => {
     expect(res[0]!.score).toBeGreaterThan(res[1]!.score);
   });
 
-  it('HI-3 & HI-4: registry blocks cross-origin Link pagination and caps mismatched 206 retries', async () => {
+  it('registry blocks cross-origin Link pagination and caps mismatched 206 retries', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ot-reg-fix-'));
     try {
       const deps = baseDeps();
@@ -90,7 +90,7 @@ describe('Chunk 1 review regression tests', () => {
     }
   });
 
-  it('HI-5: supervisor runs admission check on restartCore as well as start', async () => {
+  it('supervisor runs admission check on restartCore as well as start', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ot-sup-fix-'));
     try {
       const deps = baseDeps();
@@ -114,7 +114,7 @@ describe('Chunk 1 review regression tests', () => {
     }
   });
 
-  it('Medium: GufoEngine 404 slot restore miss does not permanently disable slot restore', async () => {
+  it('GufoEngine 404 slot restore miss does not permanently disable slot restore', async () => {
     let calls = 0;
     const engine = createGufoEngine({
       ...baseDeps(),
@@ -129,7 +129,7 @@ describe('Chunk 1 review regression tests', () => {
     expect(calls).toBe(2);
   });
 
-  it('Medium: ChatEngine extracts inline <think>...</think> when reasoning_content is absent', async () => {
+  it('ChatEngine extracts inline <think>...</think> when reasoning_content is absent', async () => {
     const engine = createLlamaCppEngine({
       ...baseDeps(),
       baseUrl: 'http://core.local',

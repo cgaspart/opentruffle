@@ -291,7 +291,10 @@ export function MessageList({
             onClick={() => {
               atBottom.current = true;
               setShowLatest(false);
-              scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
+              scrollRef.current?.scrollTo({
+                top: scrollRef.current.scrollHeight,
+                behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+              });
             }}
             className="glass-strong fixed left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] font-medium text-ink"
             style={{ bottom: `calc(var(--keyboard-inset, 0px) + ${bottomInset + 8}px)` }}

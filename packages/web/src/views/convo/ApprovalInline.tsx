@@ -114,7 +114,7 @@ export function ApprovalInline({ node }: { node: Node }) {
               placeholder="Tell it why (optional)"
               // biome-ignore lint/a11y/noAutofocus: the field appears in response to pressing Reject
               autoFocus
-              className="h-10 min-w-0 flex-1 rounded-full border border-line bg-glass-strong px-4 text-ink outline-none focus:border-accent"
+              className="h-10 min-w-0 shrink-0 rounded-full border border-line bg-glass-strong px-4 text-ink outline-none focus:border-accent sm:flex-1"
             />
             <div className="flex gap-2">
               <Button variant="ghost" onClick={() => setRejecting(false)}>

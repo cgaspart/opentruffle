@@ -41,7 +41,7 @@ that profile on the box.
 1. On the market page choose Yes or No, enter the contracts and the limit price in the order
    panel (`browser_type`), and click "Review". Snapshot the review: cost, maximum payout, fees.
 2. Report it and ask for confirmation. After the user confirms, click the final submit button;
-   the permission gate asks the user to approve that click.
+   the permission gate may also ask the user to approve that click.
 3. Snapshot the confirmation and report whether the order filled or rests on the book.
 
 ## When things go wrong

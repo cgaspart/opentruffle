@@ -258,7 +258,7 @@ describe('noVNC sign-in routes', () => {
     const html = await res.text();
     expect(html).toContain('Sign in to shop.example.com');
     expect(html).toContain('Start sign-in');
-    // GET never launches a headed browser session (HI-11 CSRF fix).
+    // GET never launches a headed browser session (CSRF fix).
     expect(cli.calls).toHaveLength(0);
 
     const started = await a.request('/api/browser/vnc/start', {

@@ -289,7 +289,7 @@ export function generateDevworld(o: DevworldOptions = {}): Devworld {
       const extra = coffeeRng.pick(COFFEE_EXTRAS);
       b.addMail({
         at: at(d, 8, coffeeRng.int(18, 47)),
-        from: { name: 'Devoción', email: 'receipts@devocion.example.com' },
+        from: { name: 'Tucán', email: 'receipts@tucan.example.com' },
         to: [me()],
         subject: COFFEE_RECEIPT.subject,
         body: fill(COFFEE_RECEIPT.body, { extra: extra.line, total: `$${(5.75 + extra.price).toFixed(2)}` }),
@@ -357,14 +357,14 @@ export function generateDevworld(o: DevworldOptions = {}): Devworld {
   }
 
   // ---- storylines ------------------------------------------------------------------------------
-  // The restaurant recall: Sam recommends The Donna, they plan a Friday dinner.
+  // The restaurant recall: Sam recommends The Pergola, they plan a Friday dinner.
   const recDay = daysAgo(21);
   const sam1 = b.addMail({
     at: at(recDay, 18, 42),
     from: addr(PEOPLE.sam),
     to: [me()],
     subject: SCRIPT.mapHighlightTitle,
-    body: `Maya!\n\nFinally went to ${PLACES.donna.name} in ${PERSONA.neighbourhood} last night. Order the cacio e pepe, trust me. The burrata is great too. It is on ${PLACES.donna.address}.\n\nWe should go together soon.\n\nSam`,
+    body: `Maya!\n\nFinally went to ${PLACES.pergola.name} in ${PERSONA.neighbourhood} last night. Order the cacio e pepe, trust me. The burrata is great too. It is on ${PLACES.pergola.address}.\n\nWe should go together soon.\n\nSam`,
     priority: 'high',
   });
   if (sam1) {
@@ -382,7 +382,7 @@ export function generateDevworld(o: DevworldOptions = {}): Devworld {
         from: addr(PEOPLE.sam),
         to: [me()],
         subject: sam1.subject,
-        body: `Yes! Let's do a Friday at 7. I'll send an invite. ${PLACES.donna.name} does not take walk-ins after 7:30.\n\nSam`,
+        body: `Yes! Let's do a Friday at 7. I'll send an invite. ${PLACES.pergola.name} does not take walk-ins after 7:30.\n\nSam`,
         replyTo: reply,
       });
     }
@@ -390,10 +390,10 @@ export function generateDevworld(o: DevworldOptions = {}): Devworld {
   let friday = addDays(today, 1);
   while (friday.weekday !== 5) friday = addDays(friday, 1);
   const dinner = b.addEvent({
-    title: `Dinner with Sam at ${PLACES.donna.name}`,
+    title: `Dinner with Sam at ${PLACES.pergola.name}`,
     start: at(friday, 19),
     end: at(friday, 21),
-    location: `${PLACES.donna.name}, ${PLACES.donna.address}`,
+    location: `${PLACES.pergola.name}, ${PLACES.pergola.address}`,
     attendees: [addr(PEOPLE.sam), me()],
     notes: 'Sam says: order the cacio e pepe.',
     project: null,
@@ -467,7 +467,7 @@ export function generateDevworld(o: DevworldOptions = {}): Devworld {
   // The Lisbon trip.
   b.addMail({
     at: at(daysAgo(55), 21, 14),
-    from: { name: 'TAP Air Portugal', email: 'noreply@flytap.example.com' },
+    from: { name: 'Tagus Air', email: 'noreply@tagusair.example.com' },
     to: [me()],
     subject: 'Your flight confirmation: New York (JFK) to Lisbon (LIS)',
     body: 'Booking reference K7QX2P\n\nTP 202  JFK 21:40 → LIS 09:55 (+1)\nTP 201  LIS 13:30 → JFK 16:15\n\nPassenger: Maya Lindqvist. Check-in opens 36 hours before departure.',
@@ -720,7 +720,7 @@ function memories(today: LocalDate, days: number, at: At): SeedMemory[] {
     ),
     m(
       21,
-      `${PEOPLE.sam.name}'s restaurant recommendation: ${PLACES.donna.name}, the Italian place in ${PERSONA.neighbourhood}; order the cacio e pepe.`,
+      `${PEOPLE.sam.name}'s restaurant recommendation: ${PLACES.pergola.name}, the Italian place in ${PERSONA.neighbourhood}; order the cacio e pepe.`,
       'episode',
       ['food', 'friends'],
       0.8,
@@ -878,11 +878,11 @@ export const CORRECTION_PAIRS: readonly (readonly [SeedExchange, SeedExchange])[
     {
       text: 'Recommend a coffee place near the studio',
       answer:
-        'A few options near the studio: Devoción on Grand, Partners on Wythe, Sey on Grattan and Variety on Graham. They all have oat milk.',
+        'A few options near the studio: Tucán on Grand Row, Copperline on Wythe Lane, Osprey on Grattan and Fieldhouse on Graham. They all have oat milk.',
     },
     {
       text: 'No, just pick one for me please',
-      answer: 'Devoción. It is closest to the studio and your oat flat white is always good there.',
+      answer: 'Tucán. It is closest to the studio and your oat flat white is always good there.',
     },
   ],
   [
@@ -959,9 +959,9 @@ function cards(now: number, dinner: CalendarEvent, countertop: LocalDate, at: At
       // H3 "one-tap action": the usual order, and a button that places it (a payment: approval).
       kind: 'action',
       title: SCRIPT.coffeeCard.title,
-      body: `Oat flat white from ${PLACES.devocion.name}, ready to reorder.`,
+      body: `Oat flat white from ${PLACES.tucan.name}, ready to reorder.`,
       data: {
-        prompt: `Your ${order.item} from ${PLACES.devocion.name}, ready for pickup at ${order.pickupAt}.`,
+        prompt: `Your ${order.item} from ${PLACES.tucan.name}, ready for pickup at ${order.pickupAt}.`,
         price: `$${order.priceUsd.toFixed(2)}`,
       },
       actions: [
@@ -1023,7 +1023,7 @@ function cards(now: number, dinner: CalendarEvent, countertop: LocalDate, at: At
         })),
       },
       priority: 60,
-      dedupe_key: 'dinner-the-donna',
+      dedupe_key: 'dinner-the-pergola',
       app_id: 'gcal',
       expires_at: dinner.end,
     },

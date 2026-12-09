@@ -249,6 +249,20 @@ setup() {
   [ "$status" -eq 1 ]
 }
 
+@test "airgap: the unit follows nftables.service, whose stop and reload flush every table" {
+  # Static check only: a real systemd is needed to see the restart happen (container tier).
+  local unit="$DEPLOY_DIR/systemd/opentruffle-airgap.service"
+  # Restarted with nftables and ordered after it, so the table is loaded again after the flush.
+  grep -qx 'PartOf=nftables.service' "$unit"
+  grep -Eq '^After=(.* )?nftables\.service( |$)' "$unit"
+  # `systemctl reload nftables` flushes too; a propagated reload needs an ExecReload to run.
+  grep -qx 'ReloadPropagatedFrom=nftables.service' "$unit"
+  [ "$(grep -c '^ExecReload=' "$unit")" -eq 1 ]
+  # The reload loads the same ruleset as the start (the file replaces the table atomically).
+  [ "$(sed -n 's/^ExecReload=//p' "$unit")" = "$(sed -n 's/^ExecStart=//p' "$unit")" ]
+  grep -q '^delete table inet opentruffle_airgap$' "$DEPLOY_DIR/nftables/airgap.nft"
+}
+
 @test "airgap: status JSON from the nft counter" {
   ot_nft() { cat "$FIXTURES/nft-counter.json"; }
   run ot_airgap_status_json

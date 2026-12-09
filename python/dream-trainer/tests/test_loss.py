@@ -294,7 +294,7 @@ def test_anchor_loss_is_kl_student_to_base() -> None:
 
 
 def test_confident_tokens_never_produce_nan_gradients() -> None:
-    """CR-3 regression: near-1.0 top-k probability must never yield NaN in log1mexp/student_support autograd."""
+    """Regression: near-1.0 top-k probability must never yield NaN in log1mexp/student_support autograd."""
     torch.manual_seed(0)
     # Extreme peak logits where sum(exp(topk_logp)) rounds to 1.0 in fp32.
     student = torch.zeros(30, 64, requires_grad=True)

@@ -36,7 +36,7 @@ test('Dream shows the two kept nights, the newer one active @mobile', async ({ p
 test('Settings lists the seeded memories @mobile', async ({ page }) => {
   await page.goto('/settings/memory');
   await expect(page.getByTestId('memory-item').filter({ hasText: SCRIPT.memoryToEdit })).toBeVisible();
-  await page.getByLabel('Search memories').fill('Donna');
-  await expect(page.getByTestId('memory-item').filter({ hasText: 'The Donna' }).first()).toBeVisible();
+  await page.getByLabel('Search memories').fill('Pergola');
+  await expect(page.getByTestId('memory-item').filter({ hasText: 'The Pergola' }).first()).toBeVisible();
   await expect(page.getByTestId('memory-item').filter({ hasText: SCRIPT.memoryToEdit })).toHaveCount(0);
 });

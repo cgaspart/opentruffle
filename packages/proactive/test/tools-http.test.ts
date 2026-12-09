@@ -39,7 +39,7 @@ describe('proactive tools', () => {
       ].sort(),
     );
     for (const t of BULLETIN_ONLY_TOOLS) expect(names).toContain(t);
-    // schedule_delete is destructive; all other proactive tools stay non-destructive (CR-2).
+    // schedule_delete is destructive; all other proactive tools stay non-destructive.
     for (const t of h.agent.providers[0]!.tools({ threadKind: 'main' })) {
       if (t.name === 'schedule_delete') expect(t.annotations?.destructiveHint).toBe(true);
       else expect(t.annotations?.destructiveHint).not.toBe(true);
@@ -95,7 +95,7 @@ describe('proactive tools', () => {
 
     const sys = h.p.automations.scheduleFor('backup')!;
     expect(await h.agent.runTool('schedule_update', { id: sys.id, name: 'mine' })).toMatchObject({ isError: true });
-    // CR-2: proactive/schedule triggers cannot modify system/app schedules even to toggle enabled,
+    // Proactive/schedule triggers cannot modify system/app schedules even to toggle enabled,
     // nor create schedules targeting Main (0) or System (-2) threads.
     expect(
       await h.agent.runTool('schedule_update', { id: sys.id, enabled: false }, { trigger: 'proactive' }),
@@ -256,7 +256,7 @@ describe('proactive http', () => {
       json({ name: 'x', spec: { kind: 'interval', every: '1h' }, action: { type: 'app_cycle', connection_id: 'c' } }),
     );
     expect(cycle.status).toBe(400);
-    // HI-7: POST/PATCH /schedules reject user 'job' actions and 'always' specs.
+    // POST/PATCH /schedules reject user 'job' actions and 'always' specs.
     const jobRes = await app.request(
       '/schedules',
       json({ name: 'x', spec: { kind: 'interval', every: '1h' }, action: { type: 'job', job: 'system.backup' } }),

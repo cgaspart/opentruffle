@@ -17,6 +17,8 @@ export interface FakeControl {
   remoteLogin(): Promise<void>;
   /** Patch the release-update state (`last_result`, `can_download`, …). */
   updates(patch: Record<string, unknown>): Promise<void>;
+  /** Whether the box has a system journal for `GET /system/logs` to read (it has by default). */
+  journal(available: boolean): Promise<void>;
   state(): Promise<FakeState>;
   requests(): Promise<RecordedRequest[]>;
   sse(): Promise<number>;
@@ -58,6 +60,7 @@ export const test = base.extend<{ fake: FakeControl; settings: (path?: string) =
       reset: async (o = {}) => void (await post('/__fake/reset', o)),
       remoteLogin: async () => void (await post('/__fake/remote-login')),
       updates: async (patch) => void (await post('/__fake/updates', patch)),
+      journal: async (available) => void (await post('/__fake/journal', { available })),
       state: async () => (await (await page.request.get('/__fake/state')).json()) as FakeState,
       requests: async () => (await post('/__mock/requests')).requests as RecordedRequest[],
       sse: async () => ((await post('/__mock/state')) as { sse: number }).sse,

@@ -5,7 +5,13 @@ import {
   FOCUS_FILL,
   fitRatio,
   flightDuration,
+  HOME_LABEL_ROOM,
+  HOME_MARGIN,
+  homeRatio,
+  LABEL_CLEARANCE,
+  LABEL_LIFT_UNTIL,
   LABEL_MIN_RADIUS,
+  labelLift,
   labelOpacity,
   MAX_CAMERA_RATIO,
   MIN_CAMERA_RATIO,
@@ -67,6 +73,60 @@ describe('labelOpacity (fading by zoom level)', () => {
   it('hides the focus and its ancestors (the breadcrumb names them)', () => {
     expect(labelOpacity({ viewportMin: 800, focusDepth: 1, radiusPx: 300, depth: 1, hasChildren: true })).toBe(0);
     expect(labelOpacity({ viewportMin: 800, focusDepth: 1, radiusPx: 10, depth: 2, hasChildren: false })).toBe(1);
+  });
+});
+
+describe('labelLift (a label never hides the cluster it names)', () => {
+  const H = 36;
+
+  it('puts the pill of a small cluster wholly above its dots', () => {
+    for (const radiusPx of [0, 4, 17, 40, H * LABEL_LIFT_UNTIL]) {
+      // The pill's bottom edge clears the top of the cluster's circle.
+      const bottomAboveCentre = labelLift(radiusPx, H) - H / 2;
+      expect(bottomAboveCentre).toBeCloseTo(radiusPx + LABEL_CLEARANCE);
+    }
+  });
+
+  it('eases back to the centre as the cluster outgrows the pill', () => {
+    const until = H * LABEL_LIFT_UNTIL;
+    let last = labelLift(until, H);
+    for (let r = until + 6; r <= until * 2; r += 6) {
+      const lift = labelLift(r, H);
+      expect(lift).toBeLessThanOrEqual(last);
+      last = lift;
+    }
+    expect(labelLift(until * 2, H)).toBe(0);
+    expect(labelLift(1000, H)).toBe(0);
+  });
+
+  it('scales with the pill (sub-cluster labels are shorter) and tolerates bad input', () => {
+    expect(labelLift(20, 28)).toBeCloseTo(20 + 14 + LABEL_CLEARANCE);
+    expect(labelLift(Number.NaN, H)).toBeCloseTo(H / 2 + LABEL_CLEARANCE);
+    expect(labelLift(-5, H)).toBeCloseTo(H / 2 + LABEL_CLEARANCE);
+    // Not measured yet: nothing to lift.
+    expect(labelLift(20, 0)).toBe(0);
+  });
+});
+
+describe('homeRatio (the whole map between the breadcrumb and the Ask bar)', () => {
+  it('zooms out just enough for a tall map to fit the free band', () => {
+    // 1440x900: sigma fits a tall map to 820px (40px stage padding) at ratio 1.
+    const room = 900 - (72 + HOME_LABEL_ROOM) - (100 + HOME_MARGIN);
+    const ratio = homeRatio(820, room);
+    expect(820 / ratio).toBeCloseTo(room);
+    expect(ratio).toBeGreaterThan(1);
+  });
+
+  it('leaves a map bound by the width alone (it is short enough already)', () => {
+    // A phone: the map is 538px tall at ratio 1 and the free band has more room than that.
+    expect(homeRatio(538, 852 - (72 + HOME_LABEL_ROOM) - (100 + HOME_MARGIN))).toBe(1);
+  });
+
+  it('stays within the camera limits and tolerates degenerate maps', () => {
+    expect(homeRatio(0, 600)).toBe(1);
+    expect(homeRatio(Number.NaN, 600)).toBe(1);
+    expect(homeRatio(820, -50)).toBeLessThanOrEqual(MAX_CAMERA_RATIO);
+    expect(homeRatio(820, 0)).toBe(MAX_CAMERA_RATIO);
   });
 });
 

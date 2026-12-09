@@ -124,17 +124,19 @@ export function createNodeTermIndex(db: SqlDb): TermIndex {
       )
     : null;
   const nonMessageFilter = hasFts ? " AND NOT (kind = 'message' AND role IN ('user', 'assistant'))" : '';
+  // Ordered by id (the rowid): the rows stream, so the cap below bounds the work. Ordering by
+  // `created_at` (not indexed) would make SQLite sort every candidate row, content included, first.
   const scanBeforeAscii = db.prepare<{ content: string }>(
-    `SELECT content FROM nodes WHERE created_at <= ?${nonMessageFilter} AND instr(lower(content), ?) > 0 ORDER BY created_at DESC`,
+    `SELECT content FROM nodes WHERE created_at <= ?${nonMessageFilter} AND instr(lower(content), ?) > 0 ORDER BY id DESC`,
   );
   const scanAfterAscii = db.prepare<{ content: string }>(
-    `SELECT content FROM nodes WHERE created_at > ?${nonMessageFilter} AND instr(lower(content), ?) > 0 ORDER BY created_at ASC`,
+    `SELECT content FROM nodes WHERE created_at > ?${nonMessageFilter} AND instr(lower(content), ?) > 0 ORDER BY id ASC`,
   );
   const scanBeforeUnicode = db.prepare<{ content: string }>(
-    `SELECT content FROM nodes WHERE created_at <= ?${nonMessageFilter} ORDER BY created_at DESC`,
+    `SELECT content FROM nodes WHERE created_at <= ?${nonMessageFilter} ORDER BY id DESC`,
   );
   const scanAfterUnicode = db.prepare<{ content: string }>(
-    `SELECT content FROM nodes WHERE created_at > ?${nonMessageFilter} ORDER BY created_at ASC`,
+    `SELECT content FROM nodes WHERE created_at > ?${nonMessageFilter} ORDER BY id ASC`,
   );
 
   const matchIter = (iter: IterableIterator<{ content: string }>, re: RegExp, limit: number): boolean => {

@@ -61,7 +61,7 @@ function makeTar(entries: { name: string; content: string | Buffer }[]): Buffer 
   return Buffer.concat(blocks);
 }
 
-describe('N-CR-1 & N-MD-7: trusted user_action channel and cancelled app_install handling', () => {
+describe('trusted user_action channel and cancelled app_install handling', () => {
   let h: Harness;
   let m: AppsModule | undefined;
 
@@ -153,7 +153,7 @@ describe('N-CR-1 & N-MD-7: trusted user_action channel and cancelled app_install
   });
 });
 
-describe('N-HI-8 & N-MD-9: atomic purge, superseded memory retraction, attachments/moodboards, symlink safety, tool.* sources', () => {
+describe('atomic purge, superseded memory retraction, attachments/moodboards, symlink safety, tool.* sources', () => {
   let h: Harness;
   let m: AppsModule | undefined;
 
@@ -240,7 +240,7 @@ describe('N-HI-8 & N-MD-9: atomic purge, superseded memory retraction, attachmen
       )
       .run();
 
-    // Live self-authored tool context row (N-MD-9).
+    // Live self-authored tool context row.
     h.db
       .prepare(
         "INSERT INTO user_tools(id, name, description, input_schema, path, version, enabled, created_at) VALUES ('ut1', 'weather', 'w', '{}', '/tmp/w', 1, 1, 1)",
@@ -277,6 +277,94 @@ describe('N-HI-8 & N-MD-9: atomic purge, superseded memory retraction, attachmen
     expect(h.db.prepare("SELECT epoch FROM map_state WHERE view = 'all'").get()).toEqual({ epoch: 4 });
   });
 
+  it('drops the summary, search chunk and map item of an entity a purged memory was about', () => {
+    m = apps(h);
+    const count = (sql: string, ...args: unknown[]) => (h.db.prepare(sql).get(...args) as { n: number }).n;
+    h.db
+      .prepare(
+        "INSERT INTO context_items(id, app_id, connection_id, content, uris, priority, ingested_at) VALUES ('ci-s', 'dev.example.mail', 'conn-s', 'Ana: I am moving to Lisbon in May', '[]', 'normal', 10)",
+      )
+      .run();
+    const nodeId = Number(
+      h.db
+        .prepare(
+          "INSERT INTO nodes(thread_id, kind, role, content, created_at) VALUES (-1, 'context_item', 'context', 'Ana: I am moving to Lisbon in May', 10)",
+        )
+        .run().lastInsertRowid,
+    );
+    h.db.prepare("UPDATE context_items SET node_id = ? WHERE id = 'ci-s'").run(nodeId);
+    const memory = h.db.prepare(
+      "INSERT INTO memories(id, text, entity_ids, source_node_ids, created_by, retired_at, retire_reason, created_at, updated_at) VALUES (?, 'Ana is moving to Lisbon in May', ?, ?, 'agent', ?, ?, 10, 10)",
+    );
+    // One linked through entity_links, one only through the row's own entity_ids.
+    memory.run('m-linked', '[]', JSON.stringify([nodeId]), null, null);
+    memory.run('m-row', JSON.stringify(['e-bea']), JSON.stringify([nodeId]), null, null);
+    // Already retracted for another reason on memory's list: left as it is.
+    memory.run('m-gone', '[]', JSON.stringify([nodeId]), 5, 'source deleted');
+    h.db
+      .prepare(
+        "INSERT INTO entity_links(entity_id, target_type, target_id, rel) VALUES ('e-ana', 'memory', 'm-linked', 'about')",
+      )
+      .run();
+    const entity = h.db.prepare(
+      "INSERT INTO entities(id, kind, name, summary, created_at, updated_at) VALUES (?, 'person', ?, ?, 1, 1)",
+    );
+    entity.run('e-ana', 'Ana', 'Ana is moving to Lisbon in May.');
+    entity.run('e-bea', 'Bea', 'Bea is helping Ana move to Lisbon.');
+    entity.run('e-cy', 'Cy', 'Cy likes tea.');
+    const chunk = h.db.prepare("INSERT INTO chunks(owner_type, owner_id, seq, text) VALUES ('entity', ?, 0, ?)");
+    chunk.run('e-ana', 'Ana (person)\nAna is moving to Lisbon in May.');
+    chunk.run('e-bea', 'Bea (person)\nBea is helping Ana move to Lisbon.');
+    chunk.run('e-cy', 'Cy (person)\nCy likes tea.');
+    const mapItem = h.db.prepare(
+      "INSERT INTO map_items(id, item_type, item_id, title, preview, epoch) VALUES (?, 'person', ?, ?, ?, 1)",
+    );
+    mapItem.run('ent:e-ana', 'e-ana', 'Ana', 'Ana is moving to Lisbon in May.');
+    mapItem.run('ent:e-cy', 'e-cy', 'Cy', 'Cy likes tea.');
+    h.events.length = 0;
+
+    expect(m.purgeData({ connectionId: 'conn-s' })).toEqual({ deleted: 1, found: true });
+
+    expect(h.db.prepare('SELECT id, summary, updated_at > 1 AS touched FROM entities ORDER BY id').all()).toEqual([
+      { id: 'e-ana', summary: null, touched: 1 },
+      { id: 'e-bea', summary: null, touched: 1 },
+      { id: 'e-cy', summary: 'Cy likes tea.', touched: 0 },
+    ]);
+    expect(count("SELECT COUNT(*) AS n FROM chunks_fts WHERE chunks_fts MATCH 'Lisbon'")).toBe(0);
+    expect(h.db.prepare("SELECT owner_id FROM chunks WHERE owner_type = 'entity'").all()).toEqual([
+      { owner_id: 'e-cy' },
+    ]);
+    expect(h.db.prepare('SELECT id FROM map_items').all()).toEqual([{ id: 'ent:e-cy' }]);
+    expect(h.db.prepare('SELECT id, retire_reason FROM memories ORDER BY id').all()).toEqual([
+      { id: 'm-gone', retire_reason: 'source deleted' },
+      { id: 'm-linked', retire_reason: 'deleted' },
+      { id: 'm-row', retire_reason: 'deleted' },
+    ]);
+    expect(h.events.filter((e) => e.type === 'memory.changed').map((e) => e.payload)).toEqual([
+      { entity: 'memory', op: 'retire', id: 'm-linked', cause: 'deleted' },
+      { entity: 'memory', op: 'retire', id: 'm-row', cause: 'deleted' },
+      { entity: 'entity', op: 'update', id: 'e-ana', cause: 'summary' },
+      { entity: 'entity', op: 'update', id: 'e-bea', cause: 'summary' },
+    ]);
+  });
+
+  it('queues a map rebuild after a purge that deleted no stored map item (a rebuild in flight may hold them)', () => {
+    m = apps(h);
+    h.db
+      .prepare(
+        "INSERT INTO context_items(id, app_id, connection_id, content, uris, priority, ingested_at) VALUES ('ci-new', 'dev.example.mail', 'conn-n', 'not on the map yet', '[]', 'normal', 10)",
+      )
+      .run();
+    const jobs = () =>
+      (h.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE type = 'map.rebuild'").get() as { n: number }).n;
+    expect(jobs()).toBe(0);
+    expect(m.purgeData({ connectionId: 'conn-n' })).toEqual({ deleted: 1, found: true });
+    expect(jobs()).toBe(1);
+    // Nothing deleted, nothing queued.
+    expect(m.purgeData({ connectionId: 'conn-n' }).deleted).toBe(0);
+    expect(jobs()).toBe(1);
+  });
+
   it('safeRemoveAppPath refuses symlinks escaping appsDir and invalid bundle/path segments', () => {
     const appsDir = join(h.dataDir, 'apps');
     const victim = join(h.dataDir, 'victim-outside');
@@ -307,7 +395,7 @@ describe('N-HI-8 & N-MD-9: atomic purge, superseded memory retraction, attachmen
   });
 });
 
-describe('N-HI-9 & W5-LO-1: PodmanRunner MCP relay, proxy auth, isolation, nonce sockets, and timeouts', () => {
+describe('PodmanRunner MCP relay, proxy auth, isolation, nonce sockets, and timeouts', () => {
   let dir: string;
   let relayDir: string;
   const cleanups: (() => Promise<void> | void)[] = [];
@@ -422,7 +510,7 @@ describe('N-HI-9 & W5-LO-1: PodmanRunner MCP relay, proxy auth, isolation, nonce
     cleanups.push(() => h1.stop());
     const sock1 = readdirSync(relayDir)[0]!;
 
-    // 401 sets connection: close (W5-LO-1).
+    // 401 sets connection: close.
     const unauth = await fetch(h1.url, { method: 'POST', body: '{}' });
     expect(unauth.status).toBe(401);
     expect(unauth.headers.get('connection')).toBe('close');
@@ -481,7 +569,7 @@ describe('N-HI-9 & W5-LO-1: PodmanRunner MCP relay, proxy auth, isolation, nonce
   });
 });
 
-describe('N-HI-10: gitCheckout URL/ref/protocol validation and symlink-safe readManifestDir', () => {
+describe('gitCheckout URL/ref/protocol validation and symlink-safe readManifestDir', () => {
   let h: Harness;
   let m: AppsModule | undefined;
   let dir: string;
@@ -543,7 +631,7 @@ describe('N-HI-10: gitCheckout URL/ref/protocol validation and symlink-safe read
   });
 });
 
-describe('N-HI-11 & N-MD-5: redeploy locks, rollback latest_digest, dry_run OCI, step blockers, ReDoS, schedule overrides & unofficial', () => {
+describe('redeploy locks, rollback latest_digest, dry_run OCI, step blockers, ReDoS, schedule overrides & unofficial', () => {
   let h: Harness;
   let m: AppsModule | undefined;
   let dir: string;
@@ -559,7 +647,7 @@ describe('N-HI-11 & N-MD-5: redeploy locks, rollback latest_digest, dry_run OCI,
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('N-MD-5: blocks scope, secret label, oauth extra_params/pkce changes and guards ReDoS validator regexes', () => {
+  it('blocks scope, secret label, oauth extra_params/pkce changes and guards ReDoS validator regexes', () => {
     const manifest = (install_steps: unknown[]) =>
       AppManifest.parse({ manifest_version: 1, bundle_id: 'dev.example.x', name: 'X', install_steps });
 
@@ -611,7 +699,7 @@ describe('N-HI-11 & N-MD-5: redeploy locks, rollback latest_digest, dry_run OCI,
     expect(blockers).toHaveLength(1);
   });
 
-  it('N-HI-11: upsertRuntime clears latest_digest to null on rollback, and dry_run inspects local OCI without pulling', async () => {
+  it('upsertRuntime clears latest_digest to null on rollback, and dry_run inspects local OCI without pulling', async () => {
     h.cleanup();
     h = harness({ dev: false });
     const pulls: string[] = [];
@@ -656,7 +744,7 @@ describe('N-HI-11 & N-MD-5: redeploy locks, rollback latest_digest, dry_run OCI,
     expect(pulls).toHaveLength(1);
   });
 
-  it('N-MD-5: preserves user-customized schedule spec across redeploy and stops disabled always-apps from running', async () => {
+  it('preserves user-customized schedule spec across redeploy and stops disabled always-apps from running', async () => {
     const writeApp = (version: string, schedule: string) =>
       writeFileSync(
         join(dir, 'opentruffle.app.yaml'),
@@ -697,7 +785,7 @@ describe('N-HI-11 & N-MD-5: redeploy locks, rollback latest_digest, dry_run OCI,
     expect(m.runtime.supervisor.running()).toEqual([]);
   });
 
-  it('N-MD-5: updater propagates catalog entry.unofficial changes', async () => {
+  it('updater propagates catalog entry.unofficial changes', async () => {
     h.cleanup();
     h = harness({ dev: false });
     const k = minisignKeys();
@@ -779,7 +867,7 @@ describe('N-HI-11 & N-MD-5: redeploy locks, rollback latest_digest, dry_run OCI,
   });
 });
 
-describe('N-MD-6 & N-MD-8: bundle upload pre-rename validation/collisions and OAuth client metadata hardening', () => {
+describe('bundle upload pre-rename validation/collisions and OAuth client metadata hardening', () => {
   let h: Harness;
   let m: AppsModule | undefined;
 
@@ -792,7 +880,7 @@ describe('N-MD-6 & N-MD-8: bundle upload pre-rename validation/collisions and OA
     h.cleanup();
   });
 
-  it('N-MD-6: validates manifest before renaming into uploads/ and maps file/dir collisions to 400 BundleError', () => {
+  it('validates manifest before renaming into uploads/ and maps file/dir collisions to 400 BundleError', () => {
     const appsDir = join(h.dataDir, 'apps');
     const badManifest = gzipSync(
       makeTar([{ name: 'opentruffle.app.yaml', content: 'manifest_version: 1\nbundle_id: bad\n' }]),
@@ -817,7 +905,7 @@ describe('N-MD-6 & N-MD-8: bundle upload pre-rename validation/collisions and OA
     expect(() => storeBundle(appsDir, collision)).toThrow(BundleError);
   });
 
-  it('N-MD-8: rejects invalid/root/query/fragment client metadata overrides and refuses loopback/LAN redirect_uris', async () => {
+  it('rejects invalid/root/query/fragment client metadata overrides and refuses loopback/LAN redirect_uris', async () => {
     expect(
       resolveClientMetadataUrl('https://box.example.com', { OT_OAUTH_CLIENT_METADATA_URL: 'https://box.example.com/' }),
     ).toBeNull();

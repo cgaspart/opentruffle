@@ -56,7 +56,7 @@ export class ThreadError extends Error {
 export const THREAD_KIND_NODE = SHARED_THREAD_KIND_NODE;
 
 /**
- * Thread JSON as the agent serves it: the shared Thread with the derived Truffle-parity fields
+ * Thread JSON as the agent serves it: the shared Thread with the derived client fields
  * (`has_unread`, `thread_kind`) always set.
  */
 export type ThreadJson = Thread & Required<Pick<Thread, 'has_unread' | 'thread_kind'>>;

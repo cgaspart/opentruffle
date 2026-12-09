@@ -245,7 +245,7 @@ function PasskeysPanel() {
             placeholder="Name, e.g. MacBook"
             value={label}
             onChange={(e) => setLabel(e.target.value)}
-            className={inputClass('min-w-0 flex-1 sm:max-w-xs')}
+            className={inputClass('min-w-0 flex-1 basis-56 sm:max-w-xs')}
           />
           <Button type="submit" size="md" icon={<Plus size={15} />} loading={add.isPending}>
             Add a passkey
@@ -272,12 +272,19 @@ function RecoveryPanel() {
   const [codes, setCodes] = useState<string[] | null>(null);
   const regen = useMutation({
     mutationFn: () => api.call('POST /auth/recovery-codes'),
+    // The answer holds the codes: do not keep it in the mutation cache once it is let go.
+    gcTime: 0,
     onSuccess: (r) => {
       setAsking(false);
       setCodes(r.recovery_codes);
     },
     onError: (e) => toast.error('New codes not made', { body: errorMessage(e) }),
   });
+  /** Shown once: closing drops the codes from this page's state and from the mutation. */
+  const closeCodes = () => {
+    setCodes(null);
+    regen.reset();
+  };
   return (
     <Panel
       title="Recovery codes"
@@ -301,7 +308,7 @@ function RecoveryPanel() {
       />
       <Dialog
         open={codes !== null}
-        onClose={() => setCodes(null)}
+        onClose={closeCodes}
         title="Your new recovery codes"
         dismissible={false}
         className={SCROLL_DIALOG}
@@ -311,7 +318,7 @@ function RecoveryPanel() {
             <p className="text-[14.5px] text-ink-2">Each works once. They will not be shown again.</p>
             <RecoveryCodeList codes={codes} />
             <div className="flex justify-end">
-              <Button variant="primary" onClick={() => setCodes(null)}>
+              <Button variant="primary" onClick={closeCodes}>
                 I saved them
               </Button>
             </div>
@@ -325,7 +332,7 @@ function RecoveryPanel() {
 function DeviceRow({ d, onRename, onRemove }: { d: Device; onRename: () => void; onRemove: () => void }) {
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-1 border-line py-2.5 [&+&]:border-t">
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-1 basis-52">
         <p className="flex flex-wrap items-center gap-2 text-[14.5px] text-ink">
           <span className="truncate">{d.name}</span>
           {d.current ? <Badge tone="accent">This device</Badge> : null}
@@ -336,12 +343,15 @@ function DeviceRow({ d, onRename, onRemove }: { d: Device; onRename: () => void;
           {formatRelative(d.created_at)}
         </p>
       </div>
-      <Button size="sm" variant="ghost" icon={<PencilSimple size={14} />} onClick={onRename}>
-        Rename
-      </Button>
-      <Button size="sm" variant="ghost" icon={<Trash size={14} />} onClick={onRemove}>
-        {d.current ? 'Sign out' : 'Remove'}
-      </Button>
+      {/* One group, so on a phone both buttons move under the name together. */}
+      <div className="ml-auto flex shrink-0 gap-1">
+        <Button size="sm" variant="ghost" icon={<PencilSimple size={14} />} onClick={onRename}>
+          Rename
+        </Button>
+        <Button size="sm" variant="ghost" icon={<Trash size={14} />} onClick={onRemove}>
+          {d.current ? 'Sign out' : 'Remove'}
+        </Button>
+      </div>
     </li>
   );
 }
@@ -469,6 +479,8 @@ function ApiKeysPanel() {
   const [revoking, askRevoke, closeRevoke] = useDialogState<{ id: string; label: string }>();
   const create = useMutation({
     mutationFn: () => api.call('POST /api-keys', { body: { label: label.trim(), scopes } }),
+    // The answer holds the full key: do not keep it in the mutation cache once it is let go.
+    gcTime: 0,
     onSuccess: (k) => {
       setCreating(false);
       setLabel('');
@@ -478,6 +490,11 @@ function ApiKeysPanel() {
     },
     onError: (e) => toast.error('Key not created', { body: errorMessage(e) }),
   });
+  /** Shown once: closing drops the key from this page's state and from the mutation. */
+  const closeCreated = () => {
+    setCreated(null);
+    create.reset();
+  };
   const revoke = useMutation({
     mutationFn: (id: string) => api.call('DELETE /api-keys/:id', { params: { id } }),
     onSuccess: () => {
@@ -575,7 +592,7 @@ function ApiKeysPanel() {
       </Dialog>
       <Dialog
         open={created !== null}
-        onClose={() => setCreated(null)}
+        onClose={closeCreated}
         title="Copy your new key"
         dismissible={false}
         className={SCROLL_DIALOG}
@@ -585,7 +602,7 @@ function ApiKeysPanel() {
             <p className="text-[14.5px] text-ink-2">This is the only time the full key is shown.</p>
             <CopyField value={created.key} label="API key" />
             <div className="flex justify-end">
-              <Button variant="primary" onClick={() => setCreated(null)}>
+              <Button variant="primary" onClick={closeCreated}>
                 Done
               </Button>
             </div>

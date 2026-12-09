@@ -152,7 +152,8 @@ function NewSignIn() {
   const [site, setSite] = useState('');
   const [profile, setProfile] = useState('');
   const [allow, setAllow] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // Each message goes under the field it is about.
+  const [error, setError] = useState<{ site?: string; profile?: string } | null>(null);
   const [fallback, setFallback] = useState<{ profile: string; href: string } | null>(null);
   const normal = normaliseSiteInput(site);
   const suggested = normal ? profileForSite(normal) : '';
@@ -177,17 +178,17 @@ function NewSignIn() {
     },
     onError: (e, v) => {
       if (v.win && !v.win.closed) v.win.close();
-      setError(errorMessage(e));
+      setError({ site: errorMessage(e) });
     },
   });
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!normal) {
-      setError('Enter the site to sign in to, e.g. amctheatres.com');
+      setError({ site: 'Enter the site to sign in to, e.g. amctheatres.com' });
       return;
     }
     if (!validProfileName(name)) {
-      setError('Profile names use a–z, 0–9, - and _');
+      setError({ profile: 'Profile names use a–z, 0–9, - and _' });
       return;
     }
     setError(null);
@@ -221,7 +222,7 @@ function NewSignIn() {
             placeholder="amctheatres.com"
             autoComplete="off"
             spellCheck={false}
-            error={error}
+            error={error?.site}
           />
           <TextField
             label="Profile"
@@ -231,6 +232,7 @@ function NewSignIn() {
             hint="One profile per site or account keeps sign-ins apart."
             autoComplete="off"
             spellCheck={false}
+            error={error?.profile}
           />
         </div>
         <label className="flex items-start gap-3 text-[14.5px] text-ink">
@@ -276,7 +278,7 @@ function NewSignIn() {
 }
 
 /**
- * Settings → Browser (A16, A17, MISSING-1): the local browser's profiles, whether each holds a
+ * Settings → Browser (A16, A17): the local browser's profiles, whether each holds a
  * sign-in, the sites the assistant may browse with it, and signing in through noVNC.
  */
 export function BrowserSection() {

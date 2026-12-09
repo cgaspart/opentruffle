@@ -228,6 +228,85 @@ describe('createEventStream', () => {
     s.stop();
   });
 
+  it('drops a connection that goes silent (no event, no keep-alive) and resumes from the cursor', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = scriptedFetch();
+      const backoffTimers: (() => void)[] = [];
+      const opens: { reconnect: boolean; resumed: boolean }[] = [];
+      const s = createEventStream({
+        fetch: f.fetch,
+        onEvent: () => {},
+        onOpen: (i) => opens.push(i),
+        setTimeout: (fn) => backoffTimers.push(fn),
+        clearTimeout: () => {},
+        random: () => 0.5,
+      });
+      s.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(s.status).toBe('open');
+      f.write(frame(3, 'node.created', { node: node({ id: 1 }) }));
+      // Keep-alive comments count as activity: 60 s without an event, never 45 s without a byte.
+      await vi.advanceTimersByTimeAsync(30_000);
+      f.write(': keep-alive 1\n\n');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(s.status).toBe('open');
+      expect(backoffTimers).toHaveLength(0);
+      // The socket stays open but nothing arrives any more (a phone that changed networks).
+      await vi.advanceTimersByTimeAsync(46_000);
+      expect(s.status).toBe('reconnecting');
+      expect(backoffTimers).toHaveLength(1);
+      backoffTimers.shift()!();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(s.status).toBe('open');
+      expect(f.calls).toHaveLength(2);
+      expect(f.calls[1]!.headers['last-event-id']).toBe('3');
+      expect(opens[1]).toEqual({ reconnect: true, resumed: true });
+      s.stop();
+      // The aborted read settles on the next tick and takes its idle timer with it.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves the idle check off when asked, and never reconnects after stop()', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = scriptedFetch();
+      const backoffTimers: (() => void)[] = [];
+      const s = createEventStream({
+        fetch: f.fetch,
+        onEvent: () => {},
+        idleTimeoutMs: 0,
+        setTimeout: (fn) => backoffTimers.push(fn),
+        clearTimeout: () => {},
+      });
+      s.start();
+      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(s.status).toBe('open');
+      s.stop();
+
+      const s2 = createEventStream({
+        fetch: f.fetch,
+        onEvent: () => {},
+        setTimeout: (fn) => backoffTimers.push(fn),
+        clearTimeout: () => {},
+      });
+      s2.start();
+      await vi.advanceTimersByTimeAsync(10);
+      s2.stop();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(s2.status).toBe('closed');
+      expect(backoffTimers).toHaveLength(0);
+      expect(f.calls).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('stops on 401 and can be restarted', async () => {
     const f = scriptedFetch();
     f.setStatus(401);

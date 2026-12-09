@@ -21,7 +21,7 @@ import { findSection } from '../../src/views/settings/sections.ts';
 import { argumentSummary, skillSourceLabel, sortTools } from '../../src/views/settings/tools/model.ts';
 
 // §1.5 gaps: A5 reconnect deep link, A10 tool icons, A13 tools screen, A16/A17 browser sign-in
-// links and profiles, MISSING-1 site grants, MISSING-2 unofficial marking.
+// links and profiles, site grants, unofficial marking.
 
 describe('A5: the sign-in card and push open a Settings route that reconnects', () => {
   // What packages/apps builds (appSettingsPath) for the card's navigate action and the push link.
@@ -136,7 +136,7 @@ describe('A16/A17: the browser sign-in link in Convo', () => {
   });
 });
 
-describe('Settings → Browser (A16, MISSING-1)', () => {
+describe('Settings → Browser (A16)', () => {
   it('normalises sites like the box and suggests profile names', () => {
     expect(normaliseSiteInput('https://www.AMCTheatres.com/movies')).toBe('amctheatres.com');
     expect(normaliseSiteInput('booking.com')).toBe('booking.com');
@@ -176,7 +176,7 @@ describe('Settings → Tools (A13)', () => {
   });
 });
 
-describe('MISSING-2: unofficial integrations', () => {
+describe('unofficial integrations', () => {
   it('reads the unofficial flag (or category); site skills are unofficial', () => {
     expect(isUnofficial({ unofficial: true, categories: [] })).toBe(true);
     expect(isUnofficial({ unofficial: false, categories: ['Unofficial'] })).toBe(false);

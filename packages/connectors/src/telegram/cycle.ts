@@ -110,7 +110,9 @@ export async function telegramCycle(
         await sink.submit(item);
         items++;
       }
-      last = Math.max(last ?? 0, ...updates.map((u) => u.update_id));
+      // Follow the batch, even downwards: after a week without updates Telegram restarts update ids at
+      // a random number, and holding on to an older, higher id would never confirm the new ones.
+      last = Math.max(...updates.map((u) => u.update_id));
       conn.cursor.set(String(last));
       if (updates.length < 100) break;
     }

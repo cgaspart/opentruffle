@@ -1,18 +1,37 @@
+import { X } from '@phosphor-icons/react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { type ReactNode, useEffect, useId, useRef } from 'react';
+import { type KeyboardEvent as ReactKeyboardEvent, type ReactNode, useCallback, useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { IconButton } from './Button';
 import { cx } from './cx';
 
 const FOCUSABLE =
   'a[href],button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
-/** Esc to close (when dismissible), Tab cycles inside, focus restored on close. */
-function useModalFocus(
+/** A combobox or menu button whose popup is showing: Escape is for the popup. */
+const OPEN_POPUP = '[role="combobox"][aria-expanded="true"],[aria-haspopup][aria-expanded="true"]';
+
+/** The modals that are open, oldest first. Only the last one answers Escape and holds Tab. */
+const openModals: string[] = [];
+const isTopModal = (id: string) => openModals[openModals.length - 1] === id;
+
+/**
+ * Esc to close (when dismissible), Tab cycles inside, focus restored on close. Returns the key
+ * handler for the modal's panel.
+ *
+ * Escape goes to the innermost thing that wants it. Pressed inside the panel it reaches React
+ * first, so a control in the dialog can take it (`preventDefault()`), and the panel's handler
+ * closes the dialog only when none did and no popup is open on the focused control. Pressed
+ * anywhere else, the top modal answers on the document, ahead of the page. Either way the key
+ * stops there: the page beneath a modal never sees it, and neither does a modal under this one.
+ */
+export function useModalFocus(
   open: boolean,
   ref: React.RefObject<HTMLElement | null>,
   onClose: () => void,
   dismissible: boolean,
-) {
+): (e: ReactKeyboardEvent) => void {
+  const id = useId();
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const dismissRef = useRef(dismissible);
@@ -21,13 +40,20 @@ function useModalFocus(
     if (!open) return;
     const prev = document.activeElement as HTMLElement | null;
     const el = ref.current;
+    openModals.push(id);
     const t = setTimeout(() => {
+      // The first field or button of the content, not the dialog's own close button.
       const target =
-        el?.querySelector<HTMLElement>('[data-autofocus]') ?? el?.querySelector<HTMLElement>(FOCUSABLE) ?? el;
+        el?.querySelector<HTMLElement>('[data-autofocus]') ??
+        [...(el?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])].find((x) => !x.hasAttribute('data-dialog-close')) ??
+        el;
       target?.focus({ preventScroll: true });
     }, 30);
     const onKey = (e: KeyboardEvent) => {
+      if (!isTopModal(id)) return;
       if (e.key === 'Escape') {
+        // Inside the panel the key is left for React (the handler below).
+        if (el?.contains(e.target as globalThis.Node | null)) return;
         e.stopPropagation();
         if (dismissRef.current) closeRef.current();
       } else if (e.key === 'Tab' && el) {
@@ -48,9 +74,27 @@ function useModalFocus(
     return () => {
       clearTimeout(t);
       document.removeEventListener('keydown', onKey, true);
+      const at = openModals.lastIndexOf(id);
+      if (at >= 0) openModals.splice(at, 1);
       prev?.focus?.({ preventScroll: true });
     };
-  }, [open, ref]);
+  }, [open, ref, id]);
+
+  return useCallback(
+    (e: ReactKeyboardEvent) => {
+      if (e.key !== 'Escape' || !isTopModal(id)) return;
+      if (e.defaultPrevented) {
+        // A control inside took the key. It still goes no further than this modal.
+        e.stopPropagation();
+        return;
+      }
+      const popup = (e.target as Element).closest?.(OPEN_POPUP);
+      if (popup && ref.current?.contains(popup)) return;
+      e.stopPropagation();
+      if (dismissRef.current) closeRef.current();
+    },
+    [id, ref],
+  );
 }
 
 interface OverlayProps {
@@ -65,11 +109,30 @@ interface OverlayProps {
   className?: string;
 }
 
-export function Dialog({ open, onClose, title, hideTitle, dismissible = true, children, className }: OverlayProps) {
+interface DialogProps extends OverlayProps {
+  /**
+   * Where the dialog shows its own Close button. On a phone a dialog is a bottom sheet that can
+   * fill the screen, with only a strip of backdrop left to tap, so a dismissible one always has
+   * the button there (`phone`, the default). `always` keeps it on wide screens too, for a dialog
+   * whose content has no button that closes it.
+   */
+  closeButton?: 'phone' | 'always';
+}
+
+export function Dialog({
+  open,
+  onClose,
+  title,
+  hideTitle,
+  dismissible = true,
+  closeButton = 'phone',
+  children,
+  className,
+}: DialogProps) {
   const ref = useRef<HTMLDivElement>(null);
   const id = useId();
   const reduce = useReducedMotion();
-  useModalFocus(open, ref, onClose, dismissible);
+  const onKeyDown = useModalFocus(open, ref, onClose, dismissible);
   if (typeof document === 'undefined') return null;
   return createPortal(
     <AnimatePresence>
@@ -88,13 +151,45 @@ export function Dialog({ open, onClose, title, hideTitle, dismissible = true, ch
             aria-modal="true"
             aria-labelledby={id}
             tabIndex={-1}
+            onKeyDown={onKeyDown}
             className={cx('glass-strong relative w-full max-w-md rounded-[28px] p-5 outline-none sm:p-6', className)}
             initial={reduce ? { opacity: 0 } : { opacity: 0, y: 24, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={reduce ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 420, damping: 34 }}
           >
-            <h2 id={id} className={cx('mb-4 font-serif text-[22px] leading-tight', hideTitle && 'sr-only')}>
+            {dismissible ? (
+              // A row of no height in the panel's top corner, 6px out into the padding: it takes
+              // no room in the flow and stays put while a tall sheet scrolls (a sticky offset
+              // counts from inside the panel's padding, so -6px is also where it rests).
+              <div
+                className={cx(
+                  'pointer-events-none sticky -top-1.5 z-10 -mt-1.5 mb-1.5 flex h-0 justify-end',
+                  closeButton === 'phone' && 'sm:hidden',
+                )}
+              >
+                <IconButton
+                  label="Close"
+                  size="sm"
+                  tone="glass"
+                  onClick={onClose}
+                  className="pointer-events-auto -mr-1.5"
+                  data-dialog-close=""
+                  data-testid="dialog-close"
+                >
+                  <X size={14} weight="bold" />
+                </IconButton>
+              </div>
+            ) : null}
+            <h2
+              id={id}
+              className={cx(
+                'mb-4 font-serif text-[22px] leading-tight',
+                hideTitle && 'sr-only',
+                // Room for the Close button beside the title.
+                dismissible && (closeButton === 'always' ? 'pr-10' : 'max-sm:pr-10'),
+              )}
+            >
               {title}
             </h2>
             {children}
@@ -119,7 +214,7 @@ export function Drawer({
   const ref = useRef<HTMLDivElement>(null);
   const id = useId();
   const reduce = useReducedMotion();
-  useModalFocus(open, ref, onClose, dismissible);
+  const onKeyDown = useModalFocus(open, ref, onClose, dismissible);
   if (typeof document === 'undefined') return null;
   const offset = side === 'left' ? '-104%' : '104%';
   return createPortal(
@@ -139,6 +234,7 @@ export function Drawer({
             aria-modal="true"
             aria-labelledby={id}
             tabIndex={-1}
+            onKeyDown={onKeyDown}
             className={cx(
               'glass-strong safe-top safe-bottom absolute top-0 bottom-0 flex w-[min(380px,88vw)] flex-col outline-none',
               side === 'left' ? 'left-0 rounded-r-[28px]' : 'right-0 rounded-l-[28px]',

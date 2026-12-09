@@ -141,7 +141,7 @@ export function createBriefing(
         news = await feeds.recent(now - DAY, o.signal ? { signal: o.signal } : {});
       } catch (err) {
         // Feeds are one input among several: a briefing without them beats none, and setting
-        // sources: 0 allows the model to fall back to web_search (N-HI-16).
+        // sources: 0 allows the model to fall back to web_search.
         ctx.log.warn('briefing feeds failed', { err: String(err) });
         news = { headlines: [], sources: 0, failures: [oneLine(String(err))] };
       }

@@ -17,6 +17,17 @@ describe('literalRewrite', () => {
     expect(literalRewrite('Call Bob', 'anna', 'Ana')).toBeNull();
     expect(literalRewrite('cost is $5 (approx)', '$5 (approx)', '$6')).toBe('cost is $6');
   });
+
+  it('replaces whole words only, never a fragment of a longer word', () => {
+    expect(literalRewrite('Annual plan', 'Ann', 'Anne')).toBeNull();
+    expect(literalRewrite('Ann signed the Annual plan; ask Ann.', 'ann', 'Anne')).toBe(
+      'Anne signed the Annual plan; ask Anne.',
+    );
+    expect(literalRewrite("Ann's flat is in Köln, not Kölnerstadt", 'Köln', 'Bonn')).toBe(
+      "Ann's flat is in Bonn, not Kölnerstadt",
+    );
+    expect(literalRewrite('Room 12 is free, room 120 is not', '12', '14')).toBe('Room 14 is free, room 120 is not');
+  });
 });
 
 describe('sweeper', () => {
@@ -100,6 +111,35 @@ describe('sweeper', () => {
     expect(changes.find((c) => c.target_id === other.id)?.action ?? 'no_change').toBe('no_change');
     expect(repo.headMemory(m.id)!.text).toBe('Works at Initrode in Austin');
     expect(repo.headMemory(other.id)!.id).toBe(other.id);
+  });
+
+  it('the literal fallback leaves memories that only contain the old text inside another word', async () => {
+    const h = harness();
+    const { repo, sweeper } = h.memory;
+    const plan = repo.createMemory({ text: 'The Annual plan is due in March', created_by: 'agent', trust: 'agent' });
+    const ann = repo.createMemory({ text: 'Ann runs the design team', created_by: 'agent', trust: 'agent' });
+    await h.memory.indexer.embedPending();
+    h.chat.fail = true;
+    await sweeper.sweep({ old: 'Ann', new: 'Anne', trust: 'user' });
+    expect(repo.headMemory(plan.id)!.text).toBe('The Annual plan is due in March');
+    expect(repo.headMemory(plan.id)!.id).toBe(plan.id);
+    expect(repo.headMemory(ann.id)!.text).toBe('Anne runs the design team');
+  });
+
+  it('does not fall back to a literal rewrite when the sweep is stopped mid-verdict', async () => {
+    const h = harness();
+    const { repo, sweeper } = h.memory;
+    const m = repo.createMemory({ text: 'Works at Initech in Austin', created_by: 'agent', trust: 'agent' });
+    await h.memory.indexer.embedPending();
+    const stop = new AbortController();
+    h.chat.on(isSweeper, () => {
+      stop.abort();
+      throw new Error('aborted');
+    });
+    const changes = await sweeper.sweep({ old: 'Initech', new: 'Initrode', trust: 'user' }, { signal: stop.signal });
+    expect(changes.find((c) => c.target_id === m.id)?.action ?? 'no_change').toBe('no_change');
+    expect(repo.headMemory(m.id)!.id).toBe(m.id);
+    expect(repo.headMemory(m.id)!.text).toBe('Works at Initech in Austin');
   });
 
   it('retire verdicts retract the row; external corrections cannot touch user rows', async () => {

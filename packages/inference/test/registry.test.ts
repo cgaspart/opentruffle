@@ -4,7 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EMBED_ENGINE_DEFAULTS, ModelManifest, type PullProgress } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createModelRegistryControl, DEFAULT_REVISIONS, globToRegExp, RegistryError } from '../src/index.js';
+import {
+  createModelRegistryControl,
+  DEFAULT_ASSET_DIGESTS,
+  DEFAULT_REVISIONS,
+  globToRegExp,
+  modelSourcesFor,
+  RegistryError,
+} from '../src/index.js';
 import { deps, handlerFetch } from './helpers.js';
 
 const HF = 'https://hf.test';
@@ -541,6 +548,82 @@ describe('model registry', () => {
     const m = await reg.pull({ profile: 'lean' });
     const vad = hub.releases.get('asr-models')?.get('ten-vad.onnx')?.data as Buffer;
     expect(m.files.find((f) => f.role === 'vad')?.sha256).toBe(sha256(vad));
+  });
+
+  it('a pinned digest is what a release asset must hash to: anything else is refused', async () => {
+    const asset = (tag: string, name: string) => hub.releases.get(tag)?.get(name)?.data as Buffer;
+    const vad = asset('asr-models', 'ten-vad.onnx');
+    const kokoro = asset('tts-models', 'kokoro-multi-lang-v1_0.tar.bz2');
+    const vadPath = join(dir, 'models', 'speech/ten-vad.onnx');
+
+    // The right pins: the pull goes through, also for the asset the release publishes no digest for.
+    const good = {
+      'asr-models/ten-vad.onnx': sha256(vad).toUpperCase(),
+      'tts-models/kokoro-multi-lang-v1_0.tar.bz2': sha256(kokoro),
+    };
+    const m = await make({ assetDigests: good }).pull({ profile: 'lean' });
+    expect(m.files.find((f) => f.role === 'vad')?.sha256).toBe(sha256(vad));
+    expect(existsSync(vadPath)).toBe(true);
+
+    // The asset is replaced upstream. The release publishes no digest for it, so only the pin can
+    // tell: both attempts are thrown away and nothing is installed.
+    rmSync(join(dir, 'models'), { recursive: true });
+    hub.releases.get('asr-models')?.set('ten-vad.onnx', { data: bytes('evil|', 120), digest: false });
+    const events: PullProgress[] = [];
+    const err = await make({ assetDigests: good })
+      .pull({ profile: 'lean' }, (p) => events.push(p))
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RegistryError);
+    expect((err as Error).message).toMatch(
+      /ten-vad\.onnx: verification failed \(sha256 [0-9a-f]{64} != [0-9a-f]{64}\)/,
+    );
+    expect((err as Error).message).toContain(`!= ${sha256(vad)}`);
+    expect(events.at(-1)).toMatchObject({ phase: 'error', file: 'speech/ten-vad.onnx' });
+    expect(existsSync(vadPath)).toBe(false);
+    expect(existsSync(`${vadPath}.part`)).toBe(false);
+    expect(hub.downloads().filter((l) => l.url.endsWith('/ten-vad.onnx'))).toHaveLength(3);
+
+    // A replaced asset whose new digest the release does publish is refused before any download.
+    rmSync(join(dir, 'models'), { recursive: true, force: true });
+    hub.releases
+      .get('tts-models')
+      ?.set('kokoro-multi-lang-v1_0.tar.bz2', { data: bytes('evil-kokoro|', 260), digest: true });
+    hub.releases.get('asr-models')?.set('ten-vad.onnx', { data: vad, digest: false });
+    const before = hub.downloads().filter((l) => l.url.includes('kokoro')).length;
+    await expect(make({ assetDigests: good }).pull({ profile: 'lean' })).rejects.toThrow(
+      /kokoro-multi-lang-v1_0\.tar\.bz2 is not the pinned file/,
+    );
+    expect(hub.downloads().filter((l) => l.url.includes('kokoro'))).toHaveLength(before);
+
+    // A pin that is not a sha256 stops the pull; it never counts as "no pin".
+    await expect(make({ assetDigests: { 'asr-models/ten-vad.onnx': '' } }).pull({ profile: 'lean' })).rejects.toThrow(
+      /pinned sha256 is not 64 hex characters/,
+    );
+  });
+
+  it('names every release asset that still has no pinned digest', () => {
+    // The owner's to-do: each key missing from DEFAULT_ASSET_DIGESTS is downloaded on the word of
+    // the release alone. This test only keeps the pins and the sources in step.
+    const assets = modelSourcesFor('lean')
+      .filter((s) => s.kind === 'github-release')
+      .map((s) => `${s.tag}/${s.asset}`);
+    expect(assets).toEqual([
+      'asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2',
+      'asr-models/ten-vad.onnx',
+      'tts-models/kokoro-multi-lang-v1_0.tar.bz2',
+    ]);
+    for (const key of Object.keys(DEFAULT_ASSET_DIGESTS)) {
+      expect(assets).toContain(key);
+      expect(DEFAULT_ASSET_DIGESTS[key]).toMatch(/^[0-9a-f]{64}$/);
+    }
+    for (const s of modelSourcesFor('lean')) {
+      if (s.kind === 'github-release') expect(s.sha256).toBe(DEFAULT_ASSET_DIGESTS[`${s.tag}/${s.asset}`]);
+    }
+    // A pin given to the registry reaches the source it names, and only that one.
+    const pinned = modelSourcesFor('lean', { assetDigests: { 'asr-models/ten-vad.onnx': 'a'.repeat(64) } }).filter(
+      (s) => s.kind === 'github-release' && s.sha256 !== undefined,
+    );
+    expect(pinned).toMatchObject([{ asset: 'ten-vad.onnx', sha256: 'a'.repeat(64) }]);
   });
 
   it('rejects unknown profiles', async () => {

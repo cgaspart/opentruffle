@@ -37,6 +37,22 @@ export function fitRatio(
 /** On-screen radius at camera ratio `ratio`, given the radius at ratio 1. */
 export const radiusAt = (radiusAtRatio1: number, ratio: number): number => radiusAtRatio1 / Math.max(ratio, 1e-9);
 
+/** Room kept above the whole map for the topmost cluster's label (a pill plus its clearance). */
+export const HOME_LABEL_ROOM = 48;
+/** Room kept below the whole map, clear of the Ask bar. */
+export const HOME_MARGIN = 20;
+
+/**
+ * Camera ratio that shows the whole map between the breadcrumb row and the Ask bar.
+ * `heightAtRatio1` is the map's height on screen at ratio 1, where sigma has already fitted it to
+ * the viewport, so the ratio never goes below 1 (that would push the sides out of view). A map
+ * that is wider than the screen is tall needs no zooming out at all: it is short enough already.
+ */
+export function homeRatio(heightAtRatio1: number, room: number): number {
+  if (!(heightAtRatio1 > 0) || !Number.isFinite(heightAtRatio1)) return 1;
+  return clamp(heightAtRatio1 / Math.max(80, room), 1, MAX_CAMERA_RATIO);
+}
+
 /** Smoothstep between edges a and b (a < b). */
 function ramp(x: number, a: number, b: number): number {
   if (x <= a) return 0;
@@ -66,6 +82,30 @@ export function labelOpacity(o: {
   const fadeIn = o.depth === o.focusDepth + 1 ? 1 : ramp(o.radiusPx, LABEL_MIN_RADIUS, LABEL_MIN_RADIUS * 1.7);
   const fadeOut = o.hasChildren ? 1 - ramp(o.radiusPx, o.viewportMin * 0.32, o.viewportMin * 0.55) : 1;
   return Math.round(fadeIn * fadeOut * 100) / 100;
+}
+
+/** Space between a label and the top of its cluster's dots (px). */
+export const LABEL_CLEARANCE = 6;
+/**
+ * A cluster whose on-screen radius is up to this many label heights has its label above it; by
+ * twice that the label is back on the cluster's centre.
+ */
+export const LABEL_LIFT_UNTIL = 2;
+
+/**
+ * How far above its cluster's centre a label's own centre sits (px). A pill centred on the
+ * cluster hides the cluster whenever the dots take less room on screen than the pill (tight
+ * clusters, or any cluster seen from far out), so the name floated over nothing. The pill of a
+ * small cluster sits just above its dots instead; as the cluster grows on screen the pill eases
+ * back to the centre, where it names a region and hides little of it.
+ */
+export function labelLift(radiusPx: number, labelHeight: number): number {
+  const r = radiusPx > 0 && Number.isFinite(radiusPx) ? radiusPx : 0;
+  const h = labelHeight > 0 && Number.isFinite(labelHeight) ? labelHeight : 0;
+  if (h === 0) return 0;
+  const until = h * LABEL_LIFT_UNTIL;
+  const above = Math.min(r, until) + h / 2 + LABEL_CLEARANCE;
+  return above * (1 - ramp(r, until, until * 2));
 }
 
 /** Zooming out by hand this many times past the focus's framing pops the breadcrumb. */

@@ -12,7 +12,7 @@ import { checkUrlResolved, type HostLookup } from './urls.js';
 // Sign-in handoff through noVNC (§4.10, A7 `browser_login`, A16):
 //
 //   GET  /browser/vnc?profile=&url=       READ-ONLY confirmation page (HTML). Never launches
-//                                         Chromium or mutates profile grants on GET (HI-11).
+//                                         Chromium or mutates profile grants on GET.
 //   POST /browser/vnc/start {profile, url?}
 //                                         CSRF-protected JSON POST: serialises headed sessions,
 //                                         calls driver.login + onSignIn, and mints a short-lived
@@ -406,7 +406,7 @@ export function createVncRoutes(d: VncRoutesDeps): Hono {
   const novnc = d.novncUrl.replace(/\/+$/, '');
   const sessions = d.sessions ?? createVncSessionManager({ driver: d.driver, log: d.log });
 
-  // Read-only confirmation page: never calls driver.login() or onSignIn() on GET (HI-11).
+  // Read-only confirmation page: never calls driver.login() or onSignIn() on GET.
   app.get('/browser/vnc', async (c) => {
     const profile = c.req.query('profile') ?? '';
     if (!PROFILE_RE.test(profile)) return c.json(apiError('invalid_profile', 'profile is missing or invalid'), 400);
@@ -692,7 +692,7 @@ export function createVncUpgradeHandler(o: VncUpgradeOptions) {
       upstream.on('error', (err) => {
         o.log?.warn('noVNC proxy: websockify unreachable', { err });
         if (!upstream.readableEnded && upstream.bytesRead === 0) {
-          // End client socket with 502 WITHOUT synchronously destroying it so the response flushes (MD-10).
+          // End client socket with 502 WITHOUT synchronously destroying it so the response flushes.
           reject('502 Bad Gateway');
           cleanup(false);
           return;

@@ -1,3 +1,5 @@
+import { estimateTokens as sharedEstimateTokens } from '@opentruffle/shared';
+
 /** Small helpers shared by the memory modules. */
 
 /** Parse a JSON TEXT column, falling back on malformed or null values. */
@@ -23,12 +25,13 @@ export function parseStringArray(s: string | null | undefined): string[] {
 }
 
 /**
- * Token estimate used for chunking and budget packing: about four characters per token for
- * English text, never less than one token per word-ish piece.
+ * Token estimate used for chunking and budget packing: the estimate every package shares (about
+ * four characters per token for English text, one per CJK character, one per two characters of
+ * other scripts), never less than one token per word-ish piece.
  */
 export function estimateTokens(text: string): number {
   if (!text) return 0;
-  return Math.max(Math.ceil(text.length / 4), Math.ceil((text.match(/\S+/g)?.length ?? 0) * 0.75));
+  return Math.max(sharedEstimateTokens(text), Math.ceil((text.match(/\S+/g)?.length ?? 0) * 0.75));
 }
 
 /** Float32 vector as a blob for sqlite-vec (vec0 columns and vec_distance_* functions). */

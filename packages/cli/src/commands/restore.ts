@@ -40,6 +40,8 @@ import { formatBytes, formatTime, table } from '../output.js';
  * database is kept as `db/opentruffle.sqlite.pre-restore-<ts>` (with its WAL), the snapshot is
  * decompressed into place, and core is started again. `--extras` also restores the adapters and
  * the vault from the matching `.extras.tar.zst`.
+ *
+ * Either way, access revoked since the backup was taken stays revoked (`keepRevokedAccess`).
  */
 
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
@@ -56,7 +58,7 @@ function isGnuTar(): boolean {
   return gnuTarCache;
 }
 
-/** Validate `OT_SERVICE_USER` before passing it to `chown` or `runuser` (CR-13). */
+/** Validate `OT_SERVICE_USER` before passing it to `chown` or `runuser`. */
 export function validateServiceUser(raw: string | undefined): string {
   const user = raw || SERVICE_USER;
   if (!SERVICE_USER_RE.test(user)) {
@@ -77,7 +79,7 @@ function assertNotSymlink(path: string): void {
 }
 
 /**
- * Validate `tar -tvf` (and optional `tar -tf`) output for an extras archive (CR-13):
+ * Validate `tar -tvf` (and optional `tar -tf`) output for an extras archive:
  * - Regular files (`-`) and directories (`d`) ONLY — rejects symlinks, hardlinks, devices, FIFOs.
  * - Paths strictly under `adapters/` or `vault/` — rejects leading `/`, `..`, `.`, `\`, and NUL.
  */
@@ -242,6 +244,34 @@ function isSqlite(path: string): boolean {
   }
 }
 
+/**
+ * A backup holds the sign-in state of its day. Before the decompressed `copy` replaces the
+ * database at `livePath`, apply the rule core applies to its own restores (`keepRevocations`): a
+ * session, API key, passkey or push subscription from the backup survives only if the database
+ * being replaced still has it. A database that cannot be read vouches for nothing, so all of them
+ * are revoked (`all`) and the owner signs in again with the passphrase; one nobody has set up yet
+ * (a fresh install the backup is being moved onto) has revoked nothing, and the backup is taken as
+ * it is (`as_is`). The passphrase and the recovery codes are always the backup's. Throws when the
+ * copy itself cannot be opened.
+ */
+async function keepRevokedAccess(
+  copy: string,
+  livePath: string,
+  now: number,
+): Promise<'since_backup' | 'all' | 'as_is'> {
+  const { keepRevocations, openDb } = await import('@opentruffle/db');
+  try {
+    const live = openDb(livePath, { readonly: true, vec: false });
+    try {
+      return keepRevocations(copy, live, now);
+    } finally {
+      live.close();
+    }
+  } catch {
+    return keepRevocations(copy, null, now);
+  }
+}
+
 async function waitCore(ctx: Ctx, timeoutMs: number): Promise<boolean> {
   const c = ctx.configLenient();
   const url = `http://127.0.0.1:${c.server.port}/api/auth/status`;
@@ -356,7 +386,7 @@ const isDown = (err: unknown) =>
  * records the outcome of each staged restore (`GET /system/backups` `last_restore`, matched by
  * `staged_at`), so the answer is exact: the old core keeps answering with an older record until
  * it exits. If restoring an older backup drops the current CLI API key (HTTP 401), checks
- * unauthenticated `GET /auth/status` so the operator is told cleanly to run `ot login` (N-MD-1).
+ * unauthenticated `GET /auth/status` so the operator is told cleanly to run `ot login`.
  */
 async function waitForApplied(ctx: Ctx, client: ApiClient, stagedAt: number | undefined): Promise<AppliedCheck> {
   const deadline = ctx.deps.now() + RESTORE_WAIT_MS;
@@ -530,9 +560,21 @@ Examples:
     const stamp = new Date(ctx.deps.now()).toISOString().replace(/[:.]/g, '-');
     const kept = `${dbPath}.pre-restore-${stamp}`;
     const moved: [string, string][] = [];
+    // On a box with no database yet, or one nobody has set up, there is nothing to compare with:
+    // the backup is taken as it is.
+    let revoked: 'since_backup' | 'all' | null = null;
     try {
       assertNotSymlink(dbDir);
       for (const suffix of ['', '-wal', '-shm']) assertNotSymlink(dbPath + suffix);
+      if (existsSync(dbPath)) {
+        const applied = await keepRevokedAccess(tmp, dbPath, ctx.deps.now());
+        revoked = applied === 'as_is' ? null : applied;
+        if (revoked === 'all') {
+          ctx.err(
+            '! the current database could not be read: every device is signed out, and the API keys and passkeys in the backup are revoked. Sign in with the passphrase.',
+          );
+        }
+      }
       for (const suffix of ['', '-wal', '-shm']) {
         if (existsSync(dbPath + suffix)) {
           renameSync(dbPath + suffix, kept + suffix);
@@ -543,7 +585,7 @@ Examples:
       assertNotSymlink(dbPath);
       chmodSync(dbPath, 0o600);
       if (root) {
-        // `-h` never follows symlinks (CR-13).
+        // `-h` never follows symlinks.
         const c = await ctx.deps.run('chown', ['-h', `${serviceUser}:${serviceUser}`, dbPath]);
         if (c.code !== 0) throw new CliError(`chown failed: ${c.stderr.trim()}`);
       }
@@ -561,7 +603,7 @@ Examples:
           '-C',
           config.data_dir,
         ];
-        // Drop root privileges before running `tar` so untrusted archives never extract as root (CR-13).
+        // Drop root privileges before running `tar` so untrusted archives never extract as root.
         const t = root
           ? await ctx.deps.run('runuser', ['-u', serviceUser, '--', 'tar', ...tarArgs], { timeoutMs: 30 * 60_000 })
           : await ctx.deps.run('tar', tarArgs, { timeoutMs: 30 * 60_000 });
@@ -592,6 +634,8 @@ Examples:
       restored: backup.path,
       extras: bool(a, 'extras') ? backup.extras : null,
       previous_database: moved.length ? kept : null,
+      /** Which access from the backup was revoked: what the replaced database no longer had, all of it, or none (no set-up database to compare). */
+      access_revoked: revoked,
       core_started: started,
       core_healthy: healthy,
     };

@@ -49,6 +49,11 @@ export interface RebuildOptions {
 
 export interface Rebuilder {
   rebuild(o: RebuildOptions): Promise<RebuildResult>;
+  /**
+   * These items were removed from the map (their source was forgotten): a rebuild in flight, which
+   * collected its items before that, must not commit them again. Returns whether one is in flight.
+   */
+  forget(itemIds: readonly string[]): boolean;
   /** `map.rebuild` job handler. */
   job(payload: unknown, jctx: JobCtx): Promise<RebuildResult>;
 }
@@ -78,6 +83,8 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
   const log = ctx.log;
   // Rebuilds never overlap: each one starts after the previous settles.
   let chain: Promise<unknown> = Promise.resolve();
+  /** Items forgotten while the rebuild in flight was computing (null when none runs). */
+  let forgotten: Set<string> | null = null;
 
   async function compute(input: Parameters<ProjectionRunner['run']>[0], signal?: AbortSignal): Promise<ComputeOutput> {
     try {
@@ -108,7 +115,10 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
 
     // 1. Items and vectors.
     const sources = collectItems(ctx.db, d.collect);
-    const vectors = await resolveVectors(ctx.db, ctx.embed, log, sources, repo.storedVectors(), {
+    const stored = repo.storedVectors();
+    const removed = new Set<string>();
+    forgotten = removed;
+    const vectors = await resolveVectors(ctx.db, ctx.embed, log, sources, stored, {
       ...(o.signal ? { signal: o.signal } : {}),
     });
     check();
@@ -182,7 +192,7 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
       const labels = new Map<string, string>();
       const nodeById = new Map<string, ClusterNode>();
       // Label breadth-first by depth and disambiguate siblings at each depth before labelling
-      // their children, so child clusters always see the disambiguated parentLabel (N-MD-19).
+      // their children, so child clusters always see the disambiguated parentLabel.
       const byDepth = new Map<number, typeof stable>();
       for (const s of stable) {
         const list = byDepth.get(s.node.depth);
@@ -283,14 +293,26 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
     // 4. Commit and announce.
     check();
     const builtAt = ctx.clock.now();
-    repo.commit({ epoch, builtAt, full: mode === 'full', items: builtItems, clusters: built });
+    // The items were collected before the projection and the labels (seconds to minutes ago).
+    // Whatever was taken off the map since then (a forgotten memory, a purged source) stays off:
+    // items reported through `forget`, and items that were stored at the start and are gone now.
+    const live = repo.itemIds();
+    const committed = builtItems.filter((it) => !removed.has(it.id) && (!stored.has(it.id) || live.has(it.id)));
+    // A removal moves the views to a new epoch; never commit under an epoch a client may hold.
+    const commitEpoch = Math.max(epoch, repo.currentEpoch() + 1);
+    if (commitEpoch !== epoch) {
+      for (const view of ['all', 'now'] as const) {
+        for (const c of built[view]) if (c.created_epoch === epoch) c.created_epoch = commitEpoch;
+      }
+    }
+    repo.commit({ epoch: commitEpoch, builtAt, full: mode === 'full', items: committed, clusters: built });
     for (const view of ['all', 'now'] as const) {
-      ctx.bus.emit('map.updated', { view, epoch, full: mode === 'full' });
+      ctx.bus.emit('map.updated', { view, epoch: commitEpoch, full: mode === 'full' });
     }
     const result: RebuildResult = {
-      epoch,
+      epoch: commitEpoch,
       full: mode === 'full',
-      items: n,
+      items: committed.length,
       clusters: { all: built.all.length, now: built.now.length },
       labelled,
       durationMs: ctx.clock.now() - started,
@@ -299,14 +321,27 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
     return result;
   }
 
+  const runOnce = async (o: RebuildOptions): Promise<RebuildResult> => {
+    try {
+      return await run(o);
+    } finally {
+      forgotten = null;
+    }
+  };
+
   const rebuilder: Rebuilder = {
     rebuild(o) {
       const next = chain.then(
-        () => run(o),
-        () => run(o),
+        () => runOnce(o),
+        () => runOnce(o),
       );
       chain = next.catch(() => undefined);
       return next;
+    },
+    forget(itemIds) {
+      if (!forgotten) return false;
+      for (const id of itemIds) forgotten.add(id);
+      return true;
     },
     async job(payload, jctx) {
       const p = RebuildPayload.safeParse(payload ?? {});
@@ -532,7 +567,7 @@ function denseCore(xs: readonly number[], ys: readonly number[], extent?: number
     }
   }
   // If the points are spread thinly with no dominant dense core, fall back to all points rather
-  // than collapsing the cluster to a tiny 1-point island (N-MD-14).
+  // than collapsing the cluster to a tiny 1-point island.
   if (bestCount < Math.max(2, Math.ceil(0.2 * m))) return all;
   const inCore = sample.filter((_, a) => find(a) === best);
   if (m === n) return inCore;

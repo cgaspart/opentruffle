@@ -592,9 +592,8 @@ export class MockBackend {
       const i = this.recoveryCodes.indexOf(String(b.code ?? '').toUpperCase());
       if (i < 0) return this.err(res, 401, 'bad_code', 'Invalid recovery code.');
       this.passphrase = String(b.new_passphrase);
-      this.recoveryCodes = Array.from(
-        { length: 10 },
-        (_, k) => `NW${String(k + 1).padStart(2, '0')}-${randomUUID().slice(0, 4).toUpperCase()}`,
+      this.recoveryCodes = Array.from({ length: 10 }, (_, k) =>
+        `NW${String(k + 1).padStart(2, '0')}-${randomUUID().slice(0, 4)}-${randomUUID().slice(0, 4)}`.toUpperCase(),
       );
       return this.json(res, 200, { session: this.newSession(res), recovery_codes: this.recoveryCodes });
     }
@@ -743,6 +742,8 @@ export class MockBackend {
       return this.json(res, 200, { approval: a });
     }
     if (api === '/search' && method === 'GET') return this.search(res, url);
+    // Tool icons for the trace: without this the query fails and every trace that mounts asks again.
+    if (api === '/tools/icons' && method === 'GET') return this.json(res, 200, { icons: {} });
 
     // ---- attachments ----
     if (api === '/attachments' && method === 'POST') return this.upload(req, res);

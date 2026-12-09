@@ -8,6 +8,7 @@ import { api } from '../../lib/api';
 import { useNode } from '../../lib/convo';
 import { isHttpUrl, isLocalImageSrc } from '../../lib/markdown';
 import { formatBytes, formatSeparator } from '../../lib/time';
+import { quoteText } from './format';
 
 /** "Sources" chip with a popover of quoted citations (§1.2 C6). */
 export function SourcesChip({ citations }: { citations: Citation[] }) {
@@ -217,7 +218,7 @@ export function AttachmentRow({
 /** The message a reply quotes (C14). Loads the node if it is not on screen. */
 export function QuotedSource({ nodeId, onJump }: { nodeId: number; onJump?: (id: number) => void }) {
   const { data: node, isError } = useNode(nodeId);
-  const text = isError ? 'Original message unavailable' : node ? node.content || 'Attachment' : '…';
+  const text = isError ? 'Original message unavailable' : node ? quoteText(node) || 'Attachment' : '…';
   return (
     <button
       type="button"

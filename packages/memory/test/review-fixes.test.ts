@@ -591,8 +591,8 @@ describe('weekly review budgets', () => {
   });
 });
 
-describe('pre-release audit fixes (N-CR-2, N-HI-8, N-HI-15, writes.ts)', () => {
-  it('N-HI-15: long_job, briefing, and card context_items are classified as external trust', () => {
+describe('writes.ts fixes', () => {
+  it('long_job, briefing, and card context_items are classified as external trust', () => {
     for (const purpose of ['long_job', 'briefing', 'card', 'recall']) {
       const node = { role: 'context', kind: 'context_item', source_app: null, data: { purpose } };
       expect(isInternalObservation(node)).toBe(false);
@@ -609,7 +609,7 @@ describe('pre-release audit fixes (N-CR-2, N-HI-8, N-HI-15, writes.ts)', () => {
     ).toBe(true);
   });
 
-  it('N-CR-2: external caption/attachment/document chunks get external trust, recency decay, and unverified recall framing', async () => {
+  it('external caption/attachment/document chunks get external trust, recency decay, and unverified recall framing', async () => {
     const h = harness();
     const { indexer, retriever } = h.memory;
     const extId = 'a'.repeat(64);
@@ -646,7 +646,7 @@ describe('pre-release audit fixes (N-CR-2, N-HI-8, N-HI-15, writes.ts)', () => {
     expect(pack.text).not.toContain('</context>');
   });
 
-  it('N-HI-8: memories retired with "source deleted" never resurrect in as_of or historical retrieval', async () => {
+  it('memories retired with "source deleted" never resurrect in as_of or historical retrieval', async () => {
     const h = harness();
     const { repo, retriever } = h.memory;
     const t0 = h.clock.now();
@@ -691,5 +691,96 @@ describe('pre-release audit fixes (N-CR-2, N-HI-8, N-HI-15, writes.ts)', () => {
       name: 'MemoryWriteError',
       code: 'trust_blocked',
     });
+  });
+});
+
+describe('forgetting a memory also forgets what the entity summary said about it', () => {
+  const setup = async () => {
+    const h = harness();
+    const { repo, entities, indexer } = h.memory;
+    const mara = entities.resolve({ kind: 'person', name: 'Mara Quill' }).entity;
+    const secret = repo.createMemory({
+      text: 'Mara Quill is being treated for sarcoidosis',
+      created_by: 'user',
+      trust: 'user',
+      entity_ids: [mara.id],
+    });
+    const other = repo.createMemory({
+      text: 'Mara Quill plays the cello',
+      created_by: 'user',
+      trust: 'user',
+      entity_ids: [mara.id],
+    });
+    entities.setSummary(mara.id, 'Cellist; currently being treated for sarcoidosis.');
+    await indexer.embedPending();
+    return { h, mara, secret, other };
+  };
+  const entityChunks = (h: ReturnType<typeof harness>, id: string) =>
+    (h.db.prepare("SELECT text FROM chunks WHERE owner_type = 'entity' AND owner_id = ?").all(id) as { text: string }[])
+      .map((r) => r.text)
+      .join('\n');
+
+  it('DELETE /memory/items/:id drops the summary of linked entities from the store and the index', async () => {
+    const { h, mara, secret, other } = await setup();
+    expect(entityChunks(h, mara.id)).toContain('sarcoidosis');
+    h.events.length = 0;
+
+    expect((await h.memory.routes().request(`/memory/items/${secret.id}`, { method: 'DELETE' })).status).toBe(200);
+
+    expect(h.memory.entities.get(mara.id)!.summary ?? null).toBeNull();
+    expect(entityChunks(h, mara.id)).not.toContain('sarcoidosis');
+    expect(entityChunks(h, mara.id)).toContain('Mara Quill');
+    await h.memory.indexer.embedPending();
+    const hits = await h.memory.retriever.search('sarcoidosis treatment', { limit: 20 });
+    expect(hits.map((x) => x.text).join('\n')).not.toContain('sarcoidosis');
+    expect(h.events).toContainEqual(
+      expect.objectContaining({
+        type: 'memory.changed',
+        payload: expect.objectContaining({ entity: 'entity', op: 'update', id: mara.id }),
+      }),
+    );
+    // The memory that was not forgotten is untouched, and the weekly review will write the summary again.
+    expect(h.memory.repo.getMemory(other.id)!.retired_at).toBeNull();
+  });
+
+  it('a retracted or corrected memory drops the summary too; a plain state change keeps it', async () => {
+    const a = await setup();
+    a.h.memory.repo.retireMemory(a.secret.id, 'incorrect', { retract: true });
+    expect(a.h.memory.entities.get(a.mara.id)!.summary ?? null).toBeNull();
+    expect(entityChunks(a.h, a.mara.id)).not.toContain('sarcoidosis');
+
+    const b = await setup();
+    b.h.memory.repo.supersedeMemory(
+      b.secret.id,
+      { text: 'Mara Quill is being treated for a sprained wrist', created_by: 'user', trust: 'user' },
+      { reason: 'corrected' },
+    );
+    expect(b.h.memory.entities.get(b.mara.id)!.summary ?? null).toBeNull();
+    expect(entityChunks(b.h, b.mara.id)).not.toContain('sarcoidosis');
+
+    const c = await setup();
+    c.h.memory.repo.supersedeMemory(c.other.id, {
+      text: 'Mara Quill now plays the viola',
+      created_by: 'user',
+      trust: 'user',
+    });
+    expect(c.h.memory.entities.get(c.mara.id)!.summary).toBe('Cellist; currently being treated for sarcoidosis.');
+  });
+
+  it('an entity whose summary another module dropped (a source purge) is searchable by name again', async () => {
+    const { h, mara } = await setup();
+    // What packages/apps purge.ts does in its transaction: the summary and the chunk carrying it go.
+    h.db.prepare('UPDATE entities SET summary = NULL WHERE id = ?').run(mara.id);
+    h.db.prepare("DELETE FROM chunks WHERE owner_type = 'entity' AND owner_id = ?").run(mara.id);
+    expect(entityChunks(h, mara.id)).toBe('');
+
+    h.bus.emit('memory.changed', { entity: 'entity', op: 'update', id: mara.id, cause: 'summary' });
+
+    expect(entityChunks(h, mara.id)).toContain('Mara Quill');
+    expect(entityChunks(h, mara.id)).not.toContain('sarcoidosis');
+    // Other entity changes do not touch the index from here.
+    h.db.prepare("DELETE FROM chunks WHERE owner_type = 'entity' AND owner_id = ?").run(mara.id);
+    h.bus.emit('memory.changed', { entity: 'entity', op: 'update', id: mara.id, cause: 'project_create' });
+    expect(entityChunks(h, mara.id)).toBe('');
   });
 });

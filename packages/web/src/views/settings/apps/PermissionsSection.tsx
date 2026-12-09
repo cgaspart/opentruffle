@@ -93,7 +93,7 @@ function AutoPayPanel({ setting }: { setting: { permission: GlobalPermission; au
       testId="auto-pay"
     >
       <form
-        className="flex flex-wrap items-end gap-3"
+        className="flex flex-col gap-1.5"
         onSubmit={(e) => {
           e.preventDefault();
           if (invalid) return;
@@ -110,10 +110,11 @@ function AutoPayPanel({ setting }: { setting: { permission: GlobalPermission; au
           );
         }}
       >
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor={id} className="text-[13px] font-medium text-ink-2">
-            Pay without asking when under (USD)
-          </label>
+        <label htmlFor={id} className="text-[13px] font-medium text-ink-2">
+          Pay without asking when under (USD)
+        </label>
+        {/* The field and its button share a row; the label and the error sit above and below. */}
+        <div className="flex flex-wrap items-center gap-2">
           <input
             id={id}
             inputMode="decimal"
@@ -123,15 +124,15 @@ function AutoPayPanel({ setting }: { setting: { permission: GlobalPermission; au
             aria-invalid={invalid || undefined}
             className={inputClass(cx('w-44 tabular-nums', invalid && 'border-stop'))}
           />
-          {invalid ? (
-            <p className="text-[13px] text-stop" role="alert">
-              Use an amount like 20 or 12.50, or leave it empty.
-            </p>
-          ) : null}
+          <Button type="submit" variant="primary" disabled={!dirty} loading={save.isPending}>
+            Save
+          </Button>
         </div>
-        <Button type="submit" size="sm" variant="primary" disabled={!dirty} loading={save.isPending}>
-          Save
-        </Button>
+        {invalid ? (
+          <p className="text-[13px] text-stop" role="alert">
+            Use an amount like 20 or 12.50, or leave it empty.
+          </p>
+        ) : null}
       </form>
     </Panel>
   );
@@ -142,32 +143,34 @@ function MatrixRow({ app, c, global }: { app: App; c: Connection; global: Global
   const id = useId();
   const eff = effectivePermission(c.permission, global);
   return (
-    <tr className="border-line [&+&]:border-t" data-testid="permission-row" data-connection-id={c.id}>
-      <td className="py-2.5 pr-3 align-middle">
-        <div className="flex items-center gap-2.5">
-          <AppGlyph name={app.name} icon={app.manifest.icon} />
-          <div className="min-w-0">
-            <label htmlFor={id} className="block truncate text-[14.5px] font-medium text-ink">
-              {app.name} · {c.label}
-            </label>
-            <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] text-ink-3">
-              {c.status !== 'ok' ? <Badge tone={statusTone(c.status)}>{STATUS_LABEL[c.status]}</Badge> : null}
-              {c.permission === 'default' ? <span>Now: {PERMISSION_LABEL[eff]}</span> : null}
-              {eff !== 'read_only' && c.allow_proactive_writes ? <span>Acts on its own</span> : null}
-            </div>
+    // The account and its choice side by side; on a phone the choice goes under the name, where
+    // there is room to read it.
+    <li
+      className="flex flex-col gap-2 border-line py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3 [&+&]:border-t"
+      data-testid="permission-row"
+      data-connection-id={c.id}
+    >
+      <div className="flex min-w-0 items-center gap-2.5">
+        <AppGlyph name={app.name} icon={app.manifest.icon} />
+        <div className="min-w-0">
+          <label htmlFor={id} className="block truncate text-[14.5px] font-medium text-ink">
+            {app.name} · {c.label}
+          </label>
+          <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] text-ink-3">
+            {c.status !== 'ok' ? <Badge tone={statusTone(c.status)}>{STATUS_LABEL[c.status]}</Badge> : null}
+            {c.permission === 'default' ? <span>Now: {PERMISSION_LABEL[eff]}</span> : null}
+            {eff !== 'read_only' && c.allow_proactive_writes ? <span>Acts on its own</span> : null}
           </div>
         </div>
-      </td>
-      <td className="py-2.5 text-right align-middle">
-        <Select
-          id={id}
-          value={c.permission}
-          options={permissionOptions(global)}
-          onChange={(e) => update.mutate({ connection: c, patch: { permission: e.target.value as PermissionLevel } })}
-          className="w-full max-w-[15rem] text-[14px]"
-        />
-      </td>
-    </tr>
+      </div>
+      <Select
+        id={id}
+        value={c.permission}
+        options={permissionOptions(global)}
+        onChange={(e) => update.mutate({ connection: c, patch: { permission: e.target.value as PermissionLevel } })}
+        className="w-full shrink-0 text-[16px] sm:w-[17rem] sm:text-[14.5px]"
+      />
+    </li>
   );
 }
 
@@ -195,19 +198,11 @@ function MatrixPanel({ apps, global }: { apps: App[]; global: GlobalPermission }
           <EmptyState title="No accounts connected" body="Connect an app under Apps and it shows up here." />
         )
       ) : (
-        <table className="w-full border-collapse">
-          <thead className="sr-only">
-            <tr>
-              <th scope="col">Account</th>
-              <th scope="col">Permission</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map(({ app, c }) => (
-              <MatrixRow key={c.id} app={app} c={c} global={global} />
-            ))}
-          </tbody>
-        </table>
+        <ul>
+          {rows.map(({ app, c }) => (
+            <MatrixRow key={c.id} app={app} c={c} global={global} />
+          ))}
+        </ul>
       )}
     </Panel>
   );

@@ -49,7 +49,7 @@ export function allowedAt(spec: ScheduleSpec, ts: number, tz: string): boolean {
 /**
  * The earliest instant ≥ `ts` at which the spec allows firing. For `times` and `cron` specs
  * landing on a disallowed day, advances to the next actual scheduled occurrence on an allowed
- * day rather than 00:00 midnight (avoiding double-fires, MD-4). Returns null when no allowed
+ * day rather than 00:00 midnight (avoiding double-fires). Returns null when no allowed
  * instant exists (every day forbidden).
  */
 export function fitAllowed(spec: ScheduleSpec, ts: number, tz: string): number | null {

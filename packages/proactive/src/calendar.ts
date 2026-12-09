@@ -137,14 +137,15 @@ export function parseCalendarItem(
   return null;
 }
 
-/** Trusted calendar app IDs allowed to supply JSON fallback events from `context_items` (HI-4). */
-export const TRUSTED_CALENDAR_APP_IDS: readonly string[] = [
-  'dev.opentruffle.google-calendar',
-  'dev.opentruffle.caldav',
-  'google-calendar',
-  'caldav',
-  'gcal',
-];
+/**
+ * App ids whose context items may supply JSON fallback events. Only ids no installed app can hold:
+ * a bundle id has a dot (`AppManifest.bundle_id`), these do not, so they are the dev world's and
+ * the fixtures' calendars. A reverse-DNS id must not be listed unless it is a built-in's (the
+ * installer reserves those, packages/apps installer.ts `refuseReservedId`), and the built-in
+ * calendars are not listed either: they answer `list_events`, and their context items are prose
+ * that quotes the invite's description, where a sender could plant a JSON event.
+ */
+export const TRUSTED_CALENDAR_APP_IDS: readonly string[] = ['google-calendar', 'caldav', 'gcal'];
 
 /** The default EventsSource: calendar events found in ingested context items from trusted calendar apps only. */
 export function contextItemEvents(

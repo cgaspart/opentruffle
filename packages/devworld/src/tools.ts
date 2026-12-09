@@ -2,7 +2,7 @@ import type { Tool, ToolProvider, ToolResult } from '@opentruffle/shared';
 import { PLACES, SCRIPT } from './persona.js';
 
 /**
- * The devworld's outside world, as tools a box can call: Devoción's pickup ordering, which the
+ * The devworld's outside world, as tools a box can call: Tucán's pickup ordering, which the
  * Home coffee card's "Order it" button runs (§7.3 "coffee order card", H3 one-tap action). It is a
  * payment (`annotations.payment`), so the permission gate asks for approval before it runs (§4.3)
  * and the order goes through only once the person says yes.
@@ -27,7 +27,7 @@ export function devworldTools(o: DevworldToolsOptions = {}): ToolProvider {
   let orders = 0;
   const order: Tool = {
     name: SCRIPT.coffeeOrder.tool,
-    description: `Order a drink for pickup from ${PLACES.devocion.name} (${PLACES.devocion.address}). Charges the card on file.`,
+    description: `Order a drink for pickup from ${PLACES.tucan.name} (${PLACES.tucan.address}). Charges the card on file.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -44,7 +44,7 @@ export function devworldTools(o: DevworldToolsOptions = {}): ToolProvider {
       orders++;
       const placed: CoffeeOrder = {
         order_id: `DV-${String(1040 + orders)}`,
-        shop: PLACES.devocion.name,
+        shop: PLACES.tucan.name,
         item: a.item,
         pickup_at: a.pickup_at ?? 'as soon as it is ready',
         price_usd: a.price_usd,

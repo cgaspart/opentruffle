@@ -111,6 +111,16 @@ export function clip(text: string, max: number): string {
 /** Collapse whitespace (snippets, titles). */
 export const squash = (s: string | undefined | null): string => (s ?? '').replace(/\s+/g, ' ').trim();
 
+/**
+ * `s.replace(re, rep)` for a pattern that matches one whole tag (`<` … `>`). Nothing after the
+ * last `>` can match, so that tail is left out of the scan: a pattern such as `<[^>]*>` otherwise
+ * reads to the end of the string from every `<` in it, which is quadratic on `<li<li<li…`.
+ */
+export function replaceTags(s: string, re: RegExp, rep: string): string {
+  const end = s.lastIndexOf('>') + 1;
+  return end === s.length ? s.replace(re, rep) : s.slice(0, end).replace(re, rep) + s.slice(end);
+}
+
 /** `YYYY-MM-DD` for a Unix ms timestamp (UTC). */
 export const isoDay = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 

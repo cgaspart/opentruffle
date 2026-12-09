@@ -1,0 +1,54 @@
+name: Feature request
+description: Propose something opentruffle does not do yet.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check "Not built yet" and "Known limits" in `docs/status.md` first: the feature may already be planned.
+
+        opentruffle keeps a privacy promise: no telemetry, no new outbound connections that are on by default, and everything that reaches the internet is off in air-gap mode. `docs/privacy.md` lists the connections that exist today. Proposals need to fit inside it.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The situation and what gets in the way today. A concrete example helps more than a general wish.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+      description: The behaviour you have in mind, from the owner's point of view.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What have you tried or considered?
+      description: An existing app, a self-authored tool, a schedule, an MCP server, or another design.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Conversation
+        - Home feed
+        - Memory
+        - Map
+        - Dream
+        - Apps, connectors and permissions
+        - Browser and self-authored tools
+        - Voice and meetings
+        - PWA
+        - ot CLI
+        - APIs (/api, /v1, /mcp)
+        - Installer, updates and operations
+        - Other
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      options:
+        - label: I would like to work on this myself.

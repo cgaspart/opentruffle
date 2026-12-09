@@ -1,10 +1,9 @@
 import { Link } from '@tanstack/react-router';
-import { useState } from 'react';
 import { Button } from '../../../components/ui/Button';
-import { Panel, SectionHeader } from '../ui';
+import { COPY_LABEL, Panel, SectionHeader, useCopy } from '../ui';
 
 /**
- * Settings → Coding agents (§1.6 D9/D10, `truffile load`): how to give Claude Code or Codex the
+ * Settings → Coding agents (§1.6 D9/D10): how to give Claude Code or Codex the
  * opentruffle skills (`ot load all`), connect them to this box's MCP server, and build and
  * redeploy apps (`ot apps deploy --update`). Everything here is text to copy; the commands run
  * on the computer where the agent runs.
@@ -44,28 +43,17 @@ export function agentSetup(origin: string): AgentSetup {
 }
 
 function CodeBlock({ code, label, testId }: { code: string; label: string; testId?: string }) {
-  const [copied, setCopied] = useState(false);
+  const [state, copy] = useCopy();
   return (
     <div className="relative" data-testid={testId}>
       <pre className="overflow-x-auto rounded-[16px] bg-accent-soft px-3.5 py-3 pr-20 font-mono text-[12.5px] leading-relaxed whitespace-pre text-ink">
         <code>{code}</code>
       </pre>
-      <Button
-        size="sm"
-        className="absolute top-2 right-2"
-        aria-label={`Copy ${label}`}
-        onClick={() =>
-          void navigator.clipboard
-            ?.writeText(code)
-            .then(() => {
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1500);
-            })
-            .catch(() => setCopied(false))
-        }
-      >
-        {copied ? 'Copied' : 'Copy'}
-      </Button>
+      <div className="absolute top-2 right-2">
+        <Button size="sm" aria-label={`Copy ${label}`} onClick={() => copy(code)}>
+          {COPY_LABEL[state]}
+        </Button>
+      </div>
     </div>
   );
 }

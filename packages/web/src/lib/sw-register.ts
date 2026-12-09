@@ -29,8 +29,11 @@ export function registerServiceWorker(navigate: (href: string) => void): void {
   });
 
   const promptUpdate = (waiting: ServiceWorker) => {
+    // Stays until answered: the waiting worker is announced once, so a timed toast that was
+    // missed would leave the app on the old version until every tab closed.
     toast.info('A new version is ready', {
       body: 'Reload to update the app.',
+      ttl: Number.POSITIVE_INFINITY,
       action: { label: 'Reload', run: () => waiting.postMessage({ type: 'SKIP_WAITING' }) },
     });
   };

@@ -1,5 +1,5 @@
 import { createHash, type Hash, randomBytes } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readdirSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { newId as defaultNewId } from '@opentruffle/kernel';
 import {
@@ -177,6 +177,16 @@ const isAudioError = (err: unknown): err is AudioDecodeError | UnsupportedAudioE
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/** Is a process with this pid running? (Signal 0 only checks; EPERM means it exists but is not ours.) */
+function processRuns(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 const isNotFoundError = (err: unknown): boolean => {
   if (!err || typeof err !== 'object') return false;
   if ((err as { code?: unknown }).code === 'not_found') return true;
@@ -215,11 +225,32 @@ export function humanDuration(ms: number): string {
 export const formatTranscript = (segs: TranscriptSegment[]): string =>
   segs.map((s) => `[${clockTime(s.start_ms)}]${s.speaker ? ` ${s.speaker}:` : ''} ${s.text}`).join('\n');
 
+/** Longest meeting title quoted to the model. */
+const PROMPT_TITLE_MAX = 120;
+
+/**
+ * A meeting title as it is quoted inside the notes instruction. The title is often not the owner's
+ * words: a meeting started from a calendar card carries the invite's title, which whoever sent the
+ * invite wrote, and the instruction is a `user` message. So it is kept to one short line with
+ * nothing that could close the quotation or open markup (double quotes of every script, backticks,
+ * angle brackets, control and format characters): it stays a name inside the sentence.
+ */
+export function promptTitle(title: string | null): string | null {
+  const t = (title ?? '')
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/["`<>\u00ab\u00bb\u201c-\u201f\u2039\u203a\u300c-\u300f\u301d-\u301f\uff02\uff1c\uff1e]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!t) return null;
+  return t.length > PROMPT_TITLE_MAX ? `${t.slice(0, PROMPT_TITLE_MAX - 1).trimEnd()}…` : t;
+}
+
 /** The instruction that starts the notes run once the meeting ends (the transcript is in the thread above). */
 export function summaryPrompt(m: { title: string | null; mode: MeetingMode }, durationMs: number): string {
   const where = m.mode === 'online' ? 'online meeting' : 'in-person meeting';
+  const title = promptTitle(m.title);
   return [
-    `The ${where}${m.title ? ` "${m.title}"` : ''} has ended (${humanDuration(durationMs)}). Its transcript is above.`,
+    `The ${where}${title ? ` "${title}"` : ''} has ended (${humanDuration(durationMs)}). Its transcript is above.`,
     'Write the meeting notes in markdown, using only what was said:',
     '- **Summary**: two or three sentences.',
     '- **Key points**',
@@ -262,6 +293,8 @@ export class MeetingManager {
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly summaryLocks = new Map<string, Promise<unknown>>();
   private readonly idleTimers = new Map<string, () => void>();
+  /** Recording files this manager is writing; any other `rec-*.ogg.tmp` was left behind by a crash. */
+  private readonly liveSpills = new Set<string>();
   private readonly o: Required<Omit<MeetingOptions, 'vad'>> & { vad: Partial<SherpaVadParams> };
   private readonly newId: () => string;
   private closed = false;
@@ -378,8 +411,8 @@ export class MeetingManager {
       throw new MeetingStateError(`too many open meetings (limit ${this.o.maxOpenMeetings})`, 'too_many_meetings');
     }
     const now = this.d.clock.now();
-    const title = input.title?.trim() || null;
-    const threadTitle = (title ?? `Meeting ${this.formatStart(now)}`).slice(0, 200);
+    const title = input.title?.trim().slice(0, 200).trim() || null;
+    const threadTitle = title ?? `Meeting ${this.formatStart(now)}`;
     const thread = this.d.agent.createThread({ kind: 'meeting', title: threadTitle });
     const id = this.newId();
     this.d.db
@@ -730,11 +763,12 @@ export class MeetingManager {
   }
 
   /**
-   * Startup recovery: end meetings that have been silent longer than `idleEndMs`, re-arm idle
-   * timers for the others, and re-enqueue the summary job for ended meetings still waiting for
-   * notes (the job's dedupe key keeps this idempotent).
+   * Startup recovery: remove partial recordings a crash left on disk, end meetings that have been
+   * silent longer than `idleEndMs`, re-arm idle timers for the others, and re-enqueue the summary
+   * job for ended meetings still waiting for notes (the job's dedupe key keeps this idempotent).
    */
   async sweep(): Promise<string[]> {
+    this.removeStaleSpills();
     const open = this.d.db
       .prepare<MeetingRow>('SELECT * FROM meetings WHERE ended_at IS NULL ORDER BY started_at')
       .all();
@@ -1135,7 +1169,37 @@ export class MeetingManager {
     mkdirSync(dir, { recursive: true });
     const path = join(dir, `rec-${meetingId}-${process.pid}-${randomBytes(8).toString('hex')}.ogg.tmp`);
     const fd = openSync(path, 'wx');
+    this.liveSpills.add(path);
     return { path, fd, hash: createHash('sha256'), bytes: 0 };
+  }
+
+  /**
+   * A process that dies mid-meeting leaves its partial recording (meeting audio) in `.tmp`; the
+   * resumed meeting records into a new file, so nothing ever removes the old one. Drop the
+   * recording files whose writer is gone: a process that no longer runs, or this very pid (a
+   * restarted container gets the same one) when this manager is not writing the file.
+   */
+  private removeStaleSpills(): void {
+    if (!this.d.blobsDir) return;
+    const dir = join(this.d.blobsDir, '.tmp');
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return; // no recording was ever started
+    }
+    for (const name of names) {
+      const pid = Number(/^rec-.+-(\d+)-[0-9a-f]+\.ogg\.tmp$/.exec(name)?.[1]);
+      if (!Number.isInteger(pid)) continue;
+      const path = join(dir, name);
+      if (pid === process.pid ? this.liveSpills.has(path) : processRuns(pid)) continue;
+      try {
+        unlinkSync(path);
+        this.d.log.info('removed a partial meeting recording left by an earlier run', { file: name });
+      } catch {
+        // already gone
+      }
+    }
   }
 
   private writeSpill(spill: RecordingSpill, buf: Buffer): void {
@@ -1157,6 +1221,7 @@ export class MeetingManager {
       }
       spill.fd = null;
     }
+    this.liveSpills.delete(spill.path);
     try {
       unlinkSync(spill.path);
     } catch {
@@ -1200,6 +1265,7 @@ export class MeetingManager {
       this.cleanupSpill(spill);
       throw err;
     }
+    this.liveSpills.delete(spill.path);
     this.d.db
       .prepare(
         'INSERT OR IGNORE INTO attachments(id, mime, bytes, filename, caption, thumb_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',

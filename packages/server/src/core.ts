@@ -658,7 +658,10 @@ export function createCore(o: CoreOptions): Core {
       restoreState = 'staging';
       let staged: Awaited<ReturnType<typeof stageRestore>>;
       try {
-        staged = await stageRestore({ dataDir, log: log.child({ mod: 'restore' }), now: () => clock.now() }, req);
+        staged = await stageRestore(
+          { dataDir, log: log.child({ mod: 'restore' }), now: () => clock.now(), live: db },
+          req,
+        );
       } catch (err) {
         restoreState = 'idle';
         throw err;
@@ -696,7 +699,7 @@ export function createCore(o: CoreOptions): Core {
       jobs.start();
       requireProactive().start();
       // A core process that died mid long-context job left core on the long launch: restore it
-      // under the shared engine lock BEFORE Dream starts and BEFORE queued agent/long jobs recover (N-CR-4).
+      // under the shared engine lock BEFORE Dream starts and BEFORE queued agent/long jobs recover.
       void requireDream()
         .orchestrator.exclusive('restoring the core context', () => longEngine.recover())
         .catch((err: unknown) => log.warn('could not restore the core engine context', { err }))
@@ -729,7 +732,7 @@ export function createCore(o: CoreOptions): Core {
       updates.abortDownload();
       system.unwatchRemote();
       // Stop schedulers/timers first, then drain jobs BEFORE stopping agent so leased jobs
-      // cannot run against stopped subsystems (MD-32).
+      // cannot run against stopped subsystems.
       await step('proactive', () => proactive?.stop());
       await step('dream', () => dream?.stop());
       await step('jobs', () => jobs.stop());

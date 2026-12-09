@@ -164,12 +164,12 @@ jobs:
             { echo "::error::ot load skills cannot find docs/agent-skills in the release"; exit 1; }
           echo "STAGE=$stage" >>"$GITHUB_ENV"
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: true
           cache-dependency-glob: scripts/build-evals-pack.py
       - name: Cache the eval sources (pinned revisions)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/ot-evals-cache
           key: ot-evals-${{ hashFiles('evals/manifest.json', 'scripts/build-evals-pack.py') }}

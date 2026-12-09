@@ -1,7 +1,16 @@
 import type { ConnectionCtx, Tool } from '@opentruffle/shared';
-import type { Api } from 'grammy';
+import { type Api, GrammyError } from 'grammy';
 import { z } from 'zod';
-import { createTelegramApi, type TelegramRuntimeOptions, telegramToken, tgCall, tgSignal } from './client.js';
+import {
+  createTelegramApi,
+  describeTelegramError,
+  TelegramAuthError,
+  TelegramConflictError,
+  type TelegramRuntimeOptions,
+  telegramToken,
+  tgCall,
+  tgSignal,
+} from './client.js';
 import { chatInfo, chatLabel, messageLink, splitMessage, type TgMessage, toStoredMessage } from './format.js';
 import { type StoreData, type StoredChat, type StoredMessage, TelegramStore, upsertMessage } from './store.js';
 import { defineTelegramTool, TelegramToolError } from './tool-kit.js';
@@ -69,6 +78,13 @@ function line(m: StoredMessage): string {
   const reply = m.reply_to ? ` ↩${m.reply_to}` : '';
   return `[${iso(m.date)}] ${who}${reply}: ${m.text} (id=${m.id}${m.edited ? ', edited' : ''})`;
 }
+
+/**
+ * Did a send end without an answer from Telegram (a dropped connection, a timeout, a 5xx), so that
+ * the message may have been delivered all the same? A 4xx is a definite refusal.
+ */
+const isUncertainSend = (err: unknown): boolean =>
+  !(err instanceof TelegramConflictError) && !(err instanceof GrammyError && err.error_code < 500);
 
 /** Foreground tools for one Telegram bot connection. */
 export function telegramTools(conn: ConnectionCtx, o: TelegramRuntimeOptions = {}): Tool[] {
@@ -244,28 +260,58 @@ export function telegramTools(conn: ConnectionCtx, o: TelegramRuntimeOptions = {
         const a = await api();
         const recipient = known ? chatLabel(known) : String(chatId);
         ctx.progress(`Sending Telegram message to ${recipient}`);
+        const parts = splitMessage(args.text);
         const sent: TgMessage[] = [];
-        for (const [i, chunk] of splitMessage(args.text).entries()) {
-          const msg = (await tgCall(
-            () =>
-              a.sendMessage(
-                chatId,
-                chunk,
-                {
-                  ...(i === 0 && args.reply_to_message_id
-                    ? { reply_parameters: { message_id: args.reply_to_message_id, allow_sending_without_reply: true } }
-                    : {}),
-                  ...(args.silent ? { disable_notification: true } : {}),
-                },
-                tgSignal(ctx.signal),
-              ),
-            { signal: ctx.signal, ...(o.sleep ? { sleep: o.sleep } : {}) },
-          )) as unknown as TgMessage;
-          sent.push(msg);
+        const remember = () =>
+          store.update((data) => {
+            for (const m of sent) upsertMessage(data, chatInfo(m.chat), toStoredMessage(m, { outgoing: true }));
+          });
+        try {
+          for (const [i, chunk] of parts.entries()) {
+            const msg = (await tgCall(
+              () =>
+                a.sendMessage(
+                  chatId,
+                  chunk,
+                  {
+                    ...(i === 0 && args.reply_to_message_id
+                      ? {
+                          reply_parameters: { message_id: args.reply_to_message_id, allow_sending_without_reply: true },
+                        }
+                      : {}),
+                    ...(args.silent ? { disable_notification: true } : {}),
+                  },
+                  tgSignal(ctx.signal),
+                ),
+              { signal: ctx.signal, ...(o.sleep ? { sleep: o.sleep } : {}) },
+            )) as unknown as TgMessage;
+            sent.push(msg);
+          }
+        } catch (err) {
+          // Say what did go out: a bare error would have the whole text sent again from the start.
+          if (sent.length) await remember().catch(() => undefined);
+          if (err instanceof TelegramAuthError) throw err;
+          const done = sent.length ? ` ${sent.length} of ${parts.length} parts were sent before that.` : '';
+          const data = { chat_id: sent[0]?.chat.id ?? chatId, message_ids: sent.map((m) => m.message_id) };
+          if (ctx.signal.aborted) {
+            if (!sent.length) throw err;
+            return { content: `send_message was cancelled.${done}`, isError: true, data };
+          }
+          if (isUncertainSend(err)) {
+            return {
+              content: `Telegram did not confirm the message to ${recipient} (${describeTelegramError(err)}); it may or may not have been delivered.${done} The bot cannot read the chat to check, so ask the user before sending it again.`,
+              isError: true,
+              data: { ...data, uncertain: true },
+            };
+          }
+          if (!sent.length) throw err;
+          return {
+            content: `Only ${sent.length} of ${parts.length} parts were sent to ${recipient}: ${describeTelegramError(err)}`,
+            isError: true,
+            data,
+          };
         }
-        await store.update((data) => {
-          for (const m of sent) upsertMessage(data, chatInfo(m.chat), toStoredMessage(m, { outgoing: true }));
-        });
+        await remember();
         const chat = sent[0] ? chatInfo(sent[0].chat) : undefined;
         return {
           content: `Sent ${sent.length > 1 ? `${sent.length} messages` : 'message'} to ${chat ? chatLabel(chat) : chatId} (id ${sent.map((m) => m.message_id).join(', ')}).`,

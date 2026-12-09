@@ -37,7 +37,7 @@ const userCtx = { runId: 'r1', threadId: THREAD_IDS.main, trigger: 'user' as con
 const scheduleCtx = { runId: 'schedule:s1:r1:gate', threadId: THREAD_IDS.system, trigger: 'schedule' as const };
 
 describe('self-authored tools by name', () => {
-  it('runs a user tool through tool_run on direct user turns, and gates unattended schedule/proactive triggers (CR-2, N-MD-12)', async () => {
+  it('runs a user tool through tool_run on direct user turns, and gates unattended schedule/proactive triggers', async () => {
     h = await harness();
     const runs: { args: unknown; ctx: ToolCtx }[] = [];
     h.agent.registerProvider(sandboxProvider(runs));

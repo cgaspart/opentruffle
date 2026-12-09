@@ -5,8 +5,8 @@ description: Call an opentruffle box directly - the OpenAI-compatible API (/v1/c
 
 # Calling the opentruffle box directly
 
-Every endpoint takes an API key as `Authorization: Bearer <key>`. Keys come from Settings → API
-keys or `ot keys create <label> --scope …`. The scopes are:
+Every endpoint takes an API key as `Authorization: Bearer <key>`. Keys come from Settings →
+Account → API keys or `ot keys create <label> --scope …`. The scopes are:
 
 | Scope | Grants |
 |-------|--------|
@@ -52,7 +52,8 @@ set the sampling.
 
 ## MCP server (`/mcp`)
 
-Streamable HTTP, stateless, MCP protocol `2025-06-18` (also supports `2026-07-28`), scope `mcp`.
+Streamable HTTP, stateless, MCP protocol `2025-11-25` (also accepts `2025-06-18` and
+`2025-03-26`), scope `mcp`.
 Its tools are `convo_send`, `convo_history`, `memory_search`, `memory_write`, `home_cards` and
 `schedule_create`. Call `tools/list` for their exact input schemas.
 

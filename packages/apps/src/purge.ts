@@ -38,13 +38,19 @@ export interface PurgeResult {
   retiredMemories: string[];
   /** Orphaned attachment IDs pruned because they were only referenced by deleted nodes. */
   deletedAttachments: string[];
+  /**
+   * Entities whose summary was dropped: it was written from memories this purge retracted. Their
+   * search chunk went with it; memory writes the name-only chunk again on `memory.changed`.
+   */
+  clearedSummaries: string[];
   mapItems: number;
   cards: number;
 }
 
 const IN_CHUNK = 400;
 const MAX_MANIFEST_BYTES = 256 * 1024;
-const RETRACTED_REASONS = new Set(['corrected', 'deleted', 'incorrect']);
+/** Same list as `RETRACTED_REASONS` in packages/memory/src/repo.ts (apps does not depend on memory). */
+const RETRACTED_REASONS = new Set(['corrected', 'deleted', 'incorrect', 'source deleted']);
 
 function chunked<T>(xs: readonly T[], f: (part: T[], marks: string) => void) {
   for (let i = 0; i < xs.length; i += IN_CHUNK) {
@@ -119,7 +125,8 @@ export function planPurge(db: SqlDb, scope: PurgeScope): PurgePlan | null {
  * vectors (`chunks`, `chunks_fts` via trigger, `chunks_vec`), Bulletin nodes, orphaned attachments
  * & moodboard references, entity links, context-map items & owners (bumping `map_state.epoch`),
  * card rows; retract memories (including already-superseded non-retracted versions) whose every
- * cited node is gone and drop their chunks, entity links, and map items (N-HI-8).
+ * cited node is gone and drop their chunks, entity links, and map items, and the summary (store,
+ * search chunk, map item) of every entity those memories were about.
  */
 export function executePurge(db: SqlDb, plan: PurgePlan, now: number): PurgeResult {
   const { itemIds } = plan;
@@ -242,6 +249,34 @@ export function executePurge(db: SqlDb, plan: PurgePlan, now: number): PurgeResu
     }
   }
 
+  // An entity's summary is written from the memories linked to it, so it may restate one that was
+  // just retracted (same rule as `dropSummaries` in packages/memory/src/repo.ts for "forget"):
+  // drop it, with the search chunk that carries it. The weekly review writes it again from the
+  // memories that are left. Read the links before they are deleted below.
+  const clearedSummaries: string[] = [];
+  if (retiredMemories.length) {
+    const about = new Set<string>();
+    const fromRow = hasColumn(db, 'memories', 'entity_ids');
+    chunked(retiredMemories, (part, marks) => {
+      for (const r of db
+        .prepare<{ entity_id: string }>(
+          `SELECT DISTINCT entity_id FROM entity_links WHERE target_type = 'memory' AND target_id IN (${marks})`,
+        )
+        .all(...part))
+        about.add(r.entity_id);
+      if (!fromRow) return;
+      for (const r of db
+        .prepare<{ entity_ids: string | null }>(`SELECT entity_ids FROM memories WHERE id IN (${marks})`)
+        .all(...part))
+        for (const x of parseIds(r.entity_ids)) if (typeof x === 'string') about.add(x);
+    });
+    const clearSummary = db.prepare(
+      'UPDATE entities SET summary = NULL, updated_at = ? WHERE id = ? AND summary IS NOT NULL',
+    );
+    for (const eid of about) if (clearSummary.run(now, eid).changes > 0) clearedSummaries.push(eid);
+    dropChunks('entity', clearedSummaries);
+  }
+
   // Drop search chunks, vectors, and entity links of retracted memories too.
   if (retiredMemories.length) {
     dropChunks('memory', retiredMemories);
@@ -282,6 +317,15 @@ export function executePurge(db: SqlDb, plan: PurgePlan, now: number): PurgeResu
     for (const attId of part) mapIds.add(`attachment:${attId}`);
   });
   for (const mbId of deletedMoodboards) mapIds.add(`mb:${mbId}`);
+  // An entity's map item previews its summary: off the map until the next rebuild writes it again.
+  chunked(clearedSummaries, (part, marks) => {
+    for (const r of db
+      .prepare<{ id: string }>(
+        `SELECT id FROM map_items WHERE item_type IN ('person', 'project', 'entity') AND item_id IN (${marks})`,
+      )
+      .all(...part))
+      mapIds.add(r.id);
+  });
 
   if (hasTable(db, 'map_item_owners')) {
     const owned = (ownerType: string, owners: string[]) =>
@@ -307,7 +351,7 @@ export function executePurge(db: SqlDb, plan: PurgePlan, now: number): PurgeResu
       db.prepare(`DELETE FROM map_item_owners WHERE item_id IN (${marks})`).run(...part);
   });
 
-  // Bump map_state.epoch atomically when map_items changed so cached Map ETags invalidate (N-HI-8).
+  // Bump map_state.epoch atomically when map_items changed so cached Map ETags invalidate.
   if (mapItems > 0 && hasTable(db, 'map_state')) {
     db.prepare('UPDATE map_state SET epoch = epoch + 1').run();
   }
@@ -321,7 +365,7 @@ export function executePurge(db: SqlDb, plan: PurgePlan, now: number): PurgeResu
   );
 
   const items = db.prepare(`DELETE FROM context_items WHERE ${plan.where}`).run(...plan.args).changes;
-  return { items, nodes, retiredMemories, deletedAttachments, mapItems, cards };
+  return { items, nodes, retiredMemories, deletedAttachments, clearedSummaries, mapItems, cards };
 }
 
 export const BUNDLE_ID_RE = /^[a-z0-9]+(\.[a-z0-9-]+)+$/;

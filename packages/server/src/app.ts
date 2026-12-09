@@ -43,7 +43,7 @@ export interface ServerApp {
   close(): Promise<void>;
 }
 
-/** Route-aware maximum request body size in bytes (HI-26). */
+/** Route-aware maximum request body size in bytes. */
 function maxBodyBytesFor(method: string, path: string): number {
   if (method === 'POST' && path === `${API_PREFIX}/attachments`) return 260 * 1024 * 1024;
   if (method === 'POST' && path === `${API_PREFIX}/speech/transcribe`) return 100 * 1024 * 1024;
@@ -172,7 +172,15 @@ export function createApp(core: Core, o: AppOptions = {}): ServerApp {
   );
   api.route(
     '/',
-    sseRoutes({ bus: core.bus, ...(o.sseHeartbeatMs !== undefined ? { heartbeatMs: o.sseHeartbeatMs } : {}) }),
+    sseRoutes({
+      bus: core.bus,
+      ...(o.sseHeartbeatMs !== undefined ? { heartbeatMs: o.sseHeartbeatMs } : {}),
+      // Signing out, removing a device, changing the passphrase or revoking a key ends its streams.
+      stillValid: (p) =>
+        p.kind === 'session'
+          ? core.auth.sessions.isLive(p.sessionId)
+          : p.kind === 'api_key' && core.auth.apiKeys.isActive(p.keyId),
+    }),
   );
   api.route('/', shortcutsRoutes({ agent: core.agent, cards: () => core.proactive.cards }));
 

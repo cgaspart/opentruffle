@@ -195,7 +195,7 @@ export function isWriteCall(call: ResolvedToolCall): boolean {
 /** Built-in tools allowed to write without approval in background Bulletin/proactive runs (cards & notifications). */
 const PROACTIVE_ALLOWED_BUILTIN_WRITES = new Set(['home_card_upsert', 'home_card_remove', 'notify_user']);
 
-/** Built-in tools that are always gated under unattended background triggers (CR-2, N-HI-14). */
+/** Built-in tools that are always gated under unattended background triggers. */
 const PROACTIVE_GATED_BUILTINS = new Set([
   'schedule_create',
   'schedule_update',
@@ -221,13 +221,13 @@ const PROACTIVE_GATED_BUILTINS = new Set([
  * isWrite   = !readOnlyHint || destructiveHint || tool ∈ ALWAYS_WRITE
  * !isWrite                                             → allow
  * effective == read_only                               → deny
- * trigger ∈ {proactive, schedule} && !allow_proactive_writes → approve
+ * trigger ∈ {proactive, schedule, worker, dream} && !allow_proactive_writes → approve
  * effective == read_write                              → allow (payment → approve unless under auto-pay)
  * effective == auto_review                             → reviewer (allow | escalate → approve)
  * ```
  * Plus: `app_install`, `app_uninstall`, `tool_create` always need approval, `ask_frontier`
  * does when the frontier policy is per-use, `long_context_job` requires approval outside direct
- * user turns, and unattended background triggers (`proactive`, `schedule`) gate built-in write
+ * user turns, and unattended background triggers (`proactive`, `schedule`, `worker`, `dream`) gate built-in write
  * tools (anything with `readOnlyHint === false` or in `PROACTIVE_GATED_BUILTINS`, except the
  * explicit Bulletin card/notification tools). Annotations are the call's own when the tool
  * classifies calls (`Tool.classify`), else the tool's static ones.
@@ -245,7 +245,10 @@ export function evaluateGate(resolved: ResolvedToolCall, trigger: ToolCtx['trigg
   if (!call.appId && name === 'long_context_job' && trigger === 'card') {
     return { kind: 'approve', reason: 'long_context_job requires approval outside a direct user turn' };
   }
-  const isBackgroundTrigger = trigger === 'proactive' || trigger === 'schedule';
+  // Runs nobody is watching. `worker` runs are unattended too (meeting notes are written from a
+  // transcript of whatever was said in the room), and so is `dream`.
+  const isBackgroundTrigger =
+    trigger === 'proactive' || trigger === 'schedule' || trigger === 'worker' || trigger === 'dream';
   const isBackgroundBuiltinWrite =
     !call.appId &&
     isBackgroundTrigger &&

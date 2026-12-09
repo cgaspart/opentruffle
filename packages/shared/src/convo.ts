@@ -24,11 +24,11 @@ export const Thread = z.object({
   slot_hint: SlotId.nullable(),
   /** Derived: whether a run is currently active on this thread. */
   running: z.boolean().optional(),
-  /** Derived: `unread_count > 0` (Truffle thread JSON parity). Absent from older cores. */
+  /** Derived: `unread_count > 0`. Absent from older cores. */
   has_unread: z.boolean().optional(),
   /**
-   * The conversation backend, as Truffle's thread JSON names it: always `NODE` (the node store);
-   * what the thread is for is `kind`. Absent from older cores.
+   * The conversation backend: always `NODE` (the node store); what the thread is for is `kind`.
+   * Absent from older cores.
    */
   thread_kind: z.literal('NODE').optional(),
   created_at: Timestamp,

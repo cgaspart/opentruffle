@@ -48,9 +48,14 @@ export const SECRET_FIELD_ROLES: ReadonlySet<string> = new Set(['textbox']);
 const NON_SECRET_FIELD_NAME =
   /\b(search|query|find|filter|comment|message|chat|post|reply|bio|status|tweet|note|feedback|review|description|subject|caption)\b/i;
 
-/** Accessible names of elements that buy, book or pay (§4.3 payments → approval). */
+/**
+ * Accessible names of elements that buy, book, pay, trade or move money (§4.3 payments →
+ * approval). It covers the final buttons the bundled site skills name ("Request", "Complete
+ * booking", "Submit", "Sell", "Transfer"). It is a name heuristic, not a guarantee: a control with
+ * no accessible name, or one named otherwise, is an ordinary destructive write.
+ */
 export const PAYMENT_NAME =
-  /\b(buy|order|pay|payment|checkout|check out|purchase|place|confirm|book|reserve|subscribe|donate|tip)\b/i;
+  /\b(buy|sell|trade|order|pay|payment|checkout|check out|purchase|place|confirm|book|booking|reserve|request|submit|subscribe|donate|tip|transfer|withdraw|deposit)\b/i;
 
 /** Click targets that navigate or change a control, never submit (unless named like a payment). */
 const NAVIGATION_ROLES: ReadonlySet<string> = new Set([
@@ -85,7 +90,7 @@ export type BrowserAnnotations = Tool['annotations'];
 /**
  * Per-call annotations of a browser tool call. `ref` is what the latest snapshot said about the
  * element the call targets (unknown → treated as a button). Payment names take precedence over
- * navigation roles so `<a role="link">Buy now</a>` always triggers payment approval (HI-9).
+ * navigation roles so `<a role="link">Buy now</a>` always triggers payment approval.
  */
 export function classifyBrowserCall(name: string, args: unknown, ref?: RefInfo): BrowserAnnotations {
   const a = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
@@ -269,7 +274,7 @@ function createBrowserToolsWithState(host: BrowserToolsHost): {
   };
 
   /**
-   * Pre-action grant check for signed-in profiles (N-HI-7): verifies the current page URL BEFORE
+   * Pre-action grant check for signed-in profiles: verifies the current page URL BEFORE
    * running click/type/select/screenshot so a revoked grant or JS redirect cannot be driven.
    * For anonymous (unsigned-in) profiles, `host.access(profile, '')` returns null with zero overhead.
    */
@@ -440,7 +445,7 @@ function createBrowserToolsWithState(host: BrowserToolsHost): {
             used.push(creds.values[k]!);
             return creds.values[k]!;
           });
-          // Remember secrets BEFORE invoking the driver so even a timeout/error leaves them redacted (HI-13).
+          // Remember secrets BEFORE invoking the driver so even a timeout/error leaves them redacted.
           for (const v of used) rememberSecret(profile, v);
         }
         const page = await host.driver.type(profile, a.ref, text, {

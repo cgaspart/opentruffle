@@ -31,7 +31,7 @@ export function createRpcBudget(): RpcBudget {
   return { tools: 0, notifications: 0, context: 0 };
 }
 
-/** Server-verified approval issued by `agent.callTool` during this invocation (MD-11). */
+/** Server-verified approval issued by `agent.callTool` during this invocation. */
 export interface IssuedApproval {
   id: string;
   tool: string;
@@ -44,7 +44,7 @@ export interface ToolScope {
   depth: number;
   /** Epoch ms when the invocation is killed; a nested run gets no more than what is left. */
   deadline: number;
-  /** Shared mutable RPC budget across the whole recursive call tree (CR-4). */
+  /** Shared mutable RPC budget across the whole recursive call tree. */
   counts?: RpcBudget;
 }
 
@@ -72,7 +72,7 @@ export const RPC_LIMITS = {
 
 /**
  * Explicit allowlist of safe read-only built-in tools that a sandboxed tool may invoke via
- * `ot.call_tool` (CR-4). Every other built-in (persistence, schedules, reminders, memory writes,
+ * `ot.call_tool`. Every other built-in (persistence, schedules, reminders, memory writes,
  * profile/insights, home cards, history/attachments/meetings, apps install/uninstall, frontier,
  * browser, notify_user, long_context_job, tool_create) is denied.
  * Installed app tools (`name.includes('.')`) remain allowed and pass `PermissionGate`.
@@ -104,7 +104,7 @@ export interface RpcDeps {
   sink: ContextSink;
   kv: KvStore;
   log: Logger;
-  /** Optional map populated with every real approval returned by `agent.callTool` (MD-11). */
+  /** Optional map populated with every real approval returned by `agent.callTool`. */
   issuedApprovals?: Map<string, IssuedApproval>;
   /** Optional overrides for per-run RPC limits (used in tests). */
   limits?: Partial<Record<keyof typeof RPC_LIMITS, number>>;

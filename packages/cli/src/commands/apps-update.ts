@@ -4,7 +4,7 @@ import { ApiCallError, CliError, ConnectError, EXIT, UsageError } from '../exit.
 import type { ApiClient } from '../http/client.js';
 
 /**
- * `ot apps deploy --update` and `--replace` (§1.6 D9, `truffile deploy --update/--replace`).
+ * `ot apps deploy --update` and `--replace` (§1.6 D9).
  *
  * --update redeploys an installed app in place through `POST /api/apps/update` (shared route
  * table, owner apps): new code and manifest, same connections,

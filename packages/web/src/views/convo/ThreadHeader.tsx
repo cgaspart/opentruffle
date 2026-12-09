@@ -7,11 +7,12 @@ import { useNode, useRenameThread, useThreads } from '../../lib/convo';
 import { threadTitle, unreadTotal } from '../../lib/convo-cache';
 import { useUiStore } from '../../lib/stores';
 import { errorMessage, toast } from '../../lib/toast';
+import { quoteText } from './format';
 import { minimizeTarget } from './user-action';
 
 /**
- * Title (tap to rename), side-chat drawer, search and, top-right, minimize (§5.3 ThreadHeader;
- * the Truffle demo's collapse icon): it folds the conversation back to Home, or into its card.
+ * Title (tap to rename), side-chat drawer, search and, top-right, minimize (§5.3 ThreadHeader):
+ * the collapse icon folds the conversation back to Home, or into its card.
  */
 export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined; threadId: number }) {
   const navigate = useNavigate();
@@ -44,21 +45,25 @@ export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined;
   return (
     <header className="header-scrim pointer-events-none fixed inset-x-0 top-0 z-20" data-testid="thread-header">
       <div className="safe-top px-3 pb-6">
-        <div className="pointer-events-auto mx-auto flex max-w-[820px] items-center gap-2">
-          <div className="relative">
-            <IconButton label="Conversations" tone="glass" onClick={() => setDrawer(true)}>
-              <ListBullets size={19} />
-            </IconButton>
-            {unreadElsewhere > 0 ? (
-              <span className="absolute -top-0.5 -right-0.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent px-1 text-[10.5px] font-semibold text-accent-ink">
-                <span aria-hidden="true" data-testid="unread-elsewhere">
-                  {unreadElsewhere > 99 ? '99+' : unreadElsewhere}
+        {/* The side groups share the leftover width equally, so the title sits on the screen's
+            centre line (one button on the left, two on the right) until it needs the room. */}
+        <div className="pointer-events-auto mx-auto flex max-w-[820px] items-start gap-2">
+          <div className="flex flex-1 basis-0">
+            <div className="relative">
+              <IconButton label="Conversations" tone="glass" onClick={() => setDrawer(true)}>
+                <ListBullets size={19} />
+              </IconButton>
+              {unreadElsewhere > 0 ? (
+                <span className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent px-1 text-[10.5px] font-semibold text-accent-ink">
+                  <span aria-hidden="true" data-testid="unread-elsewhere">
+                    {unreadElsewhere > 99 ? '99+' : unreadElsewhere}
+                  </span>
+                  <span className="sr-only">{unreadElsewhere} unread in other conversations</span>
                 </span>
-                <span className="sr-only">{unreadElsewhere} unread in other conversations</span>
-              </span>
-            ) : null}
+              ) : null}
+            </div>
           </div>
-          <div className="min-w-0 flex-1 text-center">
+          <div className="min-w-0 text-center">
             {editing ? (
               <form
                 onSubmit={(e) => {
@@ -77,7 +82,7 @@ export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined;
                   onBlur={commit}
                   onKeyDown={(e) => e.key === 'Escape' && setEditing(false)}
                   maxLength={200}
-                  className="glass-strong h-10 w-full max-w-sm rounded-full px-4 text-center font-serif text-[18px] text-ink outline-none"
+                  className="glass-strong h-10 w-96 max-w-full rounded-full px-4 text-center font-serif text-[18px] text-ink outline-none focus:shadow-[0_0_0_4px_var(--accent-soft),var(--shadow-float)]"
                 />
               </form>
             ) : (
@@ -107,13 +112,13 @@ export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined;
                     search: { node: parent.id },
                   })
                 }
-                className="mx-auto mt-1 block max-w-sm truncate text-[12px] text-ink-3 hover:text-ink-2"
+                className="mx-auto -mb-1.5 block max-w-full truncate py-1.5 text-[12px] text-ink-3 hover:text-ink-2 sm:max-w-sm"
               >
-                Branched from “{parent.content.slice(0, 90)}”
+                Branched from “{quoteText(parent).slice(0, 90)}”
               </button>
             ) : null}
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-1 basis-0 items-center justify-end gap-1.5">
             <IconButton label="Search conversations" tone="glass" onClick={() => setSearch(true)}>
               <MagnifyingGlass size={19} />
             </IconButton>

@@ -5,9 +5,9 @@ import type { AppManifestParsed, InstallRequest, InstallStepParsed } from '@open
 import { CliError, EXIT, errorMessage } from '../exit.js';
 
 /**
- * Local app development helpers for `ot apps create|validate|deploy --dry-run` (§1.6 D9, the
- * `truffile apps create/validate/deploy` equivalents). The manifest rules come from the apps
- * runtime itself (`@opentruffle/apps` parseManifest), so what passes here installs there.
+ * Local app development helpers for `ot apps create|validate|deploy --dry-run` (§1.6 D9). The
+ * manifest rules come from the apps runtime itself (`@opentruffle/apps` parseManifest), so what
+ * passes here installs there.
  */
 
 export interface AppCheck {

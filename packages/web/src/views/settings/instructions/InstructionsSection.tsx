@@ -7,7 +7,11 @@ import { errorMessage, toast } from '../../../lib/toast';
 import { sk } from '../data';
 import { Loaded, Panel, SectionHeader } from '../ui';
 
-/** A rough token estimate (≈4 characters per token) against the prompt's 1.5K profile budget. */
+/**
+ * A rough token estimate (≈4 characters per token) against a suggested length of 1.5K tokens.
+ * Nothing cuts longer instructions: the prompt carries them whole (agent context.ts), so the
+ * budget is advice about the room they take, not a limit.
+ */
 export function estimateTokens(text: string): number {
   return Math.ceil(text.trim().length / 4);
 }
@@ -48,6 +52,8 @@ export function InstructionsSection() {
     onError: (e) => toast.error('Instructions not saved', { body: errorMessage(e) }),
   });
   const tokens = estimateTokens(text);
+  // Said as a share of the suggested length: "tokens" means nothing to most people.
+  const used = Math.round((tokens / BUDGET) * 100);
   const dirty = loaded !== null && text !== loaded;
   return (
     <div>
@@ -74,12 +80,13 @@ export function InstructionsSection() {
                 onChange={(e) => setText(e.target.value)}
                 rows={10}
                 placeholder={EXAMPLES.join('\n')}
-                className="min-h-56 resize-y rounded-2xl border border-line bg-glass-strong px-4 py-3 text-[15.5px] leading-relaxed text-ink outline-none placeholder:text-ink-3 focus:border-accent focus:shadow-[0_0_0_4px_var(--accent-soft)]"
+                className="min-h-56 resize-y rounded-2xl border border-line bg-glass-strong px-4 py-3 text-[16px] leading-relaxed text-ink outline-none sm:text-[15.5px] placeholder:text-ink-3 focus:border-accent focus:shadow-[0_0_0_4px_var(--accent-soft)]"
               />
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className={tokens > BUDGET ? 'text-[13px] text-stop' : 'text-[13px] text-ink-3'}>
-                  About {tokens} of {BUDGET} tokens
-                  {tokens > BUDGET ? ' — long instructions are trimmed in the prompt.' : ''}
+                  {tokens > BUDGET
+                    ? 'Longer than suggested. It still reads all of it, but long instructions leave less room for the conversation.'
+                    : `About ${used}% of the suggested length`}
                 </p>
                 <div className="flex gap-2">
                   <Button variant="ghost" size="sm" disabled={!dirty} onClick={() => setText(loaded ?? '')}>

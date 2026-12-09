@@ -10,6 +10,7 @@ export interface Toast {
   /** In-app path opened when the toast is activated. */
   link?: string;
   action?: { label: string; run: () => void };
+  /** Milliseconds on screen; `Infinity` keeps it until dismissed. */
   ttl: number;
 }
 
@@ -17,6 +18,8 @@ interface ToastState {
   toasts: Toast[];
   push(t: Omit<Toast, 'id' | 'ttl' | 'tone'> & { tone?: ToastTone; ttl?: number }): number;
   dismiss(id: number): void;
+  /** Drop every toast (sign-out: they can quote replies and notifications). */
+  clear(): void;
 }
 
 let nextId = 1;
@@ -30,14 +33,15 @@ export const useToastStore = create<ToastState>((set) => ({
     return id;
   },
   dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+  clear: () => set({ toasts: [] }),
 }));
 
 export const toast = {
-  info: (title: string, o: Partial<Pick<Toast, 'body' | 'link' | 'action'>> = {}) =>
+  info: (title: string, o: Partial<Pick<Toast, 'body' | 'link' | 'action' | 'ttl'>> = {}) =>
     useToastStore.getState().push({ title, ...o }),
-  success: (title: string, o: Partial<Pick<Toast, 'body' | 'link' | 'action'>> = {}) =>
+  success: (title: string, o: Partial<Pick<Toast, 'body' | 'link' | 'action' | 'ttl'>> = {}) =>
     useToastStore.getState().push({ title, tone: 'success', ...o }),
-  error: (title: string, o: Partial<Pick<Toast, 'body' | 'link' | 'action'>> = {}) =>
+  error: (title: string, o: Partial<Pick<Toast, 'body' | 'link' | 'action' | 'ttl'>> = {}) =>
     useToastStore.getState().push({ title, tone: 'error', ...o }),
 };
 

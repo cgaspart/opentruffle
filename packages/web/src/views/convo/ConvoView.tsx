@@ -241,6 +241,7 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
         />
       )}
       <BottomBarFrame
+        frost
         above={
           <>
             <MeetingSlot threadId={threadId} />

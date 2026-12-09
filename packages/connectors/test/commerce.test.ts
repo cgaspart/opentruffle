@@ -225,7 +225,7 @@ describe('Mercury', () => {
     expect(offsets).toContain(String(MERCURY_PAGE));
   });
 
-  it('hardens Mercury against path traversal, field leaks, timestamp ties, corrupt cursors, and /transactions 401 (N-HI-17)', async () => {
+  it('hardens Mercury against path traversal, field leaks, timestamp ties, corrupt cursors, and /transactions 401', async () => {
     const tools = mercury.foreground!(conn());
     expect((await run(tools, 'mercury_account', { account_id: '../evil' })).isError).toBe(true);
     expect((await run(tools, 'mercury_transactions', { account_id: 'acc/../../x' })).isError).toBe(true);
@@ -422,7 +422,7 @@ describe('eBay Browse', () => {
     await expect(ebayAppToken(bad)).rejects.toMatchObject({ status: 401 });
   });
 
-  it('builds Browse filters and rejects invalid currency codes (N-MD-11)', () => {
+  it('builds Browse filters and rejects invalid currency codes', () => {
     expect(buildFilter({})).toBeUndefined();
     expect(buildFilter({ min_price: 10, currency: 'eur', buying: 'auction', condition: 'new' })).toBe(
       'price:[10..],priceCurrency:EUR,conditions:{NEW},buyingOptions:{AUCTION}',
@@ -430,7 +430,7 @@ describe('eBay Browse', () => {
     expect(() => buildFilter({ min_price: 10, currency: 'U,S' })).toThrow(/3-letter ISO/);
   });
 
-  it('projects ebay_item data via allowlist, strips user_action, and handles non-finite expires_in (N-MD-11, N-CR-1)', async () => {
+  it('projects ebay_item data via allowlist, strips user_action, and handles non-finite expires_in', async () => {
     const f = fakeFetch(
       on('POST', 'api.ebay.com/identity/v1/oauth2/token', () =>
         json({ access_token: 'tok-nan', expires_in: Number.NaN }),
@@ -452,6 +452,20 @@ describe('eBay Browse', () => {
     expect((r.data as Record<string, unknown>).item_id).toBe('v1|111|0');
     expect((await run(tools, 'ebay_search', { query: 'x', currency: '12$' })).isError).toBe(true);
     expect((await run(tools, 'ebay_item', { item_id: '..' })).isError).toBe(true);
+  });
+
+  it('strips a seller description full of unclosed tags in linear time', async () => {
+    const unclosed = '<b'.repeat(60_000);
+    const f = fakeFetch(
+      on('POST', 'api.ebay.com/identity/v1/oauth2/token', () => json({ access_token: 'tok', expires_in: 7200 })),
+      on('GET', /^api\.ebay\.com\/buy\/browse\/v1\/item\/v1%7C111%7C0$/, () =>
+        json({ ...SEARCH.itemSummaries[0], description: `<p>Mint <b>condition</b></p>${unclosed}` }),
+      ),
+    );
+    const t0 = performance.now();
+    const r = await run(ebay.foreground!(conn({ fetch: f })), 'ebay_item', { item_id: 'v1|111|0' });
+    expect(performance.now() - t0).toBeLessThan(1_000);
+    expect(r.content).toContain('Mint condition');
   });
 
   it('both are registered built-in apps', () => {

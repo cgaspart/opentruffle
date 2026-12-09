@@ -15,6 +15,8 @@ import { CardView } from '../../src/views/home/Card.tsx';
 import type { ActionRunner } from '../../src/views/home/CardActions.tsx';
 import { ApprovalCard } from '../../src/views/home/cards/ApprovalCard.tsx';
 import { EventCard } from '../../src/views/home/cards/EventCard.tsx';
+import { MoodboardCard } from '../../src/views/home/cards/MoodboardCard.tsx';
+import { TilesCard } from '../../src/views/home/cards/TilesCard.tsx';
 import { TrackerCard } from '../../src/views/home/cards/TrackerCard.tsx';
 import {
   alreadySays,
@@ -45,7 +47,7 @@ const NYC = 'America/New_York';
 const MANILA = 'Asia/Manila';
 /** Tuesday 8 December 2026, 9:00 in New York (22:00 in Manila). */
 const NOW = Date.UTC(2026, 11, 8, 14, 0);
-/** Friday 11 December 2026, 19:00–21:00 in New York (the devworld dinner at The Donna). */
+/** Friday 11 December 2026, 19:00–21:00 in New York (the devworld dinner at The Pergola). */
 const DINNER = Date.UTC(2026, 11, 12, 0, 0);
 const DINNER_END = DINNER + 2 * HOUR;
 
@@ -114,7 +116,7 @@ describe('times in the user’s zone, whatever the browser’s zone is', () => {
       id: 'card_dinner',
       kind: 'event',
       title: 'Dinner',
-      data: { title: 'Dinner with Sam at The Donna', starts_at: DINNER, ends_at: DINNER_END },
+      data: { title: 'Dinner with Sam at The Pergola', starts_at: DINNER, ends_at: DINNER_END },
     });
     const html = render(c, EventCard, { timeZone: NYC });
     expect(html).toContain('Friday 7:00 PM – 9:00 PM');
@@ -171,12 +173,12 @@ describe('tracker spans and step times', () => {
 
 describe('a text card whose body repeats its Markdown', () => {
   const markdown =
-    'That was **The Donna**, the Italian place.\n\n**Today**\n- 10:00 AM 1:1 with [Priya](https://example.com)';
+    'That was **The Pergola**, the Italian place.\n\n**Today**\n- 10:00 AM 1:1 with [Priya](https://example.com)';
 
   it('is recognised, with or without the Markdown in the body', () => {
-    expect(bodyRepeatsMarkdown('That was **The Donna**, the Italian place.', markdown)).toBe(true);
-    expect(bodyRepeatsMarkdown('That was The Donna, the Italian place.', markdown)).toBe(true);
-    expect(bodyRepeatsMarkdown('That was The Donna…', markdown)).toBe(true);
+    expect(bodyRepeatsMarkdown('That was **The Pergola**, the Italian place.', markdown)).toBe(true);
+    expect(bodyRepeatsMarkdown('That was The Pergola, the Italian place.', markdown)).toBe(true);
+    expect(bodyRepeatsMarkdown('That was The Pergola…', markdown)).toBe(true);
     expect(bodyRepeatsMarkdown('Three things today.', markdown)).toBe(false);
     expect(bodyRepeatsMarkdown(null, markdown)).toBe(false);
     expect(bodyRepeatsMarkdown('Anything', undefined)).toBe(false);
@@ -195,7 +197,7 @@ describe('a text card whose body repeats its Markdown', () => {
       id: 'card_brief',
       kind: 'text',
       title: 'Morning briefing · Tue, Dec 8',
-      body: 'That was The Donna, the Italian place.',
+      body: 'That was The Pergola, the Italian place.',
       data: { markdown },
     });
     const html = shell(briefing);
@@ -250,6 +252,95 @@ describe('stable card columns', () => {
     const cards = ['x', 'y'].map((i) => card(NOW, { id: i, kind: 'text', title: i, data: { markdown: i } }));
     expect(placeStable(cards, 2, (c) => c.id, estimateHeight).columns.flat()).toHaveLength(2);
   });
+
+  it('fills the top row left to right before stacking (two cards never leave a hole between them)', () => {
+    const ids = (cols: Item[][]) => cols.map((c) => c.map((i) => i.id));
+    // The stagger alone made the third column look shorter than the second.
+    expect(ids(distribute(items('a', 'b'), 3, h))).toEqual([['a'], ['b'], []]);
+    expect(ids(distribute(items('a', 'b'), 4, h))).toEqual([['a'], ['b'], [], []]);
+    expect(ids(distribute(items('a', 'b', 'c', 'd'), 4, h))).toEqual([['a'], ['b'], ['c'], ['d']]);
+    expect(ids(placeStable(items('a', 'b'), 3, id, h).columns)).toEqual([['a'], ['b'], []]);
+    // The top row follows the score order; after it, the shortest column takes the next card.
+    const many = distribute(items('a', 'b', 'c', 'd', 'e'), 3, h);
+    expect(many.map((c) => c[0]!.id)).toEqual(['a', 'b', 'c']);
+    expect(many.flat()).toHaveLength(5);
+    // A card arriving beside placed ones takes the empty column, not the shortest filled one.
+    const two = placeStable(items('a', 'b'), 3, id, h);
+    const third = placeStable(items('a', 'b', 'c'), 3, id, h, two.placement);
+    expect(ids(third.columns)).toEqual([['a'], ['b'], ['c']]);
+  });
+});
+
+describe('cards with a few images or narrow tiles', () => {
+  const board = (n: number, layout: 'collage' | 'grid' = 'collage') =>
+    render(
+      card(NOW, {
+        id: 'board',
+        kind: 'moodboard',
+        title: 'Board',
+        data: { attachment_ids: Array.from({ length: n }, (_, i) => String(i).repeat(64)), layout },
+      }),
+      MoodboardCard,
+      { focused: false },
+    );
+
+  it('fills a collage’s grid whatever the number of images (no empty cell beside the last one)', () => {
+    for (const n of [3, 4, 5, 6]) {
+      const html = board(n);
+      expect(html).toContain('data-layout="collage"');
+      const cols = Number(/grid-cols-(\d)/.exec(html)![1]);
+      const lead = Number(/col-span-(\d)/.exec(html)![1]);
+      // The lead takes a square of cells, every other image one.
+      expect((lead * lead + n - 1) % cols, `${n} images`).toBe(0);
+    }
+    // An even grid of four stays two by two.
+    expect(board(4, 'grid')).toContain('grid-cols-2');
+  });
+
+  it('lets a tile’s note wrap under its change instead of cutting it short', () => {
+    const html = render(
+      card(NOW, {
+        id: 'tiles',
+        kind: 'tiles',
+        title: 'Training',
+        data: {
+          tiles: [
+            { label: 'Miles', value: '14.2', delta: '+2.1', sublabel: 'this week' },
+            { label: 'Long run', value: '11 mi', sublabel: 'Saturday' },
+            { label: 'Avg pace', value: '9:34', sublabel: 'per mile' },
+          ],
+        },
+      }),
+      TilesCard,
+    );
+    expect(html).toContain('grid-cols-3');
+    expect(html).toMatch(
+      /<dd class="[^"]*flex-wrap[^"]*"[^>]*><span[^>]*>.*?\+2\.1<\/span><span[^>]*>this week<\/span>/,
+    );
+  });
+
+  it('gives a card waiting for a decision an edge that the glass surface cannot override', () => {
+    const qc = new QueryClient();
+    const html = renderToString(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(CardView, {
+          card: card(NOW, {
+            id: 'ap',
+            kind: 'approval',
+            title: 'Send it?',
+            data: { approval_id: 'apr_1' },
+          }),
+        }),
+      ),
+    );
+    // A long unbroken word wraps inside the title instead of widening it past the card.
+    expect(html).toMatch(/<h3[^>]*class="[^"]*\[overflow-wrap:anywhere\]/);
+    // The amber edge sits on the glass element itself, float included. That it paints (a utility
+    // beside `.glass` wins) is checked in the browser, in e2e/home.spec.ts.
+    expect(html).toMatch(/class="[^"]*\bglass\b[^"]*shadow-\[0_0_0_1px_var\(--amber\),var\(--shadow-float\)\](?=[ "])/);
+  });
 });
 
 describe('approval card text', () => {
@@ -270,7 +361,7 @@ describe('approval card text', () => {
   });
 
   it('knows when the card already says something', () => {
-    expect(alreadySays('Approve Devoción order?', 'Devocion order')).toBe(true);
+    expect(alreadySays('Approve Tucán order?', 'Tucan order')).toBe(true);
     expect(alreadySays('Payments need approval. From the card “Coffee”.', 'payments need approval')).toBe(true);
     expect(alreadySays('Send the October invoice to Ada?', 'Send email')).toBe(false);
     expect(alreadySays(null, 'x')).toBe(false);
@@ -296,7 +387,7 @@ describe('approval card text', () => {
     thread_id: -1,
     node_id: null,
     card_id: 'card_coffee',
-    tool: 'devocion_order',
+    tool: 'tucan_order',
     args: { item: 'oat flat white', pickup_at: '8:30', price_usd: 6.5 },
     connection_id: null,
     reason: 'payments need approval',
@@ -310,7 +401,7 @@ describe('approval card text', () => {
     const c = card(NOW, {
       id: 'card_approval',
       kind: 'approval',
-      title: 'Approve Devocion order?',
+      title: 'Approve Tucan order?',
       body: 'Payments need approval. From the card “Your usual coffee order”.',
       data: { approval_id: coffee.id },
     });

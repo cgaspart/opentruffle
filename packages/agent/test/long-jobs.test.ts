@@ -676,7 +676,7 @@ describe('long-context jobs (§1.4 L4)', () => {
     expect(h.agent.nodes.get(chip.id)!.data?.status).toBe('ok');
   });
 
-  it('escapes XML delimiter tags in material and instruction (N-HI-15)', async () => {
+  it('escapes XML delimiter tags in material and instruction', async () => {
     const { h } = await setup({ longContext: fakeEngine().engine });
     const att = await putText(
       h,
@@ -702,7 +702,7 @@ describe('long-context jobs (§1.4 L4)', () => {
     expect(user.match(/<\/instruction>/g)).toHaveLength(1);
   });
 
-  it('enforces MAX_OPEN_LONG_JOBS cap and blocks cross-thread history reads on non-user triggers (N-HI-14)', async () => {
+  it('enforces MAX_OPEN_LONG_JOBS cap and blocks cross-thread history reads on non-user triggers', async () => {
     const fake = fakeEngine({ busy: () => ({ reason: 'busy', retryAfterMs: 60_000 }) });
     const { h } = await setup({ longContext: fake.engine });
     const att = await putText(h, 'hello');
@@ -724,7 +724,7 @@ describe('long-context jobs (§1.4 L4)', () => {
     expect(blocked.content).toMatch(/Cross-thread history reads/);
   });
 
-  it('keeps a job marked done if engine restore throws after the answer was posted (N-CR-4)', async () => {
+  it('keeps a job marked done if engine restore throws after the answer was posted', async () => {
     const flakyEngine: LongContextRunner = {
       maxTokens: 1_048_576,
       available: () => ({ ok: true }),
@@ -748,7 +748,7 @@ describe('long-context jobs (§1.4 L4)', () => {
     expect(resultNodes(h)[0]!.content).toBe(ANSWER);
   });
 
-  it('supports deferRecover so core.start() can sequence boot recovery after engines (N-CR-4)', async () => {
+  it('supports deferRecover so core.start() can sequence boot recovery after engines', async () => {
     const { h } = await setup({ longContext: fakeEngine().engine, deferRecover: true });
     const att = await putText(h, text(2_000));
     const now = h.clock.now();
@@ -767,7 +767,7 @@ describe('long-context jobs (§1.4 L4)', () => {
     expect(h.agent.longJobs.require('J-DEFER').status).toBe('done');
   });
 
-  it('enforces maxChars truncation on text extraction in AttachmentStore (N-MD-10)', async () => {
+  it('enforces maxChars truncation on text extraction in AttachmentStore', async () => {
     const { h } = await setup();
     const att = await putText(h, 'a'.repeat(5000));
     const ex = await h.agent.attachments.extract(att.id, undefined, { maxChars: 100 });

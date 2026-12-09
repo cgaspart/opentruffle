@@ -24,8 +24,8 @@ import type { NodeStore } from './nodes.js';
 import type { ThreadStore } from './threads.js';
 
 // ---------------------------------------------------------------------------
-// Pending user actions in Convo (§1.2 C5, Truffle: "setup, OAuth and action nodes set
-// pending_user_response; it tells you in Convo when an app needs sign-in").
+// Pending user actions in Convo (§1.2 C5: setup, OAuth and action nodes set
+// pending_user_response, so Convo tells the user when an app needs sign-in).
 //
 // Contract: @opentruffle/shared convo.ts (USER_ACTION_KEY, UserActionRequest, UserActionData). A
 // prompt is an `action` node (role `event`) whose data carries `user_action`, with

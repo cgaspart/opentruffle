@@ -31,7 +31,7 @@ describe('parseSse', () => {
 });
 
 describe('transport', () => {
-  it('pins a custom CA exclusively instead of merging system roots (N-HI-6)', () => {
+  it('pins a custom CA exclusively instead of merging system roots', () => {
     const pem = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n';
     expect(trustedCas(undefined)).toBeUndefined();
     expect(trustedCas(Buffer.from(pem))).toEqual([pem]);
