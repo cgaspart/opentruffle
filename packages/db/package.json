@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "SQLite connection (better-sqlite3 + sqlite-vec + FTS5) and migrations runner.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

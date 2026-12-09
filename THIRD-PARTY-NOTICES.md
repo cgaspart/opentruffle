@@ -1,6 +1,6 @@
 # Third-party notices
 
-opentruffle's own code, documentation and assets are released under the [MIT license](LICENSE).
+opentruffle's own code, documentation and assets are released under the [GNU AGPLv3 license](LICENSE) (`AGPL-3.0-only`).
 This file lists what comes from other people: what a release redistributes, and what a box
 downloads from third parties when it is installed. Each item keeps its own license.
 
@@ -77,7 +77,7 @@ Licenses are the ones each repository declared on the Hugging Face Hub on 2026-1
 | `Anthropic/hh-rlhf`                                 | MIT                                                            | `refusal_pref_ll`                                                        |
 | `google/IFEval`                                     | Apache-2.0                                                     | the instruction-following generation eval                                |
 
-The subsets stay under their sources' licenses; the MIT license of this repository does not
+The subsets stay under their sources' licenses; the AGPL-3.0 license of this repository does not
 apply to them. Three points need attention before a release is published:
 
 - **FLORES+ is gated.** Access requires agreeing not to re-host it where web crawlers could pick
@@ -102,7 +102,7 @@ distribution's licenses, plus:
 | `sandbox`       | Python with `httpx`, `beautifulsoup4` and `python-dateutil`                                        | Python: PSF-2.0. `httpx`: BSD-3-Clause. `beautifulsoup4`: MIT. `python-dateutil`: Apache-2.0 or BSD-3-Clause |
 | `dream-trainer` | PyTorch for ROCm, Transformers, PEFT, bitsandbytes, flash-linear-attention, llama.cpp's GGUF tools | BSD-3-Clause, Apache-2.0, MIT; see each project                                                              |
 
-The `org.opencontainers.image.licenses="MIT"` label on these images describes the project's own
+The `org.opencontainers.image.licenses="AGPL-3.0-only"` label on these images describes the project's own
 files in them, not the whole image.
 
 SearXNG (AGPL-3.0) is not rebuilt or republished: a box pulls the upstream image by digest and

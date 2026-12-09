@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Synthetic \"demo world\" seed generator (fictional persona) for dev and e2e.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

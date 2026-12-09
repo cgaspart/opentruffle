@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "App manifest, catalog, installer steps, podman/process runners, MCP client pool, OAuth, vault.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

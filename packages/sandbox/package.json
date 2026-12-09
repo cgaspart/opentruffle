@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Self-authored tools (Python in a container) and the RPC bridge.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

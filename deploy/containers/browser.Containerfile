@@ -32,7 +32,7 @@ FROM ${NODE_IMAGE}
 LABEL org.opencontainers.image.title="opentruffle browser" \
       org.opencontainers.image.description="agent-browser + Chromium with a noVNC sign-in view for opentruffle" \
       org.opencontainers.image.source="https://github.com/opentruffle/opentruffle" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        chromium fonts-liberation fonts-noto-color-emoji fonts-noto-cjk ca-certificates \

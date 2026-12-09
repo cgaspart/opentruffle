@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Composition root, auth, SSE, static PWA, /v1, /mcp, route mounting.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

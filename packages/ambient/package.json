@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "WLED / Home Assistant light state mapping.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

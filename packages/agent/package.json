@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Threads, nodes, runs, context assembly, compaction, tool registry, permission gate, pi wrapper.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

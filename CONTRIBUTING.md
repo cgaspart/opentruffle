@@ -26,7 +26,7 @@ telling us what happened is the most valuable thing you can do. See
   everything that reaches the internet must be switched off in air-gap mode. Any outbound
   connection you add or change gets a row in [docs/privacy.md](docs/privacy.md) in the same pull
   request.
-- Your contribution is licensed under the project's [MIT license](LICENSE). Only submit work you
+- Your contribution is licensed under the project's [GNU AGPLv3 license](LICENSE). Only submit work you
   have the right to submit. When you bring in code, data, fonts, images or audio from somewhere
   else, say so in the pull request with its license, and add it to
   [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

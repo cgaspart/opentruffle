@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Built-in apps (google, imap, caldav, slack, telegram, spotify, notion, github, ha, files, web).",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

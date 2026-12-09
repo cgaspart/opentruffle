@@ -22,7 +22,7 @@
   <img src="docs/screenshots/home-light.webp" alt="The Home feed: cards the assistant wrote on its own, with a morning briefing, a dinner reservation, a one-tap coffee order, a delivery tracker and a watchlist.">
 </picture>
 
-opentruffle is an open-source (MIT) stack for a personal AI appliance. It gives you a local
+opentruffle is an open-source (AGPL-3.0) stack for a personal AI appliance. It gives you a local
 assistant with long-term memory, a Home feed it fills on its own, a map of everything it knows,
 apps and tools over MCP, voice, and nightly on-device training ("Dream") that fine-tunes the
 model on what it learned that day. It targets AMD Ryzen AI Max+ 395 (Strix Halo) machines with
@@ -328,10 +328,13 @@ for one.
 
 ## License and trademarks
 
-[MIT](LICENSE). What a release redistributes and what a box downloads from third parties is
-listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md); each item keeps its own license. In
-particular, models are downloaded at install time and are not covered by this license: check
-each model's card before you redistribute anything you build with it.
+[GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE). Commercial licensing is
+available for organizations that want to use or modify opentruffle without the copyleft
+obligations of the AGPL; contact the repository owner. What a release redistributes and what a
+box downloads from third parties is listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md);
+each item keeps its own license. In particular, models are downloaded at install time and are not
+covered by this license: check each model's card before you redistribute anything you build with
+it.
 
 opentruffle is an independent project. It is not affiliated with, endorsed by or sponsored by
 Deepshard. "Truffle", "Symphony", "Radiance" and "Conductor" are Deepshard's trademarks; this

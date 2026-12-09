@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Single source of truth for types and contracts (zod schemas, events, interfaces).",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

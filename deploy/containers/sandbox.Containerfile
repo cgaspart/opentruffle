@@ -23,7 +23,7 @@ FROM ${PYTHON_IMAGE}
 LABEL org.opencontainers.image.title="opentruffle sandbox" \
       org.opencontainers.image.description="Python sandbox for opentruffle self-authored tools" \
       org.opencontainers.image.source="https://github.com/opentruffle/opentruffle" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 
 # A few libraries tools commonly need (HTTP, HTML parsing, dates); pinned.
 RUN pip install --no-cache-dir --disable-pip-version-check \

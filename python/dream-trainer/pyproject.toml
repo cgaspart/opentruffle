@@ -3,7 +3,7 @@ name = "ot-dream"
 version = "0.1.0"
 description = "opentruffle Dream trainer: nightly QLoRA self-distillation, likelihood evals and GGUF export (spec §4.7.3-§4.7.5)."
 readme = "README.md"
-license = "MIT"
+license = "AGPL-3.0-only"
 requires-python = ">=3.12"
 # Pinned to the stack proven on gfx1151 (spec §4.7.3). In the container torch comes from TheRock's
 # gfx1151 index (torch 2.11.0+rocm7.13) and bitsandbytes is built from source; on a dev machine

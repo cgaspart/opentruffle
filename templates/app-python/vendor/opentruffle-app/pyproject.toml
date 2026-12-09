@@ -3,7 +3,7 @@ name = "opentruffle-app"
 version = "0.1.0"
 description = "Build opentruffle apps in Python: MCP tools (foreground) and JSONL context cycles (background)."
 readme = "README.md"
-license = "MIT"
+license = "AGPL-3.0-only"
 requires-python = ">=3.12"
 # Zero runtime dependencies on purpose: app images must stay under 200 MiB (spec §4.9) and the
 # SDK only needs the standard library (http.server, urllib, json).

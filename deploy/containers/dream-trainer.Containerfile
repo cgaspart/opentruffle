@@ -131,7 +131,7 @@ FROM docker.io/library/ubuntu:${UBUNTU_VERSION}
 ARG LLAMA_CPP_TAG=b12969
 LABEL org.opencontainers.image.title="opentruffle dream-trainer" \
       org.opencontainers.image.description="Nightly on-device LoRA distillation for opentruffle (Dream)" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
       ai.opentruffle.llama-cpp-tag="${LLAMA_CPP_TAG}"
 
 # OT_DREAM_TRUST_REMOTE_CODE=auto: architectures newer than transformers 5.4 (Qwen4) load with the

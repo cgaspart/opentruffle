@@ -39,7 +39,7 @@ ARG GUFO_VERSION
 LABEL org.opencontainers.image.title="opentruffle gufo" \
       org.opencontainers.image.description="Gufo inference engine for the opentruffle turbo/max profiles" \
       org.opencontainers.image.source="https://github.com/opentruffle/opentruffle" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
       io.opentruffle.gufo.version="${GUFO_VERSION}"
 # GPU runtime from Fedora (ROCm HIP for compute, Mesa for Vulkan paths).
 RUN dnf install -y --setopt=install_weak_deps=False \

@@ -49,7 +49,7 @@ ARG MESA_MIN=26.0
 LABEL org.opencontainers.image.title="opentruffle llama-vulkan" \
       org.opencontainers.image.description="llama.cpp llama-server (Vulkan RADV) for opentruffle" \
       org.opencontainers.image.source="https://github.com/opentruffle/opentruffle" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
       io.opentruffle.llama-cpp.tag="${LLAMA_CPP_TAG}"
 RUN dnf install -y --setopt=install_weak_deps=False \
       mesa-vulkan-drivers vulkan-loader vulkan-tools libcurl libgomp openssl-libs curl ca-certificates \

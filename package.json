@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "An open, self-installable personal AI appliance for AMD Strix Halo.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "packageManager": "pnpm@10.34.9",
   "engines": {
