@@ -1,0 +1,111 @@
+name: Hardware report
+description: Results from installing or running opentruffle on a real Strix Halo machine, good or bad.
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        opentruffle has not yet been verified on its target hardware, so every report from a real machine helps, whether it worked or not.
+
+        Read what you paste before you post it. `doctor.json` and install logs contain your host name and LAN addresses. Never post anything from `/etc/opentruffle/*.cred`, the vault, an API key, your passphrase or recovery codes.
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      description: Maker and model, CPU, and memory.
+      placeholder: Framework Desktop, Ryzen AI Max+ 395, 128 GB
+    validations:
+      required: true
+  - type: input
+    id: bios
+    attributes:
+      label: BIOS
+      description: BIOS version, the UMA frame buffer size and the power mode you set.
+      placeholder: BIOS 3.04, UMA 512 MB, performance
+  - type: input
+    id: os
+    attributes:
+      label: Distribution, kernel and firmware
+      description: The distribution and version, `uname -r`, and the linux-firmware package version.
+      placeholder: Ubuntu 26.04, 7.0.0-15-generic, linux-firmware 20260212
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: opentruffle version or commit
+      description: The release you installed (`ot status`) or the commit you built it from.
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Engine profile
+      options:
+        - standard
+        - lean
+        - turbo
+        - max
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: How far did it get?
+      options:
+        - preflight failed
+        - The install stopped at a step
+        - Installed, but ot doctor failed
+        - Installed and ot doctor passed
+        - In daily use
+    validations:
+      required: true
+  - type: textarea
+    id: install
+    attributes:
+      label: Install
+      description: >-
+        The command line you ran. If a step failed, paste the output from that step onward
+        (`sudo bash install.sh -v` prints more detail).
+      render: text
+  - type: textarea
+    id: doctor
+    attributes:
+      label: ot doctor
+      description: >-
+        Run `sudo -u opentruffle ot doctor --json` and paste `/var/lib/opentruffle/doctor.json`
+        (or attach it). List any check that says `warn` or `fail`.
+      render: json
+  - type: textarea
+    id: benchmark
+    attributes:
+      label: Benchmark numbers
+      description: >-
+        Paste `/var/lib/opentruffle/engines/benchmark.json`. The numbers that matter most are
+        `prefill_tok_s`, `decode_tok_s`, `ttft_ms` and `kv_compute_bytes`, with the profile and
+        model they were measured on.
+      render: json
+  - type: textarea
+    id: hw
+    attributes:
+      label: pnpm test:hw
+      description: >-
+        If you ran the hardware tier from a checkout on the box, paste its output: the engine
+        contract suite, the speed comparison, the LoRA hot-swap and the Dream smoke test
+        (`OT_HW_DREAM=0` skips the last one).
+      render: text
+  - type: textarea
+    id: dream
+    attributes:
+      label: Dream
+      description: >-
+        The result of `sudo -u opentruffle ot dream doctor` and, after a real night,
+        `ot dream status --json`: how long training took, and whether the adapter was promoted.
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: >-
+        Memory use, temperatures, what felt slow, how the model behaved with tools, anything
+        the documentation got wrong.

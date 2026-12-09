@@ -1,0 +1,43 @@
+# gitleaks configuration for opentruffle.
+#
+#   gitleaks dir --no-banner --redact .     # the working tree
+#   gitleaks git --no-banner --redact .     # every commit
+#
+# The default rules apply unchanged. The allowlists below cover four known false
+# positives and nothing else: each names one rule, the exact file, and (where the
+# file holds other code) the exact line. Add an entry only after reading the
+# finding, and keep it this narrow.
+
+title = "opentruffle"
+
+[extend]
+useDefault = true
+
+# A throwaway TLS key for CN=127.0.0.1 (SAN 127.0.0.1, localhost), used by
+# packages/cli/test/auth.test.ts to start an HTTPS server on loopback. It was
+# issued by a CA created for the fixture ("opentruffle test LAN CA") whose key is
+# not in the repository, and nothing trusts that CA outside the test.
+[[allowlists]]
+description = "Test-only TLS server key for 127.0.0.1"
+targetRules = ["private-key"]
+paths = ['''^packages/cli/test/fixtures/tls/server\.key$''']
+
+# "dGhlIHNhbXBsZSBub25jZQ==" is base64 for "the sample nonce": the example
+# Sec-WebSocket-Key from RFC 6455, sent in hand-written WebSocket handshakes.
+[[allowlists]]
+description = "The RFC 6455 sample Sec-WebSocket-Key in WebSocket handshake tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^packages/browser/test/(security-regressions|container)\.test\.ts$''']
+regexTarget = "line"
+regexes = ['''(?i)sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==''']
+
+# An assertion that the embedding weights keep their dtype. "embed_tokens" and
+# "torch.bfloat16" look like a key name and its value to the generic rule.
+[[allowlists]]
+description = "A torch dtype comparison in the quantisation test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^python/dream-trainer/tests/test_quant\.py$''']
+regexTarget = "line"
+regexes = ['''embed_tokens\.weight\.dtype == torch\.bfloat16''']
