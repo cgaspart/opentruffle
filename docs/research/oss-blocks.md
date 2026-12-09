@@ -1,6 +1,8 @@
-# oss-blocks
+# Open-source building blocks
 
-Research as of 2026-12-08. I checked versions directly against the npm, PyPI and GitHub release APIs, and repo activity with gh. Some of the context comes from web articles, and many of those are vendor blogs, so they should be read as directional only.
+Design notes from 2026-12-08, written while the stack was being chosen. They record why the project uses what it uses; they are not maintained, and the versions will be out of date.
+
+Versions were checked against the npm, PyPI and GitHub release APIs on that date, and star counts and repository activity are what GitHub showed then. Some of the context comes from web articles, many of them vendor blogs, so read it as directional only. Descriptions of other projects are a reading of their public documentation on that date. Nothing here was tested by this project unless it says so.
 
 **Recommendation: a TypeScript core on Node 26 LTS (26.14.0), with Bun 1.4.5 an optional runtime.** Most of this space is TypeScript and still very active:
 - The two leading always-on agents, OpenClaw and NanoClaw, are both TypeScript.
@@ -30,22 +32,19 @@ Python is only worth adding as a sidecar if you specifically need Graphiti, Hind
 - **nanobot** (HKUDS): Python, v0.5.0, with a web UI.
 - **Coco:** a proactive observer agent built on pi.
 
-None of these does what Deepshard's Truffle¹ ($1,999) markets as its edge: overnight on-device LoRA training, plus a polished appliance and app. The open gap is a box that installs in one step, is designed for the phone first, has inspectable memory and a knowledge-graph view, and acts proactively under policy limits.
+None of these trains the model on the device overnight or ships as an appliance with its own app. That combination is what the commercial product this project is modelled on, Deepshard's Truffle One, is sold on. The open gap is a box that installs in one step, is designed for the phone first, has inspectable memory and a knowledge-graph view, and acts proactively under policy limits.
 
-## Existing 'open Truffle' / always-on personal agent projects
+## Existing always-on personal agent projects
 
-**Truffle¹ itself.** Deepshard's $1,999 box (launched around Dec 1, 2026):
-- Specs as claimed by the company: about 128 GB unified memory, "T1" accelerators, 512 GB SSD.
-- Pitch: an always-on agent that trains a LoRA on your day every night, with Gmail and Slack context kept on the device.
-- No independent hands-on review exists yet.
+Deepshard's Truffle One is a closed commercial appliance. This project has not used or tested one; what it knows about it comes from Deepshard's public materials.
 
-**OSS projects to build on or differ from:**
+**Open-source projects to build on or differ from:**
 
 1. **openclaw/openclaw** (TypeScript, MIT, about 396k stars, latest v2026.12.4 on 2026-12-07; npm `openclaw@2026.12.4`; Node 24.16+ or 26.1+).
    - Architecture: one Gateway daemon (WebSocket JSON, 127.0.0.1:18789) that owns 20+ channels (Baileys for WhatsApp, grammY for Telegram, Slack, Discord, Signal, iMessage), plus native macOS, iOS, Android and watchOS node apps.
    - Memory is plain Markdown files plus one SQLite index (FTS5 BM25 + optional sqlite-vec hybrid search, MMR ranking).
    - Background features: dreaming/consolidation, standing intents (event-triggered prospective memory) and a single GatewayScheduler with durable deadlines.
-   - Run by the OpenClaw Foundation (501c3). Downsides: very large; the update check and telemetry are on by default; tools run on the host unless you set up sandboxing.
+   - Run by the OpenClaw Foundation (501c3). Trade-offs for this project, as its documentation described it on that date: a very large codebase; an update check and telemetry that are on by default; tools that run on the host unless sandboxing is set up.
 2. **NousResearch/hermes-agent** (Python, MIT, about 269k stars, v0.23.6 on 2026-12-02).
    - Learning loop: auto-created and self-improving skills, MEMORY.md and USER.md, FTS5 session search with LLM summaries.
    - Built-in cron that delivers to any platform; one gateway process (Telegram, Discord, Slack, WhatsApp, Signal); Desktop app; MCP; six terminal backends (local, Docker, SSH, Modal, Daytona, Vercel Sandbox).
@@ -53,25 +52,25 @@ None of these does what Deepshard's Truffle¹ ($1,999) markets as its edge: over
    - Small single-process host; each agent runs in its own Docker container.
    - Uses the Claude Agent SDK by default, with Codex, OpenCode or Cursor optional.
    - A credential gateway injects keys so agents never hold them; scheduled tasks use script gates so the LLM is not woken when there is no work.
-   - Philosophy: customize by forking the code. Note that setup defaults to a free account / "perks" portal flow.
+   - Philosophy: customize by forking the code. Its setup flow defaulted to creating a free account on that date.
 4. **HKUDS/nanobot** (Python, about 50.6k stars, v0.5.0 on 2026-12-07; PyPI `nanobot-ai`): a lightweight Python gateway with a polished WebUI and TUI.
-5. **collaborative-agents/coco** (TypeScript, v0.2.0, Nov 2026): a proactive desktop agent. An always-on Observer agent watches your screen context and an Execution agent built on pi acts. Closest to Truffle's "learns from your activity" pitch.
+5. **collaborative-agents/coco** (TypeScript, v0.2.0, Nov 2026): a proactive desktop agent. An always-on Observer agent watches your screen context and an Execution agent built on pi acts. The closest of these to learning from the user's activity.
 6. Others:
    - aspasskiy/GoGogot: an OpenClaw alternative in Go, v0.1.1.
-   - leon-ai/leon: 17.7k stars, slow releases.
-   - khoj-ai/khoj: 38k stars, last push Aug 2026, so slowing.
+   - leon-ai/leon: 17.7k stars, infrequent releases.
+   - khoj-ai/khoj: 38k stars, last push Aug 2026.
    - open-webui: a chat UI, not an agent box.
-   - openinterpreter/01: stale since 2024.
+   - openinterpreter/01: no activity since 2024.
    - volcengine/OpenViking: a context database, 43k stars.
 
 **Where to differ:**
-- On-device learning or personalization (the only thing Truffle uses its hardware for).
+- On-device learning or personalization.
 - An appliance-grade one-command install with a PWA as the main UI.
 - Inspectable memory with a graph view.
 - Proactivity under policy limits with approvals.
 - Security-first isolation (the NanoClaw lesson), without OpenClaw's size.
 
-Source: https://github.com/openclaw/openclaw ; https://docs.openclaw.ai/concepts/architecture ; https://github.com/openclaw/openclaw/blob/main/docs/concepts/memory-architecture.md ; https://github.com/NousResearch/hermes-agent ; https://github.com/nanocoai/nanoclaw ; https://github.com/HKUDS/nanobot ; https://github.com/collaborative-agents/coco ; https://explainx.ai/blog/deepshard-truffle-1999-local-ai-computer-nightly-lora-december-2026 ; https://www.remio.ai/post/truffle-personal-ai-computer-promises-local-learning
+Source: https://github.com/openclaw/openclaw ; https://docs.openclaw.ai/concepts/architecture ; https://github.com/openclaw/openclaw/blob/main/docs/concepts/memory-architecture.md ; https://github.com/NousResearch/hermes-agent ; https://github.com/nanocoai/nanoclaw ; https://github.com/HKUDS/nanobot ; https://github.com/collaborative-agents/coco
 
 ## Backend language choice
 

@@ -1,6 +1,6 @@
-# structured-memory
+# Structured memory
 
-Research as of 2026-12-08 on state-of-the-art structured memory architectures for always-on personal and SMB AI agents, mapped onto opentruffle's single-SQLite + Strix Halo 128 GB stack.
+Design notes from 2026-12-08 on structured memory architectures for always-on personal and SMB AI agents, mapped onto opentruffle's single-SQLite + Strix Halo 128 GB stack. They are not maintained. The benchmark scores below are the ones each system's or model's authors published (LongMemEval, LoCoMo, BEIR, CoIR); this project did not reproduce them.
 
 ## Executive summary
 

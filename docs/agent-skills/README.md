@@ -43,7 +43,7 @@ echo "$OT_KEY" | ot login https://box.tail1234.ts.net --api-key-stdin
 `ot login` asks for the passphrase once, creates an API key labelled `ot CLI (<host>)` with
 the scopes `api, admin, infer, mcp`, and stores only the key in `~/.config/opentruffle/cli.json`
 (mode 0600). An agent that should not see the passphrase can use a key the user created in
-Settings → API keys instead, through the environment:
+Settings → Account → API keys instead, through the environment:
 
 | Variable | Meaning |
 |----------|---------|

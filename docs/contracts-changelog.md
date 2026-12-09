@@ -1,11 +1,22 @@
 # Contracts changelog
 
-Changes to `@opentruffle/shared` made to close the contract gaps recorded in the wave merge notes
-(w1–w4). Every change is backward compatible: new routes, new optional fields, new exports, or
-schemas that accept everything the old ones did. Each entry says what moved into the contract,
-which producers and consumers switched to it, and, where a workaround stays, why it is right.
+`@opentruffle/shared` (`packages/shared`) holds the contracts every package and client is written
+against: routes, events, schemas, module ports and file formats. This file records two rounds of
+changes made to it before the first public release, when definitions that packages had kept
+privately (local route lists, casts, untyped fetches) were moved into the contract. It is a
+reference for contributors who touch `packages/shared`; to learn how the system works, read
+[architecture.md](architecture.md) instead.
 
-## Events
+Every change is backward compatible: new routes, new optional fields, new exports, or schemas
+that accept everything the old ones did. Each entry says what moved into the contract, which
+producers and consumers switched to it, and, where a workaround stays, why it is right. An entry
+marked "Resolved" names the contract that replaced a private definition. "Documented" marks a
+workaround or a limit that was kept on purpose, with the reason. "Older cores" and "older clients"
+mean builds from before the change; no release was published in between.
+
+## First round
+
+### Events
 
 **EPHEMERAL_EVENTS and seq semantics** (`events.ts`). Resolved.
 - The doc comment on `EPHEMERAL_EVENTS` is now the normative seq contract (five rules): persisted
@@ -21,7 +32,7 @@ which producers and consumers switched to it, and, where a workaround stays, why
 end, summary done/failed; `meeting.transcript` (ephemeral) with the decoded segments per chunk.
 Speech emits both.
 
-## Routes
+### Routes
 
 | Route | Owner | Replaces |
 |---|---|---|
@@ -30,7 +41,7 @@ Speech emits both.
 | `GET /system/backups` (+ `last_restore`), `POST /system/restore` (+ `staged_at`) | server | `ot restore` stopping core and swapping the DB as root |
 | `POST /dreams/doctor` | dream | `ot dream doctor` composing the Dream module itself |
 | `POST /apps/bundles` (+ install kind `upload`) | apps | `ot apps deploy` refusing a local dir when core is remote |
-| `GET /secrets`, `PUT/DELETE /secrets/:key` | server | Settings → Privacy, Notifications and Ambient telling the user to edit the vault by hand |
+| `GET /secrets`, `PUT/DELETE /secrets/:key` | server | Settings → Privacy, Notifications and Ambient light telling the user to edit the vault by hand |
 | `GET /system/exports/:token` | server | Export download path hard-coded in server and web |
 | `GET /meetings`, `GET /meetings/:id`, `GET /meetings/:id/transcript` | speech | No read API for meetings |
 
@@ -58,14 +69,14 @@ Notes:
 - **Credential routes**: `CREDENTIAL_ROUTE_KEYS` (shared) now lists them; the server middleware
   compiles them instead of keeping its own list.
 
-## Auth and remote access
+### Auth and remote access
 
 **Login returning a token.** Resolved: `LoginRequest.return_token?`; `LoginResponse.token?`
 is set only when asked. `SESSION_COOKIE_NAME` is shared. The CLI sends `return_token` and no
 longer depends on `Set-Cookie`; older cores still work through the cookie.
 
 **LAN CA bootstrap.** Resolved: `RemoteStatus.lan_ca_sha256` (SHA-256 of the CA's DER, hex) is
-shown in Settings → Remote and by `ot remote status`; `ot status` run on the box prints it from
+shown in Settings → Remote access and by `ot remote status`; `ot status` run on the box prints it from
 `/etc/opentruffle/tls/ca.crt` without a login, so a person whose first client is the CLI has an
 out-of-band value. `GET /system/lan/ca.crt` also sends `x-ot-ca-sha256`.
 `ot login --ca-fingerprint <sha256>` / `--fetch-ca` fetch the CA over an unverified connection
@@ -74,7 +85,7 @@ response must be exactly one PEM certificate with `CA:TRUE`; a bundle (the box's
 another), extra PEM blocks or other data are refused, and only the certificate that was
 fingerprinted, re-encoded from its DER, is saved as `ca_file`.
 
-## Settings
+### Settings
 
 **Partial settings schema.** Resolved: `SettingsPatch` (keys optional, top-level defaults
 removed so a missing key stays missing) is the `PUT /settings` body.
@@ -82,12 +93,12 @@ removed so a missing key stays missing) is the `PUT /settings` body.
 **Notify and ambient credentials.** Resolved: the `SecretKey`s `notify.telegram.bot_token`,
 `notify.ntfy.{token,username,password}` and `ambient.homeassistant.{url,token}` now have writers:
 Settings → Notifications (Telegram bot token; ntfy token, or user name and password) and
-Settings → Ambient (Home Assistant address and token, shown with the Home Assistant provider)
+Settings → Ambient light (Home Assistant address and token, shown with the Home Assistant provider)
 use the same set/replace/remove field as Settings → Privacy (`PUT`/`DELETE /secrets/:key`, values
 never read back). The notify (`TELEGRAM_VAULT_REF`, `NTFY_VAULT_REF`) and ambient
 (`HA_VAULT_REF`) docs point at those keys; the connector-connection fallbacks stay.
 
-## Memory
+### Memory
 
 **Point-in-time listing.** Resolved: `GET /memory/items?as_of=<ms>` lists only the versions
 valid at that instant (the bi-temporal test retrieval uses: not retracted, started by then, not
@@ -96,7 +107,7 @@ yet ended; retracted rows never), and the response echoes `as_of`. Settings → 
 parameter) it falls back to pulling every version (up to 40 pages) and working the snapshot out
 itself.
 
-## Map
+### Map
 
 **Recency on the compact map.** Resolved: `MapResponse.occurred_at` is an optional array,
 index-aligned with `items`, holding each point's `occurred_at` (null when it has none). A
@@ -105,7 +116,7 @@ parallel array rather than a sixth tuple element, because older clients parse th
 from an older core are refetched); the web Map sizes every point from it, in both views, and
 keeps the Now-view plus `GET /map/items` lookups only for cores that do not send it.
 
-## Module ports (`interfaces.ts`)
+### Module ports (`interfaces.ts`)
 
 - **Supervisor `applyProfile` / `profile`.** Resolved: `ProfileSupervisor extends Supervisor`;
   server and dream use it instead of casting.
@@ -131,14 +142,14 @@ keeps the Now-view plus `GET /map/items` lookups only for cores that do not send
   GitHub and Home Assistant implement it. Apps re-discovers built-ins at startup
   (`toolIndexRefresh`). A `remote_mcp` built-in without the hook goes through the pool.
 
-## Nodes and approvals
+### Nodes and approvals
 
 **Approval node role.** Resolved: `NODE_ROLE_BY_KIND` fixes `action` and `approval` nodes to
 role `event`. `ApprovalNodeData` gains optional `state`, `tool`, `tool_call_id`, `note` and
 `trigger`; the agent mirrors decisions onto the node. Web reads `node.data.state` and fetches
 `GET /approvals/:id`. Documented: web falls back to event replay against older cores.
 
-## Calendar and email
+### Calendar and email
 
 - **Calendar events API.** Resolved: `CALENDAR_LIST_EVENTS_TOOL`, `CalendarListEventsArgs`,
   `CalendarEventRecord`, `CalendarListEventsResult`. CalDAV produces them; proactive consumes
@@ -149,7 +160,7 @@ role `event`. `ApprovalNodeData` gains optional `state`, `tool`, `tool_call_id`,
   the attachment metadata. Documented: `ImapSession.download` is optional, because test and
   fake sessions do not implement it; the tool then reports it unsupported.
 
-## File formats
+### File formats
 
 **Benchmark and doctor JSON schemas.** Resolved:
 - `BenchmarkFile`, `HostDoctorReport` and `HostDoctorCheck` describe the files `ot doctor` writes.
@@ -158,7 +169,7 @@ role `event`. `ApprovalNodeData` gains optional `state`, `tool`, `tool_call_id`,
   required `ok`. `schemas/trainer-doctor.schema.json` is generated for the Python trainer.
 - `UpdateLastResult` describes `last-result.json`, which the updater writes and core reads.
 
-## Still documented, not changed
+### Kept as it was
 
 - **Meeting audio/mp4**: fragmented MP4 chunks cannot be decoded one by one, so live
   transcription accepts webm/ogg/wav only.
@@ -166,14 +177,15 @@ role `event`. `ApprovalNodeData` gains optional `state`, `tool`, `tool_call_id`,
   not by a shared validator. Only apps mints and checks these tokens, so a shared validator
   would just move apps' code into shared.
 
-## Wave 6 (contracts-2)
+## Second round
 
-The extras wave 6 kept beside the contract (package-local route lists, `api.extra()` in the web
-and CLI clients, local schemas and casts) are now in `@opentruffle/shared`. Producers and
-consumers use the shared definitions; the workarounds are gone (`packages/web/src/lib/extra-api.ts`,
-`packages/web/src/lib/extras.ts`, `packages/cli/src/extras.ts`, `ApiClient.extra()` on both
-clients, the server's `PUBLIC_EXTRAS` and `SYSTEM_EXTRA_ROUTES`, apps' `APP_UPDATE_ROUTES` and
-`APPS_EXTRA_ROUTES`, map's `MOODBOARD_ROUTES`, web's `expectThread` cast).
+The definitions that later features had kept beside the contract (package-local route lists,
+`api.extra()` in the web and CLI clients, local schemas and casts) are now in
+`@opentruffle/shared`. Producers and consumers use the shared definitions, and the workarounds
+have been deleted: the files `packages/web/src/lib/extra-api.ts`, `packages/web/src/lib/extras.ts`
+and `packages/cli/src/extras.ts`, `ApiClient.extra()` on both clients, the server's
+`PUBLIC_EXTRAS` and `SYSTEM_EXTRA_ROUTES`, apps' `APP_UPDATE_ROUTES` and `APPS_EXTRA_ROUTES`,
+map's `MOODBOARD_ROUTES` and the web's `expectThread` cast.
 
 ### Routes
 
@@ -185,7 +197,7 @@ clients, the server's `PUBLIC_EXTRAS` and `SYSTEM_EXTRA_ROUTES`, apps' `APP_UPDA
 | `GET /tools/icons` | agent | `api.extra` in ToolIcon |
 | `GET /sandbox/tools`, `GET/PATCH/DELETE /sandbox/tools/:name`, `GET /sandbox/skills` | sandbox | Sandbox-local zod bodies, `api.extra` in Settings → Tools |
 | `GET /browser/profiles`, `DELETE /browser/profiles/:profile`, `PUT/DELETE /browser/profiles/:profile/sites[/:site]` | browser | Browser-local types, `api.extra` in Settings → Browser |
-| `POST /apps/update`, `GET /apps/:id/update` | apps | `APP_UPDATE_ROUTES`, `ot apps update` raw fetch, web `update-app.ts` raw fetch |
+| `POST /apps/update`, `GET /apps/:id/update` | apps | `APP_UPDATE_ROUTES`, the raw fetches behind `ot apps deploy --update` and the web's `update-app.ts` |
 | `POST /system/updates/check`, `POST /system/updates/download`, `GET /system/storage` | server | `SYSTEM_EXTRA_ROUTES`, CLI/web `extras` |
 | `GET /apps/data`, `DELETE /apps/:id/data`, `DELETE /connections/:id/data` | apps | `APPS_EXTRA_ROUTES`, CLI/web `extras` |
 | `POST/GET /map/moodboards`, `GET/DELETE /map/moodboards/:id` | map | `MOODBOARD_ROUTES`, web `moodboardCall` |
@@ -266,11 +278,15 @@ the agent always returned); `POST /threads/:id/read` has its body `{node_id?}` i
   they always do in one release.
 - The web's long-job text helpers moved to `lib/long-job-text.ts`; the jobs come from the typed client.
 
-### Still documented, not changed
+### Kept as it was
 
-- `[updates] repo` (wave 5) is still not a config key; the release repository stays built in.
+- `[updates] repo` is not part of the `OtConfig` schema, which strips unknown keys. The installer
+  writes the key to `opentruffle.toml`, and both `install.sh` and core's update check
+  (`packages/server/src/updates.ts`) read it straight from the file; `OT_GITHUB_REPO` overrides
+  it, and `opentruffle/opentruffle` is the built-in default.
 - There is no `setup`/`oauth` `NodeKind`: prompts are `action` nodes with `user_action`, so
   every client that renders action chips keeps working.
 - Feeds stay a built-in app with no setting of their own.
 - The supervisor has no long-context method; the state is reported through `SystemStatus`.
-- The trainer's CI lint covers `src` (`ruff check src`); the test files keep their own style.
+- The trainer's lint (`ruff check .`, configured in `python/dream-trainer/pyproject.toml`) is
+  separate from the workspace's Biome lint.

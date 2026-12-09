@@ -1,4 +1,6 @@
-# strix-engines
+# Inference engines on Strix Halo
+
+Design notes from early December 2026, written while the engines were being chosen. They are not maintained. Every speed and memory figure below was published by someone else (an engine's own README, AMD, or community posts, as cited under each section); none was measured by this project, which has not yet run on the target hardware.
 
 The Strix Halo inference landscape as of early December 2026 looks very different from 2025. Generic stacks (llama.cpp, vLLM, Ollama) are no longer the fastest option on gfx1151. A wave of single-chip engines, mostly from the community, now leads by roughly 1.5x to 3x on prefill and up to 2x on decode for the large MoE models that matter: Gufo (MIT), Halogen Flash Server (free to use but closed source), Crucible (EXL3), libstrix (a vLLM plugin) and ds4/Maya (DeepSeek). AMD has also shipped its own stack:
 - **Lemonade Server 2026.50.x** is the official router/server. It exposes OpenAI, Anthropic and Ollama APIs and hosts llama.cpp, Loom, FLM (NPU) and vLLM, plus guest backends (Gufo, Halogen, ds4, ROCmFPX).
@@ -47,7 +49,7 @@ Source: https://rocmdocs.amd.com/en/develop/how-to/system-optimization/strixhalo
 
 - **ROCm 10.0** shipped on 2026-08-27, renumbered from 7.14. It is built on TheRock. It adds ROCm.AI (a `rocm serve`/`rocm examine` CLI as a tech preview, AMD Skills for coding agents, and Hyperloom, which is Instinct-only), plus Unsloth LoRA/QLoRA fine-tuning on Ryzen AI Max. vLLM and SGLang are called production-ready, but that refers to Instinct.
 - **ROCm 10.1** is used by newer images such as Halogen 0.20+ and the Radiance toolbox.
-- **ROCm 10.2** release notes exist; one search snippet dated them 2026-11-18, which I did not verify.
+- **ROCm 10.2** release notes exist; one search result dated them 2026-11-18 (unverified).
 - **Gorgon Halo** (Ryzen AI Max 400, up to 192 GB) is a minor refresh with slightly higher clocks. AMD's own Ryzen AI Halo mini PC (395/495) performs the same as other Strix Halo boxes in Phoronix and Tom's Hardware testing.
 
 Source: https://rocm.blogs.amd.com/ecosystems-and-partners/rocm-x-blog/README.html ; https://phoronix.com/news/AMD-ROCm-10.0 ; https://www.phoronix.com/review/amd-ryzen-ai-halo ; https://www.tomshardware.com/pc-components/cpus/amd-ryzen-ai-max-400-gorgon-halo-packs-up-to-192gb-of-unified-memory-refreshed-apu-uses-zen-5-and-rdna-3-5-and-can-clock-up-to-5-2-ghz
@@ -159,7 +161,7 @@ Source: https://github.com/peonist-ai/halogen-flash-server ; https://github.com/
 
 Pin a known-good build; one user pinned b9870 after b9871 regressed decode by 8%.
 
-**ik_llama.cpp:** active (3.5k stars), but I found no Strix-specific work or issues. It is CPU- and CUDA-focused and not recommended here.
+**ik_llama.cpp:** active (3.5k stars), but no Strix-specific work or issues were found. It is CPU- and CUDA-focused and not recommended here.
 
 Source: https://github.com/kyuz0/amd-strix-halo-toolboxes ; https://github.com/ggml-org/llama.cpp/discussions/20856 ; https://github.com/ggml-org/llama.cpp/issues/33603 ; https://github.com/ggml-org/llama.cpp/issues/27148 ; https://github.com/lemonade-sdk/llamacpp-rocm/issues/7 ; https://runaihome.com/blog/ryzen-ai-max-395-strix-halo-local-llm-2026/
 
@@ -176,7 +178,7 @@ Source: https://github.com/kyuz0/amd-strix-halo-toolboxes ; https://github.com/g
 
 **libstrix** (asf0, Dec 2026) is a vLLM plugin that swaps in gfx1151 HIP kernels and can optionally run prefill projections on the NPU. It claims 11–31x faster prefill than stock vLLM at 64K and 1.9–2.4x faster decode, with KLD 0.001–0.006, and ships one-command Docker recipes.
 
-**SGLang** has an official gfx1151 Docker image (rocm/sgl-dev, rocm-gfx1151.Dockerfile). It needs `--attention-backend triton` and SGLANG_USE_AITER=0. I found no Strix Halo performance data, so maturity is low.
+**SGLang** has an official gfx1151 Docker image (rocm/sgl-dev, rocm-gfx1151.Dockerfile). It needs `--attention-backend triton` and SGLANG_USE_AITER=0. No Strix Halo performance data was found, so maturity is low.
 
 **Verdict:** only worth it for multi-user batch serving. A single-user agent box is better served by the engines above.
 
@@ -190,7 +192,7 @@ DeepSeek V4 Flash is a 284B-total, 13B-active MoE.
 - Antirez's engine, integrated as an experimental Lemonade backend in 11.8 (Aug 2026). AMD's developer playbook calls it "one of the best-performing implementations" on Strix Halo and gives install steps through ai-toolbox-cockpit and a ds4-rocm-10.0 toolbox.
 - Quant sizes: IQ2_XXS (80.8 GB, recommended for 128 GB), hybrid Q2/Q4 (97 GB), Q4 (153 GB, needs two Halo boxes).
 - OpenAI- and Anthropic-compatible endpoints, plus a disk KV cache.
-- A community fork claims up to 32 tok/s decode; I could not verify it.
+- A community fork claims up to 32 tok/s decode (unverified).
 
 **Maya** (kyuz0 `rocm-10.0-maya`) runs GLM-5.3-Flash (94.7 GB) with MTP and DeepSeek-V4.1-Flash with experts read from NVMe. It is limited to one sequence and about 68K context.
 
@@ -233,7 +235,7 @@ Source: https://phoronix.com/news/FastFlowLM-1.0 ; https://amd.com/en/blogs/2026
 
 **LM Studio:** a desktop GUI with Vulkan and newer ROCm llama.cpp runtimes. Its ROCm runtime has had load failures (bug #1395), Linux ROCm on gfx1151 was reported broken earlier in 2026, and it lags upstream. Fine for interactive Windows use, not for a headless 24/7 server.
 
-**MLC-LLM:** still maintained (23.5k stars, last pushed Nov 2026), but I found no 2026 Strix Halo-specific work or benchmarks. Low priority.
+**MLC-LLM:** still maintained (23.5k stars, last pushed Nov 2026), but no 2026 Strix Halo-specific work or benchmarks were found. Low priority.
 
 Source: https://github.com/ollama/ollama/issues/15601 ; https://github.com/lmstudio-ai/lmstudio-bug-tracker/issues/1395 ; https://community.frame.work/t/llms-under-linux-lm-studio-not-using-gpu/75753 ; https://discourse.nixos.org/t/how-to-llama-on-amd-strix-halo/74363
 

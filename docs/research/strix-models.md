@@ -1,4 +1,6 @@
-# strix-models
+# Models for Strix Halo
+
+Design notes from December 2026, written while the models were being chosen. They are not maintained, and none of the figures were measured by this project.
 
 Picks as of December 2026. Most speed figures are single-user community measurements on a Ryzen AI Max+ 395, and they vary by about 2x with backend (Vulkan or ROCm), quant and MTP speculative decoding, so treat them as ranges. Several model names exist only in late-2026 sources, so check each Hugging Face repo before downloading.
 

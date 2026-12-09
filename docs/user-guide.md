@@ -39,6 +39,9 @@ When the installer finishes it prints two addresses and a QR code:
   that the certificate you trust is the box's. The CA can only sign `.local` names, `localhost`
   and private IP addresses, so trusting it does not put your other sites at risk.
 
+Do the setup straight after the install. Until it is finished, anyone who can reach the box on
+your network can complete it and own the box.
+
 Onboarding walks you through these steps:
 
 1. **Passphrase.** At least 10 characters. It is hashed with argon2id and never leaves the box.
@@ -193,7 +196,13 @@ You can also use **Create memory** in the quick menu to tell it something direct
 assistant updates related memories too.
 
 Things you tell it yourself count for more than things it reads in email, chat or on the web.
-Content from those sources cannot overwrite what you said.
+Content that arrives from those sources on its own cannot overwrite what you said. The assistant
+can still save something it read there while it is talking with you, so check Settings → Memory
+when it matters.
+
+**Forget** removes a memory from the assistant's memory, search and the Map at once. It does not
+remove the conversation the memory came from, and it does not undo what Dream already learned
+from it: only **Reset to base** does that. [features.md](features.md#forgetting) has the details.
 
 ## 7. Dream
 
@@ -289,8 +298,10 @@ with its cookies. A profile you never signed in with, such as the default one, m
 anywhere.
 
 **Tools it writes itself.** Ask the assistant to automate something and it can write a small
-Python tool that combines your existing apps. Creating a tool always needs your approval. Tools
-run in an isolated container and call other apps only through the same permissions.
+Python tool that combines your existing apps. Creating a tool always needs your approval, so read
+the code before you approve it. Tools run in a container that cannot reach the box's own services
+and never see your credentials, and they call other apps only through the same permissions. The
+container can reach the internet unless air-gap mode is on.
 **Settings → Tools** lists them with their code: turn one off, or delete it. It also lists the
 skills the assistant can read (bundled site skills, skills from apps and ones added on the box).
 
@@ -326,7 +337,8 @@ itself. You can also ask in Convo: "remind me to call Sam on Friday at 10".
   (your microphone), or **Start online meeting notes** to capture a call from a browser tab on a
   desktop. You get a live transcript, and a summary when you end it.
 
-Speech recognition and synthesis run on the box's CPU. Audio never leaves the box.
+Speech recognition and synthesis run on the box's CPU. Audio never leaves the box. The recording
+of a meeting is kept on the box with its notes, and the app cannot delete it yet.
 
 ## 11. Notifications and ambient light
 
@@ -359,16 +371,20 @@ You still sign in on every device: being on the tailnet is not enough.
 
 ## 13. Privacy and air-gap
 
-- **No telemetry.** The box sends no analytics or crash reports. The only optional outbound call
-  is the update check, which is off until you turn it on in Settings → Privacy (Internet panel).
+- **No telemetry.** The box sends no analytics or crash reports to anyone.
+- **The box does use the internet**, also before you connect anything: the assistant can search
+  the web and open pages, the morning briefing may search for news, links you type are fetched
+  for a preview, and opening the app catalog asks GitHub for its index. The update check is off
+  until you turn it on in Settings → Privacy (Internet panel). [privacy.md](privacy.md) lists
+  every outbound connection and what starts it.
 - **Everything is stored on the box**: conversations, memory, credentials (in an encrypted vault)
-  and browser sessions.
+  and browser sessions. Apart from the vault, the files are not encrypted by opentruffle.
 - **Air-gap mode** (**Settings → Privacy**): the box's firewall blocks every connection from
-  opentruffle to the internet, including from its containers. Only your local network still
-  works. Web search, cloud models, the app catalog, update checks, remote MCP apps and anything
-  else that needs the internet are switched off, and Tailscale is disconnected, so use the LAN
-  address. The **Verify** panel shows the firewall's drop counters and tries a connection that
-  must fail.
+  opentruffle to the internet, including from its containers. Your local network still works,
+  and devices on it can still reach the box. Web search, cloud models, the app catalog, update
+  checks, remote MCP apps and anything else that needs the internet are switched off, and
+  Tailscale is disconnected, so use the LAN address and switch it on from your home network. The
+  **Verify** panel shows the firewall's drop counters and tries a connection that must fail.
 - **Data export** in Settings → Privacy downloads your data.
 - **Internet** settings choose the web search provider: the built-in SearXNG, or Brave or Exa
   with your own key.
@@ -407,14 +423,18 @@ jobs larger than a normal conversation need `standard` or `lean`.
   each kind of trigger (your messages, Home cards, schedules, background work and so on).
   `ot status` shows it too.
 - **Backup**: the box backs up every night at 03:30 and keeps the last 7. **Back up now** takes
-  one immediately. Models are not backed up; they can be downloaded again.
+  one immediately. Models are not backed up; they can be downloaded again. Backups are not
+  encrypted, they stay on the box's own disk, and they do not include attachments, so copy what
+  matters somewhere else yourself ([install.md](install.md#backups)).
 - **Logs**: the recent log, for troubleshooting.
 - **Factory reset**: erases all data and restarts into onboarding. You can keep the downloaded
   models to avoid downloading them again.
 
 To restore a backup, run `ot restore latest` (or a date) from any computer where `ot` is signed
-in: the box restarts with the backup and keeps the current database aside. Restoring and
-resetting from the shell are described in [install.md](install.md#backups).
+in: the box restarts with the backup and keeps the current database aside. Devices and keys you
+removed since that backup stay removed, but the passphrase and recovery codes go back to what
+they were when the backup was made. Restoring and resetting from the shell are described in
+[install.md](install.md#backups).
 
 ## 16. Using the box from other tools
 

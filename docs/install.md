@@ -31,37 +31,67 @@ Set these before installing:
 4. **TPM**: enable it if you can. When a TPM is present, the vault key is
    sealed to it.
 
-Run the checks without changing anything:
+Run the checks without changing anything, from a checkout of this repository:
 
 ```sh
-curl -fsSLO https://github.com/opentruffle/opentruffle/releases/latest/download/install.sh
-sudo bash install.sh preflight
+sudo bash deploy/install.sh preflight
 ```
 
 ## Install
 
-> **No release has been published yet.** Until the first official release, cut
-> one from your fork: set the repository secrets `MINISIGN_SECRET_KEY` and
-> `HF_TOKEN` (a Hugging Face read token from an account that accepted the
-> FLORES+ terms; the release builds the Dream eval pack with it) and the
-> variable `MINISIGN_PUBLIC_KEY`, push a `v<semver>` tag, and let
-> `.github/workflows/release.yml` build the images and the signed tarball. GHCR
-> creates the image packages as private and the installer pulls them without
-> credentials, so make each `ghcr.io/<you>/*` package public (package settings →
-> Change visibility) or the pulls fail with "unauthorized". Then
-> download `install.sh` from your fork's release and run it with
-> `OT_GITHUB_REPO=<you>/opentruffle` (for example
-> `sudo OT_GITHUB_REPO=<you>/opentruffle bash install.sh`). The installer
-> records the repository as `[updates] repo` in `opentruffle.toml`, and both
-> the in-app update check and `install.sh update` read it from there, so later
-> updates need no variable. To move an existing install to another repository,
-> edit that key and restart core, or run
-> `sudo OT_GITHUB_REPO=<owner>/<name> install.sh update` once.
+> **No release has been published yet**, so there is nothing to download from
+> this project. Until the first official release, cut one from your own fork:
+> set the repository secrets `MINISIGN_SECRET_KEY` and `HF_TOKEN` (a Hugging
+> Face read token from an account that accepted the FLORES+ terms; the release
+> builds the Dream eval pack with it) and the variable `MINISIGN_PUBLIC_KEY`,
+> push a `v<semver>` tag, and let `.github/workflows/release.yml` build the
+> images and the signed tarball. GHCR creates the image packages as private and
+> the installer pulls them without credentials, so make each `ghcr.io/<you>/*`
+> package public (package settings → Change visibility) or the pulls fail with
+> "unauthorized".
+>
+> Only run an `install.sh` that comes from a release you trust: it runs as
+> root, and the minisign key it checks the release against is the one stamped
+> into that same file.
+
+Download `install.sh` and its signature from the release, verify the file,
+and only then run it with `OT_GITHUB_REPO` set to the repository the release
+came from:
 
 ```sh
-curl -fsSLO https://github.com/opentruffle/opentruffle/releases/latest/download/install.sh
-sudo bash install.sh
+curl -fsSLO https://github.com/<owner>/opentruffle/releases/latest/download/install.sh
+curl -fsSLO https://github.com/<owner>/opentruffle/releases/latest/download/install.sh.minisig
+minisign -Vm install.sh -P <public key>     # must print "Signature and comment signature verified"
+sudo OT_GITHUB_REPO=<owner>/opentruffle bash install.sh
 ```
+
+**Verify `install.sh` before you run it.** The release workflow signs
+`install.sh` with the same minisign key as the tarball and publishes
+`install.sh.minisig` next to it. `<public key>` is the base64 key line of the
+release key, and you must get it from somewhere other than the file you are
+checking: the key embedded in `install.sh` cannot vouch for `install.sh`,
+because whoever could replace the file could replace the key inside it too.
+For a release you cut from your own fork, it is the second line of the
+`minisign.pub` you generated (the value you stored as `MINISIGN_PUBLIC_KEY`).
+This project has published no release and therefore no key yet; when it does,
+the key will be in the repository, and that copy is the one to use. Install
+`minisign` first if the machine does not have it (`sudo apt install minisign`
+or `sudo dnf install minisign`). If the check fails, do not run the file.
+
+**Always set `OT_GITHUB_REPO=<owner>/opentruffle` on the first run.** Without
+it the installer looks for releases under its built-in default,
+`opentruffle/opentruffle`, which has none. The installer records the
+repository as `[updates] repo` in `opentruffle.toml`, and both the in-app
+update check and `install.sh update` read it from there, so later updates
+need no variable. To move an existing install to another repository, edit
+that key and restart core, or run
+`sudo OT_GITHUB_REPO=<owner>/<name> install.sh update` once.
+
+**Finish onboarding straight after the install.** Until the first-run setup
+has created the account, anyone who can reach the box can complete it and own
+the box, and the LAN listener (`https://opentruffle.local:7443`) is on by
+default. Install with `--no-lan` if you want only the box itself to be able to
+reach onboarding. The same applies after a factory reset.
 
 When `install.sh` is downloaded on its own, it bootstraps:
 
@@ -87,7 +117,7 @@ The installer runs these steps in order. Progress is recorded in
 | 7 | config | Writes `/etc/opentruffle/opentruffle.toml`, creates the vault and VAPID keys with `systemd-creds`, and sets up the LAN CA and certificate |
 | 8 | images | Pulls every image of the release by digest into the service user's rootless Podman: `llama-vulkan` and `gufo` (whatever the profile, so a later switch in Settings finds both), `searxng`, `browser` and `sandbox`. `dream-trainer` is pulled by core on the first Dream night. |
 | 9 | models | Runs `ot models pull --profile P` (plus `--include-dream-base` for the Dream checkpoint). It resumes and verifies sha256. Then downloads the optional reranker model (see below). |
-| 10 | evals | Verifies the Dream eval pack the release ships (`evals/`: the 15 likelihood metrics of the promotion gate and the bundled anchors, each file checked against its sha256) and copies it into `/var/lib/opentruffle/evals`. It runs every time and repairs a damaged copy; a new pack makes the doctor step run the smoke test again. Without a pack Dream runs insights-only and Settings → Dream says why. |
+| 10 | evals | Verifies the Dream eval pack the release ships (`evals/`: the 15 likelihood metrics of the promotion gate and the bundled anchors, each file checked against its sha256) and copies it into `/var/lib/opentruffle/evals`. It runs every time and repairs a damaged copy; a new pack makes the doctor step run the smoke test again. Without a pack Dream runs insights-only and Settings → Dreaming says why. |
 | 11 | units | Installs the Quadlets, the systemd user and root units, the polkit rule and the Avahi service, writes the engine launch environment for the profile and records the profile |
 | 12 | start | Stops the engines the profile does not use, then starts its engines and core, enables Tailscale with `opentruffle` as operator, and enables mDNS |
 | 13 | doctor | Runs `ot doctor` (lowering the core context to 393216 when the benchmark measures more than 16 GB of KV cache and compute; a missing measurement is reported as a warning), plus `ot dream doctor` (the Dream smoke test, which fails before stopping any engine when the eval pack is missing or damaged) |
@@ -225,7 +255,7 @@ it. After a switch in Settings it follows the new profile at the next boot.
 | `/var/lib/opentruffle/` | Data: database, models, adapters, backups and so on. Mode 0700, owned by `opentruffle`. |
 | `/var/lib/opentruffle/evals/` | The Dream eval pack from the active release (about 50 MB); the trainer mounts it read-only. Updates and rollbacks install the pack of the release they switch to. |
 | `/var/lib/opentruffle/run/control.sock` | Core's local control socket (mode 0600): `install.sh profile` and `install.sh airgap` talk to a running core through it |
-| `~opentruffle/.config/containers/systemd/` | Quadlets: `ot-llm-core`, `ot-llm-embed`, `ot-llm-rerank`, `ot-gufo` and the `ot-apps` network |
+| `~opentruffle/.config/containers/systemd/` | Quadlets: the engines `ot-llm-core`, `ot-llm-embed`, `ot-llm-rerank` and `ot-gufo`, the web search and browser containers `ot-searxng` and `ot-browser`, and the `ot-apps` network |
 | `~opentruffle/.config/systemd/user/opentruffle-core.service` | Core, as a systemd user unit |
 | `~opentruffle/.config/systemd/user/opentruffle-engines.service` | Starts the chat engine and the reranker at boot (see below) |
 | `/etc/systemd/system/opentruffle-*.service` | Root helpers: air-gap, air-gap status, LAN mDNS, update, reset |
@@ -330,9 +360,33 @@ destinations:
 - link-local addresses
 - IPv6 ULA addresses
 
+DNS (ports 53 and 853) and Tailscale's address range and interfaces are
+dropped for that UID before those exceptions apply, so a lookup through the
+local resolver or a route through the tailnet does not get around the rule.
+
 Rootless Podman runs under that UID, so the engines and app containers are
 covered too. The rule survives reboots: the `/var/lib/opentruffle/airgap.on`
 marker and `opentruffle-airgap.service` restore it.
+
+What air-gap mode does not do:
+
+- **It does not cut the box off from your local network.** Private and
+  link-local addresses stay reachable on purpose (the PWA, Home Assistant, a
+  LAN ntfy server, WLED). A device on your LAN that forwards traffic, such as
+  a proxy, is therefore still reachable.
+- **It covers the `opentruffle` user only.** Processes of root and of other
+  users, such as the operating system's own package updates and time
+  synchronisation, are not opentruffle's and are not filtered.
+- **Flushing the whole nftables ruleset removes the table** (`nft flush
+  ruleset`, which restarting `nftables.service` does on distributions whose
+  configuration starts with that line), while `opentruffle-airgap.service`
+  still reports active. `install.sh airgap status` and the Verify panel read
+  the loaded rules, so they show it;
+  `sudo systemctl restart opentruffle-airgap.service` loads the table again.
+  This is read from the unit file and has not been tried on a real box.
+
+[privacy.md](privacy.md) lists every outbound connection the software can
+make and whether air-gap mode stops it.
 
 The marker is the single source of truth for air-gap mode. The Settings
 toggle and the shell commands both set or remove it and load or unload the
@@ -398,10 +452,17 @@ sudo install.sh update                 # latest
 sudo install.sh update --version 1.4.2
 ```
 
-Releases come from `[updates] repo` in `opentruffle.toml`
-(`opentruffle/opentruffle` unless the install came from a fork). Setting
-`OT_GITHUB_REPO` for one command overrides it, and `install.sh update` records
-the override in the file.
+Releases come from `[updates] repo` in `opentruffle.toml`, which the install
+recorded (the built-in default when the key is absent is
+`opentruffle/opentruffle`). Setting `OT_GITHUB_REPO` for one command overrides
+it, and `install.sh update` records the override in the file.
+
+**Updates only move forward on their own.** The update check offers a release
+only when its version is higher than the installed one, and the update service
+refuses a staged release that is not newer (every release ever signed still
+verifies, so the signature alone would not stop an old one from being offered
+again). Going back to an older release is a deliberate act by root:
+`sudo install.sh update --version <v>`.
 
 ## Backups
 
@@ -413,6 +474,23 @@ keeps 7 of each:
 
 `sudo install.sh backup` takes one now. Models are not backed up because they
 can be downloaded again.
+
+Know what these backups are before you rely on them:
+
+- **They are not encrypted.** The snapshot is a plain SQLite database
+  (compressed) holding your conversations, memory and the hashes of your
+  passphrase, recovery codes and API keys. It is protected only by the
+  permissions of the data directory (mode 0700, owned by `opentruffle`). The
+  vault file inside the extras archive stays encrypted with the vault key,
+  which is not in the backup.
+- **They are on the same disk as the data.** A backup protects against a bad
+  update or a mistake, not against losing the disk. Copy
+  `/var/lib/opentruffle/backups/` to another machine yourself if you need
+  that, and treat the copy as sensitive.
+- **They do not contain everything.** Attachments and recordings (the blob
+  store), browser profiles, installed apps' data and self-authored tools are
+  not in a backup. **Data export** in Settings → Privacy produces an archive
+  that includes the attachments.
 
 ### Restore
 
@@ -439,7 +517,28 @@ place and starts core again (`--no-start` leaves it stopped).
 
 Either way the current database is kept as
 `db/opentruffle.sqlite.pre-restore-<timestamp>` (with its WAL). Changes made
-after the backup are set aside in that `pre-restore` file, not lost.
+after the backup are set aside in that `pre-restore` file, not lost. These
+files are full copies of the database, credential hashes included, and
+nothing prunes them: delete the ones you no longer need.
+
+A backup holds the sign-in state of the day it was taken, so know what a
+restore does to it:
+
+- **Through core, revocations are kept.** A device that was signed out or
+  removed since the backup stays out, a revoked API key or passkey stays
+  revoked, and a browser whose push subscription was removed gets no
+  notifications. A session, key, passkey or subscription from the backup
+  survives only if the live database still has it.
+- **The passphrase and the recovery codes go back to what they were at the
+  time of the backup.** If you changed the passphrase because it leaked,
+  restoring an older backup makes the old one valid again, and recovery codes
+  used since then work again. Change the passphrase and generate new recovery
+  codes after such a restore.
+- **A restore on the box** (`--local`, `--no-start`, a file path, core down,
+  or the commands below) and the database rollback of a failed update put the
+  database back exactly as it was, without the first step. Afterwards, in
+  Settings → Account, remove the devices and revoke the keys you had removed
+  or revoked since that backup.
 
 Without the CLI, the same by hand:
 
@@ -507,18 +606,15 @@ CI runs all of these through `.github/workflows/images.yml`, which also builds
 the engine images. `.github/workflows/release.yml` builds, pins and signs
 releases.
 
-The test tiers of the workspace (spec §7.1) are root scripts:
+`pnpm test:hw` is the one test tier that needs the installed box. It runs `deploy/test/hw.sh`: the
+engine contract suite against the running engines; `ot doctor` (benchmark, memory, tool-call
+canary) into a scratch directory; the new prefill and decode rates against the installer's
+baseline (`engines/benchmark.json`; it fails when they are more than `OT_HW_PERF_TOLERANCE`
+percent slower, default 10); the LoRA hot-swap of every adapter llama-server loaded
+(`POST /lora-adapters`, each read back and served, scales restored); and the Dream smoke test,
+which loads an adapter into llama-server and restarts the engines (`OT_HW_DREAM=0` skips it). It
+has not been run on a real box yet ([status.md](status.md)).
 
-| Command | Runs on | What it covers |
-| --- | --- | --- |
-| `pnpm test` | macOS, Linux | Every package's unit tests (vitest), the integration suites included |
-| `pnpm test:int` | macOS, Linux | Only the integration suites (server, proactive, sandbox and messaging connectors) composed with `mock-llm` |
-| `pnpm test:e2e` | macOS, Linux | Builds, starts the devworld stack (`packages/devworld/e2e/stack.ts`: the real server, `mock-llm` and the built PWA, seeded with a fictional persona) and runs the Playwright journeys in `tests/e2e` (needs `pnpm exec playwright install chromium webkit` and Node 22.18 or newer) |
-| `pnpm test:containers` | Linux with rootless Podman and Docker | The container tier: the PodmanRunner with a real app image (its MCP port unpublished, reached through the relay, also after every app stopped), sandbox and browser images, the app template, GreenMail and Radicale |
-| `pnpm test:real` | Any machine with a model server | The engine contract suite against a real OpenAI-compatible server: `OT_ENGINE=llamacpp OT_ENGINE_URL=http://127.0.0.1:8080 pnpm test:real` (add `OT_EMBED_URL` for embeddings) |
-| `pnpm test:hw` | The installed Strix Halo box | `deploy/test/hw.sh`: the contract suite against the running engines; `ot doctor` (benchmark, memory, tool-call canary) into a scratch directory; the new prefill and decode rates against the installer's baseline (`engines/benchmark.json`, fails more than `OT_HW_PERF_TOLERANCE`, default 10, percent slower); the LoRA hot-swap of every adapter llama-server loaded (`POST /lora-adapters`, each read back and served, scales restored); and the Dream smoke test, which loads an adapter into llama-server and restarts the engines (`OT_HW_DREAM=0` skips it) |
-
-`.github/workflows/ci.yml` runs lint, typecheck, build and `pnpm test` on
-macOS and Linux, the E2E journeys (Chromium and WebKit on Linux, WebKit on
-macOS), the container tier (`pnpm test:containers`) under rootless Podman on
-Linux and the Dream trainer's CPU tests (`uv run pytest`).
+The other test tiers (`pnpm test`, `pnpm test:e2e`, `pnpm test:containers`, `pnpm test:real`),
+running the project on a laptop, and what `.github/workflows/ci.yml` runs are described in
+[development.md](development.md).

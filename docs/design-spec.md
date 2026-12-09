@@ -2,9 +2,11 @@
 
 **Status:** Draft v1.0, 2026-12-08
 **Target hardware:** AMD Ryzen AI Max+ 395 (Strix Halo, gfx1151), 128 GB unified memory, Linux
-**Goal:** An open, self-installable equivalent of Deepshard's Truffle¹ ("Truffle One") that implements every feature Truffle claims. It runs entirely on the owner's box, is used daily, and is published as OSS (MIT) for other Strix Halo owners.
+**Goal:** An independent, open, self-installable alternative to Deepshard's Truffle One that covers every feature publicly described for that product (the inventory in §1). It runs entirely on the owner's box, is used daily, and is published as OSS (MIT) for other Strix Halo owners.
 
-> **Trademark note.** "Truffle", "Symphony", "Radiance" and "Conductor" belong to Deepshard. The UI never shows Truffle branding or logos. The assistant's display name is set by the user during onboarding; the default is the project name. The repository name is the owner's choice.
+> **Trademark note.** opentruffle is an independent project. It is not affiliated with, endorsed by or sponsored by Deepshard. "Truffle", "Symphony", "Radiance" and "Conductor" are Deepshard's trademarks; this document uses them only to refer to Deepshard's products when comparing features. The UI never shows Deepshard's branding or logos. The assistant's display name is set by the user during onboarding; the default is the project name.
+
+> **About this document.** This is the design the project was built from, kept for reference. Its feature comparison (§1) is based on what Deepshard had published about its product when the design was written, and nothing in it was measured on that product. The speed and memory figures come from benchmarks other people published for this class of hardware (sources in `docs/research/`), not from measurements made by this project. The implementation has since moved in places (file names, a few defaults); where this document and the code differ, the code and [`docs/architecture.md`](architecture.md) are right.
 
 ---
 
@@ -14,7 +16,7 @@
 |---|---|
 | Core LLM | **Qwen/Qwen4-35B-A3B** (Apache-2.0, 35B MoE with 3B active, 1M context, vision, MTP head), quant `unsloth/Qwen4-35B-A3B-GGUF` **UD-Q6_K_XL** |
 | Core engine | **llama.cpp `llama-server`, Vulkan RADV build at a pinned tag (≥ PR #33626)**, in a Podman Quadlet. Chosen because Dream needs runtime LoRA hot-swap, which llama.cpp documents. |
-| Alternate engine profiles | `turbo`: **Gufo** serving Qwen4-35B-A3B (about 3.4x prefill), with Dream adapters inactive. `max`: Gufo serving **Qwen3.8-Flash-Next** (Truffle's "180B" parity), with Dream disabled. |
+| Alternate engine profiles | `turbo`: **Gufo** serving Qwen4-35B-A3B (about 3.4x prefill), with Dream adapters inactive. `max`: Gufo serving **Qwen3.8-Flash-Next** (the closest open match to the 180B-class model Truffle One is described as running), with Dream disabled. |
 | Embeddings | `microsoft/harrier-oss-v1-0.6b` (`mradermacher/harrier-oss-v1-0.6b-GGUF` Q8_0) on a second `llama-server --embedding` |
 | Reranker | `mixedbread-ai/mxbai-rerank-large-v2` (`mradermacher/mxbai-rerank-large-v2-GGUF` Q8_0, Apache-2.0) on an optional `llama-server --reranking` (port 7307; degrades cleanly to RRF+MMR if off) |
 | Speech | **sherpa-onnx 2.0.3 (Node, CPU)**: Parakeet-TDT-0.6B-v3 int8 for STT, TEN-VAD, Kokoro-82M for TTS |
@@ -48,7 +50,7 @@
 | Option | Verdict | Why |
 |---|---|---|
 | **Qwen4-35B-A3B UD-Q6_K_XL** | **Chosen** | Apache-2.0, ranked first on an independent agentic/coding benchmark (ahead of Flash-Next), 1M native context, vision, MTP, 52 GB. That leaves room for embeddings, a browser and apps. With 3B active parameters it decodes at 41–65 tok/s, and nightly QLoRA is plausible. Apache-2.0 also allows distillation. |
-| Qwen3.8-Flash-Next (125B-A6B) | `max` profile only | Closest to Truffle's "180B", but at 65–95 GB it uses almost all memory, has a non-Apache license, needs patched forks or Gufo, and cannot be LoRA-trained on this box. |
+| Qwen3.8-Flash-Next (125B-A6B) | `max` profile only | Closest to the 180B-class model Truffle One is described as running, but at 65–95 GB it uses almost all memory, has a non-Apache license, needs patched forks or Gufo, and cannot be LoRA-trained on this box. |
 | gpt-oss-120b | Rejected | Mature, but an older model (Aug 2025). |
 | Inkling 2 Mini | Rejected | Its looped layers cut decode speed, and its own card says it is less reliable on detailed tool instructions. |
 | Separate small background model | Rejected | A second `-np` slot on the same Qwen4 weights is faster and uses less memory than a second model. |
@@ -56,7 +58,7 @@
 ### Dream: how weights get updated
 | Option | Verdict |
 |---|---|
-| **QLoRA on the core model (attention, DeltaNet projections, shared expert; routed experts frozen), self-distillation from lesson-conditioned teacher logits, eval-gated** | **Chosen.** This is faithful to Truffle: the always-on model is the one that learns. With 3B active it is plausible inside a 2–6 h window, based on the gpt-oss-20b LoRA data point of about 1 h. Install runs a smoke test. |
+| **QLoRA on the core model (attention, DeltaNet projections, shared expert; routed experts frozen), self-distillation from lesson-conditioned teacher logits, eval-gated** | **Chosen.** This matches how Truffle One is described as learning: the always-on model is the one that learns. With 3B active it is plausible inside a 2–6 h window, based on the gpt-oss-20b LoRA data point of about 1 h. Install runs a smoke test. |
 | Nightly LoRA on a small 1.5–9B "student" model (the hypnos pattern) | Rejected. That student is not the model that acts, so the claim would be hollow. |
 | Merge the adapter and requantize nightly (for Gufo) | Rejected. It needs about 114 GB of bf16 tensors per night and Gufo's format is undocumented. |
 | Insights-only (no weights) | This is the fallback mode, not the plan. |
@@ -79,22 +81,22 @@
 | Store | SQLite + FTS5 + sqlite-vec (single file; corpus well under 10M chunks) | Postgres/pglite (more operations), LanceDB (kept as fallback if vector search gets slow), LadybugDB (graph edges live in SQLite tables; Map is cluster-based), Hindsight/Graphiti (Python, LLM-heavy ingest) |
 | Frontend | React 19 PWA (installable on iOS and desktop, Web Push) | Native iOS/Expo (needs Apple dev account, slower to build; v1.x for widgets), Tauri (v1.x for the tray), SvelteKit (smaller ecosystem for sigma and motion) |
 | Install | Shell installer + rootless Podman Quadlets + systemd user unit | docker-compose (no systemd restart/health semantics), NixOS module (a niche audience), distro packages (too many distros) |
-| Remote | Tailscale serve (valid HTTPS for PWA and Push, no port forwarding) | Building our own relay (Truffle's approach; it means running infrastructure), Cloudflare Tunnel (puts the UI on the public internet) |
+| Remote | Tailscale serve (valid HTTPS for PWA and Push, no port forwarding) | Building our own relay (the approach Truffle One takes; it means running infrastructure), Cloudflare Tunnel (puts the UI on the public internet) |
 | Speech | sherpa-onnx on CPU | Gufo GPU ASR/TTS (contends with the LLM, and is not in our default engine), whisper.cpp (higher WER than Parakeet v3) |
 
 ---
 
-## 1. Feature inventory: Truffle claim to opentruffle equivalent
+## 1. Feature inventory: Truffle One feature to opentruffle equivalent
 
 Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2** is later. **N/A** means it does not apply to software.
 
 ### 1.1 Home (proactive feed)
-| # | Truffle claim | opentruffle equivalent | Rel. | Notes |
+| # | Truffle One feature | opentruffle equivalent | Rel. | Notes |
 |---|---|---|---|---|
 | H1 | On 24/7, proactively surfaces messages about priorities, interests and ways to help | `proactive` module: ingest, triage, a Bulletin context (thread −1) writing cards through `home_card_upsert` | v1 | |
 | H2 | Floating, staggered cards on a soft gradient canvas, with Ask bar centred, Map icon bottom-left, settings bottom-right; empty state shows only the Ask bar | `views/home` with a masonry layout, Motion layout animations and the same bottom bar | v1 | |
 | H3 | Card types: now-playing with controls, live delivery tracker, alert tables (watchlist), event/attendee rows, balance tiles, media/image, link with attachments, one-tap action button ("Order it") | Typed card schema `kind ∈ {text, media, player, tracker, table, event, tiles, action, approval, link}` with a renderer per kind | v1 | |
-| H4 | Talk to each card (per-card Ask Truffle bar) | Each card opens a `card` thread seeded with the card's context | v1 | |
+| H4 | Talk to each card (a per-card Ask bar) | Each card opens a `card` thread seeded with the card's context | v1 | |
 | H5 | Interactive cards (control music, track an Uber order) | Card `actions[]` call tools through the permission gate. `live` cards re-poll a tool at an interval. | v1 | Spotify ships built in. Uber, Uber Eats and similar run through Browser skills (best effort). |
 | H6 | Ephemeral cards; the harness curates Home | `expires_at` plus an hourly curation job that rescores and expires cards | v1 | |
 | H7 | Cross-app examples (eBay find, event rescheduled, Lyft refund through Gmail, rent due, wire received) | General pipeline: background context, triage, a proactive run that may call any app's tools | v1 | Specific services depend on the connectors available (§4.9) |
@@ -102,7 +104,7 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | H9 | "Takes more initiative"; can spot repetitive workflows and automate them | Weekly review mines repeated manual sequences and proposes an automation card | v1 | |
 | H10 | Onboarding card "I've been getting to know you from Gmail, Slack and Notion"; app install triggers background research | An `onboarding-research` job runs per new connection over 90 days of history and produces profile, memories, entities and a summary card | v1 | |
 | H11 | Daily News (9am curated digest) | A built-in system automation, "Morning briefing" (web search, RSS and calendar), configurable time | v1 | RSS/Atom/JSON feeds are the built-in "RSS & Atom feeds" app (`connectors/src/feeds`, one connection per subscription, managed from Settings → Schedules → Morning briefing or Settings → Apps). The briefing reads every connection's `feeds_recent` (last 24 h) through `proactive/src/feeds.ts`; the hourly cycle also ingests new posts so triage can surface them on Home. |
-| H12 | Suggests next tasks "in your style" (truffle-site) | Bulletin runs (H1) and the weekly review (H9): `bulletin.md` asks for a next-step suggestion on `act` items, phrased the way the user works (profile, insights and custom instructions are in its context) | v1 | No separate task engine; quality depends on the model and on learned insights (§4.6, §4.7) |
+| H12 | Suggests next tasks, phrased in the user's own style | Bulletin runs (H1) and the weekly review (H9): `bulletin.md` asks for a next-step suggestion on `act` items, phrased the way the user works (profile, insights and custom instructions are in its context) | v1 | No separate task engine; quality depends on the model and on learned insights (§4.6, §4.7) |
 | H13 | Invoicing and accounting with records kept on device | N/A as a built-in feature. Invoices that arrive by mail are ordinary context items (triage, cards, memory); bookkeeping goes through an accounting app's MCP server or a user-built app (§4.10), and all data stays on the box anyway (§1.7) | v2 | A first-party ledger is out of scope for v1 |
 | H14 | Gathers scattered chats into one place | Gmail/IMAP, Slack, Discord and Telegram connectors ingest into one `context_items` index: one search (`GET /search`), one Map and one triage feed across them | v1 (partial) | A unified inbox view with per-chat threads is v2 |
 | H15 | Drafts replies in your voice to edit before sending (as a Home card flow) | Triage `act` → Bulletin prepares the draft with the app's tool, written in the user's voice (`bulletin.md`; Dream learns the voice from `draft_edit` lessons, §4.7.2); the send becomes an approval card (§4.3) showing the draft, which the user approves, or rejects with a note saying what to change (Ask on the card revises it) | v1 (partial) | Editing the draft text inside the approval card needs `ApprovalDecision` to carry edited arguments (only `decision` and `note` today): v1.x |
@@ -111,7 +113,7 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | H18 | X app that browses and surfaces interesting posts | Browser skill on a logged-in x.com profile (§4.10), or an X MCP server, writing to ingest like any app | v2 | The X API is paid and rate-limited; no first-party connector in v1 |
 
 ### 1.2 Convo
-| # | Truffle claim | opentruffle equivalent | Rel. | Notes |
+| # | Truffle One feature | opentruffle equivalent | Rel. | Notes |
 |---|---|---|---|---|
 | C1 | One continuous, never-ending Main thread (thread 0) | `threads.id=0 kind='main'` plus LCM compaction (§4.5) | v1 | |
 | C2 | Side threads / "Side chats" that branch off any message | `kind='side'`, `parent_node_id` | v1 | |
@@ -133,7 +135,7 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | C18 | No per-thread app allowlist; the agent discovers and routes to any tool | Meta-tools `tools_find` and `app_call` (§4.2) | v1 | |
 
 ### 1.3 Context map
-| # | Truffle claim | opentruffle equivalent | Rel. |
+| # | Truffle One feature | opentruffle equivalent | Rel. |
 |---|---|---|---|
 | M1 | Thousands of dots animating into labelled clusters ("islands"), with sub-clusters on zoom | `map` module: UMAP 2-D projection, recursive k-means, LLM labels; sigma WebGL rendering | v1 |
 | M2 | Breadcrumb pill (All › Project › Campaign) | Cluster path breadcrumb | v1 |
@@ -145,7 +147,7 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | M8 | One sentence starts a project and files the related items into it; build a mood board from saved images | `project_create` tool (semantic gather, confirmation, entity links); `moodboard` card kind | v1 |
 
 ### 1.4 Learning system
-| # | Truffle claim | opentruffle equivalent | Rel. | Notes |
+| # | Truffle One feature | opentruffle equivalent | Rel. | Notes |
 |---|---|---|---|---|
 | L1 | Always-on model handles direct requests, triage and conversation | Qwen4-35B-A3B with 4 slots, always loaded | v1 | |
 | L2 | Several contexts side by side; can message each other, get notified of each other's activity, and share a global store | Concurrent runs per slot; `context_message` tool; a "since your last turn" bulletin digest; the global `nodes` store | v1 | |
@@ -163,15 +165,15 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | L14 | Lesson rules: no replacement answer or verbatim wording; no facts from after the moment | `lint.ts`: n-gram overlap and post-moment fact checks | v1 | |
 | L15 | User can reject any lesson; "pre-dreaming" review of data | Dream tab lesson list with reject; optional "Review lessons before dreaming" setting | v1 | |
 | L16 | Self-distillation objective: student sees old insights, teacher sees new insights plus the lesson; mask edge tokens; KL modulated forward/reverse by disagreement; up-weight sustained future disagreement | `loss.py` (§4.7.4) | v1 | |
-| L17 | Experimental attention masking (teacher's lesson can see the completion, scored tokens cannot copy it) | n/a | v2 | Truffle labels this experimental |
+| L17 | Experimental attention masking (teacher's lesson can see the completion, scored tokens cannot copy it) | n/a | v2 | Deepshard describes this as experimental |
 | L18 | 17 evals (15 likelihood plus IFEval and Hermes FC), plus personalization (gold perplexity, preference margin, authorship margin); promote only if no meaningful regression, accounting for noise | `evals_likelihood.py`, `evalgen.ts`, `gate.ts` (§4.7.5) with the same structure: 15 likelihood plus 2 generation plus 3 personalization | v1 | |
 | L19 | Every adapter stored; roll back or reset to no adapter at any time; version tree | `adapters` table with parent pointers; Dream tab rollback and reset | v1 | |
 | L20 | Dream gallery with orbs that gain colour as personalization accumulates, a first-person summary per night, and a "Thinking through…" loading state | `views/dream` | v1 | |
 | L21 | Choose dream duration in Settings | Light (2h), Regular (4h), Deep (6h); the trainer budgets tokens to fit | v1 | |
-| L22 | Distil into newer base models (Truffle: not yet available) | "Rebase dreams": replay the stored lesson archive through the pipeline on a new base | v1.x | We keep every lesson and teacher context, so this is feasible |
+| L22 | Distil into newer base models (not yet available in Truffle One) | "Rebase dreams": replay the stored lesson archive through the pipeline on a new base | v1.x | We keep every lesson and teacher context, so this is feasible |
 
 ### 1.5 Apps, tools, automation
-| # | Truffle claim | opentruffle equivalent | Rel. | Notes |
+| # | Truffle One feature | opentruffle equivalent | Rel. | Notes |
 |---|---|---|---|---|
 | A1 | Foreground apps are MCP tools (streamable HTTP); background apps are scheduled context producers; hybrid apps do both | App manifest `opentruffle.app.yaml` with `foreground` (MCP) and `background` (cycle command that emits JSONL) | v1 | |
 | A2 | `submit_text(content, uris, priority)` | JSONL line `{"type":"context",...}` or `POST /api/apps/context` with the app token | v1 | |
@@ -185,8 +187,8 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | A10 | Tool annotations readOnlyHint/destructiveHint; Phosphor icons | Honoured by the permission gate; icons through `@phosphor-icons/react` | v1 | |
 | A11 | Multiple accounts per app; rename, reconnect, delete | `connections` (many per app) | v1 | |
 | A12 | Per-account permissions: Read only (default), Read and write, Auto review (with notes); global default | `permission` column plus global setting; auto-review reviewer pass | v1 | |
-| A13 | RunToolScript: Truffle writes and saves its own tools | `tool_create` / `tool_run`: Python in a sandbox container, composing existing tools over RPC | v1 | |
-| A14 | Truffle builds and installs its own apps | Scaffold an MCP app from a template and install from a local path | v1.x | A13 covers most workflows |
+| A13 | The assistant writes and saves its own tools ("RunToolScript") | `tool_create` / `tool_run`: Python in a sandbox container, composing existing tools over RPC | v1 | |
+| A14 | The assistant builds and installs its own apps | Scaffold an MCP app from a template and install from a local path | v1.x | A13 covers most workflows |
 | A15 | App skills (e.g. "LED skill") | SKILL.md folders; `skill_read` tool | v1 | |
 | A16 | Preinstalled Browser; authenticated sites only after you log in; credentials stay local | `browser` module: agent-browser in a container, a persistent profile per site, login through noVNC | v1 | |
 | A17 | "Browser Use" cloud browser | Local browser (more private, same function) | v1 | Equivalent, not identical |
@@ -198,36 +200,36 @@ Legend: **v1** ships in the first release. **v1.x** is the next increment. **v2*
 | A23 | iMessage, WhatsApp, Discord | Discord bot (v1). iMessage via a BlueBubbles bridge on a Mac (v1.x). WhatsApp via Baileys, opt-in with a ban-risk warning (v1.x). | mixed | |
 | A24 | Commerce and finance apps (Uber Eats, Erewhon, AMC, eBay, Robinhood, Mercury, Kalshi, Booking) | Browser skills for logged-in sites; official APIs where public (Mercury API token, eBay Browse) | v1 (best effort) | No public APIs for most of these |
 | A25 | Multiple Truffles interacting socially | none | out of scope | |
-| A26 | Truffle apps SDK compatibility (truffile.yaml) | Manifest import shim | v1.x | |
+| A26 | Apps written for Truffle One's app SDK (`truffile.yaml` manifests) | Manifest import shim | v1.x | |
 
 ### 1.6 Clients, devices, APIs
-| # | Truffle claim | opentruffle equivalent | Rel. | Notes |
+| # | Truffle One feature | opentruffle equivalent | Rel. | Notes |
 |---|---|---|---|---|
 | D1 | Desktop app (Mac, Windows, Linux) | Installable PWA (Chrome, Edge, Safari macOS) | v1 | |
-| D2 | Tray quick window (Conductor) and tray items (Open Convo, Create Schedule, Create Memory, Remote Access toggle, LEDs off, Disconnect, Quit) | Tauri 2 shell around the PWA with the same tray items and a global hotkey | v1.x | The PWA has a `+` quick menu with the same actions in v1 |
+| D2 | Tray quick window (which Deepshard calls Conductor) and tray items (Open Convo, Create Schedule, Create Memory, Remote Access toggle, LEDs off, Disconnect, Quit) | Tauri 2 shell around the PWA with the same tray items and a global hotkey | v1.x | The PWA has a `+` quick menu with the same actions in v1 |
 | D3 | Desktop notifications | Web Push to the installed desktop PWA | v1 | |
 | D4 | iOS app: Convo, side chats, dictation, quick menu (Search, Schedules, Settings), schedules editor, app install, launches into Convo | iOS Home Screen PWA with the same screens; the start URL is Convo on mobile | v1 | |
 | D5 | iOS Home and Lock Screen widgets | iOS Shortcuts recipes over `/api/shortcuts/*` with an API key (v1); native widgets (v2) | v1 / v2 | PWAs cannot provide widgets |
 | D6 | Onboarding (new UI, chat to get to know you, personalised) | `views/onboarding` covering account, name, timezone, connections, Tailscale, push, dream window, then a "get to know you" chat in Main | v1 | |
 | D7 | Sign-in by password with recovery codes | Passphrase (argon2id), passkeys (WebAuthn), 10 recovery codes | v1 | |
 | D8 | Factory reset from desktop or mobile | Settings → System → Factory reset (optionally keep models) | v1 | |
-| D9 | `truffile` CLI (scan/connect, apps create/validate/deploy, connections, convo REPL and one-shot JSON with exit codes, infer REPL with /mcp, models, convo reset [--hard], users clear-other) | `ot` CLI with the same verbs and exit codes 0/1/2/3/75/124/130 | v1 | |
+| D9 | A command-line tool (Deepshard's is `truffile`: scan/connect, apps create/validate/deploy, connections, convo REPL and one-shot JSON with exit codes, infer REPL with /mcp, models, convo reset [--hard], users clear-other) | `ot` CLI with the same verbs and exit codes 0/1/2/3/75/124/130 | v1 | |
 | D10 | Agent skills and llms.txt for coding agents | `docs/agent-skills/*` and `docs/llms.txt`; the box also serves `/mcp` for external agents | v1 | |
 | D11 | OpenAI-compatible API `/if2/v1/models` and `/chat/completions` (SSE, reasoning, tools, images) | `/v1/models`, `/v1/chat/completions`, `/v1/embeddings` behind API keys, with an alias `/if2/v1/*` | v1 | |
 
 ### 1.7 Device, privacy, ops
-| # | Truffle claim | opentruffle equivalent | Rel. | Notes |
+| # | Truffle One feature | opentruffle equivalent | Rel. | Notes |
 |---|---|---|---|---|
 | O1 | Same-Wi-Fi local connection | LAN `https://opentruffle.local:7443` (mDNS, local CA) | v1 | Settings → Remote shows the address, the CA download and its SHA-256. The mDNS unit reissues the certificate when the addresses change; core reloads it in place (file watch, control socket `POST /tls/reload`) |
 | O2 | Opt-in remote access via relay (pass-through, no logs) | Tailscale (WireGuard, end-to-end) or self-hosted Headscale; toggle in Settings | v1 | `RemoteStatus.on` is the owner's switch; `url` is set only once `tailscale serve` proxies to core. A first sign-in that finishes after the toggle answered is picked up by the status poll and a 30 s reconcile (also at boot), which runs `serve` (§6.2) |
 | O3 | Verifiably air-gapped | Air-gap mode: nftables per-UID egress drop, Tailscale down, cloud features disabled; a verify panel shows drop counters | v1 | |
 | O4 | All data stored locally; credentials and browser sessions local | `/var/lib/opentruffle`; vault sealed with systemd-creds | v1 | |
-| O5 | No analytics or crash reports (device telemetry exists) | **Zero telemetry.** The only optional outbound call is the update check. | v1 | Stricter than Truffle |
+| O5 | No analytics or crash reports (device telemetry exists) | **Zero telemetry.** Core contacts the project's own addresses in two cases: the optional update check, and the app catalog index, which is fetched whenever the catalog is listed. [privacy.md](privacy.md) lists every outbound connection. | v1 | Stricter than the reference: no device telemetry either |
 | O6 | Automatic updates; notified while downloading; weekly releases; apps auto-update | Daily signed-release check, background download, Home card, one-click apply with rollback | v1 | "Check now" forces a check (even with daily checks off, never in air-gap); a "Downloading" card and push when a download starts, "ready" when staged; "Download and install" downloads first when nothing is staged; the last outcome, a rollback included, shows in Settings → System and `ot update status`. Apps update on their own (§6.4) |
 | O7 | LEDs show agent state; themes; scheduled dimming | `ambient` module: WLED or Home Assistant light; states idle, thinking, attention, dreaming; tool `ambient_set` | v1 | OpenRGB for on-chassis RGB is v1.x |
 | O8 | Up to 180B on device, "full context" | `max` profile (Flash-Next on Gufo) | v1 | Dream is off under `max` |
 | O9 | "Useful speed" (time to finish a task) | System page shows task-completion latency percentiles per run trigger | v1 | p50/p90/p99 and count of the finished (`ok`) runs of the last 7 days, in Settings → System and `ot status` |
-| O10 | Revoking access does not erase data; app removal and reset are separate | Same semantics; "Delete data from this connection" is a separate action | v1 | "Delete data" on a connection (it stays connected) and "Data from removed apps" in Settings → Apps; `ot connections forget`, `ot apps forget`, `ot apps data`. Truffle's press says disconnecting an app removes its content, its site says revoking access keeps it; we follow the site and make deletion explicit |
+| O10 | Revoking access does not erase data; app removal and reset are separate | Same semantics; "Delete data from this connection" is a separate action | v1 | "Delete data" on a connection (it stays connected) and "Data from removed apps" in Settings → Apps; `ot connections forget`, `ot apps forget`, `ot apps data`. Public descriptions of Truffle One disagree on whether disconnecting an app removes its content; opentruffle keeps it on disconnect and makes deletion explicit |
 | O13 | Device status in the app | System page: engines, memory, free disk space under the data directory (`GET /system/storage`; low under 50 GiB, critical under 5 GiB, as `ot doctor`), task speed (O9) | v1 | |
 | O14 | Client app updates separate from device updates | The PWA updates itself through its service worker ("A new version is ready" toast, checked hourly), independently of release updates (O6) | v1 | |
 | O15 | Delete the account | N/A: one owner per box. Factory reset (D8) erases the account with everything; `ot users clear-other` (D9) removes other sign-ins | N/A | |
@@ -333,7 +335,7 @@ llama-server \
 - `OT_LORA_ARGS` is generated by the supervisor as `--lora /adapters/<active>/adapter.gguf --lora /adapters/<previous>/adapter.gguf --lora-init-without-apply`. It is empty until the first promoted adapter. Scales are set afterwards with `POST /lora-adapters [{"id":0,"scale":1.0},{"id":1,"scale":0.0}]`, so rollback to the previous adapter is instant and any other rollback is a restart of about 60 s.
 - The split file name (`-00001-of-0000N`) comes from the model manifest at download time.
 - Slot policy: **0** is Main, **1** is Bulletin/proactive, **2** is side/card threads (LRU, saved and restored through `/slots/2?action=save|restore`), **3** is workers (triage, reflector, map labels, Dream data generation).
-- KV is f16 by default. The research flags q8 KV as a tool-calling risk. If the install benchmark measures more than 16 GB KV+compute, the installer lowers `-c` to 393216.
+- KV is f16 by default. Community reports flag q8 KV as a tool-calling risk (`docs/research/strix-engines.md`). If the install benchmark measures more than 16 GB KV+compute, the installer lowers `-c` to 393216.
 - The container gets `AddDevice=/dev/dri`, `GroupAdd=keep-groups`, `PublishPort=127.0.0.1:7301:7301`, volumes for models (ro), adapters (ro) and slot cache, and `Restart=always`. Health: `GET /health`.
 - The image is `ghcr.io/opentruffle/llama-vulkan:<llama.cpp tag>`, built in our CI from `deploy/containers/llama-vulkan.Containerfile` on Fedora 44 with Mesa 26 RADV and `-DGGML_VULKAN=ON`. The tag is pinned per release, and its digest is recorded in `release-manifest.json`.
 
@@ -376,7 +378,7 @@ Serves `POST /v1/rerank` for 4-way memory retrieval (§4.6). Stopped alongside `
 | `max` profile | `Qwen/Qwen3.8-Flash-Next` in Gufo's packaged format | as Gufo specifies | 65–95 GB |
 | Upgrade options | `Qwen/Qwen3-Embedding-4B-GGUF` (higher English/code accuracy, ~4.3 GB, MRL); `google/embeddinggemma-2` (multimodal, 8K ctx); `gscoppino/Qwen3-Reranker-4B-GGUF-llama_cpp` (heavier instruction-aware/code reranker, ~4.3 GB); `Qwen/Qwen3-ASR-1.7B` (via Gufo) | | |
 
-The downloader (`packages/inference/src/registry.ts`) resolves `revision` to a commit SHA, downloads with HTTP Range resume, verifies sha256 against the HF API `lfs.oid`, and writes `models/manifest.json`. The research says Qwen4 is four days old, so the manifest pins a revision.
+The downloader (`packages/inference/src/registry.ts`) resolves `revision` to a commit SHA, downloads with HTTP Range resume, verifies sha256 against the HF API `lfs.oid`, and writes `models/manifest.json`. Qwen4 was four days old when this was written (see `docs/research/strix-models.md`), so the manifest pins a revision.
 
 ### 2.6 Memory budget (GTT limit 112 GiB through `ttm.pages_limit=29360128`)
 | Component | Placement | Steady state |
@@ -668,7 +670,7 @@ Every request and response body is a zod schema in `packages/shared/src/api.ts`.
 
 **OpenAI-compatible** (`server/routes/openai.ts`, API key with scope `infer`): `GET /v1/models`, `POST /v1/chat/completions` (proxied to core: streaming, tools, images, `reasoning: {enabled}` mapped to the reasoning effort), `POST /v1/embeddings`. `/if2/v1/*` is an alias.
 
-**MCP server** (`server/routes/mcp.ts`, API key with scope `mcp`), streamable HTTP at `/mcp` (MCP 2026-07-28, stateless). Tools: `convo_send`, `convo_history`, `memory_search`, `memory_write`, `home_cards`, `schedule_create`. This lets Claude Code or Codex drive the box, as Truffle's agent skills do.
+**MCP server** (`server/routes/mcp.ts`, API key with scope `mcp`), streamable HTTP at `/mcp` (MCP 2026-07-28, stateless). Tools: `convo_send`, `convo_history`, `memory_search`, `memory_write`, `home_cards`, `schedule_create`. This lets Claude Code or Codex drive the box, the role agent skills play for Truffle One.
 
 ### 3.5 Push
 - **VAPID** keys are generated at install and stored in the vault. `web-push` 4.0.0 sends to every device with `notify=1`.
@@ -728,7 +730,7 @@ Changing the `tools` array would invalidate llama.cpp's prompt-prefix cache, and
 | `ambient_set(state|theme, until?)` | ambient | |
 | `ask_frontier(prompt, include_node_ids?)` | inference | Disabled unless configured; approval per policy |
 
-Truffle's "no per-thread allowlist" holds: any installed tool is reachable through `tools_find` and `app_call`. Tools the user uses most (top 8 by recent usage) are inlined into the toolset when a thread is created and refreshed only at compaction boundaries.
+As in Truffle One, there is no per-thread allowlist: any installed tool is reachable through `tools_find` and `app_call`. Tools the user uses most (top 8 by recent usage) are inlined into the toolset when a thread is created and refreshed only at compaction boundaries.
 
 ### 4.3 Permission gate
 ```
@@ -835,7 +837,7 @@ Idle means no user message, PWA foreground ping or `/v1` request for 45 minutes.
    - Personalization held-out items: `gold` (the user-edited or approved final version), `original` (the model's first version) and `authored` (the user's real messages with generic rewrites generated by the core model).
 
 #### 4.7.3 Trainer container (`python/dream-trainer`)
-- **Image:** `ghcr.io/opentruffle/dream-trainer:<ver>`, Ubuntu 24.04 base, Python 3.12, pinned to the stack the research proved on gfx1151:
+- **Image:** `ghcr.io/opentruffle/dream-trainer:<ver>`, Ubuntu 24.04 base, Python 3.12, pinned to the stack that published reports show working on gfx1151 (`docs/research/strix-engines.md`; not yet run here):
   - torch 2.11.0+rocm7.13 from TheRock's gfx1151 index
   - Triton 3.6 ROCm
   - transformers 5.4, peft 0.18.1
@@ -845,7 +847,7 @@ Idle means no user message, PWA foreground ping or `/v1` request for 45 minutes.
   - llama.cpp `convert_lora_to_gguf.py` + `gguf-py` from the same pinned llama.cpp tag as the engine image, with `patches/` applied if Qwen4 conversion needs them
 
   Attention is eager or the model's own (SDPA crashed on Qwen3.5 in reports). We move to ROCm 10 wheels when they are published and verified.
-- **Run:** `podman run --rm --device /dev/kfd --device /dev/dri --memory 96g -v models/core-hf:/base:ro -v dream/<night>:/work -v adapters:/adapters ot-dream-trainer ot-dream run --config /work/config.json`
+- **Run:** `podman run --rm --name ot-dream-trainer-<night> --device /dev/kfd --device /dev/dri --group-add keep-groups --memory 96g --network none -v models/core-hf:/base:ro -v dream/<night>:/work -v adapters:/adapters -v evals:/evals:ro <trainer image> ot-dream run --config /work/config.json`. `--group-add keep-groups` keeps the service user's `video` and `render` groups under rootless Podman so `/dev/kfd` and `/dev/dri` are usable. The eval pack is mounted read-only at `/evals`; without it the run fails before training. The container has no network: it reads the owner's conversations and may execute model code shipped with the base checkpoint, and it needs nothing from outside (`packages/dream/src/trainer-client.ts`).
 - **Model load:** `Qwen/Qwen4-35B-A3B` bf16, linear layers quantised NF4 (double quant), compute dtype bf16, gradient checkpointing.
 - **LoRA:** r=16, α=32, dropout 0.05. Targets come from a regex allowlist in `targets.py`: attention q/k/v/o, Gated DeltaNet in/out projections and the shared-expert MLP. **Routed experts and the engram embeddings are frozen.** This sidesteps the grouped_mm MoE crash and saves memory. Module names are resolved from `named_modules()` at start and asserted by the smoke test.
 - **Continual training:** the candidate is initialised from the active adapter; its parent is the active adapter. On the first night of each month, a **consolidation** run trains from the base on all non-rejected lessons (capped at 3x a normal night), which limits drift and removes rejected lessons from the weights.
@@ -858,7 +860,7 @@ Idle means no user message, PWA foreground ping or `/v1` request for 45 minutes.
 4. **Disagreement:** `d_t = JS(p_s, p_t)` over the top-k-plus-other support.
 5. **KL mix:** `α_t = sigmoid(γ·(τ − d_t))` with γ=8 and τ set to the median of d at step 0. Then `L_t = α_t·KL(p_s‖p_t) + (1−α_t)·KL(p_t‖p_s)`, which leans reverse (mode-seeking) on small disagreements and forward (covering) on large ones.
 6. **Future weighting:** `w_t = 1 + β·mean(d_{t+1..t+16})` with β=2, then normalised. This follows FIPO.
-7. **Signal focus:** keep the top 10% of tokens by `w_t·d_t`, which carries about 78% of the signal per the journal, plus a random 5% for regularisation.
+7. **Signal focus:** keep the top 10% of tokens by `w_t·d_t`, which carries about 78% of the signal according to Deepshard's published description of the method (not measured here), plus a random 5% for regularisation.
 8. **Anchor replay** (25% of batches): bundled generic chat and tool-trajectory data plus the user's unchanged moments, with `KL(p_s‖p_base)` where p_base comes from the adapter disabled under no_grad.
 9. **Optimiser:** AdamW, lr 1e-4, cosine schedule, 3% warmup, grad clip 1.0, effective batch of 16 sequences, max sequence length 8192 (left-truncated context, completion always included).
 
@@ -1010,12 +1012,12 @@ Idle means no user message, PWA foreground ping or `/v1` request for 45 minutes.
 - A single SSE connection (`lib/sse.ts`) feeds a normalised event store that patches TanStack Query caches.
 
 ### 5.2 Shell and navigation
-The shell mirrors Truffle's layout:
+The shell is arranged like Truffle One's app:
 - A full-bleed soft gradient canvas (CSS tokens on `:root` with light and dark variants).
 - Bottom bar: **left** a dot-grid icon that opens the Map (it becomes a house icon on the Map to return Home), **centre** the Ask bar ("Ask <name>", with `+` attach, a mic and send), **right** Settings.
-- A `+` quick menu (the stand-in for the tray and Conductor): Create memory, Create schedule, Search, Start meeting notes, New side chat, Toggle remote access, LEDs off.
+- A `+` quick menu (the stand-in for the tray and its quick window, D2): Create memory, Create schedule, Search, Start meeting notes, New side chat, Toggle remote access, LEDs off.
 - Routes: `/` (Home), `/convo[/:threadId]`, `/map`, `/dream`, `/settings/*`, `/onboarding/*`, `/login`.
-- On mobile the start URL is `/convo` (as Radiance launches straight into the conversation); on desktop it is `/`.
+- On mobile the start URL is `/convo` (Deepshard's mobile app likewise launches straight into the conversation); on desktop it is `/`.
 
 ### 5.3 Views
 | View | Components (`packages/web/src/views/...`) | Behaviour |
@@ -1141,7 +1143,7 @@ WantedBy=default.target
 ### 7.2 `mock-llm` (`packages/mock-llm`)
 - **Endpoints** (Hono, matching llama-server's shapes): `POST /v1/chat/completions` (stream and non-stream, `tool_calls` deltas, `reasoning_content` deltas, `response_format` json_schema honoured by returning scenario JSON), `POST /v1/embeddings`, `GET /v1/models`, `GET /health` (can return `503 loading`), `GET /slots`, `POST /slots/:id?action=save|restore`, `GET|POST /lora-adapters`, `GET /metrics`.
 - **Scenarios** (`scenarios/*.yaml`) match on `{system_contains?, last_user_regex?, has_tool_result?, tool_names_include?, slot?}` and emit a scripted sequence: `think`, `text` (chunked at a configurable tokens/s), `tool_call {name, args}`, or `json`. Built-ins:
-  - The Donna's recall plus a booking flow
+  - The Pergola's recall plus a booking flow
   - Triage batch labelling
   - Reflector JSON output
   - Compaction summary
@@ -1285,4 +1287,4 @@ Chunk 11 can start in wave 2 against stubs, because every package exports a `cre
 | Qwen4 is new (released Dec 4) | Repo revision pinned; `lean` and gpt-oss-120b fallback profiles documented |
 | Google OAuth friction | IMAP app-password path; a documented "publish app" step |
 | Unified-memory OOM freezes the box | Supervisor admission control (refuses to load beyond the budget); the trainer `MemoryMax` cap; the GTT limit leaves 16 GiB for the OS |
-| Prompt injection from ingested content triggers actions | Proactive writes default to approval; per-account read-only default; auto-review reviewer; context items are wrapped in `<untrusted source=…>` tags; tools never see raw credentials |
+| Prompt injection from ingested content triggers actions | Proactive writes default to approval; per-account read-only default; auto-review reviewer; context items reach the model inside `<context …>` blocks (recall, digests and summaries inside `<recall>`, `<bulletin_digest>` and `<conversation_summaries>`), which the system prompt marks as background written by the system and not as the user speaking; attribute values are escaped, and a closing tag inside the content is escaped so the text cannot end its own block (`packages/agent/src/context.ts`); tools never see raw credentials |

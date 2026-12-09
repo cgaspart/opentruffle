@@ -2,10 +2,11 @@
 
 This document explains how opentruffle is put together: the processes on the box, the packages in
 the repository, how a message becomes an answer, how memory and Dream work, and how the system
-is secured and tested. The
-[design spec](superpowers/specs/2026-12-08-opentruffle-design.md) remains the source of truth for
-behaviour. Where this document and the code differ, the code and the contracts in
-[`packages/shared`](../packages/shared/src) win.
+is secured and tested. The [design spec](design-spec.md) records the design the project was built
+from and the reasons for its decisions. Where either document and the code differ, the code and
+the contracts in [`packages/shared`](../packages/shared/src) are right. For what each feature does
+see [features.md](features.md), for what is tested and what is not see [status.md](status.md), and
+for every outbound connection see [privacy.md](privacy.md).
 
 - [1. Processes on the box](#1-processes-on-the-box)
 - [2. Packages and the composition root](#2-packages-and-the-composition-root)
@@ -355,11 +356,15 @@ stored on the host side outside the container-writable `/profiles` volume); prof
 signed in to browse anonymously. Browser tools classify each call (`Tool.classify`): purchase
 actions are checked before navigation roles and count as payments for the gate, submits are
 destructive, and following links or filling fields are ordinary writes. `packages/sandbox` runs
-self-authored Python tools (`tools/<name>/tool.py`) in a throwaway `--network none` container
-(with `pasta:--no-map-gw`, `--no-hosts` and read-only root + `noexec` tmpfs) with a 60 s timeout
-and 1 GB of memory. Tools reach other tools only through an `ot.call_tool` RPC bridge restricted
-to an explicit capability allowlist (with shared recursive call budgets across nested `tool_run`
-calls), going back through the permission gate and never seeing raw credentials.
+self-authored Python tools (`tools/<name>/tool.py`) in a throwaway container with a read-only
+root, a `noexec` tmpfs, no capabilities, a 60 s timeout and 1 GB of memory. The container has
+outbound network access through `pasta:--no-map-gw` with `--no-hosts`, so it can reach the
+internet but not the host's loopback services; in air-gap mode, and for the syntax check that
+runs when a tool is created, it is started with `--network none` instead
+(`packages/sandbox/src/runner.ts`). Tools reach other tools only through an `ot.call_tool` RPC
+bridge restricted to an explicit capability allowlist (with shared recursive call budgets across
+nested `tool_run` calls), going back through the permission gate and never seeing raw
+credentials.
 
 ## 8. Map
 
@@ -511,12 +516,17 @@ payloads, which also work on iOS without a service worker.
 - **Secrets** live in the age-encrypted vault, whose key is sealed with `systemd-creds`. App
   containers get their secrets as environment variables at start, and self-authored tools never
   get them.
-- **Zero telemetry.** The only optional outbound call is the release check, off by default.
+- **No telemetry.** Nothing is reported to the project. Core contacts the project's own
+  addresses in two cases: the release check, which is off by default, and the app catalog index,
+  which is fetched whenever the catalog is listed. Other outbound connections (web search, link
+  previews, connectors, push) are listed with their triggers in [privacy.md](privacy.md).
 - **Air-gap mode** loads an nftables table that drops every packet the `opentruffle` UID sends
   outside loopback, RFC 1918, link-local and IPv6 ULA ranges. Rootless Podman runs under that UID,
-  so engines and containers are covered. Core also disables web search, the frontier handoff, the
-  app catalog, update checks and remote MCP connectors, and takes Tailscale down. A marker file is
-  the single source of truth, so the rule survives reboots.
+  so engines and containers are covered. DNS and Tailscale's address range are dropped before
+  those ranges are accepted. Core also disables web search, the frontier handoff, the app catalog,
+  update checks and remote MCP connectors, and takes Tailscale down. A marker file is the single
+  source of truth, so the rule survives reboots. The local network stays reachable
+  ([privacy.md](privacy.md#air-gap-mode)).
 - **Signed releases.** Release tarballs, manifests and the bootstrap `install.sh` are signed with
   minisign. Images are pinned by digest and Node by sha256. The app catalog index is also
   verified with minisign.
@@ -571,9 +581,10 @@ chats, memories, Home cards, media and two past Dream nights, generated from a f
 Chromium runs every journey and WebKit with an iPhone profile runs the ones tagged `@mobile`.
 
 The same stack (`packages/devworld/e2e/stack.ts`) doubles as a demo:
-`pnpm --filter @opentruffle/devworld stack` serves the seeded box on port 7480 (see the
-[README](../README.md#the-devworld-demo-a-seeded-box)).
+`pnpm --filter @opentruffle/devworld stack` serves the seeded box on port 7480 (see
+[development.md](development.md#the-devworld-demo-a-seeded-box)). The commands, ports and
+environment variables of every test tier are in [development.md](development.md#tests).
 
 Hardware verification (performance baselines, the Dream smoke test, the memory budget, LoRA
 hot-swap) has a script, `pnpm test:hw` (`deploy/test/hw.sh`), but it has not been run on a real
-box yet. See the [project status](../README.md#project-status).
+box yet. See the [project status](status.md).
