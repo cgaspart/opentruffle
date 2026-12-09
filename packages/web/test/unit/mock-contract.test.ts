@@ -181,6 +181,13 @@ describe('mock backend against the shared contract', () => {
     expect(hits[0]!.snippet).toContain('<mark>');
   });
 
+  it('answers the tool icon lookup every trace makes', async () => {
+    await login();
+    // A missing route here made the query fail, so each trace that mounted asked again, and a
+    // request landing after a session expired signed the page out before a test meant it to.
+    expect(await api.call('GET /tools/icons')).toEqual({ icons: {} });
+  });
+
   it('uploads attachments by content hash and transcribes audio', async () => {
     await login();
     const file = new File([new Uint8Array([1, 2, 3])], 'notes.txt', { type: 'text/plain' });

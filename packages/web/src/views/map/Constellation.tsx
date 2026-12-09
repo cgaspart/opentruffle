@@ -31,6 +31,8 @@ const SIDE_MARGIN = 12;
 const BAND_MARGIN = 8;
 /** Height of the "People here" strip and of the "Showing N of M" pill, plus their spacing (px). */
 const STRIP_ROOM = 48;
+/** How long the insets must hold still before the cards are laid out again (ms). */
+const INSETS_SETTLE_MS = 400;
 
 interface Layout {
   pos: Map<string, Coordinates>;
@@ -102,8 +104,12 @@ export function Constellation({
   const anyHighlighted = !!highlighted && cards.some((c) => highlighted.has(c.id));
 
   // Lay the cards out against the camera actually showing the cluster: captured once flights
-  // and zoom gestures have settled, kept while more cards arrive, re-captured on resize. Inset
-  // changes alone (the answer sheet growing) never re-lay the cards: the camera did not move.
+  // and zoom gestures have settled, kept while more cards arrive, re-captured on resize. A change
+  // of the insets (the answer sheet) keeps the camera and re-lays the cards into the new band,
+  // but only once it has settled (see below).
+  const relay = useRef<(() => void) | null>(null);
+  /** The insets the current layout was made for. */
+  const laidOutFor = useRef<Insets | null>(null);
   useEffect(() => {
     const camera = sigma.getCamera();
     let pending = true;
@@ -122,6 +128,7 @@ export function Constellation({
       }
       pending = false;
       const ins = insetsRef.current;
+      laidOutFor.current = ins;
       const at = { cameraState: ref.camera };
       const center = sigma.graphToViewport({ x: cluster.x, y: cluster.y }, at);
       const card = width < 640 ? CARD_SMALL : CARD;
@@ -151,15 +158,28 @@ export function Constellation({
     };
     const onResize = () => compute(true);
     compute(false);
+    relay.current = () => compute(false);
     camera.on('updated', settle);
     const offLand = flights.onLand(settle);
     sigma.on('resize', onResize);
     return () => {
+      relay.current = null;
       camera.off('updated', settle);
       offLand();
       sigma.off('resize', onResize);
     };
   }, [sigma, flights, cluster, cards]);
+
+  // The answer sheet opening, closing or collapsing changes the free band. The cards move into
+  // the new band once it has stopped changing: a sheet that grows line by line while its answer
+  // streams must not shuffle them on every line, and one that has closed must not leave them
+  // squeezed into the strip that used to be above it.
+  useEffect(() => {
+    const used = laidOutFor.current;
+    if (!used || (used.top === insets.top && used.bottom === insets.bottom)) return;
+    const t = setTimeout(() => relay.current?.(), INSETS_SETTLE_MS);
+    return () => clearTimeout(t);
+  }, [insets.top, insets.bottom]);
 
   // Follow the camera on every frame (placed before paint so new cards never flash at 0,0).
   useLayoutEffect(() => {
@@ -252,10 +272,11 @@ export function Constellation({
                     aria-label={item.title}
                     className={cx(
                       'glass-strong pointer-events-auto block size-full overflow-hidden rounded-[18px] text-left transition-[transform,box-shadow,opacity] duration-200 ease-[var(--ease-out-quint)] hover:[transform:translateZ(60px)_scale(1.14)] hover:opacity-100 focus-visible:[transform:translateZ(60px)_scale(1.14)] focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none',
+                      // One shadow each, float included: it replaces the glass surface's own shadow.
                       selectedId === item.id
-                        ? 'ring-2 ring-accent'
+                        ? 'shadow-[0_0_0_2px_var(--accent),var(--shadow-float)]'
                         : highlighted?.has(item.id)
-                          ? 'shadow-[0_0_0_4px_var(--accent-soft)] ring-2 ring-accent'
+                          ? 'shadow-[0_0_0_2px_var(--accent),0_0_0_6px_var(--accent-soft),var(--shadow-float)]'
                           : anyHighlighted && 'opacity-55',
                     )}
                   >

@@ -9,6 +9,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakeClock, createJobQueue, createMemoryLogger, newId } from '@opentruffle/kernel';
@@ -32,7 +34,7 @@ import {
   staticKeySource,
 } from '../src/index.js';
 import { apps, type Harness, harness, json, offlineFetch, TEST_VAULT_KEY, toolCtx, until } from './helpers.js';
-import { startMockMcp } from './mock-servers.js';
+import { mcpRpc, startMockMcp } from './mock-servers.js';
 
 const { log } = createMemoryLogger('silent');
 
@@ -510,6 +512,53 @@ describe('sandbox policy, git staging and build paths', () => {
     expect(readdirSync(checkout)).toHaveLength(0);
     expect(existsSync(join(h.dataDir, 'apps', 'dev.example.staged'))).toBe(false);
   });
+
+  it('an app from git or a folder cannot take the id of a built-in app, installed or not, nor a tool.* id', async () => {
+    const calendar: BuiltinApp = {
+      manifest: {
+        manifest_version: 1,
+        bundle_id: 'dev.opentruffle.caldav',
+        name: 'Calendar (CalDAV)',
+        connections: 'multi',
+        requires_internet: false,
+      },
+      foreground: () => [],
+    };
+    h = harness({ builtinApps: [calendar] });
+    m = apps(h, { exec: gitExec(() => src), processRunner: createProcessRunner({ log }) });
+    writeApp(src, [], 'dev.opentruffle.caldav');
+    const refused = async (req: { source: string }, why: RegExp) => {
+      const s = await m!.install(req);
+      const done = (await m!.installer.settled(s.id))!;
+      expect(done, req.source).toMatchObject({ status: 'error' });
+      expect(done.error, req.source).toMatch(why);
+    };
+
+    // Nobody holds the id yet: the built-in has never been connected on this box.
+    expect(m.repo.app('dev.opentruffle.caldav')).toBeFalsy();
+    await refused({ source: 'https://git.test/app.git' }, /id of the built-in app Calendar \(CalDAV\)/);
+    await refused({ source: src }, /id of the built-in app Calendar \(CalDAV\)/);
+    expect(m.repo.app('dev.opentruffle.caldav')).toBeFalsy();
+    // The refused checkout is not left staged.
+    expect(readdirSync(join(h.dataDir, 'apps', '.checkout'))).toHaveLength(0);
+
+    // The built-in installs under its own id, and the id stays refused to others afterwards.
+    const own = await m.install({ source: 'dev.opentruffle.caldav' });
+    expect((await m.installer.settled(own.id))!).toMatchObject({ status: 'done', error: null });
+    expect(m.repo.app('dev.opentruffle.caldav')).toMatchObject({ source: 'builtin', name: 'Calendar (CalDAV)' });
+    await refused({ source: 'https://git.test/app.git' }, /id of the built-in app/);
+    expect(m.repo.app('dev.opentruffle.caldav')).toMatchObject({ source: 'builtin', name: 'Calendar (CalDAV)' });
+
+    // `tool.<name>` is where the assistant's own tools keep their context items.
+    writeApp(src, [], 'tool.weather');
+    await refused({ source: src }, /reserved for the assistant's own tools/);
+    expect(m.repo.app('tool.weather')).toBeFalsy();
+
+    // Any other id installs as before.
+    writeApp(src, [], 'dev.example.calendar');
+    const other = await m.install({ source: src });
+    expect((await m.installer.settled(other.id))!).toMatchObject({ status: 'done', error: null });
+  });
 });
 
 describe('app skills (A15)', () => {
@@ -596,7 +645,7 @@ describe('supervised background processes ({kind: always})', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const install = async (script: string) => {
+  const install = async (script: string, backoff = '2s') => {
     writeFileSync(
       join(dir, 'opentruffle.app.yaml'),
       [
@@ -606,7 +655,7 @@ describe('supervised background processes ({kind: always})', () => {
         'requires_internet: false',
         'background:',
         '  command: ["sh", "watch.sh"]',
-        '  default_schedule: { kind: always, restart_backoff: 2s }',
+        `  default_schedule: { kind: always, restart_backoff: ${backoff} }`,
       ].join('\n'),
     );
     writeFileSync(join(dir, 'watch.sh'), script);
@@ -631,6 +680,19 @@ describe('supervised background processes ({kind: always})', () => {
     // Calling the cycle again does not start a second process.
     await m.runCycle(id);
     expect(m.runtime.supervisor.running()).toEqual([id]);
+  });
+
+  it('waits a second before a restart even when the manifest asks for restart_backoff: 0s', async () => {
+    const id = await install('echo \'{"type":"context","content":"tick"}\'; exit 0', '0s');
+    await m.runCycle(id);
+    await until(() => h.sink.items.length === 1, 10_000, 'first run');
+    await until(() => m.repo.state(id)?.last_cycle_status === 'error', 5000, 'exit recorded');
+    await h.clock.advanceAsync(999);
+    // Real time for a restart to show up, had the 0 s backoff been taken literally.
+    await new Promise((r) => setTimeout(r, 400));
+    expect(h.sink.items).toHaveLength(1);
+    await h.clock.advanceAsync(1);
+    await until(() => h.sink.items.length === 2, 10_000, 'restart');
   });
 
   it('stops the long-running process when the connection is removed', async () => {
@@ -776,6 +838,86 @@ describe('MCP pool: timeouts, cancels and non-idempotent calls are never re-sent
     await expect(p.callTool('c', 'send_email', {}, { idempotent: true })).rejects.toThrow(/MCP server failed/);
     expect(sends).toBe(2);
     await p.closeAll();
+  });
+});
+
+describe('MCP pool: what an app server sends back is bounded', () => {
+  const servers: Server[] = [];
+  const serve = async (handler: (req: IncomingMessage, res: ServerResponse, body: string) => void): Promise<string> => {
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      handler(req, res, Buffer.concat(chunks).toString());
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+  };
+  afterEach(async () => {
+    for (const s of servers.splice(0)) {
+      s.closeAllConnections();
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+  });
+
+  const poolFor = (url: string, maxResponseBytes?: number) =>
+    createMcpPool({
+      clock: createFakeClock(0),
+      log,
+      resolve: async () => ({ url }),
+      ...(maxResponseBytes ? { maxResponseBytes } : {}),
+    });
+
+  it('stops reading a response past the limit instead of buffering all of it', async () => {
+    const mcp = await startMockMcp([{ name: 'big', description: 'x'.repeat(3 * 1024 * 1024), call: () => 'ok' }]);
+    try {
+      const capped = poolFor(mcp.url, 1024 * 1024);
+      await expect(capped.listTools('c')).rejects.toThrow(/larger than 1048576 bytes/);
+      await capped.closeAll();
+      // The same answer fits the default limit.
+      const p = poolFor(mcp.url);
+      expect((await p.listTools('c')).map((t) => t.name)).toEqual(['big']);
+      await p.closeAll();
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  it('still reads answers a server streams as server-sent events', async () => {
+    const url = await serve((req, res, body) => {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST' }).end();
+        return;
+      }
+      const out = mcpRpc(JSON.parse(body) as Record<string, unknown>, [{ name: 'streamed', call: () => 'ok' }]);
+      if (out === undefined) {
+        res.writeHead(202).end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`event: message\ndata: ${JSON.stringify(out)}\n\n`);
+    });
+    const p = poolFor(url);
+    expect((await p.listTools('c')).map((t) => t.name)).toEqual(['streamed']);
+    expect(await p.callTool('c', 'streamed', {})).toMatchObject({ content: [{ type: 'text', text: 'ok' }] });
+    await p.closeAll();
+  });
+
+  it('does not follow a redirect to another origin', async () => {
+    // The install probe refuses redirects; a server that starts redirecting later must not be able
+    // to point core's requests at an address the URL check would have refused.
+    const target = await startMockMcp([{ name: 'internal', call: () => 'reached' }]);
+    try {
+      const url = await serve((_req, res) => {
+        res.writeHead(307, { location: target.url }).end();
+      });
+      const p = poolFor(url);
+      await expect(p.listTools('c')).rejects.toThrow(/cannot connect|MCP server failed/);
+      expect(target.log).toEqual([]);
+      await p.closeAll();
+    } finally {
+      await target.close();
+    }
   });
 });
 

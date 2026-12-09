@@ -3,6 +3,7 @@ import { type Context, Hono } from 'hono';
 import {
   type AuthEnv,
   type AuthServices,
+  CLEAR_SITE_CACHE,
   clearSessionCookie,
   deviceNameFromUserAgent,
   PasskeyError,
@@ -213,8 +214,9 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
 
   app.post(R['POST /auth/logout'].path, (c) => {
     const p = c.get('principal');
-    if (p.kind === 'session') auth.sessions.revoke(p.token);
+    if (p.kind === 'session') auth.sessions.signOut(p.token);
     c.header('set-cookie', clearSessionCookie(isSecureRequest(c)));
+    c.header('clear-site-data', CLEAR_SITE_CACHE);
     return c.json({ ok: true as const });
   });
 

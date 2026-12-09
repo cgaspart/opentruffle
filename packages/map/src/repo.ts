@@ -186,6 +186,14 @@ export interface Repo {
   /** Item ids behind chunk owners (Map search over retrieval hits). */
   itemsForOwners(owners: readonly ItemOwner[]): Map<string, string>;
   ownersOf(itemId: string): ItemOwner[];
+  /** Ids of every stored item. */
+  itemIds(): Set<string>;
+  /**
+   * Remove these items now, without waiting for a rebuild (a forgotten memory must not stay on the
+   * map), and move every view to a new epoch so cached maps are fetched again. Returns the ids of
+   * the items that were stored.
+   */
+  removeItems(itemIds: readonly string[]): string[];
   commit(c: Commit): void;
 }
 
@@ -422,6 +430,28 @@ export function createRepo(db: SqlDb): Repo {
         )
         .all(itemId)
         .map((r) => ({ type: r.owner_type, id: r.owner_id }));
+    },
+
+    itemIds() {
+      const out = new Set<string>();
+      for (const r of db.prepare<{ id: string }>('SELECT id FROM map_items').iterate()) out.add(r.id);
+      return out;
+    },
+
+    removeItems(itemIds) {
+      const delItem = db.prepare('DELETE FROM map_items WHERE id = ?');
+      const delOwners = db.prepare('DELETE FROM map_item_owners WHERE item_id = ?');
+      return db
+        .transaction(() => {
+          const removed: string[] = [];
+          for (const id of new Set(itemIds)) {
+            delOwners.run(id);
+            if (delItem.run(id).changes > 0) removed.push(id);
+          }
+          if (removed.length > 0) db.prepare('UPDATE map_state SET epoch = epoch + 1').run();
+          return removed;
+        })
+        .immediate();
     },
 
     commit(c) {

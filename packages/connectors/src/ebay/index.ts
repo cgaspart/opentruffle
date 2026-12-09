@@ -10,7 +10,7 @@ import {
   request,
   requestJson,
 } from '../web/http.js';
-import { clip, defineTool, READ, requireSecret, squash, ToolFailure } from '../web/kit.js';
+import { clip, defineTool, READ, replaceTags, requireSecret, squash, ToolFailure } from '../web/kit.js';
 
 // ---------------------------------------------------------------------------
 // eBay Browse (§1.5 A24: "official APIs where public (… eBay Browse)"): search listings and read
@@ -346,7 +346,10 @@ export function ebayTools(conn: ConnectionCtx): Tool[] {
               ? `Returns: ${ret.returnsAccepted ? `accepted${ret.returnPeriod?.value ? ` within ${ret.returnPeriod.value} ${String(ret.returnPeriod.unit ?? '').toLowerCase()}` : ''}` : 'not accepted'}`
               : '',
             aspects.length ? `Details: ${aspects.join('; ')}` : '',
-            clip(squash(it.shortDescription || it.description?.replace(/<[^>]+>/g, ' ') || ''), 1200),
+            clip(
+              squash(it.shortDescription || (it.description && replaceTags(it.description, /<[^>]+>/g, ' ')) || ''),
+              1200,
+            ),
           ].filter(Boolean);
           return {
             content: lines.join('\n'),

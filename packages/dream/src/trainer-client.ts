@@ -22,7 +22,7 @@ import { errorMessage } from './util.js';
  * Run (rootless podman), with the eval pack mounted read-only and the user's video/render groups
  * kept so /dev/kfd and /dev/dri are usable:
  *   podman run --rm --name ot-dream-trainer-<night> --device /dev/kfd --device /dev/dri
- *     --group-add keep-groups --memory 96g -v <base>:/base:ro -v <data>/dream/<night>:/work
+ *     --group-add keep-groups --memory 96g --network none -v <base>:/base:ro -v <data>/dream/<night>:/work
  *     -v <data>/adapters:/adapters -v <data>/evals:/evals:ro <image> ot-dream run --config /work/config.json
  */
 
@@ -142,6 +142,7 @@ export interface ContainerTrainerOptions {
   devices?: string[];
   /** Seconds a stopped trainer gets to checkpoint before it is killed. */
   stopTimeoutS?: number;
+  /** Extra `run` flags. The container gets `--network none` unless one of them names a network. */
   extraRunArgs?: string[];
   spawn?: SpawnFn;
 }
@@ -225,6 +226,8 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
   const stopTimeoutS = o.stopTimeoutS ?? 45;
   const log = o.log;
 
+  const namesNetwork = (o.extraRunArgs ?? []).some((a) => /^--(?:network|net)(?:=|$)/.test(a));
+
   const common = (name: string, work: string, adapters: string, includeEvals = true): string[] => {
     const baseSrc = validateMountPath(o.paths.baseModel, 'base');
     const workSrc = validateMountPath(work, 'work');
@@ -239,6 +242,9 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
       ...(isDocker ? [] : ['--group-add', 'keep-groups']),
       '--memory',
       o.memory ?? '96g',
+      // The trainer reads the owner's conversations and may run model code shipped with the base
+      // checkpoint; it needs no network (the smoke test's llama-server stays on the loopback).
+      ...(namesNetwork ? [] : ['--network', 'none']),
       '-v',
       `${baseSrc}:${CONTAINER.base}:ro`,
       '-v',

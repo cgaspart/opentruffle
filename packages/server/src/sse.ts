@@ -1,6 +1,6 @@
 import { type BusEvent, type EventBus, EventsQuery, type EventType, routes } from '@opentruffle/shared';
 import { Hono } from 'hono';
-import type { AuthEnv } from './auth/index.js';
+import type { AuthEnv, Principal } from './auth/index.js';
 import { errorResponse, readQuery } from './http-util.js';
 
 export interface SseOptions {
@@ -23,6 +23,13 @@ export interface SseOptions {
   maxReplayBytes?: number;
   /** Max concurrent SSE streams served by `GET /events` (default 64). */
   maxStreams?: number;
+  /**
+   * Whether the credential a stream was opened with is still good: the session has not been signed
+   * out or expired, the API key has not been revoked. A stream is authorised once, when it opens,
+   * and can stay open for days, so this is asked again before every live event and on every
+   * heartbeat; the stream closes as soon as it says no. Default: always valid.
+   */
+  stillValid?: (principal: Principal) => boolean;
 }
 
 /** Bytes the stream queue holds before the consumer is considered behind (its highWaterMark). */
@@ -67,7 +74,9 @@ export function eventStream(
     types?: ReadonlySet<EventType>;
     signal?: AbortSignal;
     onClose?: () => void;
-  } & Omit<SseOptions, 'bus' | 'maxStreams'>,
+    /** `SseOptions.stillValid` for this stream's caller: false closes the stream. */
+    alive?: () => boolean;
+  } & Omit<SseOptions, 'bus' | 'maxStreams' | 'stillValid'>,
 ): ReadableStream<Uint8Array> {
   const heartbeatMs = o.heartbeatMs ?? 15_000;
   const maxBuffered = o.maxBuffered ?? 10_000;
@@ -114,8 +123,21 @@ export function eventStream(
         const write = (s: string) => {
           writeBytes(enc.encode(s));
         };
+        /** Closes the stream and returns false once the caller's credential is gone. */
+        const credentialOk = (): boolean => {
+          if (closed) return false;
+          if (!o.alive) return true;
+          let ok = false;
+          try {
+            ok = o.alive();
+          } catch {
+            // The store is unavailable (shutting down): end the stream rather than send unchecked.
+          }
+          if (!ok) stop();
+          return ok;
+        };
         const send = (e: BusEvent) => {
-          if (!o.types || o.types.has(e.type)) write(sseFrame(e));
+          if ((!o.types || o.types.has(e.type)) && credentialOk()) write(sseFrame(e));
         };
         const off = bus.on('*', (e) => {
           if (closed) return;
@@ -127,7 +149,11 @@ export function eventStream(
           if (buffer.length > maxBuffered) stop();
         });
         const heartbeat =
-          heartbeatMs > 0 ? setInterval(() => write(`: keep-alive ${Date.now()}\n\n`), heartbeatMs) : null;
+          heartbeatMs > 0
+            ? setInterval(() => {
+                if (credentialOk()) write(`: keep-alive ${Date.now()}\n\n`);
+              }, heartbeatMs)
+            : null;
         heartbeat?.unref?.();
         const stop = () => {
           if (closed) return;
@@ -169,6 +195,8 @@ export function eventStream(
             stop();
             return true;
           }
+          // A long replay is paged across several pulls: a sign-out in between ends it too.
+          if (!credentialOk()) return true;
           if (replayCursorPos === null) {
             finishReplay();
             return true;
@@ -256,6 +284,8 @@ export function sseRoutes(o: SseOptions): Hono<AuthEnv> {
     }
     const q = readQuery(c, EventsQuery);
     const cursor = replayCursor(c.req.header('last-event-id'), q.since);
+    const { stillValid } = o;
+    const principal = c.get('principal');
     activeStreams += 1;
     let released = false;
     const onClose = () => {
@@ -268,6 +298,7 @@ export function sseRoutes(o: SseOptions): Hono<AuthEnv> {
       ...(q.types ? { types: new Set(q.types) } : {}),
       signal: c.req.raw.signal,
       onClose,
+      ...(stillValid ? { alive: () => stillValid(principal) } : {}),
       ...(o.heartbeatMs !== undefined ? { heartbeatMs: o.heartbeatMs } : {}),
       ...(o.retryMs !== undefined ? { retryMs: o.retryMs } : {}),
       ...(o.maxBuffered !== undefined ? { maxBuffered: o.maxBuffered } : {}),

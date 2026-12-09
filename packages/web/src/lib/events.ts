@@ -188,6 +188,8 @@ export async function resyncAfterFirstOpen(qc: QueryClient): Promise<void> {
 
 let stream: EventStream | null = null;
 const cursor = createCursorWriter();
+/** Hidden for at least this long (two missed keep-alives): assume the connection did not survive. */
+const RESUME_RECONNECT_MS = 30_000;
 
 /** Open the app-wide stream (idempotent). Returns a stop function. */
 export function startEvents(qc: QueryClient): () => void {
@@ -226,8 +228,19 @@ export function startEvents(qc: QueryClient): () => void {
     s.reconnect();
   };
   const offline = () => useConnectionStore.getState().setOnline(false);
+  // A phone drops the connection of a suspended app without telling the page, and timers (the
+  // stream's idle check included) do not run while it sleeps. Back in front after a while,
+  // reconnect at once: the box replays what was missed from the cursor.
+  let hiddenAt: number | null = null;
   const hide = () => {
-    if (document.visibilityState === 'hidden') cursor.flush();
+    if (document.visibilityState === 'hidden') {
+      hiddenAt = Date.now();
+      cursor.flush();
+      return;
+    }
+    const away = hiddenAt === null ? 0 : Date.now() - hiddenAt;
+    hiddenAt = null;
+    if (away >= RESUME_RECONNECT_MS && s.status !== 'unauthorized' && s.status !== 'closed') s.reconnect();
   };
   const pagehide = () => cursor.flush();
   window.addEventListener('online', online);
@@ -245,9 +258,13 @@ export function startEvents(qc: QueryClient): () => void {
   };
 }
 
-/** Re-open after a fresh login (the stream stops itself on 401). */
-export function restartEvents(): void {
-  stream?.reconnect();
+/**
+ * Signed in again while the stream is up: the box ends the stream that belonged to the previous
+ * session, and the client would only come back after its backoff (about 3 s without events).
+ * Reconnect now, under the new session. Nothing to do when no stream is running.
+ */
+export function reconnectEvents(): void {
+  if (stream && stream.status !== 'closed') stream.reconnect();
 }
 
 /** Sign-out: the saved cursor belongs to the old session. */

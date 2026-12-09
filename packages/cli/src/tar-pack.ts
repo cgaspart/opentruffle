@@ -74,7 +74,7 @@ function entry(path: string, type: '0' | '5', mode: number, size: number, mtimeM
 export function paxRecord(key: string, value: string): Buffer {
   const body = ` ${key}=${value}\n`;
   const bodyLen = Buffer.byteLength(body, 'utf8');
-  // The length prefix counts its own decimal digits; iterate from the invariant bodyLen (N-MD-2).
+  // The length prefix counts its own decimal digits; iterate from the invariant bodyLen.
   let len = bodyLen + 1;
   for (;;) {
     const total = bodyLen + String(len).length;

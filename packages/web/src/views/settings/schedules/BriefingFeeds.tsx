@@ -9,7 +9,7 @@ import { errorMessage, toast } from '../../../lib/toast';
 import { InstallFlow } from '../apps/InstallFlow';
 import { STATUS_LABEL, sortConnections, statusTone } from '../apps/permissions';
 import { sk, useAirgap } from '../data';
-import { AirgapNote, Badge, ConfirmDialog, inputClass, Loaded, useDialogState } from '../ui';
+import { AirgapNote, Badge, ConfirmDialog, ErrorNote, inputClass, Loaded, useDialogState } from '../ui';
 import { addFeed, FEEDS_APP_ID, type FeedInstallApi, normalizeFeedInput } from './feeds';
 
 const installApi: FeedInstallApi = {
@@ -87,6 +87,12 @@ export function BriefingFeeds({ disabled }: { disabled?: boolean }) {
       setError(r.error);
       return;
     }
+    // Until the app list is known, "not installed" is a guess, and acting on it would start an
+    // install of an app that may already be there.
+    if (apps.data === undefined) {
+      setError('The list of feeds has not loaded yet. Try again in a moment.');
+      return;
+    }
     setError(null);
     add.mutate(r.url);
   };
@@ -130,7 +136,10 @@ export function BriefingFeeds({ disabled }: { disabled?: boolean }) {
             )
           }
         </Loaded>
-      ) : apps.isError ? null : (
+      ) : apps.isError ? (
+        // Unknown, not empty: say that the list could not be read.
+        <ErrorNote error={apps.error} onRetry={() => void apps.refetch()} />
+      ) : apps.data === undefined ? null : (
         <p className="text-[13.5px] text-ink-3">No feeds yet. Without any, the briefing searches the web for news.</p>
       )}
       <form onSubmit={submit} className="flex flex-wrap items-start gap-2" noValidate>

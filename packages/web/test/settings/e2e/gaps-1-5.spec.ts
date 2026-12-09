@@ -1,6 +1,6 @@
 import { dialog, expect, requestsTo, test } from './fixtures';
 
-/** §1.5 gaps in the PWA: A5 reconnect deep link, A13 Tools, A16 + MISSING-1 Browser, MISSING-2. */
+/** §1.5 in the PWA: the A5 reconnect deep link, A13 Tools, A16 Browser and unofficial integrations. */
 
 test.describe('A5: the sign-in card reconnect link', () => {
   test('asks for confirmation before reconnecting and tidies the URL', async ({ page, fake, settings }) => {
@@ -70,7 +70,7 @@ test.describe('A13: Settings → Tools', () => {
   });
 });
 
-test.describe('A16 + MISSING-1: Settings → Browser', () => {
+test.describe('A16: Settings → Browser', () => {
   test('allows and stops allowing sites per profile, and deletes a profile', async ({ page, fake, settings }) => {
     await settings('/settings/browser');
     await expect(page.getByTestId('browser-profile')).toHaveCount(3);
@@ -116,7 +116,7 @@ test.describe('A16 + MISSING-1: Settings → Browser', () => {
   });
 });
 
-test.describe('MISSING-2: unofficial integrations', () => {
+test.describe('unofficial integrations', () => {
   test('the catalog marks an unofficial app', async ({ page, settings }) => {
     await settings('/settings/apps');
     const entry = page.getByTestId('catalog-entry').filter({ hasText: 'Whoop (community)' });

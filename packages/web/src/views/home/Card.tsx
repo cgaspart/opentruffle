@@ -1,7 +1,7 @@
 import type { Card, CardKind } from '@opentruffle/shared';
 import { WarningCircle, X } from '@phosphor-icons/react';
 import { type ComponentType, memo, useId, useMemo } from 'react';
-import { IconButton } from '../../components/ui/Button';
+import { Button, IconButton } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { formatRelative, formatSeparator } from '../../lib/time';
 import { CardActions, useActionRunner } from './CardActions';
@@ -72,7 +72,7 @@ function BrokenCard({ card, onDismiss }: Pick<CardViewProps, 'card' | 'onDismiss
       className="glass relative flex flex-col gap-2 overflow-hidden rounded-[26px] px-4 py-3.5 text-left"
     >
       <div className="flex items-start gap-2">
-        <h3 className="min-w-0 flex-1 font-serif text-[20px] leading-[1.22] tracking-[-0.01em] text-ink">
+        <h3 className="min-w-0 flex-1 font-serif text-[20px] leading-[1.22] tracking-[-0.01em] text-ink [overflow-wrap:anywhere]">
           {typeof card.title === 'string' ? card.title : ''}
         </h3>
         {onDismiss ? (
@@ -141,6 +141,8 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
         'glass group/card relative flex flex-col overflow-hidden rounded-[26px] text-left',
         !focused && 'cursor-pointer transition-[box-shadow,background] duration-200 hover:bg-glass-strong',
         focused && 'glass-strong',
+        // The amber edge of a card waiting for a decision. It replaces the glass shadow, so it
+        // carries the float too.
         pendingApproval && 'shadow-[0_0_0_1px_var(--amber),var(--shadow-float)]',
       )}
       onClick={(e) => {
@@ -163,7 +165,19 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
           <CardTime ts={card.updated_at} now={now} timeZone={timeZone} />
         </p>
         {live ? <LiveBadge /> : null}
-        {onDismiss ? (
+        {onDismiss && focused ? (
+          // In the focus view an X here would read as "close this", next to the X that does close
+          // it, and a dismissed card does not come back. So the word, not the glyph.
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => onDismiss(card)}
+            className="-mr-3"
+            data-testid="card-dismiss"
+          >
+            Dismiss
+          </Button>
+        ) : onDismiss ? (
           <IconButton
             label="Dismiss"
             size="sm"
@@ -171,11 +185,7 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
               e.stopPropagation();
               onDismiss(card);
             }}
-            className={cx(
-              '-mr-1.5 size-7',
-              !focused &&
-                'opacity-0 transition-opacity group-focus-within/card:opacity-100 group-hover/card:opacity-100 [@media(hover:none)]:opacity-100',
-            )}
+            className="-mr-1.5 size-7 opacity-0 transition-opacity group-focus-within/card:opacity-100 group-hover/card:opacity-100 [@media(hover:none)]:opacity-100"
             data-testid="card-dismiss"
           >
             <X size={14} weight="bold" />
@@ -184,7 +194,12 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
       </header>
 
       <div className="px-4 pt-2">
-        <h3 id={titleId} className="font-serif text-[20px] leading-[1.22] tracking-[-0.01em] text-ink">
+        {/* `anywhere`, not `break-word`: the title button is sized by its longest word, so one long
+            unbroken word (a file name, a link) made every line of the title run off the card. */}
+        <h3
+          id={titleId}
+          className="font-serif text-[20px] leading-[1.22] tracking-[-0.01em] text-ink [overflow-wrap:anywhere]"
+        >
           {onOpen && !focused ? (
             <button
               type="button"
@@ -200,7 +215,10 @@ function CardShell({ card, focused = false, onOpen, onDismiss }: CardViewProps) 
         </h3>
         {showBody ? (
           <p
-            className={cx('mt-1 text-[14px] leading-[1.5] whitespace-pre-line text-ink-2', !focused && 'line-clamp-4')}
+            className={cx(
+              'mt-1 text-[14px] leading-[1.5] whitespace-pre-line text-ink-2 [overflow-wrap:anywhere]',
+              !focused && 'line-clamp-4',
+            )}
             data-testid="card-body"
           >
             {card.body}

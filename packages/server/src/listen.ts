@@ -23,6 +23,8 @@ export interface ListenOptions {
   tlsPollMs?: number;
   /** Additional origins allowed for WebSocket upgrades (mirrors `AppOptions.trustedOrigins`). */
   trustedOrigins?: string[];
+  /** How often open WebSockets are checked against the session that opened them (default 5 s). */
+  upgradeRecheckMs?: number;
 }
 
 export interface RunningServer {
@@ -87,7 +89,7 @@ export function upgradeRequestOrigin(req: IncomingMessage, isTls: boolean): stri
   }
 }
 
-/** Check WebSocket `Origin` / `Sec-Fetch-Site` using full scheme + host + `trustedOrigins` (HI-32). */
+/** Check WebSocket `Origin` / `Sec-Fetch-Site` using full scheme + host + `trustedOrigins`. */
 export function isAllowedUpgradeOrigin(req: IncomingMessage, isTls: boolean, trusted: readonly string[]): boolean {
   const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
   if (!originHeader) {
@@ -127,16 +129,39 @@ export async function listen(core: Core, server: ServerApp, o: ListenOptions = {
     ...(config.lan.enabled ? [`https://${config.lan.hostname}:${config.lan.port}`] : []),
   ];
 
-  // noVNC WebSocket: same session cookie as the page, and strict scheme+host Origin check (HI-32).
+  // An upgraded socket leaves the HTTP server's hands: `closeAllConnections()` does not reach it
+  // and nothing re-checks the session that opened it. Each one is tracked here (with its session
+  // id once authorised) so it ends when that session is signed out, removed or expired, and when
+  // the server closes (otherwise `close()` waits for the browser tab to go away).
+  const upgraded = new Map<Duplex, string | null>();
+  const recheck = setInterval(() => {
+    for (const [socket, sessionId] of upgraded) {
+      if (sessionId === null) continue;
+      let live = false;
+      try {
+        live = core.auth.sessions.isLive(sessionId);
+      } catch {
+        // The database is unavailable (shutting down): drop the stream rather than leave it unchecked.
+      }
+      if (!live) socket.destroy();
+    }
+  }, o.upgradeRecheckMs ?? 5_000);
+  recheck.unref();
+
+  // noVNC WebSocket: same session cookie as the page, and strict scheme+host Origin check.
   const makeOnUpgrade = (isTls: boolean) => {
     const authorize = (req: IncomingMessage) => {
       const who = identify(core.auth, { cookie: req.headers.cookie });
       if (who === 'invalid_key' || who.kind !== 'session') return false;
-      return isAllowedUpgradeOrigin(req, isTls, trustedOrigins());
+      if (!isAllowedUpgradeOrigin(req, isTls, trustedOrigins())) return false;
+      if (upgraded.has(req.socket)) upgraded.set(req.socket, who.sessionId);
+      return true;
     };
     const vnc = core.browser.upgradeHandler({ authorize });
     return (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-      // Guard against malformed upgrade URLs (HI-8) before handing off to upgrade handlers.
+      upgraded.set(socket, null);
+      socket.once('close', () => upgraded.delete(socket));
+      // Guard against malformed upgrade URLs before handing off to upgrade handlers.
       try {
         new URL(req.url ?? '/', 'http://localhost');
       } catch {
@@ -271,6 +296,8 @@ export async function listen(core: Core, server: ServerApp, o: ListenOptions = {
     reloadTls,
     async close() {
       for (const f of [certFile, keyFile]) if (f) unwatchFile(f);
+      clearInterval(recheck);
+      for (const socket of upgraded.keys()) socket.destroy();
       await Promise.all([
         closeServer(http),
         ...(https ? [closeServer(https)] : []),

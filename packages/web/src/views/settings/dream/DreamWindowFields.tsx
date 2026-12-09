@@ -32,8 +32,9 @@ export function DreamWindowFields({
   const [start, end] = value.window;
   const error = dreamWindowError(start, end);
   const length = describeWindow(start, end);
+  // A fragment: the rows sit beside the caller's own rows, so every pair gets the same divider.
   return (
-    <div className="flex flex-col">
+    <>
       <Row
         label="While you sleep"
         hint={error ? <span className="text-stop">{error}</span> : length ? `${start}–${end} · ${length}` : undefined}
@@ -61,6 +62,6 @@ export function DreamWindowFields({
           onChange={(duration) => onChange({ ...value, duration })}
         />
       </Row>
-    </div>
+    </>
   );
 }

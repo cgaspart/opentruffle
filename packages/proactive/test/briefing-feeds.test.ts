@@ -123,7 +123,7 @@ describe('morning briefing: RSS and Atom feeds (H11)', () => {
     expect(brokenPrompt).toContain('(unreadable feeds: Error: index unavailable)');
   });
 
-  it('sanitizes newlines and closing delimiter tags in feed titles/failures and forwards AbortSignal (N-HI-16)', async () => {
+  it('sanitizes newlines and closing delimiter tags in feed titles/failures and forwards AbortSignal', async () => {
     const h = harness({ start: utc(9, 8, 30), automations: false });
     indexFeedsTool(h, 'dev.opentruffle.feeds.news.feeds_recent', 'c1');
     let receivedSignal: AbortSignal | undefined;

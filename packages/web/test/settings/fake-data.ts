@@ -440,7 +440,7 @@ export function seedCatalog(): CatalogEntry[] {
   ];
 }
 
-/** A third-party catalog app marked unofficial (MISSING-2). Not in seedCatalog: onboarding counts those. */
+/** A third-party catalog app marked unofficial. Not in seedCatalog: onboarding counts those. */
 export function seedUnofficialEntry(): CatalogEntry {
   return {
     bundle_id: 'dev.community.whoop',

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   addTag,
   buildChains,
+  endOfLocalDay,
   fromDateInput,
   heldAt,
   isRetraction,
@@ -125,5 +126,29 @@ describe('tags and search', () => {
     expect(fromDateInput('')).toBeNull();
     expect(fromDateInput('01/09/2025')).toBeUndefined();
     expect(toDateInput(null)).toBe('');
+  });
+
+  it('ends "true on <date>" at the last millisecond of that local day, also when the clocks change', () => {
+    const before = process.env.TZ;
+    // Lisbon: 29 March 2026 is 23 hours long and 25 October 2026 is 25 hours long.
+    process.env.TZ = 'Europe/Lisbon';
+    try {
+      for (const [y, m, d] of [
+        [2026, 2, 28],
+        [2026, 2, 29],
+        [2026, 9, 25],
+        [2026, 11, 8],
+      ] as const) {
+        const end = endOfLocalDay(new Date(y, m, d).getTime());
+        expect(toDateInput(end), `${y}-${m + 1}-${d}`).toBe(toDateInput(new Date(y, m, d).getTime()));
+        expect(end + 1, `${y}-${m + 1}-${d}`).toBe(new Date(y, m, d + 1).getTime());
+      }
+      // The short and the long day really are in this zone (the test would pass vacuously in UTC).
+      expect(new Date(2026, 2, 30).getTime() - new Date(2026, 2, 29).getTime()).toBe(23 * 3_600_000);
+      expect(new Date(2026, 9, 26).getTime() - new Date(2026, 9, 25).getTime()).toBe(25 * 3_600_000);
+    } finally {
+      if (before === undefined) delete process.env.TZ;
+      else process.env.TZ = before;
+    }
   });
 });

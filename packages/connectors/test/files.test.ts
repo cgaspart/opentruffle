@@ -260,7 +260,7 @@ describe('files watch cycle', () => {
     });
   });
 
-  it('refuses in-root symlink extension bypass, oversized writes, and sensitive roots (MD-1)', async () => {
+  it('refuses in-root symlink extension bypass, oversized writes, and sensitive roots', async () => {
     write('script.sh', '#!/bin/sh\necho hi');
     symlinkSync(join(root, 'script.sh'), join(root, 'alias.md'));
     const tools = files.foreground!(conn());

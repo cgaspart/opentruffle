@@ -233,7 +233,7 @@ test.describe('Map', () => {
     await expect(current(page)).toHaveText('All');
   });
 
-  test('the constellation stays laid out when the answer sheet closes', async ({ page, mock }) => {
+  test('the constellation stays up and takes the freed band when the answer sheet closes', async ({ page, mock }) => {
     await openMap(page, mock);
     await page.getByTestId('map-ask-input').fill('what about the press release embargo?');
     await page.getByTestId('map-ask-send').click();
@@ -241,14 +241,23 @@ test.describe('Map', () => {
     const constellation = page.getByTestId('constellation');
     await expect(constellation).toHaveAttribute('data-visible', 'true');
     const card = page.getByTestId('constellation-card').filter({ hasText: 'Press release draft v3' });
+    // Middle of the whole group of cards, top to bottom.
+    const groupMiddle = () =>
+      page.getByTestId('constellation-card').evaluateAll((els) => {
+        const rects = els.map((e) => e.getBoundingClientRect());
+        return (Math.min(...rects.map((r) => r.top)) + Math.max(...rects.map((r) => r.bottom))) / 2;
+      });
+    await page.waitForTimeout(700);
     const before = (await card.boundingBox())!;
+    const middleBefore = await groupMiddle();
     await page.getByTestId('map-answer-close').click();
     await expect(page.getByTestId('map-answer')).toHaveCount(0);
-    await page.waitForTimeout(300);
+    // The cards were laid out in the strip above the sheet. Once it is gone they move down into
+    // the band it freed, and are never left smaller than they were.
+    await expect.poll(groupMiddle, { timeout: 5000 }).toBeGreaterThan(middleBefore + 30);
     await expect(constellation).toHaveAttribute('data-visible', 'true');
     const after = (await card.boundingBox())!;
-    expect(Math.abs(after.width - before.width)).toBeLessThan(2);
-    expect(Math.abs(after.x - before.x)).toBeLessThan(2);
+    expect(after.width).toBeGreaterThan(before.width - 2);
   });
 
   test('a large leaf pages its items on demand', async ({ page, mock }) => {

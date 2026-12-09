@@ -50,7 +50,7 @@ function makeValidSqliteZst(): Buffer {
   return zstdCompressSync(readFileSync(p));
 }
 
-describe('CR-13: ot restore --local --extras service user, tar-slip & symlink hardening', () => {
+describe('ot restore --local --extras service user, tar-slip & symlink hardening', () => {
   it('validates OT_SERVICE_USER strictly and rejects malicious tar listings', () => {
     expect(validateServiceUser(undefined)).toBe('opentruffle');
     expect(validateServiceUser('opentruffle')).toBe('opentruffle');
@@ -91,7 +91,7 @@ describe('CR-13: ot restore --local --extras service user, tar-slip & symlink ha
     const tarRes = spawnSync('tar', ['--zstd', '-cf', badExtras, '-C', src, 'adapters'], { encoding: 'utf8' });
     expect(tarRes.status, tarRes.stderr).toBe(0);
 
-    // Run real `tar` for inspection, mock only `systemctl`, as root (uid: 0) to test CR-13 root path.
+    // Run real `tar` for inspection, mock only `systemctl`, as root (uid: 0) to test the root path.
     t = testEnv({
       uid: 0,
       run: (cmd, args) => {
@@ -123,7 +123,7 @@ describe('CR-13: ot restore --local --extras service user, tar-slip & symlink ha
   });
 });
 
-describe('HI-27: real McpClient against real compiled packages/server/dist/mcp.js (no stub)', () => {
+describe('real McpClient against real compiled packages/server/dist/mcp.js (no stub)', () => {
   it('initializes, lists all 6 real tools, and calls tools cleanly against real mcpRoutes', async () => {
     const serverMcpUrl = new URL('../../server/dist/mcp.js', import.meta.url).href;
     const { mcpRoutes } = (await import(serverMcpUrl)) as {
@@ -200,7 +200,7 @@ describe('HI-27: real McpClient against real compiled packages/server/dist/mcp.j
   });
 });
 
-describe('MD-34: ot login handles corrupt cli.json and cleans up temporary CLI device', () => {
+describe('ot login handles corrupt cli.json and cleans up temporary CLI device', () => {
   it('recovers from corrupt cli.json and deletes temp device before logging out', async () => {
     core = await startFakeCore({
       apiKey: 'otk_new_key',
@@ -237,7 +237,7 @@ describe('MD-34: ot login handles corrupt cli.json and cleans up temporary CLI d
   });
 });
 
-describe('MD-35: JSON error documents under --json on missing subcommands & declined confirmations', () => {
+describe('JSON error documents under --json on missing subcommands & declined confirmations', () => {
   it('emits valid JSON error docs on missing subcommands and cancelled confirmations', async () => {
     t = testEnv({ answers: ['n', 'n'] });
 
@@ -269,7 +269,7 @@ describe('MD-35: JSON error documents under --json on missing subcommands & decl
   });
 });
 
-describe('N-HI-1: ot load skills & examples traversal and symlink detection', () => {
+describe('ot load skills & examples traversal and symlink detection', () => {
   it('rejects skill name traversal, detects symlinks in target skill dir, and rejects symlinked example dest', () => {
     const docsDir = tempDir('ot-load-docs-');
     mkdirSync(join(docsDir, 'agent-skills', 'bad-skill'), { recursive: true });
@@ -323,7 +323,7 @@ describe('N-HI-1: ot load skills & examples traversal and symlink detection', ()
   });
 });
 
-describe('N-HI-3 CLI: ot infer --attach checks max image count before reading files', () => {
+describe('CLI: ot infer --attach checks max image count before reading files', () => {
   it('fails with max-8 usage error before touching filesystem when > 8 attachments are given', async () => {
     core = await startFakeCore({ apiKey: 'test-key' });
     t = testEnv({ env: { OT_URL: core.url, OT_API_KEY: 'test-key' } });
@@ -337,7 +337,7 @@ describe('N-HI-3 CLI: ot infer --attach checks max image count before reading fi
   });
 });
 
-describe('N-HI-6: ot login --ca-fingerprint always verifies CA before sending credentials', () => {
+describe('ot login --ca-fingerprint always verifies CA before sending credentials', () => {
   it('fails closed on mismatched --ca-fingerprint even with OT_CA_FILE trusting the server, and sends 0 login requests', async () => {
     const pki = tempDir('ot-cli-pki-');
     const ec = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes'];
@@ -438,7 +438,7 @@ describe('N-HI-6: ot login --ca-fingerprint always verifies CA before sending cr
   });
 });
 
-describe('N-MD-1: ot restore handles 401 after restart cleanly and advises ot login', () => {
+describe('ot restore handles 401 after restart cleanly and advises ot login', () => {
   it('verifies core restarted via /auth/status when backup invalidates the API key', async () => {
     let restored = false;
     const backupEntry = {
@@ -482,7 +482,7 @@ describe('N-MD-1: ot restore handles 401 after restart cleanly and advises ot lo
   });
 });
 
-describe('N-MD-2: paxRecord exact length across decimal digit-length boundaries', () => {
+describe('paxRecord exact length across decimal digit-length boundaries', () => {
   it('computes exact byte length prefix for lengths crossing 10, 100, and 1000 bytes', () => {
     for (const n of [1, 2, 3, 4, 88, 89, 90, 91, 92, 93, 94, 989, 990, 991, 992, 993, 994, 995]) {
       const rec = paxRecord('path', 'a'.repeat(n));
@@ -494,7 +494,7 @@ describe('N-MD-2: paxRecord exact length across decimal digit-length boundaries'
   });
 });
 
-describe('N-MD-3: ot apps deploy --replace prompts before uploading & localUpdatePreview checks notUpdatable', () => {
+describe('ot apps deploy --replace prompts before uploading & localUpdatePreview checks notUpdatable', () => {
   it('does not upload bundle when --replace confirmation is declined', async () => {
     const manifest = readManifestDir(TEMPLATE).manifest;
     const appDir = tempDir('ot-replace-app-');

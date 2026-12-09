@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { newId } from '@opentruffle/kernel';
 import {
@@ -413,6 +413,25 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     rt.deps.config.dev || (origin === 'local' && !rt.runners.podman);
 
   /**
+   * Whether `dir` lies in opentruffle's own data directory. Unpacked uploads, git checkouts and
+   * the files of installed apps live there; naming such a folder as a "local path" must not turn
+   * code that has to run in a container into a host process.
+   */
+  const insideOwnData = (dir: string): boolean => {
+    const real = (p: string) => {
+      try {
+        return realpathSync(p);
+      } catch {
+        return resolve(p);
+      }
+    };
+    const target = real(dir);
+    return [rt.appsDir, rt.deps.config.data_dir]
+      .map(real)
+      .some((root) => target === root || target.startsWith(root + sep));
+  };
+
+  /**
    * Local/git checkout: build or pull with Podman when possible, else run as processes.
    * `rebuild`: a redeploy, whose image gets a tag of its own (`<version>-<random>`) so the
    * installed image keeps its tag (and its code) until the new one is in place.
@@ -450,6 +469,12 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     }
     if (rt.runners.podman && m.image) {
       return { ...(await fromImage(m.image, sourceRef, loaded, 'none')), sourceDir: dir };
+    }
+    if (origin === 'local' && !rt.deps.config.dev && !rt.runners.podman && insideOwnData(dir)) {
+      throw new InstallError(
+        `${dir} is inside opentruffle's data directory: code there runs in a container, but Podman is not available`,
+        'unavailable',
+      );
     }
     if (!processAllowed(origin)) {
       if (!rt.runners.podman) {
@@ -541,6 +566,27 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     };
   };
 
+  /**
+   * A built-in app is known by its id alone: its in-process code (`rt.builtins.get(app.id)` in
+   * tools.ts and background.ts), its sign-in steps, and the trust other packages give it (calendar
+   * events in packages/proactive) are looked up by id, whatever the app row says about its source.
+   * So an app from any other source may not carry a built-in's id, installed yet or not. `tool.*`
+   * is the context namespace of the tools the assistant writes (`toolAppId` in packages/sandbox).
+   */
+  const refuseReservedId = (manifest: AppManifestParsed): void => {
+    const id = manifest.bundle_id;
+    const builtin = rt.builtins.get(id);
+    if (builtin) {
+      throw new InstallError(
+        `${id} is the id of the built-in app ${builtin.manifest.name}: an app from another source cannot use it`,
+        'conflict',
+      );
+    }
+    if (id.startsWith('tool.')) {
+      throw new InstallError(`${id}: ids starting with "tool." are reserved for the assistant's own tools`, 'conflict');
+    }
+  };
+
   const resolveSource = async (req: InstallRequest): Promise<Resolved> => {
     const kind = req.kind ?? detectSourceKind(req.source, new Set(rt.builtins.keys()));
     let r: Omit<Resolved, 'steps'>;
@@ -560,6 +606,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (!entry) throw new InstallError(`no app "${source}" in the catalog`, 'not_found');
       if (entry.builtin) return resolveSource({ ...req, kind: undefined, source: entry.bundle_id });
       const loaded = await catalog.manifest(entry);
+      refuseReservedId(loaded.manifest);
       if (loaded.manifest.image) r = await fromImage(loaded.manifest.image, entry.bundle_id, loaded, 'catalog');
       else if (loaded.manifest.remote_mcp)
         r = { ...loaded, source: 'remote_mcp', runner: 'remote', sourceRef: entry.bundle_id };
@@ -567,6 +614,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (entry.unofficial !== undefined) r = { ...r, unofficial: entry.unofficial };
     } else if (kind === 'oci') {
       r = await fromImage(source, source, undefined, 'oci');
+      refuseReservedId(r.manifest);
     } else if (kind === 'local') {
       const path = source.startsWith('file://')
         ? new URL(source).pathname
@@ -575,6 +623,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       if (!existsSync(dir) || !statSync(dir).isDirectory())
         throw new InstallError(`${dir} is not a directory`, 'not_found');
       const loaded = readManifestDir(dir);
+      refuseReservedId(loaded.manifest);
       r = rt.repo.app(loaded.manifest.bundle_id)
         ? installedResolved(loaded, dir)
         : await fromDirectory(dir, dir, 'local', loaded);
@@ -587,6 +636,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         throw new InstallError('uploaded apps run in a container, but Podman is not available', 'unavailable');
       }
       const loaded = readManifestDir(dir);
+      refuseReservedId(loaded.manifest);
       if (rt.repo.app(loaded.manifest.bundle_id)) r = installedResolved(loaded, source);
       else {
         const tmp = join(rt.appsDir, '.checkout', randomBytes(6).toString('hex'));
@@ -607,6 +657,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       let keep = false;
       try {
         const loaded = readManifestDir(tmp);
+        refuseReservedId(loaded.manifest);
         if (rt.repo.app(loaded.manifest.bundle_id)) r = installedResolved(loaded, source);
         else {
           r = { ...(await fromDirectory(tmp, source, 'git', loaded)), staging: tmp };

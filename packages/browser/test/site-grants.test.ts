@@ -18,7 +18,7 @@ import {
 import { fakeCli, SHOP } from './fake-cli.js';
 import { ctx, type Harness, harness } from './helpers.js';
 
-// MISSING-1: authenticated sites only after the user signed in AND granted the assistant
+// Authenticated sites only after the user signed in AND granted the assistant
 // permission to navigate them.
 
 let h: Harness;
@@ -147,7 +147,7 @@ describe('sign-in page and profile routes', () => {
     expect(html).toContain('<input id="allow" type="checkbox">');
     expect(html).toContain('Start sign-in');
     const list = async () => (await (await app().request('/api/browser/profiles')).json()) as Record<string, unknown>;
-    // GET must not mutate state or mark signed_in (HI-11 CSRF protection).
+    // GET must not mutate state or mark signed_in (CSRF protection).
     expect((await list()).access).toEqual([]);
     const started = await app().request(
       '/api/browser/vnc/start',

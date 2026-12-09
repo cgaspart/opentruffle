@@ -13,3 +13,4 @@ export {
   splitLeadingPragmas,
 } from './migrate.js';
 export { type Db, MEMORY_DB, type OpenDbOptions, openDb, vecBlob, vecVersion } from './open.js';
+export { keepRevocations } from './revocations.js';

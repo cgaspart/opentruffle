@@ -13,7 +13,7 @@ describe('ot routing and help', () => {
     expect(resolveCommand(['users', 'clear-other']).path.map((c) => c.name)).toEqual(['ot', 'devices', 'clear-other']);
   });
 
-  it('has the truffile verbs', () => {
+  it('has the core command verbs', () => {
     const names = COMMANDS.map((c) => c.name);
     for (const v of [
       'scan',

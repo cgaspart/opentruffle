@@ -413,9 +413,12 @@ export class Compactor {
 
   private async summarise(span: Node[], signal?: AbortSignal): Promise<string> {
     const lines = span.map(transcriptLine).filter((l): l is string => l !== null);
+    // The span holds mail, web pages and tool output: none of it may end the transcript early and
+    // continue as instructions to the summariser.
+    const transcript = lines.join('\n\n').replace(/<(\/\s*transcript\s*>)/gi, '&lt;$1');
     const messages: ChatMessage[] = [
       { role: 'system', content: this.d.prompt },
-      { role: 'user', content: `<transcript>\n${lines.join('\n\n')}\n</transcript>` },
+      { role: 'user', content: `<transcript>\n${transcript}\n</transcript>` },
     ];
     const res = await this.d.chat.complete(
       { messages, reasoning: { effort: 'off' }, temperature: 0.2, max_tokens: 4096 },

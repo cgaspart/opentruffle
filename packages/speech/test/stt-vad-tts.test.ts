@@ -218,7 +218,7 @@ describe('Transcriber', () => {
     expect(r).toEqual({ text: '', segments: [], duration_ms: 1000 });
   });
 
-  it('skips clips shorter than 160 samples without calling engine.transcribe (CR-11)', async () => {
+  it('skips clips shorter than 160 samples without calling engine.transcribe', async () => {
     const engine = createFakeSpeechEngine({ recognize: () => 'should not run' });
     const t = new Transcriber(engine, log);
     expect(await t.segment(new Float32Array(1), 0)).toEqual({ segments: [], lang: '' });
@@ -265,7 +265,7 @@ describe('splitForTts', () => {
 });
 
 describe('Synthesizer', () => {
-  it('rejects Object.prototype property names in resolveVoice (HI-28)', async () => {
+  it('rejects Object.prototype property names in resolveVoice', async () => {
     const h = harness();
     try {
       const s = new Synthesizer({ engine: createFakeSpeechEngine(), settings: h.settings });

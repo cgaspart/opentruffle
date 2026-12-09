@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
+import { migrate, openDb } from '@opentruffle/db';
 import type { AirgapVerify, SystemStatus } from '@opentruffle/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXIT } from '../src/exit.js';
@@ -155,13 +156,28 @@ describe('ot restore', () => {
     const data = join(env.dir, 'data');
     mkdirSync(join(data, 'db'), { recursive: true });
     mkdirSync(join(data, 'backups'), { recursive: true });
-    const sqlite = Buffer.concat([Buffer.from('SQLite format 3\0', 'latin1'), Buffer.alloc(100, 7)]);
+    // A real (single-file) database: a restore opens the snapshot before it swaps it in.
+    const snapshot = join(env.dir, 'snapshot.sqlite');
+    const db = openDb(snapshot, { vec: false });
+    db.exec("CREATE TABLE note(v TEXT); INSERT INTO note VALUES ('from the backup')");
+    db.pragma('journal_mode = DELETE');
+    db.close();
+    const sqlite = readFileSync(snapshot);
     writeFileSync(join(data, 'backups', 'opentruffle-2026-12-07.sqlite.zst'), zstdCompressSync(sqlite));
     writeFileSync(join(data, 'backups', 'opentruffle-2026-12-07.extras.tar.zst'), 'tar');
     writeFileSync(join(data, 'db', 'opentruffle.sqlite'), 'current db');
     writeFileSync(join(data, 'db', 'opentruffle.sqlite-wal'), 'wal');
     return { data, sqlite };
   }
+
+  const rows = <T>(path: string, sql: string): T[] => {
+    const db = openDb(path, { readonly: true, vec: false });
+    try {
+      return db.prepare(sql).all() as T[];
+    } finally {
+      db.close();
+    }
+  };
 
   it('lists backups', async () => {
     t = testEnv();
@@ -190,12 +206,12 @@ describe('ot restore', () => {
         return { code: 0, stdout: '', stderr: '' };
       },
     });
-    const { data, sqlite } = seed(t);
+    const { data } = seed(t);
     const r = await ot(t, 'restore', '2026-12-07', '--extras', '--yes', '--json');
     expect(r.code).toBe(0);
     const doc = r.json<{ previous_database: string; core_started: boolean; core_healthy: boolean }>();
     expect(doc).toMatchObject({ core_started: true, core_healthy: true });
-    expect(readFileSync(join(data, 'db', 'opentruffle.sqlite'))).toEqual(sqlite);
+    expect(rows(join(data, 'db', 'opentruffle.sqlite'), 'SELECT v FROM note')).toEqual([{ v: 'from the backup' }]);
     expect(readFileSync(doc.previous_database, 'utf8')).toBe('current db');
     expect(readFileSync(`${doc.previous_database}-wal`, 'utf8')).toBe('wal');
     expect(existsSync(join(data, 'db', 'opentruffle.sqlite-wal'))).toBe(false);
@@ -219,6 +235,114 @@ describe('ot restore', () => {
         data,
       ]),
     );
+  });
+
+  /** A database with the auth tables: two signed-in devices, two API keys, two passkeys, the passphrase. */
+  function seedAccess(env: TestEnv) {
+    const data = join(env.dir, 'data');
+    mkdirSync(join(data, 'backups'), { recursive: true });
+    const dbPath = join(data, 'db', 'opentruffle.sqlite');
+    const now = Date.now();
+    const db = openDb(dbPath);
+    migrate(db);
+    const device = db.prepare(
+      "INSERT INTO devices(id, name, push_endpoint, push_p256dh, push_auth, created_at) VALUES (?, ?, ?, 'p', 'a', 1)",
+    );
+    device.run('phone', 'Phone', 'https://push.example/phone');
+    device.run('laptop', 'Lost laptop', 'https://push.example/laptop');
+    const session = db.prepare('INSERT INTO sessions(id, device_id, created_at, expires_at) VALUES (?, ?, 1, ?)');
+    session.run('s-phone', 'phone', now + 86_400_000);
+    session.run('s-laptop', 'laptop', now + 86_400_000);
+    const credential = db.prepare('INSERT INTO credentials(id, kind, secret_hash, created_at) VALUES (?, ?, ?, 1)');
+    credential.run('pass', 'passphrase', 'hash-at-backup');
+    credential.run('key-kept', 'api_key', 'k1');
+    credential.run('key-leaked', 'api_key', 'k2');
+    credential.run('passkey-kept', 'passkey', null);
+    credential.run('passkey-removed', 'passkey', null);
+    const snapshot = join(env.dir, 'snapshot.sqlite');
+    db.exec(`VACUUM INTO '${snapshot}'`);
+    writeFileSync(join(data, 'backups', 'opentruffle-2026-12-07.sqlite.zst'), zstdCompressSync(readFileSync(snapshot)));
+    // After the backup: the laptop is removed, a key and a passkey are revoked, the passphrase changes.
+    db.exec(`
+      DELETE FROM sessions WHERE id = 's-laptop';
+      UPDATE devices SET push_endpoint = NULL, push_p256dh = NULL, push_auth = NULL WHERE id = 'laptop';
+      UPDATE credentials SET revoked_at = ${now} WHERE id IN ('key-leaked', 'passkey-removed');
+      UPDATE credentials SET secret_hash = 'hash-now' WHERE id = 'pass';
+    `);
+    db.close();
+    return { data, dbPath };
+  }
+  const accessIn = (dbPath: string) => ({
+    sessions: rows<{ id: string }>(dbPath, 'SELECT id FROM sessions ORDER BY id').map((r) => r.id),
+    valid: rows<{ id: string }>(dbPath, 'SELECT id FROM credentials WHERE revoked_at IS NULL ORDER BY id').map(
+      (r) => r.id,
+    ),
+    push: rows<{ id: string }>(dbPath, 'SELECT id FROM devices WHERE push_endpoint IS NOT NULL ORDER BY id').map(
+      (r) => r.id,
+    ),
+  });
+
+  it('a restore on the box does not bring revoked access back', async () => {
+    t = testEnv();
+    const { dbPath } = seedAccess(t);
+    const r = await ot(t, 'restore', '2026-12-07', '--no-start', '--yes', '--json');
+    expect(r.code).toBe(0);
+    expect(r.json()).toMatchObject({ ok: true, access_revoked: 'since_backup' });
+    expect(accessIn(dbPath)).toEqual({
+      sessions: ['s-phone'],
+      valid: ['key-kept', 'pass', 'passkey-kept'],
+      push: ['phone'],
+    });
+    // The passphrase is the backup's.
+    expect(rows(dbPath, "SELECT secret_hash FROM credentials WHERE id = 'pass'")).toEqual([
+      { secret_hash: 'hash-at-backup' },
+    ]);
+  });
+
+  it('a restore over a database that cannot be read signs every device out and says so', async () => {
+    t = testEnv();
+    const { dbPath } = seedAccess(t);
+    for (const suffix of ['', '-wal', '-shm']) rmSync(dbPath + suffix, { force: true });
+    writeFileSync(dbPath, 'not a database');
+    const r = await ot(t, 'restore', '2026-12-07', '--no-start', '--yes', '--json');
+    expect(r.code).toBe(0);
+    expect(r.json()).toMatchObject({ ok: true, access_revoked: 'all' });
+    expect(r.err).toMatch(/could not be read: every device is signed out/);
+    expect(accessIn(dbPath)).toEqual({ sessions: [], valid: ['pass'], push: [] });
+  });
+
+  it('a restore on a box with no database yet takes the backup as it is', async () => {
+    t = testEnv();
+    const { dbPath } = seedAccess(t);
+    for (const suffix of ['', '-wal', '-shm']) rmSync(dbPath + suffix, { force: true });
+    const r = await ot(t, 'restore', '2026-12-07', '--no-start', '--yes', '--json');
+    expect(r.code).toBe(0);
+    expect(r.json()).toMatchObject({ ok: true, access_revoked: null, previous_database: null });
+    expect(accessIn(dbPath)).toEqual({
+      sessions: ['s-laptop', 's-phone'],
+      valid: ['key-kept', 'key-leaked', 'pass', 'passkey-kept', 'passkey-removed'],
+      push: ['laptop', 'phone'],
+    });
+  });
+
+  it('a restore onto a fresh install, which nobody has set up, takes the backup as it is', async () => {
+    t = testEnv();
+    const { dbPath } = seedAccess(t);
+    // Moving to a new box: core has created and migrated its database, but there is no passphrase
+    // yet, so nothing was ever revoked there. The backup's API keys and passkeys must survive.
+    for (const suffix of ['', '-wal', '-shm']) rmSync(dbPath + suffix, { force: true });
+    const fresh = openDb(dbPath);
+    migrate(fresh);
+    fresh.close();
+    const r = await ot(t, 'restore', '2026-12-07', '--no-start', '--yes', '--json');
+    expect(r.code).toBe(0);
+    expect(r.json()).toMatchObject({ ok: true, access_revoked: null });
+    expect(r.err).not.toMatch(/could not be read/);
+    expect(accessIn(dbPath)).toEqual({
+      sessions: ['s-laptop', 's-phone'],
+      valid: ['key-kept', 'key-leaked', 'pass', 'passkey-kept', 'passkey-removed'],
+      push: ['laptop', 'phone'],
+    });
   });
 
   it('refuses a file that is not a database and leaves everything in place', async () => {

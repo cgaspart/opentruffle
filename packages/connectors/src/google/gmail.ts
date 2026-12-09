@@ -142,13 +142,20 @@ export class Gmail {
     );
   }
 
-  /** Fetch messages, skipping those deleted in the meantime (404). */
+  /**
+   * Fetch messages, skipping those deleted in the meantime (404). A message whose full form is
+   * over the response size limit comes back as headers and snippet, so that one huge mail cannot
+   * fail every batch it is part of.
+   */
   async getMessages(ids: readonly string[], format: 'full' | 'metadata', signal?: AbortSignal) {
     const got = await mapLimit(ids, 5, async (id) => {
       try {
         return await this.getMessage(id, format, signal);
       } catch (err) {
         if (err instanceof ConnectorError && err.status === 404) return undefined;
+        if (err instanceof ConnectorError && err.code === 'too_large' && format === 'full') {
+          return await this.getMessage(id, 'metadata', signal);
+        }
         throw err;
       }
     });

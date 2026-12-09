@@ -141,13 +141,50 @@ test.describe('convo layout on a phone', () => {
     const header = page.getByTestId('thread-header');
     const style = await header.evaluate((el) => {
       const cs = getComputedStyle(el);
-      return { top: el.getBoundingClientRect().top, image: cs.backgroundImage, padding: cs.paddingTop };
+      const scrim = getComputedStyle(el, '::before');
+      return {
+        top: el.getBoundingClientRect().top,
+        padding: cs.paddingTop,
+        scrimTop: scrim.top,
+        image: scrim.backgroundImage,
+        blur: scrim.backdropFilter || scrim.getPropertyValue('-webkit-backdrop-filter'),
+      };
     });
-    // The element that starts at y=0 paints the scrim; the safe-area padding sits inside it.
+    // The element that starts at y=0 carries the scrim (its `::before`, pinned to its top edge);
+    // the safe-area padding sits inside it.
     expect(style.top).toBe(0);
     expect(style.padding).toBe('0px');
+    expect(style.scrimTop).toBe('0px');
     expect(style.image).toContain('gradient');
+    // Messages scrolling under the title are frosted, not shown crisp behind it.
+    expect(style.blur).toContain('blur');
     await expect(page.getByTestId('thread-title')).toBeVisible();
+  });
+
+  test('the reject note keeps its height when the card stacks @mobile', async ({ page, convo }) => {
+    await convo();
+    await send(page, 'Reserve the taberna for tonight');
+    const card = page.getByTestId('approval');
+    await card.getByRole('button', { name: 'Reject' }).click();
+    const note = card.getByPlaceholder('Tell it why (optional)');
+    await expect(note).toBeVisible();
+    // In the stacked layout the field used to be squeezed to about half its height.
+    expect((await note.boundingBox())!.height).toBe(40);
+  });
+
+  test('a draft written while a reply streams leaves room to read it @mobile', async ({ page, convo }) => {
+    await convo();
+    await send(page, 'tell me a long story');
+    await expect(page.getByTestId('interrupt')).toBeVisible();
+    const empty = (await composer(page).boundingBox())!.width;
+    await composer(page).fill('make it shorter');
+    await expect(page.getByTestId('send')).toBeVisible();
+    await expect(page.getByTestId('interrupt')).toBeVisible();
+    // Send takes the mic's place instead of squeezing the text further.
+    await expect(page.getByTestId('mic')).toBeHidden();
+    expect((await composer(page).boundingBox())!.width).toBeGreaterThanOrEqual(empty - 1);
+    await composer(page).fill('');
+    await expect(page.getByTestId('mic')).toBeVisible();
   });
 
   test('a Markdown table keeps short columns on one line @mobile', async ({ page, convo }) => {

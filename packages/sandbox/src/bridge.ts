@@ -90,7 +90,7 @@ export const BRIDGE_LIMITS = {
   maxLogLineChars: 4096,
   /** Log bytes relayed per invocation. */
   maxLogBytes: 64 * 1024,
-  /** Total inbound stdout bytes allowed from the sandbox per invocation (HI-10). */
+  /** Total inbound stdout bytes allowed from the sandbox per invocation. */
   maxStdoutBytes: 64 * 1024 * 1024,
   /** Response bytes core buffers for a tool that is not reading them before giving up. */
   maxPendingResponseBytes: 32 * 1024 * 1024,
@@ -211,7 +211,7 @@ export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
     o.handlers.log?.(level, msg);
   };
 
-  // stdout state: at most ONE RPC request in flight at a time (HI-10). While a request is being
+  // stdout state: at most ONE RPC request in flight at a time. While a request is being
   // handled or its response is waiting on stdin backpressure, proc.stdout stays paused and any
   // remaining unread text from the current chunk waits unparsed until the response is written.
   const decoder = new StringDecoder('utf8');
@@ -319,7 +319,7 @@ export async function invoke(o: InvokeOptions): Promise<InvocationResult> {
       if (nl >= 0) {
         const piece = currentChunk.slice(currentOffset, nl);
         currentOffset = nl + 1;
-        // Enforce maxLine INSIDE the newline loop BEFORE joining or JSON.parse (HI-10).
+        // Enforce maxLine INSIDE the newline loop BEFORE joining or JSON.parse.
         const lineBytes = pendingBytes + Buffer.byteLength(piece);
         if (lineBytes > maxLine) {
           parts = [];

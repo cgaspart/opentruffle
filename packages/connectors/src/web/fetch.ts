@@ -133,11 +133,11 @@ export function classifyIp(ip: string): 'local' | 'private' | 'public' {
   // ::/96 — unspecified, loopback and IPv4-compatible (::a.b.c.d); ::ffff:0:0/96 — IPv4-mapped.
   if (zeroTo(6)) return classifyIp(v4From(g6, g7));
   if (zeroTo(5) && g5 === 0xffff) return classifyIp(v4From(g6, g7));
-  // ::ffff:0:0:0/96 — IPv4-translated (RFC 2765) (MD-7).
+  // ::ffff:0:0:0/96 — IPv4-translated (RFC 2765).
   if (zeroTo(4) && g4 === 0xffff && g5 === 0) return classifyIp(v4From(g6, g7));
-  // 100::/64 — Discard-Only prefix (RFC 6666) (MD-7).
+  // 100::/64 — Discard-Only prefix (RFC 6666).
   if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return 'local';
-  // AWS IPv6 EC2 Instance Metadata endpoint fd00:ec2::254 (HI-5).
+  // AWS IPv6 EC2 Instance Metadata endpoint fd00:ec2::254.
   if (g0 === 0xfd00 && g1 === 0x0ec2 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0x0254) {
     return 'local';
   }
@@ -172,7 +172,7 @@ export function isCgnatIp(ip: string): boolean {
 
 /**
  * Reject loopback, link-local/metadata, and container-gateway hostnames/IPs for LAN-capable
- * connectors (Home Assistant, CalDAV, IMAP), while allowing RFC 1918 LAN private IPs (HI-5).
+ * connectors (Home Assistant, CalDAV, IMAP), while allowing RFC 1918 LAN private IPs.
  */
 export function assertNotLoopbackOrMetadataHost(rawHost: string, label = 'host'): void {
   const host = rawHost

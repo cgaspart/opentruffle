@@ -80,11 +80,24 @@ export function sandboxTools(host: SandboxToolsHost): Tool[] {
   ];
 }
 
+/** Characters of a skill's description shown in the list. */
+const LISTED_DESCRIPTION_CHARS = 300;
+
+/**
+ * A description as one short line. It is written by whoever wrote the skill (an installed app,
+ * too), so it must not crowd the other skills out of the list or add lines that read like more
+ * skills.
+ */
+function listedDescription(description: string): string {
+  const line = description.replace(/\s+/g, ' ').trim();
+  return line.length > LISTED_DESCRIPTION_CHARS ? `${line.slice(0, LISTED_DESCRIPTION_CHARS)}…` : line;
+}
+
 function listing(skills: SkillLibrary, lead: string): ToolResult {
   const all = skills.list();
   if (all.length === 0) return { content: `${lead}No skills are installed.`, data: { skills: [] } };
   const shown = all.slice(0, SKILL_LIMITS.maxListed);
-  const lines = shown.map((s) => `- ${s.name}: ${s.description || '(no description)'}`);
+  const lines = shown.map((s) => `- ${s.name}: ${listedDescription(s.description) || '(no description)'}`);
   if (all.length > shown.length) lines.push(`… and ${all.length - shown.length} more`);
   return {
     content: `${lead}Available skills:\n${lines.join('\n')}`,

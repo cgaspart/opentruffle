@@ -50,7 +50,7 @@ export function bareName(name: string): string {
  * Local, side-effect-free read-only built-in tools safe for unattended polling (`live.tool`) and
  * schedule gates (`gate_tool`). Excludes mutating built-ins (`notify_user`, `schedule_*`,
  * `memory_write`, `profile_set`, `home_card_*`, `browser_*`, `long_context_job`, `tool_run`, etc.),
- * outbound-network built-ins (`web_fetch`, `web_search`), and self-authored `user_tools` (CR-1, MD-4, N-MD-12).
+ * outbound-network built-ins (`web_fetch`, `web_search`), and self-authored `user_tools`.
  */
 export const READ_ONLY_BUILTIN_TOOLS: ReadonlySet<string> = new Set([
   'schedule_list',

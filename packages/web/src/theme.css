@@ -18,7 +18,8 @@
   --canvas-deep: #e2e0f0;
   --ink: #221e33;
   --ink-2: #4b4562;
-  --ink-3: #7b7592;
+  /* 4.65:1 on the canvas, 5.3:1 on glass: the small grey labels need AA too. */
+  --ink-3: #6b6584;
   --line: rgb(34 30 51 / 0.1);
   --line-strong: rgb(34 30 51 / 0.18);
   --glass: rgb(255 255 255 / 0.62);
@@ -303,21 +304,31 @@
  * Surfaces
  * ------------------------------------------------------------------------- */
 
-.glass {
-  background: var(--glass);
-  -webkit-backdrop-filter: blur(22px) saturate(1.4);
-  backdrop-filter: blur(22px) saturate(1.4);
-  border: 1px solid var(--glass-edge);
-  box-shadow: var(--shadow-float);
-}
-.glass-strong {
-  background: var(--glass-strong);
-  -webkit-backdrop-filter: blur(28px) saturate(1.5);
-  backdrop-filter: blur(28px) saturate(1.5);
-  border: 1px solid var(--glass-edge);
-  box-shadow: var(--shadow-float);
+/* The two glass surfaces are components: they sit below Tailwind's utilities in the cascade, so a
+ * `bg-*`, `border-*`, `shadow-*` or `ring-*` written beside one (and its `hover:` / `focus:` forms)
+ * wins. A utility that replaces the shadow has to carry the float itself
+ * (`shadow-[0_0_0_1px_var(--amber),var(--shadow-float)]`), or the surface loses its lift. */
+@layer components {
+  .glass {
+    background: var(--glass);
+    -webkit-backdrop-filter: blur(22px) saturate(1.4);
+    backdrop-filter: blur(22px) saturate(1.4);
+    border: 1px solid var(--glass-edge);
+    box-shadow: var(--shadow-float);
+  }
+  .glass-strong {
+    background: var(--glass-strong);
+    -webkit-backdrop-filter: blur(28px) saturate(1.5);
+    backdrop-filter: blur(28px) saturate(1.5);
+    border: 1px solid var(--glass-edge);
+    box-shadow: var(--shadow-float);
+  }
 }
 
+/* These two stay outside the layers on purpose. They own the element's top / bottom padding and
+ * beat Tailwind's utilities, so a `pt-*` / `py-*` written next to one has no effect: in a layer, a
+ * stray `pt-4` would replace the notch inset instead of adding to it. A view that wants more room
+ * than the minimum writes it out instead (`pt-[max(2.5rem,env(safe-area-inset-top))]`). */
 .safe-bottom {
   padding-bottom: max(12px, env(safe-area-inset-bottom));
 }
@@ -325,16 +336,43 @@
   padding-top: max(10px, env(safe-area-inset-top));
 }
 
-/* A floating header's scrim: solid behind the status bar / safe-area strip, then fading out, so
- * content scrolled under it never shows at full contrast above its controls. */
-.header-scrim {
+/* A floating header's scrim: whatever scrolls under the header is frosted (blurred and lightly
+ * tinted with the canvas), so no message shows crisp behind the title or the buttons, while the
+ * light pools still read through. It runs a little past the header and fades out there, so the
+ * fade happens below the controls instead of across them. It is a pseudo-element so the mask
+ * that fades it does not fade the header's own controls. */
+.header-scrim::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 -24px;
+  z-index: -1;
+  pointer-events: none;
   background: linear-gradient(
     to bottom,
     color-mix(in oklab, var(--canvas) 88%, transparent) 0,
-    color-mix(in oklab, var(--canvas) 88%, transparent) max(10px, env(safe-area-inset-top)),
-    color-mix(in oklab, var(--canvas) 70%, transparent) calc(max(10px, env(safe-area-inset-top)) + 40px),
+    color-mix(in oklab, var(--canvas) 88%, transparent) env(safe-area-inset-top, 0px),
+    color-mix(in oklab, var(--canvas) 44%, transparent) calc(env(safe-area-inset-top, 0px) + 10px),
+    color-mix(in oklab, var(--canvas) 34%, transparent) 60%,
     transparent 100%
   );
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 60%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 60%, transparent 100%);
+}
+
+/* The same frosting under a bottom bar that long text scrolls beneath (Convo). Only the blur: the
+ * tint is the bar's own, and the blur fades in over the bar's 40px gradient strip. */
+.bar-frost::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 40px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 40px);
 }
 
 /* The composer's placeholder stays on one line (ellipsis), however long the assistant's name. */
@@ -342,6 +380,54 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* The bottom bar's row (BottomBar.tsx). Its two round buttons, Map or Home and Settings, each sit
+ * in a `.bar-side`. On a phone they leave about 115px for the text, so while the row's field
+ * (`data-bar-field`) is focused or holds text they step aside, towards the screen's edges, and the
+ * capsule takes the whole row; they come back once it is empty and unfocused. Hidden, they are out
+ * of the tab order and of the accessibility tree (`visibility`). `data-hold` keeps the row as it
+ * is while a finger is down on it, so nothing moves under a tap on the mic or Send. */
+@layer components {
+  .bar-side {
+    display: flex;
+    flex: none;
+    width: 3rem;
+  }
+  .bar-side-start {
+    justify-content: flex-end;
+    margin-inline-end: 0.5rem;
+  }
+  .bar-side-end {
+    margin-inline-start: 0.5rem;
+  }
+  @media (width >= 40rem) {
+    .bar-side-start {
+      margin-inline-end: 0.75rem;
+    }
+    .bar-side-end {
+      margin-inline-start: 0.75rem;
+    }
+  }
+  @media (width < 40rem) {
+    @media (prefers-reduced-motion: no-preference) {
+      .bar-side {
+        transition:
+          width 260ms var(--ease-out-quint),
+          margin 260ms var(--ease-out-quint),
+          opacity 160ms var(--ease-out-quint),
+          visibility 0s;
+      }
+    }
+    .bar-row:is([data-hold], :has([data-bar-field]:is(:focus, :not(:placeholder-shown)))) .bar-side {
+      width: 0;
+      margin-inline: 0;
+      opacity: 0;
+      visibility: hidden;
+      /* Hidden only once it has faded. */
+      transition-delay: 0s, 0s, 0s, 160ms;
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -401,6 +487,15 @@
 .prose-ot li::marker {
   color: var(--ink-3);
 }
+/* Task lists (`- [x]`): the checkbox is the marker, so the bullet beside it goes. */
+.prose-ot li:has(> input[type="checkbox"]) {
+  list-style: none;
+  margin-left: -1.25em;
+}
+.prose-ot li > input[type="checkbox"] {
+  margin-right: 0.5em;
+  accent-color: var(--accent);
+}
 .prose-ot blockquote {
   border-left: 2px solid var(--line-strong);
   padding-left: 0.9em;
@@ -447,6 +542,13 @@
 }
 .prose-ot th {
   font-weight: 600;
+}
+/* GFM column alignment (`|--:|`); the rule above would otherwise override the attribute. */
+.prose-ot [align="center"] {
+  text-align: center;
+}
+.prose-ot [align="right"] {
+  text-align: right;
 }
 .prose-ot hr {
   border: 0;

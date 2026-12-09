@@ -214,6 +214,11 @@ const shortHash = (s: string): string => createHash('sha256').update(s).digest('
 /** Id-safe suffix: ids travel in comma lists (`GET /map/items?ids=`) and slash-joined paths. */
 const safeId = (s: string): string => (/^[A-Za-z0-9._:-]{1,120}$/.test(s) ? s : shortHash(s));
 
+/** The map item id of a memory (`collectItems` builds the same one). */
+export const memoryItemId = (memoryId: string): string => `mem:${safeId(memoryId)}`;
+/** The map item id of an entity (`collectItems` builds the same one). */
+export const entityItemId = (entityId: string): string => `ent:${safeId(entityId)}`;
+
 /** First meaningful line of a text (skips mail headers and markdown markers). */
 export function firstLine(text: string): string | null {
   for (const raw of text.split('\n')) {
@@ -569,7 +574,7 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
     )
     .iterate()) {
     push({
-      id: `mem:${safeId(m.id)}`,
+      id: memoryItemId(m.id),
       item_type: 'memory',
       item_id: m.id,
       title: truncate(m.text, 80),
@@ -594,7 +599,7 @@ export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
     }>('SELECT id, kind, name, summary, avatar_attachment_id, updated_at FROM entities')
     .iterate()) {
     push({
-      id: `ent:${safeId(e.id)}`,
+      id: entityItemId(e.id),
       item_type: e.kind === 'person' ? 'person' : e.kind === 'project' ? 'project' : 'entity',
       item_id: e.id,
       title: truncate(e.name, 120),

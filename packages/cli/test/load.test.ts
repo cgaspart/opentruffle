@@ -6,7 +6,7 @@ import { findAgentAssets, readSkillBundles, SKILL_STAMP, selectAgents } from '..
 import { EXIT } from '../src/exit.js';
 import { ot, type TestEnv, testEnv } from './helpers.js';
 
-// `ot load all|skills|examples` (§1.6 D9/D10, `truffile load`): agent skills for Claude Code and
+// `ot load all|skills|examples` (§1.6 D9/D10): agent skills for Claude Code and
 // Codex, and example apps, from the docs and templates of the release or checkout.
 
 const REPO = resolve(fileURLToPath(new URL('.', import.meta.url)), '../../..');
@@ -69,7 +69,7 @@ describe('ot load skills', () => {
     const docs = join(t.dir, 'docs-next');
     cpSync(DOCS, docs, {
       recursive: true,
-      filter: (p) => !p.includes(`${DOCS}/research`) && !p.includes(`${DOCS}/superpowers`),
+      filter: (p) => !p.includes(`${DOCS}/research`) && !p.includes(`${DOCS}/design-spec.md`),
     });
     const convoMd = join(docs, 'agent-skills', 'opentruffle-convo', 'SKILL.md');
     writeFileSync(convoMd, `${readFileSync(convoMd, 'utf8')}\nA new section.\n`);

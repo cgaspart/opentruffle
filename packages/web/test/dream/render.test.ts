@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router';
 import { createElement as h, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { qk } from '../../src/lib/query.ts';
 import { DreamProgress, VISIBLE_LINES } from '../../src/views/dream/DreamProgress.tsx';
 import { dk, type PendingLessons } from '../../src/views/dream/data.ts';
@@ -144,6 +144,10 @@ describe('DreamProgress', () => {
 });
 
 describe('status', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('explains insights-only mode with the smoke-test reason', async () => {
     const html = await render(
       h(ModeNotice, { status: status({ mode: 'insights_only', mode_reason: 'FLA kernel failed' }) }),
@@ -208,6 +212,9 @@ describe('status', () => {
       qc.setQueryData(qk.settings, { timezone } as Settings);
       return render(h(NowCard, props), qc);
     };
+    // The evening before (only the clock is faked: the card reads `Date.now()`).
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2026, 11, 9, 2, 30));
     const ny = await inZone('America/New_York');
     expect(ny).toMatch(/Next dream \w+ at 1:00\sAM/);
     expect(ny).toMatch(/I dream between 1:00\sAM and 7:00\sAM/);
@@ -215,6 +222,11 @@ describe('status', () => {
     expect(manila).toMatch(/Next dream \w+ at 2:00\sPM/);
     // The window is the box's wall-clock time as set, never shifted through a zone.
     expect(manila).toMatch(/I dream between 1:00\sAM and 7:00\sAM/);
+    // An hour into the window the server still reports its start: the card says it is open.
+    vi.setSystemTime(Date.UTC(2026, 11, 9, 7, 0));
+    const open = await inZone('America/New_York');
+    expect(open).toMatch(/Dream window open since 1:00\sAM/);
+    expect(open).not.toContain('Next dream');
   });
 
   it('offers no Dream now while the profile disables Dream', async () => {

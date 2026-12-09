@@ -124,7 +124,7 @@ export async function tgCall<T>(
 
 const BOT_TOKEN_RE = /bot\d+:[A-Za-z0-9_-]+/g;
 
-/** Scrub any Telegram bot token embedded in Bot API URLs or error strings (MD-3). */
+/** Scrub any Telegram bot token embedded in Bot API URLs or error strings. */
 export const redactBotToken = (s: string): string => s.replace(BOT_TOKEN_RE, 'bot[REDACTED]');
 
 /** A sentence for the model describing a failed Telegram call. */
@@ -139,7 +139,7 @@ export function describeTelegramError(err: unknown): string {
     return redactBotToken(`Telegram refused ${err.method}: ${err.description}`);
   }
   if (err instanceof HttpError) {
-    // Prefer grammY's redacted `err.message` over raw `err.error` and scrub any residual bot token (MD-3).
+    // Prefer grammY's redacted `err.message` over raw `err.error` and scrub any residual bot token.
     const detail =
       err.message || (err.error instanceof Error ? err.error.message : String(err.error ?? 'network error'));
     return redactBotToken(`Could not reach Telegram: ${detail}`);

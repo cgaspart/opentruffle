@@ -121,7 +121,7 @@ export async function recordAuthFailure(rt: AppsRuntime, connectionId: string, d
   } catch (err) {
     rt.deps.log.error('could not create the sign-in card', { connection: connectionId, err: String(err) });
   }
-  // Truffle tells you in Convo when an app needs sign-in: an inline prompt in Main as well.
+  // The assistant also says so in Convo when an app needs sign-in: an inline prompt in Main.
   notifyConvo(rt, (c) =>
     c.needsSignIn(signInRequest({ appId: conn.app_id, appName, connection: conn, ...(detail ? { detail } : {}) })),
   );
@@ -426,6 +426,8 @@ export const ALWAYS_RESTART_BACKOFF_MS = 10_000;
 /** A process that ran this long counts as healthy: the backoff starts over. */
 const STABLE_RUN_MS = 10 * 60_000;
 const MAX_BACKOFF_MS = 10 * 60_000;
+/** Shortest wait before a restart: a manifest's `restart_backoff: 0s` must not become a spawn loop. */
+const MIN_BACKOFF_MS = 1000;
 
 const DURATION_MS = { ms: 1, s: 1000, m: 60_000, h: 3600_000, d: 86_400_000 } as const;
 export function durationMs(d: string): number {
@@ -481,7 +483,10 @@ export function createSupervisor(getRt: () => AppsRuntime): BackgroundSupervisor
       const spec = backgroundSchedule(rt, rt.repo.connection(id)!.app_id);
       const base =
         spec?.kind === 'always' && spec.restart_backoff ? durationMs(spec.restart_backoff) : ALWAYS_RESTART_BACKOFF_MS;
-      const delay = Math.min(MAX_BACKOFF_MS, base * 2 ** Math.min(Math.max(failures - 1, 0), 16));
+      const delay = Math.min(
+        MAX_BACKOFF_MS,
+        Math.max(MIN_BACKOFF_MS, base) * 2 ** Math.min(Math.max(failures - 1, 0), 16),
+      );
       log.warn('supervised background process exited; restarting', { error: res.error, delay_ms: delay });
       await sleep(rt, delay, ac.signal);
     }

@@ -222,7 +222,7 @@ function ProjectForm({ initialName, initialQuery }: { initialName: string; initi
         label="What belongs in it"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder="the autumn coats shoot, shot lists and location scouting"
+        placeholder="autumn coats shoot, shot lists"
         autoComplete="off"
         maxLength={500}
         data-testid="project-query"
@@ -304,7 +304,7 @@ function MoodboardForm({ initialQuery, onShow }: { initialQuery: string; onShow:
         label="What it’s about"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder="warm autumn tones, wool coats, golden hour"
+        placeholder="warm autumn tones, wool coats"
         autoComplete="off"
         maxLength={500}
         data-testid="moodboard-query"

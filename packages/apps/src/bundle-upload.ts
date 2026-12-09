@@ -145,7 +145,7 @@ export function parseBundle(archive: Buffer): Entry[] {
   return entries;
 }
 
-/** Map filesystem path-collision errors (e.g. file `a` and `a/b`) to 400 BundleError (N-MD-6). */
+/** Map filesystem path-collision errors (e.g. file `a` and `a/b`) to 400 BundleError. */
 function isFsCollisionError(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException | null)?.code;
   return code === 'ENOTDIR' || code === 'EISDIR' || code === 'EEXIST' || code === 'ENAMETOOLONG';
@@ -203,7 +203,7 @@ export function uploadedBundleDir(appsDir: string, source: string): string | nul
 const MAX_UPLOAD_BUNDLES = 32;
 const UPLOAD_BUNDLE_TTL_MS = 24 * 3600_000;
 
-/** Prune expired or excess uploaded bundle directories (LRU + TTL, N-MD-6). */
+/** Prune expired or excess uploaded bundle directories (LRU + TTL). */
 export function pruneUploadsDir(appsDir: string, keepSha256?: string, now = Date.now()): void {
   const root = uploadsDir(appsDir);
   let names: string[];
@@ -250,7 +250,7 @@ export function storeBundle(appsDir: string, archive: Buffer): AppBundleUploaded
     try {
       writeEntries(tmp, entries);
       // Validate the manifest BEFORE moving `tmp` into `dest` so an invalid bundle never races
-      // with or corrupts an existing valid bundle (N-MD-6).
+      // with or corrupts an existing valid bundle.
       const rootDir = bundleRoot(tmp);
       try {
         loaded = readManifestDir(rootDir);

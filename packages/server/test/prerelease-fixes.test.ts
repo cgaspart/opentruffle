@@ -59,7 +59,7 @@ afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-describe('CR-11: setup TOCTOU, CSRF on /auth/*, Content-Type enforcement & invalid timezone', () => {
+describe('setup TOCTOU, CSRF on /auth/*, Content-Type enforcement & invalid timezone', () => {
   function setupAuthApp() {
     const { db, clock } = freshDb();
     const settings = createSettings({ db, clock });
@@ -160,7 +160,7 @@ describe('CR-11: setup TOCTOU, CSRF on /auth/*, Content-Type enforcement & inval
   });
 });
 
-describe('CR-12: method-aware API-key api vs admin scope enforcement', () => {
+describe('method-aware API-key api vs admin scope enforcement', () => {
   const apiKey = { kind: 'api_key' as const, keyId: 'k1', scopes: ['api' as const] };
   const adminKey = { kind: 'api_key' as const, keyId: 'k2', scopes: ['admin' as const] };
 
@@ -210,7 +210,7 @@ describe('CR-12: method-aware API-key api vs admin scope enforcement', () => {
   });
 });
 
-describe('HI-25: rightmost X-Forwarded-For & bounded RateLimiter map', () => {
+describe('rightmost X-Forwarded-For & bounded RateLimiter map', () => {
   it('uses rightmost X-Forwarded-For hop when behind loopback proxy (blocks leftmost spoof)', async () => {
     let seen = '';
     const app = new Hono();
@@ -239,7 +239,7 @@ describe('HI-25: rightmost X-Forwarded-For & bounded RateLimiter map', () => {
   });
 });
 
-describe('HI-26: body size caps & >1024-byte passphrase rejection', () => {
+describe('body size caps & >1024-byte passphrase rejection', () => {
   it('rejects JSON bodies exceeding maxBytes with 413', async () => {
     const app = new Hono();
     app.onError((err, c) =>
@@ -268,7 +268,7 @@ describe('HI-26: body size caps & >1024-byte passphrase rejection', () => {
   });
 });
 
-describe('HI-29: SSE replay bounds & concurrent stream cap', () => {
+describe('SSE replay bounds & concurrent stream cap', () => {
   it('caps replay events and concurrent streams (503 when saturated)', async () => {
     const { db, clock } = freshDb();
     const bus = createEventBus({ db, clock });
@@ -313,7 +313,7 @@ describe('HI-29: SSE replay bounds & concurrent stream cap', () => {
   });
 });
 
-describe('HI-30, HI-31, MD-28, MD-33 & Wave 4b Low #2: passkeys, recovery, recent session, malformed cookies & Bearer', () => {
+describe('passkeys, recovery, recent session, malformed cookies & Bearer', () => {
   it('enforces userVerification=required on passkey registration and login, and isolates pending maps', async () => {
     const { db, clock } = freshDb();
     const state = createServerState(db, clock);
@@ -324,7 +324,7 @@ describe('HI-30, HI-31, MD-28, MD-33 & Wave 4b Low #2: passkeys, recovery, recen
     const auth = await pk.authenticationOptions(rp);
     expect(auth.userVerification).toBe('required');
 
-    // Flooding login options (80+) must NOT evict pendingRegister challenges (MD-33).
+    // Flooding login options (80+) must NOT evict pendingRegister challenges.
     for (let i = 0; i < 80; i++) await pk.authenticationOptions(rp);
     const clientDataJSON = Buffer.from(
       JSON.stringify({ type: 'webauthn.create', challenge: reg.challenge, origin: rp.origin }),
@@ -334,7 +334,7 @@ describe('HI-30, HI-31, MD-28, MD-33 & Wave 4b Low #2: passkeys, recovery, recen
     ).rejects.not.toThrow(/challenge/i);
   });
 
-  it('catches URIError on malformed session cookie (MD-28) and treats invalid Bearer as anonymous on auth:none routes', async () => {
+  it('catches URIError on malformed session cookie and treats invalid Bearer as anonymous on auth:none routes', async () => {
     expect(readSessionCookie('ot_session=%E0%A4%A')).toBeNull();
 
     const { db, clock } = freshDb();
@@ -357,7 +357,7 @@ describe('HI-30, HI-31, MD-28, MD-33 & Wave 4b Low #2: passkeys, recovery, recen
     expect(status.status).toBe(200);
     expect(await status.json()).toMatchObject({ authenticated: false });
 
-    // Malformed Host header on passkey login options returns 400, not 500 (MD-33).
+    // Malformed Host header on passkey login options returns 400, not 500.
     const badHost = await app.request('http://127.0.0.1:7300/api/auth/passkey/login/options', {
       method: 'POST',
       headers: { host: 'bad host name!!', 'content-type': 'application/json' },
@@ -365,7 +365,7 @@ describe('HI-30, HI-31, MD-28, MD-33 & Wave 4b Low #2: passkeys, recovery, recen
     expect(badHost.status).toBe(400);
   });
 
-  it('revokes passkeys on recovery and enforces requireRecentIfSession on sensitive mutations (HI-31)', async () => {
+  it('revokes passkeys on recovery and enforces requireRecentIfSession on sensitive mutations', async () => {
     const { db, clock } = freshDb();
     const settings = createSettings({ db, clock });
     const state = createServerState(db, clock);
@@ -487,7 +487,7 @@ describe('HI-30, HI-31, MD-28, MD-33 & Wave 4b Low #2: passkeys, recovery, recen
   });
 });
 
-describe('HI-32: noVNC WebSocket upgrade Origin check', () => {
+describe('noVNC WebSocket upgrade Origin check', () => {
   const req = (headers: Record<string, string>, remoteAddress = '127.0.0.1') =>
     ({ headers, socket: { remoteAddress } }) as unknown as IncomingMessage;
 
@@ -535,7 +535,7 @@ describe('HI-32: noVNC WebSocket upgrade Origin check', () => {
   });
 });
 
-describe('MD-29: /mcp Origin/Host DNS-rebinding defense, batch rejection & timeout bounds', () => {
+describe('/mcp Origin/Host DNS-rebinding defense, batch rejection & timeout bounds', () => {
   it('rejects DNS-rebinding Host+Origin, JSON-RPC batch arrays, and accepts valid 2025-06-18 initialize', async () => {
     const mcp = mcpRoutes({
       agent: {
@@ -602,7 +602,7 @@ describe('MD-29: /mcp Origin/Host DNS-rebinding defense, batch rejection & timeo
   });
 });
 
-describe('MD-30: static CSP, HTTPS HSTS, symlink containment & /api security headers', () => {
+describe('static CSP, HTTPS HSTS, symlink containment & /api security headers', () => {
   it('adds CSP, HSTS on HTTPS, and refuses symlinks escaping root', async () => {
     const root = tempDir('ot-static-root-');
     const outside = tempDir('ot-static-outside-');
@@ -616,6 +616,18 @@ describe('MD-30: static CSP, HTTPS HSTS, symlink containment & /api security hea
     const index = await app.request('https://opentruffle.local:7443/');
     expect(index.status).toBe(200);
     expect(index.headers.get('content-security-policy')).toBe(SHELL_CSP);
+    // The shell opens no WebSocket: script that got into the page must not reach other hosts over one.
+    const directives = Object.fromEntries(
+      SHELL_CSP.split('; ').map((d) => [d.slice(0, d.indexOf(' ')), d.slice(d.indexOf(' ') + 1).split(' ')]),
+    );
+    expect(directives['connect-src']).toEqual(["'self'"]);
+    expect(directives['default-src']).toEqual(["'self'"]);
+    expect(directives['script-src']).toEqual(["'self'"]);
+    for (const sources of Object.values(directives)) {
+      expect(sources).not.toContain('ws:');
+      expect(sources).not.toContain('wss:');
+      expect(sources).not.toContain('*');
+    }
     expect(index.headers.get('strict-transport-security')).toContain('max-age=31536000');
 
     const leak = await app.request('https://opentruffle.local:7443/leak.txt');
@@ -624,14 +636,14 @@ describe('MD-30: static CSP, HTTPS HSTS, symlink containment & /api security hea
   });
 });
 
-describe('MD-31, N-HI-5 & N-CR-4: SystemService airgap/remote mutex, rollback, settings & engineLock', () => {
+describe('SystemService airgap/remote mutex, rollback, settings & engineLock', () => {
   it('serializes setRemote + setAirgap under one mutex and preserves airgap rollback when marker did not exist', async () => {
     const { db, clock } = freshDb();
     const settings: SettingsRepo = createSettings({ db, clock });
     const dataDir = tempDir('ot-sys-race-');
     const run = fakeRunner();
 
-    // Marker does not exist; stopping airgap unit fails -> must NOT create marker on rollback (MD-31).
+    // Marker does not exist; stopping airgap unit fails -> must NOT create marker on rollback.
     run.on((cmd, args) => cmd === 'systemctl' && args[0] === 'stop', { code: 1, stderr: 'boom' });
     const sysFail = new SystemService({
       config: OtConfig.parse({ data_dir: dataDir, dev: true }),
@@ -649,7 +661,7 @@ describe('MD-31, N-HI-5 & N-CR-4: SystemService airgap/remote mutex, rollback, s
     await expect(sysFail.setAirgap(false)).rejects.toBeInstanceOf(SystemError);
     expect(existsSync(airgapMarker(dataDir))).toBe(false);
 
-    // Concurrent setRemote(true) and setAirgap(true): airgap wins, remote stays false, tailscale serve reset ran (N-HI-5).
+    // Concurrent setRemote(true) and setAirgap(true): airgap wins, remote stays false, tailscale serve reset ran.
     const run2 = fakeRunner();
     run2.on((cmd) => cmd === 'systemctl', { code: 0 });
     run2.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', {
@@ -683,7 +695,7 @@ describe('MD-31, N-HI-5 & N-CR-4: SystemService airgap/remote mutex, rollback, s
     expect(airgapAborted).toBe(1);
     expect(run2.calls.some((c) => c.cmd === 'tailscale' && c.args.join(' ') === 'serve reset')).toBe(true);
 
-    // Clearing login_server with null works (MD-31).
+    // Clearing login_server with null works.
     await sys.setAirgap(false);
     await sys.setRemote(false, null);
     expect(settings.get('remote').login_server).toBeNull();
@@ -747,7 +759,7 @@ describe('MD-31, N-HI-5 & N-CR-4: SystemService airgap/remote mutex, rollback, s
     expect(settings.get('dream').mode_reason).toBe(dreamBefore.mode_reason);
   });
 
-  it('serializes setProfile() through engineLock and rejects when engineBusy (N-CR-4)', async () => {
+  it('serializes setProfile() through engineLock and rejects when engineBusy', async () => {
     const { db, clock } = freshDb();
     const settings = createSettings({ db, clock });
     const dataDir = tempDir('ot-lock-');
@@ -780,7 +792,7 @@ describe('MD-31, N-HI-5 & N-CR-4: SystemService airgap/remote mutex, rollback, s
   });
 });
 
-describe('N-HI-2: Updates SSRF, redirects, caps, air-gap abort & single-flight', () => {
+describe('Updates SSRF, redirects, caps, air-gap abort & single-flight', () => {
   it('rejects non-HTTPS and private/loopback download URLs and redirects, and blocks on airgap', async () => {
     const dataDir = tempDir('ot-upd-sec-');
     const { db, clock } = freshDb();
@@ -847,7 +859,7 @@ describe('N-HI-2: Updates SSRF, redirects, caps, air-gap abort & single-flight',
   });
 });
 
-describe('N-HI-3 & L1: /v1/chat/completions image_url validation & engineChatBody hardening', () => {
+describe('/v1/chat/completions image_url validation & engineChatBody hardening', () => {
   it('rejects non-data image_url values, strips internal llama-server parameters & guards chat_template_kwargs', () => {
     expect(() =>
       validateChatImages({
@@ -903,7 +915,7 @@ describe('N-HI-3 & L1: /v1/chat/completions image_url validation & engineChatBod
   });
 });
 
-describe('N-HI-4: restore extras archive validation & safe staged restore', () => {
+describe('restore extras archive validation & safe staged restore', () => {
   function makeZstTar(roots: string[], files: (dir: string) => void): string {
     const src = tempDir('ot-tar-src-');
     const out = join(tempDir('ot-tar-out-'), 'extras.tar.zst');
@@ -965,7 +977,7 @@ describe('N-HI-4: restore extras archive validation & safe staged restore', () =
   });
 });
 
-describe('L3 & L6: tar.ts UTF-8 prefix split and SessionStore lastTouch cleanup', () => {
+describe('tar.ts UTF-8 prefix split and SessionStore lastTouch cleanup', () => {
   it('writes valid ustar archive for >100-byte multibyte UTF-8 paths and prunes sessions cleanly', async () => {
     const out = join(tempDir('ot-tar-utf8-'), 'utf8.tar.zst');
     const longName = `adapters/${'é'.repeat(35)}/${'a'.repeat(50)}.txt`;

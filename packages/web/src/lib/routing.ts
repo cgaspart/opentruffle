@@ -2,7 +2,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import type { AnyRoute } from '@tanstack/react-router';
 
 /**
- * View route modules (§8.2 overlap rules). Every web chunk adds its screen by creating
+ * View route modules (§8.2). Every view adds its screen by creating
  * `src/views/<name>/route.tsx` whose default export is `defineView(...)`. `router.tsx` discovers
  * these files with `import.meta.glob`, so adding a view never edits the router.
  *

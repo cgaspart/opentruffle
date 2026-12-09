@@ -8,7 +8,8 @@ import {
   parseMessageId,
   smtpOptions,
 } from '../../src/imap/index.js';
-import { AuthError, htmlToText } from '../../src/imap/kit.js';
+import { AuthError, htmlToText, stripQuoted } from '../../src/imap/kit.js';
+import { replyReferences } from '../../src/imap/mail.js';
 import { call, fakeConn, memorySink } from '../mail-helpers.js';
 import { fakeImap } from './fake-session.js';
 
@@ -88,7 +89,7 @@ describe('IMAP account settings', () => {
       }),
     );
     expect(plain.imap).toEqual({ host: '192.168.1.50', port: 143, security: 'none' });
-    // Loopback, link-local/metadata, and container-gateway hosts are refused (HI-5).
+    // Loopback, link-local/metadata, and container-gateway hosts are refused.
     for (const badHost of ['127.0.0.1', '::1', 'localhost', '169.254.169.254', 'host.containers.internal']) {
       await expect(
         loadMailConfig(
@@ -103,7 +104,7 @@ describe('IMAP account settings', () => {
     await expect(
       loadMailConfig(fakeConn({ appId: IMAP_APP_ID, secrets: { email: 'not-an-email', password: 'x' } })),
     ).rejects.toThrow(/not a valid email/);
-    // MD-6: linear-time htmlToText handles thousands of unclosed <style> / <a> tags without ReDoS.
+    // Linear-time htmlToText handles thousands of unclosed <style> / <a> tags without ReDoS.
     const t0 = performance.now();
     expect(htmlToText(`${'<style>'.repeat(4_000)}x`)).toBe('');
     expect(htmlToText(`${'<a href="https://example.com">'.repeat(4_000)}hi`)).toBe('hi');
@@ -153,6 +154,29 @@ describe('IMAP account settings', () => {
     expect(parseMessageId('Lists:Team:7')).toEqual({ folder: 'Lists:Team', uid: 7 });
     expect(parseMessageId('INBOX')).toBeUndefined();
     expect(parseMessageId('INBOX:0')).toBeUndefined();
+  });
+
+  it('reads hostile HTML, quote runs and References headers in linear time', () => {
+    // Each of these took seconds: a `<` with no `>` after it made every tag pattern rescan to the end.
+    const unclosed = '<li'.repeat(40_000);
+    const quotes = '>\n'.repeat(100_000);
+    const t0 = performance.now();
+    expect(htmlToText(unclosed)).toBe(unclosed);
+    expect(htmlToText(`<p>one</p>${unclosed}`)).toBe(`one\n${unclosed}`);
+    expect(htmlToText(`<a href="https://example.com/a">${'<'.repeat(40_000)}</a>`)).toBe(
+      `${'<'.repeat(40_000)} (https://example.com/a)`,
+    );
+    expect(stripQuoted(`Sounds good.\n\n${quotes}`)).toBe('Sounds good.');
+    expect(stripQuoted(quotes)).toBe(quotes.trim());
+    expect(replyReferences({ messageId: '<b@x>', references: `<a@x> ${'<'.repeat(60_000)}` })).toEqual([
+      '<a@x>',
+      '<b@x>',
+    ]);
+    expect(performance.now() - t0).toBeLessThan(1_000);
+    // Ordinary markup renders as before.
+    expect(
+      htmlToText('<ul><li class="x">a</li><li>b</li></ul><p>c<br>d</p><table><tr><td>e</td><td>f</td></tr></table>'),
+    ).toBe('• a\n• b\n\nc\nd\n\ne f');
   });
 });
 
@@ -218,6 +242,19 @@ describe('IMAP tools', () => {
     expect(mail.messageId).toMatch(/@example\.com>$/);
     expect(imap.log).toContain('flags INBOX 1 +\\Answered -');
     expect(imap.log.some((l) => l.startsWith('append Sent \\Seen'))).toBe(true);
+  });
+
+  it('reports a sent mail as sent when the mailbox fails afterwards', async () => {
+    const { imap, tools, sent } = setup();
+    // The IMAP connection drops while SMTP delivers: looking up the Sent folder throws.
+    imap.session.specialFolder = async () => {
+      throw new Error('Connection not available');
+    };
+    const r = await call(tools, 'send_email', { to: 'x@example.com', subject: 'Hi', body: 'b' });
+    expect(sent).toHaveLength(1);
+    // An error here would make the model send the same mail a second time.
+    expect(r.isError).toBeFalsy();
+    expect(r.content).toBe('Sent "Hi" to x@example.com.');
   });
 
   it('does not double-file sent mail on Gmail', async () => {

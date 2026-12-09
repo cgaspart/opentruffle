@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { calendarOf } from '../../src/caldav/app.js';
 import { CALDAV_APP_ID, createCaldavApp, loadDavConfig, openDav } from '../../src/caldav/index.js';
-import { AuthError } from '../../src/imap/kit.js';
+import { AuthError, ConnectorError } from '../../src/imap/kit.js';
 import { call, fakeConn, memorySink, mockHttp } from '../mail-helpers.js';
 import { fakeDavStore, ics, vevent } from './fake-store.js';
 
@@ -244,6 +244,39 @@ describe('CalDAV background cycle', () => {
     expect(Object.keys(JSON.parse(r.cursor!).events)).toEqual([]);
   });
 
+  it('keeps reporting the other calendars when one cannot be read', async () => {
+    const { store, app, conn } = setup();
+    store.put(`${HOME}a.ics`, ev('a', '20261209T100000', '20261209T110000'));
+    store.put(`${WORK}b.ics`, ev('b', '20261209T180000', '20261209T190000'));
+    const listObjects = store.objects.bind(store);
+    let workBroken = true;
+    store.objects = async (cal, range) => {
+      if (workBroken && cal.url === WORK) throw new ConnectorError('reading Work: 403 Forbidden', { status: 403 });
+      return listObjects(cal, range);
+    };
+    const sink = memorySink();
+    const signal = new AbortController().signal;
+
+    let r = await app.background!.cycle(conn, sink, signal);
+    expect(r.error).toBeUndefined();
+    expect(sink.items.map((i) => i.content.split('"')[1])).toEqual(['Event a']);
+    // The unreadable calendar has no marker, so it is tried again and caught up once it works.
+    expect(Object.keys(JSON.parse(r.cursor!).cals)).toEqual([HOME]);
+    conn.stored.cursor = r.cursor;
+    workBroken = false;
+    r = await app.background!.cycle(conn, sink, signal);
+    expect(sink.items.map((i) => i.content.split('"')[1])).toEqual(['Event a', 'Event b']);
+
+    // When every calendar fails, the cycle reports the failure and keeps its cursor.
+    store.objects = async () => {
+      throw new ConnectorError('reading Home: 500 Internal Server Error', { status: 500 });
+    };
+    conn.stored.cursor = undefined;
+    r = await app.background!.cycle(conn, sink, signal);
+    expect(r.error).toContain('500 Internal Server Error');
+    expect(r.cursor).toBeUndefined();
+  });
+
   it('reports occurrences of long-standing series entering the window as upcoming, not new', async () => {
     const { store, app, conn, setNow } = setup();
     store.put(
@@ -375,7 +408,7 @@ describe('CalDAV configuration and transport', () => {
     expect(auth).toBe(`Basic ${Buffer.from('me:pw').toString('base64')}`);
   });
 
-  it('rejects loopback/metadata CalDAV URLs and canonicalizes calendarOf URLs (HI-5)', async () => {
+  it('rejects loopback/metadata CalDAV URLs and canonicalizes calendarOf URLs', async () => {
     for (const bad of [
       'http://127.0.0.1:5232/',
       'http://[::1]:5232/',

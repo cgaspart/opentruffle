@@ -20,6 +20,7 @@ import {
   type Supervisor,
 } from '@opentruffle/shared';
 import type { EvalPackStatus } from './evalpack.js';
+import { MIN_JUDGE_ITEMS } from './gate.js';
 import type { Store } from './store.js';
 
 /** This package's prompts directory (works from both src/ and dist/). */
@@ -120,6 +121,12 @@ export interface DreamTuning {
   maxUserAnchors: number;
   /** Days of history the anchor sampler looks back over. */
   anchorLookbackDays: number;
+  /**
+   * Held-out personalization items a night needs before it is worth training: below this the
+   * night is skipped and its lessons wait. The promotion gate keeps its own fixed minimum
+   * (`MIN_JUDGE_ITEMS`) on the trainer's results whatever this is set to.
+   */
+  minJudgeItems: number;
   /** Orchestrator tick period. */
   tickMs: number;
 }
@@ -136,6 +143,7 @@ export const DEFAULT_TUNING: DreamTuning = {
   minUserAnchors: 16,
   maxUserAnchors: 200,
   anchorLookbackDays: 30,
+  minJudgeItems: MIN_JUDGE_ITEMS,
   tickMs: 60_000,
 };
 

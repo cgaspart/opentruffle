@@ -127,16 +127,16 @@ describe('devworldScenarios', () => {
     };
     const top = (titles: string[]) =>
       label(['Top-level cluster.', '', 'Representative titles:', ...titles.map((t) => `- ${t}`)].join('\n'));
-    expect(await top([SCRIPT.mapHighlightTitle, 'Re: You have to try The Donna'])).toBe('Food and Friends');
+    expect(await top([SCRIPT.mapHighlightTitle, 'Re: You have to try The Pergola'])).toBe('Food and Friends');
     expect(await top(['Lisbon itinerary from Inês', 'TAP flight confirmation'])).toBe('Lisbon Trip');
     expect(MAP_LABELS).toContain(await top(['Kitchen countertop install', 'Zellige tile samples']));
     // The most central title names the cluster, before any more specific label further down.
-    expect(await top(['lisbon-trip-itinerary.md', 'Dinner with Sam at The Donna'])).toBe('Lisbon Trip');
+    expect(await top(['lisbon-trip-itinerary.md', 'Dinner with Sam at The Pergola'])).toBe('Lisbon Trip');
     expect(await top(['Countertop install', 'Kitchen renovation quote', 'Atlas status: week 3'])).toBe(
       'Kitchen Renovation',
     );
     // Without a match on the lead title, the most specific label for any title wins.
-    expect(await top(['Untitled', 'Lisbon itinerary', 'Dinner with Sam at The Donna'])).toBe('Food and Friends');
+    expect(await top(['Untitled', 'Lisbon itinerary', 'Dinner with Sam at The Pergola'])).toBe('Food and Friends');
     // An island no project word names still gets a devworld label, never the built-in "Related Notes".
     expect(await top(['Maya is a product designer at Fieldnote in Brooklyn.'])).toBe('Notes and Memories');
     expect(MAP_LABELS).toContain('Notes and Memories');
@@ -180,7 +180,7 @@ describe('devworldScenarios', () => {
         profile: [
           ...world.profile.map((p) => `- ${p.key}: ${p.value}`),
           `- custom instructions: ${world.custom_instructions}`,
-          '- memory: Sam recommended The Donna, an Italian restaurant in Williamsburg.',
+          '- memory: Sam recommended The Pergola, an Italian restaurant in Williamsburg.',
         ].join('\n'),
         events: todays.length
           ? todays

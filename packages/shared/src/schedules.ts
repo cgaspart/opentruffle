@@ -18,7 +18,7 @@ const DayFilters = {
   forbidden_days: z.array(Weekday).optional(),
 };
 
-/** `schedules.spec` — the same shapes Truffle apps use (A3). `kind` mirrors the column. */
+/** `schedules.spec` — the same shapes app manifests use (A3). `kind` mirrors the column. */
 export const ScheduleSpec = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('interval'),

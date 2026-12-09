@@ -38,7 +38,7 @@ export interface RequestOptions {
   body?: string | URLSearchParams;
   timeoutMs?: number;
   signal?: AbortSignal;
-  /** Fetch redirect mode (default 'error' to protect authenticated API clients from credential leaks, HI-5). */
+  /** Fetch redirect mode (default 'error' to protect authenticated API clients from credential leaks). */
   redirect?: 'follow' | 'manual' | 'error';
   /** undici dispatcher for this request (Node's and undici's fetch honour it). */
   dispatcher?: unknown;
@@ -114,9 +114,9 @@ export function errorMessage(body: unknown): string | undefined {
   return undefined;
 }
 
-/** Max error response body read by `ensureOk` (HI-1). */
+/** Max error response body read by `ensureOk`. */
 export const MAX_ERROR_BODY_BYTES = 64 * 1024;
-/** Default max JSON response body read by `requestJson` (HI-1). */
+/** Default max JSON response body read by `requestJson`. */
 export const DEFAULT_MAX_JSON_BYTES = 10 * 1024 * 1024;
 
 /** Throw an HttpError for a non-2xx response (reading a bounded body for the message). */

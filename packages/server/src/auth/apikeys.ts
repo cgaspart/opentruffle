@@ -78,6 +78,15 @@ export class ApiKeyStore {
     );
   }
 
+  /** Whether a key exists and has not been revoked. Unlike `verify` it writes nothing. */
+  isActive(id: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 AS ok FROM credentials WHERE kind = 'api_key' AND id = ? AND revoked_at IS NULL")
+        .get(id) !== undefined
+    );
+  }
+
   /** Check a presented key; null when unknown, malformed or revoked. */
   verify(key: string): VerifiedKey | null {
     const m = /^(otk_[A-Za-z0-9_-]{8})_[A-Za-z0-9_-]{20,}$/.exec(key);

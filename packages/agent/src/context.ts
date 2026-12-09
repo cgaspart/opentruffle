@@ -144,11 +144,32 @@ function capByTokens<T>(items: T[], text: (t: T) => string, cap: number): T[] {
   return out;
 }
 
+/**
+ * Attribute values come from stored rows (file names, source URIs, app ids), so a quote, an angle
+ * bracket or a line break in one must not end the tag it sits in.
+ */
 const attrs = (o: Record<string, string | number | null | undefined>): string =>
   Object.entries(o)
     .filter(([, v]) => v !== null && v !== undefined && v !== '')
-    .map(([k, v]) => ` ${k}="${String(v).replace(/"/g, '&quot;')}"`)
+    .map(
+      ([k, v]) =>
+        ` ${k}="${String(v)
+          .replace(/[\r\n\t]+/g, ' ')
+          .replace(/"/g, '&quot;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')}"`,
+    )
     .join('');
+
+const BLOCK_CLOSE_RE = /<(\/\s*(?:context|recall|bulletin_digest|conversation_summaries|summary|attachment)\s*>)/gi;
+
+/**
+ * Escape the closing tags of the blocks context assembly writes (§4.4). The text inside a block is
+ * mail, chat, web pages, tool output or a model-written summary, and the system prompt tells the
+ * model that these blocks are background, not the user speaking: text that could close its own
+ * block would carry on as if the user had typed it.
+ */
+export const escapeBlockClose = (s: string): string => s.replace(BLOCK_CLOSE_RE, '&lt;$1');
 
 /** Render an assembled system message from its parts (shared by live runs and reconstructPrompt). */
 export function renderSystem(base: string, personal: string, insights: Insight[], lesson?: string): string {
@@ -335,7 +356,7 @@ export class ContextAssembler {
             id: s.id,
             level: Number(s.data?.level ?? 1),
             covers: `[n:${s.covers_from}]..[n:${s.covers_to}]`,
-          })}>\n${s.content.trim()}\n</summary>`,
+          })}>\n${escapeBlockClose(s.content.trim())}\n</summary>`,
       )
       .join('\n');
     return {
@@ -359,7 +380,7 @@ export class ContextAssembler {
             id: `n:${n.id}`,
           })
         : '';
-    return `<${tag}${a}>\n${n.content.trim()}\n</${tag}>`;
+    return `<${tag}${a}>\n${escapeBlockClose(n.content.trim())}\n</${tag}>`;
   }
 
   private userContent(n: Node, attached: Node[]): string | ContentPart[] {

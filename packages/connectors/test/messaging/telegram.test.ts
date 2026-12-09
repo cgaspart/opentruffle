@@ -172,6 +172,24 @@ describe('telegram background cycle', () => {
     expect(r2.cursor).toBe('500105');
   });
 
+  it('follows update ids that restart below the stored cursor', async () => {
+    // Telegram picks a random next update id after a week without updates; the stored one is then stale.
+    conn = makeConn({}, '900000');
+    const sink = recordingSink();
+    const res = await telegramCycle(conn, sink, new AbortController().signal);
+    expect(tg.callsTo('getUpdates')[0]!.params.offset).toBe(900001);
+    expect(sink.items).toHaveLength(6);
+    expect(res.cursor).toBe('500105');
+
+    // The next cycle confirms them instead of reading the same updates again.
+    conn.cursor.set(res.cursor!);
+    const again = recordingSink();
+    await telegramCycle(conn, again, new AbortController().signal);
+    expect(tg.callsTo('getUpdates').at(-1)!.params.offset).toBe(500106);
+    expect(again.items).toEqual([]);
+    expect(tg.updates).toEqual([]);
+  });
+
   it('ignores chats outside allowed_chats', async () => {
     conn = makeConn({ allowed_chats: '@anasilva, -1001234567890' });
     const sink = recordingSink();
@@ -274,6 +292,38 @@ describe('telegram tools', () => {
     expect(store.messages['4242']!.filter((m) => m.outgoing).map((m) => m.id)).toEqual([1000, 1001]);
   });
 
+  it('send_message says which parts went out when a later one fails, and when the outcome is unknown', async () => {
+    const text = `${'a'.repeat(3000)}\n\n${'b'.repeat(3000)}`;
+    const ana = { id: 4242, type: 'private', first_name: 'Ana', last_name: 'Silva', username: 'anasilva' };
+    // The first part is delivered, the second refused.
+    tg.fault(
+      'sendMessage',
+      { status: 200, json: { ok: true, result: { message_id: 77, date: 1796731300, chat: ana, text: 'a' } } },
+      { status: 400, json: { ok: false, error_code: 400, description: 'Bad Request: message is too long' } },
+    );
+    const refused = await callTool(telegramTools(conn), 'send_message', { chat: '@anasilva', text });
+    expect(refused.isError).toBe(true);
+    expect(refused.content).toBe(
+      'Only 1 of 2 parts were sent to DM with Ana Silva (@anasilva): Telegram refused sendMessage: Bad Request: message is too long',
+    );
+    expect(refused.data).toEqual({ chat_id: 4242, message_ids: [77] });
+    // The part that did go out is in the local log like any other sent message.
+    const store = await new TelegramStore(tmp.dir).read();
+    expect(store.messages['4242']!.filter((m) => m.outgoing).map((m) => m.id)).toEqual([77]);
+
+    // The connection drops while a message is on its way: Telegram may have delivered it.
+    const flaky = makeConn();
+    flaky.fetch = (async () => {
+      throw new TypeError('fetch failed');
+    }) as unknown as typeof fetch;
+    const lost = await callTool(telegramTools(flaky), 'send_message', { chat: '4242', text: 'hi' });
+    expect(lost.isError).toBe(true);
+    expect(lost.content).toContain('Telegram did not confirm the message to DM with Ana Silva (@anasilva)');
+    expect(lost.content).toContain('it may or may not have been delivered');
+    expect(lost.content).not.toContain('TEST-token');
+    expect(lost.data).toMatchObject({ uncertain: true, message_ids: [] });
+  });
+
   it('get_chat reads chat details', async () => {
     const res = await callTool(telegramTools(conn), 'get_chat', { chat: 'Climbing crew' });
     expect(res.content).toBe('Climbing crew (supergroup, id -1001234567890)\n14 members\nTuesdays 7pm');
@@ -343,11 +393,11 @@ describe('telegram helpers', () => {
       ),
     );
     expect(Object.keys((await store.read()).chats)).toHaveLength(20);
-    // MD-3: telegram store written with 0600 permissions.
+    // Telegram store written with 0600 permissions.
     expect((await stat(store.path)).mode & 0o777).toBe(0o600);
   });
 
-  it('scrubs bot tokens from Telegram HttpError and generic error messages (MD-3)', () => {
+  it('scrubs bot tokens from Telegram HttpError and generic error messages', () => {
     const token = '123456789:AAH_secret_Token-Value12345';
     const rawErr = new Error(`request to https://api.telegram.org/bot${token}/getUpdates failed`);
     const httpErr = new GrammyHttpError('Network request failed (redacted)', rawErr);

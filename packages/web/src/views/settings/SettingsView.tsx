@@ -1,7 +1,7 @@
 import { ArrowLeft, CaretRight, SignOut, Sparkle } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { Button, buttonClass } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { Spinner } from '../../components/ui/Spinner';
@@ -29,7 +29,7 @@ function useWide(): boolean {
 
 function SectionNav({ current, large }: { current?: string; large?: boolean }) {
   return (
-    <nav aria-label="Settings sections" className="flex flex-col gap-5">
+    <nav aria-label="Settings sections" className={cx('flex flex-col', large ? 'gap-5' : 'gap-4')}>
       {GROUPS.map((g) => (
         <div key={g}>
           <h2 className="mb-1.5 px-3 text-[12px] font-semibold tracking-[0.08em] text-ink-3 uppercase">{g}</h2>
@@ -55,7 +55,7 @@ function NavItem({ s, active, large }: { s: SectionDef; active: boolean; large?:
       aria-current={active ? 'page' : undefined}
       className={cx(
         'flex items-center gap-3 text-ink transition-colors',
-        large ? 'px-4 py-3 hover:bg-glass-strong' : 'rounded-2xl px-3 py-2 hover:bg-accent-soft',
+        large ? 'px-4 py-3 hover:bg-glass-strong' : 'rounded-2xl px-3 py-1.5 hover:bg-accent-soft',
         active && 'bg-glass-strong font-medium shadow-[0_1px_6px_-2px_rgb(0_0_0/0.12)]',
       )}
     >
@@ -69,11 +69,52 @@ function NavItem({ s, active, large }: { s: SectionDef; active: boolean; large?:
   );
 }
 
-function Frame({ children }: { children: React.ReactNode }) {
+/** Room under the content for the floating bottom bar, and for a notice stacked above it. */
+const BAR_ROOM = 'pb-[calc(11rem+var(--bar-notice,0px))]';
+
+function Frame({ children, flush }: { children: React.ReactNode; flush?: boolean }) {
   return (
-    <main data-testid="settings" className="safe-top mx-auto w-full max-w-[1100px] px-4 pt-4 pb-44 sm:px-6 sm:pt-8">
+    <main
+      data-testid="settings"
+      className={cx(
+        'mx-auto w-full max-w-[1100px] px-4 pt-[calc(env(safe-area-inset-top)+1rem)] sm:px-6 sm:pt-[calc(env(safe-area-inset-top)+2rem)]',
+        !flush && BAR_ROOM,
+      )}
+    >
       {children}
     </main>
+  );
+}
+
+/**
+ * The section list beside a section on wide screens. It stays in view while the section scrolls
+ * and ends above the floating bottom bar; on a short window the list scrolls by itself, with the
+ * open section kept in view.
+ */
+function Sidebar({ current }: { current?: string }) {
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const box = list.current;
+    const active = current ? box?.querySelector<HTMLElement>('[aria-current="page"]') : null;
+    if (!box || !active) return;
+    const a = active.getBoundingClientRect();
+    const b = box.getBoundingClientRect();
+    if (a.top < b.top) box.scrollTop -= b.top - a.top + 8;
+    else if (a.bottom > b.bottom - 24) box.scrollTop += a.bottom - b.bottom + 32;
+  }, [current]);
+  return (
+    <div className="sticky top-[calc(env(safe-area-inset-top)+2rem)] flex max-h-[calc(100dvh-env(safe-area-inset-top)-7.5rem)] flex-col self-start">
+      {/* The line box matches the section title's (36px), so both titles share a baseline. */}
+      <Link to="/settings" className="mb-3 block shrink-0 px-3 font-serif text-[36px] leading-[1.08] text-ink">
+        <span className="text-[30px] tracking-[-0.02em]">Settings</span>
+      </Link>
+      <div
+        ref={list}
+        className="-mx-1 min-h-0 overflow-y-auto overscroll-contain px-1 pb-5 [mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)]"
+      >
+        <SectionNav current={current} />
+      </div>
+    </div>
   );
 }
 
@@ -232,6 +273,8 @@ export function SettingsSectionPage() {
   const wide = useWide();
   useEffect(() => {
     document.title = section ? `${section.title} · Settings` : 'Settings';
+    // The router keeps the scroll offset of the page before: a section opens at its top.
+    window.scrollTo(0, 0);
   }, [section]);
   const back = (
     <Link to="/settings" className={buttonClass('ghost', 'sm', '-ml-2 mb-3')}>
@@ -246,19 +289,13 @@ export function SettingsSectionPage() {
     </Panel>
   );
   return (
-    <Frame>
+    // Wide: the room for the bottom bar is inside the grid, so the pinned list has the full
+    // height of the page to stay in.
+    <Frame flush={wide}>
       {wide ? (
         <div className="grid grid-cols-[250px_1fr] gap-8">
-          <div>
-            <Link
-              to="/settings"
-              className="mb-5 block px-3 font-serif text-[30px] leading-none tracking-[-0.02em] text-ink"
-            >
-              Settings
-            </Link>
-            <SectionNav current={section?.id} />
-          </div>
-          <div className="min-w-0">{body}</div>
+          <Sidebar current={section?.id} />
+          <div className={cx('min-w-0', BAR_ROOM)}>{body}</div>
         </div>
       ) : (
         <div className="min-w-0">

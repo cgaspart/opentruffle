@@ -21,10 +21,12 @@ const ATTACHMENT_PREFIX = `${API_PREFIX}/attachments/`;
 const BROWSER_SIGN_IN = `${API_PREFIX}/browser/vnc`;
 
 /**
- * Link targets that survive sanitising: http(s), mailto, the attachment store, in-page anchors
- * and the box's own browser sign-in page (`/api/browser/vnc?profile=…`, same origin).
+ * Link targets that survive sanitising: http(s), mailto, one attachment (or its thumbnail),
+ * in-page anchors and the box's own browser sign-in page (`/api/browser/vnc?profile=…`, same
+ * origin). The attachment form is exact, so `/api/attachments/../…` cannot reach another route.
  */
-export const ALLOWED_URI = /^(?:https?:|mailto:|\/api\/attachments\/|\/api\/browser\/vnc(?:\?|$)|#)/i;
+export const ALLOWED_URI =
+  /^(?:https?:|mailto:|\/api\/attachments\/[A-Za-z0-9_-]+(?:\/thumb)?(?:[?#]|$)|\/api\/browser\/vnc(?:\?|$)|#)/i;
 
 /** Whether a relative href is the browser sign-in page (opened in a new tab). */
 export function isBrowserSignInHref(href: string): boolean {
@@ -99,6 +101,11 @@ export function linkBrowserSignIn(src: string): string {
     .join('');
 }
 
+/** Whether a relative href is a file in the attachment store (opened in a new tab). */
+export function isAttachmentHref(href: string): boolean {
+  return href.startsWith(ATTACHMENT_PREFIX) && ALLOWED_URI.test(href);
+}
+
 /** Image sources that may load automatically: same-origin attachment URLs only. */
 export function isLocalImageSrc(src: string): boolean {
   if (!src.startsWith(ATTACHMENT_PREFIX)) return false;
@@ -109,6 +116,19 @@ export function isLocalImageSrc(src: string): boolean {
 /** The only `class` values kept: a fenced code block's language. */
 export function isAllowedClass(tagName: string, value: string): boolean {
   return tagName.toUpperCase() === 'CODE' && /^language-[\w+#-]{1,40}$/.test(value.trim());
+}
+
+/**
+ * Plain-value attributes Markdown itself produces: a list's first number and a table cell's
+ * alignment. The sanitiser checks every attribute value against ALLOWED_URI, which no number or
+ * keyword passes, so these are kept by an exact match instead (without them "3." renders as "1."
+ * and a column of amounts loses its right alignment).
+ */
+export function isAllowedPlainAttr(tagName: string, name: string, value: string): boolean {
+  const tag = tagName.toUpperCase();
+  if (name === 'start') return tag === 'OL' && /^\d{1,9}$/.test(value);
+  if (name === 'align') return (tag === 'TH' || tag === 'TD') && /^(?:left|center|right)$/.test(value);
+  return false;
 }
 
 /** Outbound links built from model or connector data (link previews, citations): http(s) only. */
@@ -212,11 +232,14 @@ function purifier(): Purifier {
     if (data.attrName === 'class' && !isAllowedClass(tag, data.attrValue)) data.keepAttr = false;
     if (data.attrName === 'src' && (tag !== 'IMG' || !isLocalImageSrc(data.attrValue.trim()))) data.keepAttr = false;
     if (data.attrName === 'href' && tag !== 'A') data.keepAttr = false;
+    if (isAllowedPlainAttr(tag, data.attrName, data.attrValue)) data.forceKeepAttr = true;
   });
   p.addHook('afterSanitizeAttributes', (node) => {
     if (node.tagName === 'A') {
       const href = node.getAttribute('href') ?? '';
-      if (/^(https?|mailto):/i.test(href) || isBrowserSignInHref(href)) {
+      // Everything a link can point at leaves the app: a same-tab navigation would replace the
+      // installed PWA (which has no back button) with a web page, a PDF or a download.
+      if (/^(https?|mailto):/i.test(href) || isBrowserSignInHref(href) || isAttachmentHref(href)) {
         node.setAttribute('target', '_blank');
         node.setAttribute('rel', 'noopener noreferrer');
       }

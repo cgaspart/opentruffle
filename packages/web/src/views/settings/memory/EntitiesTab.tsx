@@ -94,7 +94,7 @@ export function EntitiesTab() {
             placeholder="Search people, projects, places"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            className="h-11 min-w-0 flex-1 bg-transparent text-[15px] text-ink outline-none placeholder:text-ink-3"
+            className="h-11 min-w-0 flex-1 bg-transparent text-[16px] text-ink outline-none placeholder:text-ink-3 sm:text-[15px]"
           />
         </div>
         <Segmented
@@ -115,7 +115,7 @@ export function EntitiesTab() {
           entities.length === 0 ? (
             <EmptyState title={q ? 'Nothing matches.' : 'No people or projects yet.'} />
           ) : (
-            <ul className="grid gap-2 sm:grid-cols-2" aria-label="Entities">
+            <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2" aria-label="Entities">
               {entities.map((e) => {
                 const Icon = KIND_ICON[e.kind];
                 return (

@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # opentruffle installer and operations tool (spec §6).
 #
-#   curl -fsSLO https://github.com/opentruffle/opentruffle/releases/latest/download/install.sh
-#   sudo bash install.sh            # install or resume
-#   sudo bash install.sh --dry-run  # show every change without making it
+#   curl -fsSLO https://github.com/<owner>/opentruffle/releases/latest/download/install.sh
+#   sudo OT_GITHUB_REPO=<owner>/opentruffle bash install.sh            # install or resume
+#   sudo OT_GITHUB_REPO=<owner>/opentruffle bash install.sh --dry-run  # show every change without making it
+#
+# <owner> is the GitHub account whose releases you trust (docs/install.md,
+# "Install"): this file runs as root, and the key it checks the release
+# against is the one stamped into it.
 #
 # Idempotent and resumable through /var/lib/opentruffle/.install-state. Run
 # `install.sh --help` for the operations commands (update, backup, reset,
@@ -125,18 +129,24 @@ ot_bootstrap() {
   }
   install -d -m 0755 "$opt" "$opt/releases"
   local dest="$opt/releases/$version" tmp
-  tmp=$(mktemp -d "$opt/releases/.extract.XXXXXX")
-  zstd -dc --quiet "$work/$asset" | tar -x --no-same-owner -C "$tmp"
-  [[ "$(tr -d '[:space:]' <"$tmp/VERSION")" == "$version" ]] || {
-    rm -rf "$tmp"
-    echo "error: tarball VERSION mismatch" >&2
-    exit 1
-  }
-  chmod -R go-w "$tmp"
-  chmod 0755 "$tmp"
-  rm -rf "$dest"
-  mv "$tmp" "$dest"
-  echo "release $version verified and extracted; starting its installer" >&2
+  if [[ -f "$dest/VERSION" && ! -L "$dest" && "$(tr -d '[:space:]' <"$dest/VERSION")" == "$version" ]]; then
+    # A resumed install: this release is already in place, and core may be
+    # running from it. Replacing the directory would pull it out from under it.
+    echo "release $version verified (already extracted); starting its installer" >&2
+  else
+    tmp=$(mktemp -d "$opt/releases/.extract.XXXXXX")
+    zstd -dc --quiet "$work/$asset" | tar -x --no-same-owner -C "$tmp"
+    [[ "$(tr -d '[:space:]' <"$tmp/VERSION")" == "$version" ]] || {
+      rm -rf "$tmp"
+      echo "error: tarball VERSION mismatch" >&2
+      exit 1
+    }
+    chmod -R go-w "$tmp"
+    chmod 0755 "$tmp"
+    rm -rf "$dest"
+    mv "$tmp" "$dest"
+    echo "release $version verified and extracted; starting its installer" >&2
+  fi
   rm -rf "$work"
   trap - EXIT
   OT_MINISIGN_PUBKEY=$key exec bash "$dest/deploy/install.sh" "${args[@]}"
@@ -377,7 +387,15 @@ ot_cmd_update() {
           version=$(ot_current_version || echo 0.0.0)
           ot_info "(dry-run: the latest version is resolved from $(ot_release_latest_url))"
         else
-          version=$(ot_release_latest_version)
+          version=$(ot_release_latest_version) || exit 1
+          # "Latest" only moves forward: a withdrawn release or a fork that is
+          # behind must not turn `update` into a downgrade. --version does that.
+          local current
+          current=$(ot_current_version || true)
+          if [[ -n "$current" && "$current" != "$version" ]] && ! ot_version_newer "$version" "$current"; then
+            ot_ok "nothing to do: $current is installed and the latest release is $version (to install it anyway: update --version $version)"
+            return 0
+          fi
         fi
       fi
       ot_pubkey_resolve || ot_is_dry_run || ot_die "no release signing key configured"

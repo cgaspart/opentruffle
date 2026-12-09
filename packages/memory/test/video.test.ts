@@ -304,7 +304,7 @@ describe('ffmpeg video analyzer', () => {
     }
   });
 
-  it('N-CR-2: passes -nostdin, -protocol_whitelist file,pipe, -format_whitelist, -threads 2 and rejects HLS/ffconcat/URL paths', async () => {
+  it('passes -nostdin, -protocol_whitelist file,pipe, -format_whitelist, -threads 2 and rejects HLS/ffconcat/URL paths', async () => {
     const calls: { cmd: string; args: readonly string[] }[] = [];
     const run: ProcessRun = async (cmd, args) => {
       calls.push({ cmd, args });
@@ -367,7 +367,7 @@ describe('ffmpeg video analyzer', () => {
     }
   });
 
-  it('N-CR-2: spoofed "Video: " caption does not skip analysis, and filenames are sanitized + delimited', async () => {
+  it('spoofed "Video: " caption does not skip analysis, and filenames are sanitized + delimited', async () => {
     let analysed = 0;
     let seenUser = '';
     let seenSystem = '';
@@ -406,7 +406,7 @@ describe('ffmpeg video analyzer', () => {
     expect(analysed).toBe(1);
   });
 
-  it('N-MD-18: spawnRun returns non-zero + truncated on maxBytes overflow and drops truncated frames/audio', async () => {
+  it('spawnRun returns non-zero + truncated on maxBytes overflow and drops truncated frames/audio', async () => {
     const r = await spawnRun(process.execPath, ['-e', 'process.stdout.write("A".repeat(4096))'], {
       maxBytes: 64,
       timeoutMs: 5000,

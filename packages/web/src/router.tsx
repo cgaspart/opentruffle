@@ -84,7 +84,7 @@ export function collectViewRoutes(mods: Record<string, ViewModule>, p: ViewParen
 
 const views = collectViewRoutes(modules, parents);
 
-// Until Home (chunk 13b) claims `/`, the index opens Convo.
+// A build without a view at `/` (Home normally claims it) opens Convo there.
 const hasIndex = views.shell.some((r) => (r.options as { path?: string }).path === '/');
 const indexFallback = createRoute({
   getParentRoute: () => shellRoute,

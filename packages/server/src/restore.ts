@@ -20,8 +20,15 @@ import {
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createZstdDecompress } from 'node:zlib';
-import { openDb } from '@opentruffle/db';
-import { type BackupFile, DATA_SUBDIRS, type Logger, RestoreOutcome, RestoreRequest } from '@opentruffle/shared';
+import { keepRevocations, openDb } from '@opentruffle/db';
+import {
+  type BackupFile,
+  DATA_SUBDIRS,
+  type Logger,
+  RestoreOutcome,
+  RestoreRequest,
+  type SqlDb,
+} from '@opentruffle/shared';
 
 /**
  * `GET /system/backups` and `POST /system/restore` (§6.4). Core cannot replace the database it has
@@ -30,7 +37,8 @@ import { type BackupFile, DATA_SUBDIRS, type Logger, RestoreOutcome, RestoreRequ
  * 1. `stageRestore` (the route): the backup is decompressed into a uniquely named partial file,
  *    checked to be an intact SQLite database (`PRAGMA quick_check`), moved to
  *    `<data>/restore/staged.sqlite`, then `<data>/restore/pending.json` names it. Nothing live
- *    changes. Core lets only one restore stage at a time (core.ts).
+ *    changes. Core lets only one restore stage at a time (core.ts). Access revoked since the
+ *    backup was taken stays revoked in the staged copy (`keepRevocations` in @opentruffle/db).
  * 2. Core answers 202 and exits; systemd (`Restart=always`) starts it again.
  * 3. `applyStagedRestore` (start.ts, before the database is opened): the current database (with
  *    its WAL) is kept as `opentruffle.sqlite.pre-restore-<ts>`, the staged copy is moved into
@@ -56,7 +64,7 @@ function isGnuTar(): boolean {
 }
 
 /**
- * Validate every member of an extras `.tar.zst` archive before extraction (N-HI-4):
+ * Validate every member of an extras `.tar.zst` archive before extraction:
  * - Regular files (`-`) and directories (`d`) ONLY — rejects symlinks, hardlinks, devices, FIFOs.
  * - Paths strictly under `adapters/` or `vault/`, with no leading `/`, `..`, `.`, `\`, or NUL.
  * Returns null when valid, or an error description when invalid.
@@ -231,7 +239,13 @@ function isSqlite(path: string): boolean {
 
 /** Resolve and stage a restore; the swap happens at the next start (`applyStagedRestore`). */
 export async function stageRestore(
-  d: { dataDir: string; log: Logger; now: () => number },
+  d: {
+    dataDir: string;
+    log: Logger;
+    now: () => number;
+    /** The database in use: access it has revoked since the backup stays revoked (`keepRevocations`). */
+    live?: SqlDb;
+  },
   raw: RestoreRequest,
 ): Promise<{ backup: BackupFile; extras: boolean; staged_at: number }> {
   const req = RestoreRequest.parse(raw);
@@ -265,6 +279,7 @@ export async function stageRestore(
     if (!isSqlite(partial)) throw new RestoreError(400, 'not_sqlite', `${backup.name} is not an SQLite database`);
     const broken = quickCheck(partial);
     if (broken) throw new RestoreError(400, 'corrupt', `${backup.name} failed the integrity check: ${broken}`);
+    if (d.live) keepRevocations(partial, d.live, d.now());
     renameSync(partial, staged);
   } catch (err) {
     rmSync(partial, { force: true });

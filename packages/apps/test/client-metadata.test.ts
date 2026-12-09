@@ -63,7 +63,7 @@ describe('clientMetadataUrlFor', () => {
     ).toBeNull();
     expect(resolveClientMetadataUrl('https://192.168.1.10', { OT_OAUTH_CLIENT_METADATA_URL: 'on' })).toBeNull();
     expect(resolveClientMetadataUrl(undefined, { OT_OAUTH_CLIENT_METADATA_URL: 'on' })).toBeNull();
-    // A malformed explicit override fails closed to null rather than falling back (N-MD-8).
+    // A malformed explicit override fails closed to null rather than falling back.
     expect(
       resolveClientMetadataUrl('https://box.example.com', { OT_OAUTH_CLIENT_METADATA_URL: 'http://x' }),
     ).toBeNull();

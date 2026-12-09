@@ -147,7 +147,7 @@ describe('WAV', () => {
     expect(rms(w.samples)).toBeGreaterThan(0.01);
   });
 
-  it('sanitizes NaN/Infinity and out-of-range IEEE float WAV samples into [-1, 1] (CR-12)', () => {
+  it('sanitizes NaN/Infinity and out-of-range IEEE float WAV samples into [-1, 1]', () => {
     for (const bits of [32, 64]) {
       const w = decodeWav(
         wavBytes({
@@ -162,7 +162,7 @@ describe('WAV', () => {
     }
   });
 
-  it('rejects out-of-range WAV sample rates and channel counts (HI-27)', () => {
+  it('rejects out-of-range WAV sample rates and channel counts', () => {
     expect(() => decodeWav(wavBytes({ rate: 100, channels: 1, bits: 16, frames: [[0]] }))).toThrow(AudioDecodeError);
     expect(() => decodeWav(wavBytes({ rate: 500_000, channels: 1, bits: 16, frames: [[0]] }))).toThrow(
       AudioDecodeError,
@@ -207,7 +207,7 @@ describe('resampling', () => {
     expect(maxDiff).toBeLessThan(1e-6);
   });
 
-  it('bounds the resampling kernel LRU cache at 32 entries (HI-27)', () => {
+  it('bounds the resampling kernel LRU cache at 32 entries', () => {
     for (let rate = 16_001; rate <= 16_050; rate++) {
       new StreamResampler(rate, 16_000);
     }
@@ -258,7 +258,7 @@ describe('Ogg', () => {
     expect(demux.badPages).toBe(1);
   });
 
-  it('bounds buffered packet size, orphan fragments, concurrent serials, and consecutive bad pages (CR-13)', () => {
+  it('bounds buffered packet size, orphan fragments, concurrent serials, and consecutive bad pages', () => {
     const buildPage = (o: { serial: number; seq: number; flags: number; lacing: number[]; body?: Uint8Array }) => {
       const body = o.body ?? new Uint8Array(o.lacing.reduce((a, b) => a + b, 0));
       const page = new Uint8Array(27 + o.lacing.length + body.length);

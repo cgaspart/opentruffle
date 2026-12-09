@@ -209,28 +209,28 @@ test.describe('devworld journey', () => {
     );
     expect(searched, 'memory_search ran for the question').toHaveLength(1);
     expect(searched[0]!.data?.is_error ?? false).toBe(false);
-    expect(searched[0]!.content).toContain('The Donna');
+    expect(searched[0]!.content).toContain('The Pergola');
     expect(searched[0]!.content).toContain(`${PEOPLE.sam.name}'s restaurant recommendation`);
-    expect(await stack.scenarios()).toEqual(expect.arrayContaining(['donna-recall-search', 'donna-recall-answer']));
+    expect(await stack.scenarios()).toEqual(expect.arrayContaining(['pergola-recall-search', 'pergola-recall-answer']));
 
     // ...then books it through the reservation app the devworld installed, and says so only
     // because the booking went through.
     await send(page, 'Yes, book it');
-    await expect(lastAnswer(page)).toContainText('You have a table for 2 at The Donna');
+    await expect(lastAnswer(page)).toContainText('You have a table for 2 at The Pergola');
     await expect(lastAnswer(page)).toHaveAttribute('data-status', 'ok');
     const afterBooking = await nodesOf(page, 0);
     const booked = afterBooking.filter((n) => n.kind === 'tool_result' && n.data?.name === 'app_call').at(-1);
     expect(booked?.data?.is_error ?? false).toBe(false);
-    expect(booked?.content).toMatch(/^Booked: a table for 2 at The Donna/);
+    expect(booked?.content).toMatch(/^Booked: a table for 2 at The Pergola/);
 
     // A question about something else is not taken for the demo, even though the recall now
-    // quotes the Donna answer back on every turn.
+    // quotes the Pergola answer back on every turn.
     const seen = (await stack.scenarios()).length;
     await send(page, 'Can you summarise my week?');
     await expect(lastAnswer(page)).toContainText('Can you summarise my week?');
     await expect(lastAnswer(page)).toHaveAttribute('data-status', 'ok');
     expect((await stack.scenarios()).slice(seen)).not.toEqual(
-      expect.arrayContaining([expect.stringMatching(/^donna-/)]),
+      expect.arrayContaining([expect.stringMatching(/^pergola-/)]),
     );
 
     // ---- Map: the project clusters, the images and documents, then an ask -------------------------
@@ -347,7 +347,7 @@ test.describe('devworld journey', () => {
     await expect(page.getByTestId('memory-item').filter({ hasText: SCRIPT.memoryToEdit })).toHaveCount(0);
 
     const memories = (await (
-      await page.request.get(`/api/memory/items?include_retired=true&q=${encodeURIComponent('Devoción')}`)
+      await page.request.get(`/api/memory/items?include_retired=true&q=${encodeURIComponent('Tucán')}`)
     ).json()) as { items: { id: string; text: string; superseded_by: string | null }[] };
     const next = memories.items.find((m) => m.text === SCRIPT.memoryEdited);
     const old = memories.items.find((m) => m.text === SCRIPT.memoryToEdit);

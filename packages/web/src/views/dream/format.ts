@@ -229,6 +229,9 @@ export function backByLine(status: Pick<DreamStatus, 'back_by'>, locale?: string
  * "Next dream tonight at 1:00 AM". A window that opens in the small hours of the next calendar
  * day is still "tonight" from the evening before. `timeZone` is the box's zone
  * (Settings.timezone): the dream window is box-local, so the clock and the day words are too.
+ *
+ * While a window is open the server reports the start of that window, which is in the past: the
+ * line then says the window is open, instead of naming a "next" time that has already gone by.
  */
 export function nextWindowLine(
   next: number | null,
@@ -239,6 +242,7 @@ export function nextWindowLine(
   if (next === null) return null;
   const zone = safeZone(timeZone);
   const clock = formatClock(next, locale, zone);
+  if (next <= now) return `Dream window open since ${clock}`;
   const days = calendarDaysBetween(now, next, zone);
   const hour = zonedParts(next, zone).hour;
   if (days <= 0) return `Next dream ${hour >= 18 ? 'tonight' : 'today'} at ${clock}`;

@@ -27,7 +27,7 @@ export interface KvStore {
 }
 
 export interface FileKvOptions {
-  /** Optional liveness predicate: refuses writes when the owning tool was deleted (MD-12). */
+  /** Optional liveness predicate: refuses writes when the owning tool was deleted. */
   exists?: () => boolean;
   /** Optional legacy `<toolsDir>/<name>/kv.json` path migrated once on first access. */
   legacyPath?: string;

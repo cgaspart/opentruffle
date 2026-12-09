@@ -140,6 +140,12 @@ interface UiState {
   /** The thread currently on screen (presence pings, unread bookkeeping). */
   viewingThreadId: number | null;
   listening: boolean;
+  /**
+   * Height in px of the notice stacked above the bottom bar until it is dismissed (the install
+   * hint), with its gap; 0 without one. Views keep this much more room clear above the bar.
+   */
+  barNotice: number;
+  setBarNotice(px: number): void;
   setQuickMenu(o: boolean): void;
   setSearch(o: boolean): void;
   setDrawer(o: boolean): void;
@@ -155,6 +161,8 @@ export const useUiStore = create<UiState>((set) => ({
   memoryDialogOpen: false,
   viewingThreadId: null,
   listening: false,
+  barNotice: 0,
+  setBarNotice: (barNotice) => set({ barNotice }),
   setQuickMenu: (quickMenuOpen) => set({ quickMenuOpen }),
   setSearch: (searchOpen) => set({ searchOpen, quickMenuOpen: false }),
   setDrawer: (drawerOpen) => set({ drawerOpen }),

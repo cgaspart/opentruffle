@@ -473,6 +473,9 @@ export function createOpenAICompatClient(o: OpenAIEngineOptions): OpenAICompatCl
         const delta = choice?.delta;
         if (delta) {
           if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+            // Text the splitter still holds back (a "<" that might have opened a tag) goes out
+            // first: once reasoning is structured the splitter is bypassed and would never flush it.
+            if (!sawStructuredThinking) for (const part of thinkSplitter.flush()) yield part;
             sawStructuredThinking = true;
             yield { type: 'thinking', delta: delta.reasoning_content };
           }

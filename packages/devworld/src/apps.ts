@@ -8,8 +8,8 @@ import { PLACES, SCRIPT } from './persona.js';
  *
  * - "Old Weather", the weather app she stopped using: what the Convo approval demo asks to
  *   uninstall (`SCRIPT.approvalAsk`; `app_uninstall` always needs approval, §4.3).
- * - A table reservation app (`resy`): what the restaurant demo books The Donna through
- *   (mock-llm's built-in donna-booking scenario calls `resy.default.book_table`).
+ * - A table reservation app (`resy`): what the restaurant demo books The Pergola through
+ *   (mock-llm's built-in pergola-booking scenario calls `resy.default.book_table`).
  *
  * The composition root that owns the box registers them with the apps module (core's
  * `builtinApps` option); `DevworldTarget.apps` installs them.
@@ -76,7 +76,7 @@ function reservations(o: DevworldAppsOptions): BuiltinApp {
     inputSchema: {
       type: 'object',
       properties: {
-        venue: { type: 'string', description: `The restaurant, e.g. "${PLACES.donna.name}".` },
+        venue: { type: 'string', description: `The restaurant, e.g. "${PLACES.pergola.name}".` },
         party_size: { type: 'integer', minimum: 1, maximum: 12 },
         date: { type: 'string', description: 'The day, e.g. "friday" or "2026-12-11".' },
         time: { type: 'string', description: '24-hour time, e.g. "19:00".' },

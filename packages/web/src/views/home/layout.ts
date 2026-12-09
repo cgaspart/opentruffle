@@ -2,8 +2,9 @@ import type { Card } from '@opentruffle/shared';
 
 /**
  * Masonry placement for the card canvas (§5.3 CardCanvas). Cards are dealt into columns in
- * score order, each into the currently shortest column, so the most important cards sit in the
- * top row and reading order (left to right, top to bottom) follows priority. After that first
+ * score order: the first ones fill the top row left to right, the rest each go into the currently
+ * shortest column, so the most important cards sit in the top row and reading order (left to
+ * right, top to bottom) follows priority. After that first
  * deal a card keeps its column ({@link placeStable}); a later arrival goes to the shortest
  * column, and since each column is ordered by score, a card that outranks the rest still lands
  * in the top row. Columns are offset vertically by a small stagger so the canvas reads as
@@ -77,16 +78,32 @@ export function estimateHeight(card: Pick<Card, 'kind' | 'data' | 'body' | 'acti
 }
 
 /**
- * Deal items into `columns` columns: each goes to the shortest column so far (ties to the left),
- * counting each column's stagger offset. Order inside a column follows input order.
+ * The column the next card goes to: the leftmost one still empty, else the shortest (ties to the
+ * left), counting each column's stagger offset. Empty columns come first because the stagger
+ * alone would send the second card past the first empty column: two cards on a wide screen then
+ * sat at the far left and the far right with a hole between them.
+ */
+function nextColumn(heights: readonly number[], filled: readonly number[]): number {
+  const empty = filled.indexOf(0);
+  if (empty !== -1) return empty;
+  let best = 0;
+  for (let i = 1; i < heights.length; i++) if (heights[i]! < heights[best]!) best = i;
+  return best;
+}
+
+/**
+ * Deal items into `columns` columns: the top row left to right, then each to the shortest column
+ * so far ({@link nextColumn}). Order inside a column follows input order.
  */
 export function distribute<T>(items: readonly T[], columns: number, height: (item: T) => number): T[][] {
   const n = Math.max(1, Math.floor(columns));
   const out: T[][] = Array.from({ length: n }, () => []);
   const heights = Array.from({ length: n }, (_, i) => staggerFor(i, n));
   for (const item of items) {
-    let best = 0;
-    for (let i = 1; i < n; i++) if (heights[i]! < heights[best]!) best = i;
+    const best = nextColumn(
+      heights,
+      out.map((c) => c.length),
+    );
     out[best]!.push(item);
     heights[best]! += height(item) + COLUMN_GAP;
   }
@@ -101,8 +118,9 @@ export interface Placement {
 
 /**
  * {@link distribute}, but stable across changes: items already placed (in `prev`, for the same
- * column count) stay in their column, and only new items are dealt, each to the column that is
- * shortest counting everything already in it. Order inside a column still follows input order.
+ * column count) stay in their column, and only new items are dealt, each to an empty column if
+ * there is one, else to the column that is shortest counting everything already in it. Order
+ * inside a column still follows input order.
  *
  * Moving a card to another column would remount it (each column is its own list), which drops
  * whatever the person was doing in it (a two-step confirm, a reject note) and replays its entry
@@ -120,20 +138,20 @@ export function placeStable<T>(
   const n = Math.max(1, Math.floor(columns));
   const keep = prev && prev.columns === n ? prev.byId : undefined;
   const heights = Array.from({ length: n }, (_, i) => staggerFor(i, n));
+  const filled = Array.from({ length: n }, () => 0);
   const byId = new Map<string, number>();
+  const put = (item: T, col: number) => {
+    byId.set(idOf(item), col);
+    heights[col]! += height(item) + COLUMN_GAP;
+    filled[col]! += 1;
+  };
   for (const item of items) {
     const col = keep?.get(idOf(item));
     if (col === undefined || col < 0 || col >= n) continue;
-    byId.set(idOf(item), col);
-    heights[col]! += height(item) + COLUMN_GAP;
+    put(item, col);
   }
   for (const item of items) {
-    const id = idOf(item);
-    if (byId.has(id)) continue;
-    let best = 0;
-    for (let i = 1; i < n; i++) if (heights[i]! < heights[best]!) best = i;
-    byId.set(id, best);
-    heights[best]! += height(item) + COLUMN_GAP;
+    if (!byId.has(idOf(item))) put(item, nextColumn(heights, filled));
   }
   const out: T[][] = Array.from({ length: n }, () => []);
   for (const item of items) out[byId.get(idOf(item))!]!.push(item);

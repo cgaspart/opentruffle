@@ -9,7 +9,7 @@ function fakeReq(chunks: (string | Buffer)[]): IncomingMessage {
   return Readable.from(chunks.map((c) => (typeof c === 'string' ? Buffer.from(c) : c))) as unknown as IncomingMessage;
 }
 
-describe('devworld E2E control server hardening (N-MD-28)', () => {
+describe('devworld E2E control server hardening', () => {
   it('createResetQueue serializes work and recovers cleanly after a failure', async () => {
     const enqueue = createResetQueue();
     const order: string[] = [];

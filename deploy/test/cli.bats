@@ -414,6 +414,23 @@ slow_control_stub() {
   [ -z "$(find "$OT_OPT/releases" -name '.extract.*')" ]
 }
 
+@test "bootstrap: a resumed install leaves the release it already extracted in place" {
+  [ "$(id -u)" = 0 ] || skip "the bootstrap needs root"
+  ot_test_keys
+  ot_stub apt-get dnf
+  asset=$(ot_test_release 1.0.0 "$BATS_TEST_TMPDIR/mirror")
+  cp "$DEPLOY_DIR/install.sh" "$BATS_TEST_TMPDIR/install.sh"
+  run bash "$BATS_TEST_TMPDIR/install.sh" status --version 1.0.0 --release-tarball "$asset" --pubkey "$KEY_DIR/pub"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  # Core runs from this directory once installed: a second pass must not replace it.
+  before=$(stat -c %i "$OT_OPT/releases/1.0.0")
+  run bash "$BATS_TEST_TMPDIR/install.sh" status --version 1.0.0 --release-tarball "$asset" --pubkey "$KEY_DIR/pub"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"release 1.0.0 verified (already extracted)"* ]]
+  [ "$(stat -c %i "$OT_OPT/releases/1.0.0")" = "$before" ]
+  [ -z "$(find "$OT_OPT/releases" -name '.extract.*')" ]
+}
+
 @test "bootstrap: a tampered tarball is rejected before extraction" {
   [ "$(id -u)" = 0 ] || skip "the bootstrap needs root"
   ot_test_keys

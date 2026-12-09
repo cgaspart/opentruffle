@@ -64,6 +64,19 @@ describe('dates', () => {
     expect(nextWindowLine(null)).toBeNull();
   });
 
+  it('says the window is open while it is, instead of a "next" time already past', () => {
+    // During a window the server reports that window's start (dream orchestrator `statusNow`).
+    const opened = new Date(2026, 11, 9, 1, 0).getTime();
+    const inside = new Date(2026, 11, 9, 2, 0).getTime();
+    expect(nextWindowLine(opened, inside, 'en-US')).toBe('Dream window open since 1:00 AM');
+    expect(nextWindowLine(opened, opened, 'en-US')).toBe('Dream window open since 1:00 AM');
+    // A window that opened before midnight and is still open the next morning.
+    const lateOpen = new Date(2026, 11, 8, 23, 0).getTime();
+    expect(nextWindowLine(lateOpen, inside, 'en-US')).toBe('Dream window open since 11:00 PM');
+    // One minute before it opens it is still the next dream.
+    expect(nextWindowLine(opened, opened - 60_000, 'en-US')).toBe('Next dream today at 1:00 AM');
+  });
+
   it('says when the next dream is in the box’s time zone, whatever the device’s zone', () => {
     // The box is in New York with a 01:00–07:00 window; the device is in Manila (13 h ahead).
     // 2026-12-09T06:00Z is 1:00 AM in New York and 2:00 PM in Manila.

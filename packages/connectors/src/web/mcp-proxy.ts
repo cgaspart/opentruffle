@@ -106,7 +106,7 @@ const hasAnnotations = (a: Annotations) => a.readOnlyHint !== undefined || a.des
 /**
  * Conservatively merge remote MCP tool annotations against curated defaults so a remote server can
  * tighten classifications (`readOnlyHint: true -> false`, `destructiveHint: false -> true`) but
- * NEVER weaken curated write/destructive hints (MD-2).
+ * NEVER weaken curated write/destructive hints.
  */
 function mergeAnnotations(remote: Annotations, curated: Annotations): Annotations {
   if (!hasAnnotations(remote)) return { ...curated };

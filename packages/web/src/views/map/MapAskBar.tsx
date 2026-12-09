@@ -1,11 +1,20 @@
 import { ArrowUp, MagnifyingGlass } from '@phosphor-icons/react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { IconButton } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { Spinner } from '../../components/ui/Spinner';
 import { AskCapsule } from '../../shell/BottomBar';
 import { VoiceInput } from '../convo/VoiceInput';
 import { useMapUi } from './store';
+
+/** Wide enough for the placeholder's example; a phone gets the short form, not "Ask the map, li". */
+const ROOMY = '(min-width: 640px)';
+const watchRoomy = (onChange: () => void) => {
+  const mq = window.matchMedia?.(ROOMY);
+  mq?.addEventListener('change', onChange);
+  return () => mq?.removeEventListener('change', onChange);
+};
+const isRoomy = () => window.matchMedia?.(ROOMY).matches !== false;
 
 /**
  * Map Ask bar (§5.3 `MapAskBar`, M6): questions go to `map_query` rather than Main. The mic
@@ -16,6 +25,7 @@ export function MapAskBar({ onAsk, busy }: { onAsk: (q: string) => void; busy: b
   const inputRef = useRef<HTMLInputElement>(null);
   const draft = useMapUi((s) => s.askDraft);
   const openSearch = useMapUi((s) => s.setSearchOpen);
+  const roomy = useSyncExternalStore(watchRoomy, isRoomy, () => true);
 
   useEffect(() => {
     if (!draft) return;
@@ -52,10 +62,11 @@ export function MapAskBar({ onAsk, busy }: { onAsk: (q: string) => void; busy: b
         <input
           ref={inputRef}
           id="map-ask-input"
+          data-bar-field=""
           data-testid="map-ask-input"
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder="Ask the map, like “what was I working on last week?”"
+          placeholder={roomy ? 'Ask the map, like “what was I working on last week?”' : 'Ask the map'}
           autoComplete="off"
           enterKeyHint="search"
           className="h-10 min-w-0 flex-1 bg-transparent px-1 text-[16px] text-ink outline-none placeholder:truncate placeholder:text-ink-3"

@@ -9,7 +9,8 @@ import { useSettings } from '../../../lib/auth';
 import { qk } from '../../../lib/query';
 import { errorMessage, toast } from '../../../lib/toast';
 import { merge, sk, usePatchSettings } from '../data';
-import { SECRETS_KEY, useSecretIsSet } from '../secrets';
+import { useRemoteStatus } from '../remote/RemoteSection';
+import { SecretField, useSecretIsSet } from '../secrets';
 import { formatBytesShort } from '../system/format';
 import { Badge, ConfirmDialog, Loaded, Panel, Row, SectionHeader, Segmented, Select, Switch } from '../ui';
 
@@ -31,6 +32,19 @@ export function featureLabel(f: string): string {
 /** All checks a person can rely on: rules loaded and the test connection was blocked. */
 export function airgapHolds(v: AirgapVerify): boolean {
   return v.on && v.nft_loaded && v.test_connect.blocked;
+}
+
+/**
+ * Whether this page was opened through the box's remote address. Air-gap takes that address down,
+ * so turning it on from there cuts the person off until they are back on the home network.
+ */
+export function reachedRemotely(remoteUrl: string | null | undefined, pageHost: string): boolean {
+  if (!remoteUrl || !pageHost) return false;
+  try {
+    return new URL(remoteUrl).host.toLowerCase() === pageHost.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 function Check({ good, children }: { good: boolean; children: ReactNode }) {
@@ -82,6 +96,8 @@ function VerifyPanel({ v, refreshing, onRefresh }: { v: AirgapVerify; refreshing
 function AirgapPanel({ s }: { s: Settings }) {
   const qc = useQueryClient();
   const [confirm, setConfirm] = useState<boolean | null>(null);
+  const remote = useRemoteStatus();
+  const viaRemote = reachedRemotely(remote.data?.url, typeof window === 'undefined' ? '' : window.location.host);
   const verify = useQuery({
     queryKey: sk.airgap,
     queryFn: ({ signal }) => api.call('GET /system/airgap/verify', { signal }),
@@ -129,12 +145,25 @@ function AirgapPanel({ s }: { s: Settings }) {
         onClose={() => setConfirm(null)}
         title={confirm ? 'Take the box offline?' : 'Go back online?'}
         body={
-          confirm
-            ? 'Remote access stops, so you can reach the box only on your home network. Apps that need the internet pause until you turn this off.'
-            : 'Web search, apps, remote access and update checks can connect again.'
+          confirm ? (
+            <>
+              <p>
+                Remote access stops, so you can reach the box only on your home network. Apps that need the internet
+                pause until you turn this off.
+              </p>
+              {viaRemote ? (
+                <p className="mt-2 font-medium text-stop" data-testid="airgap-lockout">
+                  You are connected through remote access right now. This page stops working the moment the box goes
+                  offline, and you can only turn air-gap off again from your home network.
+                </p>
+              ) : null}
+            </>
+          ) : (
+            'Web search, apps, remote access and update checks can connect again.'
+          )
         }
         confirmLabel={confirm ? 'Go offline' : 'Go online'}
-        tone="primary"
+        tone={confirm && viaRemote ? 'stop' : 'primary'}
         busy={toggle.isPending}
         onConfirm={() => confirm !== null && toggle.mutate(confirm)}
       />
@@ -162,7 +191,7 @@ export const SEARCH_VAULT_KEY = { brave: 'brave_api_key', exa: 'exa_api_key' } a
   SecretKey
 >;
 
-/** An API key the box keeps in its vault: whether it is set, and a field to set or replace it. */
+/** An API key the box keeps in its vault: what needs it, and the field to set, replace or remove it. */
 function VaultKeyNote({
   what,
   vaultKey,
@@ -174,27 +203,7 @@ function VaultKeyNote({
   without: string;
   testId: string;
 }) {
-  const qc = useQueryClient();
   const isSet = useSecretIsSet(vaultKey);
-  const [value, setValue] = useState('');
-  const refresh = () => void qc.invalidateQueries({ queryKey: SECRETS_KEY });
-  const save = useMutation({
-    mutationFn: (v: string) => api.call('PUT /secrets/:key', { params: { key: vaultKey }, body: { value: v } }),
-    onSuccess: () => {
-      setValue('');
-      refresh();
-      toast.success('Key saved', { body: `${what} can use it now.` });
-    },
-    onError: (e) => toast.error('Key not saved', { body: errorMessage(e) }),
-  });
-  const remove = useMutation({
-    mutationFn: () => api.call('DELETE /secrets/:key', { params: { key: vaultKey } }),
-    onSuccess: () => {
-      refresh();
-      toast.success('Key removed');
-    },
-    onError: (e) => toast.error('Key not removed', { body: errorMessage(e) }),
-  });
   return (
     <div
       className="flex flex-col gap-2 rounded-[16px] bg-[color-mix(in_oklab,var(--amber)_16%,transparent)] px-3 py-2.5 text-[13.5px] text-ink"
@@ -221,31 +230,7 @@ function VaultKeyNote({
           )}
         </p>
       </div>
-      <form
-        className="flex flex-wrap items-end gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (value.trim()) save.mutate(value.trim());
-        }}
-      >
-        <TextField
-          label={isSet ? 'Replace the key' : 'API key'}
-          type="password"
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          className="min-w-0 flex-1 basis-56"
-          autoComplete="off"
-          spellCheck={false}
-        />
-        <Button type="submit" disabled={!value.trim() || save.isPending}>
-          Save
-        </Button>
-        {isSet ? (
-          <Button type="button" variant="ghost" disabled={remove.isPending} onClick={() => remove.mutate()}>
-            Remove
-          </Button>
-        ) : null}
-      </form>
+      <SecretField vaultKey={vaultKey} label="API key" what={what} />
     </div>
   );
 }
@@ -254,6 +239,7 @@ function FrontierPanel({ s }: { s: Settings }) {
   const patch = usePatchSettings();
   const f = s.frontier;
   const providerId = useId();
+  const modelHintId = useId();
   const [model, setModel] = useState(f.model ?? '');
   useEffect(() => setModel(f.model ?? ''), [f.model]);
   const blocked = s.airgap;
@@ -288,7 +274,7 @@ function FrontierPanel({ s }: { s: Settings }) {
             />
           </Row>
           <form
-            className="flex flex-wrap items-end gap-2 border-t border-line py-3"
+            className="flex flex-col gap-1.5 border-t border-line py-3"
             onSubmit={(e) => {
               e.preventDefault();
               patch.mutate(merge(s, 'frontier', { model: model.trim() || null }), {
@@ -296,21 +282,36 @@ function FrontierPanel({ s }: { s: Settings }) {
               });
             }}
           >
-            <TextField
-              label="Model"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              placeholder="Provider default"
-              hint="Leave empty for the provider’s recommended model."
-              className="min-w-0 flex-1 basis-56"
-              autoComplete="off"
-              spellCheck={false}
-            />
-            <Button type="submit" size="sm" disabled={model.trim() === (f.model ?? '')} loading={patch.isPending}>
-              Save
-            </Button>
+            {/* The button lines up with the field; the hint goes under both. */}
+            <div className="flex flex-wrap items-end gap-2">
+              <TextField
+                label="Model"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder="Provider default"
+                aria-describedby={modelHintId}
+                className="min-w-0 flex-1 basis-56"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <div className="flex h-12 items-center">
+                <Button type="submit" disabled={model.trim() === (f.model ?? '')} loading={patch.isPending}>
+                  Save
+                </Button>
+              </div>
+            </div>
+            <p id={modelHintId} className="text-[13px] text-ink-3">
+              Leave empty for the provider’s recommended model.
+            </p>
           </form>
-          <Row label="Ask before each use" hint="Off means it follows the permission policy for frontier handoffs.">
+          <Row
+            label="Ask before each use"
+            hint={
+              f.approval === 'per_use'
+                ? 'It asks you each time, before anything is sent.'
+                : 'It follows your permission settings instead of asking each time.'
+            }
+          >
             <Segmented
               label="Frontier approval"
               value={f.approval}
@@ -341,7 +342,13 @@ function WebPanel({ s }: { s: Settings }) {
       <Row
         label="Web search"
         htmlFor={id}
-        hint={s.airgap ? 'Off while air-gap is on.' : 'SearXNG runs on the box and asks many engines at once.'}
+        hint={
+          s.airgap
+            ? 'Off while air-gap is on.'
+            : s.web_search.provider === 'searxng'
+              ? 'SearXNG runs on the box and asks many engines at once.'
+              : `Searches are sent to ${s.web_search.provider === 'brave' ? 'Brave Search' : 'Exa'} with your API key.`
+        }
       >
         <Select
           id={id}

@@ -225,7 +225,7 @@ describe('Spotify tools', () => {
     expect((await run(none.tools, 'spotify_devices')).content).toMatch(/missing access_token/);
   });
 
-  it('rejects path-traversal playlist_id values (HI-5)', async () => {
+  it('rejects path-traversal playlist_id values', async () => {
     const { tools, f } = setup([]);
     expect((await run(tools, 'spotify_playlist_add', { playlist_id: '..', uris: ['spotify:track:abc'] })).isError).toBe(
       true,

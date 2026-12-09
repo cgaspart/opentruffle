@@ -4,7 +4,7 @@ import type { Weekday } from '@opentruffle/shared';
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
-/** Upper bound on parsed durations so `Date` arithmetic never overflows into NaN (MD-4). */
+/** Upper bound on parsed durations so `Date` arithmetic never overflows into NaN. */
 export const MAX_DURATION_MS = 365 * DAY;
 
 const DURATION_RE = /^(\d+)(ms|s|m|h|d)$/;
@@ -43,7 +43,7 @@ export function asSentence(s: string): string {
   return /[.!?…:)"”’]$/.test(head) ? head : `${head}.`;
 }
 
-/** A tool name for people: `gmail.work.send_email` → "Send email", `devocion_order` → "Devocion order". */
+/** A tool name for people: `gmail.work.send_email` → "Send email", `tucan_order` → "Tucan order". */
 export function toolLabel(name: string): string {
   const last = name.split('.').pop() ?? name;
   const words = last

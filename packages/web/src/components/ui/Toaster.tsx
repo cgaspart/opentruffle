@@ -9,6 +9,7 @@ function ToastItem({ t }: { t: Toast }) {
   const dismiss = useToastStore((s) => s.dismiss);
   const navigate = useNavigate();
   useEffect(() => {
+    if (!Number.isFinite(t.ttl)) return;
     const h = setTimeout(() => dismiss(t.id), t.ttl);
     return () => clearTimeout(h);
   }, [t.id, t.ttl, dismiss]);
@@ -27,7 +28,7 @@ function ToastItem({ t }: { t: Toast }) {
       exit={{ opacity: 0, y: -10, transition: { duration: 0.15 } }}
       transition={{ type: 'spring', stiffness: 500, damping: 36 }}
       role={t.tone === 'error' ? 'alert' : 'status'}
-      className="glass-strong pointer-events-auto flex w-[min(420px,calc(100vw-24px))] items-start gap-3 rounded-[22px] py-3 pr-2 pl-4"
+      className="glass-strong pointer-events-auto flex w-[min(420px,calc(100vw-24px))] items-start gap-3 rounded-[22px] py-3 pr-0.5 pl-4"
     >
       <Icon
         size={20}
@@ -63,9 +64,9 @@ function ToastItem({ t }: { t: Toast }) {
         type="button"
         aria-label="Dismiss"
         onClick={() => dismiss(t.id)}
-        className="rounded-full p-1.5 text-ink-3 hover:bg-accent-soft hover:text-ink"
+        className="-my-[11px] grid size-11 shrink-0 place-items-center rounded-full text-ink-3 hover:bg-accent-soft hover:text-ink"
       >
-        <X size={14} />
+        <X size={15} />
       </button>
     </motion.div>
   );

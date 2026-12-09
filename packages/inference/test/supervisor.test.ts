@@ -562,7 +562,7 @@ describe('supervisor', () => {
     ]);
   });
 
-  it('MD-14: manages ot-llm-rerank launch env, GTT admission, and profile switching', async () => {
+  it('manages ot-llm-rerank launch env, GTT admission, and profile switching', async () => {
     const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active', 'ot-llm-rerank': 'active' });
     const sup = make(
       sd,
@@ -581,7 +581,7 @@ describe('supervisor', () => {
     await expect(tightSup.start('ot-llm-embed')).rejects.toBeInstanceOf(AdmissionError);
   });
 
-  it('N-CR-4: start() and waitHealthy() respect AbortSignal', async () => {
+  it('start() and waitHealthy() respect AbortSignal', async () => {
     const sd = fakeSystemd();
     const loading = probe(['loading']);
     const sup = make(sd, { 'ot-llm-core': loading }, {}, { healthTimeoutMs: 60_000, healthPollMs: 10 });

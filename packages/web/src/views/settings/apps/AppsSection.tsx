@@ -256,7 +256,7 @@ function InstalledApp({
   const pending = starter.start.isPending ? starter.start.variables : undefined;
   return (
     <article
-      className={`glass scroll-mt-24 rounded-[22px] px-4 py-4 transition-shadow ${focused ? 'ring-2 ring-accent' : ''}`}
+      className={`glass scroll-mt-24 rounded-[22px] px-4 py-4 transition-shadow ${focused ? 'shadow-[0_0_0_2px_var(--accent),var(--shadow-float)]' : ''}`}
       data-testid="installed-app"
       data-app-id={app.id}
       data-focused={focused ? 'true' : undefined}
@@ -411,9 +411,13 @@ function CatalogList({
       <Loaded query={catalog} label="Loading the catalog">
         {(apps) =>
           apps.length === 0 ? (
-            <p className="text-[14px] text-ink-3">No apps match “{debounced}”.</p>
+            <p className="text-[14px] text-ink-3">
+              {debounced ? `No apps match “${debounced}”.` : 'The catalog has no apps right now.'}
+            </p>
           ) : (
-            <ul className="grid gap-2 sm:grid-cols-2">
+            // `grid-cols-1`, not an implicit column: that one grows to fit a long name and pushes
+            // the page sideways on a phone.
+            <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {apps.map((entry: CatalogEntry) => (
                 <li
                   key={entry.bundle_id}

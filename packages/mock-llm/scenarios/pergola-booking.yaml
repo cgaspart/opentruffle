@@ -1,4 +1,4 @@
-# The Donna's recall plus a booking flow (devworld demo "restaurant recall").
+# The Pergola's recall plus a booking flow (devworld demo "restaurant recall").
 # Turn 1 recalls the restaurant from memory, turn 2 books it through an app tool.
 #
 # The last user message carries more than the user's words: the agent appends the context it
@@ -9,7 +9,7 @@
 # therefore only look at the user's own words: from the start of the message (a message that
 # starts with "<" is context, not the user) up to the first line that starts with "<".
 scenarios:
-  - name: donna-recall-search
+  - name: pergola-recall-search
     description: The user asks which restaurant was recommended; search memory first.
     match:
       last_user_regex: '^(?!\s*<)(?:(?!\n<)[\s\S])*?\b(?:restaurant|that place)\b'
@@ -21,7 +21,7 @@ scenarios:
           name: memory_search
           args:
             query: restaurant recommendation
-  - name: donna-recall-answer
+  - name: pergola-recall-answer
     description: Answer from the memory_search result.
     match:
       last_user_regex: '^(?!\s*<)(?:(?!\n<)[\s\S])*?\b(?:restaurant|that place)\b'
@@ -29,37 +29,37 @@ scenarios:
     steps:
       - think: The memory search found the recommendation. I will answer and offer to book.
       - text: |-
-          That was **The Donna**, the Italian place in Williamsburg that Sam recommended. Sam said the cacio e pepe is the thing to order.
+          That was **The Pergola**, the Italian place in Williamsburg that Sam recommended. Sam said the cacio e pepe is the thing to order.
           Want me to book a table?
-  - name: donna-book-call
+  - name: pergola-book-call
     description: The user asks to book; call the reservation app through app_call.
     match:
-      last_user_regex: '^(?!\s*<)(?:(?!\n<)[\s\S])*?(?:\bbook\s+(?:it|that|us|a\s+table|the\s+donna)\b|\breserv(?:e|ation)\b|\btable\s+for\b)'
+      last_user_regex: '^(?!\s*<)(?:(?!\n<)[\s\S])*?(?:\bbook\s+(?:it|that|us|a\s+table|the\s+pergola)\b|\breserv(?:e|ation)\b|\btable\s+for\b)'
       tool_names_include: app_call
       has_tool_result: false
     steps:
-      - think: The user wants a reservation at The Donna. I will use the reservation app.
+      - think: The user wants a reservation at The Pergola. I will use the reservation app.
       - tool_call:
           name: app_call
           args:
             tool: resy.default.book_table
             args:
-              venue: The Donna
+              venue: The Pergola
               party_size: 2
               date: friday
               time: "19:00"
-  - name: donna-book-confirm
+  - name: pergola-book-confirm
     description: Confirm the booking once the reservation app says it is booked.
     match:
-      last_user_regex: '^(?!\s*<)(?:(?!\n<)[\s\S])*?(?:\bbook\s+(?:it|that|us|a\s+table|the\s+donna)\b|\breserv(?:e|ation)\b|\btable\s+for\b)'
+      last_user_regex: '^(?!\s*<)(?:(?!\n<)[\s\S])*?(?:\bbook\s+(?:it|that|us|a\s+table|the\s+pergola)\b|\breserv(?:e|ation)\b|\btable\s+for\b)'
       last_tool_name: app_call
       tool_result_regex: '^\s*(?:booked|confirmed)\b'
     steps:
-      - text: Done. You have a table for 2 at **The Donna** on Friday at 7:00 pm.
-  - name: donna-book-failed
+      - text: Done. You have a table for 2 at **The Pergola** on Friday at 7:00 pm.
+  - name: pergola-book-failed
     description: The reservation app did not book it (an error, no such app); say so instead of confirming.
     match:
-      last_user_regex: '^(?!\s*<)(?:(?!\n<)[\s\S])*?(?:\bbook\s+(?:it|that|us|a\s+table|the\s+donna)\b|\breserv(?:e|ation)\b|\btable\s+for\b)'
+      last_user_regex: '^(?!\s*<)(?:(?!\n<)[\s\S])*?(?:\bbook\s+(?:it|that|us|a\s+table|the\s+pergola)\b|\breserv(?:e|ation)\b|\btable\s+for\b)'
       last_tool_name: app_call
     steps:
-      - text: "I could not book The Donna. The reservation app said: {{tool_result}}"
+      - text: "I could not book The Pergola. The reservation app said: {{tool_result}}"

@@ -226,7 +226,7 @@ describe.skipIf(!hasPython)('sandbox RPC through the agent and the permission ga
       ].join('\n'),
     });
     expect(saved.isError).toBeFalsy();
-    // Under read_only + schedule, PermissionGate blocks unattended user-tool runs (N-MD-12).
+    // Under read_only + schedule, PermissionGate blocks unattended user-tool runs.
     const sched = await agent.callTool(
       'tea_in_stock',
       {},

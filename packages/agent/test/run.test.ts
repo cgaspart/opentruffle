@@ -227,6 +227,34 @@ describe('steer and queue', () => {
     expect(h.agent.runs.byThread(MAIN, ['ok', 'queued', 'running'])).toHaveLength(1);
   });
 
+  it('a steer sent just before the run is stopped is answered by the next run, not swallowed', async () => {
+    const release = gate();
+    let started = false;
+    h = await harness({
+      scenarios: [
+        {
+          name: 'slow',
+          match: { last_user_regex: 'long job', has_tool_result: false },
+          steps: [{ tool_call: { name: 'test_slow', args: {} } }],
+        },
+        { name: 'steered', match: { last_user_regex: 'salt' }, steps: [{ text: 'Adding salt too.' }] },
+      ],
+    });
+    h.agent.registerProvider(provider('test', [blockingTool(release.promise, () => (started = true))]));
+    const first = await h.agent.send(MAIN, { text: 'start the long job' });
+    await until(() => started, 3000, 'tool start');
+    const steer = await h.agent.send(MAIN, { text: 'also add salt', mode: 'steer' });
+    h.agent.interrupt(MAIN);
+    release.open();
+    const out = await h.agent.waitRun(first.runId, { timeoutMs: 5000 });
+    expect(out.run.status).toBe('interrupted');
+    // The stopped run did not take the message with it: a run of its own answers it.
+    await until(() => h!.agent.runs.byThread(MAIN, ['ok']).length > 0, 5000, 'the follow-up run');
+    const follow = await h.agent.waitRun(h.agent.runs.byThread(MAIN, ['ok'])[0]!.id, { timeoutMs: 5000 });
+    expect(follow.finalText).toBe('Adding salt too.');
+    expect(h.agent.nodes.get(steer.nodeId)!.status).toBe('ok');
+  });
+
   it('a steer that arrives while the final answer streams gets one more step', async () => {
     h = await harness({
       scenarios: [

@@ -636,6 +636,9 @@ const bashHandler: StepHandler = {
     const runner =
       state.runner === 'podman' ? rt.runners.podman : state.runner === 'process' ? rt.runners.process : undefined;
     if (!runner) throw new Error('bash steps need a container image or a local app directory');
+    // The manifest's timeout, kept between 1 s and 1 h: 0 would mean "no timeout" to the runners,
+    // and a delay past 2^31 ms makes a timer fire at once.
+    const timeoutS = Math.min(3600, Math.max(1, s.timeout_s ?? 600));
     env.progress(`$ ${s.run}`);
     const outcome = await runner.run(
       {
@@ -667,10 +670,10 @@ const bashHandler: StepHandler = {
       {
         onStdoutLine: (l) => env.progress(l),
         onStderrLine: (l) => env.progress(l),
-        timeoutMs: (s.timeout_s ?? 600) * 1000,
+        timeoutMs: timeoutS * 1000,
       },
     );
-    if (outcome.killed === 'timeout') throw new Error(`setup step timed out after ${s.timeout_s ?? 600} s`);
+    if (outcome.killed === 'timeout') throw new Error(`setup step timed out after ${timeoutS} s`);
     if (outcome.code !== 0) throw new Error(`setup step failed (exit ${outcome.code})`);
     return done;
   },

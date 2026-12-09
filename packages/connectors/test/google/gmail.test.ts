@@ -2,7 +2,7 @@ import type { ContextSink } from '@opentruffle/shared';
 import PostalMime from 'postal-mime';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createGmailApp, GMAIL_APP_ID } from '../../src/google/index.js';
-import { call, fakeConn, memorySink, mockHttp } from '../mail-helpers.js';
+import { call, fakeConn, memorySink, mockHttp, toolCtx } from '../mail-helpers.js';
 
 const ORIGIN = 'https://gmail.googleapis.com';
 const BASE = '/gmail/v1/users/me';
@@ -82,6 +82,13 @@ function setup(o: { cursor?: string; token?: string | null } = {}) {
 }
 
 const starts = (prefix: string) => (p: string) => p === prefix || p.startsWith(`${prefix}?`);
+
+/** A fetch that never answers; it rejects with the abort reason once its signal fires. */
+const hangingFetch = ((_input: unknown, init?: RequestInit) =>
+  new Promise((_resolve, reject) => {
+    if (init?.signal?.aborted) reject(init.signal.reason);
+    else init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+  })) as unknown as typeof fetch;
 
 describe('Gmail tools', () => {
   it('declares tools with JSON schemas and read/write annotations', () => {
@@ -385,6 +392,23 @@ describe('Gmail tools', () => {
     expect(posts).toBe(1);
   });
 
+  it('reports a request timeout as a timeout, not as a cancellation', async () => {
+    const conn = fakeConn({ appId: GMAIL_APP_ID, secrets: { access_token: 'tok-1' }, fetch: hangingFetch });
+    const tools = createGmailApp({ retryBaseMs: 1, timeoutMs: 20 }).foreground!(conn);
+    const r = await call(tools, 'send_email', { to: 'a@example.com', subject: 's', body: 'b' });
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('timed out after 20 ms');
+    // Gmail may have accepted the message before it stopped answering.
+    expect(r.content).toContain('may or may not have taken effect');
+    // A read that timed out has nothing to double-check.
+    expect((await call(tools, 'list_labels', {})).content).toBe('list_labels: GET labels timed out after 20 ms.');
+    // A run the user stopped still reads as cancelled.
+    const stop = new AbortController();
+    const pending = call(tools, 'list_labels', {}, toolCtx(stop.signal));
+    stop.abort();
+    expect((await pending).content).toBe('cancelled');
+  });
+
   it('lets a rejected OAuth refresh propagate so apps can count it', async () => {
     const { tools, conn } = setup();
     conn.secret = async () => {
@@ -503,6 +527,37 @@ describe('Gmail background cycle', () => {
     expect(fresh!.content).not.toContain('earlier text');
     expect(fresh!.uris).toEqual(['https://mail.google.com/mail/?authuser=me%40example.com#all/new']);
     expect(fresh!.occurred_at).toBe(Date.UTC(2026, 11, 7, 10));
+  });
+
+  it('ingests an oversized message as headers and snippet instead of failing every cycle', async () => {
+    const { pool, app, conn } = setup();
+    pool
+      .intercept({ path: `${BASE}/profile`, method: 'GET' })
+      .reply(200, JSON.stringify({ emailAddress: 'me@example.com', historyId: '1000' }), JSON_HDR);
+    pool
+      .intercept({ path: starts(`${BASE}/messages`), method: 'GET' })
+      .reply(200, JSON.stringify({ messages: [{ id: 'ok' }, { id: 'huge' }] }), JSON_HDR);
+    pool
+      .intercept({ path: starts(`${BASE}/messages/ok`), method: 'GET' })
+      .reply(200, JSON.stringify(message('ok', { text: 'small one' })), JSON_HDR);
+    // The full form is past the 10 MB response limit; the metadata form is small.
+    const formats: string[] = [];
+    pool
+      .intercept({ path: starts(`${BASE}/messages/huge`), method: 'GET' })
+      .reply((opts) => {
+        const format = new URL(`https://x${opts.path}`).searchParams.get('format') ?? '';
+        formats.push(format);
+        const body = format === 'full' ? { text: 'x'.repeat(8 * 1024 * 1024) } : {};
+        return { statusCode: 200, data: JSON.stringify(message('huge', body)), responseOptions: JSON_HDR };
+      })
+      .times(2);
+    const sink = memorySink();
+    const r = await run(app, conn, sink);
+    expect(r.error).toBeUndefined();
+    expect(formats).toEqual(['full', 'metadata']);
+    expect(sink.items.map((i) => i.external_id)).toEqual(['gmail:huge', 'gmail:ok']);
+    expect(sink.items[0]!.content).toContain('snippet of huge & more');
+    expect(JSON.parse(r.cursor!).history_id).toBe('1000');
   });
 
   it('later cycles follow the history API and skip drafts, spam and sent mail', async () => {
@@ -628,6 +683,18 @@ describe('Gmail background cycle', () => {
     const r = await run(app, conn, memorySink());
     expect(r.auth_failure).toBe(true);
     expect(r.error).toContain('not signed in');
+  });
+
+  it('reports a request timeout as a failed cycle instead of ending quietly', async () => {
+    const conn = fakeConn({ appId: GMAIL_APP_ID, secrets: { access_token: 'tok-1' }, fetch: hangingFetch });
+    const r = await run(createGmailApp({ retryBaseMs: 1, timeoutMs: 20 }), conn, memorySink());
+    expect(r.error).toContain('timed out after 20 ms');
+    expect(r.cursor).toBeUndefined();
+    // A cycle stopped by the runtime still ends without an error.
+    const stop = new AbortController();
+    const pending = run(createGmailApp({ retryBaseMs: 1 }), conn, memorySink(), stop.signal);
+    stop.abort();
+    expect((await pending).error).toBeUndefined();
   });
 
   it('returns other errors without a cursor so the next cycle retries', async () => {

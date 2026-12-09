@@ -7,7 +7,7 @@ import { DEFAULT_MAX_JSON_BYTES, MAX_ERROR_BODY_BYTES, readLimited } from '../we
 const DAV_TIMEOUT_MS = 30_000;
 const MAX_DAV_RESPONSE_BYTES = DEFAULT_MAX_JSON_BYTES;
 
-/** Validate a CalDAV/CardDAV server URL: http(s) only, rejecting loopback/link-local/metadata hosts (HI-5). */
+/** Validate a CalDAV/CardDAV server URL: http(s) only, rejecting loopback/link-local/metadata hosts. */
 export function assertDavUrl(raw: string, label = 'CalDAV server URL'): string {
   let u: URL;
   try {
@@ -168,7 +168,7 @@ function vtimezoneId(tz: string | undefined): string | undefined {
 
 /**
  * A fetch wrapper that tracks 401s, enforces `redirect: 'error'`, adds a default timeout,
- * guards DNS rebinding (allowing LAN private nets), and bounds response text reads (HI-1, HI-5).
+ * guards DNS rebinding (allowing LAN private nets), and bounds response text reads.
  */
 function trackingFetch(base: typeof fetch) {
   const state = { unauthorized: false };

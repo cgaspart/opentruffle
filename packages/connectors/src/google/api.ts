@@ -165,7 +165,11 @@ export class GoogleClient {
             return undefined as T;
           }
           const { text, truncated } = await readLimited(res, r.maxBytes ?? DEFAULT_MAX_JSON_BYTES);
-          if (truncated) throw new ConnectorError(`${what}: response exceeded size limit`, { status: res.status });
+          if (truncated)
+            throw new ConnectorError(`${what}: response exceeded size limit`, {
+              status: res.status,
+              code: 'too_large',
+            });
           return (text ? JSON.parse(text) : undefined) as T;
         } finally {
           clearTimeout(timer);

@@ -330,6 +330,37 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
     }
   };
 
+  const linkedEntities = db.prepare<{ entity_id: string }>(
+    "SELECT DISTINCT entity_id FROM entity_links WHERE target_type = 'memory' AND target_id = ?",
+  );
+  const clearSummary = db.prepare(
+    'UPDATE entities SET summary = NULL, updated_at = ? WHERE id = ? AND summary IS NOT NULL',
+  );
+  /**
+   * An entity's summary is written from the memories linked to it, so it may restate a memory that
+   * is being forgotten or retracted. Drop the summary of every entity linked to `memIds` (call
+   * before their links are deleted); the weekly review writes it again from the memories that are
+   * left. Returns the entities whose summary was dropped.
+   */
+  const dropSummaries = (memIds: string[], now: number): string[] => {
+    const seen = new Set<string>();
+    const changed: string[] = [];
+    for (const id of memIds) {
+      const linked = linkedEntities.all(id).map((r) => r.entity_id);
+      for (const eid of [...linked, ...(getMemory(id)?.entity_ids ?? [])]) {
+        if (seen.has(eid)) continue;
+        seen.add(eid);
+        if (clearSummary.run(now, eid).changes === 0) continue;
+        entities.reindex(eid);
+        changed.push(eid);
+      }
+    }
+    return changed;
+  };
+  const emitSummariesDropped = (entityIds: string[]) => {
+    for (const eid of entityIds) emitChanged(ctx, { entity: 'entity', op: 'update', id: eid, cause: 'summary' });
+  };
+
   const insertMemory = (d: MemoryDraft, now: number): Memory => {
     const id = ctx.newId();
     const validFrom = d.valid_from ?? now;
@@ -501,7 +532,7 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
             m.relink.run(Math.min(prevTo, eventStart), created.id, now, prev.id);
             entities.closeLinksTo('memory', prev.id, Math.min(prevTo, eventStart));
           }
-          return { created: getMemory(created.id)!, oldId: null };
+          return { created: getMemory(created.id)!, oldId: null, summaries: [] as string[] };
         }
         // A correction restates the same interval; a state change starts at the event.
         const start = reason === 'corrected' ? (d.valid_from ?? oldFrom) : Math.max(eventStart, oldFrom);
@@ -511,9 +542,11 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
         const created = insertMemory(draft(start, nextValidTo), now);
         m.close.run(Math.max(closeAt, oldFrom), now, created.id, reason, now, old.id);
         if (reason === 'corrected') indexer.unindex({ type: 'memory', id: old.id });
+        const summaries = reason === 'corrected' ? dropSummaries([old.id], now) : [];
         entities.closeLinksTo('memory', old.id, Math.max(closeAt, oldFrom));
-        return { created, oldId: old.id };
+        return { created, oldId: old.id, summaries };
       })();
+      emitSummariesDropped(next.summaries);
       if (next.oldId) emitChanged(ctx, { entity: 'memory', op: 'retire', id: next.oldId, cause: o.cause ?? reason });
       emitChanged(ctx, {
         entity: 'memory',
@@ -543,15 +576,19 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
       const now = ctx.clock.now();
       const validTo = o.retract ? cur.valid_to : (cur.valid_to ?? o.validTo ?? now);
       const retiredAt = cur.retired_at ?? now;
-      db.transaction(() => {
+      const summaries = db.transaction(() => {
         db.prepare(
           'UPDATE memories SET retired_at = ?, retire_reason = ?, valid_to = ?, updated_at = ? WHERE id = ?',
         ).run(retiredAt, reason, validTo ?? null, now, id);
+        let dropped: string[] = [];
         if (isRetracted({ retired_at: retiredAt, valid_to: validTo ?? null, retire_reason: reason })) {
           indexer.unindex({ type: 'memory', id });
+          dropped = dropSummaries([id], now);
         }
         entities.closeLinksTo('memory', id, validTo ?? now);
+        return dropped;
       })();
+      emitSummariesDropped(summaries);
       emitChanged(ctx, { entity: 'memory', op: 'retire', id, cause: o.cause ?? reason });
       return getMemory(id)!;
     },
@@ -586,13 +623,16 @@ export function createRepo(ctx: MemoryContext, indexer: Indexer, entities: Entit
         (x) => m.get.get(x)?.superseded_by ?? null,
         (x) => m.predecessors.all(x).map((r) => r.id),
       );
-      db.transaction(() => {
+      const summaries = db.transaction(() => {
+        const dropped = dropSummaries(ids, ctx.clock.now());
         for (const x of ids) {
           indexer.unindex({ type: 'memory', id: x });
           entities.deleteLinksTo('memory', x);
           m.del.run(x);
         }
+        return dropped;
       })();
+      emitSummariesDropped(summaries);
       for (const x of ids) emitChanged(ctx, { entity: 'memory', op: 'delete', id: x, cause: 'user_delete' });
       return true;
     },

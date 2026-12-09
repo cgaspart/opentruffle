@@ -1,4 +1,30 @@
-/** Display helpers for tool names and arguments. */
+import type { Node } from '@opentruffle/shared';
+
+/** Display helpers for tool names, arguments and quoted messages. */
+
+/**
+ * One line of plain text from a markdown reply, for places that quote it without rendering it
+ * (reply previews, "Branched from"): the markers a rendered message never shows (`**bold**`,
+ * `# heading`, `[text](url)`, list bullets, code ticks) are dropped.
+ */
+export function plainExcerpt(markdown: string): string {
+  return markdown
+    .replace(/^\s*```[^\n]*$/gm, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/gm, '')
+    .replace(/(\*\*|__)(?=\S)(.+?)(?<=\S)\1/g, '$2')
+    .replace(/(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])/g, '$1')
+    .replace(/(?<!\w)_(?=\S)([^_\n]+?)(?<=\S)_(?!\w)/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** The text to quote for a message: replies are markdown, what the person typed is literal. */
+export function quoteText(node: Pick<Node, 'role' | 'content'>): string {
+  return node.role === 'assistant' ? plainExcerpt(node.content) : node.content;
+}
 
 /** `gmail.work.send_email` → "Send email"; `web_search` → "Web search". */
 export function humanizeTool(name: string): string {

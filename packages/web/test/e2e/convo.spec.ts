@@ -2,6 +2,55 @@ import { composer, expect, lastAnswer, lastUser, send, test } from './fixtures';
 
 const LONG = 'tell me a long story';
 
+/** An assistant message pushed over the live connection, as the box sends one. */
+const assistantNode = (id: number, content: string) => ({
+  id,
+  thread_id: 0,
+  role: 'assistant',
+  kind: 'message',
+  run_id: null,
+  content,
+  data: null,
+  reply_to: null,
+  status: 'ok',
+  pending_user_response: false,
+  covers_from: null,
+  covers_to: null,
+  tokens: null,
+  source_app: null,
+  source_uri: null,
+  occurred_at: null,
+  created_at: Date.now(),
+});
+
+const ATTACHMENT = `/api/attachments/${'ab'.repeat(32)}`;
+
+/** What a reply steered by something it read might try, next to the Markdown that must keep working. */
+const HOSTILE = [
+  'Hostile reply.',
+  '',
+  '<img src="https://tracker.example/pixel.png" alt="pixel" onerror="window.__pwned = 1">',
+  '<a href="javascript:window.__pwned = 2">run me</a>',
+  '<span class="fixed inset-0 z-50" style="position:fixed" id="overlay" onclick="window.__pwned = 3">cover</span>',
+  '<script>window.__pwned = 4</script>',
+  '<iframe src="https://tracker.example/frame"></iframe>',
+  '<form action="https://tracker.example/post"><input type="password" name="p"></form>',
+  '',
+  `![remote](https://tracker.example/md.png) and [escape](${ATTACHMENT}/../../auth/logout)`,
+  '',
+  '3. third',
+  '4. fourth',
+  '',
+  '| Item | Price |',
+  '| :--- | ---: |',
+  '| Tile | $1,900 |',
+  '',
+  '- [x] measured',
+  '- [ ] ordered',
+  '',
+  `[the quote](${ATTACHMENT}) and [the shop](https://shop.example/tiles)`,
+].join('\n');
+
 test.describe('convo', () => {
   test('shows history with sources, link previews and a tool trace', async ({ page, convo }) => {
     await convo();
@@ -197,6 +246,59 @@ test.describe('convo', () => {
     const text = ((await lastAnswer(page).textContent()) ?? '').replace(/\s+/g, ' ');
     expect(text.match(/Here is a longer answer/g)).toHaveLength(1);
     expect(text.match(/fig tree/g)).toHaveLength(4);
+  });
+
+  test('renders an untrusted reply without scripts, remote loads or styling hooks', async ({ page, convo, mock }) => {
+    await convo();
+    const offsite: string[] = [];
+    page.on('request', (r) => {
+      if (new URL(r.url()).hostname.endsWith('.example')) offsite.push(r.url());
+    });
+    await mock.emit('node.created', { node: assistantNode(9001, HOSTILE) });
+    const reply = page.locator('[data-node-id="9001"] .prose-ot');
+    await expect(reply).toContainText('Hostile reply.');
+    await expect(reply.locator('script, iframe, form, [style], [id], [onclick], [onerror]')).toHaveCount(0);
+    await expect(reply.locator('[class*="fixed"], [class*="inset-0"]')).toHaveCount(0);
+    // A remote image is a link to click, never something that loads by itself.
+    await expect(reply.locator('img[src]')).toHaveCount(0);
+    await expect(reply.getByRole('link', { name: 'Image: remote' })).toHaveAttribute(
+      'href',
+      'https://tracker.example/md.png',
+    );
+    const hrefs = await reply.locator('a').evaluateAll((as) => as.map((a) => a.getAttribute('href')));
+    expect(hrefs.filter((h) => h !== null).sort()).toEqual(
+      [ATTACHMENT, 'https://shop.example/tiles', 'https://tracker.example/md.png'].sort(),
+    );
+    // An input is only ever a checkbox that cannot be typed into or ticked: the two of the task
+    // list, and what is left of the password field.
+    const boxes = reply.locator('input');
+    await expect(boxes).toHaveCount(3);
+    for (const box of await boxes.all()) {
+      await expect(box).toHaveAttribute('type', 'checkbox');
+      await expect(box).toBeDisabled();
+    }
+    // What Markdown itself produces survives: list numbering and column alignment.
+    await expect(reply.locator('ol')).toHaveAttribute('start', '3');
+    await expect(reply.locator('td', { hasText: '$1,900' })).toHaveAttribute('align', 'right');
+    // Links that leave the app open in a new tab, the box's own files included.
+    for (const name of ['the quote', 'the shop']) {
+      await expect(reply.getByRole('link', { name })).toHaveAttribute('target', '_blank');
+      await expect(reply.getByRole('link', { name })).toHaveAttribute('rel', 'noopener noreferrer');
+    }
+    expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+    expect(offsite).toEqual([]);
+  });
+
+  test('quotes a reply as plain text, without its Markdown', async ({ page, convo, mock }) => {
+    await convo();
+    await mock.emit('node.created', {
+      node: assistantNode(9002, '## Plan\n\n**Tile** arrives on `Friday`, see [the quote](https://shop.example/q).'),
+    });
+    const reply = page.locator('[data-node-id="9002"]');
+    await expect(reply).toContainText('Tile arrives on Friday');
+    await reply.hover();
+    await reply.getByRole('button', { name: 'Reply' }).click();
+    await expect(page.getByTestId('reply-preview')).toContainText('Plan Tile arrives on Friday, see the quote.');
   });
 
   test('shows notifications from the box', async ({ page, convo, mock }) => {

@@ -37,7 +37,7 @@ export interface Transport {
 }
 
 export interface TransportOptions {
-  /** PEM CA certificate(s) to pin exclusively (replaces system roots so only this CA is trusted, N-HI-6). */
+  /** PEM CA certificate(s) to pin exclusively (replaces system roots so only this CA is trusted). */
   ca?: string | Buffer;
   /**
    * Skip certificate verification. Only for fetching the box's public CA certificate before it
@@ -49,7 +49,7 @@ export interface TransportOptions {
 
 /**
  * The CA list for a pinned box CA. Trusts ONLY the pinned CA (never merging `tls.rootCertificates`)
- * so an attacker with a public or OS-trusted root cannot MITM a fingerprint-pinned LAN box (N-HI-6).
+ * so an attacker with a public or OS-trusted root cannot MITM a fingerprint-pinned LAN box.
  */
 export function trustedCas(extra: string | Buffer | undefined): string[] | undefined {
   return extra ? [extra.toString()] : undefined;

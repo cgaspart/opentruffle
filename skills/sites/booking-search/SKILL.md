@@ -46,8 +46,8 @@ which stays in that profile on the box.
    details the page asks for (name and email are usually prefilled when signed in).
 2. Stop on the final step. Report the total, the payment timing (now or at the property) and
    the cancellation policy, and ask for confirmation.
-3. After the user confirms, click "Complete booking"; the permission gate asks the user to
-   approve that click. Snapshot the confirmation and report the confirmation number and PIN;
+3. After the user confirms, click "Complete booking"; the permission gate may also ask the user
+   to approve that click. Snapshot the confirmation and report the confirmation number and PIN;
    offer to add the stay to the calendar.
 
 ## When things go wrong

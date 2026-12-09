@@ -32,17 +32,24 @@ import { userActionOf } from './user-action';
 
 const msgData = (n: Node) => (n.data ?? {}) as Partial<MessageNodeData>;
 
-function MessageActions({ node, align }: { node: Node; align: 'start' | 'end' }) {
+/**
+ * Time, Reply, Branch and Copy under a message. With a mouse the row only shows on hover or
+ * focus; `tuck` then lets it sit in the gap to the next turn instead of holding an empty line
+ * open under every message (touch screens always show it, so it keeps its own line there).
+ */
+function MessageActions({ node, align, tuck = false }: { node: Node; align: 'start' | 'end'; tuck?: boolean }) {
   const navigate = useNavigate();
   const setReplyTo = useConvoUi((s) => s.setReplyTo);
   const branch = useCreateSideThread();
   const btn =
-    'inline-flex h-7 items-center gap-1 rounded-full px-2 text-[12.5px] text-ink-3 transition-colors hover:bg-accent-soft hover:text-ink';
+    'inline-flex h-7 items-center gap-1 rounded-full px-2 text-[12.5px] text-ink-3 transition-colors hover:bg-accent-soft hover:text-ink [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:justify-center';
   return (
     <div
       className={cx(
-        'flex gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100',
+        // On touch the buttons are 44px tall; the negative margin keeps the row its usual height.
+        'flex gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:-my-2 [@media(pointer:coarse)]:items-center',
         align === 'end' && 'justify-end',
+        tuck && '[@media(hover:hover)]:-mb-4',
       )}
     >
       <span className="self-center px-1.5 text-[11.5px] text-ink-3" title={formatSeparator(node.created_at)}>
@@ -103,12 +110,12 @@ export const UserMessage = memo(function UserMessage({ node, onJump }: { node: N
           {d.mode === 'steer' ? 'Steered the reply' : d.mode === 'queue' ? 'Queued' : null}
         </p>
       ) : null}
-      <MessageActions node={node} align="end" />
+      <MessageActions node={node} align="end" tuck />
     </article>
   );
 });
 
-function AssistantMessage({ node, active }: { node: Node; active: boolean }) {
+function AssistantMessage({ node, active, last }: { node: Node; active: boolean; last: boolean }) {
   const buf = useStreamBuffer(node.id);
   const content = liveContent(node, buf?.text);
   const streaming = node.status === 'streaming';
@@ -147,7 +154,7 @@ function AssistantMessage({ node, active }: { node: Node; active: boolean }) {
       {!streaming && (d.citations?.length || content) ? (
         <div className="flex flex-wrap items-center gap-2">
           {d.citations?.length ? <SourcesChip citations={d.citations} /> : null}
-          {content ? <MessageActions node={node} align="start" /> : null}
+          {content ? <MessageActions node={node} align="start" tuck={last && !d.citations?.length} /> : null}
         </div>
       ) : null}
     </div>
@@ -182,10 +189,10 @@ export const AssistantTurn = memo(function AssistantTurn({
   return (
     <article className="flex flex-col gap-3 pr-2 sm:pr-10" data-run-id={row.runId ?? undefined} data-role="turn">
       <Trace nodes={row.trace} active={active} />
-      {row.items.map((n) => {
+      {row.items.map((n, i) => {
         switch (n.kind) {
           case 'message':
-            return <AssistantMessage key={n.id} node={n} active={active} />;
+            return <AssistantMessage key={n.id} node={n} active={active} last={i === row.items.length - 1} />;
           case 'action': {
             const prompt = userActionOf(n);
             return (

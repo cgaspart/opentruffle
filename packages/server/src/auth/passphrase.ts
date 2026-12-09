@@ -13,7 +13,7 @@ export const DEFAULT_ARGON2: Argon2Params = { memoryCost: 65_536, timeCost: 3, p
 
 /** `Algorithm.Argon2id` (a const enum in the binding's typings). */
 const ARGON2ID = 2;
-/** Hard UTF-8 byte cap before NFKC normalization or Argon2id hashing (HI-26). */
+/** Hard UTF-8 byte cap before NFKC normalization or Argon2id hashing. */
 export const MAX_PASSPHRASE_BYTES = 1024;
 
 export async function hashPassphrase(passphrase: string, p: Argon2Params = DEFAULT_ARGON2): Promise<string> {

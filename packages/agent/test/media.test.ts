@@ -61,7 +61,7 @@ describe('videos', () => {
     expect(h.jobs.list({ type: JOB_TYPES.captionImage }).map((j) => j.payload)).toEqual([{ attachment_id: mailed.id }]);
   });
 
-  it('rejects video files without valid MP4/MOV or WebM/MKV magic bytes before queueing ffmpeg captioning (N-CR-2)', async () => {
+  it('rejects video files without valid MP4/MOV or WebM/MKV magic bytes before queueing ffmpeg captioning', async () => {
     const h = await setup();
     const hls = new TextEncoder().encode('#EXTM3U\n#EXT-X-VERSION:3\nhttp://127.0.0.1:7300/secret\n');
     await h.agent.attachments.put(hls, { mime: 'video/mp4', filename: 'evil.mp4' });

@@ -112,9 +112,9 @@ export class LongContextBusyError extends Error {
 // Limits
 // ---------------------------------------------------------------------------
 
-/** Maximum number of open (non-terminal) long jobs queued/running at once (N-HI-14). */
+/** Maximum number of open (non-terminal) long jobs queued/running at once. */
 export const MAX_OPEN_LONG_JOBS = 10;
-/** Page size when streaming thread history from SQLite (N-MD-10). */
+/** Page size when streaming thread history from SQLite. */
 const HISTORY_PAGE_SIZE = 500;
 /** The answer budget of a job (the request's max_tokens). */
 export const LONG_JOB_ANSWER_TOKENS = 16_384;
@@ -230,7 +230,7 @@ export interface LongJobsDeps {
   enginesHeld?: () => string | null;
   /** Resolves when no conversation run executes (RunManager.whenIdle). */
   whenAgentIdle: () => Promise<void>;
-  /** Coordinates exclusive access to SLOTS.worker with runs, compaction and reviewer (N-HI-14). */
+  /** Coordinates exclusive access to SLOTS.worker with runs, compaction and reviewer. */
   slots?: SlotManager;
   /** Prompt plus answer that fits one normal slot (the agent's per-slot request limit). */
   slotTokens: number;
@@ -589,7 +589,7 @@ export class LongJobs {
     } catch (err) {
       if (answered) {
         // The answer was already posted to the thread: never re-queue, cancel or fail it on a
-        // post-answer restore/shutdown error (N-CR-4).
+        // post-answer restore/shutdown error.
         this.update(job.id, { status: 'done', ended_at: now(), result_node_id: resultNode, attempts: 0, error: null });
         this.log.warn('long job answered before restore error', { id: job.id, err: errorMessage(err) });
         return;
@@ -800,7 +800,7 @@ export function isTransientEngineError(err: unknown): boolean {
 
 const escapeAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
-/** Neutralize closing/opening delimiter tags in untrusted material and instructions (N-HI-15). */
+/** Neutralize closing/opening delimiter tags in untrusted material and instructions. */
 const escapePromptTags = (s: string) =>
   s.replace(/<(\/?(?:document|conversation|material|instruction))(?=\s|>|\/)/gi, '&lt;$1');
 

@@ -64,7 +64,7 @@ const mailto = (v: unknown) =>
 const MAX_REGISTERED_TZIDS = 128;
 const registeredTzids = new Set<string>();
 
-/** Parse an iCalendar text, registering unknown time zones up to a bounded cap without overwriting existing ones (MD-6). */
+/** Parse an iCalendar text, registering unknown time zones up to a bounded cap without overwriting existing ones. */
 export function parseCalendar(data: string): Component {
   const comp = new ICAL.Component(ICAL.parse(data));
   for (const vtz of comp.getAllSubcomponents('vtimezone')) {

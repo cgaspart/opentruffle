@@ -47,7 +47,7 @@ export function settingsRoutes(d: SettingsRoutesDeps): Hono<AuthEnv> {
       }
     }
     // Reject incompatible `{ airgap: true, remote: { enabled: true } }` (or turning remote on while
-    // airgap is already on) BEFORE mutating either setting (MD-31). Turning airgap on alone without
+    // airgap is already on) BEFORE mutating either setting. Turning airgap on alone without
     // setting `remote.enabled: true` is allowed and turns remote off via `setAirgap(true)`.
     const effectiveAirgap = airgap !== undefined ? airgap : d.settings.get('airgap');
     if (effectiveAirgap && remote?.enabled === true) {

@@ -8,7 +8,7 @@ import {
   type ProjectionRunner,
   ProjectionStartError,
 } from '../src/index.js';
-import { DAY, harness, seedTopics } from './helpers.js';
+import { harness, seedTopics } from './helpers.js';
 
 // Projection and clustering are CPU-bound; leave headroom when the whole workspace runs at once.
 vi.setConfig({ testTimeout: 30_000 });
@@ -339,6 +339,115 @@ describe('map rebuild', () => {
     // A later rebuild still runs.
     await h.map.rebuildNow({ full: true });
     expect(h.map.repo.currentEpoch()).toBe(1);
-    expect(DAY).toBeGreaterThan(0);
+  });
+});
+
+describe('forgetting takes effect on the map at once', () => {
+  const mapUpdates = (h: ReturnType<typeof harness>) =>
+    h.events.filter((e) => e.type === 'map.updated').map((e) => e.payload);
+
+  it('a memory that is deleted, retired or superseded leaves the map without waiting for a rebuild', async () => {
+    const h = harness();
+    seedTopics(h, { topics: ['wedding', 'lisbon', 'garden', 'finance'] });
+    await h.map.rebuildNow({ full: true });
+    expect(h.map.repo.items(['mem:m-wedding-0'])).toHaveLength(1);
+    expect(h.map.repo.lexical(['notewedding0'], 'all', 10)).toEqual(['mem:m-wedding-0']);
+
+    h.db.prepare("DELETE FROM memories WHERE id = 'm-wedding-0'").run();
+    h.bus.emit('memory.changed', { entity: 'memory', op: 'delete', id: 'm-wedding-0' });
+    expect(h.map.repo.items(['mem:m-wedding-0'])).toEqual([]);
+    expect(h.map.repo.ownersOf('mem:m-wedding-0')).toEqual([]);
+    expect(h.map.repo.lexical(['notewedding0'], 'all', 10)).toEqual([]);
+    // Cached maps are fetched again: a new epoch, announced for both views.
+    expect(h.map.repo.currentEpoch()).toBe(2);
+    expect(mapUpdates(h).slice(-2)).toEqual([
+      { view: 'all', epoch: 2, full: false },
+      { view: 'now', epoch: 2, full: false },
+    ]);
+
+    h.db.prepare("UPDATE memories SET retired_at = ? WHERE id = 'm-lisbon-0'").run(h.clock.now());
+    h.bus.emit('memory.changed', { entity: 'memory', op: 'retire', id: 'm-lisbon-0', cause: 'incorrect' });
+    h.db.prepare("UPDATE memories SET superseded_by = 'm-garden-1' WHERE id = 'm-garden-0'").run();
+    h.bus.emit('memory.changed', { entity: 'memory', op: 'retire', id: 'm-garden-0', cause: 'superseded' });
+    expect(h.map.repo.items(['mem:m-lisbon-0', 'mem:m-garden-0'])).toEqual([]);
+
+    // A memory that is still current stays, whatever the event says.
+    const epoch = h.map.repo.currentEpoch();
+    h.bus.emit('memory.changed', { entity: 'memory', op: 'retire', id: 'm-finance-0' });
+    expect(h.map.repo.items(['mem:m-finance-0'])).toHaveLength(1);
+    expect(h.map.repo.currentEpoch()).toBe(epoch);
+    expect(h.map.repo.points('all')).toHaveLength(45);
+  });
+
+  it('an entity whose summary was dropped leaves the map and comes back without it', async () => {
+    const h = harness();
+    seedTopics(h, { topics: ['wedding', 'lisbon'], perTopic: 6 });
+    h.db
+      .prepare(
+        "INSERT INTO entities(id, kind, name, aliases, summary, created_at, updated_at) VALUES ('e1','person','Ana Souza','[]','Diagnosed with sarcoidosis in March.',?,?)",
+      )
+      .run(h.clock.now(), h.clock.now());
+    await h.map.rebuildNow({ full: true });
+    expect(h.map.repo.items(['ent:e1'])[0]!.preview).toContain('sarcoidosis');
+
+    // An ordinary update (a rename, a new alias) changes nothing here.
+    h.bus.emit('memory.changed', { entity: 'entity', op: 'update', id: 'e1' });
+    expect(h.map.repo.items(['ent:e1'])).toHaveLength(1);
+    expect(h.jobs.list({ type: JOB_TYPES.mapRebuild })).toEqual([]);
+
+    h.db.prepare("UPDATE entities SET summary = NULL WHERE id = 'e1'").run();
+    h.bus.emit('memory.changed', { entity: 'entity', op: 'update', id: 'e1', cause: 'summary' });
+    expect(h.map.repo.items(['ent:e1'])).toEqual([]);
+    expect(h.map.repo.lexical(['sarcoidosis'], 'all', 10)).toEqual([]);
+
+    await h.jobs.drain();
+    expect(h.jobs.list({ type: JOB_TYPES.mapRebuild }).map((j) => j.state)).toEqual(['done']);
+    expect(h.map.repo.items(['ent:e1'])[0]).toMatchObject({ title: 'Ana Souza', preview: null });
+
+    // A deleted entity is removed as well.
+    h.db.prepare("DELETE FROM entities WHERE id = 'e1'").run();
+    h.bus.emit('memory.changed', { entity: 'entity', op: 'delete', id: 'e1' });
+    expect(h.map.repo.items(['ent:e1'])).toEqual([]);
+  });
+
+  it('a rebuild in flight does not put back what was removed while it computed', async () => {
+    const h = harness();
+    seedTopics(h, { topics: ['wedding', 'lisbon', 'garden', 'finance'] });
+    await h.map.rebuildNow({ full: true });
+    // An entity without a chunk is embedded during the next rebuild: the hook below runs after
+    // that rebuild collected its items and before it commits.
+    h.db
+      .prepare(
+        "INSERT INTO entities(id, kind, name, aliases, created_at, updated_at) VALUES ('e1','person','Ana Souza','[]',?,?)",
+      )
+      .run(h.clock.now(), h.clock.now());
+    const embed = h.embed.embed.bind(h.embed);
+    let midBuild = 0;
+    h.embed.embed = async (texts, kind) => {
+      if (kind === 'doc' && midBuild++ === 0) {
+        // Forgotten through memory.
+        h.db.prepare("DELETE FROM memories WHERE id = 'm-wedding-0'").run();
+        h.bus.emit('memory.changed', { entity: 'memory', op: 'delete', id: 'm-wedding-0' });
+        // Removed by another module (an app purge deletes the rows and moves the epoch on).
+        h.db.prepare("DELETE FROM map_items WHERE id = 'mem:m-lisbon-0'").run();
+        h.db.prepare('UPDATE map_state SET epoch = epoch + 1').run();
+      }
+      return embed(texts, kind);
+    };
+
+    const r = await h.map.rebuildNow({ full: false });
+    expect(midBuild).toBe(1);
+    expect(h.map.repo.items(['mem:m-wedding-0', 'mem:m-lisbon-0'])).toEqual([]);
+    expect(h.map.repo.items(['ent:e1'])).toHaveLength(1);
+    expect(r.items).toBe(47);
+    expect(h.map.repo.points('all')).toHaveLength(47);
+    // Epoch 2 (forgotten memory) and 3 (purge) were already announced; the commit is a new one.
+    expect(r.epoch).toBe(4);
+    expect(h.map.repo.state('all')).toMatchObject({ epoch: 4, items: 47 });
+    expect(mapUpdates(h).at(-1)).toMatchObject({ epoch: 4 });
+    for (const c of h.map.repo.clusters('all')) expect(c.created_epoch).not.toBe(2);
+
+    // Nothing is held back once the rebuild has settled: a later one is complete.
+    expect((await h.map.rebuildNow({ full: false })).items).toBe(48);
   });
 });

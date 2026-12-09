@@ -3,7 +3,7 @@ import { MEDIA } from './media.js';
 import { PEOPLE, PERSONA, PLACES, type PROJECTS, SCRIPT } from './persona.js';
 
 /**
- * mock-llm scenarios for the devworld (§7.2 scenario format; the built-in Donna recall, card
+ * mock-llm scenarios for the devworld (§7.2 scenario format; the built-in Pergola recall, card
  * creation, triage, reflector and Dream scenarios already cover the rest). They give the persona's
  * demo exchanges scripted answers, its images their captions, and the Map's clusters project
  * labels instead of the generic built-in "Related Notes".
@@ -48,8 +48,8 @@ function literal(text: string): string {
  * The most specific come first: a scenario's priority decides between several that match.
  */
 const TOP_LABELS: { label: string; words: string }[] = [
-  { label: 'Food and Friends', words: 'Donna|cacio|restaurant|dinner' },
-  { label: 'Coffee Runs', words: 'Devoción|coffee|receipt' },
+  { label: 'Food and Friends', words: 'Pergola|cacio|restaurant|dinner' },
+  { label: 'Coffee Runs', words: 'Tucán|coffee|receipt' },
   { label: 'Atlas Status Updates', words: 'Atlas status' },
   { label: 'Atlas Design Reviews', words: 'design review' },
   { label: 'Atlas Team Chat', words: '#atlas' },
@@ -108,7 +108,7 @@ export const BRIEFING_DAYS: readonly { title: string | null; greeting: string; t
 
 /** What is still open in every briefing: the seeded storylines, none of them tied to today. */
 const BRIEFING_OPEN_LOOPS = [
-  `- **Dinner with Sam** at ${PLACES.donna.name} on Friday at 7:00 PM. Sam says the cacio e pepe is the thing to order.`,
+  `- **Dinner with Sam** at ${PLACES.pergola.name} on Friday at 7:00 PM. Sam says the cacio e pepe is the thing to order.`,
   `- **Countertop install**: ${PEOPLE.marco.name.split(' ')[0]} moved it to next week. Someone needs to be home to let the crew in.`,
   `- **Dentist**: ${PEOPLE.hana.name}'s office asked you to confirm your cleaning (reply C).`,
 ];
@@ -164,7 +164,7 @@ export function devworldScenarios(): DevworldScenario[] {
     description: 'A question about the coffee card, asked from its focus view.',
     priority: 40,
     match: { last_user_regex: literalRegex(SCRIPT.cardAsk) },
-    steps: [{ think: 'The user is asking about the Devoción order on the coffee card.' }, { text: SCRIPT.cardAnswer }],
+    steps: [{ think: 'The user is asking about the Tucán order on the coffee card.' }, { text: SCRIPT.cardAnswer }],
   });
 
   // ---- Map: the ask bar's answer, streamed at a readable pace -----------------------------------
@@ -174,7 +174,7 @@ export function devworldScenarios(): DevworldScenario[] {
     priority: 40,
     match: { last_user_regex: literalRegex(SCRIPT.mapAsk) },
     tokens_per_second: 120,
-    steps: [{ think: 'The Map highlighted Sam’s email about The Donna.' }, { text: SCRIPT.mapAnswer }],
+    steps: [{ think: 'The Map highlighted Sam’s email about The Pergola.' }, { text: SCRIPT.mapAnswer }],
   });
 
   // ---- Convo: an approval behind the permission gate -------------------------------------------

@@ -267,16 +267,17 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
           const recipients = [...c.to, ...c.cc, ...c.bcc].map(bareAddress);
           const info = await sender.send(c.raw, { from: cfg.email, to: recipients });
           let saved = '';
+          // The mail is out: nothing below may fail the tool, or the model would send it again.
           // Gmail files submitted mail in Sent on its own.
           if (!s.gmail) {
-            const sent = await s.specialFolder('\\Sent');
-            if (sent) {
-              try {
+            try {
+              const sent = await s.specialFolder('\\Sent');
+              if (sent) {
                 await s.append(sent, c.raw, ['\\Seen']);
                 saved = ` A copy was saved to ${sent}.`;
-              } catch (err) {
-                conn.log.warn('could not save sent copy', { err: String(err) });
               }
+            } catch (err) {
+              conn.log.warn('could not save sent copy', { err: String(err) });
             }
           }
           if (c.parent) {

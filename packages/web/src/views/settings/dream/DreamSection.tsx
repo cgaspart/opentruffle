@@ -160,11 +160,10 @@ function AdaptersPanel({ status, adapters }: { status: DreamStatus; adapters: Ad
         <ul>
           {sorted.map((a) => {
             const st = ADAPTER_STATUS[a.status];
-            const loss = a.metrics?.train_loss;
             return (
               <li
                 key={a.id}
-                className="flex flex-col gap-2 border-line py-2.5 first:pt-0 last:pb-0 [&+&]:border-t sm:flex-row sm:items-center sm:justify-between"
+                className="flex flex-col items-start gap-2 border-line py-2.5 first:pt-0 last:pb-0 [&+&]:border-t sm:flex-row sm:items-center sm:justify-between"
                 data-testid="adapter-row"
               >
                 <div className="min-w-0">
@@ -174,10 +173,10 @@ function AdaptersPanel({ status, adapters }: { status: DreamStatus; adapters: Ad
                     </span>
                     <Badge tone={st.tone}>{st.label}</Badge>
                   </div>
+                  {/* Training figures (rank, loss) are on the Dream page; here it is which model. */}
                   <p className="mt-0.5 truncate text-[12.5px] text-ink-3">
-                    {a.base_model} · rank {a.rank}
-                    {loss !== undefined ? ` · loss ${loss.toFixed(3)}` : ''}
-                    {a.metrics?.consolidation ? ' · consolidated' : ''}
+                    Built on {a.base_model}
+                    {a.metrics?.consolidation ? ' · earlier nights combined' : ''}
                   </p>
                 </div>
                 {a.status === 'previous' || a.status === 'retired' ? (

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { EXIT } from '../src/exit.js';
 import { type FakeCore, ot, startFakeCore, type TestEnv, testEnv } from './helpers.js';
 
-// Thread management from the CLI (§1.2 C4, `truffile convo` /rename /hide /restore /main).
+// Thread management from the CLI (§1.2 C4: /rename /hide /restore /main).
 
 let core: FakeCore | undefined;
 let t: TestEnv | undefined;

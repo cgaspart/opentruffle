@@ -71,6 +71,8 @@ export function PassphraseStep({ next, back, onCodes }: StepProps & { onCodes: (
   const [error, setError] = useState<string | null>(null);
   const [alreadySetup, setAlreadySetup] = useState(false);
   const problem = passphraseError(pass, confirm);
+  // The length rules are about the first field; only a mismatch belongs under the second.
+  const lengthProblem = passphraseError(pass, pass);
   const strength = pass.length >= MIN_PASSPHRASE ? passphraseStrength(pass) : null;
   return (
     <StepFrame
@@ -125,6 +127,7 @@ export function PassphraseStep({ next, back, onCodes }: StepProps & { onCodes: (
               ? `Strength: ${STRENGTH_LABEL[strength]}`
               : `At least ${MIN_PASSPHRASE} characters, for example “copper lantern rain sixty”.`
           }
+          error={touched ? lengthProblem : null}
           data-autofocus
         />
         <TextField
@@ -133,7 +136,7 @@ export function PassphraseStep({ next, back, onCodes }: StepProps & { onCodes: (
           autoComplete="new-password"
           value={confirm}
           onChange={(e) => setConfirm(e.target.value)}
-          error={touched ? problem : null}
+          error={touched && !lengthProblem ? problem : null}
         />
         <TextField
           label="This device"

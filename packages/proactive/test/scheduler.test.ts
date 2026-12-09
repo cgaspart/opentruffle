@@ -155,7 +155,7 @@ describe('scheduler (fake clock)', () => {
     expect(h.p.scheduler.runs(s.id)[0]!.error).toBe('engine down');
   });
 
-  it('a gate returning {wake:false} skips the LLM; wake:true passes its context; non-read-only gates are rejected (MD-4)', async () => {
+  it('a gate returning {wake:false} skips the LLM; wake:true passes its context; non-read-only gates are rejected', async () => {
     const h = harness(opts);
     h.db
       .prepare(
@@ -198,7 +198,7 @@ describe('scheduler (fake clock)', () => {
     await h.clock.advanceAsync(5 * MIN);
     expect(h.p.scheduler.get(s.id)!.last_status).toBe('skipped_gate');
 
-    // Write or unknown gate_tool is refused before calling agent.callTool (MD-4, N-MD-12).
+    // Write or unknown gate_tool is refused before calling agent.callTool.
     const beforeCalls = h.agent.toolCalls.length;
     const writeGate = h.p.scheduler.create({
       name: 'bad gate',
@@ -342,7 +342,7 @@ describe('scheduler (fake clock)', () => {
       ScheduleValidationError,
     );
 
-    // HI-7: owner === 'user' rejects job, app_cycle, and spec kind 'always'.
+    // Owner === 'user' rejects job, app_cycle, and spec kind 'always'.
     expect(() =>
       h.p.scheduler.create({
         name: 'user-job',
@@ -368,7 +368,7 @@ describe('scheduler (fake clock)', () => {
     );
   });
 
-  it('staggers multiple overdue schedules in rearmAll() to avoid catch-up storms (MD-4)', async () => {
+  it('staggers multiple overdue schedules in rearmAll() to avoid catch-up storms', async () => {
     const h = harness({ automations: false });
     h.p.scheduler.create({
       name: 'a',

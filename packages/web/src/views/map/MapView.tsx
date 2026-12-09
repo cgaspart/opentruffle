@@ -6,6 +6,7 @@ import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, use
 import { Button, IconButton } from '../../components/ui/Button';
 import { OrbMark } from '../../components/ui/OrbMark';
 import { Spinner } from '../../components/ui/Spinner';
+import { useUiStore } from '../../lib/stores';
 import { errorMessage } from '../../lib/toast';
 import { BottomBarFrame } from '../../shell/BottomBar';
 import { AnswerSheet } from './AnswerSheet';
@@ -253,9 +254,11 @@ export function MapView() {
   );
 
   const [sheetRef, sheetHeight] = useHeight<HTMLDivElement>();
+  // A notice above the bar (the install hint on an iPhone) takes room the same way a sheet does.
+  const barNotice = useUiStore((s) => s.barNotice);
   const insets = useMemo<Insets>(
-    () => ({ top: TOP_INSET, bottom: BOTTOM_BAR + (sheetHeight > 0 ? sheetHeight + 8 : 0) }),
-    [sheetHeight],
+    () => ({ top: TOP_INSET, bottom: BOTTOM_BAR + barNotice + (sheetHeight > 0 ? sheetHeight + 8 : 0) }),
+    [sheetHeight, barNotice],
   );
 
   /** Zoom to an item: into its leaf cluster when it has one (the card shows up), else to the dot. */

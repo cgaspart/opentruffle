@@ -74,8 +74,8 @@ function makeDeflatedZip(entries: { name: string; data: Buffer; spoofUncomp?: nu
   return new Uint8Array(Buffer.concat([...locals, ...centrals, end]));
 }
 
-describe('CR-1 & CR-2: compaction deadlock & non-user threads', () => {
-  it('CR-1: ignores failed/interrupted/fence_lost tool_calls without tool_result in cutIndex', async () => {
+describe('compaction deadlock & non-user threads', () => {
+  it('ignores failed/interrupted/fence_lost tool_calls without tool_result in cutIndex', async () => {
     h = await harness({
       limits: { compactionTriggerTokens: 200, compactionChunkTokens: 200, summaryRecompactTokens: 100_000 },
     });
@@ -112,7 +112,7 @@ describe('CR-1 & CR-2: compaction deadlock & non-user threads', () => {
     expect(res.summaryId).not.toBeNull();
   });
 
-  it('CR-2: compacts Bulletin/System/Meeting threads with zero user messages and keeps newest context item raw', async () => {
+  it('compacts Bulletin/System/Meeting threads with zero user messages and keeps newest context item raw', async () => {
     h = await harness({
       limits: { compactionTriggerTokens: 200, compactionChunkTokens: 150, summaryRecompactTokens: 100_000 },
     });
@@ -144,7 +144,7 @@ describe('CR-1 & CR-2: compaction deadlock & non-user threads', () => {
     expect(winAfter.raw.some((n) => n.id === ids[0])).toBe(false);
   });
 
-  it('CR-2: compacts a huge single turn (lastUser === 0) without splitting attached recall from its user message', async () => {
+  it('compacts a huge single turn (lastUser === 0) without splitting attached recall from its user message', async () => {
     h = await harness({
       limits: { compactionTriggerTokens: 200, compactionChunkTokens: 150, summaryRecompactTokens: 100_000 },
     });
@@ -188,7 +188,7 @@ describe('CR-1 & CR-2: compaction deadlock & non-user threads', () => {
   });
 });
 
-describe('CR-3: RunManager.reset() race guard and soft reset cleanup', () => {
+describe('RunManager.reset() race guard and soft reset cleanup', () => {
   it('blocks kick/send/startRun while resetting and prevents queued Run 2 from running under purge', async () => {
     const release = gate();
     let started = false;
@@ -250,7 +250,7 @@ describe('CR-3: RunManager.reset() race guard and soft reset cleanup', () => {
   });
 });
 
-describe('CR-4: link unfurling security, SSRF filter, dedupe & stop()', () => {
+describe('link unfurling security, SSRF filter, dedupe & stop()', () => {
   it('never unfurls assistant-authored URLs, while rejecting SSRF/userinfo/oversized URLs', async () => {
     const fetched: string[] = [];
     const webFetch: Tool = {
@@ -380,7 +380,7 @@ describe('CR-4: link unfurling security, SSRF filter, dedupe & stop()', () => {
   });
 });
 
-describe('HI-1 & M7: attachments hardening', () => {
+describe('attachments hardening', () => {
   it('rejects DOCX ZIP bombs (both high ratio and spoofed uncompressed size)', () => {
     // 5 MiB of zeroes compressed to ~5 KiB → ratio > 1000x
     const zeros = Buffer.alloc(5 * 1024 * 1024, 0);
@@ -461,10 +461,10 @@ describe('HI-1 & M7: attachments hardening', () => {
     expect(rFake.headers.get('content-type')).toBe('application/octet-stream');
     expect(rFake.headers.get('content-disposition')).toMatch(/^attachment/);
 
-    // M7: path() rejects path traversal and non-sha256 IDs
+    // Path() rejects path traversal and non-sha256 IDs
     expect(() => h!.agent.attachments.path('../etc/passwd')).toThrow(/invalid attachment id/);
 
-    // M7: re-uploading application/octet-stream with real mime upgrades it
+    // Re-uploading application/octet-stream with real mime upgrades it
     const bytes = new TextEncoder().encode('upgrade me');
     const first = await h.agent.attachments.put(bytes, { mime: 'application/octet-stream', filename: null });
     expect(first.mime).toBe('application/octet-stream');
@@ -474,7 +474,7 @@ describe('HI-1 & M7: attachments hardening', () => {
   });
 });
 
-describe('HI-2: runApprovedCall fresh resolution (airgap) and stop() tracking', () => {
+describe('runApprovedCall fresh resolution (airgap) and stop() tracking', () => {
   it('blocks an approved call when airgap is turned on before approval decision', async () => {
     let executed = 0;
     const webTool: Tool = {
@@ -533,7 +533,7 @@ describe('HI-2: runApprovedCall fresh resolution (airgap) and stop() tracking', 
   });
 });
 
-describe('HI-3: sequential writes, auto_review payment gate, hardened paymentAmountUsd', () => {
+describe('sequential writes, auto_review payment gate, hardened paymentAmountUsd', () => {
   it('runs destructive tools sequentially even when readOnlyHint is mistakenly true', async () => {
     let active = 0;
     let maxConcurrent = 0;
@@ -610,7 +610,7 @@ describe('HI-3: sequential writes, auto_review payment gate, hardened paymentAmo
   });
 });
 
-describe('HI-4: tool_call_id namespacing and scoped renderNodes matching', () => {
+describe('tool_call_id namespacing and scoped renderNodes matching', () => {
   it('namespaces duplicate engine tool_call_ids across turns and scopes legacy duplicates in renderNodes', async () => {
     const echoTool: Tool = {
       name: 'test_val',
@@ -685,8 +685,8 @@ describe('HI-4: tool_call_id namespacing and scoped renderNodes matching', () =>
   });
 });
 
-describe('HI-5 & HI-6: abort during auto-review & crash recovery', () => {
-  it('HI-5: aborting during auto-review does not create spurious approvals or notifications', async () => {
+describe('abort during auto-review & crash recovery', () => {
+  it('aborting during auto-review does not create spurious approvals or notifications', async () => {
     const notes: NotificationDraft[] = [];
     const reviewGate = gate();
     let reviewStarted = false;
@@ -737,7 +737,7 @@ describe('HI-5 & HI-6: abort during auto-review & crash recovery', () => {
     expect(notes).toHaveLength(0);
   });
 
-  it('HI-6: recover() expires pending approvals and settles pending nodes for crashed running runs', async () => {
+  it('recover() expires pending approvals and settles pending nodes for crashed running runs', async () => {
     h = await harness({ recover: false });
     const orig = h.agent.runs.create({ id: 'orig-run', threadId: MAIN, trigger: 'user' });
     h.agent.runs.update(orig.id, { status: 'fence_lost' });
@@ -774,7 +774,7 @@ describe('HI-5 & HI-6: abort during auto-review & crash recovery', () => {
   });
 });
 
-describe('HI-7: compaction & history_expand with injected_after renderKey ordering', () => {
+describe('compaction & history_expand with injected_after renderKey ordering', () => {
   it('uses renderKey order for covers_from/covers_to, level-2 re-compaction, and history_expand', async () => {
     h = await harness({
       limits: { compactionTriggerTokens: 50, compactionChunkTokens: 200, summaryRecompactTokens: 10 },
@@ -812,8 +812,8 @@ describe('HI-7: compaction & history_expand with injected_after renderKey orderi
   });
 });
 
-describe('HI-8 & HI-9: immutable toolset, background compaction coordination, & maxSteps', () => {
-  it('HI-8: keeps toolset immutable across steps even if a provider is registered mid-run', async () => {
+describe('immutable toolset, background compaction coordination, & maxSteps', () => {
+  it('keeps toolset immutable across steps even if a provider is registered mid-run', async () => {
     let registered = false;
     const t1: Tool = {
       name: 'test_mid_step',
@@ -858,7 +858,7 @@ describe('HI-8 & HI-9: immutable toolset, background compaction coordination, & 
     expect(JSON.stringify(h.mock.requests[1]!.body.tools)).not.toContain('test_late_tool');
   });
 
-  it('HI-8: aborts background compaction when a run starts on the same thread and does not set stale slot_restore', async () => {
+  it('aborts background compaction when a run starts on the same thread and does not set stale slot_restore', async () => {
     let compactStarted = false;
     const compactGate = gate();
     h = await harness({
@@ -899,7 +899,7 @@ describe('HI-8 & HI-9: immutable toolset, background compaction coordination, & 
     expect(h.agent.threads.state(MAIN).slot_restore).toBeNull();
   });
 
-  it('HI-9: maxSteps is not bypassed by steering messages arriving on the final text step', async () => {
+  it('maxSteps is not bypassed by steering messages arriving on the final text step', async () => {
     h = await harness({
       limits: { maxSteps: 1 },
       scenarios: [
@@ -923,8 +923,8 @@ describe('HI-8 & HI-9: immutable toolset, background compaction coordination, & 
   });
 });
 
-describe('Medium fixes (M1–M4, M8, M9)', () => {
-  it('M1: SlotManager drops thread from saved when restoreSlot returns false', async () => {
+describe('slot, excerpt, validation and indexing fixes', () => {
+  it('SlotManager drops thread from saved when restoreSlot returns false', async () => {
     let restores = 0;
     const chat = {
       async saveSlot() {},
@@ -943,7 +943,7 @@ describe('Medium fixes (M1–M4, M8, M9)', () => {
     expect(restores).toBe(3);
   });
 
-  it('M2: threadExcerpt filters pre-reset nodes, sorts by renderKey, and emits structured entries', async () => {
+  it('threadExcerpt filters pre-reset nodes, sorts by renderKey, and emits structured entries', async () => {
     h = await harness();
     h.agent.nodes.insert(MAIN, { role: 'user', kind: 'message', content: 'secret before reset' });
     await h.agent.manager.reset(MAIN, false);
@@ -960,7 +960,7 @@ describe('Medium fixes (M1–M4, M8, M9)', () => {
     expect(excerpt.find((e) => e.role === 'tool')?.untrusted).toBe(true);
   });
 
-  it('M3: validates POST /threads/:id/read node_id ownership and cross-thread reply_to in send & startRun', async () => {
+  it('validates POST /threads/:id/read node_id ownership and cross-thread reply_to in send & startRun', async () => {
     h = await harness();
     const app = http({
       db: h.db,
@@ -998,7 +998,7 @@ describe('Medium fixes (M1–M4, M8, M9)', () => {
     ).rejects.toThrow(/does not belong/);
   });
 
-  it('M4: hash-suffixes >64-char inlinedFunctionName, resolves slug prefix, and filters disabled/airgapped apps', async () => {
+  it('hash-suffixes >64-char inlinedFunctionName, resolves slug prefix, and filters disabled/airgapped apps', async () => {
     const a = `com.example.very_long_app_namespace.connection_alpha.create_detailed_report_for_quarter_a`;
     const b = `com.example.very_long_app_namespace.connection_alpha.create_detailed_report_for_quarter_b`;
     expect(inlinedFunctionName(a).length).toBeLessThanOrEqual(64);
@@ -1048,7 +1048,7 @@ describe('Medium fixes (M1–M4, M8, M9)', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('M8: context_message rejects System (-2) target and caps content length at 4000 chars', async () => {
+  it('context_message rejects System (-2) target and caps content length at 4000 chars', async () => {
     h = await harness();
     const ctx = { runId: 'r', threadId: MAIN, trigger: 'user' as const };
     const sysRes = await h.agent.callTool('context_message', { thread: THREAD_IDS.system, text: 'inject' }, ctx);
@@ -1061,7 +1061,7 @@ describe('Medium fixes (M1–M4, M8, M9)', () => {
     expect(longRes).toMatchObject({ isError: true });
   });
 
-  it('M9: indexes long tool_results, enqueues memory.reflect on standalone rejection, and holds resumed runs for Dream', async () => {
+  it('indexes long tool_results, enqueues memory.reflect on standalone rejection, and holds resumed runs for Dream', async () => {
     const indexed: { type: string; id: string; text: string }[] = [];
     const memory: MemoryApi = {
       recallFor: async () => ({ memories: [], history: [], tokens: 0, text: '', memory_ids: [] }),

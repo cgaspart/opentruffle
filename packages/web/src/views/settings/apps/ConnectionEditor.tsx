@@ -154,7 +154,7 @@ export function ConnectionEditor({
                 onChange={(e) => setNotes(e.target.value)}
                 rows={4}
                 placeholder="Replies to my team are fine. Never email anyone outside the company without asking."
-                className="resize-y rounded-2xl border border-line bg-glass-strong px-4 py-3 text-[15px] text-ink outline-none placeholder:text-ink-3 focus:border-accent focus:shadow-[0_0_0_4px_var(--accent-soft)]"
+                className="resize-y rounded-2xl border border-line bg-glass-strong px-4 py-3 text-[16px] text-ink outline-none placeholder:text-ink-3 focus:border-accent sm:text-[15px] focus:shadow-[0_0_0_4px_var(--accent-soft)]"
               />
             </div>
           ) : null}

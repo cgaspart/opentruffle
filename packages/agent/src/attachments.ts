@@ -95,7 +95,7 @@ const MP4_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/x-m4v'])
 const EBML_VIDEO_MIMES = new Set(['video/webm', 'video/x-matroska']);
 
 /**
- * Validate video container magic bytes before queueing host ffprobe/ffmpeg analysis (N-CR-2):
+ * Validate video container magic bytes before queueing host ffprobe/ffmpeg analysis:
  * ISO BMFF `ftyp` at offset 4 for MP4/MOV/M4V; EBML `1A 45 DF A3` at offset 0 for WebM/MKV.
  */
 export function hasVideoMagic(bytes: Uint8Array, mime: string): boolean {
@@ -531,7 +531,7 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
       this.queueCaption(meta.id);
     }
     // Videos are captioned from keyframes and their transcript (memory's caption job, ffmpeg),
-    // only after validating container magic bytes (N-CR-2), also when stored with a caption.
+    // only after validating container magic bytes, also when stored with a caption.
     if (VIDEO_MIMES.has(baseMime) && hasVideoMagic(bytes, baseMime)) this.queueCaption(meta.id);
   }
 
@@ -564,7 +564,7 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
   /**
    * Extract text now (optionally a page range for PDFs). Throws for unsupported types. PDFs, DOCX
    * and text enforce `limits.maxChars` (default: MAX_EXTRACT_CHARS for PDFs; bounded read for text)
-   * and check file size via stat before reading into memory (N-MD-10).
+   * and check file size via stat before reading into memory.
    */
   async extract(
     id: string,

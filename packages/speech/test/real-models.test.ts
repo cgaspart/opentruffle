@@ -105,7 +105,7 @@ describe.skipIf(!models.vad)('TEN-VAD (real model)', () => {
     }
   });
 
-  it('sanitizes NaN and Infinity samples before TEN-VAD and falls back to EnergyVad on corrupt ten-vad.onnx (CR-12, M35)', {
+  it('sanitizes NaN and Infinity samples before TEN-VAD and falls back to EnergyVad on corrupt ten-vad.onnx', {
     timeout: SLOW,
   }, async () => {
     const { log } = createMemoryLogger('debug');
@@ -184,7 +184,7 @@ describe.skipIf(!models.stt || !models.vad)('Parakeet-TDT speech recognition (re
     expect(ended.summary_run_id).not.toBeNull();
   });
 
-  it('handles 1-sample, 79-sample, and NaN/Infinity Float32 WAV clips without aborting Parakeet-TDT (CR-11, CR-12)', {
+  it('handles 1-sample, 79-sample, and NaN/Infinity Float32 WAV clips without aborting Parakeet-TDT', {
     timeout: SLOW,
   }, async () => {
     const { speech } = realSpeech();
@@ -261,7 +261,7 @@ describe.skipIf(!models.tts)('Kokoro speech synthesis (real model)', () => {
     }
   });
 
-  it('does not segfault on all-OOV words ("opentruffle", "Kubernetes") or emoji-only chunks ("👍") (CR-10)', {
+  it('does not segfault on all-OOV words ("opentruffle", "Kubernetes") or emoji-only chunks ("👍")', {
     timeout: SLOW,
   }, async () => {
     const { speech } = realSpeech();

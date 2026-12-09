@@ -40,7 +40,7 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 
 /**
  * Reject non-`data:image/(png|jpeg|gif|bmp|webp);base64,...` image URLs so callers cannot trigger
- * engine-side SSRF or local file reads (N-HI-3).
+ * engine-side SSRF or local file reads.
  */
 export function validateChatImages(body: Record<string, unknown>): void {
   const messages = body.messages;

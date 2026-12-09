@@ -18,8 +18,8 @@ import {
 
 describe('embeddings', () => {
   it('is deterministic, unit length and 1024-d by default', () => {
-    const a = embedText('Dinner at The Donna on Friday');
-    const b = embedText('Dinner at The Donna on Friday');
+    const a = embedText('Dinner at The Pergola on Friday');
+    const b = embedText('Dinner at The Pergola on Friday');
     expect(a).toHaveLength(MOCK_EMBED_DIM);
     expect(Array.from(a)).toEqual(Array.from(b));
     const norm = Math.sqrt(a.reduce((s, x) => s + x * x, 0));
@@ -79,8 +79,8 @@ describe('scenarios', () => {
   it('loads every built-in scenario', () => {
     const names = builtins.map((s) => s.name);
     for (const n of [
-      'donna-recall-search',
-      'donna-book-call',
+      'pergola-recall-search',
+      'pergola-book-call',
       'briefing-text',
       'triage-batch',
       'reflector-output',
@@ -105,7 +105,7 @@ describe('scenarios', () => {
       messages: [{ role: 'user', content: 'What was that restaurant Sam recommended?' }],
       tools,
     });
-    expect(selectScenario(builtins, first)?.name).toBe('donna-recall-search');
+    expect(selectScenario(builtins, first)?.name).toBe('pergola-recall-search');
     const second = inspectRequest({
       messages: [
         { role: 'user', content: 'What was that restaurant Sam recommended?' },
@@ -114,13 +114,13 @@ describe('scenarios', () => {
           content: null,
           tool_calls: [{ id: 'c1', function: { name: 'memory_search', arguments: '{}' } }],
         },
-        { role: 'tool', tool_call_id: 'c1', content: 'Sam: try The Donna' },
+        { role: 'tool', tool_call_id: 'c1', content: 'Sam: try The Pergola' },
       ],
       tools,
     });
     expect(second.hasToolResult).toBe(true);
     expect(second.lastToolName).toBe('memory_search');
-    expect(selectScenario(builtins, second)?.name).toBe('donna-recall-answer');
+    expect(selectScenario(builtins, second)?.name).toBe('pergola-recall-answer');
     const other = inspectRequest({ messages: [{ role: 'user', content: 'hello there' }] });
     expect(selectScenario(builtins, other)?.name).toBe('fallback-echo');
     // The question may be followed by the recall block the agent appends.
@@ -128,7 +128,7 @@ describe('scenarios', () => {
       messages: [{ role: 'user', content: 'Which restaurant did Sam recommend?\n\n<recall>\n- a memory\n</recall>' }],
       tools,
     });
-    expect(selectScenario(builtins, withRecall)?.name).toBe('donna-recall-search');
+    expect(selectScenario(builtins, withRecall)?.name).toBe('pergola-recall-search');
   });
 
   it('leaves a long generated prompt that only mentions a restaurant further down to other scenarios', () => {
@@ -147,27 +147,27 @@ describe('scenarios', () => {
             "Write Maya's morning briefing for Tue, Dec 8 (2026-12-08) (America/New_York).",
             '# About the user',
             '- custom instructions: Lead with one clear recommendation.',
-            '- memory: Sam recommended The Donna, an Italian restaurant. Want me to book a table?',
+            '- memory: Sam recommended The Pergola, an Italian restaurant. Want me to book a table?',
             '</context>',
           ].join('\n'),
         },
       ],
       tools,
     });
-    // It gets the generic briefing (briefing.yaml), never the Donna recall or booking.
+    // It gets the generic briefing (briefing.yaml), never the Pergola recall or booking.
     expect(selectScenario(builtins, briefing)?.name).toBe('briefing-text');
   });
 
-  describe('the Donna scenarios read only the user’s own words', () => {
+  describe('the Pergola scenarios read only the user’s own words', () => {
     const tools = ['memory_search', 'app_call'].map((name) => ({
       type: 'function',
       function: { name, parameters: {} },
     }));
     // What the agent appends after the user's text (§4.4): the digest and recall context nodes,
-    // each its own text part. Once the demo has run, recall quotes the Donna answer back.
+    // each its own text part. Once the demo has run, recall quotes the Pergola answer back.
     const recall =
-      '<recall>\n- Sam Okafor’s restaurant recommendation: The Donna in Williamsburg.\n' +
-      '- Earlier answer: That was The Donna, the Italian place that Sam recommended. Want me to book a table?\n</recall>';
+      '<recall>\n- Sam Okafor’s restaurant recommendation: The Pergola in Williamsburg.\n' +
+      '- Earlier answer: That was The Pergola, the Italian place that Sam recommended. Want me to book a table?\n</recall>';
     const digest = '<bulletin_digest>\n- finished work in Map: Which restaurant did Sam recommend?\n</bulletin_digest>';
     const turn = (text: string, after: unknown[] = []) =>
       inspectRequest({
@@ -198,21 +198,21 @@ describe('scenarios', () => {
 
     it('ignores the reply-to prefix and what the replied-to message is about', () => {
       expect(pick('[Replying to [n:42]]\nQASLOW: tell me more')).toBe('fallback-echo');
-      expect(pick('[Replying to [n:42]]\nWhich restaurant was that again?')).toBe('donna-recall-search');
+      expect(pick('[Replying to [n:42]]\nWhich restaurant was that again?')).toBe('pergola-recall-search');
     });
 
     it('recalls on a recall question instead of booking', () => {
-      expect(pick('What was the restaurant Sam recommended?')).toBe('donna-recall-search');
-      expect(pick('What was the restaurant Sam recommended?', afterCall('memory_search', 'The Donna'))).toBe(
-        'donna-recall-answer',
+      expect(pick('What was the restaurant Sam recommended?')).toBe('pergola-recall-search');
+      expect(pick('What was the restaurant Sam recommended?', afterCall('memory_search', 'The Pergola'))).toBe(
+        'pergola-recall-answer',
       );
     });
 
     it('books only when asked to, and confirms only a booking that went through', () => {
       expect(pick('Can you recommend a good book?')).toBe('fallback-echo');
-      expect(pick('Yes, book it')).toBe('donna-book-call');
-      expect(pick('Yes, book it', afterCall('app_call', 'Booked: The Donna, Friday 19:00, table for 2.'))).toBe(
-        'donna-book-confirm',
+      expect(pick('Yes, book it')).toBe('pergola-book-call');
+      expect(pick('Yes, book it', afterCall('app_call', 'Booked: The Pergola, Friday 19:00, table for 2.'))).toBe(
+        'pergola-book-confirm',
       );
       expect(
         pick(
@@ -222,7 +222,7 @@ describe('scenarios', () => {
             'No installed tool named "resy.default.book_table". Use tools_find to look up the exact qualified name.',
           ),
         ),
-      ).toBe('donna-book-failed');
+      ).toBe('pergola-book-failed');
     });
 
     it('leaves a background turn that is all context alone', () => {
@@ -239,7 +239,7 @@ describe('scenarios', () => {
             tools,
           }),
         )?.name;
-      // The morning briefing gets its own short answer, not the Donna recall or an echo of the prompt.
+      // The morning briefing gets its own short answer, not the Pergola recall or an echo of the prompt.
       expect(background('briefing')).toBe('briefing-text');
       expect(background('meeting_prep')).toBe('fallback-echo');
     });

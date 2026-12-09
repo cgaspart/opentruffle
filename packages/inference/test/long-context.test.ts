@@ -207,7 +207,7 @@ describe('long-context mode (§1.4 L4)', () => {
     expect(sup.calls).toHaveLength(2);
   });
 
-  it('N-CR-4: recover() removes stale marker without starting core on turbo/max profiles', async () => {
+  it('recover() removes stale marker without starting core on turbo/max profiles', async () => {
     mkdirSync(join(dir, 'engines'), { recursive: true });
     writeFileSync(join(dir, 'engines', 'long-context.json'), '{"since":1,"ctx_total":1441792}\n');
     const sup = createFakeSupervisor();
@@ -222,7 +222,7 @@ describe('long-context mode (§1.4 L4)', () => {
     expect(engine.markerPending?.()).toBe(false);
   });
 
-  it('N-CR-4: failed restore clears active() while keeping markerPending() so profile switches are not locked out', async () => {
+  it('failed restore clears active() while keeping markerPending() so profile switches are not locked out', async () => {
     const { sd, engine } = setup();
     const out = await engine.run(async () => {
       // Fail the restore start once the job body runs.
@@ -239,7 +239,7 @@ describe('long-context mode (§1.4 L4)', () => {
     expect(engine.active()).toBeNull();
   });
 
-  it('N-CR-4: run() honors AbortSignal during slow core startup', async () => {
+  it('run() honors AbortSignal during slow core startup', async () => {
     const sd = fakeSystemd();
     const d = deps({ data_dir: dir });
     const loading: EngineProbe = { health: async () => ({ status: 'loading', checked_at: 0 }) };

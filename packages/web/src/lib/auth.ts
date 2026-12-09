@@ -8,11 +8,14 @@ import { useImageConsent } from '../views/home/hooks';
 import { saveStep } from '../views/onboarding/flow';
 import { api } from './api';
 import { clearAllDrafts } from './drafts';
-import { forgetEventCursor } from './events';
+import { forgetEventCursor, reconnectEvents } from './events';
 import { useMeetingStore } from './meeting';
+import { disablePush, offerPushAfterSignIn, setBadge } from './push';
 import { qk } from './query';
+import { stopSpeaking } from './speech';
 import { useRunStore, useStreamStore, useUiStore } from './stores';
 import { safeZone } from './time';
+import { useToastStore } from './toast';
 import { credentialToJSON, passkeysSupported, requestOptionsFromJSON } from './webauthn';
 
 export const authStatusQuery = queryOptions({
@@ -55,8 +58,12 @@ async function afterSignIn(qc: QueryClient, session: SessionInfo): Promise<void>
     authenticated: true,
     device_id: session.device_id,
   });
+  // A stream opened under the previous session is closed by the box: come back at once.
+  reconnectEvents();
   // Everything cached under the previous (missing) session is suspect.
   await qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
+  // The box dropped this device's push subscription when it was signed out.
+  void offerPushAfterSignIn(qc, session.device_id);
 }
 
 export async function loginWithPassphrase(qc: QueryClient, passphrase: string, deviceName: string): Promise<void> {
@@ -110,13 +117,20 @@ export async function loginWithPasskey(qc: QueryClient, deviceName: string): Pro
 
 /**
  * Tear down every client-side cache, draft, store and local session marker (sign-out, revoking
- * this device, or factory reset).
+ * this device, or factory reset). Nothing of the person's may stay on screen, in storage, on the
+ * app icon or in the notification tray of a browser that is no longer signed in.
  */
 export function clearLocalSession(qc: QueryClient, o: { setupComplete?: boolean } = {}): void {
   forgetEventCursor();
   clearAllDrafts();
   saveStep(null);
   cancelActivationPolling();
+  // The box keeps a device's push subscription after its session ends: unsubscribing here is what
+  // stops this browser from showing the next reply or card as a notification.
+  void disablePush().catch(() => {});
+  setBadge(0);
+  stopSpeaking();
+  useToastStore.getState().clear();
   useMeetingStore.getState().discard();
   useStreamStore.getState().clearAll();
   useRunStore.getState().reset();

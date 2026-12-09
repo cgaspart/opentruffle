@@ -40,7 +40,7 @@ export function DreamView() {
 
   return (
     <main
-      className="mx-auto flex w-full max-w-[820px] flex-col gap-4 px-4 pt-[max(20px,env(safe-area-inset-top))] pb-44"
+      className="mx-auto flex w-full max-w-[820px] flex-col gap-4 px-4 pt-[max(20px,env(safe-area-inset-top))] pb-[calc(11rem+var(--bar-notice,0px))]"
       data-testid="dream-view"
     >
       <header className="flex items-start justify-between gap-3 px-1">

@@ -57,7 +57,15 @@ export function isMissingAsset(rel: string): boolean {
 /** Paths that never fall back to index.html. */
 const NOT_SPA = /^\/(api|v1|if2|mcp)(\/|$)/;
 
-/** Strict CSP for the PWA shell (no inline/eval scripts, no framing, same-origin workers/frames). */
+/**
+ * Strict CSP for the PWA shell (no inline/eval scripts, no framing, same-origin workers/frames).
+ * `connect-src` is the origin alone: the shell talks to the box over fetch and SSE, and opens no
+ * WebSocket (the noVNC sign-in page does, but it is its own document under `/api/browser/vnc` with
+ * its own policy). A bare `ws: wss:` here would let any script that got into the page send data to
+ * any host. If the shell ever opens a WebSocket, check `'self'` against Safari before relying on
+ * it: older WebKit did not match `'self'` to `wss:` on the same host.
+ * `img-src https:` stays: Home cards and the app catalog show remote artwork and icons.
+ */
 export const SHELL_CSP = [
   "default-src 'self'",
   "script-src 'self'",
@@ -65,7 +73,7 @@ export const SHELL_CSP = [
   "img-src 'self' data: blob: https:",
   "media-src 'self' blob:",
   "font-src 'self' data:",
-  "connect-src 'self' ws: wss:",
+  "connect-src 'self'",
   "worker-src 'self'",
   "frame-src 'self'",
   "object-src 'none'",
@@ -114,7 +122,7 @@ export function serveStatic(root: string): MiddlewareHandler {
     let st: ReturnType<typeof statSync> | undefined;
     try {
       realFile = realpathSync(file);
-      // Symlinks pointing outside `realBase` are refused (MD-30).
+      // Symlinks pointing outside `realBase` are refused.
       if (realFile !== realBase && !realFile.startsWith(realBase + sep)) return c.text('Not found', 404);
       st = statSync(realFile);
     } catch {

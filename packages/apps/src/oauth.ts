@@ -547,7 +547,7 @@ export function clientMetadataUrlFor(
   return `${base}${CLIENT_METADATA_PATH}`;
 }
 
-/** Whether a redirect URI is safe to publish in a public OAuth client metadata document (N-MD-8). */
+/** Whether a redirect URI is safe to publish in a public OAuth client metadata document. */
 export function isPublicRedirectUri(uri: string | undefined | null): boolean {
   if (!uri?.trim()) return false;
   let u: URL;
@@ -592,7 +592,7 @@ export function resolveClientMetadataUrl(
       if (u.protocol !== 'https:' || u.pathname === '/' || u.search || u.hash) return null;
       return u.href;
     } catch {
-      // Fail closed on an invalid explicit override (N-MD-8).
+      // Fail closed on an invalid explicit override.
       return null;
     }
   }
@@ -919,9 +919,17 @@ export async function startDeviceAuthorization(
     ...(typeof body.verification_uri_complete === 'string'
       ? { verification_uri_complete: body.verification_uri_complete }
       : {}),
-    expires_at: http.now() + Number(body.expires_in ?? 900) * 1000,
-    interval_ms: Math.max(1, Number(body.interval ?? 5)) * 1000,
+    // RFC 8628 defaults, and bounds on what the server sends: a missing, non-numeric or huge value
+    // must not turn into a poll timer that fires at once or a code that never expires.
+    expires_at: http.now() + boundedSeconds(body.expires_in, 900, 1, 86_400) * 1000,
+    interval_ms: boundedSeconds(body.interval, 5, 1, 600) * 1000,
   };
+}
+
+/** A positive number of seconds from a server response, kept inside [min, max]; otherwise `fallback`. */
+function boundedSeconds(v: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof v === 'number' || typeof v === 'string' ? Number(v) : Number.NaN;
+  return Number.isFinite(n) && n > 0 ? Math.min(max, Math.max(min, n)) : fallback;
 }
 
 /**

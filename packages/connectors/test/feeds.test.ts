@@ -147,7 +147,31 @@ describe('feed parsing', () => {
     expect(decodeEntities('&amp;lt;')).toBe('&lt;');
   });
 
-  it('rejects XML DOCTYPE/ENTITY declarations, handles unclosed script/style linearly, and caps text depth (N-HI-13)', () => {
+  it('reads a feed whose entries carry escaped HTML with thousands of entities', () => {
+    // 25 entries × 500 `&lt;`/`&gt;`/`&amp;` used to be refused as "malformed XML" (an expansion-count cap).
+    const body = '&lt;p&gt;hello &amp; goodbye&lt;/p&gt;'.repeat(100);
+    const items = Array.from(
+      { length: 25 },
+      (_, i) => `<item><title>Post ${i}</title><guid>g${i}</guid><description>${body}</description></item>`,
+    ).join('');
+    const f = parseFeed(
+      `<?xml version="1.0"?><rss version="2.0"><channel><title>Blog</title>${items}</channel></rss>`,
+      'https://blog.example/rss',
+    );
+    expect(f.entries).toHaveLength(25);
+    expect(f.entries[24]!.summary).toContain('hello & goodbye');
+  });
+
+  it('looks for feed links in linear time on a page of unclosed or oversized tags', () => {
+    const real = '<link rel="alternate" type="application/rss+xml" href="/feed.xml">';
+    const t0 = performance.now();
+    expect(discoverFeeds('<link'.repeat(50_000), 'https://a.b/')).toEqual([]);
+    expect(discoverFeeds(`<link ${'a'.repeat(200_000)}>`, 'https://a.b/')).toEqual([]);
+    expect(discoverFeeds(`${real}${'<link'.repeat(50_000)}`, 'https://a.b/')).toEqual(['https://a.b/feed.xml']);
+    expect(performance.now() - t0).toBeLessThan(1_000);
+  });
+
+  it('rejects XML DOCTYPE/ENTITY declarations, handles unclosed script/style linearly, and caps text depth', () => {
     expect(() =>
       parseFeed(
         '<?xml version="1.0"?><!DOCTYPE rss [ <!ENTITY lol "lol"> ]><rss><channel><title>&lol;</title></channel></rss>',
@@ -198,14 +222,14 @@ describe('subscriptions and URL checks', () => {
     expect(() => assertFeedUrl('file:///etc/passwd')).toThrow(/only http and https/);
     // A self-hosted reader on the LAN is fine.
     expect(assertFeedUrl('http://192.168.1.20/freshrss/feed').hostname).toBe('192.168.1.20');
-    // Trailing dots, *.internal, and CGNAT 100.64.0.0/10 are always refused (N-HI-12).
+    // Trailing dots, *.internal, and CGNAT 100.64.0.0/10 are always refused.
     expect(() => assertFeedUrl('http://localhost./rss')).toThrow(/this box/);
     expect(() => assertFeedUrl('http://metadata.google.internal/rss')).toThrow(/this box/);
     expect(() => assertFeedUrl('http://host.containers.internal/rss')).toThrow(/this box/);
     expect(() => assertFeedUrl('http://100.64.0.1/rss')).toThrow(/CGNAT/);
   });
 
-  it('blocks public feeds from pivoting to private LAN via redirects or HTML autodiscovery (N-HI-12)', async () => {
+  it('blocks public feeds from pivoting to private LAN via redirects or HTML autodiscovery', async () => {
     const netMap = dns({
       'lan.example': '192.168.1.20',
       'tail.example': '100.100.1.5',

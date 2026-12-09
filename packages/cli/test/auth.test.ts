@@ -8,6 +8,7 @@ import {
   normalizeBoxUrl,
   normalizeFingerprint,
   parseFetchedCa,
+  plaintextWarning,
   prettyFingerprint,
 } from '../src/commands/auth.js';
 import { EXIT } from '../src/exit.js';
@@ -88,6 +89,39 @@ describe('normalizeBoxUrl', () => {
     for (const h of ['box.tail1234.ts.net', 'example.com', '8.8.8.8', '172.32.0.1', '2001:db8::1']) {
       expect(isLanHost(h), h).toBe(false);
     }
+  });
+});
+
+describe('signing in over plain HTTP', () => {
+  it('warns only when the passphrase would cross the network in clear text', () => {
+    for (const url of ['http://192.168.1.5:7300', 'http://opentruffle.local:7300', 'http://[fd12::1]:7300']) {
+      expect(plaintextWarning(url), url).toMatch(/not encrypted/);
+    }
+    for (const url of [
+      'http://127.0.0.1:7300',
+      'http://localhost:7300',
+      'http://[::1]:7300',
+      'https://192.168.1.5:7443',
+      'unix:/run/ot.sock',
+    ]) {
+      expect(plaintextWarning(url), url).toBeNull();
+    }
+  });
+
+  it('says so on stderr before it contacts the box, and stays quiet on loopback', async () => {
+    // `.invalid` never resolves (RFC 6761), so nothing is sent: the warning must already be out.
+    t = testEnv({ stdin: 'otk_whatever\n' });
+    const remote = await ot(t, 'login', 'http://box.invalid:7300', '--api-key-stdin', '--json');
+    expect(remote.code).not.toBe(0);
+    expect(remote.err).toMatch(/http:\/\/box\.invalid:7300 is not encrypted/);
+    expect(() => JSON.parse(remote.out)).not.toThrow();
+    t.cleanup();
+
+    const local = await box();
+    t = testEnv({ env: { OT_URL: local.url }, answers: ['correct horse'] });
+    const r = await ot(t, 'login', '--json');
+    expect(r.code).toBe(0);
+    expect(r.err).not.toMatch(/not encrypted/);
   });
 });
 

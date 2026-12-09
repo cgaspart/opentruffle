@@ -30,7 +30,8 @@ export function TilesCard({ data }: CardRendererProps<'tiles'>) {
               {t.value}
             </dd>
             {t.delta || t.sublabel ? (
-              <dd className="mt-0.5 flex min-w-0 items-center gap-1 text-[12px]">
+              // Wraps: in a narrow tile the note goes under the change instead of being cut to "this w…".
+              <dd className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1 text-[12px]">
                 {t.delta ? (
                   <span className={cx('inline-flex items-center gap-0.5 font-medium tabular-nums', toneClass(tone))}>
                     <Icon

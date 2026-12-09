@@ -19,7 +19,7 @@ import {
 import type { Hono } from 'hono';
 import { DEFAULT_TUNING, type MapContext, type MapTuning } from './context.js';
 import { createMapHttp } from './http.js';
-import type { ConversationKeyFn } from './items.js';
+import { type ConversationKeyFn, entityItemId, memoryItemId } from './items.js';
 import { createRebuilder, enqueueRebuild, type Rebuilder, type RebuildResult } from './job.js';
 import { CLUSTER_LABEL_SYSTEM, createLabeller, type Labeller } from './label.js';
 import { createMoodboards, type Moodboards } from './moodboards.js';
@@ -171,9 +171,59 @@ function buildModule(deps: MapModuleDeps): MapModuleFull {
   };
 }
 
+/**
+ * Forgetting is immediate: when memory reports that a memory is no longer current (deleted,
+ * retracted, retired or superseded), or that an entity is gone or had its summary dropped, the map
+ * item is removed at once instead of staying on the map (title, preview and embedding, all
+ * searchable) until the next rebuild. A rebuild in flight is told too, so it does not commit the
+ * item again. An entity whose summary was dropped comes back with the next rebuild, enqueued here.
+ */
+function watchMemory(m: MapModuleFull): void {
+  const { ctx, repo, rebuilder } = m;
+  /** Take the item off the map now; returns whether a rebuild in flight or a stored item was affected. */
+  const remove = (itemId: string, stored = true): boolean => {
+    const inFlight = rebuilder.forget([itemId]);
+    const removed = stored ? repo.removeItems([itemId]) : [];
+    if (removed.length > 0) {
+      for (const view of ['all', 'now'] as const) {
+        const state = repo.state(view);
+        if (state) ctx.bus.emit('map.updated', { view, epoch: state.epoch, full: false });
+      }
+    }
+    return inFlight || removed.length > 0;
+  };
+  ctx.bus.on('memory.changed', (e) => {
+    const { entity, op, id, cause } = e.payload;
+    if (!id) return;
+    try {
+      if (entity === 'memory' && (op === 'retire' || op === 'delete')) {
+        // The map shows current versions only (`collectItems`).
+        const current = ctx.db
+          .prepare<{ x: number }>(
+            'SELECT 1 AS x FROM memories WHERE id = ? AND retired_at IS NULL AND superseded_by IS NULL',
+          )
+          .get(id);
+        if (!current) remove(memoryItemId(id));
+      } else if (entity === 'entity' && (op === 'update' || op === 'delete')) {
+        const itemId = entityItemId(id);
+        const row = ctx.db.prepare<{ summary: string | null }>('SELECT summary FROM entities WHERE id = ?').get(id);
+        if (!row) remove(itemId);
+        else if (!row.summary && cause === 'summary') {
+          // The summary was dropped: a stored preview and embedding still carry it.
+          const stale = !!repo.items([itemId])[0]?.preview;
+          if (remove(itemId, stale)) enqueueRebuild(ctx, false);
+        }
+      }
+    } catch (err) {
+      ctx.log.warn('map: could not remove a forgotten item', { err: String(err), entity, id });
+    }
+  });
+}
+
 /** Build the map module and register its `map.rebuild` job. */
 export const createMap = ((deps: MapModuleDeps): MapModuleFull => {
   const m = buildModule(deps);
+  watchMemory(m);
   if (deps.registerJobs !== false) {
     deps.jobs.register(JOB_TYPES.mapRebuild, (p, jctx) => m.rebuilder.job(p, jctx), { concurrency: 1 });
     if (deps.bootstrap && m.repo.currentEpoch() === 0) enqueueRebuild(m.ctx, true);

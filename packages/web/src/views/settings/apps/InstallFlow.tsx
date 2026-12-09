@@ -10,7 +10,7 @@ import { api } from '../../../lib/api';
 import { isHttpUrl, renderMarkdown } from '../../../lib/markdown';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk } from '../data';
-import { ErrorNote, SCROLL_DIALOG } from '../ui';
+import { COPY_LABEL, ErrorNote, SCROLL_DIALOG, useCopy } from '../ui';
 import { fileToAnswer, installView, pollInterval, progressLabel, safeVncUrl } from './install-model';
 
 /**
@@ -42,11 +42,12 @@ export function InstallFlow({
   const view = s ? installView(s) : null;
   const [values, setValues] = useState<Record<string, string>>({});
   const [files, setFiles] = useState<File[]>([]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: each new step starts with empty answers
+  const [copyState, copy] = useCopy();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each new step (of each session) starts with empty answers
   useEffect(() => {
     setValues({});
     setFiles([]);
-  }, [s?.step_index]);
+  }, [id, s?.step_index]);
 
   const finished = view?.kind === 'done';
   useEffect(() => {
@@ -181,12 +182,8 @@ export function InstallFlow({
               >
                 {view.code}
               </code>
-              <Button
-                size="sm"
-                icon={<Copy size={14} />}
-                onClick={() => void navigator.clipboard?.writeText(view.code).catch(() => {})}
-              >
-                Copy
+              <Button size="sm" icon={<Copy size={14} />} onClick={() => copy(view.code)}>
+                {COPY_LABEL[copyState]}
               </Button>
             </div>
             {!query.isError ? (

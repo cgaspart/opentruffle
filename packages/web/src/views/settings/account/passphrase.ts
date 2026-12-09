@@ -6,9 +6,9 @@ import { type ApiClient, createApiClient, isApiError, notifyUnauthorized } from 
  * signs the device out. A wrong *current* passphrase is a mistake in the form, not an expired
  * session: the person must stay signed in and see it next to the field.
  *
- * The box should answer a wrong current passphrase with 403 `bad_credentials` (api.ts does not
- * say which status; reported as a contract gap). A 401 whose code is `bad_credentials` is read
- * the same way, so either server behaviour is safe; any other 401 still signs the device out.
+ * The box answers a wrong current passphrase with a 403. The shared contract does not fix the
+ * status, so a 401 whose code is `bad_credentials` is read the same way; any other 401 still
+ * signs the device out.
  */
 const client = createApiClient();
 

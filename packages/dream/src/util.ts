@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
-import type { AssistantChatMessage, ChatMessage } from '@opentruffle/shared';
+import {
+  type AssistantChatMessage,
+  type ChatMessage,
+  estimateTokens as sharedEstimateTokens,
+} from '@opentruffle/shared';
 
-/** Rough token estimate (≈4 characters per token), consistent with the agent's context budgets. */
+/** Rough token estimate, the one the agent's context budgets use (`estimateTokens` in @opentruffle/shared). */
 export function estimateTokens(text: string | null | undefined): number {
-  if (!text) return 0;
-  return Math.ceil(text.length / 4);
+  return text ? sharedEstimateTokens(text) : 0;
 }
 
 /** Everything the model emitted in an assistant turn, as one string (text, tool calls, optionally reasoning). */

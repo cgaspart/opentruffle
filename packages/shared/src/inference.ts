@@ -243,7 +243,7 @@ export const OpenAIChatCompletionRequest = z.looseObject({
   messages: z.array(z.looseObject({ role: z.string() })),
   stream: z.boolean().optional(),
   tools: z.array(z.unknown()).optional(),
-  /** Truffle if2 extension, mapped to the reasoning effort. */
+  /** `/if2/v1` extension, mapped to the reasoning effort. */
   reasoning: z.object({ enabled: z.boolean() }).optional(),
 });
 export type OpenAIChatCompletionRequest = z.infer<typeof OpenAIChatCompletionRequest>;

@@ -15,7 +15,8 @@ import { AirgapNote, Badge, CopyField, Loaded, Panel, Row, SectionHeader, Switch
 import { QrCode } from './QrCode';
 
 export const TAILSCALE_LABEL: Record<RemoteStatus['tailscale'], { label: string; tone: Tone }> = {
-  not_installed: { label: 'Not installed', tone: 'stop' },
+  // Missing, not broken: said plainly rather than as an error.
+  not_installed: { label: 'Not installed', tone: 'muted' },
   needs_login: { label: 'Needs sign-in', tone: 'warn' },
   stopped: { label: 'Off', tone: 'muted' },
   running: { label: 'Connected', tone: 'go' },
@@ -68,8 +69,8 @@ export function useSetRemote() {
 export function RemoteAccessBody({ r }: { r: RemoteStatus }) {
   if (r.tailscale === 'not_installed') {
     return (
-      <p className="text-[14.5px] text-stop" role="alert">
-        Tailscale is not installed on the box. Run the installer again or install Tailscale, then try again.
+      <p className="text-[14.5px] text-ink-2" data-testid="remote-unavailable">
+        Tailscale is not installed on the box. Run the installer again or install Tailscale, then come back here.
       </p>
     );
   }
@@ -138,9 +139,7 @@ function TailscalePanel({ r, loginServer, airgap }: { r: RemoteStatus; loginServ
         hint={
           airgap
             ? 'Off while air-gap is on.'
-            : notInstalled
-              ? 'Tailscale is not installed on the box.'
-              : 'Reach the box from anywhere through your own private Tailscale network.'
+            : 'Reach the box from anywhere through your own private Tailscale network.'
         }
       >
         <Switch

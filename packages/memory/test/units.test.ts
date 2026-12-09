@@ -6,6 +6,7 @@ import { ftsQuery } from '../src/fts.js';
 import { createRerankEngine, normalizeRerankScores, RerankError, rerankScores } from '../src/rerank.js';
 import { parseTemporal } from '../src/temporal.js';
 import { canModify, combineTrust, nodeTrust, triggerTrust } from '../src/trust.js';
+import { estimateTokens } from '../src/util.js';
 import { fakeRerank } from './helpers.js';
 
 const DAY = 86_400_000;
@@ -109,6 +110,30 @@ describe('chunkText', () => {
     const chunks = chunkText(blob, { maxTokens: 100, overlapTokens: 0 });
     expect(chunks.length).toBeGreaterThanOrEqual(12);
     expect(chunks.join('')).toBe(blob);
+  });
+
+  it('counts and cuts text written without spaces by its real token rate, not four characters per token', () => {
+    // Same numbers as the agent's estimate (one shared helper): one token per CJK character,
+    // one per two characters of other scripts, four ASCII characters per token.
+    expect(estimateTokens('今天的会议改到下午三点'.repeat(100))).toBe(1100);
+    expect(estimateTokens('こんにちは、世界'.repeat(10))).toBe(80);
+    expect(estimateTokens('Привет'.repeat(10))).toBe(30);
+    expect(estimateTokens('lorem ipsum dolor sit amet')).toBe(7);
+
+    // A Chinese document: 3000 characters, about 3000 tokens. It used to count as 750 and be
+    // cut into chunks of 2048 characters, four times what the embedding model is given room for.
+    const zh = '今天的会议改到下午三点，请大家准时参加。'.repeat(150);
+    const chunks = chunkText(zh, { overlapTokens: 0 });
+    expect(chunks.join('')).toBe(zh);
+    expect(chunks.length).toBeGreaterThanOrEqual(6);
+    for (const c of chunks) expect(c.length).toBeLessThanOrEqual(512);
+    // A short Chinese note that is over one chunk is no longer kept whole either.
+    expect(chunkText('会'.repeat(1000)).length).toBeGreaterThanOrEqual(2);
+    // ASCII is cut exactly as before.
+    expect(chunkText('x'.repeat(5000), { maxTokens: 100, overlapTokens: 0 }).map((c) => c.length)).toEqual([
+      ...Array.from({ length: 12 }, () => 400),
+      200,
+    ]);
   });
 });
 

@@ -1,4 +1,4 @@
-import { clip, squash, toMs } from './kit.js';
+import { clip, replaceTags, squash, toMs } from './kit.js';
 import { dedupeHits, type SearchHit, type SearchResponse } from './searxng.js';
 
 // ---------------------------------------------------------------------------
@@ -18,7 +18,7 @@ const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"'
 /** Strip inline markup Brave puts in snippets (`<strong>`) and decode the common entities. */
 export function stripTags(s: string): string {
   return squash(
-    s.replace(/<[^>]*>/g, '').replace(/&(#x?[0-9a-f]+|[a-z]+|#39);/gi, (m, e: string) => {
+    replaceTags(s, /<[^>]*>/g, '').replace(/&(#x?[0-9a-f]+|[a-z]+|#39);/gi, (m, e: string) => {
       const lower = e.toLowerCase();
       if (ENTITIES[lower]) return ENTITIES[lower];
       if (lower.startsWith('#x')) {

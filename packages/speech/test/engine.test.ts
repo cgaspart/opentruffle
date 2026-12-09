@@ -55,7 +55,7 @@ describe('SherpaWorker', () => {
     }
   });
 
-  it('isolates child-process SIGSEGV crashes and restarts cleanly on the next request (CR-10)', async () => {
+  it('isolates child-process SIGSEGV crashes and restarts cleanly on the next request', async () => {
     const { log } = createMemoryLogger('debug');
     let spawned = 0;
     const w = new SherpaWorker({ role: 'tts', tts: {} as never }, log, 5_000, () => {
@@ -89,7 +89,7 @@ describe('SherpaWorker', () => {
     }
   });
 
-  it('cleans up pending/timer cleanly when IPC send throws synchronously (HI-28)', async () => {
+  it('cleans up pending/timer cleanly when IPC send throws synchronously', async () => {
     const { log } = createMemoryLogger('debug');
     const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
     let failNext = true;
@@ -138,7 +138,7 @@ describe('SherpaWorker', () => {
     }
   });
 
-  it('prevents head-of-line timeout cascade and rejects queue overflow with 503 (HI-30)', async () => {
+  it('prevents head-of-line timeout cascade and rejects queue overflow with 503', async () => {
     const { log } = createMemoryLogger('debug');
     const w = new SherpaWorker(
       { role: 'tts', tts: {} as never },
@@ -172,7 +172,7 @@ describe('SherpaWorker', () => {
     }
   });
 
-  it('does not respawn a dead worker on requestOn / vad.close and recovers from init timeout (HI-30)', async () => {
+  it('does not respawn a dead worker on requestOn / vad.close and recovers from init timeout', async () => {
     const { log } = createMemoryLogger('debug');
     let spawned = 0;
     const w = new SherpaWorker(

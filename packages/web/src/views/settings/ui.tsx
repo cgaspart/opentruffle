@@ -1,7 +1,7 @@
 import { ArrowClockwise, ShieldCheck, WarningCircle } from '@phosphor-icons/react';
 import type { UseQueryResult } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { type ReactNode, type SelectHTMLAttributes, useId, useState } from 'react';
+import { isValidElement, type ReactNode, type SelectHTMLAttributes, useEffect, useId, useRef, useState } from 'react';
 import { Button } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { Dialog } from '../../components/ui/Overlay';
@@ -76,7 +76,10 @@ export function Panel({
   );
 }
 
-/** A labelled setting: text on the left, its control on the right (stacked on narrow screens). */
+/**
+ * A labelled setting: text on the left, its control on the right. On narrow screens the control
+ * goes under the text, except a lone switch, which stays beside its label.
+ */
 export function Row({
   label,
   hint,
@@ -90,14 +93,19 @@ export function Row({
   htmlFor?: string;
   stack?: boolean;
 }) {
+  const beside = !stack && isValidElement(children) && children.type === Switch;
   return (
     <div
       className={cx(
         'flex gap-3 border-line py-3 first:pt-0 last:pb-0 [&+&]:border-t',
-        stack ? 'flex-col' : 'flex-col sm:flex-row sm:items-center sm:justify-between',
+        stack
+          ? 'flex-col'
+          : beside
+            ? 'items-center justify-between'
+            : 'flex-col sm:flex-row sm:items-center sm:justify-between',
       )}
     >
-      <div className="min-w-0 sm:max-w-[58%]">
+      <div className={cx('min-w-0 sm:max-w-[58%]', beside && 'flex-1')}>
         {htmlFor ? (
           <label htmlFor={htmlFor} className="text-[14.5px] font-medium text-ink">
             {label}
@@ -135,8 +143,9 @@ export function Switch({
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cx(
-        'relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-line transition-colors duration-200 disabled:opacity-50',
-        checked ? 'bg-accent' : 'bg-glass-strong',
+        // The track is 28px high; `after` extends what can be tapped to 44px.
+        'relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-line transition-colors duration-200 after:absolute after:-inset-2 disabled:opacity-50',
+        checked ? 'bg-accent' : 'bg-line-strong',
       )}
     >
       <span
@@ -348,7 +357,8 @@ export function ConfirmDialog({
         {body ? <div className="text-[15px] text-ink-2">{body}</div> : null}
         {children}
         <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
+          {/* A destructive dialog opens on Cancel, so a stray Enter or Space loses nothing. */}
+          <Button variant="ghost" onClick={onClose} data-autofocus={tone === 'stop' ? true : undefined}>
             Cancel
           </Button>
           <Button
@@ -356,7 +366,7 @@ export function ConfirmDialog({
             loading={busy}
             disabled={confirmDisabled}
             onClick={onConfirm}
-            data-autofocus
+            data-autofocus={tone === 'stop' ? undefined : true}
           >
             {confirmLabel}
           </Button>
@@ -372,28 +382,68 @@ export function useDialogState<T>(): [T | null, (v: T) => void, () => void] {
   return [value, setValue, () => setValue(null)];
 }
 
+/**
+ * Put text on the clipboard; resolves to whether it worked. `navigator.clipboard` exists only on
+ * secure origins, and the box is often opened over plain http on the home network, so this falls
+ * back to copying a selection.
+ */
+export async function copyText(value: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Not allowed here: try the selection copy.
+  }
+  try {
+    const focused = document.activeElement as HTMLElement | null;
+    const el = document.createElement('textarea');
+    el.value = value;
+    el.readOnly = true;
+    el.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    el.remove();
+    focused?.focus?.({ preventScroll: true });
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export type CopyState = 'idle' | 'copied' | 'failed';
+
+/** What a copy button says in each state. */
+export const COPY_LABEL: Record<CopyState, string> = { idle: 'Copy', copied: 'Copied', failed: 'Could not copy' };
+
+/** `[state, copy]` for a copy button: the state says "copied" or "failed" for a moment. */
+export function useCopy(): [CopyState, (value: string) => void] {
+  const [state, setState] = useState<CopyState>('idle');
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = (value: string) => {
+    void copyText(value).then((ok) => {
+      setState(ok ? 'copied' : 'failed');
+      clearTimeout(timer.current);
+      timer.current = setTimeout(() => setState('idle'), 1800);
+    });
+  };
+  return [state, copy];
+}
+
 /** Text that can be copied with one tap (API keys, URLs). */
 export function CopyField({ value, label }: { value: string; label: string }) {
-  const [copied, setCopied] = useState(false);
+  const [state, copy] = useCopy();
   return (
     <div className="flex min-w-0 items-center gap-2">
       <span className="sr-only">{label}</span>
       <code className="min-w-0 flex-1 truncate rounded-xl bg-accent-soft px-3 py-2 font-mono text-[13px] text-ink select-all">
         {value}
       </code>
-      <Button
-        size="sm"
-        onClick={() =>
-          void navigator.clipboard
-            ?.writeText(value)
-            .then(() => {
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1500);
-            })
-            .catch(() => setCopied(false))
-        }
-      >
-        {copied ? 'Copied' : 'Copy'}
+      <Button size="sm" onClick={() => copy(value)}>
+        {COPY_LABEL[state]}
       </Button>
     </div>
   );

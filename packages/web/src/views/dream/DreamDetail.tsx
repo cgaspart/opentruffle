@@ -45,6 +45,8 @@ export function DreamDetailSheet({ selected, overview, items, onClose }: DreamDe
       open={selected !== null}
       onClose={onClose}
       title={title}
+      // Nothing in a night's sheet closes it, so it keeps the dialog's Close button at every width.
+      closeButton="always"
       className="max-h-[88dvh] overflow-y-auto overscroll-contain sm:max-w-xl"
     >
       {selected === BASE_SELECTION ? (
@@ -222,9 +224,11 @@ function Facts({ dream, adapter }: { dream: Dream; adapter: Adapter | null }) {
     facts.push({ label: 'Took', value: formatWallTime((dream.ended_at - dream.started_at) / 1000) });
   }
   return (
-    <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+    // Two to a row on a phone, one row on wider screens; the tiles share each row's whole width, so
+    // three facts leave no empty cell.
+    <dl className="flex flex-wrap gap-2">
       {facts.map((f) => (
-        <div key={f.label} className="rounded-[16px] bg-glass px-3 py-2">
+        <div key={f.label} className="min-w-[calc(50%-4px)] flex-1 rounded-[16px] bg-glass px-3 py-2 sm:min-w-0">
           <dt className="text-[11.5px] text-ink-3">{f.label}</dt>
           <dd className="text-[15px] font-medium text-ink tabular-nums">{f.value}</dd>
         </div>

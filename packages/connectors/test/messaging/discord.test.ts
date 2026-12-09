@@ -81,7 +81,7 @@ describe('discord app definition', () => {
       (id) => (id === '9' ? 'general' : undefined),
     );
     expect(text).toBe('hi @Ana and @benb in #general @role :wave: 2026-12-08T16:00:00.000Z <@3>');
-    // HI-6: out-of-range Discord timestamp markup never throws RangeError.
+    // Out-of-range Discord timestamp markup never throws RangeError.
     expect(renderDiscordText('poison <t:99999999999999999> ok', { mentions: [] }, () => undefined)).toBe(
       'poison <t:99999999999999999> ok',
     );

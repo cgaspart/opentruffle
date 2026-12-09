@@ -71,8 +71,8 @@ export interface Place {
 }
 
 export const PLACES = {
-  donna: { name: 'The Donna', address: '27 Wythe Lane, Williamsburg', kind: 'restaurant' },
-  devocion: { name: 'Devoción', address: '69 Grand Row, Williamsburg', kind: 'cafe' },
+  pergola: { name: 'The Pergola', address: '27 Wythe Lane, Williamsburg', kind: 'restaurant' },
+  tucan: { name: 'Tucán', address: '69 Grand Row, Williamsburg', kind: 'cafe' },
   prospect: { name: 'Prospect Park', address: 'Grand Army Plaza entrance', kind: 'park' },
   studio: { name: 'Fieldnote studio', address: '400 Kent Yard, 5th floor', kind: 'office' },
   dentist: { name: 'Kim Dental', address: '212 Bedford Row', kind: 'clinic' },
@@ -123,7 +123,7 @@ export const SCRIPT = {
   coffeeOrder: {
     actionId: 'order',
     label: 'Order it',
-    tool: 'devocion_order',
+    tool: 'tucan_order',
     item: 'oat flat white',
     pickupAt: '8:30',
     priceUsd: 6.5,
@@ -131,15 +131,15 @@ export const SCRIPT = {
   },
   cardAsk: 'When do they open tomorrow?',
   cardAnswer:
-    'Devoción opens at 7:00 am tomorrow. Your oat flat white is usually ready about five minutes after you order.',
-  /** Convo: the restaurant recall (built-in donna-recall scenarios). */
+    'Tucán opens at 7:00 am tomorrow. Your oat flat white is usually ready about five minutes after you order.',
+  /** Convo: the restaurant recall (built-in pergola-recall scenarios). */
   recallAsk: 'What was the restaurant Sam recommended?',
-  recallAnswerIncludes: 'The Donna',
+  recallAnswerIncludes: 'The Pergola',
   /** Map: the ask bar query and what the answer cites. */
   mapAsk: 'Which restaurant did Sam recommend?',
-  mapHighlightTitle: 'You have to try The Donna',
+  mapHighlightTitle: 'You have to try The Pergola',
   mapAnswer:
-    'Sam recommended **The Donna**, the Italian place in Williamsburg, in the email “You have to try The Donna”. Order the cacio e pepe.',
+    'Sam recommended **The Pergola**, the Italian place in Williamsburg, in the email “You have to try The Pergola”. Order the cacio e pepe.',
   /**
    * Approval flow: an always-approve tool (app_uninstall) behind the permission gate, on the
    * "Old Weather" app the seeder installs (devworldApps).
@@ -150,8 +150,8 @@ export const SCRIPT = {
   /** The answer after the approval was decided (the same script for approve and reject). */
   approvalFollowUp: 'Okay, I handled the old weather app the way you decided.',
   /** Settings → Memory: a memory the journey edits. */
-  memoryToEdit: 'Maya takes her coffee as an oat flat white from Devoción.',
-  memoryEdited: 'Maya takes her coffee as an oat cortado from Devoción.',
+  memoryToEdit: 'Maya takes her coffee as an oat flat white from Tucán.',
+  memoryEdited: 'Maya takes her coffee as an oat cortado from Tucán.',
   /** A Watchlist table card. */
   watchlistCard: { dedupeKey: 'watchlist', title: 'Watchlist', symbols: ['AMD', 'NVDA', 'FGMA', 'VTI'] },
   /** A moodboard of the kitchen tile samples (images the box stores as attachments). */

@@ -13,9 +13,9 @@ scenarios:
           args:
             kind: text
             title: Your usual coffee order
-            body: Oat flat white from Devoción, ready to reorder.
+            body: Oat flat white from Tucán, ready to reorder.
             data:
-              markdown: "**Oat flat white**, Devoción. Ready to reorder for pickup at 8:30."
+              markdown: "**Oat flat white**, Tucán. Ready to reorder for pickup at 8:30."
             priority: 60
             dedupe_key: coffee-order
   - name: bulletin-card-done

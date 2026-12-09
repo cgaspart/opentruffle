@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { StoredSecrets } from '../src/connections.js';
 import { type AppsModule, createProcessRunner, planUnits } from '../src/index.js';
 import { parseManifest } from '../src/manifest.js';
+import { startDeviceAuthorization } from '../src/oauth.js';
 import { apps, type Harness, harness, json } from './helpers.js';
 
 describe('planUnits', () => {
@@ -175,6 +176,46 @@ describe('device code, files and browser login steps', () => {
   });
 });
 
+describe('device authorization responses', () => {
+  const start = (body: Record<string, unknown>) =>
+    startDeviceAuthorization(
+      { url: 'https://tv.test/device', clientId: 'c', scopes: [] },
+      {
+        fetch: (async () =>
+          json({
+            device_code: 'd',
+            user_code: 'U',
+            verification_uri: 'https://tv.test/activate',
+            ...body,
+          })) as typeof fetch,
+        now: () => 1000,
+        dev: false,
+      },
+    );
+
+  it('uses the RFC 8628 defaults and the values a server sends', async () => {
+    expect(await start({})).toMatchObject({ interval_ms: 5000, expires_at: 1000 + 900_000 });
+    expect(await start({ interval: 10, expires_in: 600 })).toMatchObject({ interval_ms: 10_000, expires_at: 601_000 });
+  });
+
+  it('keeps the poll interval and the expiry finite and bounded whatever the server sends', async () => {
+    // NaN or a delay past 2^31 ms makes a timer fire at once: a tight poll loop that never expires.
+    for (const bad of [
+      { interval: 'soon', expires_in: 'never' },
+      { interval: 0, expires_in: 0 },
+      { interval: 1e12, expires_in: 1e300 },
+      { interval: -3, expires_in: -5 },
+      { interval: {}, expires_in: [] },
+    ]) {
+      const d = await start(bad);
+      expect(d.interval_ms, JSON.stringify(bad)).toBeGreaterThanOrEqual(1000);
+      expect(d.interval_ms, JSON.stringify(bad)).toBeLessThanOrEqual(600_000);
+      expect(d.expires_at, JSON.stringify(bad)).toBeGreaterThan(1000);
+      expect(d.expires_at, JSON.stringify(bad)).toBeLessThanOrEqual(1000 + 86_400_000);
+    }
+  });
+});
+
 describe('bash install steps and local apps', () => {
   let h: Harness;
   let m: AppsModule;
@@ -227,6 +268,20 @@ describe('bash install steps and local apps', () => {
     expect(done).toMatchObject({ status: 'error', error: 'setup step failed (exit 7)' });
     expect(m.apps()).toEqual([]);
     expect(existsSync(join(h.dataDir, 'apps', 'dev.example.setup', 'manifest.yaml'))).toBe(false);
+  });
+
+  it('bounds a setup command whose manifest sets timeout_s to 0', async () => {
+    // 0 used to reach the runner as "no timeout": the command ran for as long as it liked.
+    manifest("  - { type: bash, run: 'sleep 4', timeout_s: 0 }");
+    const s = await m.install({ source: dir });
+    const done = (await m.installer.settled(s.id))!;
+    expect(done).toMatchObject({ status: 'error', error: 'setup step timed out after 1 s' });
+  });
+
+  it('does not kill a setup command at once when timeout_s is past what a timer can hold', async () => {
+    manifest("  - { type: bash, run: 'sleep 0.4', timeout_s: 99999999999 }");
+    const s = await m.install({ source: dir });
+    expect((await m.installer.settled(s.id))!).toMatchObject({ status: 'done', error: null });
   });
 
   it('refuses a second connection to a single-connection app and a missing directory', async () => {

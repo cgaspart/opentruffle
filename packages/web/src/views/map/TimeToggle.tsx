@@ -13,7 +13,7 @@ const OPTIONS: { value: MapView; label: string; hint: string }[] = [
 export function TimeToggle({ value, onChange }: { value: MapView; onChange: (v: MapView) => void }) {
   const name = useId();
   return (
-    <fieldset className="glass relative m-0 flex h-10 items-center rounded-full border-0 p-1" data-testid="time-toggle">
+    <fieldset className="glass relative m-0 flex h-10 items-center rounded-full p-1" data-testid="time-toggle">
       <legend className="sr-only">Time range</legend>
       {OPTIONS.map((o) => (
         <label key={o.value} title={o.hint} className="relative">

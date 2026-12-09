@@ -11,13 +11,74 @@ async function cardJson(page: Page, id: string): Promise<Record<string, unknown>
 }
 
 test.describe('home feed', () => {
-  test('empty Home shows only the Ask bar', async ({ page, home }) => {
+  test('empty Home says what will turn up and where to connect an app, until a card arrives @mobile', async ({
+    page,
+    home,
+    mock,
+  }) => {
     await home({ cards: 'empty' });
     await expect(page.getByTestId('home')).toHaveAttribute('data-state', 'empty');
     await expect(page.getByTestId('home-card')).toHaveCount(0);
     await expect(page.getByTestId('card-canvas')).toHaveCount(0);
-    await expect(page.getByRole('heading', { level: 1 })).toHaveClass(/sr-only/);
+    // The greeting is the page's heading, as on a full Home; the note sits where cards will.
+    await expect(page.getByRole('heading', { level: 1 })).toContainText(/Good (morning|afternoon|evening)|Hello/);
+    const note = page.getByTestId('home-empty');
+    await expect(note.getByRole('heading', { name: 'Nothing needs you right now' })).toBeVisible();
+    await expect(note).toContainText('connected apps and schedules');
     await expect(page.locator('#ask-input')).toBeVisible();
+    // Whole on the screen, clear of the Ask bar.
+    const [box, bar] = await Promise.all([note.boundingBox(), page.locator('#ask-input').boundingBox()]);
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+    expect(box!.y + box!.height).toBeLessThan(bar!.y);
+    await expect(note.getByRole('link', { name: 'Connect an app in Settings' })).toHaveAttribute(
+      'href',
+      '/settings/apps',
+    );
+
+    // The first card takes its place.
+    await mock.upsert({
+      id: 'card_first',
+      kind: 'text',
+      app_id: null,
+      connection_id: null,
+      title: 'Ada replied about Saturday',
+      body: null,
+      data: { markdown: 'She can do **8pm**.' },
+      actions: [],
+      live: null,
+      priority: 95,
+      score: 99,
+      dedupe_key: 'ada-saturday',
+      thread_id: null,
+      source_context_ids: [],
+      state: 'active',
+      engaged_at: null,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+      expires_at: null,
+    });
+    await expect(page.getByTestId('home-card')).toHaveCount(1);
+    await expect(note).toHaveCount(0);
+    await expect(page.getByTestId('home')).toHaveAttribute('data-state', 'ready');
+  });
+
+  test('two cards sit side by side, and the glass surface shows its marks', async ({ page, home }) => {
+    await home({ only: ['card_briefing', 'card_invoice'] });
+    await expect(page.getByTestId('card-canvas')).toHaveAttribute('data-columns', '3');
+    // The first two columns, not the first and the last with a hole between them.
+    const filled = await page
+      .getByTestId('canvas-column')
+      .evaluateAll((cols) => cols.map((c) => c.querySelectorAll('[data-testid="home-card"]').length));
+    expect(filled).toEqual([1, 1, 0]);
+    // `.glass` sets `background` and `box-shadow` itself, as a component under the utilities
+    // (theme.css): the hover surface and the amber edge of a card waiting for a decision win.
+    const style = (id: string, prop: 'backgroundColor' | 'boxShadow') =>
+      canvasCard(page, id).evaluate((el, p) => getComputedStyle(el)[p], prop);
+    expect(await style('card_invoice', 'boxShadow')).not.toBe(await style('card_briefing', 'boxShadow'));
+    const resting = await style('card_briefing', 'backgroundColor');
+    await canvasCard(page, 'card_briefing').hover();
+    await expect.poll(() => style('card_briefing', 'backgroundColor')).not.toBe(resting);
   });
 
   test('cards drift while idle, and hold still under reduced motion', async ({ page, home }) => {
@@ -486,8 +547,16 @@ test.describe('talking to a card', () => {
 
   test('dismissing from the focus layer closes it', async ({ page, home }) => {
     await home({ only: ['card_money', 'card_briefing'] });
+    // On the canvas a card's dismiss is its small X.
+    await expect(canvasCard(page, 'card_money').getByTestId('card-dismiss').locator('svg')).toHaveCount(1);
     await canvasCard(page, 'card_money').getByTestId('card-open').click();
-    await focusLayer(page).getByTestId('card-dismiss').click();
+    // In the focus view the X closes the view, so dismissing the card (which cannot be undone) is
+    // spelled out: two X glyphs side by side used to mean two different things.
+    await expect(focusLayer(page).getByTestId('card-focus-close').locator('svg')).toHaveCount(1);
+    const dismiss = focusLayer(page).getByTestId('card-dismiss');
+    await expect(dismiss).toHaveText('Dismiss');
+    await expect(dismiss.locator('svg')).toHaveCount(0);
+    await dismiss.click();
     await expect(focusLayer(page)).toHaveCount(0);
     await expect(canvasCard(page, 'card_money')).toHaveCount(0);
   });

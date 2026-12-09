@@ -50,7 +50,14 @@ export function StepFrame({
     <section className="flex flex-col gap-6" data-testid={`onboarding-${step}`} aria-labelledby={`ob-${step}-title`}>
       <div className="flex items-center justify-between gap-3">
         {onBack ? (
-          <Button variant="ghost" size="sm" icon={<ArrowLeft size={14} />} onClick={onBack}>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon={<ArrowLeft size={14} />}
+            onClick={onBack}
+            // A 44px hit area on touch screens, without moving the row.
+            className="relative [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:-inset-y-1.5 [@media(pointer:coarse)]:after:content-['']"
+          >
             Back
           </Button>
         ) : (

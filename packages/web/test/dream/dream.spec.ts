@@ -250,6 +250,15 @@ test.describe('Dream', () => {
     const box = await sheet.boundingBox();
     const viewport = page.viewportSize();
     expect(box && viewport && box.y + box.height).toBeGreaterThan((viewport?.height ?? 0) * 0.8);
+    // The sheet covers nearly the whole screen, so it carries its own close button, which stays in
+    // reach after scrolling to the end.
+    const close = sheet.getByRole('button', { name: 'Close' });
+    await expect(close).toBeVisible();
+    await sheet.evaluate((el) => el.scrollTo(0, el.scrollHeight));
+    await expect(close).toBeInViewport();
+    await close.click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page).not.toHaveURL(/dream=/);
   });
 });
 

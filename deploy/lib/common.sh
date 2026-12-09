@@ -522,6 +522,53 @@ ot_valid_release_version() {
   [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
 }
 
+# True when release version A is strictly newer than B, by semver precedence:
+# a pre-release is older than its release (1.2.3-rc.1 < 1.2.3, which sort -V
+# and ot_version_ge get backwards), numeric pre-release identifiers compare as
+# numbers and sort before alphanumeric ones. False for anything that is not a
+# release version, so a caller never treats garbage as an upgrade.
+ot_version_newer() {
+  local a=$1 b=$2 i p q
+  local LC_ALL=C
+  ot_valid_release_version "$a" || return 1
+  ot_valid_release_version "$b" || return 1
+  local ap='' bp=''
+  [[ "$a" != *-* ]] || ap=${a#*-}
+  [[ "$b" != *-* ]] || bp=${b#*-}
+  local -a x y
+  IFS=. read -r -a x <<<"${a%%-*}"
+  IFS=. read -r -a y <<<"${b%%-*}"
+  for i in 0 1 2; do
+    # 10#: a leading zero is not octal.
+    if ((10#${x[i]} != 10#${y[i]})); then
+      ((10#${x[i]} > 10#${y[i]}))
+      return
+    fi
+  done
+  [[ -n "$ap" || -n "$bp" ]] || return 1
+  [[ -n "$ap" ]] || return 0
+  [[ -n "$bp" ]] || return 1
+  IFS=. read -r -a x <<<"$ap"
+  IFS=. read -r -a y <<<"$bp"
+  for ((i = 0; i < ${#x[@]} || i < ${#y[@]}; i++)); do
+    # The longer of two otherwise equal identifier lists is the newer one.
+    ((i < ${#x[@]})) || return 1
+    ((i < ${#y[@]})) || return 0
+    p=${x[i]} q=${y[i]}
+    [[ "$p" != "$q" ]] || continue
+    if [[ "$p" =~ ^[0-9]+$ && "$q" =~ ^[0-9]+$ ]]; then
+      ((10#$p != 10#$q)) || continue
+      ((10#$p > 10#$q))
+      return
+    fi
+    [[ ! "$p" =~ ^[0-9]+$ ]] || return 1
+    [[ ! "$q" =~ ^[0-9]+$ ]] || return 0
+    [[ "$p" > "$q" ]]
+    return
+  done
+  return 1
+}
+
 # ---------------------------------------------------------------------------
 # Prompts
 # ---------------------------------------------------------------------------

@@ -193,6 +193,19 @@ describe('abort', () => {
   });
 });
 
+describe('token estimate', () => {
+  it('counts CJK and other non-Latin text at their real rate, not as four characters per token', () => {
+    expect(estimateTokens('lorem ipsum dolor sit amet')).toBe(7);
+    // One token per ideograph, kana or Hangul syllable: 131K of them fill a slot, not 524K.
+    expect(estimateTokens('今天的会议改到下午三点'.repeat(100))).toBe(1100);
+    expect(estimateTokens('こんにちは、世界'.repeat(10))).toBe(80);
+    expect(estimateTokens('안녕하세요'.repeat(10))).toBe(50);
+    // Other scripts: about two characters per token.
+    expect(estimateTokens('Привет'.repeat(10))).toBe(30);
+    expect(estimateTokens('')).toBe(0);
+  });
+});
+
 describe('compaction rescue', () => {
   const long = (i: number) => `Message number ${i}: ${'lorem ipsum dolor sit amet '.repeat(12)}`;
 
@@ -232,6 +245,30 @@ describe('compaction rescue', () => {
     expect(h.jobs.list({ type: 'agent.compact' })).toHaveLength(1);
   });
 
+  it('scales the compaction budgets with a smaller engine context', async () => {
+    h = await harness();
+    expect(h.agent.compactor.triggerTokens).toBe(96_000);
+    await h.close();
+    // The context the installer falls back to on machines short of KV memory: 98,304 per slot.
+    h = await harness({ config: { engines: { ctx_total: 393_216, parallel: 4 } } });
+    expect(h.agent.compactor.triggerTokens).toBeLessThan(393_216 / 4 - 8192);
+  });
+
+  it('compacts a thread that outgrew a small slot instead of failing every run on it', async () => {
+    // 12K per slot → the request limit is 8,192 tokens, far below the default 96K trigger.
+    h = await harness({ config: { engines: { ctx_total: 48_000, parallel: 4 } } });
+    for (let i = 0; i < 40; i++) {
+      h.agent.appendNode(MAIN, { role: 'user', kind: 'message', content: long(i) });
+      h.agent.appendNode(MAIN, { role: 'assistant', kind: 'message', content: `Echo: ${long(i)}` });
+    }
+    expect(h.agent.assembler.activeTokens(h.agent.threads.require(MAIN))).toBeGreaterThan(8192);
+    const { runId } = await h.agent.send(MAIN, { text: 'and now?' });
+    const out = await h.agent.waitRun(runId, { timeoutMs: 10_000 });
+    expect(out.run.error).toBeNull();
+    expect(out.run.status).toBe('ok');
+    expect(h.agent.assembler.activeTokens(h.agent.threads.require(MAIN))).toBeLessThan(8192);
+  });
+
   it('the compaction job keeps compacting until the thread is below the trigger', async () => {
     h = await harness({
       recover: false,
@@ -249,6 +286,114 @@ describe('compaction rescue', () => {
     // Main is warmed once, under one fixed save name
     expect(h.agent.threads.state(MAIN).slot_restore).toBe('main-compacted');
     expect(h.mock.requests.filter((r) => r.body.max_tokens === 1)).toHaveLength(1);
+  });
+});
+
+describe('shutdown', () => {
+  const stuck = (onStart: () => void): Tool => ({
+    name: 'test_stuck',
+    description: 'Never returns',
+    inputSchema: schema(),
+    annotations: { readOnlyHint: true },
+    execute: () => {
+      onStart();
+      return new Promise(() => {});
+    },
+  });
+  const stuckScenario = {
+    name: 'stuck',
+    match: { last_user_regex: 'stuck' },
+    steps: [{ tool_call: { name: 'test_stuck', args: {} } }],
+  };
+
+  it('ends a run cut off by a clean stop like a crash would: fence-lost, with one retry queued', async () => {
+    let started = false;
+    h = await harness({ scenarios: [stuckScenario] });
+    h.agent.registerProvider(provider('test', [stuck(() => (started = true))]));
+    const { runId } = await h.agent.send(MAIN, { text: 'get stuck' });
+    await until(() => started, 3000, 'tool start');
+    await h.agent.stop();
+    const run = h.agent.runs.get(runId)!;
+    expect(run.status).toBe('fence_lost');
+    expect(run.error).toMatch(/shut down/);
+    const queued = h.agent.runs.byThread(MAIN, ['queued']);
+    expect(queued).toHaveLength(1);
+    expect(h.agent.runs.retryOf(queued[0]!.id)).toBe(runId);
+  });
+
+  it('leaves a run that was still waiting for its slot queued for the next start', async () => {
+    let started = false;
+    h = await harness({ scenarios: [stuckScenario] });
+    h.agent.registerProvider(provider('test', [stuck(() => (started = true))]));
+    const a = h.agent.createThread({ kind: 'side', title: 'A' });
+    const b = h.agent.createThread({ kind: 'side', title: 'B' });
+    await h.agent.send(a.id, { text: 'get stuck' });
+    await until(() => started, 3000, 'tool start');
+    // Side chats share one slot: B waits behind A.
+    const waiting = await h.agent.send(b.id, { text: 'hello' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(h.agent.runs.get(waiting.runId)!.status).toBe('queued');
+    await h.agent.stop();
+    expect(h.agent.runs.get(waiting.runId)!.status).toBe('queued');
+  });
+});
+
+describe('calls in flight when the process stops', () => {
+  it('marks a call started once its tool runs', async () => {
+    let started = false;
+    h = await harness({
+      scenarios: [
+        {
+          name: 'stuck',
+          match: { last_user_regex: 'stuck' },
+          steps: [{ tool_call: { name: 'test_stuck', args: {} } }],
+        },
+      ],
+    });
+    h.agent.registerProvider(
+      provider('test', [
+        {
+          name: 'test_stuck',
+          description: 'Never returns',
+          inputSchema: schema(),
+          annotations: { readOnlyHint: true },
+          execute: () => {
+            started = true;
+            return new Promise(() => {});
+          },
+        },
+      ]),
+    );
+    const { runId } = await h.agent.send(MAIN, { text: 'get stuck' });
+    await until(() => started, 3000, 'tool start');
+    const call = h.agent.nodes.query("SELECT * FROM nodes WHERE run_id = ? AND kind = 'tool_call'", runId)[0]!;
+    expect(call.data?.started).toBe(true);
+  });
+
+  it('tells the retry that a started call may have taken effect, and that an unstarted one did not run', async () => {
+    h = await harness({ recover: false });
+    // A retry of an earlier run, so recover() queues no further run and the store can be read as is.
+    const orig = h.agent.runs.create({ id: 'orig-run', threadId: MAIN, trigger: 'user' });
+    h.agent.runs.update(orig.id, { status: 'fence_lost' });
+    const run = h.agent.runs.create({ id: 'crashed-run', threadId: MAIN, trigger: 'user' });
+    h.agent.runs.linkRetry(run.id, orig.id);
+    h.agent.runs.update(run.id, { status: 'running' });
+    const call = (id: string, name: string, data: Record<string, unknown>) =>
+      h!.agent.nodes.insert(MAIN, {
+        role: 'assistant',
+        kind: 'tool_call',
+        content: '{}',
+        data: { tool_call_id: id, name, step: 0, ...data },
+        run_id: run.id,
+      });
+    call('c-sent', 'send_email', { started: true });
+    call('c-next', 'archive_email', {});
+    h.agent.manager.recover();
+    const results = h.agent.nodes.query("SELECT * FROM nodes WHERE run_id = ? AND kind = 'tool_result'", run.id);
+    const of = (id: string) => results.find((r) => r.data?.tool_call_id === id)!.content;
+    expect(of('c-sent')).toMatch(/had started and may have taken effect/);
+    expect(of('c-sent')).not.toMatch(/Not executed/);
+    expect(of('c-next')).toBe('Not executed: the assistant restarted.');
   });
 });
 

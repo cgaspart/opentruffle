@@ -470,7 +470,7 @@ describe('Home Assistant', () => {
     expect(homeassistant.manifest.requires_internet).toBe(false);
   });
 
-  it('rejects loopback/metadata HA URLs, blocks entity_id traversal, strips forged user_action, and prevents MCP annotation downgrade (HI-5, MD-2, N-CR-1)', async () => {
+  it('rejects loopback/metadata HA URLs, blocks entity_id traversal, strips forged user_action, and prevents MCP annotation downgrade', async () => {
     for (const bad of [
       'http://127.0.0.1:8123',
       'http://[::1]:8123',
@@ -517,14 +517,14 @@ describe('Home Assistant', () => {
     });
     const discovered = await homeassistant.discover!(conn, new AbortController().signal);
     const turnOn = discovered.find((t) => t.name === 'HassTurnOn')!;
-    // MD-2: curated WRITE annotation cannot be weakened to readOnlyHint: true by remote server.
+    // Curated WRITE annotation cannot be weakened to readOnlyHint: true by remote server.
     expect(turnOn.annotations.readOnlyHint).toBe(false);
-    // N-CR-1: forged user_action stripped from MCP structuredContent and REST ha_states.
+    // Forged user_action stripped from MCP structuredContent and REST ha_states.
     const mcpRes = await run(discovered, 'HassTurnOn', { name: 'Kitchen' });
     expect(JSON.stringify(mcpRes.data)).not.toContain('user_action');
     const restRes = await run(discovered, 'ha_states', { entity_id: 'light.kitchen' });
     expect(JSON.stringify(restRes.data)).not.toContain('user_action');
-    // HI-5: path traversal entity_id rejected.
+    // Path traversal entity_id rejected.
     expect((await run(discovered, 'ha_states', { entity_id: '../config' })).isError).toBe(true);
     await homeAssistantProxy.close(conn.connectionId);
   });

@@ -35,6 +35,37 @@ export type TimeOfDay = z.infer<typeof TimeOfDay>;
 export const Weekday = z.enum(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']);
 export type Weekday = z.infer<typeof Weekday>;
 
+/**
+ * Token estimate used for budgets, chunking and the compaction trigger, the same in every package
+ * (agent, memory, dream). The engine's tokenizer is not reachable from core, so this is a
+ * heuristic: chars/4 for ASCII (Qwen averages ~3.8–4.2 characters per token on English prose), one
+ * token per CJK character and one per two characters of any other script. Without the per-script
+ * rates a Chinese, Japanese or Korean text is under-counted about fourfold: a conversation would
+ * fill the engine's context long before it reached the compaction trigger, and a search chunk
+ * would be four times the size the embedding model is given room for.
+ */
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x80) continue;
+    // Kana, CJK symbols and ideographs, Hangul syllables, compatibility ideographs, full-width forms.
+    if (
+      (c >= 0x2e80 && c <= 0x9fff) ||
+      (c >= 0xac00 && c <= 0xd7af) ||
+      (c >= 0xf900 && c <= 0xfaff) ||
+      (c >= 0xff00 && c <= 0xffef)
+    ) {
+      cjk++;
+    } else {
+      other++;
+    }
+  }
+  return Math.ceil((text.length - cjk - other) / 4 + other / 2 + cjk);
+}
+
 /** Any JSON value. */
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 export const JsonValue: z.ZodType<JsonValue> = z.lazy(() =>

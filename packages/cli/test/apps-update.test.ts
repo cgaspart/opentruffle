@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { EXIT } from '../src/exit.js';
 import { type FakeCore, type Handler, ot, startFakeCore, type TestEnv, testEnv } from './helpers.js';
 
-// `ot apps deploy --update` / `--replace` (§1.6 D9, `truffile deploy --update/--replace`).
+// `ot apps deploy --update` / `--replace` (§1.6 D9).
 
 const TEMPLATE = resolve(fileURLToPath(new URL('.', import.meta.url)), '../../../templates/app-python');
 const APP_ID = 'dev.opentruffle.example.hello';

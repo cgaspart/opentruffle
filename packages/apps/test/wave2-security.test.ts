@@ -79,7 +79,7 @@ function unixRequest(
   });
 }
 
-describe('CR-6 & HI-22: PodmanRunner zero-exec readFile and OCI ref validation', () => {
+describe('PodmanRunner zero-exec readFile and OCI ref validation', () => {
   it('reads files via create + cp + rm without ever running podman run, and cleans up on error', async () => {
     const seen: string[][] = [];
     const exec: Exec = async (_cmd, args) => {
@@ -185,7 +185,7 @@ describe('CR-6 & HI-22: PodmanRunner zero-exec readFile and OCI ref validation',
   });
 });
 
-describe('CR-7, HI-19, HI-20 & M30: Podman isolation, Unix context socket, internalUrl, --user, and monitor catch', () => {
+describe('Podman isolation, Unix context socket, internalUrl, --user, and monitor catch', () => {
   it('serves ONLY POST /api/apps/context over the Unix socket with auth & 2 MiB limit, and unlinks on close', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ot-sock-'));
     const sockPath = join(dir, 'context.sock');
@@ -246,7 +246,7 @@ describe('CR-7, HI-19, HI-20 & M30: Podman isolation, Unix context socket, inter
       exec: async (_cmd, args) => {
         calls.push([...args]);
         if (args[0] === 'port') return { code: 0, stdout: '127.0.0.1:42000\n', stderr: '' };
-        // M30: throw during monitor poll to verify no unhandled rejection escapes.
+        // Throw during monitor poll to verify no unhandled rejection escapes.
         if (args[0] === 'inspect') throw new Error('transient podman inspect failure');
         return { code: 0, stdout: '', stderr: '' };
       },
@@ -298,7 +298,7 @@ describe('CR-7, HI-19, HI-20 & M30: Podman isolation, Unix context socket, inter
     }
   });
 
-  it('passes internalUrl (not 127.0.0.1) as OT_MCP_URL to Podman background cycles (HI-19)', async () => {
+  it('passes internalUrl (not 127.0.0.1) as OT_MCP_URL to Podman background cycles', async () => {
     const h = harness();
     const mcp = await startMockMcp([{ name: 'ping', call: () => 'pong' }]);
     const port = new URL(mcp.url).port;
@@ -347,7 +347,7 @@ describe('CR-7, HI-19, HI-20 & M30: Podman isolation, Unix context socket, inter
   });
 });
 
-describe('CR-8: OAuth, device-code, and browser_login URL/SSRF/redirect/profile hardening', () => {
+describe('OAuth, device-code, and browser_login URL/SSRF/redirect/profile hardening', () => {
   it('blocks XSS schemes, credentials, and private/metadata hosts outside dev mode', () => {
     for (const bad of [
       'javascript://example.com/%0aalert(1)//',
@@ -477,7 +477,7 @@ describe('CR-8: OAuth, device-code, and browser_login URL/SSRF/redirect/profile 
   });
 });
 
-describe('CR-9: files step incremental symlink walk, file count cap, and pre-decode base64 cap', () => {
+describe('files step incremental symlink walk, file count cap, and pre-decode base64 cap', () => {
   it('never creates nested directories through a symlink and enforces upload count and base64 limits', async () => {
     const filesApp: BuiltinApp = {
       manifest: {
@@ -522,7 +522,7 @@ describe('CR-9: files step incremental symlink walk, file count cap, and pre-dec
   });
 });
 
-describe('HI-18: lineSplitter 1 MiB cap and stream backpressure', () => {
+describe('lineSplitter 1 MiB cap and stream backpressure', () => {
   it('caps single-line length, discards overflow until newline, and parses subsequent lines', () => {
     const lines: string[] = [];
     const split = lineSplitter((l) => lines.push(l), { maxLineLength: 32 });
@@ -566,7 +566,7 @@ describe('HI-18: lineSplitter 1 MiB cap and stream backpressure', () => {
   });
 });
 
-describe('HI-21 & M28: reconnect preserves client_secret & oauthPlan preserves issuer pathname', () => {
+describe('reconnect preserves client_secret & oauthPlan preserves issuer pathname', () => {
   it('preserves confidential client_secret on reconnect and keeps issuer path in discovery', async () => {
     const seenUrls: string[] = [];
     const seenAuthHeaders: (string | null)[] = [];
@@ -639,7 +639,7 @@ describe('HI-21 & M28: reconnect preserves client_secret & oauthPlan preserves i
   });
 });
 
-describe('HI-23: air-gap enforcement across installer, tools, steps, catalog, and offline build', () => {
+describe('air-gap enforcement across installer, tools, steps, catalog, and offline build', () => {
   it('blocks git, oci, remote_mcp, catalog.manifest, oauth, device_code, and app_install; passes offline flags to local build', async () => {
     const buildArgs: string[][] = [];
     const runner = createPodmanRunner({
@@ -737,7 +737,7 @@ describe('HI-23: air-gap enforcement across installer, tools, steps, catalog, an
   });
 });
 
-describe('HI-24: updater never pulls delisted catalog ids, local/git paths, or localhost/ot-app-* builds', () => {
+describe('updater never pulls delisted catalog ids, local/git paths, or localhost/ot-app-* builds', () => {
   it('skips non-OCI sources and avoids multi-arch catalog update loops', async () => {
     const pulls: string[] = [];
     const runner = createPodmanRunner({
@@ -781,7 +781,7 @@ describe('HI-24: updater never pulls delisted catalog ids, local/git paths, or l
   });
 });
 
-describe('HI-26 & M29: FileVault rekey atomicity, prototype safety, and seal/unseal race', () => {
+describe('FileVault rekey atomicity, prototype safety, and seal/unseal race', () => {
   it('handles Object.prototype ref names safely and preserves key if rekey persist fails', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ot-vault-sec-'));
     try {
@@ -838,8 +838,8 @@ describe('HI-26 & M29: FileVault rekey atomicity, prototype safety, and seal/uns
   });
 });
 
-describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
-  it('M20: pre-validates skill size before removeSkills and rejects image symlink skills', async () => {
+describe('skills, tokens, HTTP limits, installer and tool discovery regressions', () => {
+  it('pre-validates skill size before removeSkills and rejects image symlink skills', async () => {
     const h = harness();
     const dir = mkdtempSync(join(tmpdir(), 'ot-m20-'));
     const outside = mkdtempSync(join(tmpdir(), 'ot-m20-out-'));
@@ -897,7 +897,7 @@ describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
     }
   });
 
-  it('M21: freshTokens single-flights before loadSecrets and never resurrects deleted vault records', async () => {
+  it('freshTokens single-flights before loadSecrets and never resurrects deleted vault records', async () => {
     const h = harness();
     let refreshCalls = 0;
     let releaseRefresh!: () => void;
@@ -958,7 +958,7 @@ describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
     }
   });
 
-  it('M22 & L27: caps HTTP body size (413), rejects catalog generated_at rollback, and sets OAuth callback security headers', async () => {
+  it('caps HTTP body size (413), rejects catalog generated_at rollback, and sets OAuth callback security headers', async () => {
     const h = harness({ dev: false });
     const k = minisignKeys();
     const url = 'https://catalog.test/index.json';
@@ -980,12 +980,12 @@ describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
       curBody = makeIdx('2026-12-01T00:00:00Z');
       m.catalog.invalidate();
       await m.catalog.list();
-      // L27: /oauth/callback sets Cache-Control: no-store and Referrer-Policy: no-referrer.
+      // /oauth/callback sets Cache-Control: no-store and Referrer-Policy: no-referrer.
       const app = http({ ...h, apps: m });
       const cb = await app.request('/oauth/callback?state=missing&code=abc');
       expect(cb.headers.get('cache-control')).toBe('no-store');
       expect(cb.headers.get('referrer-policy')).toBe('no-referrer');
-      // M22: POST /apps/context rejects bodies > 2 MiB with 413.
+      // POST /apps/context rejects bodies > 2 MiB with 413.
       const big = await app.request('/apps/context', {
         method: 'POST',
         headers: { authorization: 'Bearer ot_app_x', 'content-type': 'application/json' },
@@ -998,7 +998,7 @@ describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
     }
   });
 
-  it('M24: installer.answer() rejects concurrent double-submit and cancel() cleans up staging', async () => {
+  it('installer.answer() rejects concurrent double-submit and cancel() cleans up staging', async () => {
     const appDef: BuiltinApp = {
       manifest: {
         manifest_version: 1,
@@ -1055,7 +1055,7 @@ describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
     }
   });
 
-  it('M25 & M26: auth failure records error status, built-in tool calls authOk/errorResult, and discoverTools deduplicates & validates icons', async () => {
+  it('auth failure records error status, built-in tool calls authOk/errorResult, and discoverTools deduplicates & validates icons', async () => {
     let shouldThrow = false;
     const appDef: BuiltinApp = {
       manifest: {
@@ -1108,7 +1108,7 @@ describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
       h.cleanup();
     }
 
-    // M26: safeIconSrc & discoverTools deduplication/validation.
+    // SafeIconSrc & discoverTools deduplication/validation.
     expect(safeIconSrc('javascript:alert(1)')).toBeNull();
     expect(safeIconSrc('data:image/svg+xml;base64,PHN2Zz4=')).toBeNull();
     expect(safeIconSrc('http://insecure.example/a.png')).toBeNull();
@@ -1138,7 +1138,7 @@ describe('M20, M21, M22, M24, M25, M26, L25, L27 regressions', () => {
     }
   });
 
-  it('L25: age.ts wraps low-order X25519 keys in AgeError', () => {
+  it('age.ts wraps low-order X25519 keys in AgeError', () => {
     expect(() => ageEncrypt(Buffer.from('hi'), [Buffer.alloc(32, 0)])).toThrow(AgeError);
     const sk = randomBytes(32);
     const ct = ageEncrypt(Buffer.from('ok'), [x25519Public(sk)]);

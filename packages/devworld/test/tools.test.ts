@@ -30,11 +30,11 @@ describe('devworldTools', () => {
     const second = await order!.execute({ item: 'cortado', price_usd: 5 }, ctx);
     expect(first.isError).toBeUndefined();
     expect(first.content).toBe(
-      `${SCRIPT.coffeeOrder.resultPrefix} oat flat white from Devoción, pickup at 8:30, $6.50 (order DV-1041).`,
+      `${SCRIPT.coffeeOrder.resultPrefix} oat flat white from Tucán, pickup at 8:30, $6.50 (order DV-1041).`,
     );
     expect(second.data).toEqual({
       order_id: 'DV-1042',
-      shop: 'Devoción',
+      shop: 'Tucán',
       item: 'cortado',
       pickup_at: 'as soon as it is ready',
       price_usd: 5,

@@ -3,6 +3,15 @@ import { CliError, EXIT, errorMessage } from '../exit.js';
 import { browse, type MdnsQuerier, udpQuerier } from '../mdns.js';
 import { table } from '../output.js';
 
+/**
+ * Any device on the network can answer the query, so names and hosts are untrusted text: control
+ * characters (escape sequences, newlines) are replaced before they reach the terminal. `--json`
+ * needs none of this, since JSON escapes them.
+ */
+const printable = (s: string) => s.replace(/\p{Cc}/gu, '?');
+/** A host worth suggesting on a command line to copy. */
+const PLAIN_HOST = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i;
+
 /** `ot scan`: find boxes on the local network (mDNS `_opentruffle._tcp`, published by Avahi). */
 export const scanCommand: Command = {
   name: 'scan',
@@ -32,14 +41,15 @@ Boxes reached over Tailscale do not show up here; use their https://<name>.ts.ne
     }
     ctx.out(
       table(
-        found.map((s) => [s.name, s.url, s.addresses.join(' ')]),
+        found.map((s) => [printable(s.name), printable(s.url), s.addresses.join(' ')]),
         ['NAME', 'URL', 'ADDRESSES'],
       ),
     );
-    ctx.out('');
-    ctx.out(
-      `connect with: ot connect ${found[0]!.host}${found[0]!.port === 7443 ? '' : `:${found[0]!.port}`} --ca <ca.crt>`,
-    );
+    const first = found.find((s) => PLAIN_HOST.test(s.host));
+    if (first) {
+      ctx.out('');
+      ctx.out(`connect with: ot connect ${first.host}${first.port === 7443 ? '' : `:${first.port}`} --ca <ca.crt>`);
+    }
     return EXIT.ok;
   },
 };

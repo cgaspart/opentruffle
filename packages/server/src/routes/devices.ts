@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import {
   type AuthEnv,
   type AuthServices,
+  CLEAR_SITE_CACHE,
   clearSessionCookie,
   requireRecentIfSession,
   toDevice,
@@ -64,7 +65,10 @@ export function deviceRoutes(d: DeviceRoutesDeps): Hono<AuthEnv> {
     if (!sessions.deleteDevice(id)) throw new HttpError(404, 'not_found', 'no such device');
     audit(d.db, { now: d.now }, 'user', 'device.removed', id);
     // Removing the device you are on signs you out.
-    if (id === currentDevice(c)) c.header('set-cookie', clearSessionCookie(isSecureRequest(c)));
+    if (id === currentDevice(c)) {
+      c.header('set-cookie', clearSessionCookie(isSecureRequest(c)));
+      c.header('clear-site-data', CLEAR_SITE_CACHE);
+    }
     return c.json({ ok: true as const });
   });
 

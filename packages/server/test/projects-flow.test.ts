@@ -205,7 +205,7 @@ describe('integration: projects, mood boards and videos (M8)', { timeout: 90_000
 
   it('finds a video from a vague description (keyframe caption and transcript)', async () => {
     const form = new FormData();
-    // Valid ISO BMFF `ftyp` header at bytes 4..7 (required by N-CR-2 magic-byte check); bytes 0..3 remain 'fake' for the range check below.
+    // Valid ISO BMFF `ftyp` header at bytes 4..7 (required by the magic-byte check); bytes 0..3 remain 'fake' for the range check below.
     form.append('file', new Blob([Buffer.from('fakeftypisom bytes')], { type: 'video/mp4' }), 'IMG_2231.mp4');
     const res = await fetch(`${b.url}/api/attachments`, { method: 'POST', body: form, headers: c.headers({}, true) });
     expect(res.status).toBe(201);

@@ -56,7 +56,7 @@ describe('generateDevworld', () => {
     for (const s of world.context.filter((c) => c.app_id === 'slack')) expect(s.uris?.[0]).toMatch(/[?&]thread_ts=/);
     // The storyline the Map ask highlights, plus its upcoming dinner on the calendar.
     expect(mail.some((m) => m.content.includes(`Subject: ${SCRIPT.mapHighlightTitle}`))).toBe(true);
-    expect(world.events.some((e) => e.start > NOW && e.title.includes('The Donna'))).toBe(true);
+    expect(world.events.some((e) => e.start > NOW && e.title.includes('The Pergola'))).toBe(true);
   });
 
   it('writes valid memories, a profile and the scripted cards', () => {
