@@ -361,17 +361,20 @@ async function gmailCycle(
   });
 }
 
+const MAX_GMAIL_PAGES = 50;
+
 async function listIds(gmail: Gmail, q: string, max: number, signal: AbortSignal): Promise<string[]> {
   const ids: string[] = [];
   let pageToken: string | undefined;
-  do {
+  for (let page = 0; page < MAX_GMAIL_PAGES; page++) {
     const r = await gmail.listMessages(
       { q, maxResults: Math.min(100, max - ids.length), ...(pageToken ? { pageToken } : {}) },
       signal,
     );
     for (const m of r.messages ?? []) ids.push(m.id);
     pageToken = r.nextPageToken;
-  } while (pageToken && ids.length < max);
+    if (!pageToken || ids.length >= max) break;
+  }
   return ids.slice(0, max);
 }
 
@@ -381,7 +384,7 @@ async function historyIds(gmail: Gmail, start: string, max: number, signal: Abor
   const seen = new Set<string>();
   let pageToken: string | undefined;
   let historyId = start;
-  do {
+  for (let page = 0; page < MAX_GMAIL_PAGES; page++) {
     const r = await gmail.history(start, pageToken, signal);
     for (const rec of r.history ?? []) {
       for (const a of rec.messagesAdded ?? []) {
@@ -394,8 +397,11 @@ async function historyIds(gmail: Gmail, start: string, max: number, signal: Abor
       if (ids.length >= max) return { ids, historyId };
     }
     pageToken = r.nextPageToken;
-    if (!pageToken) historyId = r.historyId;
-  } while (pageToken);
+    if (!pageToken) {
+      historyId = r.historyId;
+      break;
+    }
+  }
   return { ids, historyId };
 }
 

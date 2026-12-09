@@ -1,5 +1,5 @@
 import { Eye, ImageBroken } from '@phosphor-icons/react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { cx } from '../../components/ui/cx';
 import { hueOf } from './format';
 import { useImageConsent } from './hooks';
@@ -31,6 +31,8 @@ export function CardImage({
   const allowed = useImageConsent((s) => (source.kind === 'remote' ? s.hosts.includes(source.host) : true));
   const allow = useImageConsent((s) => s.allow);
   const [broken, setBroken] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retry loading when the image source changes
+  useEffect(() => setBroken(false), [src]);
   const hue = hueOf(seed ?? src ?? alt);
   const placeholder = {
     background: `radial-gradient(120% 90% at 20% 10%, hsl(${hue} 80% 78% / 0.55), transparent 60%), radial-gradient(90% 80% at 90% 100%, hsl(${(hue + 60) % 360} 70% 70% / 0.45), transparent 70%), var(--accent-soft)`,

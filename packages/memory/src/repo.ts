@@ -85,7 +85,7 @@ const clamp01 = (x: number): number => Math.min(1, Math.max(0, Number.isFinite(x
  * Retire reasons that retract a row (it was wrong, not merely superseded): retracted rows are
  * never served as historical truth, even with a closed validity interval.
  */
-export const RETRACTED_REASONS = ['corrected', 'deleted', 'incorrect'] as const;
+export const RETRACTED_REASONS = ['corrected', 'deleted', 'incorrect', 'source deleted'] as const;
 export const isRetracted = (r: { retired_at: number | null; valid_to: number | null; retire_reason: string | null }) =>
   r.retired_at !== null && (r.valid_to === null || RETRACTED_REASONS.some((x) => r.retire_reason === x));
 /** `isRetracted` negated, as SQL over the row alias `a`. */

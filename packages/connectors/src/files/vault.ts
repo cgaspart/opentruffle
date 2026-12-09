@@ -39,7 +39,35 @@ export function parseExtensions(raw: string | undefined): string[] {
   return list.length ? [...new Set(list)] : DEFAULT_EXTENSIONS;
 }
 
-/** Resolve the configured root folder (must exist and be a directory). */
+const SENSITIVE_FIXED_ROOTS = [
+  '/etc',
+  '/private/etc',
+  '/var/lib/opentruffle',
+  '/private/var/lib/opentruffle',
+  '/proc',
+  '/sys',
+];
+
+async function isSensitiveRoot(realPath: string): Promise<boolean> {
+  const normalized = realPath === '/' ? '/' : realPath.replace(/\/+$/, '');
+  if (normalized === '/') return true;
+  const blocked = [...SENSITIVE_FIXED_ROOTS];
+  const home = process.env.HOME;
+  if (home) {
+    for (const sub of ['.ssh', '.gnupg']) {
+      const candidate = resolve(home, sub);
+      blocked.push(candidate);
+      try {
+        blocked.push(await realpath(candidate));
+      } catch {
+        // directory may not exist
+      }
+    }
+  }
+  return blocked.some((prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`));
+}
+
+/** Resolve the configured root folder (must exist, be a directory, and not be a sensitive system root). */
 export async function resolveRoot(raw: string | undefined): Promise<string> {
   const p = raw?.trim();
   if (!p) throw new ToolFailure('no folder is configured for this connection; reconnect it in Settings → Apps.');
@@ -52,6 +80,9 @@ export async function resolveRoot(raw: string | undefined): Promise<string> {
     throw new ToolFailure(`the folder ${expanded} does not exist or cannot be read by opentruffle`);
   }
   if (!(await stat(real)).isDirectory()) throw new ToolFailure(`${expanded} is not a folder`);
+  if (await isSensitiveRoot(real)) {
+    throw new ToolFailure(`refusing to connect sensitive system folder ${real}`);
+  }
   return real;
 }
 

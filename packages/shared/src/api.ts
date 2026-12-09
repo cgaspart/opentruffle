@@ -25,7 +25,7 @@ import {
   UserToolPatch,
 } from './apps.js';
 import { Card, CardActionRequest, CardAskRequest, CardAskResponse } from './cards.js';
-import { Id, NodeId, Ok, QueryBool, QueryInt, Sha256 } from './common.js';
+import { Id, NodeId, Ok, QueryBool, QueryInt, Sha256, Timestamp } from './common.js';
 import { SettingsPatch, SettingsSchema } from './config.js';
 import {
   Approval,
@@ -1279,10 +1279,24 @@ export const routes = {
   'GET /browser/vnc': route({
     method: 'GET',
     path: '/browser/vnc',
-    owner: 'server',
+    owner: 'browser',
     auth: 'session',
-    query: z.object({ profile: z.string() }),
+    query: z.object({ profile: z.string(), url: z.string().optional() }),
     responseKind: 'html',
+  }),
+  /** Launch a headed browser sign-in session (CSRF-protected POST; issues a short-lived WS token). */
+  'POST /browser/vnc/start': route({
+    method: 'POST',
+    path: '/browser/vnc/start',
+    owner: 'browser',
+    auth: 'session',
+    body: z.object({ profile: z.string().min(1).max(64), url: z.string().max(4096).optional() }),
+    response: z.object({
+      token: z.string().min(1),
+      profile: z.string(),
+      ws_path: z.string(),
+      expires_at: Timestamp,
+    }),
   }),
 
   // ---- Browser profiles (Settings → Browser) -------------------------------------------------
@@ -1692,9 +1706,10 @@ export const ATTACHMENT_FORM_FIELD = 'file';
 export const APP_BUNDLE_UPLOAD_LIMIT = APP_BUNDLE_MAX_BYTES;
 
 /**
- * Routes that manage credentials or replace the box's data: a browser session or an API key with
- * the `admin` scope only, never a plain `api` key (a leaked automation key cannot mint keys, read
- * the vault's secret list or swap the database). Paths are relative to API_PREFIX.
+ * Routes that manage credentials, box security posture, apps, engines, or box data: a browser
+ * session or an API key with the `admin` scope only, never a plain `api` key (a leaked automation
+ * key cannot mint keys, drop air-gap, install/update apps, elevate permissions, export/restore
+ * data, or disrupt engines). Matched by `(method, path)` in server auth middleware.
  */
 export const CREDENTIAL_ROUTE_KEYS = [
   'POST /auth/passphrase',
@@ -1706,11 +1721,49 @@ export const CREDENTIAL_ROUTE_KEYS = [
   'GET /api-keys',
   'POST /api-keys',
   'DELETE /api-keys/:id',
-  'POST /system/factory-reset',
-  'POST /system/restore',
+  'DELETE /devices/:id',
+  'PUT /settings',
   'GET /secrets',
   'PUT /secrets/:key',
   'DELETE /secrets/:key',
+  'PUT /permissions/global',
+  'PATCH /connections/:id',
+  'POST /connections/:id/reconnect',
+  'DELETE /connections/:id',
+  'DELETE /connections/:id/data',
+  'POST /apps/bundles',
+  'POST /apps/install',
+  'POST /apps/install/:session/step',
+  'DELETE /apps/install/:session',
+  'POST /apps/update',
+  'DELETE /apps/:id',
+  'DELETE /apps/:id/data',
+  'POST /apps/:id/connections',
+  'DELETE /browser/profiles/:profile',
+  'PUT /browser/profiles/:profile/sites',
+  'DELETE /browser/profiles/:profile/sites/:site',
+  'PATCH /sandbox/tools/:name',
+  'DELETE /sandbox/tools/:name',
+  'POST /dreams/doctor',
+  'POST /dreams/run-now',
+  'POST /dreams/wake',
+  'PUT /dreams/settings',
+  'POST /adapters/:id/activate',
+  'POST /adapters/reset',
+  'POST /long-jobs',
+  'POST /long-jobs/:id/cancel',
+  'PUT /system/profile',
+  'POST /system/airgap',
+  'POST /system/remote',
+  'POST /system/updates/apply',
+  'POST /system/updates/check',
+  'POST /system/updates/download',
+  'POST /system/backup',
+  'POST /system/export',
+  'GET /system/exports/:token',
+  'POST /system/restore',
+  'GET /system/logs',
+  'POST /system/factory-reset',
 ] as const satisfies readonly RouteKey[];
 
 /** OpenAI-compatible routes, mounted at `/v1` and aliased at `/if2/v1` (not under /api). */

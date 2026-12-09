@@ -444,7 +444,15 @@ export function createSupervisor(getRt: () => AppsRuntime): BackgroundSupervisor
   const eligible = (rt: AppsRuntime, id: string): boolean => {
     const conn = rt.repo.connection(id);
     const app = conn ? rt.repo.app(conn.app_id) : undefined;
-    return !!conn && !!app && conn.status === 'ok' && isAlwaysApp(rt, app.id) && !blockedReason(rt, conn, app);
+    if (!conn || !app || conn.status !== 'ok' || !isAlwaysApp(rt, app.id) || blockedReason(rt, conn, app)) {
+      return false;
+    }
+    const schedId = rt.repo.state(id)?.schedule_id;
+    if (schedId) {
+      const row = rt.db.prepare<{ enabled: number }>('SELECT enabled FROM schedules WHERE id = ?').get(schedId);
+      if (row && row.enabled === 0) return false;
+    }
+    return true;
   };
 
   const sleep = (rt: AppsRuntime, ms: number, signal: AbortSignal) =>

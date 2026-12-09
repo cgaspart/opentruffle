@@ -13,8 +13,8 @@ keys or `ot keys create <label> --scope …`. The scopes are:
 | `infer` | `/v1/*` (and the `/if2/v1/*` alias) |
 | `mcp` | the MCP server at `/mcp` |
 | `shortcuts` | `/api/shortcuts/*` (iOS Shortcuts) |
-| `api` | the HTTP API under `/api` |
-| `admin` | system routes (profile, air-gap, backup, reset, updates, keys) |
+| `api` | the HTTP API under `/api` (conversations, threads, memory, approvals, read-only status/settings) |
+| `admin` | privileged and mutating routes (settings, secrets, devices, API keys, apps, connections, profiles, air-gap, remote, backups, restore, reset, updates, logs, browser profiles, sandbox tools, Dream, long jobs) |
 
 Base URLs: `http://127.0.0.1:7300` on the box, `https://opentruffle.local:7443` on the LAN (trust
 the box's CA, `/etc/opentruffle/tls/ca.crt`), or `https://<name>.<tailnet>.ts.net` over Tailscale.
@@ -40,19 +40,21 @@ The CLI wraps this as `ot infer`:
 ot infer "translate to German: good morning"
 git diff | ot infer --system "Review this diff. Be brief." --json    # {ok, text, reasoning, usage, …}
 ot infer --mcp "what do you remember about Sam?"                     # the model may call the box's MCP tools
-ot infer --attach chart.png "what does this chart show?" --json   # images: png, jpeg, gif, bmp, or an https URL
+ot infer --attach chart.png "what does this chart show?" --json   # images: local png, jpeg, gif, bmp (or data: URL)
 ot infer                                                             # REPL: /mcp, /attach, /reset, /system, /reasoning on|off
 ```
 
-Images go out as `image_url` parts (local files as `data:` URLs, at most 8 per message and 20 MiB
-each); `--attach` repeats. In the REPL, `/attach <file|url>` adds an image to the next message,
-`/attach` lists them, `/detach` drops them, and `/temperature` and `/max-tokens` set the sampling.
+Images go out as inline `data:` `image_url` parts (local `png`, `jpeg`, `gif` or `bmp` files, at
+most 8 per message and 20 MiB each; `/v1/chat/completions` rejects remote `http(s)` image URLs to
+prevent server-side fetches); `--attach` repeats. In the REPL, `/attach <file>` adds an image to
+the next message, `/attach` lists them, `/detach` drops them, and `/temperature` and `/max-tokens`
+set the sampling.
 
 ## MCP server (`/mcp`)
 
-Streamable HTTP, stateless, MCP protocol `2026-07-28`, scope `mcp`. Its tools are `convo_send`,
-`convo_history`, `memory_search`, `memory_write`, `home_cards` and `schedule_create`. Call
-`tools/list` for their exact input schemas.
+Streamable HTTP, stateless, MCP protocol `2025-06-18` (also supports `2026-07-28`), scope `mcp`.
+Its tools are `convo_send`, `convo_history`, `memory_search`, `memory_write`, `home_cards` and
+`schedule_create`. Call `tools/list` for their exact input schemas.
 
 Claude Code:
 
@@ -68,8 +70,9 @@ url = "https://box.tail1234.ts.net/mcp"
 bearer_token_env_var = "OT_API_KEY"
 ```
 
-`convo_send` runs a full agent turn (memory, apps, approvals) like `ot convo` and waits up to about
-60 s. Use `ot convo --json` for long tasks or when you need run ids, tool calls and approvals.
+`convo_send` runs a full agent turn (memory, apps, approvals) like `ot convo` and waits up to
+`timeout_s` seconds (default 60 s, max 120 s). Use `ot convo --json` for long tasks or when you
+need run ids, tool calls and approvals.
 
 ## HTTP API (`/api`)
 

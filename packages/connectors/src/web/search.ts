@@ -1,4 +1,4 @@
-import { ensureOk, HttpError, request, requestJson } from './http.js';
+import { DEFAULT_MAX_JSON_BYTES, ensureOk, HttpError, readLimited, request, requestJson } from './http.js';
 import { BRAVE_SEARCH_URL, EXA_SEARCH_URL, parseBrave, parseExa } from './providers.js';
 import { parseSearxng, type SearchProvider, type SearchResponse } from './searxng.js';
 
@@ -48,9 +48,14 @@ export async function searchSearxng(q: string, o: SearchOptions): Promise<Search
     throw new HttpError(403, 'SearXNG refused the JSON API; its settings.yml must list json under search.formats');
   }
   await ensureOk(res, 'SearXNG');
-  const body = (await res.json().catch(() => {
+  const { text, truncated } = await readLimited(res, DEFAULT_MAX_JSON_BYTES);
+  if (truncated) throw new HttpError(res.status, 'SearXNG response exceeded size limit');
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
     throw new HttpError(res.status, 'SearXNG sent a response that is not JSON');
-  })) as unknown;
+  }
   return parseSearxng(body, q);
 }
 

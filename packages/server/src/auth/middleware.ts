@@ -8,9 +8,9 @@ import {
   routes,
 } from '@opentruffle/shared';
 import type { Context, MiddlewareHandler } from 'hono';
-import { errorResponse, isSecureRequest, requestOrigin } from '../http-util.js';
+import { errorResponse, HttpError, isSecureRequest, parseRequestOrigin } from '../http-util.js';
 import type { ApiKeyStore } from './apikeys.js';
-import { readSessionCookie, SESSION_COOKIE, type SessionStore, sessionCookie } from './sessions.js';
+import { RECENT_SIGN_IN_MS, readSessionCookie, SESSION_COOKIE, type SessionStore, sessionCookie } from './sessions.js';
 
 /** Who is calling. Set on every request as the `principal` context variable. */
 export type Principal =
@@ -58,13 +58,14 @@ const TABLE: CompiledRoute[] = [
 ].sort((a, b) => b.score - a.score);
 
 /**
- * Routes that manage credentials: a browser session (or an `admin` key) only, never a plain
- * `api` key, so a leaked automation key cannot mint more keys or lock the owner out. The list is
- * the contract's CREDENTIAL_ROUTE_KEYS (shared/api.ts); a path matches for every method.
+ * Routes that manage credentials, security posture, apps, engines, or box data: a browser session
+ * or an `admin` API key only, never a plain `api` key. Matched by exact `(method, path)` pairs
+ * derived from the contract's `CREDENTIAL_ROUTE_KEYS` (`HEAD` is treated as `GET`).
  */
-const CREDENTIAL_ROUTES = [...new Set(CREDENTIAL_ROUTE_KEYS.map((k) => routes[k].path))].map(
-  (p) => compile('*', `${API_PREFIX}${p}`, 'session').re,
-);
+const CREDENTIAL_ROUTES = CREDENTIAL_ROUTE_KEYS.map((k) => {
+  const r = routes[k];
+  return compile(r.method, `${API_PREFIX}${r.path}`, 'session');
+});
 
 /**
  * The requirement for a method and path. Contract routes use their `auth` (the OAuth client
@@ -81,16 +82,32 @@ export function authRequirement(method: string, path: string): AuthRequirement {
   return 'none';
 }
 
-export const isCredentialRoute = (path: string) => CREDENTIAL_ROUTES.some((re) => re.test(path));
+/**
+ * Whether a route requires a browser session or `admin` API key. When `method` is provided,
+ * matches the exact `(method, path)` pair (`HEAD` treated as `GET`); when omitted, matches any
+ * method on that path for backwards compatibility.
+ */
+export function isCredentialRoute(path: string, method?: string): boolean {
+  if (!method) return CREDENTIAL_ROUTES.some((r) => r.re.test(path));
+  const m = method.toUpperCase() === 'HEAD' ? 'GET' : method.toUpperCase();
+  return CREDENTIAL_ROUTES.some((r) => r.method === m && r.re.test(path));
+}
 
 /** Whether a principal satisfies a requirement. */
-export function authorize(p: Principal, req: AuthRequirement, path: string): boolean {
+export function authorize(p: Principal, req: AuthRequirement, path: string, method?: string): boolean {
   if (req === 'none' || req === 'app_token') return true;
   if (p.kind === 'anonymous') return false;
   if (p.kind === 'session') return true;
   const has = (s: ApiKeyScope) => p.scopes.includes(s) || p.scopes.includes('admin');
-  if (req === 'session') return isCredentialRoute(path) ? p.scopes.includes('admin') : has('api');
+  if (req === 'session') return isCredentialRoute(path, method) ? p.scopes.includes('admin') : has('api');
   return has(req.slice('scope:'.length) as ApiKeyScope);
+}
+
+/** Enforce a recent sign-in when the caller is using a cookie session (admin API keys pass). */
+export function requireRecentIfSession(p: Principal, now: number): void {
+  if (p.kind === 'session' && now - p.createdAt > RECENT_SIGN_IN_MS) {
+    throw new HttpError(403, 'reauth_required', 'sign in again (passphrase or passkey) to do this');
+  }
 }
 
 const BEARER = /^Bearer\s+(\S+)$/i;
@@ -151,21 +168,28 @@ export function authMiddleware(o: AuthMiddlewareOptions): MiddlewareHandler<Auth
       await next();
       return;
     }
-    const who = identify(o, { authorization: c.req.header('authorization'), cookie: c.req.header('cookie') });
-    if (who === 'invalid_key') {
+    const identified = identify(o, { authorization: c.req.header('authorization'), cookie: c.req.header('cookie') });
+    if (identified === 'invalid_key' && req !== 'none') {
       return errorResponse(401, 'unauthorized', 'invalid or revoked API key', undefined, {
         'www-authenticate': 'Bearer',
       });
     }
+    const who: Principal = identified === 'invalid_key' ? { kind: 'anonymous' } : identified;
     c.set('principal', who);
-    if (!authorize(who, req, path)) {
+    if (!authorize(who, req, path, c.req.method)) {
       if (who.kind === 'anonymous') {
         const headers: Record<string, string> = req.startsWith('scope:') ? { 'www-authenticate': 'Bearer' } : {};
         return errorResponse(401, 'unauthorized', 'sign in required', undefined, headers);
       }
       return errorResponse(403, 'forbidden', `this credential cannot use ${path}`);
     }
-    if (who.kind === 'session' && UNSAFE.has(c.req.method) && !sameOrigin(c, o.trustedOrigins?.() ?? [])) {
+    const isAuthWrite =
+      UNSAFE.has(c.req.method) && (path === `${API_PREFIX}/auth` || path.startsWith(`${API_PREFIX}/auth/`));
+    if (
+      (who.kind === 'session' || isAuthWrite) &&
+      UNSAFE.has(c.req.method) &&
+      !sameOrigin(c, o.trustedOrigins?.() ?? [])
+    ) {
       return errorResponse(403, 'bad_origin', 'cross-origin request refused');
     }
     if (who.kind === 'api_key') o.onApiKey?.(path, who.keyId);
@@ -181,7 +205,7 @@ export function authMiddleware(o: AuthMiddlewareOptions): MiddlewareHandler<Auth
   };
 }
 
-/** A cookie-authenticated write must come from the PWA's own origin (or a trusted one). */
+/** A cookie-authenticated or `/api/auth/*` write must come from the PWA's own origin (or a trusted one). */
 function sameOrigin(c: Context, trusted: string[]): boolean {
   const origin = c.req.header('origin');
   if (!origin) {
@@ -189,6 +213,7 @@ function sameOrigin(c: Context, trusted: string[]): boolean {
     const site = c.req.header('sec-fetch-site');
     return !site || site === 'same-origin' || site === 'none';
   }
-  if (origin === requestOrigin(c)) return true;
+  const reqOrigin = parseRequestOrigin(c)?.origin;
+  if (reqOrigin && origin === reqOrigin) return true;
   return trusted.some((t) => t.replace(/\/+$/, '') === origin);
 }

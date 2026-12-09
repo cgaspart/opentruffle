@@ -108,7 +108,8 @@
               "type": "number"
             },
             "se": {
-              "type": "number"
+              "type": "number",
+              "minimum": 0
             },
             "regressed": {
               "type": "boolean"
@@ -237,7 +238,8 @@
                         "type": "number"
                       },
                       "se": {
-                        "type": "number"
+                        "type": "number",
+                        "minimum": 0
                       },
                       "regressed": {
                         "type": "boolean"

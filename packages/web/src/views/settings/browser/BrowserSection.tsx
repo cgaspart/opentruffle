@@ -28,8 +28,8 @@ function useProfiles() {
 }
 
 /** Open the sign-in page of a profile in a new tab (noVNC; the person signs in themselves). */
-function openSignIn(profile: string, url?: string) {
-  window.open(browserSignInUrl(profile, url), '_blank', 'noopener');
+function openSignIn(profile: string, url?: string): void {
+  window.open(browserSignInUrl(profile, url), '_blank', 'noopener,noreferrer');
 }
 
 function SiteChip({ profile, site }: { profile: string; site: string }) {
@@ -153,40 +153,66 @@ function NewSignIn() {
   const [profile, setProfile] = useState('');
   const [allow, setAllow] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fallback, setFallback] = useState<{ profile: string; href: string } | null>(null);
   const normal = normaliseSiteInput(site);
   const suggested = normal ? profileForSite(normal) : '';
   const name = profile.trim() || suggested;
   const start = useMutation({
-    mutationFn: async () => {
-      if (!normal) throw new Error('Enter the site to sign in to, e.g. amctheatres.com');
-      if (!validProfileName(name)) throw new Error('Profile names use a–z, 0–9, - and _');
-      if (allow)
-        await api.call('PUT /browser/profiles/:profile/sites', { params: { profile: name }, body: { site: normal } });
-      return { name, url: `https://${normal}/` };
+    mutationFn: async (v: { name: string; site: string; win: Window | null }) => {
+      await api.call('PUT /browser/profiles/:profile/sites', { params: { profile: v.name }, body: { site: v.site } });
+      return { name: v.name, href: browserSignInUrl(v.name, `https://${v.site}/`), win: v.win };
     },
     onSuccess: (r) => {
-      openSignIn(r.name, r.url);
+      if (r.win && !r.win.closed) {
+        r.win.location.assign(r.href);
+        setFallback(null);
+      } else {
+        setFallback({ profile: r.name, href: r.href });
+      }
       setSite('');
       setProfile('');
       setAllow(false);
       setError(null);
       void qc.invalidateQueries({ queryKey: KEY });
     },
-    onError: (e) => setError(errorMessage(e)),
+    onError: (e, v) => {
+      if (v.win && !v.win.closed) v.win.close();
+      setError(errorMessage(e));
+    },
   });
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!normal) {
+      setError('Enter the site to sign in to, e.g. amctheatres.com');
+      return;
+    }
+    if (!validProfileName(name)) {
+      setError('Profile names use a–z, 0–9, - and _');
+      return;
+    }
+    setError(null);
+    setFallback(null);
+    if (!allow) {
+      // No async grant needed: open directly inside the user gesture so popup blockers allow it.
+      openSignIn(name, `https://${normal}/`);
+      setSite('');
+      setProfile('');
+      void qc.invalidateQueries({ queryKey: KEY });
+      return;
+    }
+    // Pre-open a blank window synchronously during the user gesture before awaiting the grant
+    // write, severing opener; if a popup blocker still blocks it, offer a clickable link below.
+    const win = typeof window !== 'undefined' ? window.open('about:blank', '_blank') : null;
+    if (win) win.opener = null;
+    start.mutate({ name, site: normal, win });
+  };
   return (
     <Panel
       title="Sign in to a site"
       description="Opens the box's browser in a new tab. You sign in yourself; your password never reaches the assistant."
       testId="browser-new-sign-in"
     >
-      <form
-        className="flex flex-col gap-3"
-        onSubmit={(e) => {
-          e.preventDefault();
-          start.mutate();
-        }}
-      >
+      <form className="flex flex-col gap-3" onSubmit={handleSubmit}>
         <div className="grid gap-3 sm:grid-cols-2">
           <TextField
             label="Site"
@@ -222,6 +248,23 @@ function NewSignIn() {
             </span>
           </span>
         </label>
+        {fallback ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[16px] bg-accent-soft px-3 py-2 text-[13.5px] text-ink"
+            data-testid="browser-signin-fallback"
+          >
+            <span>The browser blocked the new tab. Open it directly:</span>
+            <a
+              href={fallback.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={buttonClass('primary', 'sm')}
+              onClick={() => setFallback(null)}
+            >
+              <ArrowSquareOut size={14} /> Open sign-in for {fallback.profile}
+            </a>
+          </div>
+        ) : null}
         <div className="flex justify-end">
           <Button type="submit" variant="primary" icon={<ArrowSquareOut size={15} />} loading={start.isPending}>
             Open sign-in

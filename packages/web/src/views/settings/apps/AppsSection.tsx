@@ -9,10 +9,12 @@ import { Dialog } from '../../../components/ui/Overlay';
 import { api, isApiError } from '../../../lib/api';
 import { useBoxTimeZone } from '../../../lib/auth';
 import { useEvent } from '../../../lib/events';
+import { isLocalImageSrc } from '../../../lib/markdown';
+import { qk } from '../../../lib/query';
 import { errorMessage, toast } from '../../../lib/toast';
 import { appLabel } from '../../home/format';
 import { sk, useAirgap } from '../data';
-import { reconnectRequest, withoutReconnect } from '../deep-link';
+import { type ReconnectRequest, reconnectRequest, withoutReconnect } from '../deep-link';
 import { useDebounced } from '../memory/TagInput';
 import { formatWhen } from '../schedules/spec';
 import {
@@ -71,17 +73,50 @@ export function useGlobalPermission() {
   });
 }
 
-/** A rounded tile with the app's icon (when served over http) or its initial. */
+const LOCAL_ICON_ASSET_RE = /^\/icons\/[A-Za-z0-9._-]+\.(?:png|webp|jpg|jpeg|gif)$/i;
+const RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+
+/**
+ * Constrain app/catalog icon URLs: only same-origin attachment/icon assets, raster base64 data
+ * URIs, or (when air-gap is off) `https://` URLs. Forbids `http://`, protocol-relative `//`,
+ * `data:image/svg+xml`, and arbitrary same-origin paths.
+ */
+export function safeAppIconSrc(icon: string | undefined, airgap: boolean): string | null {
+  const s = icon?.trim();
+  if (!s) return null;
+  if (isLocalImageSrc(s) || LOCAL_ICON_ASSET_RE.test(s) || RASTER_DATA_URI_RE.test(s)) return s;
+  if (airgap) return null;
+  if (/^https:\/\//i.test(s) && !/[\s"'<>]/.test(s)) {
+    try {
+      const u = new URL(s);
+      if (u.protocol === 'https:' && u.hostname.length > 0) return s;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** A rounded tile with the app's validated icon or its initial. */
 export function AppGlyph({ name, icon }: { name: string; icon?: string | undefined }) {
+  const airgap = useAirgap();
   const [broken, setBroken] = useState(false);
-  const src = icon && /^(https?:)?\/\/|^\/|^data:image\//.test(icon) && !broken ? icon : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset broken state whenever the icon source changes
+  useEffect(() => setBroken(false), [icon]);
+  const src = broken ? null : safeAppIconSrc(icon, airgap);
   return (
     <span
       aria-hidden="true"
       className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-[12px] bg-accent-soft text-[17px] font-semibold text-accent"
     >
       {src ? (
-        <img src={src} alt="" className="size-full object-cover" onError={() => setBroken(true)} />
+        <img
+          src={src}
+          alt=""
+          className="size-full object-cover"
+          referrerPolicy="no-referrer"
+          onError={() => setBroken(true)}
+        />
       ) : (
         name.slice(0, 1).toUpperCase()
       )}
@@ -524,6 +559,12 @@ function RemoveDialog({ removal, onClose }: { removal: Removal | null; onClose: 
         body: purge ? undefined : 'What it brought in stays until you delete it.',
       });
       void qc.invalidateQueries({ queryKey: ['apps'] });
+      if (purge) {
+        void qc.invalidateQueries({ queryKey: ['home'] });
+        void qc.invalidateQueries({ queryKey: ['map'] });
+        void qc.invalidateQueries({ queryKey: ['memory'] });
+        void qc.invalidateQueries({ queryKey: qk.threads });
+      }
       onClose();
     },
     onError: (e) => toast.error('Not removed', { body: errorMessage(e) }),
@@ -578,6 +619,10 @@ function ForgetDialog({ target, onClose }: { target: Forget | null; onClose: () 
         body: `What ${t.name} brought in is gone from the box, with its Bulletin posts and Home cards. ${MEMORY_STAYS}`,
       });
       void qc.invalidateQueries({ queryKey: sk.dataSources });
+      void qc.invalidateQueries({ queryKey: ['home'] });
+      void qc.invalidateQueries({ queryKey: ['map'] });
+      void qc.invalidateQueries({ queryKey: ['memory'] });
+      void qc.invalidateQueries({ queryKey: qk.threads });
       onClose();
     },
     onError: (e) => toast.error('Data not deleted', { body: errorMessage(e) }),
@@ -665,6 +710,7 @@ export function AppsSection() {
   const [removal, showRemoval, hideRemoval] = useDialogState<Removal>();
   const [updating, showUpdate, hideUpdate] = useDialogState<App>();
   const [forgetting, showForget, hideForget] = useDialogState<Forget>();
+  const [pendingReconnect, setPendingReconnect] = useState<ReconnectRequest | null>(null);
   const sources = useDataSources();
 
   useEffect(() => {
@@ -674,8 +720,8 @@ export function AppsSection() {
     }
   }, [search.new, navigate]);
 
-  // A5: the sign-in card's Reconnect action and the push open `?id=<app>&reconnect=<connection>`:
-  // start that account's reconnect flow once, then drop `reconnect` so a reload does not repeat it.
+  // A5: `?id=<app>&reconnect=<connection>` prompts the user before starting a reconnect session
+  // (never auto-fires POST on GET navigation), then drops `reconnect` from the URL.
   const handledReconnect = useRef<string | null>(null);
   useEffect(() => {
     const req = reconnectRequest({ id: search.id, reconnect: search.reconnect }, apps.data);
@@ -686,9 +732,9 @@ export function AppsSection() {
     if (apps.data === undefined && !apps.isError) return;
     if (handledReconnect.current === req.connectionId) return;
     handledReconnect.current = req.connectionId;
-    starter.start.mutate({ type: 'reconnect', connectionId: req.connectionId, title: req.title });
+    setPendingReconnect(req);
     void navigate({ to: '.', search: (s: Record<string, unknown>) => withoutReconnect(s), replace: true });
-  }, [search, apps.data, apps.isError, starter.start, navigate]);
+  }, [search, apps.data, apps.isError, navigate]);
 
   // `?id=<app>` scrolls to that app and highlights it.
   const focusId = search.id;
@@ -763,6 +809,23 @@ export function AppsSection() {
       <RemoveDialog removal={removal} onClose={hideRemoval} />
       <UpdateDialog app={updating} onClose={hideUpdate} starter={starter} />
       <ForgetDialog target={forgetting} onClose={hideForget} />
+      <ConfirmDialog
+        open={pendingReconnect !== null}
+        onClose={() => setPendingReconnect(null)}
+        title={pendingReconnect ? `Reconnect ${pendingReconnect.title}?` : 'Reconnect account?'}
+        body="Start a new sign-in session for this account so the box can reach it again."
+        confirmLabel="Reconnect"
+        tone="primary"
+        busy={starter.start.isPending}
+        onConfirm={() => {
+          if (!pendingReconnect) return;
+          const req = pendingReconnect;
+          starter.start.mutate(
+            { type: 'reconnect', connectionId: req.connectionId, title: req.title },
+            { onSuccess: () => setPendingReconnect(null) },
+          );
+        }}
+      />
     </div>
   );
 }

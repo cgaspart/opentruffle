@@ -34,6 +34,7 @@ export function SectionHeader({
 }
 
 export function Panel({
+  id: panelId,
   title,
   description,
   actions,
@@ -41,6 +42,7 @@ export function Panel({
   className,
   testId,
 }: {
+  id?: string;
   title?: string;
   description?: ReactNode;
   actions?: ReactNode;
@@ -48,18 +50,19 @@ export function Panel({
   className?: string;
   testId?: string;
 }) {
-  const id = useId();
+  const headingId = useId();
   return (
     <section
-      aria-labelledby={title ? id : undefined}
+      id={panelId}
+      aria-labelledby={title ? headingId : undefined}
       data-testid={testId}
-      className={cx('glass mb-4 rounded-[24px] px-4 py-4 sm:px-5', className)}
+      className={cx('glass mb-4 scroll-mt-24 rounded-[24px] px-4 py-4 sm:px-5', className)}
     >
       {title || actions ? (
         <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
             {title ? (
-              <h2 id={id} className="text-[16px] font-semibold tracking-[-0.01em] text-ink">
+              <h2 id={headingId} className="text-[16px] font-semibold tracking-[-0.01em] text-ink">
                 {title}
               </h2>
             ) : null}

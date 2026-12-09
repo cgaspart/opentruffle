@@ -41,7 +41,14 @@ import { UserActions } from './user-actions.js';
 import { AgentError, type AgentLimitValues, truncate } from './util.js';
 
 export { ApprovalError, ApprovalStore } from './approvals.js';
-export { AttachmentStore, guessMime, MAX_ATTACHMENT_BYTES, parsePages, VIDEO_MIMES } from './attachments.js';
+export {
+  AttachmentStore,
+  guessMime,
+  hasVideoMagic,
+  MAX_ATTACHMENT_BYTES,
+  parsePages,
+  VIDEO_MIMES,
+} from './attachments.js';
 export {
   CompactionPreemptedError,
   type CompactOptions,
@@ -82,6 +89,7 @@ export {
   LongJobs,
   type LongJobsDeps,
   longJobTool,
+  MAX_OPEN_LONG_JOBS,
 } from './long-jobs.js';
 export { byRenderKey, NodeStore, renderKey } from './nodes.js';
 export { actionLabel, type RecallSource, RunManager, untilAborted, usedRecallCitations } from './run-manager.js';
@@ -95,6 +103,7 @@ export { type AgentGate, audit, bareToolName, evaluateGate, isWriteCall, payment
 export { Registry, toToolSpec } from './tools/registry.js';
 export { createReviewer, threadExcerpt } from './tools/reviewer.js';
 export {
+  trustedUserActionOf,
   USER_ACTION_KEY,
   UserActionData,
   type UserActionMatch,
@@ -128,6 +137,8 @@ export interface AgentOptions {
   newId?: () => string;
   /** Mark runs interrupted by a restart fence-lost and resume queued runs (default true). */
   recover?: boolean;
+  /** Defer boot recovery until the composition root calls `agent.recover()` (N-CR-4). */
+  deferRecover?: boolean;
   /** How often a run held back by Dream training re-checks (default 15 s). */
   dreamPollMs?: number;
   /**
@@ -166,6 +177,8 @@ export interface Agent extends AgentModule {
   decideApproval(id: string, decision: 'approve' | 'reject', note?: string): Approval;
   /** POST /threads (side thread). */
   createSide(input: { parent_node_id?: number; title?: string }): Thread;
+  /** Run boot recovery (idempotent; used when `deferRecover: true` sequences engine recovery first). */
+  recover(): void;
   /** Abort executing runs and wait for them to settle. */
   stop(): Promise<void>;
   /** Resolves when no run is executing. */
@@ -359,6 +372,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       }
     },
     whenAgentIdle: () => mgr.whenIdle(),
+    slots,
     slotTokens: slotCtx,
     newId,
   });
@@ -433,6 +447,14 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       ),
     );
 
+  let recovered = false;
+  const recover = () => {
+    if (recovered) return;
+    recovered = true;
+    mgr.recover();
+    longJobs.recover();
+  };
+
   const agent: Agent = {
     tools: registry,
     gate,
@@ -478,6 +500,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     notePresence: (p) => mgr.notePresence(p),
     decideApproval: (id, decision, note) => mgr.decide(id, decision, note),
     createSide,
+    recover,
     async stop() {
       offInstalled();
       longJobs.stop();
@@ -488,9 +511,8 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     whenIdle: () => mgr.whenIdle(),
   };
   instances.set(bus, agent);
-  if (deps.recover !== false) {
-    mgr.recover();
-    longJobs.recover();
+  if (deps.recover !== false && !deps.deferRecover) {
+    recover();
   }
   return agent;
 }) satisfies CreateAgent;

@@ -6,13 +6,15 @@ import { mulberry32 } from './util.js';
  * candidate-minus-best delta; the trainer computes it for the likelihood and personalization
  * metrics, `evalgen.ts` for the generation evals with the same maths below.
  *
- * - Reject if any expected metric is missing or not finite (the gate cannot check it).
+ * - Reject if any expected metric is missing, duplicated, non-finite, has negative SE, or (for
+ *   capability/safety likelihood and generation metrics) has fewer than MIN_JUDGE_ITEMS paired items
+ *   (the gate cannot check it and fails closed).
  * - Reject if any metric regresses beyond max(2·SE, δ): perplexity +1.5 % relative, accuracy-type
  *   −1.0 pt, IFEval / function calling −2.0 pt (other measures: 2·SE only).
  * - Promote only if at least one personalization metric improves beyond 2·SE and none regresses.
  *
- * Metrics judged on fewer than MIN_JUDGE_ITEMS paired items are reported but never promote or
- * reject on their own (they still count as present).
+ * Personalization metrics judged on fewer than MIN_JUDGE_ITEMS paired items are reported but never
+ * promote on their own.
  */
 
 export type Measure = EvalResult['measure'];
@@ -36,6 +38,9 @@ export function judge(
   best: number,
   se: number,
 ): { regressed: boolean; improved: boolean } {
+  if (!Number.isFinite(candidate) || !Number.isFinite(best) || !Number.isFinite(se) || se < 0) {
+    return { regressed: true, improved: false };
+  }
   const gain = higherIsBetter ? candidate - best : best - candidate;
   return {
     regressed: -gain > Math.max(2 * se, regressionDelta(measure, best)),
@@ -163,7 +168,14 @@ const fmt = (x: number) => (Math.abs(x) >= 100 ? x.toFixed(1) : x.toPrecision(3)
 export function decide(input: GateInput): GateDecision {
   const reasons: string[] = [];
   const seen = new Map<string, EvalResult>();
-  for (const r of input.results) if (!seen.has(r.metric)) seen.set(r.metric, r);
+  const duplicates = new Set<string>();
+  for (const r of input.results) {
+    if (seen.has(r.metric)) duplicates.add(r.metric);
+    else seen.set(r.metric, r);
+  }
+  for (const m of duplicates) {
+    reasons.push(`duplicate metric ${m}: ambiguous evaluation output`);
+  }
 
   for (const m of input.expected) {
     if (!seen.has(m)) reasons.push(`missing metric ${m}: the candidate could not be checked`);
@@ -174,17 +186,29 @@ export function decide(input: GateInput): GateDecision {
   const improvedPersonal: string[] = [];
   for (const r of seen.values()) {
     const finite = Number.isFinite(r.candidate) && Number.isFinite(r.best) && Number.isFinite(r.se);
+    const validSe = Number.isFinite(r.se) && r.se >= 0;
     let regressed: boolean;
     let improved: boolean;
     if (!finite) {
       regressed = true;
       improved = false;
       reasons.push(`${r.metric} is not finite (candidate ${r.candidate}, best ${r.best}, se ${r.se})`);
-    } else if (r.n !== undefined && r.n < MIN_JUDGE_ITEMS) {
-      // Too few paired items to judge; only an explicit trainer regression (e.g. divergence) counts.
-      regressed = r.regressed;
+    } else if (!validSe) {
+      regressed = true;
       improved = false;
-      if (regressed) reasons.push(`${r.metric} regressed (reported by the trainer)`);
+      reasons.push(`${r.metric} has an invalid negative standard error (se ${r.se})`);
+    } else if (r.n !== undefined && r.n < MIN_JUDGE_ITEMS) {
+      if (r.kind === 'likelihood' || r.kind === 'generation') {
+        // Capability/safety metrics with too few paired items cannot rule out regressions: fail closed.
+        regressed = true;
+        improved = false;
+        reasons.push(`${r.metric} has too few items (${r.n} < ${MIN_JUDGE_ITEMS}) to check for regressions`);
+      } else {
+        // Personalization metric with too few paired items cannot promote; explicit trainer regression still counts.
+        regressed = r.regressed;
+        improved = false;
+        if (regressed) reasons.push(`${r.metric} regressed (reported by the trainer)`);
+      }
     } else {
       const j = judge(r.measure, r.higher_is_better, r.candidate, r.best, r.se);
       regressed = j.regressed || r.regressed;
@@ -202,10 +226,11 @@ export function decide(input: GateInput): GateDecision {
   }
 
   const missing = input.expected.some((m) => !seen.has(m));
-  if (!missing && regressions === 0 && improvedPersonal.length === 0) {
+  const blocked = missing || duplicates.size > 0 || regressions > 0;
+  if (!blocked && improvedPersonal.length === 0) {
     reasons.push('no personalization metric improved beyond 2·SE');
   }
-  const promote = !missing && regressions === 0 && improvedPersonal.length > 0;
+  const promote = !blocked && improvedPersonal.length > 0;
   if (promote) {
     for (const m of improvedPersonal) {
       const r = seen.get(m) as EvalResult;

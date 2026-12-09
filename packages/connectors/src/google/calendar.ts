@@ -76,6 +76,7 @@ export const toGoogleResponse = (r: 'accepted' | 'declined' | 'tentative'): NonN
   r;
 
 const enc = encodeURIComponent;
+const MAX_CALENDAR_PAGES = 50;
 
 export class GoogleCalendar {
   private calendarsCache: GCalendar[] | undefined;
@@ -90,7 +91,7 @@ export class GoogleCalendar {
     if (!this.calendarsCache) {
       const out: GCalendar[] = [];
       let pageToken: string | undefined;
-      do {
+      for (let page = 0; page < MAX_CALENDAR_PAGES; page++) {
         const r = await this.client.get<{ items?: GCalendar[]; nextPageToken?: string }>(
           this.url('users/me/calendarList'),
           { maxResults: 250, pageToken },
@@ -98,7 +99,8 @@ export class GoogleCalendar {
         );
         out.push(...(r.items ?? []).filter((c) => !c.deleted));
         pageToken = r.nextPageToken;
-      } while (pageToken);
+        if (!pageToken) break;
+      }
       this.calendarsCache = out;
     }
     return this.calendarsCache;
@@ -133,7 +135,7 @@ export class GoogleCalendar {
     const max = o.max ?? 250;
     let pageToken: string | undefined;
     let timeZone: string | undefined;
-    do {
+    for (let page = 0; page < MAX_CALENDAR_PAGES; page++) {
       const r = await this.client.get<GEventList>(
         this.url(`calendars/${enc(calendarId)}/events`),
         {
@@ -151,7 +153,8 @@ export class GoogleCalendar {
       timeZone ??= r.timeZone;
       items.push(...(r.items ?? []));
       pageToken = r.nextPageToken;
-    } while (pageToken && items.length < max);
+      if (!pageToken || items.length >= max) break;
+    }
     return { items: items.slice(0, max), timeZone, truncated: !!pageToken };
   }
 

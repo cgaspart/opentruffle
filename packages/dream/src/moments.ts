@@ -31,6 +31,7 @@ export interface NodeRow {
   content: string;
   data: string | null;
   status: string;
+  source_app?: string | null;
   created_at: number;
 }
 
@@ -42,10 +43,18 @@ const toRef = (r: StepRow): MomentRef => ({
   at: r.created_at,
 });
 
-/** Moments eligible for learning: not Dream's own runs and not the System thread. */
-const ELIGIBLE = `r.trigger != 'dream' AND n.thread_id != ${THREAD_IDS.system} AND rs.completion_node_id IS NOT NULL`;
+/**
+ * Moments eligible for learning: interactive user-owned threads and runs only (never background
+ * app/schedule/proactive/dream runs, external ingested nodes, or the System thread).
+ */
+const ELIGIBLE =
+  `r.trigger IN ('user', 'card') AND th.kind IN ('main', 'side', 'card')` +
+  ` AND n.source_app IS NULL AND n.thread_id != ${THREAD_IDS.system} AND rs.completion_node_id IS NOT NULL`;
 const STEP_SELECT = `SELECT rs.run_id, rs.step, rs.completion_node_id, n.thread_id, n.created_at
-  FROM run_steps rs JOIN nodes n ON n.id = rs.completion_node_id JOIN runs r ON r.id = rs.run_id`;
+  FROM run_steps rs
+  JOIN nodes n ON n.id = rs.completion_node_id
+  JOIN runs r ON r.id = rs.run_id
+  JOIN threads th ON th.id = n.thread_id`;
 
 export interface Moments {
   node(id: number): NodeRow | undefined;
@@ -67,7 +76,7 @@ export interface Moments {
 
 export function createMoments(db: SqlDb): Moments {
   const nodeStmt = db.prepare<NodeRow>(
-    'SELECT id, thread_id, run_id, role, kind, content, data, status, created_at FROM nodes WHERE id = ?',
+    'SELECT id, thread_id, run_id, role, kind, content, data, status, source_app, created_at FROM nodes WHERE id = ?',
   );
   const byCompletionStmt = db.prepare<StepRow>(`${STEP_SELECT} WHERE ${ELIGIBLE} AND rs.completion_node_id = ?`);
   const byStepStmt = db.prepare<StepRow>(`${STEP_SELECT} WHERE ${ELIGIBLE} AND rs.run_id = ? AND rs.step = ?`);
@@ -87,8 +96,9 @@ export function createMoments(db: SqlDb): Moments {
      ORDER BY rs.completion_node_id LIMIT 1`,
   );
   const userBefore = db.prepare<NodeRow>(
-    `SELECT id, thread_id, run_id, role, kind, content, data, status, created_at FROM nodes
-     WHERE thread_id = ? AND id <= ? AND role = 'user' AND kind = 'message' ORDER BY id DESC LIMIT 1`,
+    `SELECT id, thread_id, run_id, role, kind, content, data, status, source_app, created_at FROM nodes
+     WHERE thread_id = ? AND id <= ? AND role = 'user' AND kind = 'message' AND source_app IS NULL
+     ORDER BY id DESC LIMIT 1`,
   );
   const recentStmt = db.prepare<StepRow>(
     `${STEP_SELECT} WHERE ${ELIGIBLE} AND n.created_at >= ? AND n.created_at < ?

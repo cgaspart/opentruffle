@@ -275,20 +275,28 @@ export function scaffoldApp(o: {
   const renameModule = (s: string) => s.replaceAll('hello_app', module).replaceAll('hello-app', `${slug}-app`);
   edit('opentruffle.app.yaml', (s) =>
     renameModule(s)
-      .replace(/^bundle_id: .*$/m, `bundle_id: ${bundleId}`)
-      .replace(/^name: .*$/m, `name: ${yamlQuote(name)}`)
-      .replace(/^version: .*$/m, 'version: 0.1.0')
-      .replace(/^description: .*$/m, `description: ${yamlQuote(o.description ?? `${name}: an opentruffle app.`)}`)
-      .replace(/What should Hello call you\?/g, `What should ${name} call you?`)
-      .replace(/\*\*Hello is connected\.\*\*/g, `**${name} is connected.**`),
+      .replace(/^bundle_id: .*$/m, () => `bundle_id: ${bundleId}`)
+      .replace(/^name: .*$/m, () => `name: ${yamlQuote(name)}`)
+      .replace(/^version: .*$/m, () => 'version: 0.1.0')
+      .replace(/^description: .*$/m, () => `description: ${yamlQuote(o.description ?? `${name}: an opentruffle app.`)}`)
+      .replace(/What should Hello call you\?/g, () => `What should ${name} call you?`)
+      .replace(/\*\*Hello is connected\.\*\*/g, () => `**${name} is connected.**`),
   );
   edit('Containerfile', renameModule);
   edit('pyproject.toml', (s) =>
-    renameModule(s).replace(/^description = .*$/m, `description = ${JSON.stringify(`${name} (opentruffle app)`)}`),
+    renameModule(s).replace(
+      /^description = .*$/m,
+      () => `description = ${JSON.stringify(`${name} (opentruffle app)`)}`,
+    ),
   );
-  edit('README.md', (s) => renameModule(s).replace(/^# .*$/m, `# ${name}`));
-  edit(join(module, 'app.py'), (s) => s.replace(/(App\(\s*)"hello"/, `$1"${slug}"`));
-  edit(join(module, '__init__.py'), (s) => s.replace(/^"""Hello: .*"""$/m, `"""${name}: an opentruffle app."""`));
+  edit('README.md', (s) => renameModule(s).replace(/^# .*$/m, () => `# ${name}`));
+  edit(join(module, 'app.py'), (s) => s.replace(/(App\(\s*)"hello"/, (_, p: string) => `${p}"${slug}"`));
+  edit(join(module, '__init__.py'), (s) =>
+    s.replace(
+      /^"""Hello: .*"""$/m,
+      () => `"""${name.replace(/\\/g, '\\\\').replace(/"""/g, '\\"\\"\\"')}: an opentruffle app."""`,
+    ),
+  );
   const files: string[] = [];
   const walk = (d: string) => {
     for (const e of readdirSync(d, { withFileTypes: true })) {

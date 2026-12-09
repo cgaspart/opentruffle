@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { envOverrides, loadConfig } from '@opentruffle/kernel';
 import { type OtConfig, OtConfig as OtConfigSchema, PORTS } from '@opentruffle/shared';
-import { credentialsPath, readCredentials, type StoredCredentials } from './credentials.js';
+import { credentialsPath, readCredentials, readCredentialsLenient, type StoredCredentials } from './credentials.js';
 import { CliError, EXIT } from './exit.js';
 import { ApiClient } from './http/client.js';
 import type { Transport, TransportOptions } from './http/transport.js';
@@ -196,12 +196,13 @@ export class Ctx {
     return normalizeUrl(creds.url) === normalizeUrl(this.baseUrl()) ? creds.api_key : undefined;
   }
 
-  private caPem(): string | undefined {
-    const creds = this.credentials();
-    const file =
-      this.opts.ca ??
-      this.env.OT_CA_FILE ??
-      (creds && normalizeUrl(creds.url) === normalizeUrl(this.baseUrl()) ? creds.ca_file : undefined);
+  private caPem(baseUrl: string): string | undefined {
+    const explicit = this.opts.ca ?? this.env.OT_CA_FILE;
+    let file = explicit;
+    if (!file && baseUrl.startsWith('https://')) {
+      const creds = this.cachedCreds !== undefined ? this.cachedCreds : readCredentialsLenient(this.credentialsFile());
+      if (creds && normalizeUrl(creds.url) === normalizeUrl(baseUrl)) file = creds.ca_file;
+    }
     if (!file) return undefined;
     try {
       return readFileSync(file, 'utf8');
@@ -220,7 +221,7 @@ export class Ctx {
         EXIT.auth,
       );
     }
-    const ca = o.ca ?? this.caPem();
+    const ca = o.ca ?? this.caPem(baseUrl);
     // An insecure client never carries credentials (see TransportOptions.insecure).
     if (o.insecure && (apiKey || o.auth !== false)) throw new CliError('an unverified connection cannot authenticate');
     const transportOpts = { ...(ca ? { ca } : {}), ...(o.insecure ? { insecure: true } : {}) };

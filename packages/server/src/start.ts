@@ -66,7 +66,10 @@ export async function startOpentruffle(o: StartOptions = {}): Promise<Opentruffl
   const app = createApp(core, { webDir: web, ...(trustedOrigins ? { trustedOrigins } : {}) });
   let server: RunningServer;
   try {
-    server = await listen(core, app, listenOpts);
+    server = await listen(core, app, {
+      ...listenOpts,
+      ...(trustedOrigins && !listenOpts?.trustedOrigins ? { trustedOrigins } : {}),
+    });
   } catch (err) {
     await app.close();
     await core.stop();

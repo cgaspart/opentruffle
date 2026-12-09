@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  closeSync,
   copyFileSync,
   createReadStream,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -86,6 +89,36 @@ export function hasPdfMagic(bytes: Uint8Array): boolean {
     bytes[3] === 0x46 &&
     bytes[4] === 0x2d
   );
+}
+
+const MP4_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/x-m4v']);
+const EBML_VIDEO_MIMES = new Set(['video/webm', 'video/x-matroska']);
+
+/**
+ * Validate video container magic bytes before queueing host ffprobe/ffmpeg analysis (N-CR-2):
+ * ISO BMFF `ftyp` at offset 4 for MP4/MOV/M4V; EBML `1A 45 DF A3` at offset 0 for WebM/MKV.
+ */
+export function hasVideoMagic(bytes: Uint8Array, mime: string): boolean {
+  const base = mime.split(';')[0]!.trim().toLowerCase();
+  if (MP4_VIDEO_MIMES.has(base)) {
+    return bytes.byteLength >= 8 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70;
+  }
+  if (EBML_VIDEO_MIMES.has(base)) {
+    return bytes.byteLength >= 4 && bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3;
+  }
+  return false;
+}
+
+/** Read at most `maxBytes` from the start of a file on disk without buffering the whole file. */
+function readFileHead(path: string, maxBytes: number): Buffer {
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Magic-byte detection for raster image formats safe to pass to vision models. */
@@ -438,8 +471,9 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
       }
     }
     const meta = this.register(id, st.size, o);
-    if (st.size <= MAX_ATTACHMENT_BYTES) await this.afterStore(meta, readFileSync(p));
-    else if (VIDEO_MIMES.has(meta.mime.split(';')[0]!.trim().toLowerCase())) {
+    const head = readFileHead(p, 16);
+    if (st.size <= MAX_ATTACHMENT_BYTES) await this.afterStore(meta, head);
+    else if (VIDEO_MIMES.has(meta.mime.split(';')[0]!.trim().toLowerCase()) && hasVideoMagic(head, meta.mime)) {
       // Long videos are captioned from the file on disk (keyframes and audio), never buffered;
       // like short ones, also when stored with a caption of their own (see afterStore).
       this.queueCaption(meta.id);
@@ -497,9 +531,8 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
       this.queueCaption(meta.id);
     }
     // Videos are captioned from keyframes and their transcript (memory's caption job, ffmpeg),
-    // also when stored with a caption (an app's "Email attachment from …"): the captioner merges
-    // that caption into the analysis and skips videos it has already analysed.
-    if (VIDEO_MIMES.has(baseMime)) this.queueCaption(meta.id);
+    // only after validating container magic bytes (N-CR-2), also when stored with a caption.
+    if (VIDEO_MIMES.has(baseMime) && hasVideoMagic(bytes, baseMime)) this.queueCaption(meta.id);
   }
 
   /** Chunk and index extracted text as a `document` owner (recall, history search, Map). */
@@ -529,8 +562,9 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
   }
 
   /**
-   * Extract text now (optionally a page range for PDFs). Throws for unsupported types. PDFs stop
-   * at MAX_EXTRACT_CHARS / MAX_PDF_PAGES unless `limits` raises them (long-context jobs).
+   * Extract text now (optionally a page range for PDFs). Throws for unsupported types. PDFs, DOCX
+   * and text enforce `limits.maxChars` (default: MAX_EXTRACT_CHARS for PDFs; bounded read for text)
+   * and check file size via stat before reading into memory (N-MD-10).
    */
   async extract(
     id: string,
@@ -539,11 +573,45 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
   ): Promise<{ text: string; pages: number | null; truncated?: boolean }> {
     const meta = this.get(id);
     if (!meta) throw new Error(`attachment ${id} not found`);
-    const bytes = this.read(id);
-    if (!bytes) throw new Error(`attachment ${id} has no stored content`);
+    const p = this.path(id);
+    let size: number;
+    try {
+      const st = statSync(p);
+      if (!st.isFile()) throw new Error('not a file');
+      size = st.size;
+    } catch {
+      throw new Error(`attachment ${id} has no stored content`);
+    }
+    if (isTextMime(meta.mime)) {
+      const maxChars = limits?.maxChars;
+      if (maxChars !== undefined) {
+        // Read at most enough UTF-8 bytes for maxChars code units (+ 1 extra code point to detect truncation).
+        const maxBytes = Math.min(MAX_ATTACHMENT_BYTES, maxChars * 4 + 16);
+        const bytes = size > maxBytes ? readFileHead(p, maxBytes) : readFileSync(p);
+        const raw = bytes.toString('utf8');
+        if (raw.length > maxChars || size > maxBytes) {
+          return { text: raw.slice(0, maxChars), pages: null, truncated: true };
+        }
+        return { text: raw, pages: null, truncated: false };
+      }
+      if (size > MAX_ATTACHMENT_BYTES) {
+        throw new Error(`attachment ${id} exceeds extraction size limit (${MAX_ATTACHMENT_BYTES} bytes)`);
+      }
+      return { text: readFileSync(p, 'utf8'), pages: null };
+    }
+    if (size > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`attachment ${id} exceeds extraction size limit (${MAX_ATTACHMENT_BYTES} bytes)`);
+    }
+    const bytes = readFileSync(p);
     if (isPdfMime(meta.mime)) return pdfPages(bytes, pages, limits);
-    if (isDocxMime(meta.mime)) return { text: await docxText(bytes), pages: null };
-    if (isTextMime(meta.mime)) return { text: bytes.toString('utf8'), pages: null };
+    if (isDocxMime(meta.mime)) {
+      const text = await docxText(bytes);
+      const maxChars = limits?.maxChars;
+      if (maxChars !== undefined && text.length > maxChars) {
+        return { text: text.slice(0, maxChars), pages: null, truncated: true };
+      }
+      return { text, pages: null, ...(maxChars !== undefined ? { truncated: false } : {}) };
+    }
     throw new Error(`cannot extract text from ${meta.mime}`);
   }
 
@@ -566,8 +634,15 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
       this.dataUrls.set(id, cached);
       return cached;
     }
-    const bytes = this.read(id);
-    if (!bytes || bytes.byteLength > MAX_IMAGE_DATA_URL_BYTES) return null;
+    const p = this.path(id);
+    try {
+      const st = statSync(p);
+      if (!st.isFile() || st.size > MAX_IMAGE_DATA_URL_BYTES) return null;
+    } catch {
+      return null;
+    }
+    const bytes = readFileSync(p);
+    if (bytes.byteLength > MAX_IMAGE_DATA_URL_BYTES) return null;
     const detected = detectRasterImageMime(bytes);
     if (!detected) return null;
     const url = `data:${detected};base64,${bytes.toString('base64')}`;

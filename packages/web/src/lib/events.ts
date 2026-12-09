@@ -124,6 +124,10 @@ export function applyEvent(qc: QueryClient, e: BusEvent): void {
     case 'ambient.state':
       useConnectionStore.getState().setAmbient(e.payload.state);
       break;
+    case 'app.installed':
+    case 'app.updated':
+      void qc.invalidateQueries({ queryKey: qk.toolIcons });
+      break;
     default:
       break;
   }

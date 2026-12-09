@@ -18,13 +18,20 @@ export function hungarian(weights: readonly (readonly number[])[]): number[] {
   const cols = rows > 0 ? Math.max(...weights.map((r) => r.length)) : 0;
   if (rows === 0 || cols === 0) return new Array(rows).fill(-1);
   const n = Math.max(rows, cols);
-  let maxW = 0;
-  for (const r of weights) for (const w of r) if (w > maxW) maxW = w;
-  // Minimise cost = maxW − weight on the square, zero-padded matrix (1-indexed potentials).
-  const cost = (i: number, j: number): number => {
-    const w = i < rows && j < (weights[i]?.length ?? 0) ? Math.max(0, weights[i]![j]!) : 0;
-    return maxW - w;
+  const cleanWeight = (i: number, j: number): number => {
+    const w = i < rows && j < (weights[i]?.length ?? 0) ? weights[i]![j]! : 0;
+    return Number.isFinite(w) && w > 0 ? w : 0;
   };
+  let maxW = 0;
+  for (let i = 0; i < rows; i++) {
+    const r = weights[i]!;
+    for (let j = 0; j < r.length; j++) {
+      const w = cleanWeight(i, j);
+      if (w > maxW) maxW = w;
+    }
+  }
+  // Minimise cost = maxW − weight on the square, zero-padded matrix (1-indexed potentials).
+  const cost = (i: number, j: number): number => maxW - cleanWeight(i, j);
   const u = new Float64Array(n + 1);
   const v = new Float64Array(n + 1);
   const p = new Int32Array(n + 1); // p[j] = row matched to column j (1-indexed), 0 = none
@@ -51,6 +58,7 @@ export function hungarian(weights: readonly (readonly number[])[]): number[] {
           j1 = j;
         }
       }
+      if (j1 === 0 || !Number.isFinite(delta)) break;
       for (let j = 0; j <= n; j++) {
         if (used[j]) {
           u[p[j]!] = u[p[j]!]! + delta;
@@ -61,6 +69,7 @@ export function hungarian(weights: readonly (readonly number[])[]): number[] {
       }
       j0 = j1;
     } while (p[j0] !== 0);
+    if (j0 === 0) continue;
     do {
       const j1 = way[j0]!;
       p[j0] = p[j1]!;
@@ -70,7 +79,7 @@ export function hungarian(weights: readonly (readonly number[])[]): number[] {
   const out = new Array<number>(rows).fill(-1);
   for (let j = 1; j <= n; j++) {
     const i = p[j]! - 1;
-    if (i >= 0 && i < rows && j - 1 < (weights[i]?.length ?? 0) && weights[i]![j - 1]! > 0) out[i] = j - 1;
+    if (i >= 0 && i < rows && cleanWeight(i, j - 1) > 0) out[i] = j - 1;
   }
   return out;
 }
@@ -131,10 +140,22 @@ export function assignStableIds(
     if (siblings.length === 0) return;
     const depth = siblings[0]!.depth;
     const pool = (prevByDepth.get(depth) ?? []).filter((p) => !used.has(p.id));
-    const sims = siblings.map((s) => pool.map((p) => dot(s.centroid, p.centroid)));
+    const sims = siblings.map((s) =>
+      pool.map((p) => {
+        const d = dot(s.centroid, p.centroid);
+        return Number.isFinite(d) ? d : 0;
+      }),
+    );
     const reach = pool
-      .map((p, j) => ({ p, j, best: Math.max(...sims.map((r) => r[j]!)) }))
-      .filter((c) => c.best > threshold)
+      .map((p, j) => {
+        let best = Number.NEGATIVE_INFINITY;
+        for (const r of sims) {
+          const v = r[j]!;
+          if (Number.isFinite(v) && v > best) best = v;
+        }
+        return { p, j, best };
+      })
+      .filter((c) => Number.isFinite(c.best) && c.best > threshold)
       .sort((a, b) => b.best - a.best || (a.p.id < b.p.id ? -1 : 1))
       .slice(0, maxCandidates);
     const weights = sims.map((r) => reach.map((c) => (r[c.j]! > threshold ? r[c.j]! : 0)));

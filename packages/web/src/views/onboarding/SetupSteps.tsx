@@ -246,6 +246,13 @@ export function RemoteStep({ next, back }: StepProps) {
             <Spinner size={14} /> Checking…
           </p>
         )
+      ) : r.tailscale === 'not_installed' ? (
+        <div className="flex flex-col items-start gap-3">
+          <RemoteAccessBody r={r} />
+          <Button variant="primary" icon={<Globe size={16} />} disabled>
+            Turn on remote access
+          </Button>
+        </div>
       ) : r.on ? (
         <RemoteAccessBody r={r} />
       ) : (
@@ -438,6 +445,7 @@ export function DreamStep({ next, back }: StepProps) {
     onSuccess: (s) => {
       qc.setQueryData(sk.dreamSettings, s);
       void qc.invalidateQueries({ queryKey: qk.settings });
+      void qc.invalidateQueries({ queryKey: qk.dreamOverview });
       next();
     },
   });

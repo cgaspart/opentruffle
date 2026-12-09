@@ -95,90 +95,130 @@ const BLOCK = new Set([
 const CHROME =
   'nav, footer, aside, header, form, [role="navigation"], [role="banner"], [role="contentinfo"], [aria-hidden="true"]';
 
+const MAX_WALK_DEPTH = 128;
+const MAX_WALK_NODES = 100_000;
+const MAX_LIST_INDENT = 12;
+const MAX_READABILITY_HTML_BYTES = 512 * 1024;
+
 function abs(url: string | null | undefined, base: string): string | undefined {
   if (!url) return undefined;
   try {
-    return new URL(url.trim(), base).toString();
+    const u = new URL(url.trim(), base);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.toString() : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** Flatten an element tree to text with paragraph breaks, `#` headings, `-` list items and fenced code. */
+type WalkFrame = { kind: 'node'; node: DomNode; depth: number; listDepth: number } | { kind: 'text'; text: string };
+
+/**
+ * Iteratively flatten an element tree to text with paragraph breaks, `#` headings, `-` list items
+ * and fenced code. Bounded in depth, total visited nodes, and list indentation to prevent stack
+ * overflow or O(N^2) nested-list DoS on adversarial HTML (HI-2).
+ */
 export function nodeToText(root: DomNode): string {
   const out: string[] = [];
-  const walk = (node: DomNode, listDepth: number): void => {
+  const stack: WalkFrame[] = [{ kind: 'node', node: root, depth: 0, listDepth: 0 }];
+  let visited = 0;
+
+  const pushChildren = (node: DomNode, depth: number, listDepth: number) => {
+    if (depth > MAX_WALK_DEPTH) return;
+    const kids = node.childNodes;
+    for (let i = kids.length - 1; i >= 0; i--) {
+      stack.push({ kind: 'node', node: kids[i]!, depth, listDepth });
+    }
+  };
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === 'text') {
+      out.push(frame.text);
+      continue;
+    }
+    if (++visited > MAX_WALK_NODES) break;
+    const { node, depth, listDepth } = frame;
     if (node.nodeType === 3) {
       out.push((node.textContent ?? '').replace(/\s+/g, ' '));
-      return;
+      continue;
     }
-    if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return;
+    if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) continue;
     const tag = node.nodeName.toLowerCase();
-    if (SKIP.has(tag)) return;
-    const kids = () => {
-      for (let i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i]!, listDepth);
-    };
+    if (SKIP.has(tag)) continue;
     if (tag === 'br') {
       out.push('\n');
-      return;
+      continue;
     }
     if (tag === 'hr') {
       out.push('\n\n---\n\n');
-      return;
+      continue;
     }
     if (/^h[1-6]$/.test(tag)) {
       out.push(`\n\n${'#'.repeat(Number(tag[1]))} `);
-      kids();
-      out.push('\n\n');
-      return;
+      stack.push({ kind: 'text', text: '\n\n' });
+      pushChildren(node, depth + 1, listDepth);
+      continue;
     }
     if (tag === 'pre') {
       out.push(`\n\n\`\`\`\n${(node.textContent ?? '').replace(/\n+$/, '')}\n\`\`\`\n\n`);
-      return;
+      continue;
     }
     if (tag === 'code') {
       const t = (node.textContent ?? '').trim();
       if (t) out.push(`\`${t}\``);
-      return;
+      continue;
     }
     if (tag === 'img') {
       const alt = squash(node.getAttribute?.('alt'));
       if (alt) out.push(` [image: ${alt}] `);
-      return;
+      continue;
     }
     if (tag === 'ul' || tag === 'ol') {
       out.push('\n');
-      let n = 0;
-      for (let i = 0; i < node.childNodes.length; i++) {
-        const child = node.childNodes[i]!;
-        if (child.nodeType === 1 && child.nodeName.toLowerCase() === 'li') {
-          n++;
-          out.push(`\n${'  '.repeat(listDepth)}${tag === 'ol' ? `${n}.` : '-'} `);
-          for (let j = 0; j < child.childNodes.length; j++) walk(child.childNodes[j]!, listDepth + 1);
-        } else walk(child, listDepth + 1);
+      stack.push({ kind: 'text', text: '\n\n' });
+      if (depth + 1 <= MAX_WALK_DEPTH) {
+        const nextListDepth = Math.min(listDepth + 1, MAX_LIST_INDENT);
+        const indent = '  '.repeat(Math.min(listDepth, MAX_LIST_INDENT));
+        const kids = node.childNodes;
+        const itemNums = new Array<number>(kids.length).fill(0);
+        let n = 0;
+        for (let i = 0; i < kids.length; i++) {
+          const ch = kids[i]!;
+          if (ch.nodeType === 1 && ch.nodeName.toLowerCase() === 'li') itemNums[i] = ++n;
+        }
+        for (let i = kids.length - 1; i >= 0; i--) {
+          const child = kids[i]!;
+          if (itemNums[i]! > 0) {
+            pushChildren(child, depth + 2, nextListDepth);
+            stack.push({
+              kind: 'text',
+              text: `\n${indent}${tag === 'ol' ? `${itemNums[i]}.` : '-'} `,
+            });
+          } else {
+            stack.push({ kind: 'node', node: child, depth: depth + 1, listDepth: nextListDepth });
+          }
+        }
       }
-      out.push('\n\n');
-      return;
+      continue;
     }
     if (tag === 'tr') {
       out.push('\n');
-      kids();
-      return;
+      pushChildren(node, depth + 1, listDepth);
+      continue;
     }
     if (tag === 'td' || tag === 'th') {
       out.push(' | ');
-      kids();
-      return;
+      pushChildren(node, depth + 1, listDepth);
+      continue;
     }
     if (tag === 'li' || BLOCK.has(tag)) {
       out.push('\n\n');
-      kids();
-      out.push('\n\n');
-      return;
+      stack.push({ kind: 'text', text: '\n\n' });
+      pushChildren(node, depth + 1, listDepth);
+      continue;
     }
-    kids();
-  };
-  walk(root, 0);
+    pushChildren(node, depth + 1, listDepth);
+  }
   return out
     .join('')
     .split('\n')
@@ -240,29 +280,31 @@ export function extractPage(html: string, url: string): ExtractedPage {
   let article = false;
   let title = meta.title ?? '';
   let byline: string | undefined;
-  try {
-    // Readability mutates the document it reads, so it gets its own copy.
-    const { document: copy } = parseHTML(html) as unknown as { document: DomDocument };
-    const parsed = new Readability<DomNode>(copy as never, {
-      serializer: (n: unknown) => n as DomNode,
-      charThreshold: 300,
-    }).parse();
-    if (parsed?.content) {
-      const t = nodeToText(parsed.content);
-      if (t.length >= 200) {
-        text = t;
-        article = true;
-        if (parsed.title) title = squash(parsed.title);
-        if (parsed.byline) byline = squash(parsed.byline);
-        if (meta.published === undefined) {
-          const p = toMs(parsed.publishedTime);
-          if (p !== undefined) meta.published = p;
+  if (html.length <= MAX_READABILITY_HTML_BYTES) {
+    try {
+      // Readability mutates the document it reads, so it gets its own copy (skipped for very large HTML, HI-2).
+      const { document: copy } = parseHTML(html) as unknown as { document: DomDocument };
+      const parsed = new Readability<DomNode>(copy as never, {
+        serializer: (n: unknown) => n as DomNode,
+        charThreshold: 300,
+      }).parse();
+      if (parsed?.content) {
+        const t = nodeToText(parsed.content);
+        if (t.length >= 200) {
+          text = t;
+          article = true;
+          if (parsed.title) title = squash(parsed.title);
+          if (parsed.byline) byline = squash(parsed.byline);
+          if (meta.published === undefined) {
+            const p = toMs(parsed.publishedTime);
+            if (p !== undefined) meta.published = p;
+          }
+          if (!meta.siteName && parsed.siteName) meta.siteName = squash(parsed.siteName);
         }
-        if (!meta.siteName && parsed.siteName) meta.siteName = squash(parsed.siteName);
       }
+    } catch {
+      // Readability rejects some documents (frameset pages, huge DOMs): fall back below.
     }
-  } catch {
-    // Readability rejects some documents (frameset pages, huge DOMs): fall back below.
   }
   if (!article && document.body) {
     const chrome = document.querySelectorAll(CHROME);

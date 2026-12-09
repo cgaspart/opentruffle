@@ -3,6 +3,7 @@
 // an IANA zone, and parsing of the date strings tools receive from the model.
 // ---------------------------------------------------------------------------
 
+const MAX_CACHE = 256;
 const zoneCache = new Map<string, boolean>();
 
 /** Is `tz` an IANA zone name Intl understands (`Europe/Berlin`, `UTC`)? */
@@ -15,6 +16,10 @@ export function isValidTimeZone(tz: string | undefined | null): tz is string {
       ok = true;
     } catch {
       ok = false;
+    }
+    if (zoneCache.size >= MAX_CACHE) {
+      const oldest = zoneCache.keys().next().value;
+      if (oldest !== undefined) zoneCache.delete(oldest);
     }
     zoneCache.set(tz, ok);
   }
@@ -37,6 +42,10 @@ function partsFormatter(tz: string): Intl.DateTimeFormat {
       minute: '2-digit',
       second: '2-digit',
     });
+    if (partsFormatters.size >= MAX_CACHE) {
+      const oldest = partsFormatters.keys().next().value;
+      if (oldest !== undefined) partsFormatters.delete(oldest);
+    }
     partsFormatters.set(tz, f);
   }
   return f;
@@ -158,6 +167,13 @@ export function humanRange(start: number, end: number, tz: string, allDay: boole
 const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const LOCAL_DATETIME = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
 
+/** Verify calendar date and wall-clock ranges without silent JS Date rollover (e.g. 2026-02-31, 2026-99-99). */
+function isValidWallClock(y: number, mo: number, d: number, h: number, mi: number, s: number): boolean {
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59) return false;
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  return probe.getUTCFullYear() === y && probe.getUTCMonth() === mo - 1 && probe.getUTCDate() === d;
+}
+
 /**
  * Parse a date the model gave us: `2026-12-09` (local midnight in `tz`), `2026-12-09T10:00`
  * (wall clock in `tz`), a full ISO 8601 instant with offset, or epoch ms. Returns NaN when invalid.
@@ -167,13 +183,27 @@ export function parseWhen(input: string | number, tz: string): number {
   const s = input.trim();
   if (/^\d{11,14}$/.test(s)) return Number(s);
   let m = DATE_ONLY.exec(s);
-  if (m) return zonedToMs({ year: +m[1]!, month: +m[2]!, day: +m[3]!, hour: 0, minute: 0, second: 0 }, tz);
+  if (m) {
+    const [y, mo, d] = [+m[1]!, +m[2]!, +m[3]!];
+    if (!isValidWallClock(y, mo, d, 0, 0, 0)) return Number.NaN;
+    return zonedToMs({ year: y, month: mo, day: d, hour: 0, minute: 0, second: 0 }, tz);
+  }
   m = LOCAL_DATETIME.exec(s);
   if (m) {
-    return zonedToMs(
-      { year: +m[1]!, month: +m[2]!, day: +m[3]!, hour: +m[4]!, minute: +m[5]!, second: m[6] ? +m[6] : 0 },
-      tz,
-    );
+    const [y, mo, d, h, mi, sec] = [+m[1]!, +m[2]!, +m[3]!, +m[4]!, +m[5]!, m[6] ? +m[6] : 0];
+    if (!isValidWallClock(y, mo, d, h, mi, sec)) return Number.NaN;
+    return zonedToMs({ year: y, month: mo, day: d, hour: h, minute: mi, second: sec }, tz);
+  }
+  // Reject ISO-like strings with invalid calendar dates (e.g. 2026-02-31T10:00Z) before Date.parse rolls them over.
+  const isoPrefix = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(s);
+  if (isoPrefix) {
+    const [y, mo, d] = [+isoPrefix[1]!, +isoPrefix[2]!, +isoPrefix[3]!];
+    const [h, mi, sec] = [
+      isoPrefix[4] ? +isoPrefix[4] : 0,
+      isoPrefix[5] ? +isoPrefix[5] : 0,
+      isoPrefix[6] ? +isoPrefix[6] : 0,
+    ];
+    if (!isValidWallClock(y, mo, d, h, mi, sec)) return Number.NaN;
   }
   return Date.parse(s);
 }
@@ -181,8 +211,11 @@ export function parseWhen(input: string | number, tz: string): number {
 /** Is the string a date without a time (`2026-12-09`)? */
 export const isDateOnly = (s: string): boolean => DATE_ONLY.test(s.trim());
 
-/** `20261209` → wall clock at midnight. */
+/** `2026-12-09` → wall clock at midnight (null on invalid calendar dates). */
 export function dateParts(s: string): WallClock | null {
   const m = DATE_ONLY.exec(s.trim());
-  return m ? { year: +m[1]!, month: +m[2]!, day: +m[3]!, hour: 0, minute: 0, second: 0 } : null;
+  if (!m) return null;
+  const [y, mo, d] = [+m[1]!, +m[2]!, +m[3]!];
+  if (!isValidWallClock(y, mo, d, 0, 0, 0)) return null;
+  return { year: y, month: mo, day: d, hour: 0, minute: 0, second: 0 };
 }

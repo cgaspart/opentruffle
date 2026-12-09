@@ -36,7 +36,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -71,6 +71,7 @@ import {
 } from '@opentruffle/shared';
 import { createFakeSpeechEngine } from '@opentruffle/speech';
 import { E2E_CONTROL_PORT, E2E_PASSPHRASE, E2E_PORT } from './config.ts';
+import { BodyTooLargeError, createResetQueue, readLimitedBody, writeJson } from './control-http.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../../..');
@@ -410,7 +411,7 @@ async function stopBox(): Promise<void> {
   if (ot) await ot.stop();
 }
 
-let resetting: Promise<void> = Promise.resolve();
+const enqueueReset = createResetQueue();
 /** mock-llm's LoRA table as the seeded box left it (both templates share it). */
 let seededAdapters: { path: string; scale: number }[] = [];
 
@@ -437,35 +438,14 @@ const pushes: CapturedPush[] = [];
 let ready = false;
 let report: SeedReport | null = null;
 
-const readBody = (req: IncomingMessage): Promise<Buffer> =>
-  new Promise((ok, fail) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => chunks.push(c));
-    req.on('end', () => ok(Buffer.concat(chunks)));
-    req.on('error', fail);
-  });
-
-const json = (res: ServerResponse, status: number, body: unknown) => {
-  res.writeHead(status, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-  res.end(JSON.stringify(body));
-};
-
 const control = createServer((req, res) => {
   void (async () => {
     const url = new URL(req.url ?? '/', controlUrl);
     const path = url.pathname;
     try {
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204, {
-          'access-control-allow-origin': '*',
-          'access-control-allow-methods': 'GET, POST, DELETE',
-          'access-control-allow-headers': '*',
-        });
-        return res.end();
-      }
       if (req.method === 'GET' && path === '/state') {
-        if (!ready) return json(res, 503, { ready: false });
-        return json(res, 200, {
+        if (!ready) return writeJson(res, 503, { ready: false });
+        return writeJson(res, 200, {
           ready: true,
           url: baseUrl,
           mock_llm: mockHandle.url,
@@ -476,22 +456,21 @@ const control = createServer((req, res) => {
         });
       }
       if (req.method === 'POST' && path === '/reset') {
-        if (!ready) return json(res, 503, { error: 'not ready' });
-        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as { box?: string };
+        if (!ready) return writeJson(res, 503, { error: 'not ready' });
+        const body = JSON.parse((await readLimitedBody(req)).toString('utf8') || '{}') as { box?: string };
         const box = body.box === 'fresh' ? 'fresh' : 'ready';
-        resetting = resetting.then(() => reset(box));
-        await resetting;
-        return json(res, 200, { ok: true, box, url: baseUrl });
+        await enqueueReset(() => reset(box));
+        return writeJson(res, 200, { ok: true, box, url: baseUrl });
       }
-      if (req.method === 'GET' && path === '/push') return json(res, 200, { pushes });
+      if (req.method === 'GET' && path === '/push') return writeJson(res, 200, { pushes });
       if (req.method === 'GET' && path === '/mock-llm/requests') {
-        return json(res, 200, {
+        return writeJson(res, 200, {
           requests: mock.requests.map((r) => ({ path: r.path, scenario: r.scenario ?? null, at: r.at })),
         });
       }
       // The mock push service: subscriptions created in the browser point here (§7.3 Push).
       if (req.method === 'POST' && path.startsWith('/push/')) {
-        const body = await readBody(req);
+        const body = await readLimitedBody(req);
         const headers: Record<string, string> = {};
         for (const [k, v] of Object.entries(req.headers)) if (typeof v === 'string') headers[k] = v;
         pushes.push({
@@ -503,10 +482,11 @@ const control = createServer((req, res) => {
         res.writeHead(201);
         return res.end();
       }
-      return json(res, 404, { error: 'not found' });
+      return writeJson(res, 404, { error: 'not found' });
     } catch (err) {
+      if (err instanceof BodyTooLargeError) return writeJson(res, 413, { error: err.message });
       log.error('control request failed', { path, err });
-      return json(res, 500, { error: String((err as Error)?.message ?? err) });
+      return writeJson(res, 500, { error: String((err as Error)?.message ?? err) });
     }
   })();
 });

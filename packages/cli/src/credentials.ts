@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -39,13 +40,26 @@ export function readCredentials(path: string): StoredCredentials | null {
   return parsed.data;
 }
 
+export function readCredentialsLenient(path: string): StoredCredentials | null {
+  try {
+    return readCredentials(path);
+  } catch {
+    return null;
+  }
+}
+
 export function writeCredentials(path: string, creds: StoredCredentials): void {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, `${JSON.stringify(creds, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, path);
+  const tmp = `${path}.tmp-${randomBytes(6).toString('hex')}`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(creds, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 export function removeCredentials(path: string): boolean {

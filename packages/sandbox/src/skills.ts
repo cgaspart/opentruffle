@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SqlDb } from '@opentruffle/shared';
@@ -107,6 +107,24 @@ function isFile(p: string): boolean {
   }
 }
 
+function readBoundedUtf8(file: string, maxBytes: number): { text: string; bytesTruncated: boolean } {
+  const st = statSync(file);
+  const toRead = Math.min(st.size, maxBytes);
+  const fd = openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(toRead);
+    let off = 0;
+    while (off < toRead) {
+      const n = readSync(fd, buf, off, toRead - off, off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return { text: buf.subarray(0, off).toString('utf8'), bytesTruncated: st.size > maxBytes };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function folderSkills(root: string, source: SkillInfo['source']): SkillInfo[] {
   if (!existsSync(root)) return [];
   const out: SkillInfo[] = [];
@@ -116,7 +134,7 @@ function folderSkills(root: string, source: SkillInfo['source']): SkillInfo[] {
     if (!isFile(md)) continue;
     let meta: ReturnType<typeof parseSkillFrontMatter>;
     try {
-      meta = parseSkillFrontMatter(readFileSync(md, 'utf8'));
+      meta = parseSkillFrontMatter(readBoundedUtf8(md, SKILL_LIMITS.maxChars * 4).text);
     } catch {
       continue;
     }
@@ -196,9 +214,9 @@ export function createSkillLibrary(o: { db?: SqlDb; dataSkillsDir?: string; bund
         if (!realpathSync(target).startsWith(realpathSync(dir) + sep)) return null;
         file = target;
       }
-      let text = readFileSync(file, 'utf8');
-      const truncated = text.length > SKILL_LIMITS.maxChars || statSync(file).size > SKILL_LIMITS.maxChars * 4;
-      if (truncated) text = text.slice(0, SKILL_LIMITS.maxChars);
+      const { text: rawText, bytesTruncated } = readBoundedUtf8(file, SKILL_LIMITS.maxChars * 4);
+      const truncated = bytesTruncated || rawText.length > SKILL_LIMITS.maxChars;
+      const text = truncated ? rawText.slice(0, SKILL_LIMITS.maxChars) : rawText;
       return {
         skill,
         file: relative(dir, file).split(sep).join('/'),

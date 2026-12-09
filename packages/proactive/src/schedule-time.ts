@@ -47,10 +47,16 @@ export function allowedAt(spec: ScheduleSpec, ts: number, tz: string): boolean {
 }
 
 /**
- * The earliest instant ≥ `ts` at which the spec allows firing. Returns null when no allowed
+ * The earliest instant ≥ `ts` at which the spec allows firing. For `times` and `cron` specs
+ * landing on a disallowed day, advances to the next actual scheduled occurrence on an allowed
+ * day rather than 00:00 midnight (avoiding double-fires, MD-4). Returns null when no allowed
  * instant exists (every day forbidden).
  */
 export function fitAllowed(spec: ScheduleSpec, ts: number, tz: string): number | null {
+  if (spec.kind === 'times' || spec.kind === 'cron') {
+    if (allowedAt(spec, ts, tz)) return ts;
+    return nextTick(spec, ts, tz);
+  }
   let t = ts;
   for (let i = 0; i < MAX_STEPS; i++) {
     const p = localParts(t, tz);

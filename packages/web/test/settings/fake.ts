@@ -965,6 +965,7 @@ export class SettingsBackend extends MockBackend {
         this.json(res, 200, this.updatesView());
       }),
       r('POST', '/system/updates/download', ({ res }) => {
+        if (this.st.settings.airgap) return this.err(res, 409, 'airgap', 'update downloads are off in air-gap mode');
         const u = this.st.updates;
         if (!u.can_download)
           return this.err(res, 501, 'download_unsupported', 'this box does not download releases itself');
@@ -974,6 +975,8 @@ export class SettingsBackend extends MockBackend {
       }),
       r('POST', '/system/updates/apply', ({ res }) => {
         const u = this.st.updates;
+        if (!u.downloaded && this.st.settings.airgap)
+          return this.err(res, 409, 'airgap', 'update downloads are off in air-gap mode');
         if (!u.available) return this.err(res, 409, 'not_staged', 'no downloaded update to apply');
         if (u.downloaded) this.st.updates = { ...u, applied: true };
         else if (u.can_download) this.startDownload(true);

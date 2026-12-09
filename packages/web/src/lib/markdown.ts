@@ -33,6 +33,59 @@ export function isBrowserSignInHref(href: string): boolean {
 
 const BARE_SIGN_IN = /(^|[\s(:])(\/api\/browser\/vnc\?[^\s)<>"'`\]]+)/g;
 
+function replaceBareSignIn(segment: string): string {
+  return segment.replace(BARE_SIGN_IN, (m, pre: string, path: string, offset: number, whole: string) => {
+    // `](/api/…)` is already a link target; `(/api/…)` without `]` is prose in parentheses.
+    if (pre === '(' && whole[offset - 1] === ']') return m;
+    if (pre === ':' && /https?$/i.test(whole.slice(Math.max(0, offset - 5), offset))) return m;
+    const trimmed = path.replace(/[.,;!?]+$/, '');
+    return `${pre}[Open the sign-in page](${trimmed})${path.slice(trimmed.length)}`;
+  });
+}
+
+/** Replace bare sign-in paths in plain prose while leaving CommonMark inline `` `...` `` code spans untouched. */
+function linkOutsideInlineCode(part: string): string {
+  if (!part.includes('`')) return replaceBareSignIn(part);
+  let out = '';
+  let plainStart = 0;
+  let i = 0;
+  while (i < part.length) {
+    if (part[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    let ticks = 1;
+    while (i + ticks < part.length && part[i + ticks] === '`') ticks += 1;
+    // Find the next run of *exactly* `ticks` backticks (CommonMark §6.1).
+    let close = -1;
+    let j = i + ticks;
+    while (j < part.length) {
+      if (part[j] !== '`') {
+        j += 1;
+        continue;
+      }
+      let run = 1;
+      while (j + run < part.length && part[j + run] === '`') run += 1;
+      if (run === ticks) {
+        close = j;
+        break;
+      }
+      j += run;
+    }
+    if (close === -1) {
+      // Unmatched backtick run: treat as literal prose.
+      i += ticks;
+      continue;
+    }
+    out += replaceBareSignIn(part.slice(plainStart, i));
+    out += part.slice(i, close + ticks);
+    i = close + ticks;
+    plainStart = i;
+  }
+  out += replaceBareSignIn(part.slice(plainStart));
+  return out;
+}
+
 /**
  * A bare sign-in path in a reply (`… sign in here: /api/browser/vnc?profile=amc`) becomes a
  * Markdown link, since Markdown only autolinks absolute URLs. Paths already inside a link, inline
@@ -42,16 +95,7 @@ export function linkBrowserSignIn(src: string): string {
   if (!src.includes(BROWSER_SIGN_IN)) return src;
   return src
     .split(/(^ {0,3}(?:```|~~~)[\s\S]*?(?:^ {0,3}(?:```|~~~)|(?![\s\S])))/m)
-    .map((part, i) => {
-      if (i % 2 === 1) return part;
-      return part.replace(BARE_SIGN_IN, (m, pre: string, path: string, offset: number, whole: string) => {
-        // `](/api/…)` is already a link target; `(/api/…)` without `]` is prose in parentheses.
-        if (pre === '(' && whole[offset - 1] === ']') return m;
-        if (pre === ':' && /https?$/i.test(whole.slice(Math.max(0, offset - 5), offset))) return m;
-        const trimmed = path.replace(/[.,;!?]+$/, '');
-        return `${pre}[Open the sign-in page](${trimmed})${path.slice(trimmed.length)}`;
-      });
-    })
+    .map((part, i) => (i % 2 === 1 ? part : linkOutsideInlineCode(part)))
     .join('');
 }
 
@@ -69,7 +113,14 @@ export function isAllowedClass(tagName: string, value: string): boolean {
 
 /** Outbound links built from model or connector data (link previews, citations): http(s) only. */
 export function isHttpUrl(href: string): boolean {
-  return /^https?:\/\//i.test(href.trim());
+  const s = href.trim();
+  if (!/^https?:\/\//i.test(s) || /\s/.test(s)) return false;
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 const escapeHtml = (s: string) =>

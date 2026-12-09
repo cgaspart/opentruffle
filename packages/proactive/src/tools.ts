@@ -1,6 +1,7 @@
 import {
   BUILTIN_TOOL_ARGS,
   type Schedule,
+  THREAD_IDS,
   type Tool,
   type ToolCtx,
   type ToolProvider,
@@ -95,6 +96,9 @@ export function proactiveTools(d: ProactiveToolDeps): Tool[] {
     async execute(args, c) {
       const p = parse(A.reminder_create, args);
       if (!p.ok) return p.res;
+      if ((c.trigger === 'proactive' || c.trigger === 'schedule') && p.data.thread_id === THREAD_IDS.system) {
+        return { content: 'Reminders cannot target the System thread.', isError: true };
+      }
       try {
         const threadId = p.data.thread_id ?? replyThread(c);
         const s = scheduler.reminder({
@@ -122,11 +126,21 @@ export function proactiveTools(d: ProactiveToolDeps): Tool[] {
       "Times are in the user's timezone.",
     inputSchema: schema(A.schedule_create),
     annotations: { readOnlyHint: false, destructiveHint: false },
-    async execute(args) {
+    async execute(args, c) {
       const p = parse(A.schedule_create, args);
       if (!p.ok) return p.res;
       if (p.data.action.type === 'app_cycle' || p.data.action.type === 'job') {
         return { content: 'Only prompt and tool actions can be scheduled from a conversation.', isError: true };
+      }
+      if (p.data.spec.kind === 'always') {
+        return { content: 'User schedules cannot use spec kind "always".', isError: true };
+      }
+      if (
+        (c.trigger === 'proactive' || c.trigger === 'schedule') &&
+        p.data.action.type === 'prompt' &&
+        (p.data.action.thread_id === THREAD_IDS.main || p.data.action.thread_id === THREAD_IDS.system)
+      ) {
+        return { content: 'Background schedules cannot target the Main or System thread.', isError: true };
       }
       try {
         const s = scheduler.create({ ...p.data, owner: 'user' });
@@ -157,12 +171,18 @@ export function proactiveTools(d: ProactiveToolDeps): Tool[] {
       'Change a schedule (name, spec, action, gate_tool, enabled). System automations can only be enabled or disabled.',
     inputSchema: schema(A.schedule_update),
     annotations: { readOnlyHint: false, destructiveHint: false },
-    async execute(args) {
+    async execute(args, c) {
       const p = parse(A.schedule_update, args);
       if (!p.ok) return p.res;
       const { id, ...patch } = p.data;
       try {
         const cur = scheduler.require(id);
+        if (cur.owner !== 'user' && (c.trigger === 'proactive' || c.trigger === 'schedule')) {
+          return {
+            content: `Background runs cannot modify ${cur.owner === 'system' ? 'system' : 'app'} schedules.`,
+            isError: true,
+          };
+        }
         if (cur.owner !== 'user' && Object.keys(patch).some((k) => k !== 'enabled')) {
           return {
             content: `${cur.name} is managed by ${cur.owner === 'system' ? 'the system' : 'its app'}; only "enabled" can change.`,
@@ -171,6 +191,16 @@ export function proactiveTools(d: ProactiveToolDeps): Tool[] {
         }
         if (patch.action && (patch.action.type === 'app_cycle' || patch.action.type === 'job')) {
           return { content: 'Only prompt and tool actions can be scheduled from a conversation.', isError: true };
+        }
+        if (cur.owner === 'user' && patch.spec?.kind === 'always') {
+          return { content: 'User schedules cannot use spec kind "always".', isError: true };
+        }
+        if (
+          (c.trigger === 'proactive' || c.trigger === 'schedule') &&
+          patch.action?.type === 'prompt' &&
+          (patch.action.thread_id === THREAD_IDS.main || patch.action.thread_id === THREAD_IDS.system)
+        ) {
+          return { content: 'Background schedules cannot target the Main or System thread.', isError: true };
         }
         const s = scheduler.update(id, patch);
         return { content: `Updated: ${describeSchedule(s, tz())}`, data: { schedule: s } };
@@ -184,7 +214,7 @@ export function proactiveTools(d: ProactiveToolDeps): Tool[] {
     name: 'schedule_delete',
     description: 'Delete one of the user’s schedules or reminders.',
     inputSchema: schema(A.schedule_delete),
-    annotations: { readOnlyHint: false, destructiveHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: true },
     async execute(args) {
       const p = parse(A.schedule_delete, args);
       if (!p.ok) return p.res;

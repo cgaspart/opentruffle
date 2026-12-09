@@ -23,7 +23,7 @@ import type {
   OAuthTokens,
 } from '@opentruffle/shared';
 import { type AppsRuntime, appDataDir, type RunnerKind, type StoredOAuthPlan } from './connections.js';
-import { BROWSER_PROFILE_RE, isContainedRelativePath } from './manifest.js';
+import { BROWSER_PROFILE_RE, isContainedRelativePath, isSafeValidatorRegex } from './manifest.js';
 import {
   buildAuthorizeUrl,
   type ClientCredentials,
@@ -214,9 +214,11 @@ const formHandler: StepHandler = {
           if (!s.optional) errors.push(`${s.label} is required`);
           continue;
         }
-        if (s.validator && !new RegExp(s.validator).test(value)) {
-          errors.push(`${s.label} is not valid`);
-          continue;
+        if (s.validator) {
+          if (!isSafeValidatorRegex(s.validator) || value.length > 4096 || !new RegExp(s.validator).test(value)) {
+            errors.push(`${s.label} is not valid`);
+            continue;
+          }
         }
         answers[s.id] = value;
       } else if (s.type === 'secret') {

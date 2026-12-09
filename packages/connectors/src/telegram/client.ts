@@ -43,7 +43,7 @@ export function grammyFetch(f: FetchLike): FetchLike {
       else s.addEventListener('abort', () => ac.abort());
       native = ac.signal;
     }
-    return f(input, { ...(rest as RequestInit), ...(native ? { signal: native } : {}) });
+    return f(input, { ...(rest as RequestInit), redirect: 'error', ...(native ? { signal: native } : {}) });
   }) as FetchLike;
 }
 
@@ -122,17 +122,28 @@ export async function tgCall<T>(
   }
 }
 
+const BOT_TOKEN_RE = /bot\d+:[A-Za-z0-9_-]+/g;
+
+/** Scrub any Telegram bot token embedded in Bot API URLs or error strings (MD-3). */
+export const redactBotToken = (s: string): string => s.replace(BOT_TOKEN_RE, 'bot[REDACTED]');
+
 /** A sentence for the model describing a failed Telegram call. */
 export function describeTelegramError(err: unknown): string {
   if (err instanceof GrammyError) {
     if (err.error_code === 400 && /chat not found/i.test(err.description)) {
       return 'Telegram could not find that chat. A bot can only message people who have started a chat with it, and groups it belongs to.';
     }
-    if (err.error_code === 403) return `Telegram refused: ${err.description} (the bot was blocked or removed).`;
+    if (err.error_code === 403)
+      return redactBotToken(`Telegram refused: ${err.description} (the bot was blocked or removed).`);
     if (err.error_code === 429) return 'Telegram is rate limiting the bot; try again shortly.';
-    return `Telegram refused ${err.method}: ${err.description}`;
+    return redactBotToken(`Telegram refused ${err.method}: ${err.description}`);
   }
-  if (err instanceof HttpError) return `Could not reach Telegram: ${String(err.error ?? err.message)}`;
-  if (err instanceof TelegramConflictError) return err.message;
-  return `Telegram request failed: ${(err as Error)?.message ?? String(err)}`;
+  if (err instanceof HttpError) {
+    // Prefer grammY's redacted `err.message` over raw `err.error` and scrub any residual bot token (MD-3).
+    const detail =
+      err.message || (err.error instanceof Error ? err.error.message : String(err.error ?? 'network error'));
+    return redactBotToken(`Could not reach Telegram: ${detail}`);
+  }
+  if (err instanceof TelegramConflictError) return redactBotToken(err.message);
+  return redactBotToken(`Telegram request failed: ${(err as Error)?.message ?? String(err)}`);
 }

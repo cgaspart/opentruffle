@@ -91,7 +91,11 @@ describe('ot-searxng Quadlet', () => {
     expect(c.Image).toEqual(['localhost/opentruffle/searxng:current']);
     expect(c.Pull).toEqual(['never']);
     expect(c.PublishPort).toEqual(['127.0.0.1:7304:8080']);
-    expect(c.Volume?.[0]).toBe('%h/.config/opentruffle/searxng/settings.yml:/etc/searxng/settings.yml:ro');
+    expect(c.ReadOnly).toEqual(['true']);
+    expect(c.DropCapability).toEqual(['ALL']);
+    expect(c.Tmpfs).toEqual(['/tmp:rw,noexec,nosuid,size=64m']);
+    expect(c.HealthCmd?.[0]).toContain('http://127.0.0.1:8080/healthz');
+    expect(c.Volume?.[0]).toBe('%h/.config/opentruffle/searxng/settings.yml:/etc/searxng/settings.yml:ro,Z');
     expect(section('Install').WantedBy).toEqual(['default.target']);
   });
 

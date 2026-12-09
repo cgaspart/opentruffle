@@ -7,6 +7,7 @@ import { TextField } from '../../../components/ui/Field';
 import { Spinner } from '../../../components/ui/Spinner';
 import { api } from '../../../lib/api';
 import { useSettings } from '../../../lib/auth';
+import { isHttpUrl } from '../../../lib/markdown';
 import { qk } from '../../../lib/query';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk } from '../data';
@@ -44,7 +45,7 @@ export function useRemoteStatus() {
   return useQuery({
     queryKey: sk.remote,
     queryFn: ({ signal }) => api.call('GET /system/remote', { signal }),
-    refetchInterval: (q) => remotePollInterval(q.state.data),
+    refetchInterval: (q) => (q.state.error ? false : remotePollInterval(q.state.data)),
   });
 }
 
@@ -65,9 +66,6 @@ export function useSetRemote() {
  * on the phone (QR). Used by Settings → Remote and by onboarding.
  */
 export function RemoteAccessBody({ r }: { r: RemoteStatus }) {
-  if (!r.on) {
-    return <p className="text-[14.5px] text-ink-2">Remote access is off. The box answers only on your home network.</p>;
-  }
   if (r.tailscale === 'not_installed') {
     return (
       <p className="text-[14.5px] text-stop" role="alert">
@@ -75,20 +73,28 @@ export function RemoteAccessBody({ r }: { r: RemoteStatus }) {
       </p>
     );
   }
+  if (!r.on) {
+    return <p className="text-[14.5px] text-ink-2">Remote access is off. The box answers only on your home network.</p>;
+  }
   if (r.tailscale === 'needs_login' || (r.login_url && !r.url)) {
+    const safeLoginUrl = r.login_url && isHttpUrl(r.login_url) ? r.login_url.trim() : null;
     return (
       <div className="flex flex-col gap-3" data-testid="remote-login">
         <p className="text-[14.5px] text-ink-2">
           Sign in to Tailscale to add the box to your private network. This page moves on when you are done.
         </p>
-        {r.login_url ? (
+        {safeLoginUrl ? (
           <div className="flex flex-col items-start gap-3 sm:flex-row sm:items-center">
-            <a href={r.login_url} target="_blank" rel="noopener" className={buttonClass('primary')}>
+            <a href={safeLoginUrl} target="_blank" rel="noopener noreferrer" className={buttonClass('primary')}>
               <ArrowSquareOut size={16} /> Sign in to Tailscale
             </a>
             <span className="text-[13px] text-ink-3">or scan this on your phone:</span>
-            <QrCode value={r.login_url} size={132} label="Tailscale sign-in link" />
+            <QrCode value={safeLoginUrl} size={132} label="Tailscale sign-in link" />
           </div>
+        ) : r.login_url ? (
+          <p className="text-[13.5px] text-stop" role="alert">
+            The sign-in link returned by Tailscale is not a valid web address.
+          </p>
         ) : (
           <p className="flex items-center gap-2 text-[13.5px] text-ink-3" role="status">
             <Spinner size={14} /> Getting a sign-in link…
@@ -122,6 +128,7 @@ function TailscalePanel({ r, loginServer, airgap }: { r: RemoteStatus; loginServ
   const [server, setServer] = useState(loginServer ?? '');
   useEffect(() => setServer(loginServer ?? ''), [loginServer]);
   const serverOk = isLoginServer(server);
+  const notInstalled = r.tailscale === 'not_installed';
   const status = TAILSCALE_LABEL[r.tailscale];
   const body = (on: boolean) => ({ on, ...(server.trim() && serverOk ? { login_server: server.trim() } : {}) });
   return (
@@ -131,12 +138,14 @@ function TailscalePanel({ r, loginServer, airgap }: { r: RemoteStatus; loginServ
         hint={
           airgap
             ? 'Off while air-gap is on.'
-            : 'Reach the box from anywhere through your own private Tailscale network.'
+            : notInstalled
+              ? 'Tailscale is not installed on the box.'
+              : 'Reach the box from anywhere through your own private Tailscale network.'
         }
       >
         <Switch
-          checked={r.on && !airgap}
-          disabled={airgap || set.isPending || !serverOk}
+          checked={r.on && !airgap && !notInstalled}
+          disabled={airgap || notInstalled || set.isPending || !serverOk}
           onChange={(on) => set.mutate(body(on))}
           label="Remote access"
         />
@@ -156,7 +165,7 @@ function TailscalePanel({ r, loginServer, airgap }: { r: RemoteStatus; loginServ
           className="mt-3 flex flex-wrap items-end gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!serverOk || airgap) return;
+            if (!serverOk || airgap || notInstalled) return;
             set.mutate(body(true), { onSuccess: () => toast.success('Control server saved') });
           }}
         >
@@ -169,12 +178,12 @@ function TailscalePanel({ r, loginServer, airgap }: { r: RemoteStatus; loginServ
             className="min-w-0 flex-1 basis-64"
             autoComplete="off"
             spellCheck={false}
-            disabled={airgap}
+            disabled={airgap || notInstalled}
           />
           <Button
             type="submit"
             size="sm"
-            disabled={airgap || !serverOk || server.trim() === (loginServer ?? '')}
+            disabled={airgap || notInstalled || !serverOk || server.trim() === (loginServer ?? '')}
             loading={set.isPending}
           >
             Save and connect

@@ -13,18 +13,39 @@ import { RpcFault, type RpcHandlers } from './bridge.js';
 import { KvError, type KvStore } from './kv.js';
 
 // ---------------------------------------------------------------------------
-// What `ot.*` does in core (§4.10). `ot.call_tool` goes through `agent.callTool`, which resolves
-// built-ins and app tools, runs the permission gate with the invocation's trigger, writes the
-// audit log and parks writes that need approval. `ot.notify` and `ot.submit_context` reach the
-// notifier and the proactive context sink; `ot.kv` is the tool's own store.
+// What `ot.*` does in core (§4.10). `ot.call_tool` enforces an explicit allowlist of safe
+// read-only built-ins plus qualified installed app tools (`<app>.<conn>.<tool>`), then goes
+// through `agent.callTool` (PermissionGate under the calling run's trigger, audit log, approvals).
+// `ot.notify` and `ot.submit_context` reach the notifier and proactive context sink; `ot.kv` is
+// the tool's own store. One mutable budget (`RpcBudget`) is shared across nested `tool_run` calls.
 // ---------------------------------------------------------------------------
 
-/** The self-authored tool invocation a call comes from: its nesting depth and its deadline. */
+/** Mutable RPC budget shared across a top-level tool run and all its nested `tool_run` children. */
+export interface RpcBudget {
+  tools: number;
+  notifications: number;
+  context: number;
+}
+
+export function createRpcBudget(): RpcBudget {
+  return { tools: 0, notifications: 0, context: 0 };
+}
+
+/** Server-verified approval issued by `agent.callTool` during this invocation (MD-11). */
+export interface IssuedApproval {
+  id: string;
+  tool: string;
+  reason: string | null;
+}
+
+/** The self-authored tool invocation a call comes from: nesting depth, deadline, and shared budget. */
 export interface ToolScope {
   /** Nesting depth of `tool_run` → `ot.call_tool('tool_run')` → …; bounded by MAX_TOOL_DEPTH. */
   depth: number;
   /** Epoch ms when the invocation is killed; a nested run gets no more than what is left. */
   deadline: number;
+  /** Shared mutable RPC budget across the whole recursive call tree (CR-4). */
+  counts?: RpcBudget;
 }
 
 /** Set while a self-authored tool's `ot.call_tool` runs, so a nested `tool_run` sees its parent. */
@@ -49,8 +70,30 @@ export const RPC_LIMITS = {
   maxDataBytes: 4 * 1024 * 1024,
 } as const;
 
-/** Tools a sandboxed tool may not call. */
-export const SANDBOX_DENIED_TOOLS: ReadonlySet<string> = new Set(['tool_create']);
+/**
+ * Explicit allowlist of safe read-only built-in tools that a sandboxed tool may invoke via
+ * `ot.call_tool` (CR-4). Every other built-in (persistence, schedules, reminders, memory writes,
+ * profile/insights, home cards, history/attachments/meetings, apps install/uninstall, frontier,
+ * browser, notify_user, long_context_job, tool_create) is denied.
+ * Installed app tools (`name.includes('.')`) remain allowed and pass `PermissionGate`.
+ */
+export const SANDBOX_ALLOWED_BUILTINS: ReadonlySet<string> = new Set([
+  'web_search',
+  'web_fetch',
+  'memory_search',
+  'skill_read',
+  'tools_find',
+  'tool_run',
+]);
+
+/** Pattern for qualified installed app tools (`<app>.<connection>.<tool>`). */
+const QUALIFIED_APP_TOOL_RE = /^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_.-]+)+$/i;
+
+/** Whether `ot.call_tool(name, …)` may invoke `name`. */
+export function isSandboxAllowedTool(name: string): boolean {
+  if (SANDBOX_ALLOWED_BUILTINS.has(name)) return true;
+  return name.includes('.') && QUALIFIED_APP_TOOL_RE.test(name);
+}
 
 /** `context_items.app_id` for items a self-authored tool submits. */
 export const toolAppId = (name: string) => `tool.${name}`;
@@ -61,6 +104,10 @@ export interface RpcDeps {
   sink: ContextSink;
   kv: KvStore;
   log: Logger;
+  /** Optional map populated with every real approval returned by `agent.callTool` (MD-11). */
+  issuedApprovals?: Map<string, IssuedApproval>;
+  /** Optional overrides for per-run RPC limits (used in tests). */
+  limits?: Partial<Record<keyof typeof RPC_LIMITS, number>>;
 }
 
 const CallToolParams = z.object({
@@ -92,8 +139,8 @@ function params<T extends z.ZodType>(schema: T, v: unknown, method: string): z.i
 /**
  * RPC handlers for one invocation of tool `name` started by a call with `ctx`, running in `scope`
  * (depth 1 for a tool_run the agent made). Calls the tool makes run inside that scope, so a nested
- * `tool_run` sees its depth and deadline through `toolScope`; they are cancelled with the
- * invocation's signal, not the outer run's, so nothing the tool started outlives it.
+ * `tool_run` sees its depth, deadline and shared budget through `toolScope`; they are cancelled with
+ * the invocation's signal, not the outer run's, so nothing the tool started outlives it.
  */
 export function createRpcHandlers(
   name: string,
@@ -101,7 +148,9 @@ export function createRpcHandlers(
   deps: RpcDeps,
   scope: ToolScope = { depth: 1, deadline: Number.POSITIVE_INFINITY },
 ): RpcHandlers {
-  const counts = { tools: 0, notifications: 0, context: 0 };
+  const counts = scope.counts ?? createRpcBudget();
+  const activeScope: ToolScope = { ...scope, counts };
+  const limits = { ...RPC_LIMITS, ...deps.limits };
   const log = deps.log.child({ tool: name, run_id: ctx.runId });
   return {
     progress: (msg) => ctx.progress(msg.slice(0, 200)),
@@ -113,7 +162,7 @@ export function createRpcHandlers(
       switch (method) {
         case 'call_tool': {
           const p = params(CallToolParams, raw, method);
-          if (SANDBOX_DENIED_TOOLS.has(p.name)) {
+          if (!isSandboxAllowedTool(p.name)) {
             throw new RpcFault('forbidden', `${p.name} cannot be called from a self-authored tool`);
           }
           if (/^browser_/.test(p.name) && mentionsSecret(p.args)) {
@@ -122,12 +171,12 @@ export function createRpcHandlers(
               'stored credentials ({{secret:…}}) cannot be used from a self-authored tool; the user signs in through the browser sign-in page',
             );
           }
-          if (++counts.tools > RPC_LIMITS.toolCalls) {
-            throw new RpcFault('limit', `too many tool calls in one run (limit ${RPC_LIMITS.toolCalls})`);
+          if (++counts.tools > limits.toolCalls) {
+            throw new RpcFault('limit', `too many tool calls in one run (limit ${limits.toolCalls})`);
           }
           ctx.progress(`${name} → ${p.name}`);
           if (signal.aborted) throw new RpcFault('aborted', 'the tool run has ended');
-          const r = await toolScope.run(scope, () =>
+          const r = await toolScope.run(activeScope, () =>
             deps.agent.callTool(p.name, p.args, {
               runId: ctx.runId,
               threadId: ctx.threadId,
@@ -137,6 +186,11 @@ export function createRpcHandlers(
             }),
           );
           if ('approval' in r) {
+            deps.issuedApprovals?.set(r.approval.id, {
+              id: r.approval.id,
+              tool: r.approval.tool,
+              reason: r.approval.reason,
+            });
             return {
               approval: {
                 id: r.approval.id,
@@ -163,8 +217,8 @@ export function createRpcHandlers(
         }
         case 'notify': {
           const p = params(NotifyParams, raw, method);
-          if (++counts.notifications > RPC_LIMITS.notifications) {
-            throw new RpcFault('limit', `too many notifications in one run (limit ${RPC_LIMITS.notifications})`);
+          if (++counts.notifications > limits.notifications) {
+            throw new RpcFault('limit', `too many notifications in one run (limit ${limits.notifications})`);
           }
           const draft = NotificationDraft.parse({ ...p, tag: `tool:${name}:${p.title}`.slice(0, 200) });
           await deps.notifier.notify(draft);
@@ -172,8 +226,8 @@ export function createRpcHandlers(
         }
         case 'submit_context': {
           const p = params(SubmitParams, raw, method);
-          if (++counts.context > RPC_LIMITS.contextItems) {
-            throw new RpcFault('limit', `too many context items in one run (limit ${RPC_LIMITS.contextItems})`);
+          if (++counts.context > limits.contextItems) {
+            throw new RpcFault('limit', `too many context items in one run (limit ${limits.contextItems})`);
           }
           const item = ContextItemDraft.parse({ app_id: toolAppId(name), connection_id: null, ...p });
           await deps.sink.submit(item);

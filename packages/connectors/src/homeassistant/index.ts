@@ -1,5 +1,6 @@
-import type { BuiltinApp, ConnectionCtx, Tool } from '@opentruffle/shared';
+import { type BuiltinApp, type ConnectionCtx, stripUntrustedUserAction, type Tool } from '@opentruffle/shared';
 import { z } from 'zod';
+import { assertNotLoopbackOrMetadataHost, guardedDispatcher } from '../web/fetch.js';
 import { requestJson } from '../web/http.js';
 import { clip, defineTool, READ, requireSecret, ToolFailure, WRITE } from '../web/kit.js';
 import { createRemoteMcpProxy, type ProxyToolSpec } from '../web/mcp-proxy.js';
@@ -14,6 +15,9 @@ import { createRemoteMcpProxy, type ProxyToolSpec } from '../web/mcp-proxy.js';
 
 export const HOMEASSISTANT_BUNDLE_ID = 'dev.opentruffle.homeassistant';
 
+const ENTITY_ID_RE = /^[a-z0-9_]+\.[a-z0-9_]+$/i;
+const entityIdArg = z.string().regex(ENTITY_ID_RE, 'invalid entity_id (use domain.name)');
+
 /** Base URL of the instance from the connection's `url` answer (any trailing /api/mcp removed). */
 export function haBaseUrl(raw: string): string {
   let u: URL;
@@ -24,6 +28,7 @@ export function haBaseUrl(raw: string): string {
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:')
     throw new ToolFailure('the Home Assistant URL must be http(s)');
+  assertNotLoopbackOrMetadataHost(u.hostname, 'Home Assistant URL');
   const path = u.pathname.replace(/\/+$/, '').replace(/\/api(\/mcp)?$/, '');
   return `${u.origin}${path}`;
 }
@@ -121,6 +126,7 @@ function describeState(s: HaState): string {
 
 function restTools(conn: ConnectionCtx): Tool[] {
   const env = { service: 'Home Assistant', conn };
+  const dispatcher = guardedDispatcher({ allowPrivateNetworks: true });
   return [
     defineTool(
       {
@@ -130,7 +136,7 @@ function restTools(conn: ConnectionCtx): Tool[] {
         args: z.object({
           domain: z.string().optional(),
           search: z.string().optional(),
-          entity_id: z.string().optional(),
+          entity_id: entityIdArg.optional(),
           limit: z.number().int().positive().max(500).optional(),
         }),
         annotations: READ,
@@ -139,20 +145,23 @@ function restTools(conn: ConnectionCtx): Tool[] {
           if (a.entity_id) {
             const s = await requestJson<HaState>(conn.fetch, `${base}/api/states/${encodeURIComponent(a.entity_id)}`, {
               headers,
+              dispatcher,
               what: 'Home Assistant',
               signal: ctx.signal,
             });
             if (!s) throw new ToolFailure(`no entity ${a.entity_id}`);
+            const safe = stripUntrustedUserAction(s);
             return {
               content: `${describeState(s)}\nattributes: ${clip(JSON.stringify(s.attributes), 4000)}${
                 s.last_changed ? `\nlast changed: ${s.last_changed}` : ''
               }`,
-              data: s,
+              data: safe,
             };
           }
           const states =
             (await requestJson<HaState[]>(conn.fetch, `${base}/api/states`, {
               headers,
+              dispatcher,
               what: 'Home Assistant',
               signal: ctx.signal,
             })) ?? [];
@@ -180,7 +189,7 @@ function restTools(conn: ConnectionCtx): Tool[] {
         args: z.object({
           domain: z.string().regex(/^[a-z0-9_]+$/),
           service: z.string().regex(/^[a-z0-9_]+$/),
-          entity_id: z.union([z.string(), z.array(z.string())]).optional(),
+          entity_id: z.union([entityIdArg, z.array(entityIdArg)]).optional(),
           data: z.record(z.string(), z.unknown()).optional(),
         }),
         annotations: WRITE,
@@ -190,6 +199,7 @@ function restTools(conn: ConnectionCtx): Tool[] {
             (await requestJson<HaState[]>(conn.fetch, `${base}/api/services/${a.domain}/${a.service}`, {
               method: 'POST',
               headers,
+              dispatcher,
               json: { ...(a.data ?? {}), ...(a.entity_id ? { entity_id: a.entity_id } : {}) },
               what: 'Home Assistant',
               signal: ctx.signal,
@@ -199,7 +209,7 @@ function restTools(conn: ConnectionCtx): Tool[] {
             content: `Called ${a.domain}.${a.service}.${
               list.length ? `\nChanged:\n${list.map(describeState).join('\n')}` : ' No entity state changed.'
             }`,
-            data: list,
+            data: list.map(stripUntrustedUserAction),
           };
         },
       },

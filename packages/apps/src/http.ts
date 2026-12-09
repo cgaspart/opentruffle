@@ -539,8 +539,8 @@ export function createAppsHttp(d: AppsHttpDeps): Hono {
             headers: { 'content-type': 'application/json' },
           })
         : fail(404, 'not_found', `no ${what} with data on this box`);
-    } catch (err) {
-      return fail(500, 'purge_failed', `could not delete the data: ${(err as Error).message}`);
+    } catch {
+      return fail(500, 'purge_failed', 'could not delete the data');
     }
   };
   app.delete(R['DELETE /connections/:id/data'].path, (c) => purge({ connectionId: c.req.param('id') }, 'connection'));

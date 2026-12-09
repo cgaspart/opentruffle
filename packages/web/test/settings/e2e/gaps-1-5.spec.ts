@@ -3,29 +3,39 @@ import { dialog, expect, requestsTo, test } from './fixtures';
 /** §1.5 gaps in the PWA: A5 reconnect deep link, A13 Tools, A16 + MISSING-1 Browser, MISSING-2. */
 
 test.describe('A5: the sign-in card reconnect link', () => {
-  test('opens the account reconnect flow once and tidies the URL', async ({ page, fake, settings }) => {
+  test('asks for confirmation before reconnecting and tidies the URL', async ({ page, fake, settings }) => {
     await settings('/settings/apps?id=com.slack&reconnect=con_slack_club');
-    await expect(dialog(page, 'Connect Slack')).toBeVisible();
+    const confirm = dialog(page, 'Reconnect Slack?');
+    await expect(confirm).toBeVisible();
     await expect(page).not.toHaveURL(/reconnect=/);
     await expect(page).toHaveURL(/\/settings\/apps\?id=com\.slack$/);
     await expect(page.locator('[data-testid="installed-app"][data-focused="true"]')).toContainText('Slack');
+    // Visiting the link never auto-fires the POST mutation.
+    expect(await requestsTo(fake, 'POST', '/connections/con_slack_club/reconnect')).toHaveLength(0);
+
+    await confirm.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(dialog(page, 'Connect Slack')).toBeVisible();
     expect(await requestsTo(fake, 'POST', '/connections/con_slack_club/reconnect')).toHaveLength(1);
 
-    // A reload after the flow does not start it again.
+    // A reload after the flow does not prompt or start it again.
     await page.reload();
     await expect(page.getByTestId('installed-apps')).toBeVisible();
-    await page.waitForTimeout(300);
+    await expect(dialog(page, 'Reconnect Slack?')).toHaveCount(0);
     expect(await requestsTo(fake, 'POST', '/connections/con_slack_club/reconnect')).toHaveLength(1);
   });
 
-  test('the older /settings/apps/<app> link still lands on the app and reconnects', async ({
+  test('the older /settings/apps/<app> link still lands on the app and prompts to reconnect', async ({
     page,
     fake,
     settings,
   }) => {
     await settings('/settings/apps/com.slack?reconnect=con_slack_club');
-    await expect(dialog(page, 'Connect Slack')).toBeVisible();
+    const confirm = dialog(page, 'Reconnect Slack?');
+    await expect(confirm).toBeVisible();
     await expect(page).toHaveURL(/\/settings\/apps\?id=com\.slack$/);
+    expect(await requestsTo(fake, 'POST', '/connections/con_slack_club/reconnect')).toHaveLength(0);
+    await confirm.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(dialog(page, 'Connect Slack')).toBeVisible();
     expect(await requestsTo(fake, 'POST', '/connections/con_slack_club/reconnect')).toHaveLength(1);
   });
 });

@@ -10,7 +10,7 @@ import { readBody } from './transport.js';
  */
 
 export const MCP_PATH = '/mcp';
-export const MCP_PROTOCOL_VERSION = '2026-07-28';
+export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 export interface McpTool {
   name: string;

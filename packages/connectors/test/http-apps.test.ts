@@ -348,5 +348,32 @@ describe('Internet Archive', () => {
     const saved = await run(tools, 'wayback_save', { url: 'https://example.com/' });
     expect(saved.content).toBe('Saved: https://web.archive.org/web/20261208000000/https://example.com/');
     expect(tools.find((t) => t.name === 'wayback_save')!.annotations.readOnlyHint).toBe(false);
+
+    // HI-5: dot-segment identifiers rejected.
+    expect((await run(tools, 'archive_item', { identifier: '..' })).isError).toBe(true);
+    expect((await run(tools, 'archive_item', { identifier: '.' })).isError).toBe(true);
+
+    // Low: wayback_save reports upstream error text from ensureOk before cancelling body.
+    const errTools = archive.foreground!(
+      fakeConn({
+        fetch: fakeFetch(
+          on('GET', /^web\.archive\.org\/save\//, () => new Response('capture blocked', { status: 502 })),
+        ),
+      }),
+    );
+    const failedSave = await run(errTools, 'wayback_save', { url: 'https://example.com/' });
+    expect(failedSave.isError).toBe(true);
+    expect(failedSave.content).toContain('capture blocked');
+
+    // Low: Alpha Vantage empty daily series does not crash with TypeError.
+    const emptyAv = alphavantage.foreground!(
+      fakeConn({
+        secrets: { api_key: 'demo' },
+        fetch: fakeFetch(on('GET', 'www.alphavantage.co/query', () => json({ 'Time Series (Daily)': {} }))),
+      }),
+    );
+    const emptyDaily = await run(emptyAv, 'av_daily', { symbol: 'AAPL' });
+    expect(emptyDaily.isError).toBe(true);
+    expect(emptyDaily.content).toContain('no daily prices');
   });
 });

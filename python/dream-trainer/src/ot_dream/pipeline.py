@@ -251,11 +251,18 @@ def _run_evals(
                 )
                 continue
             if (r.n or 0) < MIN_JUDGE_ITEMS:
-                emitter.error(
-                    f"eval {r.metric}: {r.n} items are too few to judge (needs {MIN_JUDGE_ITEMS}); "
-                    "reported as neither improved nor regressed",
-                    fatal=False,
-                )
+                if r.kind in ("likelihood", "generation"):
+                    emitter.error(
+                        f"eval {r.metric}: {r.n} items are too few to check for regressions "
+                        f"(needs {MIN_JUDGE_ITEMS}); failing closed as regressed",
+                        fatal=False,
+                    )
+                else:
+                    emitter.error(
+                        f"eval {r.metric}: {r.n} items are too few to judge (needs {MIN_JUDGE_ITEMS}); "
+                        "reported as neither improved nor regressed",
+                        fatal=False,
+                    )
             emitter.eval(r)
             results.append(r)
     emitter.progress("evals_likelihood", 100.0)

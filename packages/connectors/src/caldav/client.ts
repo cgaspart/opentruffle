@@ -1,6 +1,30 @@
 import type { ConnectionCtx, InstallStep } from '@opentruffle/shared';
 import { type DAVCalendar, DAVClient } from 'tsdav';
-import { AuthError, ConnectorError, errorMessage } from '../imap/kit.js';
+import { AuthError, ConnectorError, errorMessage, UserInputError } from '../imap/kit.js';
+import { assertNotLoopbackOrMetadataHost, guardedDispatcher } from '../web/fetch.js';
+import { DEFAULT_MAX_JSON_BYTES, MAX_ERROR_BODY_BYTES, readLimited } from '../web/http.js';
+
+const DAV_TIMEOUT_MS = 30_000;
+const MAX_DAV_RESPONSE_BYTES = DEFAULT_MAX_JSON_BYTES;
+
+/** Validate a CalDAV/CardDAV server URL: http(s) only, rejecting loopback/link-local/metadata hosts (HI-5). */
+export function assertDavUrl(raw: string, label = 'CalDAV server URL'): string {
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw new UserInputError(`"${raw}" is not a valid ${label}`);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new UserInputError(`${label} must use http or https`);
+  }
+  try {
+    assertNotLoopbackOrMetadataHost(u.hostname, label);
+  } catch (err) {
+    throw new UserInputError(errorMessage(err));
+  }
+  return u.toString();
+}
 
 // ---------------------------------------------------------------------------
 // CalDAV/CardDAV through tsdav 2.5.2 with Basic auth (app passwords), using the connection's
@@ -41,9 +65,11 @@ export async function loadDavConfig(conn: ConnectionCtx): Promise<DavConfig> {
   if (!username || !password) throw new AuthError('no CalDAV username/password configured; reconnect the account');
   const email = (await get('email')) ?? (username.includes('@') ? username : undefined);
   const domain = email?.split('@')[1]?.toLowerCase();
-  const serverUrl = (await get('server_url')) ?? (domain ? PRESETS[domain] : undefined);
-  if (!serverUrl) throw new ConnectorError('no CalDAV server URL configured; reconnect the account and enter it');
-  const carddavUrl = (await get('carddav_url')) ?? CARDDAV_PRESETS[serverUrl];
+  const rawServerUrl = (await get('server_url')) ?? (domain ? PRESETS[domain] : undefined);
+  if (!rawServerUrl) throw new ConnectorError('no CalDAV server URL configured; reconnect the account and enter it');
+  const serverUrl = assertDavUrl(rawServerUrl, 'CalDAV server URL');
+  const rawCarddavUrl = (await get('carddav_url')) ?? CARDDAV_PRESETS[rawServerUrl] ?? CARDDAV_PRESETS[serverUrl];
+  const carddavUrl = rawCarddavUrl ? assertDavUrl(rawCarddavUrl, 'CardDAV server URL') : undefined;
   return {
     serverUrl,
     ...(carddavUrl ? { carddavUrl } : {}),
@@ -140,12 +166,56 @@ function vtimezoneId(tz: string | undefined): string | undefined {
   return m?.[1]?.trim();
 }
 
-/** A fetch that remembers whether the server rejected our credentials. */
+/**
+ * A fetch wrapper that tracks 401s, enforces `redirect: 'error'`, adds a default timeout,
+ * guards DNS rebinding (allowing LAN private nets), and bounds response text reads (HI-1, HI-5).
+ */
 function trackingFetch(base: typeof fetch) {
   const state = { unauthorized: false };
+  const dispatcher = guardedDispatcher({ allowPrivateNetworks: true });
   const f: typeof fetch = async (input, init) => {
-    const r = await base(input, init);
+    const reqUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    assertDavUrl(reqUrl, 'CalDAV request URL');
+    const callerSignal = init?.signal ?? undefined;
+    const ac = new AbortController();
+    const onAbort = () => ac.abort(callerSignal?.reason);
+    if (callerSignal?.aborted) ac.abort(callerSignal.reason);
+    else callerSignal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+      const e = new Error(`CalDAV request timed out after ${DAV_TIMEOUT_MS} ms`);
+      e.name = 'TimeoutError';
+      ac.abort(e);
+    }, DAV_TIMEOUT_MS);
+    timer.unref?.();
+    let r: Response;
+    try {
+      r = await base(input, {
+        ...init,
+        redirect: 'error',
+        signal: ac.signal,
+        ...({ dispatcher } as Record<string, unknown>),
+      });
+    } finally {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onAbort);
+    }
     if (r.status === 401) state.unauthorized = true;
+    const rawText = r.text.bind(r);
+    Object.defineProperty(r, 'text', {
+      configurable: true,
+      value: async () => {
+        if (!r.body) {
+          const t = await rawText();
+          if (Buffer.byteLength(t, 'utf8') > MAX_DAV_RESPONSE_BYTES) {
+            throw new ConnectorError('CalDAV response exceeded size limit');
+          }
+          return t;
+        }
+        const { text, truncated } = await readLimited(r, MAX_DAV_RESPONSE_BYTES);
+        if (truncated) throw new ConnectorError('CalDAV response exceeded size limit');
+        return text;
+      },
+    });
     return r;
   };
   return { f, state };
@@ -153,14 +223,24 @@ function trackingFetch(base: typeof fetch) {
 
 async function checked(res: Response, what: string): Promise<Response> {
   if (res.ok) return res;
-  if (res.status === 401) throw new AuthError(`${what}: the server rejected the login`, { status: 401 });
-  if (res.status === 412)
+  if (res.status === 401) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new AuthError(`${what}: the server rejected the login`, { status: 401 });
+  }
+  if (res.status === 412) {
+    await res.body?.cancel().catch(() => undefined);
     throw new ConnectorError(`${what}: the event changed on the server meanwhile; read it again and retry`, {
       status: 412,
       code: 'conflict',
     });
-  if (res.status === 404) throw new ConnectorError(`${what}: not found`, { status: 404, code: 'not_found' });
-  const body = await res.text().catch(() => '');
+  }
+  if (res.status === 404) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new ConnectorError(`${what}: not found`, { status: 404, code: 'not_found' });
+  }
+  const body = await readLimited(res, MAX_ERROR_BODY_BYTES)
+    .then((r) => r.text)
+    .catch(() => '');
   throw new ConnectorError(`${what}: ${res.status} ${res.statusText}${body ? ` ${body.slice(0, 200)}` : ''}`, {
     status: res.status,
     retryable: res.status >= 500,
@@ -168,6 +248,8 @@ async function checked(res: Response, what: string): Promise<Response> {
 }
 
 export async function openDav(cfg: DavConfig, fetchFn: typeof fetch): Promise<DavStore> {
+  const safeServerUrl = assertDavUrl(cfg.serverUrl, 'CalDAV server URL');
+  const safeCarddavUrl = cfg.carddavUrl ? assertDavUrl(cfg.carddavUrl, 'CardDAV server URL') : undefined;
   const { f, state } = trackingFetch(fetchFn);
   const wrap = async <T>(what: string, fn: () => Promise<T>): Promise<T> => {
     try {
@@ -199,7 +281,7 @@ export async function openDav(cfg: DavConfig, fetchFn: typeof fetch): Promise<Da
     await wrap(`signing in to ${new URL(serverUrl).host}`, () => client.login());
     return client;
   };
-  const cal = await login(cfg.serverUrl, 'caldav');
+  const cal = await login(safeServerUrl, 'caldav');
   let card: DAVClient | undefined;
 
   return {
@@ -265,7 +347,7 @@ export async function openDav(cfg: DavConfig, fetchFn: typeof fetch): Promise<Da
       await checked(res, 'deleting the event');
     },
     async vcards() {
-      card ??= await login(cfg.carddavUrl ?? cfg.serverUrl, 'carddav');
+      card ??= await login(safeCarddavUrl ?? safeServerUrl, 'carddav');
       const books = await wrap('listing address books', () => card!.fetchAddressBooks());
       const out: VCardObject[] = [];
       for (const b of books) {

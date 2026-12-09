@@ -9,12 +9,13 @@ import type {
   InstallRequest,
   InstallStepParsed,
   ManifestChange,
+  ScheduleSpec,
 } from '@opentruffle/shared';
 import { stringify as toYaml } from 'yaml';
 import { backgroundSchedule, scheduleConnection, unscheduleConnection } from './background.js';
 import type { AppRuntimeRow, AppsRuntime, RunnerKind } from './connections.js';
-import type { ManifestExtensions } from './manifest.js';
-import { installSkills } from './skills.js';
+import { isSafeValidatorRegex, type ManifestExtensions } from './manifest.js';
+import { commitPreparedSkills, installSkills, type PreparedSkills, prepareSkills } from './skills.js';
 import { discoverTools } from './tools.js';
 
 // ---------------------------------------------------------------------------
@@ -103,13 +104,21 @@ type StepOf<T extends InstallStepParsed['type']> = Extract<InstallStepParsed, { 
 /** Scopes a step asks for that its previous version did not. */
 const newScopes = (prev: readonly string[], next: readonly string[]) => next.filter((x) => !prev.includes(x));
 
-/** Does this regular expression accept the value? (An invalid one accepts nothing.) */
+/** Does this regular expression accept the value? (An unsafe or invalid one accepts nothing.) */
 const matches = (re: string, value: string) => {
+  if (!isSafeValidatorRegex(re) || value.length > 4096) return false;
   try {
     return new RegExp(re).test(value);
   } catch {
     return false;
   }
+};
+
+/** Key-order-independent JSON for optional string-map comparisons (treats {} as null). */
+const normRecord = (r?: Record<string, string>) => {
+  if (!r) return null;
+  const keys = Object.keys(r).sort();
+  return keys.length ? JSON.stringify(keys.map((k) => [k, r[k]])) : null;
 };
 
 /**
@@ -123,9 +132,13 @@ function changedStepBlocker(
   answers: readonly Record<string, unknown>[] | undefined,
 ): string | null {
   const id = `"${after.id}" (${after.type})`;
+  if (before.scope !== after.scope) {
+    return `install step ${id} changed scope (${before.scope} to ${after.scope}): reinstall required`;
+  }
   switch (after.type) {
     case 'oauth': {
-      const p = (before as StepOf<'oauth'>).provider;
+      const b = before as StepOf<'oauth'>;
+      const p = b.provider;
       const n = after.provider;
       const added = newScopes(p.scopes, n.scopes);
       if (added.length) return `install step ${id} now asks for more scopes (${added.join(', ')}): sign in again`;
@@ -133,7 +146,9 @@ function changedStepBlocker(
         p.authorize_url !== n.authorize_url ||
         p.token_url !== n.token_url ||
         p.client_id !== n.client_id ||
-        Boolean(p.discover) !== Boolean(n.discover)
+        Boolean(p.discover) !== Boolean(n.discover) ||
+        normRecord(p.extra_params) !== normRecord(n.extra_params) ||
+        b.pkce !== after.pkce
       ) {
         return `install step ${id} signs in somewhere else now: sign in again`;
       }
@@ -157,6 +172,13 @@ function changedStepBlocker(
       return (before as StepOf<'bash'>).run !== after.run
         ? `install step ${id} changed what it runs, and it would not run again for the installed app`
         : null;
+    case 'secret': {
+      const b = before as StepOf<'secret'>;
+      if (b.label.trim().toLowerCase() !== after.label.trim().toLowerCase()) {
+        return `install step ${id} asks for a different secret now (${after.label}): reinstall required`;
+      }
+      return null;
+    }
     case 'text': {
       if (!answers) return null;
       const stored = answers.map((a) => a[after.id]);
@@ -281,23 +303,35 @@ export async function applyUpdate(
     await rt.foreground.restart(c.id);
   }
 
-  // 2. A staged git/upload checkout replaces <apps>/<id>/src (the old one is kept until the rows are in).
+  // 2. Validate skills before moving files or committing DB, then swap staging and commit rows.
   const dest = join(rt.appsDir, appId, 'src');
   let sourceDir = target.sourceDir;
   let oldSrc: string | undefined;
-  let moved = false;
-  if (target.staging) {
-    mkdirSync(join(rt.appsDir, appId), { recursive: true, mode: 0o700 });
-    if (existsSync(dest)) {
-      oldSrc = `${dest}.old-${randomBytes(4).toString('hex')}`;
-      renameSync(dest, oldSrc);
-    }
-    renameSync(target.staging, dest);
-    moved = true;
-    if (!sourceDir || sourceDir === target.staging) sourceDir = dest;
-  }
+  let movedOld = false;
+  let movedNew = false;
+  let dbCommitted = false;
+  let skillsCommitted = false;
+  let preparedSkills: PreparedSkills | null = null;
 
   try {
+    const preSkillDir = target.staging ?? sourceDir;
+    preparedSkills = await prepareSkills(rt, appId, next, {
+      ...(preSkillDir ? { dir: preSkillDir } : {}),
+      ...(target.imageRef ? { image: target.imageRef } : {}),
+    });
+
+    if (target.staging) {
+      mkdirSync(join(rt.appsDir, appId), { recursive: true, mode: 0o700 });
+      if (existsSync(dest)) {
+        oldSrc = `${dest}.old-${randomBytes(4).toString('hex')}`;
+        renameSync(dest, oldSrc);
+        movedOld = true;
+      }
+      renameSync(target.staging, dest);
+      movedNew = true;
+      if (!sourceDir || sourceDir === target.staging) sourceDir = dest;
+    }
+
     rt.db.transaction(() => {
       rt.repo.updateApp(appId, {
         name: next.name,
@@ -318,33 +352,45 @@ export async function applyUpdate(
           ...(target.updateStrategy ? { update_strategy: target.updateStrategy } : {}),
           ...(target.unofficial !== undefined ? { unofficial: target.unofficial } : {}),
         },
-        ...(target.imageDigest ? { latest_digest: target.imageDigest } : {}),
+        latest_digest: target.imageDigest ?? null,
       });
     })();
-    await installSkills(rt, appId, next, {
-      ...(sourceDir ? { dir: sourceDir } : {}),
-      ...(target.imageRef ? { image: target.imageRef } : {}),
-    });
+    dbCommitted = true;
+
+    skillsCommitted = true;
+    commitPreparedSkills(rt, appId, preparedSkills, sourceDir);
   } catch (err) {
     // Put the old version back exactly as it was.
-    rt.db.transaction(() => {
-      rt.repo.updateApp(appId, {
-        name: app.name,
-        version: app.version,
-        manifest: prev,
-        image_digest: app.image_digest,
-        source: app.source,
-      });
-      if (prevRuntime) rt.repo.upsertRuntime(prevRuntime);
-    })();
-    if (moved) {
-      rmSync(dest, { recursive: true, force: true });
-      if (oldSrc) renameSync(oldSrc, dest);
+    if (dbCommitted) {
+      rt.db.transaction(() => {
+        rt.repo.updateApp(appId, {
+          name: app.name,
+          version: app.version,
+          manifest: prev,
+          image_digest: app.image_digest,
+          source: app.source,
+        });
+        if (prevRuntime) {
+          rt.repo.upsertRuntime({
+            ...prevRuntime,
+            latest_digest: prevRuntime.latest_digest,
+            checked_at: prevRuntime.checked_at,
+          });
+        }
+      })();
     }
-    await installSkills(rt, appId, prev, {
-      ...(prevRuntime?.source_dir ? { dir: prevRuntime.source_dir } : {}),
-      ...(prevRuntime?.image_ref ? { image: prevRuntime.image_ref } : {}),
-    }).catch((e: unknown) => log.warn('restoring app skills failed', { app: appId, err: String(e) }));
+    if (movedNew) {
+      rmSync(dest, { recursive: true, force: true });
+    }
+    if (movedOld && oldSrc && existsSync(oldSrc)) {
+      renameSync(oldSrc, dest);
+    }
+    if (skillsCommitted) {
+      await installSkills(rt, appId, prev, {
+        ...(prevRuntime?.source_dir ? { dir: prevRuntime.source_dir } : {}),
+        ...(prevRuntime?.image_ref ? { image: prevRuntime.image_ref } : {}),
+      }).catch((e: unknown) => log.warn('restoring app skills failed', { app: appId, err: String(e) }));
+    }
     // A server may have started on the new rows before they were put back.
     for (const c of conns) {
       await rt.foreground.restart(c.id).catch(() => undefined);
@@ -353,6 +399,8 @@ export async function applyUpdate(
     // The new build is not used by anything now (each redeploy builds under its own tag).
     await removeLocalImage(rt, target.imageRef, prevRuntime?.image_ref, log);
     throw err;
+  } finally {
+    preparedSkills?.cleanup();
   }
   if (oldSrc) rmSync(oldSrc, { recursive: true, force: true });
   try {
@@ -361,19 +409,19 @@ export async function applyUpdate(
     log.warn('could not write the manifest copy', { app: appId, err: String(err) });
   }
 
-  // 3. The previous locally built image is garbage now (pulled images may be shared: keep them).
-  await removeLocalImage(rt, prevRuntime?.image_ref, target.imageRef, log);
-
-  // 4. Restart every connection on the new code and re-list its tools (§4.9: tools/list on update).
+  // 3. Restart every connection on the new code and re-list its tools (§4.9: tools/list on update).
   // A tool call between step 1 and the commit may have started a server on the old rows: stop
   // it again now, so nothing (tool discovery above all) talks to the old version.
   const scheduleChanged = stable(prev.background?.default_schedule) !== stable(next.background?.default_schedule);
+  const liveConns = rt.repo.connections(appId);
   let tools = 0;
-  for (const c of rt.repo.connections(appId)) {
+  for (const c of liveConns) {
     await rt.foreground.restart(c.id);
     await rt.supervisor.restart(c.id);
     if (!next.background) unscheduleConnection(rt, c.id);
-    else if (scheduleChanged || !rt.repo.state(c.id)?.schedule_id) rescheduleConnection(rt, c, next.name);
+    else if (scheduleChanged || !rt.repo.state(c.id)?.schedule_id) {
+      rescheduleConnection(rt, c, next.name, prev.background?.default_schedule);
+    }
     if (c.status === 'ok') {
       try {
         tools += (await discoverTools(rt, c.id)).length;
@@ -384,6 +432,9 @@ export async function applyUpdate(
     rt.supervisor.ensure(c.id);
   }
 
+  // 4. Remove the previous locally built image only after the new connections are up (pulled images may be shared).
+  await removeLocalImage(rt, prevRuntime?.image_ref, target.imageRef, log);
+
   rt.repo.audit('user', 'app.redeploy', appId, {
     from: app.version,
     to: next.version,
@@ -393,7 +444,7 @@ export async function applyUpdate(
   rt.deps.bus.emit('app.updated', { app_id: appId, from_version: app.version, version: next.version });
   log.info('app redeployed', { app: appId, from: app.version, to: next.version });
   const updated = rt.repo.apps().find((a) => a.id === appId) ?? rt.repo.app(appId)!;
-  return { app: updated, tools, connections: conns.length };
+  return { app: updated, tools, connections: liveConns.length };
 }
 
 /** Remove a locally built app image unless it is the one still in use (pulled images may be shared: kept). */
@@ -412,13 +463,20 @@ async function removeLocalImage(
 /**
  * Point a connection's app schedule at the new version's default_schedule. The scheduler has no
  * in-place update, so the schedule is recreated with the user's `enabled` choice carried over,
- * and no extra cycle is started. A connection without a schedule gets one only when it is ok
- * (one that needs sign-in, errored or is disabled is scheduled when it is reconnected).
+ * and no extra cycle is started. If the user customized the schedule's spec away from the previous
+ * manifest's default_schedule, keep their customized schedule intact. A connection without a
+ * schedule gets one only when it is ok (one that needs sign-in, errored or is disabled is
+ * scheduled when it is reconnected).
  */
-function rescheduleConnection(rt: AppsRuntime, conn: Connection, appName: string): void {
+function rescheduleConnection(
+  rt: AppsRuntime,
+  conn: Connection,
+  appName: string,
+  prevDefaultSchedule?: ScheduleSpec | null,
+): void {
   const existing = rt.repo.state(conn.id)?.schedule_id ?? null;
   const row = existing
-    ? rt.db.prepare<{ enabled: number }>('SELECT enabled FROM schedules WHERE id = ?').get(existing)
+    ? rt.db.prepare<{ enabled: number; spec: string }>('SELECT enabled, spec FROM schedules WHERE id = ?').get(existing)
     : undefined;
   if (!existing || !row) {
     if (conn.status === 'ok') scheduleConnection(rt, conn, appName);
@@ -427,6 +485,17 @@ function rescheduleConnection(rt: AppsRuntime, conn: Connection, appName: string
   }
   const spec = backgroundSchedule(rt, conn.app_id);
   if (!spec) return;
+  if (prevDefaultSchedule) {
+    try {
+      const existingSpec = JSON.parse(row.spec) as ScheduleSpec;
+      if (stable(existingSpec) !== stable(prevDefaultSchedule)) {
+        // User customized their schedule spec: preserve it (and its enabled state).
+        return;
+      }
+    } catch {
+      // Unparseable spec: replace with the new default.
+    }
+  }
   try {
     rt.deps.scheduler.remove(existing);
   } catch {

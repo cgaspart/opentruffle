@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -5,6 +7,9 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readSync,
@@ -12,7 +17,7 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import * as zlib from 'node:zlib';
 import { DATA_SUBDIRS, type RouteResponse } from '@opentruffle/shared';
@@ -39,6 +44,116 @@ import { formatBytes, formatTime, table } from '../output.js';
 
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
 const CORE_UNIT = 'opentruffle-core.service';
+const SERVICE_USER_RE = /^[a-z_][a-z0-9_-]*$/;
+const ALLOWED_EXTRAS_ROOTS = new Set(['adapters', 'vault']);
+
+let gnuTarCache: boolean | null = null;
+function isGnuTar(): boolean {
+  if (gnuTarCache === null) {
+    const v = spawnSync('tar', ['--version'], { encoding: 'utf8', timeout: 5_000 });
+    gnuTarCache = /GNU tar/i.test(`${v.stdout ?? ''}\n${v.stderr ?? ''}`);
+  }
+  return gnuTarCache;
+}
+
+/** Validate `OT_SERVICE_USER` before passing it to `chown` or `runuser` (CR-13). */
+export function validateServiceUser(raw: string | undefined): string {
+  const user = raw || SERVICE_USER;
+  if (!SERVICE_USER_RE.test(user)) {
+    throw new CliError(`invalid OT_SERVICE_USER "${user}"`, EXIT.usage);
+  }
+  return user;
+}
+
+function assertNotSymlink(path: string): void {
+  try {
+    if (lstatSync(path).isSymbolicLink()) {
+      throw new CliError(`refusing symlink path during restore: ${path}`);
+    }
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
+/**
+ * Validate `tar -tvf` (and optional `tar -tf`) output for an extras archive (CR-13):
+ * - Regular files (`-`) and directories (`d`) ONLY — rejects symlinks, hardlinks, devices, FIFOs.
+ * - Paths strictly under `adapters/` or `vault/` — rejects leading `/`, `..`, `.`, `\`, and NUL.
+ */
+export function validateExtrasListing(tvfStdout: string, tfStdout?: string): void {
+  const tvfLines = tvfStdout.split('\n').filter((l) => l.length > 0);
+  const tfLines = tfStdout !== undefined ? tfStdout.split('\n').filter((l) => l.length > 0) : null;
+  if (tfLines && tfLines.length > 0 && tvfLines.length !== tfLines.length) {
+    throw new CliError('extras archive has mismatched member listing (possible embedded newline)');
+  }
+  for (let i = 0; i < tvfLines.length; i++) {
+    const verbose = tvfLines[i]!;
+    if (!/^[-d][rwxstST-]{9}[.+@]?\s/.test(verbose)) {
+      throw new CliError(`disallowed member type in extras archive: ${verbose.slice(0, 120)}`);
+    }
+    let rawPath: string;
+    if (tfLines && tfLines.length === tvfLines.length) {
+      rawPath = tfLines[i]!;
+      // Symlinks append ` -> <target>` and hardlinks append ` link to <target>` in `-tvf`.
+      if (!verbose.endsWith(rawPath)) {
+        throw new CliError(`disallowed link member in extras archive: ${verbose.slice(0, 120)}`);
+      }
+    } else {
+      if (verbose.includes(' -> ') || verbose.includes(' link to ')) {
+        throw new CliError(`disallowed link member in extras archive: ${verbose.slice(0, 120)}`);
+      }
+      const m = /\s(\S.*)$/.exec(verbose);
+      rawPath = m?.[1] ?? '';
+    }
+    if (!rawPath || rawPath.startsWith('/') || rawPath.includes('\\') || rawPath.includes('\0')) {
+      throw new CliError(`disallowed member path in extras archive: ${rawPath}`);
+    }
+    const trimmed = rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
+    const parts = trimmed.split('/');
+    if (parts.length === 0 || !ALLOWED_EXTRAS_ROOTS.has(parts[0]!)) {
+      throw new CliError(`extras archive member outside adapters/ and vault/: ${rawPath}`);
+    }
+    for (const seg of parts) {
+      if (!seg || seg === '.' || seg === '..') {
+        throw new CliError(`path traversal segment in extras archive: ${rawPath}`);
+      }
+    }
+  }
+}
+
+async function inspectExtrasArchive(ctx: Ctx, archive: string): Promise<void> {
+  if (!existsSync(archive) || !lstatSync(archive).isFile()) {
+    throw new CliError(`extras archive is not a regular file: ${archive}`);
+  }
+  const localFlag = isGnuTar() ? ['--force-local'] : [];
+  if (!isGnuTar() && archive.includes(':')) {
+    throw new CliError(`refusing archive path containing ':' without GNU tar --force-local: ${archive}`);
+  }
+  const tvf = await ctx.deps.run('tar', ['--zstd', ...localFlag, '-tvf', archive], { timeoutMs: 5 * 60_000 });
+  if (tvf.code !== 0) {
+    throw new CliError(`cannot inspect extras archive: ${tvf.stderr.trim() || `tar exit ${tvf.code}`}`);
+  }
+  const tf = await ctx.deps.run('tar', ['--zstd', ...localFlag, '-tf', archive], { timeoutMs: 5 * 60_000 });
+  if (tf.code !== 0) {
+    throw new CliError(`cannot list extras archive: ${tf.stderr.trim() || `tar exit ${tf.code}`}`);
+  }
+  validateExtrasListing(tvf.stdout, tf.stdout);
+}
+
+function cancelled(ctx: Ctx): number {
+  if (ctx.json) {
+    ctx.printJson({
+      ok: false,
+      exit_code: EXIT.error,
+      cancelled: true,
+      error: { code: 'cancelled', message: 'cancelled' },
+    });
+  } else {
+    ctx.err('cancelled');
+  }
+  return EXIT.error;
+}
 
 export interface BackupFile {
   path: string;
@@ -96,14 +211,21 @@ export function resolveBackup(dataDir: string, ref: string, cwd: string): Backup
 }
 
 async function decompress(ctx: Ctx, src: string, dest: string): Promise<void> {
+  assertNotSymlink(dirname(dest));
+  assertNotSymlink(dest);
   rmSync(dest, { force: true });
   if (!src.endsWith('.zst')) {
-    copyFileSync(src, dest);
+    copyFileSync(src, dest, fsConstants.COPYFILE_EXCL);
+    chmodSync(dest, 0o600);
     return;
   }
   const z = zlib as unknown as { createZstdDecompress?: () => NodeJS.ReadWriteStream };
   if (typeof z.createZstdDecompress === 'function') {
-    await pipeline(createReadStream(src), z.createZstdDecompress(), createWriteStream(dest, { mode: 0o600 }));
+    await pipeline(
+      createReadStream(src),
+      z.createZstdDecompress(),
+      createWriteStream(dest, { flags: 'wx', mode: 0o600 }),
+    );
     return;
   }
   const r = await ctx.deps.run('zstd', ['-q', '-d', '-f', '-o', dest, src], { timeoutMs: 30 * 60_000 });
@@ -170,10 +292,7 @@ async function restoreViaCore(ctx: Ctx, client: ApiClient, ref: string, extras: 
       `Replace the database with ${shown.name} (${formatTime(shown.created_at)})? Changes since then are set aside. [y/N] `,
     );
     if (answer === null) throw new UsageError('this needs confirmation: pass --yes');
-    if (!/^y(es)?$/i.test(answer.trim())) {
-      ctx.err('cancelled');
-      return EXIT.error;
-    }
+    if (!/^y(es)?$/i.test(answer.trim())) return cancelled(ctx);
   }
   const r = await client.call('POST /system/restore', { body: { backup: shown.name, extras, confirm: 'RESTORE' } });
   let applied: AppliedCheck = { state: 'pending' };
@@ -181,16 +300,19 @@ async function restoreViaCore(ctx: Ctx, client: ApiClient, ref: string, extras: 
     if (!ctx.json) ctx.err('core is restarting with the restored database…');
     applied = await waitForApplied(ctx, client, r.staged_at);
   }
-  const ok = !r.restarting || applied.state === 'applied';
+  const ok = !r.restarting || applied.state === 'applied' || applied.state === 'reauth';
   const result = {
     ok,
     restored: r.backup.name,
     extras: r.extras ? r.backup.extras : null,
     via: 'core' as const,
     restarting: r.restarting,
-    /** Whether the restarted core reports the database replaced (null: core did not restart). */
-    applied: r.restarting ? applied.state === 'applied' : null,
-    core_healthy: r.restarting ? applied.state === 'applied' || applied.state === 'refused' : null,
+    /** Whether the restarted core reports the database replaced (null: core did not restart or reauth needed). */
+    applied: r.restarting ? (applied.state === 'reauth' ? null : applied.state === 'applied') : null,
+    core_healthy: r.restarting
+      ? applied.state === 'applied' || applied.state === 'refused' || applied.state === 'reauth'
+      : null,
+    ...(applied.state === 'reauth' ? { reauth_required: true } : {}),
     error: applied.state === 'refused' || applied.state === 'timeout' ? applied.error : null,
     previous_database: applied.state === 'applied' ? applied.previous : null,
   };
@@ -202,6 +324,9 @@ async function restoreViaCore(ctx: Ctx, client: ApiClient, ref: string, extras: 
     ctx.out(`restored ${r.backup.name}${r.extras ? ' with adapters and vault' : ''}`);
     if (applied.previous) ctx.out(`the previous database is at ${applied.previous}`);
     if (applied.error) ctx.out(`! ${applied.error}`);
+  } else if (applied.state === 'reauth') {
+    ctx.out(`restored ${r.backup.name}${r.extras ? ' with adapters and vault' : ''}`);
+    ctx.out('core is back up, but the restored database does not include your current CLI API key; run `ot login`');
   } else if (applied.state === 'refused') {
     ctx.out(`! ${r.backup.name} was not restored: ${applied.error}`);
   } else {
@@ -214,6 +339,7 @@ async function restoreViaCore(ctx: Ctx, client: ApiClient, ref: string, extras: 
 type AppliedCheck =
   | { state: 'pending' }
   | { state: 'applied'; previous: string | null; error: string | null }
+  | { state: 'reauth' }
   | { state: 'refused'; error: string }
   | { state: 'timeout'; error: string };
 
@@ -229,11 +355,16 @@ const isDown = (err: unknown) =>
  * After the 202: confirm that a *new* core started and applied the restore. A current core
  * records the outcome of each staged restore (`GET /system/backups` `last_restore`, matched by
  * `staged_at`), so the answer is exact: the old core keeps answering with an older record until
- * it exits. An older core has no record: wait until the old process has gone away (a connection
- * error) before taking an answer as the new core, and report what can be known.
+ * it exits. If restoring an older backup drops the current CLI API key (HTTP 401), checks
+ * unauthenticated `GET /auth/status` so the operator is told cleanly to run `ot login` (N-MD-1).
  */
 async function waitForApplied(ctx: Ctx, client: ApiClient, stagedAt: number | undefined): Promise<AppliedCheck> {
   const deadline = ctx.deps.now() + RESTORE_WAIT_MS;
+  const anon = ctx.client({
+    auth: false,
+    baseUrl: client.options.baseUrl,
+    ...(client.options.ca ? { ca: String(client.options.ca) } : {}),
+  });
   if (stagedAt !== undefined) {
     while (ctx.deps.now() < deadline) {
       try {
@@ -244,7 +375,16 @@ async function waitForApplied(ctx: Ctx, client: ApiClient, stagedAt: number | un
             : { state: 'refused', error: last.error ?? 'the restarted core kept the previous database' };
         }
       } catch (err) {
-        if (!isDown(err)) throw err;
+        if (err instanceof ApiCallError && err.status === 401) {
+          try {
+            await anon.call('GET /auth/status', { timeoutMs: 5000 });
+            return { state: 'reauth' };
+          } catch (statusErr) {
+            if (!isDown(statusErr)) throw err;
+          }
+        } else if (!isDown(err)) {
+          throw err;
+        }
       }
       await ctx.deps.sleep(2000);
     }
@@ -255,7 +395,7 @@ async function waitForApplied(ctx: Ctx, client: ApiClient, stagedAt: number | un
   const goneBy = Math.min(deadline, ctx.deps.now() + OLD_CORE_GONE_MS);
   while (ctx.deps.now() < goneBy) {
     try {
-      await client.call('GET /auth/status', { timeoutMs: 5000 });
+      await anon.call('GET /auth/status', { timeoutMs: 5000 });
     } catch (err) {
       if (!isDown(err)) throw err;
       wentDown = true;
@@ -266,7 +406,7 @@ async function waitForApplied(ctx: Ctx, client: ApiClient, stagedAt: number | un
   if (!wentDown) return { state: 'timeout', error: 'core did not restart, so the restore was not applied yet' };
   while (ctx.deps.now() < deadline) {
     try {
-      await client.call('GET /auth/status', { timeoutMs: 5000 });
+      await anon.call('GET /auth/status', { timeoutMs: 5000 });
       // An older core cannot say whether the swap succeeded; it is back, which is all we know.
       return { state: 'applied', previous: null, error: null };
     } catch (err) {
@@ -348,19 +488,26 @@ Examples:
     const backup = resolveBackup(config.data_dir, ref, ctx.deps.cwd);
     if (bool(a, 'extras') && !backup.extras) throw new CliError(`no extras archive next to ${backup.name}`, EXIT.usage);
     const root = ctx.deps.uid === 0;
+    const serviceUser = root ? validateServiceUser(ctx.env.OT_SERVICE_USER) : SERVICE_USER;
+    const dbDir = join(config.data_dir, 'db');
     const dbPath = join(config.data_dir, DATA_SUBDIRS.db);
+    assertNotSymlink(config.data_dir);
+    assertNotSymlink(dbDir);
+    for (const suffix of ['', '-wal', '-shm']) assertNotSymlink(dbPath + suffix);
+    if (bool(a, 'extras') && backup.extras) {
+      for (const sub of ['adapters', 'vault']) assertNotSymlink(join(config.data_dir, sub));
+      await inspectExtrasArchive(ctx, backup.extras);
+    }
     if (!bool(a, 'yes')) {
       const answer = await ctx.io.prompt(
         `Replace the database with ${backup.name} (${formatTime(backup.mtime)})? Changes since then are set aside. [y/N] `,
       );
       if (answer === null) throw new UsageError('this needs confirmation: pass --yes');
-      if (!/^y(es)?$/i.test(answer.trim())) {
-        ctx.err('cancelled');
-        return EXIT.error;
-      }
+      if (!/^y(es)?$/i.test(answer.trim())) return cancelled(ctx);
     }
 
-    const tmp = `${dbPath}.restore`;
+    mkdirSync(dbDir, { recursive: true });
+    const tmp = `${dbPath}.restore.${randomBytes(6).toString('hex')}`;
     if (!ctx.json) ctx.err(`decompressing ${backup.name}…`);
     try {
       await decompress(ctx, backup.path, tmp);
@@ -384,6 +531,8 @@ Examples:
     const kept = `${dbPath}.pre-restore-${stamp}`;
     const moved: [string, string][] = [];
     try {
+      assertNotSymlink(dbDir);
+      for (const suffix of ['', '-wal', '-shm']) assertNotSymlink(dbPath + suffix);
       for (const suffix of ['', '-wal', '-shm']) {
         if (existsSync(dbPath + suffix)) {
           renameSync(dbPath + suffix, kept + suffix);
@@ -391,23 +540,32 @@ Examples:
         }
       }
       renameSync(tmp, dbPath);
+      assertNotSymlink(dbPath);
       chmodSync(dbPath, 0o600);
       if (root) {
-        const user = ctx.env.OT_SERVICE_USER || SERVICE_USER;
-        const c = await ctx.deps.run('chown', [`${user}:${user}`, dbPath]);
+        // `-h` never follows symlinks (CR-13).
+        const c = await ctx.deps.run('chown', ['-h', `${serviceUser}:${serviceUser}`, dbPath]);
         if (c.code !== 0) throw new CliError(`chown failed: ${c.stderr.trim()}`);
       }
       if (bool(a, 'extras') && backup.extras) {
         if (!ctx.json) ctx.err('restoring adapters and vault…');
-        const t = await ctx.deps.run('tar', ['--zstd', '-xf', backup.extras, '-C', config.data_dir], {
-          timeoutMs: 30 * 60_000,
-        });
+        for (const sub of ['adapters', 'vault']) assertNotSymlink(join(config.data_dir, sub));
+        const gnuFlags = isGnuTar() ? ['--force-local', '--no-overwrite-dir'] : [];
+        const tarArgs = [
+          '--zstd',
+          ...gnuFlags,
+          '--no-same-owner',
+          '--no-same-permissions',
+          '-xf',
+          backup.extras,
+          '-C',
+          config.data_dir,
+        ];
+        // Drop root privileges before running `tar` so untrusted archives never extract as root (CR-13).
+        const t = root
+          ? await ctx.deps.run('runuser', ['-u', serviceUser, '--', 'tar', ...tarArgs], { timeoutMs: 30 * 60_000 })
+          : await ctx.deps.run('tar', tarArgs, { timeoutMs: 30 * 60_000 });
         if (t.code !== 0) throw new CliError(`tar failed: ${t.stderr.trim() || `exit ${t.code}`}`);
-        if (root) {
-          const user = ctx.env.OT_SERVICE_USER || SERVICE_USER;
-          const dirs = ['adapters', 'vault'].map((d) => join(config.data_dir, d)).filter((d) => existsSync(d));
-          if (dirs.length) await ctx.deps.run('chown', ['-R', `${user}:${user}`, ...dirs]);
-        }
       }
     } catch (err) {
       // Put the previous database back.

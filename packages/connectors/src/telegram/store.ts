@@ -5,7 +5,9 @@
  * cycle records every chat and message it receives (and the send tool records outgoing ones)
  * in `<dataDir>/telegram-store.json`, which the read tools serve from.
  */
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export type TelegramChatType = 'private' | 'group' | 'supergroup' | 'channel';
@@ -80,9 +82,18 @@ export class TelegramStore {
         fn(data);
         prune(data);
         await mkdir(join(this.path, '..'), { recursive: true });
-        const tmp = `${this.path}.${process.pid}.${Date.now()}.tmp`;
-        await writeFile(tmp, JSON.stringify(data), 'utf8');
-        await rename(tmp, this.path);
+        const tmp = `${this.path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+        try {
+          await writeFile(tmp, JSON.stringify(data), {
+            encoding: 'utf8',
+            mode: 0o600,
+            flag: constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+          });
+          await rename(tmp, this.path);
+        } catch (err) {
+          await rm(tmp, { force: true }).catch(() => undefined);
+          throw err;
+        }
       });
     const settled: Promise<void> = next
       .catch(() => undefined)

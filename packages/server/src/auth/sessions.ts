@@ -87,6 +87,8 @@ export class SessionStore {
   /** Deleting a device signs it out (sessions cascade) and drops its passkeys' device link. */
   deleteDevice(id: string): boolean {
     return this.db.transaction(() => {
+      const sids = this.db.prepare<{ id: string }>('SELECT id FROM sessions WHERE device_id = ?').all(id);
+      for (const s of sids) this.lastTouch.delete(s.id);
       this.db.prepare('DELETE FROM sessions WHERE device_id = ?').run(id);
       this.db.prepare('UPDATE credentials SET device_id = NULL WHERE device_id = ?').run(id);
       return this.db.prepare('DELETE FROM devices WHERE id = ?').run(id).changes > 0;
@@ -128,11 +130,18 @@ export class SessionStore {
     }
     const last = this.lastTouch.get(id) ?? 0;
     if (now - last >= TOUCH_EVERY_MS) {
+      if (this.lastTouch.size >= 1024) this.pruneTouch(now);
       this.lastTouch.set(id, now);
       this.db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(now, id);
       this.db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?').run(now, row.device_id);
     }
     return { id, deviceId: row.device_id, expiresAt, createdAt: row.created_at, refreshed };
+  }
+
+  private pruneTouch(now: number): void {
+    for (const [k, ts] of this.lastTouch) {
+      if (now - ts >= TOUCH_EVERY_MS) this.lastTouch.delete(k);
+    }
   }
 
   revoke(token: string): void {
@@ -153,7 +162,9 @@ export class SessionStore {
   }
 
   prune(): number {
-    return this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(this.clock.now()).changes;
+    const now = this.clock.now();
+    this.pruneTouch(now);
+    return this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now).changes;
   }
 }
 
@@ -167,9 +178,14 @@ export function clearSessionCookie(secure: boolean): string {
   return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
 }
 
-/** The session token from a Cookie header. */
+/** The session token from a Cookie header. Malformed percent-encoding returns null instead of throwing. */
 export function readSessionCookie(header: string | undefined): string | null {
   if (!header) return null;
   const m = new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`).exec(header);
-  return m?.[1] ? decodeURIComponent(m[1]) : null;
+  if (!m?.[1]) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return null;
+  }
 }

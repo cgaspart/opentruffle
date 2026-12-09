@@ -140,7 +140,7 @@ export function alphaVantageTools(conn: ConnectionCtx): Tool[] {
         async run(a, ctx) {
           const body = await av('TIME_SERIES_DAILY', { symbol: a.symbol, outputsize: 'compact' }, ctx.signal);
           const series = body['Time Series (Daily)'] as Record<string, Record<string, string>> | undefined;
-          if (!series) throw new ToolFailure(`no daily prices for ${a.symbol}`);
+          if (!series || typeof series !== 'object') throw new ToolFailure(`no daily prices for ${a.symbol}`);
           const rows = Object.entries(series)
             .sort(([x], [y]) => (x < y ? 1 : -1))
             .slice(0, a.days)
@@ -152,9 +152,11 @@ export function alphaVantageTools(conn: ConnectionCtx): Tool[] {
               close: num(v['4. close']),
               volume: num(v['5. volume']),
             }));
+          if (!rows.length) throw new ToolFailure(`no daily prices for ${a.symbol}`);
           const first = rows.at(-1)!;
           const last = rows[0]!;
-          const change = ((last.close - first.close) / first.close) * 100;
+          const change =
+            Number.isFinite(first.close) && first.close !== 0 ? ((last.close - first.close) / first.close) * 100 : 0;
           return {
             content: [
               `${a.symbol}: ${first.date} ${first.close.toFixed(2)} → ${last.date} ${last.close.toFixed(2)} (${sign(change)}${change.toFixed(2)}%)`,

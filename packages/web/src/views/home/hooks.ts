@@ -17,6 +17,7 @@ interface ImageConsent {
   /** Hosts the person allowed images from during this session. */
   hosts: readonly string[];
   allow(host: string): void;
+  reset(): void;
 }
 
 /**
@@ -26,4 +27,5 @@ interface ImageConsent {
 export const useImageConsent = create<ImageConsent>((set) => ({
   hosts: [],
   allow: (host) => set((s) => (s.hosts.includes(host) ? s : { hosts: [...s.hosts, host] })),
+  reset: () => set({ hosts: [] }),
 }));

@@ -103,4 +103,15 @@ describe('nextTick', () => {
     expect(ticksBetween({ kind: 'interval', every: '1h' }, T0, T0 + 5 * HOUR, 'UTC')).toBe(5);
     expect(ticksBetween({ kind: 'times', run_times: ['09:00'] }, T0, T0 + 3 * DAY, 'UTC')).toBe(3);
   });
+
+  it('fitAllowed advances times and cron on disallowed days to the next scheduled time, not midnight (MD-4)', () => {
+    // 2026-12-12 is a Saturday.
+    const sat = utc(12, 10, 30);
+    const times = { kind: 'times', run_times: ['09:00'], forbidden_days: ['sat', 'sun'] } satisfies ScheduleSpec;
+    expect(fitAllowed(times, sat, 'UTC')).toBe(utc(14, 9, 0)); // Monday 09:00, not 00:00
+    const cron = { kind: 'cron', expr: '30 8 * * *', forbidden_days: ['sat', 'sun'] } satisfies ScheduleSpec;
+    expect(fitAllowed(cron, sat, 'UTC')).toBe(utc(14, 8, 30)); // Monday 08:30, not 00:00
+    // On an allowed day, fitAllowed still returns ts for immediate catch-up.
+    expect(fitAllowed(times, utc(8, 10, 30), 'UTC')).toBe(utc(8, 10, 30));
+  });
 });

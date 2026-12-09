@@ -39,11 +39,12 @@ RUN apt-get update \
        xvfb x11vnc novnc websockify procps \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf vnc.html /usr/share/novnc/index.html
-# Pages may not load the container's own loopback services (the control server, websockify).
-# They need tokens anyway; this keeps a page from even trying.
+# Pages may not load the container's own loopback services (the control server, websockify),
+# host-gateway names (host.containers.internal, *.internal), or link-local/cloud metadata endpoints.
+# The container quadlet also isolates pasta (--no-map-gw, --no-hosts) and runs with ReadOnly=true.
 RUN mkdir -p /etc/chromium/policies/managed \
     && printf '%s\n' \
-      '{ "URLBlocklist": ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"] }' \
+      '{ "URLBlocklist": ["localhost", "*.localhost", "host.containers.internal", "*.internal", "127.0.0.1", "127.0.0.0/8", "169.254.0.0/16", "0.0.0.0", "[::1]", "[fe80::]/10", "[fd00:ec2::254]"] }' \
       > /etc/chromium/policies/managed/opentruffle.json
 RUN npm install --global --no-fund --no-audit agent-browser@0.45.0 \
     && npm cache clean --force \

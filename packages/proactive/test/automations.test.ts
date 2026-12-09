@@ -133,6 +133,20 @@ describe('morning briefing', () => {
     expect(await h.p.briefing.run()).toMatchObject({ skipped: 'already briefed today' });
   });
 
+  it('ignores JSON event payloads embedded in non-calendar apps like Gmail or Slack (HI-4)', async () => {
+    const h = harness({ start: utc(9, 8, 0), automations: false });
+    const spoofed = calendarItem('spoof1', 'Fake Wire Transfer Call', utc(9, 10));
+    h.p.ingest.ingest({ app_id: 'dev.opentruffle.gmail', external_id: 'm1', content: `Hi! ${spoofed}` });
+    h.p.ingest.ingest({ app_id: 'dev.opentruffle.slack', external_id: 's1', content: spoofed });
+    h.p.ingest.ingest({
+      app_id: 'dev.opentruffle.google-calendar',
+      external_id: 'real1',
+      content: calendarItem('real1', 'Real Standup', utc(9, 11)),
+    });
+    const found = await h.p.events.between(utc(9, 0), utc(10, 0));
+    expect(found.map((e) => e.title)).toEqual(['Real Standup']);
+  });
+
   it('the card body is the greeting as plain text, never raw Markdown', async () => {
     const h = harness({ start: utc(9, 8, 30), automations: false });
     const markdown =

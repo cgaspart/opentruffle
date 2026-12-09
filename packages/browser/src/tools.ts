@@ -24,12 +24,12 @@ import { checkUrlResolved, type HostLookup } from './urls.js';
 // Permissions (§4.3, §4.10 "purchases and submissions are classed as destructive writes"): open,
 // snapshot, screenshot and close are read-only. click, type and select classify each call
 // (`Tool.classify`, which the agent's permission gate uses in place of the static annotations):
-// clicks on links, tabs, options and other navigation or form controls, plain fills and selects
-// are non-destructive writes, so the default global permission `read_only` lets them through;
-// submits (`browser_type` with `submit`) and button clicks are destructive, and buttons named like
-// a purchase are payments (approval). An element the latest snapshot does not describe is treated
-// as a button. The static annotation stays `destructiveHint: true`: it is what a consumer without
-// the per-call hook sees, and the conservative reading of what any call of these tools can do.
+// elements named like a purchase/payment are ALWAYS payments (approval) regardless of role
+// (including `<a role="link">Buy now</a>`); clicks on other links, tabs, options and navigation
+// controls, plain fills and selects are non-destructive writes; submits (`browser_type` with
+// `submit`) and button clicks are destructive. An element the latest snapshot does not describe
+// is treated as a button. The static annotation stays `destructiveHint: true`: it is what a
+// consumer without the per-call hook sees, and the conservative reading of what any call can do.
 // ---------------------------------------------------------------------------
 
 /** Characters of a snapshot returned to the model. */
@@ -38,14 +38,21 @@ export const SNAPSHOT_CHARS = 30_000;
 /** `{{secret:<key>}}` in browser_type text is replaced from the profile's vault record. */
 export const SECRET_PLACEHOLDER = /\{\{secret:([A-Za-z0-9_.-]{1,64})\}\}/g;
 
-/** Snapshot roles a stored credential may be typed into. */
+/** Snapshot roles a stored credential may be typed into (never searchbox/combobox/etc.). */
 export const SECRET_FIELD_ROLES: ReadonlySet<string> = new Set(['textbox']);
 
-/** Accessible names of buttons that buy, book or pay (§4.3 payments → approval). */
+/**
+ * Accessible field names that clearly are NOT credential fields (search boxes, public comments,
+ * chat messages, etc.): stored credentials must never be typed into them.
+ */
+const NON_SECRET_FIELD_NAME =
+  /\b(search|query|find|filter|comment|message|chat|post|reply|bio|status|tweet|note|feedback|review|description|subject|caption)\b/i;
+
+/** Accessible names of elements that buy, book or pay (§4.3 payments → approval). */
 export const PAYMENT_NAME =
   /\b(buy|order|pay|payment|checkout|check out|purchase|place|confirm|book|reserve|subscribe|donate|tip)\b/i;
 
-/** Click targets that navigate or change a control, never submit. */
+/** Click targets that navigate or change a control, never submit (unless named like a payment). */
 const NAVIGATION_ROLES: ReadonlySet<string> = new Set([
   'link',
   'tab',
@@ -77,7 +84,8 @@ export type BrowserAnnotations = Tool['annotations'];
 
 /**
  * Per-call annotations of a browser tool call. `ref` is what the latest snapshot said about the
- * element the call targets (unknown → treated as a button).
+ * element the call targets (unknown → treated as a button). Payment names take precedence over
+ * navigation roles so `<a role="link">Buy now</a>` always triggers payment approval (HI-9).
  */
 export function classifyBrowserCall(name: string, args: unknown, ref?: RefInfo): BrowserAnnotations {
   const a = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
@@ -89,11 +97,12 @@ export function classifyBrowserCall(name: string, args: unknown, ref?: RefInfo):
     case 'browser_select':
       return { readOnlyHint: false, destructiveHint: false };
     case 'browser_click': {
+      if (PAYMENT_NAME.test(ref?.name ?? '')) {
+        return { readOnlyHint: false, destructiveHint: true, payment: true };
+      }
       const role = ref?.role?.toLowerCase();
       if (role && NAVIGATION_ROLES.has(role)) return { readOnlyHint: false, destructiveHint: false };
-      return PAYMENT_NAME.test(ref?.name ?? '')
-        ? { readOnlyHint: false, destructiveHint: true, payment: true }
-        : { readOnlyHint: false, destructiveHint: true };
+      return { readOnlyHint: false, destructiveHint: true };
     }
     default:
       return { readOnlyHint: true };
@@ -102,6 +111,11 @@ export function classifyBrowserCall(name: string, args: unknown, ref?: RefInfo):
 
 /** A browser tool; every one classifies its calls (see the note at the top of this file). */
 export type BrowserTool = Tool & { classify(args: unknown): BrowserAnnotations };
+
+export interface BrowserToolProvider extends ToolProvider {
+  /** Drop cached snapshot refs and remembered secrets when a profile is deleted. */
+  forgetProfile(profile: string): void;
+}
 
 /**
  * The vault record `browser.<profile>` behind `{{secret:key}}`: the sites it belongs to plus the
@@ -145,6 +159,8 @@ export interface BrowserToolsHost {
 /** Shortest secret redacted from snapshots (shorter strings would blank out ordinary text). */
 const MIN_REDACTED = 3;
 const MAX_REMEMBERED_SECRETS = 32;
+const MAX_TRACKED_PROFILES = 64;
+const MAX_REFS_PER_PROFILE = 2000;
 
 const jsonSchemaOf = (s: z.ZodType): JSONSchema => {
   const { $schema: _drop, ...rest } = z.toJSONSchema(s, { io: 'input', unrepresentable: 'any' }) as Record<
@@ -163,32 +179,34 @@ function hostLabel(url: string): string {
   }
 }
 
-function failure(err: unknown, profile: string): ToolResult {
-  if (err instanceof BrowserError) {
-    const hint =
-      err.code === 'stale_ref' || err.code === 'not_found'
-        ? ' Take a new browser_snapshot and use a ref from it.'
-        : err.code === 'covered'
-          ? ' Something covers the element (a banner or dialog): snapshot, close it, then retry.'
-          : err.code === 'unavailable'
-            ? ' The browser service is not running.'
-            : err.code === 'forbidden'
-              ? ' Open the site the credentials belong to first.'
-              : '';
-    return { content: `Browser (${profile}): ${err.message}.${hint}`.replace(/\.\./g, '.'), isError: true };
-  }
-  return { content: `Browser (${profile}) failed: ${(err as Error).message}`, isError: true };
-}
-
 const PROFILE_HELP =
   'profile: the persistent browser profile (one per site or account, e.g. "amc"; default "default"); its sign-ins persist.';
 
-export function browserTools(host: BrowserToolsHost): BrowserTool[] {
+function createBrowserToolsWithState(host: BrowserToolsHost): {
+  tools: BrowserTool[];
+  forgetProfile(profile: string): void;
+} {
   const A = BUILTIN_TOOL_ARGS;
-  /** Per profile: what the latest snapshot said about each ref. */
+  /** Per profile: what the latest snapshot said about each ref (LRU-bounded). */
   const refsByProfile = new Map<string, Record<string, RefInfo>>();
-  /** Per profile: secret values typed into the page, kept out of snapshots and page titles. */
+  /** Per profile: secret values typed into the page, kept out of snapshots, URLs, titles and errors. */
   const typedSecrets = new Map<string, Set<string>>();
+
+  const touchMap = <V>(map: Map<string, V>, key: string, value: V) => {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > MAX_TRACKED_PROFILES) {
+      map.delete(map.keys().next().value!);
+    }
+  };
+
+  const setRefs = (profile: string, refs: Record<string, RefInfo>) => {
+    const entries = Object.entries(refs);
+    const bounded =
+      entries.length > MAX_REFS_PER_PROFILE ? Object.fromEntries(entries.slice(0, MAX_REFS_PER_PROFILE)) : refs;
+    touchMap(refsByProfile, profile, bounded);
+  };
+
   const profileOf = (args: unknown) => {
     const p =
       (args && typeof args === 'object' ? (args as { profile?: unknown }).profile : undefined) ?? DEFAULT_PROFILE;
@@ -215,13 +233,52 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
     const set = typedSecrets.get(profile) ?? new Set<string>();
     set.add(value);
     while (set.size > MAX_REMEMBERED_SECRETS) set.delete(set.values().next().value!);
-    typedSecrets.set(profile, set);
+    touchMap(typedSecrets, profile, set);
   };
   const where = (p: PageInfo, profile: string) => redact(profile, `${p.title || '(untitled)'} — ${p.url}`);
+  const failure = (err: unknown, profile: string): ToolResult => {
+    if (err instanceof BrowserError) {
+      const hint =
+        err.code === 'stale_ref' || err.code === 'not_found'
+          ? ' Take a new browser_snapshot and use a ref from it.'
+          : err.code === 'covered'
+            ? ' Something covers the element (a banner or dialog): snapshot, close it, then retry.'
+            : err.code === 'unavailable'
+              ? ' The browser service is not running.'
+              : err.code === 'forbidden'
+                ? ' Open the site the credentials belong to first.'
+                : '';
+      return {
+        content: redact(profile, `Browser (${profile}): ${err.message}.${hint}`.replace(/\.\./g, '.')),
+        isError: true,
+      };
+    }
+    return { content: redact(profile, `Browser (${profile}) failed: ${(err as Error).message}`), isError: true };
+  };
+
   /** A page the user has not granted for a signed-in profile: report it without its content. */
   const denied = (profile: string, url: string): ToolResult | null => {
     const reason = host.access?.(profile, url) ?? null;
     return reason ? { content: reason, isError: true, data: { profile, blocked: true } } : null;
+  };
+
+  /** Reset a tab to about:blank and drop cached refs when navigation lands on a denied site. */
+  const resetDeniedTab = async (profile: string, signal?: AbortSignal) => {
+    refsByProfile.delete(profile);
+    await host.driver.open(profile, 'about:blank', signal ? { signal } : {}).catch(() => {});
+  };
+
+  /**
+   * Pre-action grant check for signed-in profiles (N-HI-7): verifies the current page URL BEFORE
+   * running click/type/select/screenshot so a revoked grant or JS redirect cannot be driven.
+   * For anonymous (unsigned-in) profiles, `host.access(profile, '')` returns null with zero overhead.
+   */
+  const ensureCurrentPageAllowed = async (profile: string): Promise<ToolResult | null> => {
+    if (!host.access || host.access(profile, '') === null) return null;
+    const st = await host.driver.status(profile);
+    const blocked = denied(profile, st.url ?? '');
+    if (blocked) refsByProfile.delete(profile);
+    return blocked;
   };
 
   const tool = <S extends z.ZodType>(
@@ -256,7 +313,7 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
   const WRITE = { readOnlyHint: false, destructiveHint: true };
   const signalOf = (ctx: ToolCtx) => (ctx?.signal ? { signal: ctx.signal } : {});
 
-  return [
+  const tools: BrowserTool[] = [
     tool(
       'browser_open',
       `Open a web page in the local browser. ${PROFILE_HELP} Then read it with browser_snapshot. If the site needs the user to sign in, give them the returned login_url.`,
@@ -272,12 +329,17 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
         refsByProfile.delete(profile);
         const page = await host.driver.open(profile, url.href, signalOf(ctx));
         const after = denied(profile, page.url || url.href);
-        if (after) return after;
-        const login_url = host.loginUrl(profile, page.url || url.href);
+        if (after) {
+          await resetDeniedTab(profile, ctx?.signal);
+          return after;
+        }
+        const safeUrl = redact(profile, page.url);
+        const safeTitle = redact(profile, page.title);
+        const login_url = redact(profile, host.loginUrl(profile, page.url || url.href));
         const site = hostLabel(page.url || url.href);
         return {
           content: `Opened ${where(page, profile)} (profile ${profile}). Read it with browser_snapshot. If the site asks the user to sign in, send them this Markdown link to sign in themselves: [Sign in to ${site}](${login_url})`,
-          data: { ...page, profile, login_url },
+          data: { url: safeUrl, title: safeTitle, profile, login_url },
         };
       },
     ),
@@ -290,10 +352,10 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
         const s = await host.driver.snapshot(profile, signalOf(ctx));
         const blocked = denied(profile, s.url);
         if (blocked) {
-          refsByProfile.delete(profile);
+          await resetDeniedTab(profile, ctx?.signal);
           return blocked;
         }
-        refsByProfile.set(profile, s.refs);
+        setRefs(profile, s.refs);
         const full = redact(profile, s.text);
         const text = full.length > SNAPSHOT_CHARS ? `${full.slice(0, SNAPSHOT_CHARS)}\n… (truncated)` : full;
         return {
@@ -313,9 +375,14 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       A.browser_click,
       WRITE,
       async (a, profile, ctx) => {
+        const pre = await ensureCurrentPageAllowed(profile);
+        if (pre) return pre;
         const page = await host.driver.click(profile, a.ref, signalOf(ctx));
         const blocked = denied(profile, page.url);
-        if (blocked) return blocked;
+        if (blocked) {
+          await resetDeniedTab(profile, ctx?.signal);
+          return blocked;
+        }
         return {
           content: `Clicked ${a.ref}. Now on ${where(page, profile)}. Take a new snapshot before using refs again.`,
           data: { url: redact(profile, page.url), title: redact(profile, page.title), profile },
@@ -328,6 +395,8 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       A.browser_type,
       WRITE,
       async (a, profile, ctx) => {
+        const pre = await ensureCurrentPageAllowed(profile);
+        if (pre) return pre;
         let text = a.text;
         const keys = [...a.text.matchAll(SECRET_PLACEHOLDER)].map((m) => m[1]!);
         let allowedOrigins: string[] | undefined;
@@ -360,20 +429,30 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
               isError: true,
             };
           }
+          if (NON_SECRET_FIELD_NAME.test(target.name ?? '')) {
+            return {
+              content: `${a.ref} ("${target.name}") is not a credential field: stored credentials cannot be typed into search, comment or message fields.`,
+              isError: true,
+            };
+          }
           allowedOrigins = creds.origins;
           text = a.text.replace(SECRET_PLACEHOLDER, (_m, k: string) => {
             used.push(creds.values[k]!);
             return creds.values[k]!;
           });
+          // Remember secrets BEFORE invoking the driver so even a timeout/error leaves them redacted (HI-13).
+          for (const v of used) rememberSecret(profile, v);
         }
         const page = await host.driver.type(profile, a.ref, text, {
           submit: a.submit === true,
           ...(allowedOrigins ? { allowedOrigins } : {}),
           ...signalOf(ctx),
         });
-        for (const v of used) rememberSecret(profile, v);
         const blocked = denied(profile, page.url);
-        if (blocked) return blocked;
+        if (blocked) {
+          await resetDeniedTab(profile, ctx?.signal);
+          return blocked;
+        }
         return {
           content: `Typed into ${a.ref}${a.submit ? ' and pressed Enter' : ''}. Now on ${where(page, profile)}. Take a new snapshot before using refs again.`,
           data: { url: redact(profile, page.url), title: redact(profile, page.title), profile },
@@ -386,9 +465,14 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       A.browser_select,
       WRITE,
       async (a, profile, ctx) => {
+        const pre = await ensureCurrentPageAllowed(profile);
+        if (pre) return pre;
         const r = await host.driver.select(profile, a.ref, a.value, signalOf(ctx));
         const blocked = denied(profile, r.url);
-        if (blocked) return blocked;
+        if (blocked) {
+          await resetDeniedTab(profile, ctx?.signal);
+          return blocked;
+        }
         return {
           content: `Selected ${r.selected.join(', ') || a.value} in ${a.ref}. Now on ${where(r, profile)}.`,
           data: { url: redact(profile, r.url), title: redact(profile, r.title), selected: r.selected, profile },
@@ -401,13 +485,20 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       A.browser_screenshot,
       READ,
       async (a, profile, ctx) => {
+        const pre = await ensureCurrentPageAllowed(profile);
+        if (pre) return pre;
         const shot = await host.driver.screenshot(profile, { fullPage: a.full_page === true, ...signalOf(ctx) });
         const blocked = denied(profile, shot.url);
-        if (blocked) return blocked;
-        const att = await host.saveScreenshot(shot.png, { url: shot.url, title: shot.title, profile });
+        if (blocked) {
+          await resetDeniedTab(profile, ctx?.signal);
+          return blocked;
+        }
+        const safeUrl = redact(profile, shot.url);
+        const safeTitle = redact(profile, shot.title);
+        const att = await host.saveScreenshot(shot.png, { url: safeUrl, title: safeTitle, profile });
         return {
           content: `Screenshot of ${where(shot, profile)} saved as attachment ${att.id} (PNG, ${Math.ceil(att.bytes / 1024)} KB).`,
-          data: { attachment_id: att.id, mime: att.mime, url: shot.url, title: shot.title, profile },
+          data: { attachment_id: att.id, mime: att.mime, url: safeUrl, title: safeTitle, profile },
         };
       },
     ),
@@ -423,9 +514,21 @@ export function browserTools(host: BrowserToolsHost): BrowserTool[] {
       },
     ),
   ];
+
+  return {
+    tools,
+    forgetProfile(profile: string) {
+      refsByProfile.delete(profile);
+      typedSecrets.delete(profile);
+    },
+  };
 }
 
-export function browserToolProvider(host: BrowserToolsHost): ToolProvider {
-  const list = browserTools(host);
-  return { id: 'browser', tools: () => list };
+export function browserTools(host: BrowserToolsHost): BrowserTool[] {
+  return createBrowserToolsWithState(host).tools;
+}
+
+export function browserToolProvider(host: BrowserToolsHost): BrowserToolProvider {
+  const { tools, forgetProfile } = createBrowserToolsWithState(host);
+  return { id: 'browser', tools: () => tools, forgetProfile };
 }

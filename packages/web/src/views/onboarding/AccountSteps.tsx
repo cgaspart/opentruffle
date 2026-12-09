@@ -1,6 +1,7 @@
 import type { AuthStatus } from '@opentruffle/shared';
 import { Fingerprint, Sparkle } from '@phosphor-icons/react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Link } from '@tanstack/react-router';
 import { useMemo, useState } from 'react';
 import { Button } from '../../components/ui/Button';
 import { TextField } from '../../components/ui/Field';
@@ -68,6 +69,7 @@ export function PassphraseStep({ next, back, onCodes }: StepProps & { onCodes: (
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [alreadySetup, setAlreadySetup] = useState(false);
   const problem = passphraseError(pass, confirm);
   const strength = pass.length >= MIN_PASSPHRASE ? passphraseStrength(pass) : null;
   return (
@@ -85,6 +87,7 @@ export function PassphraseStep({ next, back, onCodes }: StepProps & { onCodes: (
           if (problem) return;
           setBusy(true);
           setError(null);
+          setAlreadySetup(false);
           try {
             const res = await api.call('POST /auth/setup', {
               body: {
@@ -97,9 +100,11 @@ export function PassphraseStep({ next, back, onCodes }: StepProps & { onCodes: (
             await adoptSession(qc, res.session.device_id);
             next();
           } catch (err) {
+            const conflict = isApiError(err, 409);
+            setAlreadySetup(conflict);
             setError(
-              isApiError(err, 409)
-                ? 'This box is already set up. Sign in instead.'
+              conflict
+                ? 'This box is already set up.'
                 : isApiError(err, 429)
                   ? 'Too many attempts. Wait a minute, then try again.'
                   : errorMessage(err),
@@ -140,6 +145,14 @@ export function PassphraseStep({ next, back, onCodes }: StepProps & { onCodes: (
         {error ? (
           <p role="alert" className="text-[14px] text-stop">
             {error}
+            {alreadySetup ? (
+              <>
+                {' '}
+                <Link to="/login" className="font-medium text-accent underline">
+                  Sign in instead
+                </Link>
+              </>
+            ) : null}
           </p>
         ) : null}
         <Button type="submit" variant="primary" size="lg" loading={busy}>

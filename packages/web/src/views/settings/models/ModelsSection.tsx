@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { cx } from '../../../components/ui/cx';
 import { api } from '../../../lib/api';
+import { qk } from '../../../lib/query';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk } from '../data';
 import { formatGiB, formatRate, formatUptime, percent } from '../system/format';
@@ -38,6 +39,7 @@ export const PROFILES: readonly { value: EngineProfile; label: string; hint: str
 const ENGINE_LABEL: Record<EngineStatus['unit'], string> = {
   'ot-llm-core': 'Core model',
   'ot-llm-embed': 'Embeddings',
+  'ot-llm-rerank': 'Reranker',
   'ot-gufo': 'Gufo',
   'ot-searxng': 'Web search',
   'ot-browser': 'Browser',
@@ -67,6 +69,7 @@ function ProfilePanel({ current }: { current: EngineProfile }) {
     onSuccess: (r) => {
       qc.setQueryData(sk.systemProfile, r);
       void qc.invalidateQueries({ queryKey: sk.systemStatus });
+      void qc.invalidateQueries({ queryKey: qk.dreamAll });
       toast.success(`Switching to ${PROFILES.find((p) => p.value === r.profile)?.label ?? r.profile}`, {
         body: 'The model restarts; replies pause for a minute or two.',
       });

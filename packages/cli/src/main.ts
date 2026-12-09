@@ -236,6 +236,10 @@ export async function run(argv: string[], deps: CliDeps): Promise<number> {
       return EXIT.ok;
     }
     if (!cmd.run) {
+      if (json) {
+        const msg = `missing subcommand for \`${shown.map((c) => c.name).join(' ')}\``;
+        write(`${JSON.stringify(errorDocument(new UsageError(msg), EXIT.usage), null, 2)}\n`);
+      }
       deps.io.stderr.write(helpText(shown));
       return EXIT.usage;
     }

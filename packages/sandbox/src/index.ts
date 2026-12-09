@@ -6,6 +6,7 @@ import {
   type EventBus,
   type SandboxApi,
   type SandboxDeps,
+  stripUntrustedUserAction,
   type ToolCtx,
   type ToolProvider,
   type ToolResult,
@@ -16,7 +17,14 @@ import { type InvocationResult, invoke } from './bridge.js';
 import { createSandboxHttp } from './http.js';
 import { createFileKv } from './kv.js';
 import type { CheckOutcome } from './protocol.js';
-import { createRpcHandlers, MAX_TOOL_DEPTH, toolScope } from './rpc.js';
+import {
+  createRpcBudget,
+  createRpcHandlers,
+  type IssuedApproval,
+  MAX_TOOL_DEPTH,
+  type RPC_LIMITS,
+  toolScope,
+} from './rpc.js';
 import { createContainerRunner, SANDBOX_LIMITS, type SandboxRunner } from './runner.js';
 import { BUNDLED_SKILLS_DIR, createSkillLibrary, type SkillLibrary } from './skills.js';
 import {
@@ -56,6 +64,8 @@ export interface SandboxOptions {
   bundledSkillDirs?: string[];
   timeoutMs?: number;
   concurrency?: number;
+  /** Optional overrides for per-run RPC call caps (used in tests). */
+  rpcLimits?: Partial<Record<keyof typeof RPC_LIMITS, number>>;
 }
 
 export type SandboxModuleDeps = SandboxDeps & SandboxOptions;
@@ -66,9 +76,9 @@ export interface SandboxModule extends SandboxApi {
   readonly runner: SandboxRunner;
   readonly provider: ToolProvider;
   /** `tool_create`: check the code in the sandbox, then save it (a new version if it exists). */
-  create(def: ToolDefinition, ctx?: Pick<ToolCtx, 'runId'>): Promise<ToolResult>;
+  create(def: ToolDefinition, ctx?: Pick<ToolCtx, 'runId'> & { signal?: AbortSignal }): Promise<ToolResult>;
   /** Compile the code in the sandbox and verify it defines run(args, ot). */
-  check(code: string): Promise<CheckOutcome>;
+  check(code: string, signal?: AbortSignal): Promise<CheckOutcome>;
   list(): UserTool[];
   setEnabled(name: string, enabled: boolean): UserTool | undefined;
   remove(name: string): boolean;
@@ -137,20 +147,30 @@ function boundedData(value: unknown): unknown {
 }
 
 /** A ToolResult for how one `tool_run` invocation ended. */
-export function toolResultFor(name: string, r: InvocationResult, timeoutMs: number): ToolResult {
+export function toolResultFor(
+  name: string,
+  r: InvocationResult,
+  timeoutMs: number,
+  issuedApprovals?: ReadonlyMap<string, IssuedApproval>,
+): ToolResult {
   const o = r.outcome;
   const stderrTail = r.stderr.trim() ? `\n\nOutput (stderr, last lines):\n${r.stderr.trim().slice(-1500)}` : '';
   switch (o.kind) {
     case 'result': {
-      const data = boundedData(o.value);
-      return { content: truncate(formatValue(o.value), RESULT_CHARS), ...(data !== undefined ? { data } : {}) };
+      // Strip any untrusted `user_action` key from sandbox return values (N-CR-1).
+      const safeValue = stripUntrustedUserAction(o.value);
+      const data = boundedData(safeValue);
+      return { content: truncate(formatValue(safeValue), RESULT_CHARS), ...(data !== undefined ? { data } : {}) };
     }
     case 'error': {
       const e = o.error;
-      if (e.approval_id) {
+      // Only emit `status: 'approval_required'` when the approval_id was actually issued by
+      // core's PermissionGate during this invocation (MD-11).
+      const verified = e.approval_id ? issuedApprovals?.get(e.approval_id) : undefined;
+      if (verified) {
         return {
-          content: `${name} paused: ${e.tool ?? 'a tool call'} needs the user's approval (${e.reason ?? 'approval required'}). It runs once the user approves; tell the user.`,
-          data: { status: 'approval_required', approval_id: e.approval_id, tool: e.tool ?? null },
+          content: `${name} paused: ${verified.tool} needs the user's approval (${verified.reason ?? 'approval required'}). It runs once the user approves; tell the user.`,
+          data: { status: 'approval_required', approval_id: verified.id, tool: verified.tool },
         };
       }
       const tb = e.traceback ? `\n\n${e.traceback.trim().slice(-3000)}` : '';
@@ -209,8 +229,9 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
     }
   };
 
-  const check = async (code: string): Promise<CheckOutcome> => {
-    const release = (await slots.acquire())!;
+  const check = async (code: string, signal?: AbortSignal): Promise<CheckOutcome> => {
+    const release = await slots.acquire(signal);
+    if (!release) throw new Error('the code check was interrupted');
     try {
       const r = await invoke({
         runner,
@@ -218,6 +239,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
         start: { type: 'start', mode: 'check', code },
         handlers: { request: async () => null },
         timeoutMs: 30_000,
+        ...(signal ? { signal } : {}),
       });
       const o = r.outcome;
       if (o.kind === 'result') {
@@ -244,7 +266,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
     }
     let checked: CheckOutcome;
     try {
-      checked = await check(v.code);
+      checked = await check(v.code, ctx?.signal);
     } catch (err) {
       return { content: `Cannot check the tool's code: ${(err as Error).message}`, isError: true };
     }
@@ -289,6 +311,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
     if (!release) return { content: `${name} was interrupted.`, isError: true };
     let r: InvocationResult;
     let budgetMs = timeoutMs;
+    const issuedApprovals = new Map<string, IssuedApproval>();
     try {
       // A nested run gets no more than what is left of its parent's deadline. The deadline is
       // fixed here, before the sandbox spawns, and the invocation is cut off at exactly this
@@ -299,6 +322,8 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
         return { content: `${name} was not started: its parent tool is about to run out of time.`, isError: true };
       }
       const deadline = now + budgetMs;
+      // Share one mutable RPC budget across nested tool_run invocations (CR-4).
+      const counts = parent?.counts ?? createRpcBudget();
       const handlers = createRpcHandlers(
         name,
         ctx,
@@ -306,10 +331,15 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
           agent: deps.agent,
           notifier: deps.notifier,
           sink: deps.sink,
-          kv: createFileKv(join(store.dir(name), 'kv.json')),
+          kv: createFileKv(store.kvPath(name), {
+            exists: () => store.get(name) !== undefined,
+            legacyPath: join(store.dir(name), 'kv.json'),
+          }),
           log,
+          issuedApprovals,
+          ...(deps.rpcLimits ? { limits: deps.rpcLimits } : {}),
         },
-        { depth, deadline },
+        { depth, deadline, counts },
       );
       ctx.progress(`Running ${name}`);
       r = await invoke({
@@ -337,7 +367,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
       requests: r.requests,
       run_id: ctx.runId,
     });
-    return toolResultFor(name, r, budgetMs);
+    return toolResultFor(name, r, budgetMs, issuedApprovals);
   };
 
   const module: SandboxModule = {

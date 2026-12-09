@@ -5,7 +5,7 @@
 import type { MapCluster, MapItem, MapItemType, MapPoint, MapView, SqlDb } from '@opentruffle/shared';
 import type { ItemOwner, StoredVector } from './items.js';
 import type { LabelSource, PrevCluster } from './stable-ids.js';
-import { blobToVec, dot, vecToBlob } from './vec.js';
+import { blobToVec, dot, MAP_DIM, normalizeQueryVec, vecToBlob } from './vec.js';
 
 interface ItemDbRow {
   id: string;
@@ -329,13 +329,14 @@ export function createRepo(db: SqlDb): Repo {
       const like = `%/${c.id.replace(/[%_\\]/g, (m) => `\\${m}`)}/%`;
       const total =
         db.prepare<{ n: number }>(`SELECT COUNT(*) AS n FROM map_items WHERE ${where} ESCAPE '\\'`).get(like)?.n ?? 0;
-      if (c.centroid && hasVecSql()) {
+      const centroid = normalizeQueryVec(c.centroid, MAP_DIM);
+      if (centroid && hasVecSql()) {
         const rows = db
           .prepare<ItemDbRow>(
             `SELECT ${ITEM_COLS} FROM map_items WHERE ${where} ESCAPE '\\'
              ORDER BY vec_distance_cosine(embedding, ?) ASC, id LIMIT ? OFFSET ?`,
           )
-          .all(like, vecToBlob(c.centroid), limit, offset);
+          .all(like, vecToBlob(centroid), limit, offset);
         return { items: rows.map((r) => toItem(r, c.view)), total };
       }
       const rows = db
@@ -345,13 +346,16 @@ export function createRepo(db: SqlDb): Repo {
         .all(like);
       const scored = rows.map((r) => {
         const v = blobToVec(r.embedding);
-        return { r, s: v && c.centroid ? dot(v, c.centroid) : -1 };
+        const s = v && centroid && v.length === MAP_DIM ? dot(v, centroid) : -1;
+        return { r, s: Number.isFinite(s) ? s : -1 };
       });
       scored.sort((a, b) => b.s - a.s || (a.r.id < b.r.id ? -1 : 1));
       return { items: scored.slice(offset, offset + limit).map((x) => toItem(x.r, c.view)), total };
     },
 
     nearest(vec, view, limit) {
+      const unit = normalizeQueryVec(vec, MAP_DIM);
+      if (!unit) return [];
       const col = pathCol(view);
       if (hasVecSql()) {
         return db
@@ -359,8 +363,9 @@ export function createRepo(db: SqlDb): Repo {
             `SELECT id, ${col} AS path, vec_distance_cosine(embedding, ?) AS d FROM map_items
              WHERE embedding IS NOT NULL ${viewFilter(view)} ORDER BY d ASC, id LIMIT ?`,
           )
-          .all(vecToBlob(vec), limit)
-          .map((r) => ({ id: r.id, sim: 1 - r.d, path: r.path }));
+          .all(vecToBlob(unit), limit)
+          .map((r) => ({ id: r.id, sim: 1 - r.d, path: r.path }))
+          .filter((r) => Number.isFinite(r.sim));
       }
       const all: NearestRow[] = [];
       for (const r of db
@@ -369,13 +374,16 @@ export function createRepo(db: SqlDb): Repo {
         )
         .iterate()) {
         const v = blobToVec(r.embedding);
-        if (v) all.push({ id: r.id, sim: dot(v, vec), path: r.path });
+        if (v && v.length === MAP_DIM) {
+          const sim = dot(v, unit);
+          if (Number.isFinite(sim)) all.push({ id: r.id, sim, path: r.path });
+        }
       }
       return all.sort((a, b) => b.sim - a.sim || (a.id < b.id ? -1 : 1)).slice(0, limit);
     },
 
     lexical(terms, view, limit) {
-      const ts = terms.map((t) => t.trim().toLowerCase()).filter((t) => t.length >= 2);
+      const ts = [...new Set(terms.map((t) => t.trim().toLowerCase()).filter((t) => t.length >= 2))].slice(0, 8);
       if (ts.length === 0) return [];
       const conds = ts.map(
         () => "(lower(title) LIKE ? ESCAPE '\\' OR lower(COALESCE(preview, '')) LIKE ? ESCAPE '\\')",

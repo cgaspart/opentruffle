@@ -70,6 +70,7 @@ export class ApiKeyStore {
   }
 
   revoke(id: string): boolean {
+    this.lastTouch.delete(id);
     return (
       this.db
         .prepare("UPDATE credentials SET revoked_at = ? WHERE kind = 'api_key' AND id = ? AND revoked_at IS NULL")
@@ -90,6 +91,11 @@ export class ApiKeyStore {
     if (want.length !== have.length || !timingSafeEqual(want, have)) return null;
     const now = this.clock.now();
     if (now - (this.lastTouch.get(row.id) ?? 0) >= TOUCH_EVERY_MS) {
+      if (this.lastTouch.size >= 1024) {
+        for (const [k, ts] of this.lastTouch) {
+          if (now - ts >= TOUCH_EVERY_MS) this.lastTouch.delete(k);
+        }
+      }
       this.lastTouch.set(row.id, now);
       this.db.prepare('UPDATE credentials SET last_used_at = ? WHERE id = ?').run(now, row.id);
     }

@@ -61,12 +61,26 @@ const mailto = (v: unknown) =>
     .replace(/^mailto:/i, '')
     .trim();
 
-/** Parse an iCalendar text, registering its time zones. */
+const MAX_REGISTERED_TZIDS = 128;
+const registeredTzids = new Set<string>();
+
+/** Parse an iCalendar text, registering unknown time zones up to a bounded cap without overwriting existing ones (MD-6). */
 export function parseCalendar(data: string): Component {
   const comp = new ICAL.Component(ICAL.parse(data));
   for (const vtz of comp.getAllSubcomponents('vtimezone')) {
     try {
+      const tzid = String(vtz.getFirstPropertyValue('tzid') ?? '').trim();
+      if (!tzid || tzid.length > 128 || tzid === 'UTC' || tzid === 'Z' || tzid === 'floating') continue;
+      if (ICAL.TimezoneService.has(tzid)) continue;
+      if (registeredTzids.size >= MAX_REGISTERED_TZIDS) {
+        const oldest = registeredTzids.values().next().value;
+        if (oldest !== undefined) {
+          registeredTzids.delete(oldest);
+          ICAL.TimezoneService.remove(oldest);
+        }
+      }
       ICAL.TimezoneService.register(vtz);
+      registeredTzids.add(tzid);
     } catch {
       // malformed VTIMEZONE: times fall back to Intl/the default zone
     }
@@ -122,10 +136,10 @@ function baseEvent(ev: InstanceType<typeof ICAL.Event>, meta: ObjectMeta) {
     ...(orgEmail ? { organizer: { address: orgEmail, ...(orgName ? { name: String(orgName) } : {}) } } : {}),
     attendees,
     ...(selfStatus && !(orgEmail && self.has(orgEmail.toLowerCase())) ? { selfStatus } : {}),
-    ...(modified && typeof modified === 'object' && 'toUnixTime' in modified
+    ...(modified && typeof modified === 'object' && 'toUnixTime' in modified && Number.isFinite(modified.toUnixTime())
       ? { updated: modified.toUnixTime() * 1000 }
       : {}),
-    ...(created && typeof created === 'object' && 'toUnixTime' in created
+    ...(created && typeof created === 'object' && 'toUnixTime' in created && Number.isFinite(created.toUnixTime())
       ? { created: created.toUnixTime() * 1000 }
       : {}),
     ...(typeof conf === 'string' && /^https?:\/\//.test(conf) ? { conferenceUrl: conf } : {}),
@@ -203,7 +217,7 @@ export function objectEvent(data: string, meta: ObjectMeta, instance?: string): 
         key: keyBase,
       };
     }
-    if (Number.isNaN(want)) return undefined;
+    if (!Number.isFinite(want)) return undefined;
     const iso = new Date(want).toISOString();
     for (const x of g.exceptions) {
       const ev = new ICAL.Event(x);
@@ -272,24 +286,28 @@ export function eventsOfObject(
         for (let i = 0, next = it.next(); next && i < max; i++, next = it.next()) {
           const d = master.getOccurrenceDetails(next);
           const t = span(d.startDate, d.endDate, meta.fallbackTz);
-          const rid = new Date(timeToMs(d.recurrenceId, meta.fallbackTz)).toISOString();
-          if (t.start >= to && timeToMs(d.recurrenceId, meta.fallbackTz) >= to) break;
+          const ridMs = timeToMs(d.recurrenceId, meta.fallbackTz);
+          if (!Number.isFinite(ridMs) || !Number.isFinite(t.start) || !Number.isFinite(t.end)) continue;
+          const rid = new Date(ridMs).toISOString();
+          if (t.start >= to && ridMs >= to) break;
           push({ ...baseEvent(d.item, meta), ...t, recurring: true }, rid);
         }
         continue;
       }
-      push({
-        ...baseEvent(master, meta),
-        ...span(master.startDate, master.endDate, meta.fallbackTz),
-        recurring: false,
-      });
+      const single = span(master.startDate, master.endDate, meta.fallbackTz);
+      if (Number.isFinite(single.start) && Number.isFinite(single.end)) {
+        push({ ...baseEvent(master, meta), ...single, recurring: false });
+      }
       continue;
     }
     // Only overridden instances (the series lives elsewhere): each stands on its own.
     for (const x of g.exceptions) {
       const ev = new ICAL.Event(x);
-      const rid = new Date(timeToMs(ev.recurrenceId, meta.fallbackTz)).toISOString();
-      push({ ...baseEvent(ev, meta), ...span(ev.startDate, ev.endDate, meta.fallbackTz), recurring: true }, rid);
+      const ridMs = timeToMs(ev.recurrenceId, meta.fallbackTz);
+      const t = span(ev.startDate, ev.endDate, meta.fallbackTz);
+      if (!Number.isFinite(ridMs) || !Number.isFinite(t.start) || !Number.isFinite(t.end)) continue;
+      const rid = new Date(ridMs).toISOString();
+      push({ ...baseEvent(ev, meta), ...t, recurring: true }, rid);
     }
   }
   return out;

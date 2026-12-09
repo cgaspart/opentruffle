@@ -88,6 +88,8 @@ export interface ProfileSpec {
   chatUnit: 'ot-llm-core' | 'ot-gufo';
   /** Inference units that run in this profile (searxng/browser are profile independent). */
   units: EngineUnit[];
+  /** Optional inference units allowed in this profile when installed (e.g. ot-llm-rerank). */
+  optionalUnits?: EngineUnit[];
   coreQuant?: CoreQuant;
   gufoModel?: string;
   /** Whether Dream can apply LoRA adapters (§4.7.1 requires profile=standard). */
@@ -97,6 +99,7 @@ export interface ProfileSpec {
 }
 
 const EMBED_BYTES = 1.5 * GB;
+const RERANK_BYTES = 2.5 * GB;
 
 export const PROFILES: Record<EngineProfile, ProfileSpec> = {
   standard: {
@@ -104,10 +107,11 @@ export const PROFILES: Record<EngineProfile, ProfileSpec> = {
     engine: 'llamacpp',
     chatUnit: 'ot-llm-core',
     units: ['ot-llm-core', 'ot-llm-embed'],
+    optionalUnits: ['ot-llm-rerank'],
     coreQuant: 'UD-Q6_K_XL',
     dreamWeights: true,
     // 52.2 GB weights + ~1 GB mmproj + ≤14 GB KV/compute + <0.5 GB adapters
-    memoryBytes: { 'ot-llm-core': 67.7 * GB, 'ot-llm-embed': EMBED_BYTES },
+    memoryBytes: { 'ot-llm-core': 67.7 * GB, 'ot-llm-embed': EMBED_BYTES, 'ot-llm-rerank': RERANK_BYTES },
   },
   lean: {
     name: 'lean',
@@ -123,10 +127,11 @@ export const PROFILES: Record<EngineProfile, ProfileSpec> = {
     engine: 'gufo',
     chatUnit: 'ot-gufo',
     units: ['ot-gufo', 'ot-llm-embed'],
+    optionalUnits: ['ot-llm-rerank'],
     coreQuant: 'UD-Q6_K_XL',
     gufoModel: GUFO_MODELS.turbo as string,
     dreamWeights: false,
-    memoryBytes: { 'ot-gufo': 67.2 * GB, 'ot-llm-embed': EMBED_BYTES },
+    memoryBytes: { 'ot-gufo': 67.2 * GB, 'ot-llm-embed': EMBED_BYTES, 'ot-llm-rerank': RERANK_BYTES },
   },
   max: {
     name: 'max',

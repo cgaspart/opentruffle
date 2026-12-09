@@ -1,17 +1,19 @@
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import {
   type BrowserDriver,
   BrowserError,
   cancelled,
   checkProfile,
   classifyError,
+  MAX_SCREENSHOT_BYTES,
   normaliseRef,
   originAllowed,
   type PageInfo,
   type RefInfo,
+  validateDriverUrl,
 } from './driver.js';
 
 // ---------------------------------------------------------------------------
@@ -113,6 +115,10 @@ export interface AgentBrowserDriverOptions {
   loadTimeoutMs?: number;
   /** Folder for screenshot files (default: a temp dir). */
   tmpDir?: string;
+  /** Maximum concurrent open profiles before the least-recently-used non-login profile is closed (default 4; 0 disables). */
+  maxOpenProfiles?: number;
+  /** Close open non-login profiles idle longer than this (default 15 min; 0 disables). */
+  idleTimeoutMs?: number;
 }
 
 export const sessionName = (profile: string) => `ot-${profile}`;
@@ -161,11 +167,51 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
   const operationTimeoutMs = o.operationTimeoutMs ?? 75_000;
   const settleMs = o.settleMs ?? 300;
   const loadTimeoutMs = o.loadTimeoutMs ?? 15_000;
+  const maxOpenProfiles = o.maxOpenProfiles ?? 4;
+  const idleTimeoutMs = o.idleTimeoutMs ?? 15 * 60_000;
   const loginMode = new Set<string>();
   const open = new Set<string>();
+  const lastUsed = new Map<string, number>();
   const queues = new Map<string, Promise<unknown>>();
   const shotDir = o.tmpDir ?? mkdtempSync(join(tmpdir(), 'ot-browser-shots-'));
   let shotSeq = 0;
+  let idleTimer: ReturnType<typeof setInterval> | null = null;
+
+  const touch = (profile: string) => {
+    lastUsed.delete(profile);
+    lastUsed.set(profile, Date.now());
+  };
+
+  const stopIdleTimerIfEmpty = () => {
+    if (open.size === 0 && idleTimer) {
+      clearInterval(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  const ensureIdleTimer = () => {
+    if (idleTimeoutMs <= 0 || idleTimer) return;
+    const interval = Math.max(1000, Math.min(idleTimeoutMs, 60_000));
+    idleTimer = setInterval(() => {
+      const cutoff = Date.now() - idleTimeoutMs;
+      for (const [p, ts] of [...lastUsed.entries()]) {
+        if (!open.has(p) || loginMode.has(p)) continue;
+        if (ts <= cutoff) void serial(p, () => closeOne(p).catch(() => {}));
+      }
+      stopIdleTimerIfEmpty();
+    }, interval);
+    idleTimer.unref();
+  };
+
+  const evictIfFull = async (incoming: string) => {
+    if (maxOpenProfiles <= 0 || open.has(incoming) || open.size < maxOpenProfiles) return;
+    // Evict least-recently-used non-login profiles until there is room.
+    for (const candidate of [...lastUsed.keys()]) {
+      if (open.size < maxOpenProfiles) break;
+      if (candidate === incoming || !open.has(candidate) || loginMode.has(candidate)) continue;
+      await serial(candidate, () => closeOne(candidate).catch(() => {}));
+    }
+  };
 
   /** Commands for one profile run one at a time. */
   const serial = <T>(profile: string, fn: () => Promise<T>): Promise<T> => {
@@ -215,6 +261,7 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> => {
     if (signal?.aborted) throw cancelled();
+    if (cmd[0] !== 'close') await evictIfFull(profile);
     const dir = join(o.profilesDir, profile);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const headed = loginMode.has(profile);
@@ -231,7 +278,11 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
     const r = await run(args, { env, timeoutMs, ...(signal ? { signal } : {}) });
     if (signal?.aborted && !r.cancelled && r.code !== 0) throw cancelled();
     const data = parseEnvelope(r, what);
-    if (cmd[0] !== 'close') open.add(profile);
+    if (cmd[0] !== 'close') {
+      open.add(profile);
+      touch(profile);
+      ensureIdleTimer();
+    }
     return data;
   };
 
@@ -257,13 +308,16 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
   const closeOne = async (profile: string) => {
     await cli(profile, ['close'], 'close');
     open.delete(profile);
+    lastUsed.delete(profile);
     loginMode.delete(profile);
+    stopIdleTimerIfEmpty();
   };
 
   return {
     open: (profile, url, oo = {}) =>
       guarded(profile, oo.signal, async (signal) => {
-        const d = await cli(profile, ['open', url], 'open', signal);
+        const safeUrl = validateDriverUrl(url, { allowBlank: true });
+        const d = await cli(profile, ['open', safeUrl], 'open', signal);
         return page(profile, { url: str(d.url), title: typeof d.title === 'string' ? d.title : undefined }, signal);
       }),
     snapshot: (profile, so = {}) =>
@@ -325,20 +379,43 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
       }),
     screenshot: (profile, so = {}) =>
       guarded(profile, so.signal, async (signal) => {
-        const file = join(shotDir, `${profile}-${process.pid}-${++shotSeq}.png`);
+        mkdirSync(shotDir, { recursive: true, mode: 0o700 });
+        const realShotDir = realpathSync(shotDir);
+        const file = join(realShotDir, `${profile}-${process.pid}-${++shotSeq}.png`);
         const args = ['screenshot'];
         if (so.fullPage) args.push('--full');
         args.push(file);
-        const d = await cli(profile, args, 'screenshot', signal);
-        const path = str(d.path) || file;
+        let target = file;
         try {
-          const png = readFileSync(path);
+          const d = await cli(profile, args, 'screenshot', signal);
+          const reported = str(d.path);
+          if (reported) {
+            let resolved: string;
+            try {
+              resolved = realpathSync(reported);
+            } catch {
+              throw new BrowserError('failed', 'screenshot file path is unreadable');
+            }
+            if (!resolved.startsWith(realShotDir + sep)) {
+              throw new BrowserError('failed', 'screenshot file path escaped temp directory');
+            }
+            target = resolved;
+          }
+          const st = statSync(target);
+          if (st.size > MAX_SCREENSHOT_BYTES) {
+            throw new BrowserError(
+              'failed',
+              `screenshot exceeds ${Math.round(MAX_SCREENSHOT_BYTES / (1024 * 1024))} MiB limit`,
+            );
+          }
+          const png = readFileSync(target);
           return { ...(await page(profile, {}, signal)), png };
         } catch (err) {
           if (err instanceof BrowserError) throw err;
           throw new BrowserError('failed', `screenshot file missing: ${(err as Error).message}`);
         } finally {
-          rmSync(path, { force: true });
+          rmSync(file, { force: true });
+          if (target !== file) rmSync(target, { force: true });
         }
       }),
     async close(profile) {
@@ -351,9 +428,10 @@ export function createAgentBrowserDriver(o: AgentBrowserDriverOptions): BrowserD
     },
     login: (profile, url) =>
       guarded(profile, undefined, async () => {
+        const safeUrl = url !== undefined ? validateDriverUrl(url) : undefined;
         loginMode.add(profile);
         try {
-          const d = await cli(profile, url ? ['open', url] : ['open'], 'open (sign-in)');
+          const d = await cli(profile, safeUrl ? ['open', safeUrl] : ['open'], 'open (sign-in)');
           return page(profile, { url: str(d.url) || undefined });
         } catch (err) {
           loginMode.delete(profile);

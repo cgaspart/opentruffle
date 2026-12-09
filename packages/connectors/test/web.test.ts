@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { defaultSettings, type Settings } from '@opentruffle/shared';
 import { describe, expect, it } from 'vitest';
 import { guardedLookup } from '../src/web/fetch.js';
+import { ensureOk, requestJson } from '../src/web/http.js';
 import {
   classifyIp,
   createWebTools,
@@ -17,6 +18,7 @@ import {
   webFetch,
   webSearch,
 } from '../src/web/index.js';
+import { stripTags } from '../src/web/providers.js';
 import { fakeFetch, fixture, fixtureJson, json, on, run, silentLogger, text, toolCtx } from './helpers.js';
 
 const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -439,5 +441,34 @@ describe('web tools provider', () => {
     const r = await run(tools, 'web_search', { q: 'x' });
     expect(asked).toEqual(['exa_api_key']);
     expect(r.content).toContain('exa is selected but no API key is stored');
+  });
+
+  it('bounds ensureOk/requestJson reads, handles deep HTML & unsafe schemes, validates code points & IPv6 ranges (HI-1, HI-2, MD-6, MD-7)', async () => {
+    // HI-1: ensureOk bounds non-2xx body reads and requestJson rejects oversized payloads.
+    const hugeErr = new Response('x'.repeat(200_000), { status: 500 });
+    await expect(ensureOk(hugeErr, 'test')).rejects.toThrow(/test answered 500/);
+    const bigFetch = fakeFetch(on('GET', 'api.example.com/big', () => json({ pad: 'a'.repeat(4096) })));
+    await expect(requestJson(bigFetch, 'https://api.example.com/big', { what: 'api', maxBytes: 512 })).rejects.toThrow(
+      /exceeded 512 bytes/,
+    );
+
+    // HI-2: deep nesting and nested <ul> do not overflow stack or blow up quadratically; javascript:/data: URLs dropped.
+    const deep = `${'<div>'.repeat(160)}${'<ul>'.repeat(80)}<li>ok</li>${'</ul>'.repeat(80)}${'</div>'.repeat(160)}`;
+    const html = `<html><head><link rel="canonical" href="javascript:alert(1)"><meta property="og:image" content="data:image/svg+xml,boom"></head><body>${deep}</body></html>`;
+    const extracted = extractPage(html, 'https://example.com/page');
+    expect(extracted.meta.canonical).toBeUndefined();
+    expect(extracted.meta.image).toBeUndefined();
+
+    // MD-6: out-of-range numeric entities do not throw RangeError (left unexpanded).
+    expect(stripTags('hello &#999999999; &#x110000; &#xD800; world')).toBe(
+      'hello &#999999999; &#x110000; &#xD800; world',
+    );
+
+    // MD-7: additional special IPv4/IPv6 ranges classified as local.
+    expect(classifyIp('192.0.0.1')).toBe('local');
+    expect(classifyIp('198.18.0.1')).toBe('local');
+    expect(classifyIp('::ffff:0:127.0.0.1')).toBe('local');
+    expect(classifyIp('100::1')).toBe('local');
+    expect(classifyIp('fd00:ec2::254')).toBe('local');
   });
 });

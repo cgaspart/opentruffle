@@ -1,12 +1,13 @@
 import type { ApiKeyCreated, ApiKeyScope, Device, Passkey } from '@opentruffle/shared';
 import { Fingerprint, Key, PencilSimple, Plus, Trash } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useId, useState } from 'react';
+import { useNavigate } from '@tanstack/react-router';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
 import { api } from '../../../lib/api';
-import { useSettings } from '../../../lib/auth';
+import { clearLocalSession, useAuthStatus, useSettings } from '../../../lib/auth';
 import { formatRelative } from '../../../lib/time';
 import { errorMessage, toast } from '../../../lib/toast';
 import { passkeysSupported } from '../../../lib/webauthn';
@@ -36,12 +37,18 @@ function YouPanel() {
   const [assistant, setAssistant] = useState('');
   const [tz, setTz] = useState('UTC');
   const tzId = useId();
+  const synced = useRef<{ user_name: string; assistant_name: string; timezone: string } | null>(null);
   useEffect(() => {
     if (!s) return;
-    setUser(s.user_name);
-    setAssistant(s.assistant_name);
-    setTz(s.timezone);
-  }, [s]);
+    const prev = synced.current;
+    // Only seed from server snapshots before the user starts editing or when the form is clean.
+    if (!prev || (user === prev.user_name && assistant === prev.assistant_name && tz === prev.timezone)) {
+      setUser(s.user_name);
+      setAssistant(s.assistant_name);
+      setTz(s.timezone);
+      synced.current = { user_name: s.user_name, assistant_name: s.assistant_name, timezone: s.timezone };
+    }
+  }, [s, user, assistant, tz]);
   if (!s) return null;
   const dirty = user !== s.user_name || assistant !== s.assistant_name || tz !== s.timezone;
   return (
@@ -52,7 +59,19 @@ function YouPanel() {
           e.preventDefault();
           patch.mutate(
             { user_name: user.trim(), assistant_name: assistant.trim() || 'opentruffle', timezone: tz },
-            { onSuccess: () => toast.success('Saved') },
+            {
+              onSuccess: (next) => {
+                synced.current = {
+                  user_name: next.user_name,
+                  assistant_name: next.assistant_name,
+                  timezone: next.timezone,
+                };
+                setUser(next.user_name);
+                setAssistant(next.assistant_name);
+                setTz(next.timezone);
+                toast.success('Saved');
+              },
+            },
           );
         }}
       >
@@ -284,6 +303,7 @@ function RecoveryPanel() {
         open={codes !== null}
         onClose={() => setCodes(null)}
         title="Your new recovery codes"
+        dismissible={false}
         className={SCROLL_DIALOG}
       >
         {codes ? (
@@ -328,6 +348,8 @@ function DeviceRow({ d, onRename, onRemove }: { d: Device; onRename: () => void;
 
 function DevicesPanel() {
   const qc = useQueryClient();
+  const navigate = useNavigate();
+  const { data: auth } = useAuthStatus();
   const query = useQuery({
     queryKey: sk.devices,
     queryFn: ({ signal }) => api.call('GET /devices', { signal }).then((r) => r.devices),
@@ -346,9 +368,14 @@ function DevicesPanel() {
     onError: (e) => toast.error('Device not renamed', { body: errorMessage(e) }),
   });
   const remove = useMutation({
-    mutationFn: (id: string) => api.call('DELETE /devices/:id', { params: { id } }),
-    onSuccess: () => {
+    mutationFn: (v: { id: string; current: boolean }) => api.call('DELETE /devices/:id', { params: { id: v.id } }),
+    onSuccess: (_r, v) => {
       closeRemove();
+      if (v.current) {
+        clearLocalSession(qc, { setupComplete: true });
+        void navigate({ to: '/login', replace: true });
+        return;
+      }
       toast.success('Device removed', { body: 'Its session ended and it will need to sign in again.' });
       void qc.invalidateQueries({ queryKey: sk.devices });
     },
@@ -409,7 +436,13 @@ function DevicesPanel() {
         }
         confirmLabel={removing?.current ? 'Sign out' : 'Remove device'}
         busy={remove.isPending}
-        onConfirm={() => removing && remove.mutate(removing.id)}
+        onConfirm={() =>
+          removing &&
+          remove.mutate({
+            id: removing.id,
+            current: !!removing.current || (!!auth?.device_id && removing.id === auth.device_id),
+          })
+        }
       />
     </Panel>
   );
@@ -544,6 +577,7 @@ function ApiKeysPanel() {
         open={created !== null}
         onClose={() => setCreated(null)}
         title="Copy your new key"
+        dismissible={false}
         className={SCROLL_DIALOG}
       >
         {created ? (

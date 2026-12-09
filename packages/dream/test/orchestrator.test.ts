@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { adapterGguf, skippedSummary } from '../src/index.js';
@@ -80,15 +80,19 @@ describe('a night that promotes', () => {
     expect(cfg?.teacher_adapter_dir).toBeNull();
     expect(cfg?.consolidation).toBe(false);
     expect(cfg?.evals.pack_dir).toBe('/evals');
-    const dataset = readFileSync(join(h.dataDir, 'dream', d.night, 'dataset.jsonl'), 'utf8')
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l) as { type: string; kind?: string; source?: string; teacher_prompt?: unknown });
+    const dataset = (h.trainer.calls[0]?.dataset ?? []) as {
+      type: string;
+      kind?: string;
+      source?: string;
+      teacher_prompt?: unknown;
+    }[];
     expect(dataset.filter((r) => r.type === 'lesson')).toHaveLength(6);
     expect(dataset.some((r) => r.type === 'personalization' && r.kind === 'authored')).toBe(true);
     expect(dataset.some((r) => r.type === 'anchor' && r.source === 'user_unchanged')).toBe(true);
     const lessonRec = dataset.find((r) => r.type === 'lesson');
     expect(JSON.stringify(lessonRec?.teacher_prompt)).toContain('<lesson>');
+    // Plaintext training dataset is purged once the night reaches a terminal state (MD-18).
+    expect(existsSync(join(h.dataDir, 'dream', d.night, 'dataset.jsonl'))).toBe(false);
 
     // Lessons are consumed by this night.
     for (const l of seeded.lessons) expect(h.dream.store.lesson(l.id)?.trained_in).toBe(d.id);

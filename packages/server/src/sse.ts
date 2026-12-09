@@ -1,7 +1,7 @@
 import { type BusEvent, type EventBus, EventsQuery, type EventType, routes } from '@opentruffle/shared';
 import { Hono } from 'hono';
 import type { AuthEnv } from './auth/index.js';
-import { readQuery } from './http-util.js';
+import { errorResponse, readQuery } from './http-util.js';
 
 export interface SseOptions {
   bus: EventBus;
@@ -17,10 +17,21 @@ export interface SseOptions {
    * and replays what it missed (default 4 MiB).
    */
   maxQueuedBytes?: number;
+  /** Max persisted events replayed on one connection before closing for client resume (default 5 000). */
+  maxReplayEvents?: number;
+  /** Max persisted bytes replayed on one connection before closing for client resume (default 4 MiB). */
+  maxReplayBytes?: number;
+  /** Max concurrent SSE streams served by `GET /events` (default 64). */
+  maxStreams?: number;
 }
 
 /** Bytes the stream queue holds before the consumer is considered behind (its highWaterMark). */
 const QUEUE_HIGH_WATER = 64 * 1024;
+/** Events replayed synchronously before yielding between pages so large replays never block the loop. */
+const SYNC_REPLAY_BUDGET = 250;
+const DEFAULT_MAX_REPLAY_EVENTS = 5_000;
+const DEFAULT_MAX_REPLAY_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_STREAMS = 64;
 
 const enc = new TextEncoder();
 
@@ -51,12 +62,20 @@ export function replayCursor(lastEventId: string | undefined, since: number | un
  */
 export function eventStream(
   bus: EventBus,
-  o: { cursor: number | null; types?: ReadonlySet<EventType>; signal?: AbortSignal } & Omit<SseOptions, 'bus'>,
+  o: {
+    cursor: number | null;
+    types?: ReadonlySet<EventType>;
+    signal?: AbortSignal;
+    onClose?: () => void;
+  } & Omit<SseOptions, 'bus' | 'maxStreams'>,
 ): ReadableStream<Uint8Array> {
   const heartbeatMs = o.heartbeatMs ?? 15_000;
   const maxBuffered = o.maxBuffered ?? 10_000;
   const maxQueuedBytes = o.maxQueuedBytes ?? 4 * 1024 * 1024;
+  const maxReplayEvents = o.maxReplayEvents ?? DEFAULT_MAX_REPLAY_EVENTS;
+  const maxReplayBytes = o.maxReplayBytes ?? DEFAULT_MAX_REPLAY_BYTES;
   let cleanup = () => {};
+  let pullMore: (() => void) | null = null;
   return new ReadableStream<Uint8Array>(
     {
       start(controller) {
@@ -67,23 +86,33 @@ export function eventStream(
          * queue a lot at once; only what live events add on top of it counts against the limit.
          */
         let replayBacklog = 0;
+        let replayedEvents = 0;
+        let replayedBytes = 0;
+        let replayCursorPos: number | null = o.cursor;
         const buffer: BusEvent[] = [];
         /** Seqs of replayed (persisted) events that a buffered live event could duplicate. */
         const replayed = new Set<number>();
-        const write = (s: string) => {
-          if (closed) return;
+        const writeBytes = (bytes: Uint8Array): boolean => {
+          if (closed) return false;
           try {
-            controller.enqueue(enc.encode(s));
+            controller.enqueue(bytes);
           } catch {
             stop();
-            return;
+            return false;
           }
           // The node adapter stops reading while the socket waits for 'drain', so a stalled client
           // shows up as a queue that only grows. desiredSize = highWaterMark - queued bytes.
           if (!replaying) {
             const queued = QUEUE_HIGH_WATER - (controller.desiredSize ?? QUEUE_HIGH_WATER);
-            if (queued > replayBacklog + maxQueuedBytes) stop();
+            if (queued > replayBacklog + maxQueuedBytes) {
+              stop();
+              return false;
+            }
           }
+          return true;
+        };
+        const write = (s: string) => {
+          writeBytes(enc.encode(s));
         };
         const send = (e: BusEvent) => {
           if (!o.types || o.types.has(e.type)) write(sseFrame(e));
@@ -97,14 +126,17 @@ export function eventStream(
           buffer.push(e);
           if (buffer.length > maxBuffered) stop();
         });
-        const heartbeat = setInterval(() => write(`: keep-alive ${Date.now()}\n\n`), heartbeatMs);
-        heartbeat.unref?.();
+        const heartbeat =
+          heartbeatMs > 0 ? setInterval(() => write(`: keep-alive ${Date.now()}\n\n`), heartbeatMs) : null;
+        heartbeat?.unref?.();
         const stop = () => {
           if (closed) return;
           closed = true;
+          pullMore = null;
           off();
-          clearInterval(heartbeat);
+          if (heartbeat !== null) clearInterval(heartbeat);
           o.signal?.removeEventListener('abort', stop);
+          o.onClose?.();
           try {
             controller.close();
           } catch {
@@ -118,33 +150,89 @@ export function eventStream(
           return;
         }
 
-        write(`retry: ${o.retryMs ?? 3000}\n\n`);
-        if (o.cursor !== null) {
-          let cursor = o.cursor;
-          // replay() returns one capped page; keep paging until it comes back empty.
-          for (;;) {
-            const batch = bus.replay(cursor);
+        const finishReplay = () => {
+          if (closed) return;
+          replaying = false;
+          pullMore = null;
+          replayBacklog = Math.max(0, QUEUE_HIGH_WATER - (controller.desiredSize ?? QUEUE_HIGH_WATER));
+          for (const e of buffer.splice(0)) {
             if (closed) return;
-            if (batch.length === 0) break;
-            for (const e of batch) {
-              // A persisted event lands in the buffer when it is emitted, before it can be read
-              // back here, so only events replayed while the buffer is non-empty can be duplicates.
-              if (buffer.length > 0) replayed.add(e.seq);
-              send(e);
-            }
-            const next = batch[batch.length - 1]?.seq ?? cursor;
-            if (next <= cursor) break;
-            cursor = next;
+            if (!e.ephemeral && replayed.has(e.seq)) continue;
+            send(e);
           }
+          replayed.clear();
+        };
+
+        /** Replay up to `budget` events synchronously; returns true when replay is complete or closed. */
+        const pumpReplay = (budget: number): boolean => {
+          if (closed || o.signal?.aborted) {
+            stop();
+            return true;
+          }
+          if (replayCursorPos === null) {
+            finishReplay();
+            return true;
+          }
+          let stepCount = 0;
+          while (stepCount < budget) {
+            if (closed || o.signal?.aborted) {
+              stop();
+              return true;
+            }
+            const batch = bus.replay(replayCursorPos);
+            if (closed || o.signal?.aborted) {
+              stop();
+              return true;
+            }
+            if (batch.length === 0) {
+              finishReplay();
+              return true;
+            }
+            for (const e of batch) {
+              if (closed || o.signal?.aborted) {
+                stop();
+                return true;
+              }
+              stepCount += 1;
+              if (!o.types || o.types.has(e.type)) {
+                const bytes = enc.encode(sseFrame(e));
+                if (replayedEvents + 1 > maxReplayEvents || replayedBytes + bytes.byteLength > maxReplayBytes) {
+                  // Cut off cleanly so the client can reconnect from its last delivered Last-Event-ID.
+                  write(': replay-limit\n\n');
+                  stop();
+                  return true;
+                }
+                if (buffer.length > 0) replayed.add(e.seq);
+                replayedEvents += 1;
+                replayedBytes += bytes.byteLength;
+                if (!writeBytes(bytes)) return true;
+              }
+              if (e.seq > replayCursorPos) replayCursorPos = e.seq;
+              if (stepCount >= budget) break;
+            }
+            const lastSeq = batch[batch.length - 1]?.seq ?? replayCursorPos;
+            if (lastSeq <= replayCursorPos && stepCount < budget) {
+              // Cursor did not advance on the batch — avoid an infinite loop.
+              if (batch.length === 0 || lastSeq < replayCursorPos) {
+                finishReplay();
+                return true;
+              }
+            }
+            // If we broke out mid-batch because we hit `budget`, keep `replayCursorPos` at the
+            // last delivered seq so the next pull resumes cleanly from there.
+          }
+          return false;
+        };
+
+        write(`retry: ${o.retryMs ?? 3000}\n\n`);
+        if (!pumpReplay(SYNC_REPLAY_BUDGET) && !closed) {
+          pullMore = () => {
+            if (pumpReplay(SYNC_REPLAY_BUDGET)) pullMore = null;
+          };
         }
-        if (closed) return;
-        replaying = false;
-        replayBacklog = Math.max(0, QUEUE_HIGH_WATER - (controller.desiredSize ?? QUEUE_HIGH_WATER));
-        for (const e of buffer.splice(0)) {
-          if (!e.ephemeral && replayed.has(e.seq)) continue;
-          send(e);
-        }
-        replayed.clear();
+      },
+      pull() {
+        pullMore?.();
       },
       cancel() {
         cleanup();
@@ -157,17 +245,35 @@ export function eventStream(
 /** `GET /events` (SSE, Last-Event-ID replay). */
 export function sseRoutes(o: SseOptions): Hono<AuthEnv> {
   const app = new Hono<AuthEnv>();
+  const maxStreams = o.maxStreams ?? DEFAULT_MAX_STREAMS;
+  let activeStreams = 0;
+
   app.get(routes['GET /events'].path, (c) => {
+    if (activeStreams >= maxStreams) {
+      return errorResponse(503, 'too_many_streams', 'too many concurrent event streams', undefined, {
+        'retry-after': '5',
+      });
+    }
     const q = readQuery(c, EventsQuery);
     const cursor = replayCursor(c.req.header('last-event-id'), q.since);
+    activeStreams += 1;
+    let released = false;
+    const onClose = () => {
+      if (released) return;
+      released = true;
+      activeStreams = Math.max(0, activeStreams - 1);
+    };
     const stream = eventStream(o.bus, {
       cursor,
       ...(q.types ? { types: new Set(q.types) } : {}),
       signal: c.req.raw.signal,
+      onClose,
       ...(o.heartbeatMs !== undefined ? { heartbeatMs: o.heartbeatMs } : {}),
       ...(o.retryMs !== undefined ? { retryMs: o.retryMs } : {}),
       ...(o.maxBuffered !== undefined ? { maxBuffered: o.maxBuffered } : {}),
       ...(o.maxQueuedBytes !== undefined ? { maxQueuedBytes: o.maxQueuedBytes } : {}),
+      ...(o.maxReplayEvents !== undefined ? { maxReplayEvents: o.maxReplayEvents } : {}),
+      ...(o.maxReplayBytes !== undefined ? { maxReplayBytes: o.maxReplayBytes } : {}),
     });
     return new Response(stream, {
       headers: {

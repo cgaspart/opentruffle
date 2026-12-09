@@ -1,6 +1,9 @@
+import { randomBytes } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { isIP } from 'node:net';
+import { basename, dirname, join } from 'node:path';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import {
@@ -20,6 +23,117 @@ import type { ServerState } from './state.js';
 
 const VERSION_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/;
 const MAX_NOTES = 8000;
+/** Max release metadata JSON size (1 MiB, N-HI-2). */
+export const MAX_RELEASE_JSON_BYTES = 1024 * 1024;
+/** Max minisign signature file size (64 KiB, N-HI-2). */
+export const MAX_SIG_BYTES = 64 * 1024;
+/** Max release tarball size (8 GiB, N-HI-2). */
+export const MAX_TARBALL_BYTES = 8 * 1024 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+
+function isPrivateOrSpecialIp(ip: string): boolean {
+  const clean = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  if (clean.startsWith('::ffff:')) {
+    const mapped = clean.slice(7);
+    if (isIP(mapped) === 4) return isPrivateOrSpecialIp(mapped);
+    // Hex form of IPv4-mapped IPv6 (e.g. ::ffff:7f00:1)
+    return true;
+  }
+  if (isIP(clean) === 4) {
+    const parts = clean.split('.').map(Number);
+    const [a = 0, b = 0, c = 0] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 0 && c === 0) return true;
+    if (a === 192 && b === 0 && c === 2) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (isIP(clean) === 6) {
+    if (clean === '::' || clean === '::1') return true;
+    if (clean.startsWith('fc') || clean.startsWith('fd')) return true; // ULA
+    if (/^fe[89ab]/.test(clean)) return true; // link-local
+    if (clean.startsWith('ff')) return true; // multicast
+    if (clean.startsWith('100::')) return true; // discard
+    if (clean.startsWith('2001:db8:')) return true; // documentation
+    return false;
+  }
+  return true;
+}
+
+/** Validate that an update/download URL is a public `https:` URL (blocking HTTP downgrade & SSRF, N-HI-2). */
+export async function assertPublicHttpsUrl(raw: string, resolveDns: boolean): Promise<URL> {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`invalid update URL: ${raw}`);
+  }
+  if (u.protocol !== 'https:') throw new Error(`update URL must use https: (${u.protocol})`);
+  if (u.username || u.password) throw new Error('update URL must not embed credentials');
+  const host = u.hostname
+    .toLowerCase()
+    .replace(/\.+$/, '')
+    .replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    throw new Error(`refusing non-public update host: ${host}`);
+  }
+  if (isIP(host) !== 0) {
+    if (isPrivateOrSpecialIp(host)) throw new Error(`refusing private update IP: ${host}`);
+    return u;
+  }
+  if (resolveDns) {
+    const addrs = await dnsLookup(host, { all: true });
+    if (addrs.length === 0) throw new Error(`update host did not resolve: ${host}`);
+    for (const a of addrs) {
+      if (isPrivateOrSpecialIp(a.address)) {
+        throw new Error(`refusing update host resolving to private IP: ${host}`);
+      }
+    }
+  }
+  return u;
+}
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  const cl = res.headers.get('content-length');
+  if (cl !== null) {
+    const n = Number(cl);
+    if (Number.isFinite(n) && n > maxBytes) throw new Error(`response exceeds ${maxBytes} bytes`);
+  }
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`response exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const buf = Buffer.concat(chunks);
+  return buf.toString('utf8');
+}
 
 /** Compare `a` and `b` as semver (prerelease < release); NaN-safe. */
 export function compareVersions(a: string, b: string): number {
@@ -151,18 +265,28 @@ export interface UpdatesDeps {
  */
 export class Updates {
   private readonly fetch: typeof fetch;
+  private readonly customFetch: boolean;
   private readonly dir: string;
   /** The download in flight (one at a time, shared by the daily check and the owner's buttons). */
-  private inflight: { version: string; done: Promise<void> } | null = null;
+  private inflight: { version: string; done: Promise<void>; controller: AbortController } | null = null;
+  /** Single-flight guard for `startDownload()` refresh + stage initiation (N-HI-2). */
+  private startingDownload: Promise<UpdateStatus> | null = null;
   private downloadError: string | null = null;
   private applyAfterDownload = false;
   /** The GitHub repository releases come from (`owner/name`). */
   readonly repo: string;
   constructor(private readonly d: UpdatesDeps) {
+    this.customFetch = d.fetch !== undefined;
     this.fetch = d.fetch ?? globalThis.fetch.bind(globalThis);
     this.dir = join(d.dataDir, 'updates');
     this.repo = d.repo ?? resolveUpdateRepo({ ...d.repoSource, log: d.log });
     if (this.repo !== DEFAULT_GITHUB_REPO) d.log.info('release updates come from a fork', { repo: this.repo });
+  }
+
+  /** Abort any active download (called when air-gap is enabled or on shutdown, N-HI-2). */
+  abortDownload(): void {
+    this.applyAfterDownload = false;
+    this.inflight?.controller.abort(new UpdateError('airgap', 'updates are off in air-gap mode'));
   }
 
   /**
@@ -181,7 +305,11 @@ export class Updates {
     const f = join(this.dir, 'staged');
     if (!existsSync(f)) return null;
     const v = readFileSync(f, 'utf8').trim();
-    return VERSION_RE.test(v) && existsSync(join(this.dir, v, releaseAssetName(v))) ? v : null;
+    return VERSION_RE.test(v) &&
+      existsSync(join(this.dir, v, releaseAssetName(v))) &&
+      existsSync(join(this.dir, v, `${releaseAssetName(v)}.minisig`))
+      ? v
+      : null;
   }
 
   info(): UpdateInfo {
@@ -231,28 +359,84 @@ export class Updates {
     }
   }
 
+  /** Fetch a public `https:` URL with manual redirect validation and air-gap enforcement (N-HI-2). */
+  private async fetchPublicHttps(
+    rawUrl: string,
+    o: { headers?: Record<string, string>; signal: AbortSignal },
+  ): Promise<Response> {
+    let current = (await assertPublicHttpsUrl(rawUrl, !this.customFetch)).href;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (this.d.settings.get('airgap')) throw new UpdateError('airgap', 'updates are off in air-gap mode');
+      const res = await this.fetch(current, {
+        ...(o.headers ? { headers: o.headers } : {}),
+        redirect: 'manual',
+        signal: o.signal,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        await res.body?.cancel().catch(() => {});
+        if (!loc) throw new Error(`redirect from ${current} missing Location header`);
+        if (hop === MAX_REDIRECTS) throw new Error(`too many redirects downloading ${rawUrl}`);
+        const nextUrl = new URL(loc, current).href;
+        current = (await assertPublicHttpsUrl(nextUrl, !this.customFetch)).href;
+        continue;
+      }
+      return res;
+    }
+    throw new Error(`too many redirects downloading ${rawUrl}`);
+  }
+
   private async latestRelease(): Promise<GithubRelease | null> {
     const base = (this.d.apiBase ?? 'https://api.github.com').replace(/\/+$/, '');
     const repo = this.repo;
     const stable = this.d.config.updates.channel === 'stable';
     const url = stable ? `${base}/repos/${repo}/releases/latest` : `${base}/repos/${repo}/releases?per_page=10`;
-    const res = await this.fetch(url, {
+    const res = await this.fetchPublicHttps(url, {
       headers: { accept: 'application/vnd.github+json', 'user-agent': 'opentruffle-update-check' },
       signal: AbortSignal.timeout(20_000),
     });
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`GitHub releases: HTTP ${res.status}`);
-    const body = (await res.json()) as GithubRelease | GithubRelease[];
+    const text = await readBoundedResponseText(res, MAX_RELEASE_JSON_BYTES);
+    const body = JSON.parse(text) as GithubRelease | GithubRelease[];
     if (!Array.isArray(body)) return body;
-    return body.find((r) => !r.draft) ?? null;
+    const valid = body.filter((r) => !r.draft && r.tag_name && VERSION_RE.test(r.tag_name.replace(/^v/, '')));
+    if (valid.length === 0) return body.find((r) => !r.draft) ?? null;
+    return valid.reduce((best, r) =>
+      compareVersions(r.tag_name!.replace(/^v/, ''), best.tag_name!.replace(/^v/, '')) > 0 ? r : best,
+    );
   }
 
-  private async download(url: string, out: string) {
-    const res = await this.fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(60 * 60_000) });
+  private async download(url: string, out: string, maxBytes: number, signal: AbortSignal) {
+    const res = await this.fetchPublicHttps(url, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(60 * 60_000)]),
+    });
     if (!res.ok || !res.body) throw new Error(`download ${url}: HTTP ${res.status}`);
-    const partial = `${out}.partial`;
+    const cl = res.headers.get('content-length');
+    if (cl !== null) {
+      const n = Number(cl);
+      if (Number.isFinite(n) && n > maxBytes) {
+        await res.body.cancel().catch(() => {});
+        throw new Error(`download ${url} exceeds ${maxBytes} bytes`);
+      }
+    }
+    const partial = join(dirname(out), `.${basename(out)}.${randomBytes(6).toString('hex')}.partial`);
+    let received = 0;
+    const cap = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        received += chunk.byteLength;
+        if (received > maxBytes) cb(new Error(`download ${url} exceeds ${maxBytes} bytes`));
+        else cb(null, chunk);
+      },
+    });
     try {
-      await pipeline(Readable.fromWeb(res.body as WebReadableStream), createWriteStream(partial, { mode: 0o644 }));
+      await pipeline(
+        Readable.fromWeb(res.body as WebReadableStream),
+        cap,
+        createWriteStream(partial, { mode: 0o644 }),
+        { signal },
+      );
+      if (this.d.settings.get('airgap')) throw new UpdateError('airgap', 'updates are off in air-gap mode');
       renameSync(partial, out);
     } finally {
       rmSync(partial, { force: true });
@@ -282,7 +466,9 @@ export class Updates {
       if (this.inflight.version === latest) return this.inflight.done;
       return this.inflight.done.catch(() => {}).then(() => this.stage(rel, latest));
     }
+    const controller = new AbortController();
     const done = (async () => {
+      if (this.d.settings.get('airgap')) throw new UpdateError('airgap', 'updates are off in air-gap mode');
       const asset = rel.assets?.find((a) => a.name === releaseAssetName(latest));
       const sig = rel.assets?.find((a) => a.name === `${releaseAssetName(latest)}.minisig`);
       if (!asset || !sig)
@@ -293,14 +479,33 @@ export class Updates {
       }
       const vdir = join(this.dir, latest);
       mkdirSync(vdir, { recursive: true, mode: 0o755 });
-      await this.download(sig.browser_download_url, join(vdir, `${releaseAssetName(latest)}.minisig`));
-      await this.download(asset.browser_download_url, join(vdir, releaseAssetName(latest)));
-      writeFileSync(join(this.dir, 'staged.tmp'), `${latest}\n`, { mode: 0o644 });
-      renameSync(join(this.dir, 'staged.tmp'), join(this.dir, 'staged'));
+      await this.download(
+        sig.browser_download_url,
+        join(vdir, `${releaseAssetName(latest)}.minisig`),
+        MAX_SIG_BYTES,
+        controller.signal,
+      );
+      await this.download(
+        asset.browser_download_url,
+        join(vdir, releaseAssetName(latest)),
+        MAX_TARBALL_BYTES,
+        controller.signal,
+      );
+      if (this.d.settings.get('airgap') || controller.signal.aborted) {
+        throw new UpdateError('airgap', 'updates are off in air-gap mode');
+      }
+      const stagedTmp = join(this.dir, `.staged.${randomBytes(6).toString('hex')}.tmp`);
+      try {
+        writeFileSync(stagedTmp, `${latest}\n`, { mode: 0o644 });
+        renameSync(stagedTmp, join(this.dir, 'staged'));
+      } finally {
+        rmSync(stagedTmp, { force: true });
+      }
       this.d.log.info('update downloaded and staged', { version: latest });
     })();
     const entry = {
       version: latest,
+      controller,
       done: done.then(
         () => {
           this.downloadError = null;
@@ -311,9 +516,11 @@ export class Updates {
           this.d.log.warn('update download failed', { version: latest, err: err.message });
           // A release without assets never said it was downloading; a failed download did: replace
           // that Home card, and let the next attempt announce again.
-          if (!(err instanceof UpdateError && err.code === 'no_assets')) {
+          if (!(err instanceof UpdateError && (err.code === 'no_assets' || err.code === 'airgap'))) {
             this.d.state.delete(ANNOUNCED_DOWNLOAD_KEY);
             this.announceDownloadFailed(latest, err.message);
+          } else if (err instanceof UpdateError && err.code === 'airgap') {
+            this.d.state.delete(ANNOUNCED_DOWNLOAD_KEY);
           }
           throw err;
         },
@@ -410,28 +617,49 @@ export class Updates {
       this.followDownload(this.inflight.done);
       return this.status();
     }
-    // The stored release has no asset URLs: look it up again (a newer one may have appeared).
-    let found: Awaited<ReturnType<Updates['refresh']>>;
+    // Single-flight across concurrent `startDownload()` calls so only one refresh+stage runs (N-HI-2).
+    if (this.startingDownload) {
+      await this.startingDownload;
+      return this.status();
+    }
+    const p = (async () => {
+      // The stored release has no asset URLs: look it up again (a newer one may have appeared).
+      let found: Awaited<ReturnType<Updates['refresh']>>;
+      try {
+        found = await this.refresh();
+      } catch (err) {
+        this.applyAfterDownload = false;
+        throw new UpdateError('check_failed', (err as Error).message);
+      }
+      if (this.d.settings.get('airgap')) {
+        this.applyAfterDownload = false;
+        throw new UpdateError('airgap', 'updates are off in air-gap mode');
+      }
+      const { rel, latest } = found;
+      if (!rel || !latest || compareVersions(latest, this.d.version) <= 0) {
+        this.applyAfterDownload = false;
+        throw new UpdateError('no_update', 'there is no newer release to download');
+      }
+      this.downloadError = null;
+      this.followDownload(this.stage(rel, latest));
+      return this.status();
+    })();
+    this.startingDownload = p;
     try {
-      found = await this.refresh();
-    } catch (err) {
-      this.applyAfterDownload = false;
-      throw new UpdateError('check_failed', (err as Error).message);
+      return await p;
+    } finally {
+      if (this.startingDownload === p) this.startingDownload = null;
     }
-    const { rel, latest } = found;
-    if (!rel || !latest || compareVersions(latest, this.d.version) <= 0) {
-      this.applyAfterDownload = false;
-      throw new UpdateError('no_update', 'there is no newer release to download');
-    }
-    this.downloadError = null;
-    this.followDownload(this.stage(rel, latest));
-    return this.status();
   }
 
   /** After a download: announce it, then start the update unit when "Download and install" asked. */
   private followDownload(done: Promise<void>) {
     done
       .then(async () => {
+        if (this.d.settings.get('airgap')) {
+          this.applyAfterDownload = false;
+          return;
+        }
         this.announceOnce(this.info());
         if (!this.applyAfterDownload) return;
         this.applyAfterDownload = false;

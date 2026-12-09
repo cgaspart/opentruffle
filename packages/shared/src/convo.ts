@@ -224,6 +224,14 @@ export const ToolResultNodeData = z.object({
 /** Key of the request on a tool result's `data` and on the action node's `data`. */
 export const USER_ACTION_KEY = 'user_action';
 
+/**
+ * Non-JSON-serializable provenance tag attached ONLY by trusted in-process producers
+ * (`app_install`, `signInResult`/`withSignInPrompt`, and `UserActions.runCall`). Because
+ * `JSON.parse()` cannot synthesize a Symbol property, untrusted MCP servers, app containers,
+ * sandbox Python tools, and raw connector payloads cannot forge an inline Convo user action.
+ */
+export const TRUSTED_USER_ACTION = Symbol.for('opentruffle.trustedUserAction');
+
 /** `setup`: an app install waits for the user (form, files, welcome); `oauth`: a sign-in. */
 export const UserActionType = z.enum(['setup', 'oauth']);
 export type UserActionType = z.infer<typeof UserActionType>;
@@ -265,6 +273,46 @@ export function userActionRequestOf(data: unknown): UserActionRequestParsed | nu
   if (raw === undefined) return null;
   const p = UserActionRequest.safeParse(raw);
   return p.success ? p.data : null;
+}
+
+/**
+ * Attach a trusted user-action request onto a tool result's `data` object using both the
+ * serializable `USER_ACTION_KEY` and the non-forgeable `TRUSTED_USER_ACTION` symbol.
+ */
+export function markTrustedUserAction<T extends Record<string, unknown>>(data: T, req: UserActionRequest): T {
+  const parsed = UserActionRequest.parse(req);
+  const out = { ...data, [USER_ACTION_KEY]: parsed };
+  Object.defineProperty(out, TRUSTED_USER_ACTION, {
+    value: parsed,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return out;
+}
+
+/**
+ * Extract a user-action request ONLY when it carries the in-process `TRUSTED_USER_ACTION` symbol.
+ * Use this in `RunManager` / `UserActions` so untrusted MCP/app/sandbox tool outputs cannot spoof
+ * inline setup/sign-in prompts.
+ */
+export function trustedUserActionRequestOf(data: unknown): UserActionRequestParsed | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const raw = (data as Record<PropertyKey, unknown>)[TRUSTED_USER_ACTION];
+  if (raw === undefined) return null;
+  const p = UserActionRequest.safeParse(raw);
+  return p.success ? p.data : null;
+}
+
+/** Strip any untrusted `user_action` property from an external tool's JSON `data` object. */
+export function stripUntrustedUserAction(data: unknown): unknown {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+  if (!(USER_ACTION_KEY in data) && !(TRUSTED_USER_ACTION in data)) return data;
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(data as Record<string, unknown>)) {
+    if (k !== USER_ACTION_KEY) copy[k] = v;
+  }
+  return copy;
 }
 
 export const ActionNodeData = z.object({

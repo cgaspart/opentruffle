@@ -27,6 +27,7 @@ export const DEFAULT_SANDBOX_IMAGE = 'localhost/opentruffle/sandbox:current';
 export const SANDBOX_LIMITS = {
   timeoutMs: 60_000,
   memory: '1g',
+  cpus: '1',
   pidsLimit: 256,
   scratchSize: '256m',
   /** Concurrent sandbox processes (each may use up to `memory`). */
@@ -71,7 +72,29 @@ export class SandboxUnavailableError extends Error {
   override name = 'SandboxUnavailableError';
 }
 
-function wrap(child: ChildProcess, onKill: () => Promise<void>, cleanup?: () => void): SandboxProcess {
+function killChild(child: ChildProcess, sig: NodeJS.Signals, processGroup: boolean): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (processGroup && child.pid) {
+    try {
+      process.kill(-child.pid, sig);
+      return;
+    } catch {
+      // Fall back to direct child kill if the process group is already gone.
+    }
+  }
+  try {
+    child.kill(sig);
+  } catch {
+    // ignore
+  }
+}
+
+function wrap(
+  child: ChildProcess,
+  onKill: () => Promise<void>,
+  cleanup?: () => void,
+  processGroup = false,
+): SandboxProcess {
   let resolveSpawnError!: (e: Error | null) => void;
   const spawnError = new Promise<Error | null>((r) => {
     resolveSpawnError = r;
@@ -102,10 +125,10 @@ function wrap(child: ChildProcess, onKill: () => Promise<void>, cleanup?: () => 
     spawnError,
     kill() {
       killing ??= (async () => {
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+        killChild(child, 'SIGTERM', processGroup);
         await onKill();
         const t = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+          killChild(child, 'SIGKILL', processGroup);
         }, 5000);
         t.unref();
         await exited;
@@ -125,6 +148,7 @@ export interface ContainerRunnerOptions {
   socket?: string;
   image?: string;
   memory?: string;
+  cpus?: string;
   pidsLimit?: number;
   scratchSize?: string;
   /** Relabel the /tool mount for SELinux (`:z`); default on for podman. */
@@ -148,10 +172,13 @@ export function containerArgs(spec: SandboxSpec, o: ContainerRunnerOptions = {})
     '--pull=never',
     '--init',
     '--read-only',
+    '--no-hosts',
     '--memory',
     o.memory ?? SANDBOX_LIMITS.memory,
     '--memory-swap',
     o.memory ?? SANDBOX_LIMITS.memory,
+    '--cpus',
+    o.cpus ?? SANDBOX_LIMITS.cpus,
     '--pids-limit',
     String(o.pidsLimit ?? SANDBOX_LIMITS.pidsLimit),
     '--cap-drop',
@@ -159,9 +186,9 @@ export function containerArgs(spec: SandboxSpec, o: ContainerRunnerOptions = {})
     '--security-opt',
     'no-new-privileges',
     '--tmpfs',
-    `/scratch:rw,size=${o.scratchSize ?? SANDBOX_LIMITS.scratchSize},mode=1777`,
+    `/scratch:rw,noexec,nosuid,nodev,size=${o.scratchSize ?? SANDBOX_LIMITS.scratchSize},mode=1777`,
     '--tmpfs',
-    '/tmp:rw,size=64m,mode=1777',
+    '/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
     '--workdir',
     '/scratch',
     '--log-driver',
@@ -172,6 +199,7 @@ export function containerArgs(spec: SandboxSpec, o: ContainerRunnerOptions = {})
     'OT_SANDBOX=1',
   );
   if (!spec.network) args.push('--network', 'none');
+  else if (engine === 'podman') args.push('--network=pasta:--no-map-gw');
   if (spec.mode === 'run') {
     if (!spec.toolDir) throw new Error('run mode needs toolDir');
     args.push('--volume', `${spec.toolDir}:/tool:ro${relabel ? ',z' : ''}`);
@@ -246,9 +274,11 @@ export function createProcessRunner(o: ProcessRunnerOptions = {}): SandboxRunner
         if (!spec.toolDir) throw new Error('run mode needs toolDir');
         args.push('--tool', join(spec.toolDir, 'tool.py'));
       }
+      const processGroup = process.platform !== 'win32';
       const child = spawn(python, args, {
         cwd: scratch,
         stdio: ['pipe', 'pipe', 'pipe'],
+        detached: processGroup,
         env: {
           PATH: process.env.PATH ?? '/usr/bin:/bin',
           HOME: scratch,
@@ -260,6 +290,7 @@ export function createProcessRunner(o: ProcessRunnerOptions = {}): SandboxRunner
         child,
         async () => {},
         () => rmSync(scratch, { recursive: true, force: true }),
+        processGroup,
       );
     },
   };

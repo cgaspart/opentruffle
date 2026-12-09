@@ -1,5 +1,6 @@
 import type { ConnectionCtx, InstallStep } from '@opentruffle/shared';
-import { AuthError, UserInputError } from './kit.js';
+import { assertNotLoopbackOrMetadataHost } from '../web/fetch.js';
+import { AuthError, errorMessage, UserInputError } from './kit.js';
 
 // ---------------------------------------------------------------------------
 // IMAP/SMTP account settings: the app-password path (§4.9 "Gmail can alternatively use IMAP with
@@ -99,6 +100,16 @@ function parseSecurity(v: string | undefined): Security | undefined {
 const IMAP_PORTS: Record<Security, number> = { tls: 993, starttls: 143, none: 143 };
 const SMTP_PORTS: Record<Security, number> = { tls: 465, starttls: 587, none: 25 };
 
+function assertMailHost(host: string, label: string): string {
+  const trimmed = host.trim();
+  try {
+    assertNotLoopbackOrMetadataHost(trimmed, label);
+  } catch (err) {
+    throw new UserInputError(errorMessage(err));
+  }
+  return trimmed;
+}
+
 /** Read the account settings of a connection (install answers and secrets). */
 export async function loadMailConfig(conn: ConnectionCtx): Promise<MailAccountConfig> {
   const get = async (k: string) => (await conn.secret(k))?.trim() || undefined;
@@ -106,14 +117,22 @@ export async function loadMailConfig(conn: ConnectionCtx): Promise<MailAccountCo
   const password = (await conn.secret('password')) ?? undefined;
   if (!email) throw new AuthError('no email address configured; reconnect the account');
   if (!password) throw new AuthError('no password configured; reconnect the account');
+  const at = email.indexOf('@');
+  const domain =
+    at > 0
+      ? email
+          .slice(at + 1)
+          .trim()
+          .toLowerCase()
+      : '';
+  if (!domain) throw new UserInputError(`"${email}" is not a valid email address`);
   const preset = presetFor(email);
-  const domain = email.split('@')[1]!.toLowerCase();
   const security = parseSecurity(await get('security'));
 
-  const imapHost = (await get('imap_host')) ?? preset?.imap.host ?? `imap.${domain}`;
+  const imapHost = assertMailHost((await get('imap_host')) ?? preset?.imap.host ?? `imap.${domain}`, 'IMAP server');
   const imapPort =
     parsePort(await get('imap_port'), 'IMAP port') ?? (security ? IMAP_PORTS[security] : (preset?.imap.port ?? 993));
-  const smtpHost = (await get('smtp_host')) ?? preset?.smtp.host ?? `smtp.${domain}`;
+  const smtpHost = assertMailHost((await get('smtp_host')) ?? preset?.smtp.host ?? `smtp.${domain}`, 'SMTP server');
   const smtpPort =
     parsePort(await get('smtp_port'), 'SMTP port') ?? (security ? SMTP_PORTS[security] : (preset?.smtp.port ?? 465));
   const folders = ((await get('folders')) ?? 'INBOX')

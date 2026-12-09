@@ -484,16 +484,16 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
   ): Response => {
     const path = d.attachments.path(id);
     let size: number;
+    let policy = blobServePolicy(mime);
     try {
       const st = statSync(path);
       if (!st.isFile()) throw new Error('not a file');
       size = st.size;
+      if (policy.contentType === 'application/pdf' && !hasPdfMagic(readHead(path, 5))) {
+        policy = { contentType: 'application/octet-stream', inline: false, csp: BLOB_CSP };
+      }
     } catch {
       throw new HttpError(404, 'not_found', `attachment ${id} has no stored content`);
-    }
-    let policy = blobServePolicy(mime);
-    if (policy.contentType === 'application/pdf' && !hasPdfMagic(readHead(path, 5))) {
-      policy = { contentType: 'application/octet-stream', inline: false, csp: BLOB_CSP };
     }
     const headers: Record<string, string> = {
       'content-type': policy.contentType,
@@ -518,7 +518,12 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
       if (range === 'unsatisfiable') {
         return new Response(null, {
           status: 416,
-          headers: { ...headers, 'content-length': '0', 'content-range': `bytes */${size}` },
+          headers: {
+            ...headers,
+            'cache-control': 'no-store',
+            'content-length': '0',
+            'content-range': `bytes */${size}`,
+          },
         });
       }
       if (range) {

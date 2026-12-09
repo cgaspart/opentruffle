@@ -7,11 +7,11 @@ import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
 import { Spinner } from '../../../components/ui/Spinner';
 import { api } from '../../../lib/api';
-import { renderMarkdown } from '../../../lib/markdown';
+import { isHttpUrl, renderMarkdown } from '../../../lib/markdown';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk } from '../data';
-import { SCROLL_DIALOG } from '../ui';
-import { fileToAnswer, installView, pollInterval, progressLabel } from './install-model';
+import { ErrorNote, SCROLL_DIALOG } from '../ui';
+import { fileToAnswer, installView, pollInterval, progressLabel, safeVncUrl } from './install-model';
 
 /**
  * Drives one install session to the end: forms, OAuth in a new tab, device codes, the noVNC
@@ -20,10 +20,13 @@ import { fileToAnswer, installView, pollInterval, progressLabel } from './instal
 export function InstallFlow({
   session: initial,
   title,
+  cancelOnClose = true,
   onClose,
 }: {
   session: InstallSession | null;
   title?: string;
+  /** Cancel an in-progress install session when closing the dialog (default true). */
+  cancelOnClose?: boolean;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -33,7 +36,7 @@ export function InstallFlow({
     queryFn: ({ signal }) => api.call('GET /apps/install/:session', { params: { session: id! }, signal }),
     enabled: id !== null,
     initialData: initial ?? undefined,
-    refetchInterval: (q) => pollInterval(q.state.data),
+    refetchInterval: (q) => (q.state.error ? false : pollInterval(q.state.data)),
   });
   const s = query.data ?? initial;
   const view = s ? installView(s) : null;
@@ -64,7 +67,7 @@ export function InstallFlow({
   });
 
   const close = () => {
-    if (s && (s.status === 'awaiting_user' || s.status === 'running')) cancel.mutate();
+    if (cancelOnClose && s && (s.status === 'awaiting_user' || s.status === 'running')) cancel.mutate();
     onClose();
   };
 
@@ -85,7 +88,8 @@ export function InstallFlow({
             {s.error}
           </p>
         ) : null}
-        {!view || view.kind === 'working' ? (
+        {query.isError ? <ErrorNote error={query.error} onRetry={() => void query.refetch()} /> : null}
+        {query.isError && (!view || view.kind === 'working') ? null : !view || view.kind === 'working' ? (
           <div className="flex flex-col gap-2" role="status">
             <p className="flex items-center gap-2 text-[15px] text-ink-2">
               <Spinner size={16} /> {view?.kind === 'working' ? view.message : 'Starting…'}
@@ -133,29 +137,43 @@ export function InstallFlow({
               Sign in to {name} in the window that opens. When you are done, come back here; this screen moves on by
               itself.
             </p>
-            <div className="flex flex-wrap gap-2">
-              <a
-                href={view.url}
-                target="_blank"
-                rel="noopener"
-                className="inline-flex h-10 items-center gap-2 rounded-full bg-accent px-4 text-[14.5px] font-medium text-accent-ink"
-              >
-                <ArrowSquareOut size={16} /> Sign in to {name}
-              </a>
-            </div>
-            <p className="flex items-center gap-2 text-[13px] text-ink-3" role="status">
-              <Spinner size={13} /> Waiting for you to finish signing in…
-            </p>
+            {isHttpUrl(view.url) ? (
+              <div className="flex flex-wrap gap-2">
+                <a
+                  href={view.url.trim()}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-10 items-center gap-2 rounded-full bg-accent px-4 text-[14.5px] font-medium text-accent-ink"
+                >
+                  <ArrowSquareOut size={16} /> Sign in to {name}
+                </a>
+              </div>
+            ) : (
+              <p role="alert" className="text-[13.5px] text-stop">
+                The sign-in link returned by this app is not a valid web address.
+              </p>
+            )}
+            {!query.isError ? (
+              <p className="flex items-center gap-2 text-[13px] text-ink-3" role="status">
+                <Spinner size={13} /> Waiting for you to finish signing in…
+              </p>
+            ) : null}
           </div>
         ) : view.kind === 'device_code' ? (
           <div className="flex flex-col gap-3">
-            <p className="text-[15px] text-ink-2">
-              Open{' '}
-              <a href={view.uri} target="_blank" rel="noopener" className="text-accent underline">
-                {view.uri}
-              </a>{' '}
-              on any device and enter this code:
-            </p>
+            {isHttpUrl(view.uri) ? (
+              <p className="text-[15px] text-ink-2">
+                Open{' '}
+                <a href={view.uri.trim()} target="_blank" rel="noopener noreferrer" className="text-accent underline">
+                  {view.uri.trim()}
+                </a>{' '}
+                on any device and enter this code:
+              </p>
+            ) : (
+              <p role="alert" className="text-[13.5px] text-stop">
+                The verification link returned by this app is not a valid web address.
+              </p>
+            )}
             <div className="flex items-center gap-3">
               <code
                 data-testid="device-code"
@@ -171,30 +189,44 @@ export function InstallFlow({
                 Copy
               </Button>
             </div>
-            <p className="flex items-center gap-2 text-[13px] text-ink-3" role="status">
-              <Spinner size={13} /> Waiting for the code to be approved…
-            </p>
+            {!query.isError ? (
+              <p className="flex items-center gap-2 text-[13px] text-ink-3" role="status">
+                <Spinner size={13} /> Waiting for the code to be approved…
+              </p>
+            ) : null}
           </div>
         ) : view.kind === 'browser_login' ? (
-          <div className="flex flex-col gap-3">
-            <p className="text-[15px] text-ink-2">
-              Sign in to the site in the box’s own browser. Your session stays on the box. Press Done when you are
-              signed in.
-            </p>
-            <div className="flex flex-wrap justify-end gap-2">
-              <a
-                href={view.url}
-                target="_blank"
-                rel="noopener"
-                className="inline-flex h-10 items-center gap-2 rounded-full border border-line px-4 text-[14.5px] text-ink"
-              >
-                <ArrowSquareOut size={16} /> Open the browser
-              </a>
-              <Button variant="primary" loading={answer.isPending} onClick={() => answer.mutate({ done: true })}>
-                Done
-              </Button>
-            </div>
-          </div>
+          (() => {
+            const safeVnc = safeVncUrl(view.url);
+            return (
+              <div className="flex flex-col gap-3">
+                <p className="text-[15px] text-ink-2">
+                  Sign in to the site in the box’s own browser. Your session stays on the box. Press Done when you are
+                  signed in.
+                </p>
+                {!safeVnc ? (
+                  <p role="alert" className="text-[13.5px] text-stop">
+                    The browser sign-in address did not match this box.
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap justify-end gap-2">
+                  {safeVnc ? (
+                    <a
+                      href={safeVnc}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-10 items-center gap-2 rounded-full border border-line px-4 text-[14.5px] text-ink"
+                    >
+                      <ArrowSquareOut size={16} /> Open the browser
+                    </a>
+                  ) : null}
+                  <Button variant="primary" loading={answer.isPending} onClick={() => answer.mutate({ done: true })}>
+                    Done
+                  </Button>
+                </div>
+              </div>
+            );
+          })()
         ) : view.kind === 'files' ? (
           <form
             className="flex flex-col gap-3"

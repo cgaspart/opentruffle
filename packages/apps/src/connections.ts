@@ -232,13 +232,15 @@ export function createAppsRepo(db: SqlDb, now: () => number) {
       r: Omit<AppRuntimeRow, 'updated_at' | 'latest_digest' | 'checked_at'> &
         Partial<Pick<AppRuntimeRow, 'latest_digest' | 'checked_at'>>,
     ) {
+      const setLatest = 'latest_digest' in r && r.latest_digest !== undefined;
+      const setChecked = 'checked_at' in r && r.checked_at !== undefined;
       db.prepare(
         `INSERT INTO app_runtime(app_id, runner, source_ref, image_ref, source_dir, install_config, latest_digest, checked_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(app_id) DO UPDATE SET runner = excluded.runner, source_ref = excluded.source_ref, image_ref = excluded.image_ref,
            source_dir = excluded.source_dir, install_config = excluded.install_config,
-           latest_digest = COALESCE(excluded.latest_digest, app_runtime.latest_digest),
-           checked_at = COALESCE(excluded.checked_at, app_runtime.checked_at), updated_at = excluded.updated_at`,
+           latest_digest = ${setLatest ? 'excluded.latest_digest' : 'app_runtime.latest_digest'},
+           checked_at = ${setChecked ? 'excluded.checked_at' : 'app_runtime.checked_at'}, updated_at = excluded.updated_at`,
       ).run(
         r.app_id,
         r.runner,
@@ -527,6 +529,62 @@ export interface AppsRuntime {
   convo?: AppsConvoPort;
   /** Per-runtime single-flight OAuth refresh table keyed by vault ref. */
   refreshing?: Map<string, RefreshSlot>;
+  /** Per-app async mutex serialising redeploy, auto-update, uninstall and connection mutations. */
+  withAppLock?<T>(appId: string, fn: () => Promise<T>): Promise<T>;
+}
+
+const fallbackAppLocks = new WeakMap<object, Map<string, Promise<void>>>();
+
+/** Create a per-appId FIFO async lock function. */
+export function createAppLocker(): <T>(appId: string, fn: () => Promise<T>) => Promise<T> {
+  const queues = new Map<string, Promise<void>>();
+  return async <T>(appId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = queues.get(appId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const next = prev.then(() => gate);
+    queues.set(appId, next);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (queues.get(appId) === next) queues.delete(appId);
+    }
+  };
+}
+
+/** Run `fn` exclusively for `appId` across installer, updater, uninstall and connection mutations. */
+export function withAppLock<T>(
+  rt: Pick<AppsRuntime, 'db'> & Partial<Pick<AppsRuntime, 'withAppLock'>>,
+  appId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (rt.withAppLock) return rt.withAppLock(appId, fn);
+  let queues = fallbackAppLocks.get(rt.db);
+  if (!queues) {
+    queues = new Map();
+    fallbackAppLocks.set(rt.db, queues);
+  }
+  const map = queues;
+  return (async () => {
+    const prev = map.get(appId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const next = prev.then(() => gate);
+    map.set(appId, next);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (map.get(appId) === next) map.delete(appId);
+    }
+  })();
 }
 
 export interface RefreshSlot {

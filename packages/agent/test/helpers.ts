@@ -102,6 +102,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
     ...(o.runtime ? { runtime: o.runtime } : {}),
     ...(o.limits ? { limits: o.limits } : {}),
     ...(o.recover !== undefined ? { recover: o.recover } : {}),
+    ...(o.deferRecover !== undefined ? { deferRecover: o.deferRecover } : {}),
     ...(o.dreamPollMs !== undefined ? { dreamPollMs: o.dreamPollMs } : {}),
     ...(o.longContext ? { longContext: o.longContext } : {}),
   });

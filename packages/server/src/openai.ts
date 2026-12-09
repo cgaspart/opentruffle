@@ -11,7 +11,7 @@ import {
 } from '@opentruffle/shared';
 import { type Context, Hono } from 'hono';
 import type { AuthEnv } from './auth/index.js';
-import { errorResponse, readJson } from './http-util.js';
+import { errorResponse, HttpError, OPENAI_CHAT_MAX_BYTES, readJson } from './http-util.js';
 
 export interface OpenAiProxyDeps {
   config: OtConfig;
@@ -33,22 +33,75 @@ const PASS_BACK = ['content-type', 'cache-control'];
 
 const join = (base: string, path: string) => `${base.replace(/\/+$/, '')}${path}`;
 
+const DATA_IMAGE_URL = /^data:image\/(png|jpeg|gif|bmp|webp);base64,[A-Za-z0-9+/=\r\n]+$/i;
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * Reject non-`data:image/(png|jpeg|gif|bmp|webp);base64,...` image URLs so callers cannot trigger
+ * engine-side SSRF or local file reads (N-HI-3).
+ */
+export function validateChatImages(body: Record<string, unknown>): void {
+  const messages = body.messages;
+  if (!Array.isArray(messages)) return;
+  for (const msg of messages) {
+    if (!isPlainObject(msg) || !Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      if (!isPlainObject(part)) continue;
+      if (part.type === 'image_url' || 'image_url' in part) {
+        const img = part.image_url;
+        const url = typeof img === 'string' ? img : isPlainObject(img) ? img.url : undefined;
+        if (typeof url !== 'string' || !DATA_IMAGE_URL.test(url)) {
+          throw new HttpError(
+            400,
+            'invalid_image_url',
+            'image_url must be a base64 data:image/(png|jpeg|gif|bmp|webp) URL',
+          );
+        }
+      }
+    }
+  }
+}
+
 /**
  * Map the if2 `reasoning: {enabled}` extension onto the active engine's controls: llama-server's
- * chat template kwargs (`enable_thinking`) or Gufo's `reasoning_effort`.
+ * chat template kwargs (`enable_thinking`) or Gufo's `reasoning_effort`. Strips engine-internal
+ * controls (`id_slot`, `slot_id`, `chat_template`, `lora`, `loras`) and guards `chat_template_kwargs`.
  */
 export function engineChatBody(
   body: Record<string, unknown>,
   o: { engine: 'llamacpp' | 'gufo'; model: string },
 ): Record<string, unknown> {
-  const { reasoning, id_slot: _slot, ...rest } = body as { reasoning?: { enabled: boolean }; id_slot?: unknown };
-  const out: Record<string, unknown> = { ...rest, model: o.model };
+  const {
+    reasoning,
+    id_slot: _slot,
+    slot_id: _slotId,
+    chat_template: _tpl,
+    lora: _lora,
+    loras: _loras,
+    chat_template_kwargs: rawKwargs,
+    ...rest
+  } = body as {
+    reasoning?: { enabled: boolean };
+    id_slot?: unknown;
+    slot_id?: unknown;
+    chat_template?: unknown;
+    lora?: unknown;
+    loras?: unknown;
+    chat_template_kwargs?: unknown;
+  };
+  const safeKwargs = isPlainObject(rawKwargs) ? rawKwargs : undefined;
+  const out: Record<string, unknown> = {
+    ...rest,
+    ...(safeKwargs ? { chat_template_kwargs: safeKwargs } : {}),
+    model: o.model,
+  };
   if (o.engine === 'llamacpp') {
     // External callers share the worker slot; Main and Bulletin keep their KV caches.
     out.id_slot = SLOTS.worker;
     if (reasoning) {
-      const kwargs = (rest as { chat_template_kwargs?: Record<string, unknown> }).chat_template_kwargs ?? {};
-      out.chat_template_kwargs = { ...kwargs, enable_thinking: reasoning.enabled };
+      out.chat_template_kwargs = { ...(safeKwargs ?? {}), enable_thinking: reasoning.enabled };
     }
   } else if (reasoning) {
     out.reasoning_effort = reasoning.enabled
@@ -127,7 +180,11 @@ export function openaiRoutesApp(d: OpenAiProxyDeps): Hono<AuthEnv> {
   });
 
   v1.post(R['POST /v1/chat/completions'].path, async (c) => {
-    const body = await readJson(c, R['POST /v1/chat/completions'].body);
+    const body = await readJson(c, R['POST /v1/chat/completions'].body, OPENAI_CHAT_MAX_BYTES);
+    validateChatImages(body);
+    if (body.chat_template_kwargs !== undefined && !isPlainObject(body.chat_template_kwargs)) {
+      throw new HttpError(400, 'validation_error', 'chat_template_kwargs must be a JSON object');
+    }
     d.dream()?.noteActivity('v1', d.now());
     const busy = training();
     if (busy) return busy;

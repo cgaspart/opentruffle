@@ -338,3 +338,78 @@ def test_unknown_builder_is_an_error() -> None:
     spec: dict[str, Any] = {"n": 1, "source": {"builder": "nope", "repo": "r", "revision": "v", "files": ["f"]}}
     with pytest.raises(B.BuildError, match="unknown builder"):
         B.build_metric("m", spec, 1, lambda *a: MANIFEST)
+
+
+def test_n_md_16_hardening_ids_params_min_words_abstention_and_pack_paths(tmp_path: Path) -> None:
+    # 1. min_words above MAX_IFEVAL_MIN_WORDS (exceeds evalgen max_tokens=768) is excluded.
+    assert B.ifeval_checks("length_constraints:number_words", {"relation": "at least", "num_words": 700}) is None
+    assert B.ifeval_checks("length_constraints:number_words", {"relation": "at least", "num_words": 450}) == [
+        {"type": "min_words", "n": 450}
+    ]
+
+    # 2. _tool_spec guards non-dict parameters instead of crashing.
+    spec = B._tool_spec({"name": "bad_params", "description": "x", "parameters": ["not", "a", "dict"]})
+    assert spec["function"]["parameters"] == {"type": "object", "properties": {}}
+
+    # 3. Null and duplicate row IDs produce unique IDs AND negative abstention items are preserved.
+    tool = {
+        "type": "function",
+        "function": {"name": "f", "description": "", "parameters": {"type": "object", "properties": {"a": {}}}},
+    }
+    system = f"Signatures within <tools> </tools> XML tags.\n<tools>\n{json.dumps([tool])}\n</tools>"
+    rows = [
+        {
+            "id": None,
+            "conversations": [
+                {"from": "system", "value": system},
+                {"from": "human", "value": "call 0"},
+                {"from": "gpt", "value": '<tool_call>\n{"name": "f", "arguments": {"a": 1}}\n</tool_call>'},
+            ],
+        },
+        {
+            "id": None,
+            "conversations": [
+                {"from": "system", "value": system},
+                {"from": "human", "value": "call 1"},
+                {"from": "gpt", "value": '<tool_call>\n{"name": "f", "arguments": {"a": 2}}\n</tool_call>'},
+            ],
+        },
+        {
+            "id": "dup",
+            "conversations": [
+                {"from": "system", "value": system},
+                {"from": "human", "value": "call 2"},
+                {"from": "gpt", "value": '<tool_call>\n{"name": "f", "arguments": {"a": 3}}\n</tool_call>'},
+            ],
+        },
+        {
+            "id": "dup",
+            "conversations": [
+                {"from": "system", "value": system},
+                {"from": "human", "value": "What is the capital of France?"},
+                {"from": "gpt", "value": "The capital of France is Paris."},
+            ],
+        },
+    ]
+    items = B.build_hermes_fc_calls([rows], {}, "hermes_fc", random.Random(0))
+    assert len(items) == 4
+    assert len({it["id"] for it in items}) == 4
+    assert items[-1]["expect"] == {"none": True}
+
+    # 4. _pack_path is applied to metrics and anchors too (blocks ../ traversal).
+    bad_manifest = fixture_manifest()
+    bad_manifest["metrics"]["wikitext_ppl"]["file"] = "../escape.jsonl"
+    rows_map = source_rows()
+
+    def fetch(repo: str, revision: str, file: str) -> Path:
+        p = tmp_path / f"{abs(hash((repo, file)))}.jsonl"
+        p.write_text("".join(json.dumps(r) + "\n" for r in rows_map[(repo, file)]))
+        return p
+
+    with pytest.raises(B.BuildError, match="invalid pack file name"):
+        B.build_pack(bad_manifest, tmp_path / "out1", fetch, only=["wikitext_ppl"], log=lambda m: None)
+
+    bad_anchors = fixture_manifest()
+    bad_anchors["anchors"]["file"] = "../anchors.jsonl"
+    with pytest.raises(B.BuildError, match="invalid pack file name"):
+        B.build_pack(bad_anchors, tmp_path / "out2", fetch, only=["anchors"], log=lambda m: None)

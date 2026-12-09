@@ -6,6 +6,7 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -43,6 +44,101 @@ import { type BackupFile, DATA_SUBDIRS, type Logger, RestoreOutcome, RestoreRequ
 
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
 const RESTORE_DIR = 'restore';
+const ALLOWED_EXTRAS_ROOTS = new Set(['adapters', 'vault']);
+
+let gnuTarCache: boolean | null = null;
+function isGnuTar(): boolean {
+  if (gnuTarCache === null) {
+    const v = spawnSync('tar', ['--version'], { encoding: 'utf8', timeout: 5_000 });
+    gnuTarCache = /GNU tar/i.test(`${v.stdout ?? ''}\n${v.stderr ?? ''}`);
+  }
+  return gnuTarCache;
+}
+
+/**
+ * Validate every member of an extras `.tar.zst` archive before extraction (N-HI-4):
+ * - Regular files (`-`) and directories (`d`) ONLY — rejects symlinks, hardlinks, devices, FIFOs.
+ * - Paths strictly under `adapters/` or `vault/`, with no leading `/`, `..`, `.`, `\`, or NUL.
+ * Returns null when valid, or an error description when invalid.
+ */
+export function validateExtrasArchive(archive: string): string | null {
+  if (!existsSync(archive)) return `archive not found: ${archive}`;
+  try {
+    if (!lstatSync(archive).isFile()) return `archive is not a regular file: ${archive}`;
+  } catch (err) {
+    return `cannot stat archive: ${(err as Error).message}`;
+  }
+  const localFlag = isGnuTar() ? ['--force-local'] : [];
+  const tvf = spawnSync('tar', ['--zstd', ...localFlag, '-tvf', archive], {
+    encoding: 'utf8',
+    timeout: 5 * 60_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (tvf.status !== 0)
+    return `cannot inspect extras archive: ${(tvf.stderr || tvf.error?.message || 'tar failed').trim()}`;
+  const tf = spawnSync('tar', ['--zstd', ...localFlag, '-tf', archive], {
+    encoding: 'utf8',
+    timeout: 5 * 60_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (tf.status !== 0) return `cannot list extras archive: ${(tf.stderr || tf.error?.message || 'tar failed').trim()}`;
+
+  const tvfLines = tvf.stdout.split('\n').filter((l) => l.length > 0);
+  const tfLines = tf.stdout.split('\n').filter((l) => l.length > 0);
+  if (tvfLines.length !== tfLines.length) {
+    return 'extras archive contains malformed member names (newline or line-count mismatch)';
+  }
+  for (let i = 0; i < tfLines.length; i++) {
+    const verbose = tvfLines[i]!;
+    const rawPath = tfLines[i]!;
+    if (!/^[-d][rwxstST-]{9}[.+@]?\s/.test(verbose)) {
+      return `disallowed archive member type in extras: ${verbose.slice(0, 120)}`;
+    }
+    // Symlinks append ` -> <target>` and hardlinks append ` link to <target>` in `-tvf`.
+    if (!verbose.endsWith(rawPath)) {
+      return `disallowed link member in extras: ${verbose.slice(0, 120)}`;
+    }
+    if (rawPath.startsWith('/') || rawPath.includes('\\') || rawPath.includes('\0')) {
+      return `disallowed path in extras: ${rawPath}`;
+    }
+    const trimmed = rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
+    const parts = trimmed.split('/');
+    if (parts.length === 0 || !ALLOWED_EXTRAS_ROOTS.has(parts[0]!)) {
+      return `member outside adapters/ and vault/ in extras: ${rawPath}`;
+    }
+    for (const seg of parts) {
+      if (!seg || seg === '.' || seg === '..') {
+        return `path traversal segment in extras: ${rawPath}`;
+      }
+    }
+  }
+  return null;
+}
+
+/** Verify recursively that an extracted directory contains only regular files and directories (no symlinks). */
+function verifyNoSymlinks(dir: string): boolean {
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, ent.name);
+    const est = lstatSync(full);
+    if (est.isSymbolicLink()) return false;
+    if (est.isDirectory()) {
+      if (!verifyNoSymlinks(full)) return false;
+    } else if (!est.isFile()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function assertNotSymlink(path: string): void {
+  try {
+    if (lstatSync(path).isSymbolicLink()) throw new Error(`refusing symlink target: ${path}`);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
 
 export class RestoreError extends Error {
   override name = 'RestoreError';
@@ -148,6 +244,10 @@ export async function stageRestore(
   if (!backup) throw new RestoreError(404, 'not_found', `no backup named ${req.backup}`);
   if (req.extras && !backup.extras)
     throw new RestoreError(400, 'no_extras', `no extras archive next to ${backup.name}`);
+  if (req.extras && backup.extras) {
+    const err = validateExtrasArchive(join(backupsDir(d.dataDir), backup.extras));
+    if (err) throw new RestoreError(400, 'invalid_extras', err);
+  }
 
   const dir = restoreDir(d.dataDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -176,7 +276,13 @@ export async function stageRestore(
     extras: req.extras ? backup.extras : null,
     staged_at: d.now(),
   };
-  writeFileSync(join(dir, 'pending.json'), JSON.stringify(pending), { mode: 0o600 });
+  const pendingTmp = join(dir, `.pending.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(pendingTmp, JSON.stringify(pending), { mode: 0o600 });
+    renameSync(pendingTmp, join(dir, 'pending.json'));
+  } finally {
+    rmSync(pendingTmp, { force: true });
+  }
   d.log.warn('restore staged; applied at the next start', { backup: backup.name, extras: req.extras });
   return { backup, extras: req.extras, staged_at: pending.staged_at };
 }
@@ -225,11 +331,14 @@ export function applyStagedRestore(dataDir: string, log: Logger, now = Date.now(
     failed('the staged copy was missing or not an SQLite database; the previous database was kept');
     return null;
   }
+  const dbDir = join(dataDir, 'db');
   const dbPath = join(dataDir, DATA_SUBDIRS.db);
-  mkdirSync(join(dataDir, 'db'), { recursive: true });
   const kept = `${dbPath}.pre-restore-${new Date(now).toISOString().replace(/[:.]/g, '-')}`;
   const moved: [string, string][] = [];
   try {
+    assertNotSymlink(dbDir);
+    mkdirSync(dbDir, { recursive: true });
+    for (const suffix of ['', '-wal', '-shm']) assertNotSymlink(dbPath + suffix);
     for (const suffix of ['', '-wal', '-shm']) {
       if (existsSync(dbPath + suffix)) {
         renameSync(dbPath + suffix, kept + suffix);
@@ -248,13 +357,58 @@ export function applyStagedRestore(dataDir: string, log: Logger, now = Date.now(
   let extrasOk: boolean | null = null;
   if (pending.extras && /^[\w.-]+\.extras\.tar\.zst$/.test(pending.extras)) {
     const archive = join(backupsDir(dataDir), pending.extras);
-    // Our own archive (adapters/ and vault/); GNU tar strips leading `/` and refuses `..` members.
-    const r = spawnSync('tar', ['--zstd', '--no-same-owner', '-xf', archive, '-C', dataDir], {
-      encoding: 'utf8',
-      timeout: 30 * 60_000,
-    });
-    extrasOk = r.status === 0;
-    if (!extrasOk) log.error('restoring adapters and vault failed', { archive, err: r.stderr || r.error });
+    const invalid = validateExtrasArchive(archive);
+    if (invalid) {
+      extrasOk = false;
+      log.error('refused unsafe extras archive during restore', { archive, reason: invalid });
+    } else {
+      const stageDir = join(dir, `extras-stage.${randomUUID()}`);
+      mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+      try {
+        const gnuFlags = isGnuTar() ? ['--force-local', '--no-overwrite-dir'] : [];
+        const r = spawnSync(
+          'tar',
+          ['--zstd', ...gnuFlags, '--no-same-owner', '--no-same-permissions', '-xf', archive, '-C', stageDir],
+          { encoding: 'utf8', timeout: 30 * 60_000 },
+        );
+        if (r.status !== 0 || !verifyNoSymlinks(stageDir)) {
+          extrasOk = false;
+          log.error('restoring adapters and vault failed', {
+            archive,
+            err: r.status !== 0 ? r.stderr || r.error : 'unexpected symlink in staged extras',
+          });
+        } else {
+          const tsTag = new Date(now).toISOString().replace(/[:.]/g, '-');
+          const swapped: { dest: string; backup: string | null }[] = [];
+          try {
+            for (const sub of ['adapters', 'vault'] as const) {
+              const unpacked = join(stageDir, sub);
+              if (!existsSync(unpacked)) continue;
+              const dest = join(dataDir, sub);
+              assertNotSymlink(dest);
+              const prev = `${dest}.pre-restore-${tsTag}`;
+              let hadPrev = false;
+              if (existsSync(dest)) {
+                renameSync(dest, prev);
+                hadPrev = true;
+              }
+              renameSync(unpacked, dest);
+              swapped.push({ dest, backup: hadPrev ? prev : null });
+            }
+            extrasOk = true;
+          } catch (err) {
+            for (const s of swapped.reverse()) {
+              rmSync(s.dest, { recursive: true, force: true });
+              if (s.backup && existsSync(s.backup)) renameSync(s.backup, s.dest);
+            }
+            extrasOk = false;
+            log.error('swapping restored adapters and vault failed', { archive, err });
+          }
+        }
+      } finally {
+        rmSync(stageDir, { recursive: true, force: true });
+      }
+    }
   }
   log.warn('database restored from backup', { backup: pending.backup, previous_database: moved.length ? kept : null });
   record({

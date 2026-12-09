@@ -1,5 +1,6 @@
 import type { ConnectionCtx } from '@opentruffle/shared';
 import { AuthError, ConnectorError, withRetry } from '../imap/kit.js';
+import { DEFAULT_MAX_JSON_BYTES, MAX_ERROR_BODY_BYTES, readLimited } from '../web/http.js';
 
 // ---------------------------------------------------------------------------
 // Minimal Google REST client: bearer token from the connection's OAuth grant (refreshed by apps),
@@ -13,11 +14,15 @@ export const GOOGLE_HOSTS = {
   people: 'https://people.googleapis.com/v1',
 } as const;
 
+const DEFAULT_GOOGLE_TIMEOUT_MS = 30_000;
+
 export interface GoogleClientOptions {
   /** Retries for 429/5xx (default 3). */
   retries?: number;
   /** First backoff step in ms (default 500, doubled per attempt). */
   retryBaseMs?: number;
+  /** Per-request timeout in ms (default 30_000). */
+  timeoutMs?: number;
 }
 
 type Query = Record<string, string | number | boolean | undefined | readonly string[]>;
@@ -28,6 +33,8 @@ export interface GoogleRequest {
   signal?: AbortSignal | undefined;
   /** Safe to re-send after a 5xx (default: every method but POST). 429s are always retried. */
   idempotent?: boolean;
+  /** Maximum response body size in bytes (default 10 MiB). */
+  maxBytes?: number;
 }
 
 interface GoogleErrorBody {
@@ -67,7 +74,9 @@ function retryAfterMs(res: Response): number | undefined {
 }
 
 export async function googleError(res: Response, what: string): Promise<ConnectorError> {
-  const text = await res.text().catch(() => '');
+  const text = await readLimited(res, MAX_ERROR_BODY_BYTES)
+    .then((r) => r.text)
+    .catch(() => '');
   let body: GoogleErrorBody = {};
   try {
     body = JSON.parse(text) as GoogleErrorBody;
@@ -118,29 +127,50 @@ export class GoogleClient {
 
   async request<T>(method: string, url: string, r: GoogleRequest = {}): Promise<T> {
     const what = `${method} ${new URL(url).pathname.replace(/^\/(gmail|calendar)\/v\d\/(users\/me\/)?/, '')}`;
+    const timeoutMs = this.o.timeoutMs ?? DEFAULT_GOOGLE_TIMEOUT_MS;
     return withRetry(
       async () => {
         const token = await this.token();
-        const res = await this.conn.fetch(buildUrl(url, r.query), {
-          method,
-          headers: {
-            authorization: `Bearer ${token}`,
-            accept: 'application/json',
-            ...(r.body !== undefined ? { 'content-type': 'application/json' } : {}),
-          },
-          ...(r.body !== undefined ? { body: JSON.stringify(r.body) } : {}),
-          ...(r.signal ? { signal: r.signal } : {}),
-        });
-        if (!res.ok) {
-          const err = await googleError(res, what);
-          const idempotent = r.idempotent ?? method !== 'POST';
-          if (err.retryable && !idempotent && res.status !== 429)
-            throw new ConnectorError(err.message, { status: res.status });
-          throw err;
+        const ac = new AbortController();
+        const onAbort = () => ac.abort(r.signal?.reason);
+        if (r.signal?.aborted) ac.abort(r.signal.reason);
+        else r.signal?.addEventListener('abort', onAbort, { once: true });
+        const timer = setTimeout(() => {
+          const e = new Error(`${what} timed out after ${timeoutMs} ms`);
+          e.name = 'TimeoutError';
+          ac.abort(e);
+        }, timeoutMs);
+        timer.unref?.();
+        try {
+          const res = await this.conn.fetch(buildUrl(url, r.query), {
+            method,
+            redirect: 'error',
+            headers: {
+              authorization: `Bearer ${token}`,
+              accept: 'application/json',
+              ...(r.body !== undefined ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(r.body !== undefined ? { body: JSON.stringify(r.body) } : {}),
+            signal: ac.signal,
+          });
+          if (!res.ok) {
+            const err = await googleError(res, what);
+            const idempotent = r.idempotent ?? method !== 'POST';
+            if (err.retryable && !idempotent && res.status !== 429)
+              throw new ConnectorError(err.message, { status: res.status });
+            throw err;
+          }
+          if (res.status === 204) {
+            await res.body?.cancel().catch(() => undefined);
+            return undefined as T;
+          }
+          const { text, truncated } = await readLimited(res, r.maxBytes ?? DEFAULT_MAX_JSON_BYTES);
+          if (truncated) throw new ConnectorError(`${what}: response exceeded size limit`, { status: res.status });
+          return (text ? JSON.parse(text) : undefined) as T;
+        } finally {
+          clearTimeout(timer);
+          r.signal?.removeEventListener('abort', onAbort);
         }
-        if (res.status === 204) return undefined as T;
-        const text = await res.text();
-        return (text ? JSON.parse(text) : undefined) as T;
       },
       { retries: this.o.retries ?? 3, baseMs: this.o.retryBaseMs ?? 500, signal: r.signal },
     );
@@ -154,4 +184,4 @@ export class GoogleClient {
 export const base64UrlEncode = (b: Buffer | string): string =>
   (typeof b === 'string' ? Buffer.from(b, 'utf8') : b).toString('base64url');
 
-export const base64UrlDecode = (s: string): Buffer => Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+export const base64UrlDecode = (s: string): Buffer => Buffer.from(s, 'base64url');

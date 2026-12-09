@@ -60,7 +60,7 @@ ot_bootstrap() {
       }' "$config")
   fi
   repo=${repo:-opentruffle/opentruffle}
-  [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || {
+  [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && "${repo#*/}" != . && "${repo#*/}" != .. ]] || {
     echo "error: invalid GitHub repository '$repo' (expected owner/name)" >&2
     exit 1
   }
@@ -505,6 +505,9 @@ ot_main() {
     lan-cert)
       ot_require_root
       ot_lan_cert_ensure
+      if ! ot_is_dry_run && declare -F ot_control_request >/dev/null; then
+        ot_control_request POST /tls/reload '' 10 >/dev/null 2>&1 || true
+      fi
       ;;
     # Internal: run by the update flow (see deploy/lib/update.sh).
     __update-install)

@@ -167,20 +167,25 @@ Every item below exists in the code on `main`. Paths point at where it lives.
 - **The agent can reach every tool** through `tools_find` and `app_call`, without per-thread
   allowlists. That keeps the prompt prefix stable, so llama.cpp's prefix cache stays warm.
 - **Per-connection permissions**: Read only (the default), Read and write, or Auto review, where
-  a reviewer pass follows your notes. Payment tools ask for approval even under Read and write,
-  unless you set an auto-pay limit.
+  a reviewer pass follows your notes. Mutating built-in and app tools require approval during
+  proactive or scheduled runs unless explicitly allowed, and payment tools ask for approval even
+  under Read and write unless you set an auto-pay limit.
 - **Built-in connectors**: Gmail and Google Calendar (with Contacts), IMAP/SMTP, CalDAV/CardDAV,
   Slack, Telegram, Discord, Spotify, Notion and GitHub (remote MCP), Home Assistant, Files and
   Obsidian folders, Alpha Vantage, arXiv, the Internet Archive, RSS & Atom feeds, Mercury
   (business banking, API token) and eBay (search, developer keyset). Web search uses SearXNG by
   default, or Brave or Exa with a key.
-- A **local browser** (agent-browser, Chromium, noVNC) with a persistent profile per site. You
-  sign in yourself through noVNC, and a profile you signed in with may only browse the sites you
-  allowed (**Settings → Browser**). Bundled site skills cover a few flows (Robinhood, Kalshi,
-  Booking.com, Uber, Uber Eats, Erewhon, AMC); they are marked **Unofficial**.
+- A **local browser** (agent-browser, Chromium, noVNC) with a persistent profile per site,
+  isolated from host loopback services (`pasta:--no-map-gw`, `--no-hosts`). You sign in yourself
+  through noVNC (launched via CSRF-protected `POST /api/browser/vnc/start` with short-lived,
+  profile-bound tokens), and a profile you signed in with may only browse the sites you allowed
+  (**Settings → Browser**, stored outside container-writable profile volumes). Bundled site skills
+  cover a few flows (Robinhood, Kalshi, Booking.com, Uber, Uber Eats, Erewhon, AMC); they are
+  marked **Unofficial**.
 - **Self-authored tools**: the assistant can write a Python tool (with your approval) that runs in
-  a sandbox container and composes existing tools through the permission gate. **Settings →
-  Tools** lists them with their code and the skills it can read.
+  a `--network none` sandbox container (isolated from host loopback via `pasta:--no-map-gw`) and
+  reaches only an explicit capability allowlist of tools via `ot.call_tool` through the permission
+  gate. **Settings → Tools** lists them with their code and the skills it can read.
 - An **app SDK** for Python, an app template, and `ot apps create/validate/deploy`
   ([docs/app-sdk.md](docs/app-sdk.md)). An installed app can be **redeployed in place**
   (`ot apps deploy --update`, or **Update** in Settings → Apps), keeping its accounts, answers,
@@ -202,7 +207,9 @@ Every item below exists in the code on `main`. Paths point at where it lives.
   Push format, a `+` quick menu and onboarding. It updates itself through its service worker,
   separately from box updates.
 - **Sign-in** with a passphrase (argon2id), passkeys (WebAuthn) and 10 recovery codes, plus
-  scoped API keys.
+  scoped API keys (`CREDENTIAL_ROUTE_KEYS` gates credentials, security posture, apps, permissions,
+  profiles, Dream, updates, exports, restore, logs and factory reset to browser sessions or
+  `admin`-scoped keys).
 - An **OpenAI-compatible API**: `/v1/models`, `/v1/chat/completions` and `/v1/embeddings`
   (also at `/if2/v1/*`).
 - An **MCP server** at `/mcp` so Claude Code, Codex and other agents can talk to the box
@@ -220,8 +227,8 @@ Every item below exists in the code on `main`. Paths point at where it lives.
 ### Privacy and operations (`deploy/`, `packages/server`, `packages/notify`, `packages/ambient`)
 
 - **Zero telemetry.** The only call opentruffle itself makes to the project is the daily release
-  check, which is off until you turn it on. Apps you install contact their own services, and
-  container apps check their registry for updates.
+  check, which is off until you turn it on. Apps you install contact only their own services, and
+  container images are pulled only when you explicitly install or update an app.
 - **Air-gap mode**: nftables drops every packet the `opentruffle` user sends to anything other
   than loopback and private ranges. Containers are included. A verify panel shows the drop
   counters and runs a test connection.

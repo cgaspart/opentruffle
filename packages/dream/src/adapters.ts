@@ -1,7 +1,8 @@
-import { existsSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Adapter, AdapterMetrics, Palette } from '@opentruffle/shared';
-import type { DreamContext } from './context.js';
+import { type DreamContext, WEIGHT_PROFILES } from './context.js';
 import { errorMessage } from './util.js';
 
 /**
@@ -56,6 +57,38 @@ export function scalesFor(loaded: readonly string[], enabled: string | null): { 
 }
 
 const LOADED_KEY = 'engine.loaded_adapters';
+
+/**
+ * Update `OT_LORA_SCALES` in `<dataDir>/engines/ot-llm-core.env` (if present) so a subsequent
+ * non-adapter restart (e.g. a long-context job or systemd restart) preserves an instant rollback
+ * instead of reloading the rolled-back adapter at scale 1.
+ */
+function persistCoreScales(ctx: DreamContext, scales: readonly { id: number; scale: number }[]): void {
+  const path = join(ctx.paths.dataDir, 'engines', 'ot-llm-core.env');
+  if (!existsSync(path)) return;
+  try {
+    const formatted = scales.map((s) => `${s.id}:${s.scale}`).join(' ');
+    const line = `OT_LORA_SCALES="${formatted}"`;
+    const prev = readFileSync(path, 'utf8');
+    const next = /^OT_LORA_SCALES=.*$/m.test(prev)
+      ? prev.replace(/^OT_LORA_SCALES=.*$/m, line)
+      : `${prev.replace(/\n?$/, '\n')}${line}\n`;
+    const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+    writeFileSync(tmp, next, { mode: 0o640 });
+    renameSync(tmp, path);
+  } catch (e) {
+    ctx.log.warn('dream: could not persist OT_LORA_SCALES to core env file', { err: errorMessage(e) });
+  }
+}
+
+function emitAdapterChanged(ctx: DreamContext, adapterId: string | null): void {
+  ctx.bus.emit('dream.finished', {
+    dream_id: adapterId === null ? 'adapter:reset' : `adapter:${adapterId}`,
+    status: 'promoted',
+    adapter_id: adapterId,
+    summary: adapterId === null ? 'Reset to the base model.' : `Activated adapter ${adapterId}.`,
+  });
+}
 
 export interface AdapterRegistry {
   active(): Adapter | null;
@@ -145,10 +178,16 @@ export function createAdapterRegistry(ctx: DreamContext): AdapterRegistry {
 
     async reject(candidateId) {
       store.updateAdapter(candidateId, { status: 'rejected' });
-      await reg.restartCore(reg.coreSet());
+      if (reg.loaded().includes(candidateId)) {
+        await reg.restartCore(reg.coreSet());
+      }
     },
 
     async activate(adapterId) {
+      const profile = ctx.profile();
+      if (!WEIGHT_PROFILES.has(profile)) {
+        throw new DreamConflictError(`Adapter changes require the standard or lean profile (current: ${profile})`);
+      }
       const { active, previous } = reg.coreSet();
       if (adapterId === null) {
         // Reset to the base model: every adapter at scale 0 now, then restart without --lora.
@@ -169,8 +208,14 @@ export function createAdapterRegistry(ctx: DreamContext): AdapterRegistry {
             if (active) store.updateAdapter(active.id, { status: 'active' });
             if (previous && active) store.updateAdapter(previous.id, { status: 'previous' });
           })();
+          if (loaded.length && active) {
+            await ctx.chat.setAdapterScales(scalesFor(loaded, active.id)).catch((err: unknown) => {
+              ctx.log.warn('dream: restoring adapter scales after failed reset failed', { err: errorMessage(err) });
+            });
+          }
           throw e;
         }
+        emitAdapterChanged(ctx, null);
         return;
       }
       const target = store.adapter(adapterId);
@@ -184,14 +229,16 @@ export function createAdapterRegistry(ctx: DreamContext): AdapterRegistry {
       }
       const loaded = reg.loaded();
       if (previous?.id === target.id && active && loaded.includes(target.id) && loaded.includes(active.id)) {
-        // Instant rollback: both adapters are loaded, swap their scales. The supervisor's launch env
-        // still enables the old active one (id 0): the orchestrator reconciles the scales whenever
-        // the core engine (re)starts outside Dream, and the next Dream restart writes the new order.
-        await ctx.chat.setAdapterScales(scalesFor(loaded, target.id));
+        // Instant rollback: both adapters are loaded, swap their scales and persist OT_LORA_SCALES
+        // so non-adapter restarts (long-context jobs, systemd) do not reload the rolled-back LoRA.
+        const nextScales = scalesFor(loaded, target.id);
+        await ctx.chat.setAdapterScales(nextScales);
+        persistCoreScales(ctx, nextScales);
         ctx.db.transaction(() => {
           store.updateAdapter(active.id, { status: 'previous' });
           store.updateAdapter(target.id, { status: 'active' });
         })();
+        emitAdapterChanged(ctx, target.id);
         return;
       }
       const prior = { active, previous, targetStatus: target.status };
@@ -210,6 +257,7 @@ export function createAdapterRegistry(ctx: DreamContext): AdapterRegistry {
         })();
         throw e;
       }
+      emitAdapterChanged(ctx, target.id);
     },
 
     async reconcile() {
@@ -237,7 +285,9 @@ export function createAdapterRegistry(ctx: DreamContext): AdapterRegistry {
       const wrong = reported.some((r) => (r.id === want ? r.scale !== 1 : r.scale !== 0));
       if (wrong) {
         ctx.log.info('dream: adapter scales differ from the registry; re-applying', { active: want });
-        await ctx.chat.setAdapterScales(scalesFor(loaded, want));
+        const nextScales = scalesFor(loaded, want);
+        await ctx.chat.setAdapterScales(nextScales);
+        persistCoreScales(ctx, nextScales);
       }
     },
   };

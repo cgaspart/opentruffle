@@ -146,6 +146,31 @@ describe('feed parsing', () => {
     );
     expect(decodeEntities('&amp;lt;')).toBe('&lt;');
   });
+
+  it('rejects XML DOCTYPE/ENTITY declarations, handles unclosed script/style linearly, and caps text depth (N-HI-13)', () => {
+    expect(() =>
+      parseFeed(
+        '<?xml version="1.0"?><!DOCTYPE rss [ <!ENTITY lol "lol"> ]><rss><channel><title>&lol;</title></channel></rss>',
+        'https://evil.example/rss',
+      ),
+    ).toThrow(NotAFeedError);
+    // Nested/malformed DOCTYPE trick that bypassed single-pass regex stripping.
+    expect(() =>
+      parseFeed(
+        '<!DOCTYPE foo [ <!ENTITY a "x"> ]><!DOCTYPE rss [ <!ENTITY b "&a;&a;"> ]><rss><channel><title>&b;</title></channel></rss>',
+      ),
+    ).toThrow(/DOCTYPE|ENTITY/);
+    // Linear-time handling of thousands of unclosed <script>/<style> tags.
+    const t0 = performance.now();
+    const evilHtml = `${'<script>'.repeat(5_000)}tail`;
+    expect(htmlToText(evilHtml)).toBe('');
+    expect(performance.now() - t0).toBeLessThan(200);
+    // Deeply nested XHTML inside Atom entry is bounded cleanly by text() depth cap (64).
+    const deep = `${'<div>'.repeat(80)}deep text${'</div>'.repeat(80)}`;
+    const atom = `<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><id>1</id><title>E</title><content type="xhtml">${deep}</content></entry></feed>`;
+    const parsedDeep = parseFeed(atom, 'https://a.example/atom');
+    expect(parsedDeep.entries[0]?.summary).toBeUndefined();
+  });
 });
 
 describe('subscriptions and URL checks', () => {
@@ -173,6 +198,43 @@ describe('subscriptions and URL checks', () => {
     expect(() => assertFeedUrl('file:///etc/passwd')).toThrow(/only http and https/);
     // A self-hosted reader on the LAN is fine.
     expect(assertFeedUrl('http://192.168.1.20/freshrss/feed').hostname).toBe('192.168.1.20');
+    // Trailing dots, *.internal, and CGNAT 100.64.0.0/10 are always refused (N-HI-12).
+    expect(() => assertFeedUrl('http://localhost./rss')).toThrow(/this box/);
+    expect(() => assertFeedUrl('http://metadata.google.internal/rss')).toThrow(/this box/);
+    expect(() => assertFeedUrl('http://host.containers.internal/rss')).toThrow(/this box/);
+    expect(() => assertFeedUrl('http://100.64.0.1/rss')).toThrow(/CGNAT/);
+  });
+
+  it('blocks public feeds from pivoting to private LAN via redirects or HTML autodiscovery (N-HI-12)', async () => {
+    const netMap = dns({
+      'lan.example': '192.168.1.20',
+      'tail.example': '100.100.1.5',
+    });
+    const f = fakeFetch(
+      on(
+        'GET',
+        'pub-redir.example/rss',
+        () => new Response(null, { status: 302, headers: { location: 'http://192.168.1.20/secret' } }),
+      ),
+      on('GET', 'pub-html.example/', () =>
+        text(
+          '<html><head><link rel="alternate" type="application/atom+xml" href="http://lan.example/private.xml"></head></html>',
+          'text/html',
+        ),
+      ),
+      on('GET', 'lan.example/page', () =>
+        text(
+          '<html><head><link rel="alternate" type="application/atom+xml" href="http://192.168.1.20/atom.xml"></head></html>',
+          'text/html',
+        ),
+      ),
+      on('GET', '192.168.1.20/atom.xml', () => text(fixture('feed-atom.xml'), ATOM)),
+    );
+    await expect(fetchFeed(f, 'https://pub-redir.example/rss', { lookup: netMap })).rejects.toThrow(/private network/);
+    await expect(fetchFeed(f, 'https://pub-html.example/', { lookup: netMap })).rejects.toThrow(/private network/);
+    await expect(fetchFeed(f, 'http://tail.example/rss', { lookup: netMap })).rejects.toThrow(/CGNAT/);
+    // A root-private LAN subscription can still autodiscover a feed on the LAN.
+    expect(await fetchFeed(f, 'http://lan.example/page', { lookup: netMap })).toMatchObject({ status: 'ok' });
   });
 
   it('checks every redirect hop and follows autodiscovery once', async () => {

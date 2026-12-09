@@ -351,7 +351,10 @@ describe('PodmanRunner MCP relay', () => {
       });
       const h = await runner.startForeground(spec(8080));
       expect(h.url).toBe('http://127.0.0.1:40123/mcp');
-      const run = p.calls.find((c) => c.includes('run'))!;
+      const runs = p.calls.filter((c) => c.includes('run'));
+      // First attempt starts unpublished so the rootless netns exists; on relay failure it restarts published.
+      expect(runs[0]).not.toContain('--publish');
+      const run = runs.at(-1)!;
       expect(run[run.indexOf('--publish') + 1]).toBe('127.0.0.1::8080');
       expect(runner.mcpAccessState()).toEqual({ mode: 'auto', relayError: expect.stringMatching(/did not start/) });
       await h.stop();

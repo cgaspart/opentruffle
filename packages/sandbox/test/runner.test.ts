@@ -22,15 +22,18 @@ describe('container argv', () => {
     expect(args.slice(0, 3)).toEqual(['run', '--rm', '-i']);
     expect(s).toContain('--name ot-sandbox-abc');
     expect(s).toContain('--memory 1g --memory-swap 1g');
+    expect(s).toContain('--cpus 1');
     expect(s).toContain('--read-only');
     expect(s).toContain('--pids-limit 256');
     expect(s).toContain('--cap-drop ALL');
     expect(s).toContain('--security-opt no-new-privileges');
-    expect(s).toContain('--tmpfs /scratch:rw,size=256m,mode=1777');
+    expect(s).toContain('--no-hosts');
+    expect(s).toContain('--tmpfs /scratch:rw,noexec,nosuid,nodev,size=256m,mode=1777');
+    expect(s).toContain('--tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777');
     expect(s).toContain('--workdir /scratch');
     expect(s).toContain('--pull=never');
     expect(s).toContain('--volume /var/lib/opentruffle/tools/x:/tool:ro,z');
-    expect(s).not.toContain('--network');
+    expect(s).toContain('--network=pasta:--no-map-gw');
     expect(args.slice(-3)).toEqual([DEFAULT_SANDBOX_IMAGE, '--tool', '/tool/tool.py']);
   });
 

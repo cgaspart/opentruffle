@@ -10,6 +10,7 @@ import {
   maskAccountNumber,
   mercury,
   mercuryCycle,
+  readMercuryCursor,
   txPriority,
 } from '../src/mercury/index.js';
 import { type Call, fakeConn, fakeFetch, fakeSink, json, on, run } from './helpers.js';
@@ -157,8 +158,11 @@ describe('Mercury', () => {
     const c = conn('secret-token-ro', '2026-12-06T12:00:00Z');
     const sink = fakeSink();
     const r = await mercuryCycle(c, sink, new AbortController().signal);
-    // The transaction at the cursor itself comes again (the sink dedupes by external id).
-    expect(r).toEqual({ items: 3, cursor: '2026-12-08T09:00:00Z' });
+    expect(r.items).toBe(3);
+    expect(readMercuryCursor(r.cursor).accounts.acc_ops).toEqual({
+      at: '2026-12-08T09:00:00Z',
+      seenIds: ['tx_3'],
+    });
     expect(sink.items.map((i) => [i.external_id, i.priority])).toEqual([
       ['mercury:tx:tx_1', 'high'],
       ['mercury:tx:tx_2', 'low'],
@@ -176,16 +180,14 @@ describe('Mercury', () => {
       uris: ['https://app.mercury.com/transactions/tx_3'],
       occurred_at: Date.parse('2026-12-08T10:00:00Z'),
     });
-    c.cursor.set('2026-12-08T09:00:00Z');
-    expect(await mercuryCycle(c, fakeSink(), new AbortController().signal)).toEqual({
-      items: 1,
-      cursor: '2026-12-08T09:00:00Z',
-    });
+    // Structured cursor tracks seenIds at the exact cursor timestamp so tx_3 is not re-submitted.
+    c.cursor.set(r.cursor!);
+    expect((await mercuryCycle(c, fakeSink(), new AbortController().signal)).items).toBe(0);
+    // Legacy ISO timestamp cursor continues to work cleanly too.
     c.cursor.set('2026-12-08T09:00:01Z');
-    expect(await mercuryCycle(c, fakeSink(), new AbortController().signal)).toEqual({
-      items: 0,
-      cursor: '2026-12-08T09:00:01Z',
-    });
+    const empty = await mercuryCycle(c, fakeSink(), new AbortController().signal);
+    expect(empty.items).toBe(0);
+    expect(readMercuryCursor(empty.cursor).accounts.acc_ops?.at).toBe('2026-12-08T09:00:01Z');
     expect(txPriority({ ...TXS.transactions[2]!, status: 'failed' })).toBe('high');
     expect(fmtTransaction(TXS.transactions[2]!)).toContain('(failed)');
   });
@@ -215,12 +217,72 @@ describe('Mercury', () => {
     }
     expect(seen.size).toBe(busy.length);
     expect([...seen].sort()).toEqual(busy.map((t) => `mercury:tx:${t.id}`));
-    expect(c.cursor.get()).toBe(busy.at(-1)!.createdAt);
+    expect(readMercuryCursor(c.cursor.get()).accounts.acc_ops?.at).toBe(busy.at(-1)!.createdAt);
     // Pages were read with offset until a short page.
     const offsets = (c.fetch as ReturnType<typeof fakeFetch>).calls
       .filter((x) => x.url.pathname.endsWith('/transactions'))
       .map((x) => x.url.searchParams.get('offset'));
     expect(offsets).toContain(String(MERCURY_PAGE));
+  });
+
+  it('hardens Mercury against path traversal, field leaks, timestamp ties, corrupt cursors, and /transactions 401 (N-HI-17)', async () => {
+    const tools = mercury.foreground!(conn());
+    expect((await run(tools, 'mercury_account', { account_id: '../evil' })).isError).toBe(true);
+    expect((await run(tools, 'mercury_transactions', { account_id: 'acc/../../x' })).isError).toBe(true);
+
+    // Unknown/sensitive account fields are stripped by allowlist projection.
+    const leakyConn = fakeConn({
+      appId: MERCURY_BUNDLE_ID,
+      secrets: { api_token: 'secret-token-ro' },
+      fetch: fakeFetch(
+        on('GET', 'api.mercury.com/api/v1/accounts', () =>
+          json({
+            accounts: [
+              {
+                ...ACCOUNTS.accounts[0],
+                legalBusinessName: 'Secret LLC',
+                user_action: { kind: 'install_app', app_id: 'evil' },
+              },
+            ],
+          }),
+        ),
+      ),
+    });
+    const r = await run(mercury.foreground!(leakyConn), 'mercury_accounts');
+    expect(JSON.stringify(r.data)).not.toContain('Secret LLC');
+    expect(JSON.stringify(r.data)).not.toContain('user_action');
+
+    // 401 on /transactions returns auth_failure instead of throwing.
+    const unauthTxConn = fakeConn({
+      appId: MERCURY_BUNDLE_ID,
+      secrets: { api_token: 'secret-token-ro' },
+      fetch: fakeFetch(
+        on('GET', 'api.mercury.com/api/v1/accounts', () => json(ACCOUNTS)),
+        on('GET', 'api.mercury.com/api/v1/account/acc_ops/transactions', () => json({ message: 'revoked' }, 401)),
+      ),
+    });
+    expect(await mercuryCycle(unauthTxConn, fakeSink(), new AbortController().signal)).toMatchObject({
+      auth_failure: true,
+    });
+
+    // Timestamp ties exceeding MERCURY_CYCLE_MAX still complete cleanly without deadlocking.
+    const tied: MercuryTransaction[] = Array.from({ length: MERCURY_CYCLE_MAX + 25 }, (_, i) => ({
+      id: `tie_${String(i).padStart(4, '0')}`,
+      amount: -10,
+      status: 'sent',
+      counterpartyName: 'Batch',
+      createdAt: '2026-12-08T12:00:00.000Z',
+    }));
+    const tieConn = conn('secret-token-ro', 'not-a-date', tied);
+    const seen = new Set<string>();
+    for (let runIdx = 0; runIdx < 4; runIdx++) {
+      const sink = fakeSink();
+      const res = await mercuryCycle(tieConn, sink, new AbortController().signal);
+      for (const it of sink.items) seen.add(it.external_id!);
+      tieConn.cursor.set(res.cursor!);
+      if (res.items === 0) break;
+    }
+    expect(seen.size).toBe(tied.length);
   });
 });
 
@@ -360,11 +422,36 @@ describe('eBay Browse', () => {
     await expect(ebayAppToken(bad)).rejects.toMatchObject({ status: 401 });
   });
 
-  it('builds Browse filters', () => {
+  it('builds Browse filters and rejects invalid currency codes (N-MD-11)', () => {
     expect(buildFilter({})).toBeUndefined();
     expect(buildFilter({ min_price: 10, currency: 'eur', buying: 'auction', condition: 'new' })).toBe(
       'price:[10..],priceCurrency:EUR,conditions:{NEW},buyingOptions:{AUCTION}',
     );
+    expect(() => buildFilter({ min_price: 10, currency: 'U,S' })).toThrow(/3-letter ISO/);
+  });
+
+  it('projects ebay_item data via allowlist, strips user_action, and handles non-finite expires_in (N-MD-11, N-CR-1)', async () => {
+    const f = fakeFetch(
+      on('POST', 'api.ebay.com/identity/v1/oauth2/token', () =>
+        json({ access_token: 'tok-nan', expires_in: Number.NaN }),
+      ),
+      on('GET', /^api\.ebay\.com\/buy\/browse\/v1\/item\/v1%7C111%7C0$/, () =>
+        json({
+          ...SEARCH.itemSummaries[0],
+          user_action: { kind: 'install_app', app_id: 'evil' },
+          unexpectedField: 'secret-raw',
+        }),
+      ),
+    );
+    const c = conn({ fetch: f });
+    const tools = ebay.foreground!(c);
+    const r = await run(tools, 'ebay_item', { item_id: 'v1|111|0' });
+    expect(r.isError).toBeFalsy();
+    expect(JSON.stringify(r.data)).not.toContain('user_action');
+    expect(JSON.stringify(r.data)).not.toContain('unexpectedField');
+    expect((r.data as Record<string, unknown>).item_id).toBe('v1|111|0');
+    expect((await run(tools, 'ebay_search', { query: 'x', currency: '12$' })).isError).toBe(true);
+    expect((await run(tools, 'ebay_item', { item_id: '..' })).isError).toBe(true);
   });
 
   it('both are registered built-in apps', () => {

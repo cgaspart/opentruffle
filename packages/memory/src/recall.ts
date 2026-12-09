@@ -34,8 +34,15 @@ function line(it: RetrievedItem): string {
     if (it.occurred_at) meta.push(isoDay(it.occurred_at));
     if (it.citation.thread_id !== undefined) meta.push(`thread ${it.citation.thread_id}`);
     if (it.citation.app_id) meta.push(`via ${it.citation.app_id}`);
+    if (it.trust === 'external') meta.push('unverified');
   }
-  const text = truncate(it.text.replace(/\s+/g, ' ').trim(), 700);
+  const text = truncate(
+    it.text
+      .replace(/<\/(context|recall|attachment|memory)>/gi, '</_$1>')
+      .replace(/\s+/g, ' ')
+      .trim(),
+    700,
+  );
   return `- ${anchorOf(it)}${meta.length ? ` (${meta.join(', ')})` : ''} ${text}`;
 }
 

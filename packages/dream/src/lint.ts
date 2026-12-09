@@ -89,47 +89,84 @@ export interface TermIndex {
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const wordRe = (term: string) => new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(term)}(?![\\p{L}\\p{N}])`, 'iu');
+const wordRe = (term: string) =>
+  new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(term.normalize('NFC'))}(?![\\p{L}\\p{N}])`, 'iu');
 const ftsPhrase = (term: string) => `"${words(term).join(' ').replace(/"/g, '""')}"`;
+function isAscii(s: string): boolean {
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0x7f) return false;
+  return true;
+}
+
+/** Bound non-FTS fallback iteration so a huge history cannot stall the event loop. */
+const MAX_FALLBACK_ROWS = 20_000;
+const MAX_FTS_CANDIDATES = 500;
 
 /**
- * TermIndex over the `nodes` table. FTS5 (`nodes_fts`, created by the agent's migrations) finds
- * candidate message nodes quickly; a bounded scan over every node kind (tool results, context
- * nodes, summaries) confirms whole-word matches, so a fact first seen in a tool result before the
- * moment is not mistaken for a future one.
+ * TermIndex over the `nodes` table. Uses the FTS5 index (`nodes_fts`, unicode61 case-folding)
+ * for both `seenBy` and `seenAfter` on user/assistant messages, and iterates non-message nodes
+ * (tool results, context items, summaries) with whole-word Unicode regex matching instead of a
+ * `LIMIT 200` substring pre-filter (which truncated short terms like `AI`, `10`, `Go` and broke
+ * non-ASCII case folding under SQLite's ASCII-only `lower()`).
  */
 export function createNodeTermIndex(db: SqlDb): TermIndex {
   const hasFts =
     db.prepare<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'nodes_fts'").get()?.n === 1;
+  const ftsBefore = hasFts
+    ? db.prepare<{ content: string }>(
+        `SELECT n.content FROM nodes_fts f JOIN nodes n ON n.id = f.rowid
+         WHERE nodes_fts MATCH ? AND n.created_at <= ?`,
+      )
+    : null;
   const ftsAfter = hasFts
     ? db.prepare<{ content: string }>(
         `SELECT n.content FROM nodes_fts f JOIN nodes n ON n.id = f.rowid
-         WHERE nodes_fts MATCH ? AND n.created_at > ? LIMIT 50`,
+         WHERE nodes_fts MATCH ? AND n.created_at > ?`,
       )
     : null;
-  const scanBefore = db.prepare<{ content: string }>(
-    'SELECT content FROM nodes WHERE created_at <= ? AND instr(lower(content), ?) > 0 LIMIT 200',
+  const nonMessageFilter = hasFts ? " AND NOT (kind = 'message' AND role IN ('user', 'assistant'))" : '';
+  const scanBeforeAscii = db.prepare<{ content: string }>(
+    `SELECT content FROM nodes WHERE created_at <= ?${nonMessageFilter} AND instr(lower(content), ?) > 0 ORDER BY created_at DESC`,
   );
-  const scanAfter = db.prepare<{ content: string }>(
-    'SELECT content FROM nodes WHERE created_at > ? AND instr(lower(content), ?) > 0 LIMIT 200',
+  const scanAfterAscii = db.prepare<{ content: string }>(
+    `SELECT content FROM nodes WHERE created_at > ?${nonMessageFilter} AND instr(lower(content), ?) > 0 ORDER BY created_at ASC`,
   );
-  const anyMatch = (rows: { content: string }[], term: string) => {
-    const re = wordRe(term);
-    return rows.some((r) => re.test(r.content));
+  const scanBeforeUnicode = db.prepare<{ content: string }>(
+    `SELECT content FROM nodes WHERE created_at <= ?${nonMessageFilter} ORDER BY created_at DESC`,
+  );
+  const scanAfterUnicode = db.prepare<{ content: string }>(
+    `SELECT content FROM nodes WHERE created_at > ?${nonMessageFilter} ORDER BY created_at ASC`,
+  );
+
+  const matchIter = (iter: IterableIterator<{ content: string }>, re: RegExp, limit: number): boolean => {
+    let checked = 0;
+    for (const r of iter) {
+      if (re.test(r.content.normalize('NFC'))) return true;
+      if (++checked >= limit) break;
+    }
+    return false;
   };
+
+  const checkFts = (stmt: typeof ftsBefore, term: string, at: number, re: RegExp): boolean => {
+    if (!stmt || words(term).length === 0) return false;
+    try {
+      return matchIter(stmt.iterate(ftsPhrase(term), at), re, MAX_FTS_CANDIDATES);
+    } catch {
+      return false;
+    }
+  };
+
   return {
     seenBy(term, at) {
-      return anyMatch(scanBefore.all(at, term.toLowerCase()), term);
+      const re = wordRe(term);
+      if (checkFts(ftsBefore, term, at, re)) return true;
+      const iter = isAscii(term) ? scanBeforeAscii.iterate(at, term.toLowerCase()) : scanBeforeUnicode.iterate(at);
+      return matchIter(iter, re, MAX_FALLBACK_ROWS);
     },
     seenAfter(term, at) {
-      if (ftsAfter && words(term).length > 0) {
-        try {
-          if (anyMatch(ftsAfter.all(ftsPhrase(term), at), term)) return true;
-        } catch {
-          // malformed FTS query: fall through to the scan
-        }
-      }
-      return anyMatch(scanAfter.all(at, term.toLowerCase()), term);
+      const re = wordRe(term);
+      if (checkFts(ftsAfter, term, at, re)) return true;
+      const iter = isAscii(term) ? scanAfterAscii.iterate(at, term.toLowerCase()) : scanAfterUnicode.iterate(at);
+      return matchIter(iter, re, MAX_FALLBACK_ROWS);
     },
   };
 }

@@ -8,7 +8,7 @@ import {
   parseMessageId,
   smtpOptions,
 } from '../../src/imap/index.js';
-import { AuthError } from '../../src/imap/kit.js';
+import { AuthError, htmlToText } from '../../src/imap/kit.js';
 import { call, fakeConn, memorySink } from '../mail-helpers.js';
 import { fakeImap } from './fake-session.js';
 
@@ -84,10 +84,31 @@ describe('IMAP account settings', () => {
     const plain = await loadMailConfig(
       fakeConn({
         appId: IMAP_APP_ID,
-        secrets: { email: 'me@lan.test', password: 'x', security: 'none', imap_host: '127.0.0.1' },
+        secrets: { email: 'me@lan.test', password: 'x', security: 'none', imap_host: '192.168.1.50' },
       }),
     );
-    expect(plain.imap).toEqual({ host: '127.0.0.1', port: 143, security: 'none' });
+    expect(plain.imap).toEqual({ host: '192.168.1.50', port: 143, security: 'none' });
+    // Loopback, link-local/metadata, and container-gateway hosts are refused (HI-5).
+    for (const badHost of ['127.0.0.1', '::1', 'localhost', '169.254.169.254', 'host.containers.internal']) {
+      await expect(
+        loadMailConfig(
+          fakeConn({
+            appId: IMAP_APP_ID,
+            secrets: { email: 'me@lan.test', password: 'x', imap_host: badHost },
+          }),
+        ),
+      ).rejects.toThrow(/not allowed/);
+    }
+    // Missing '@' in email does not crash with TypeError.
+    await expect(
+      loadMailConfig(fakeConn({ appId: IMAP_APP_ID, secrets: { email: 'not-an-email', password: 'x' } })),
+    ).rejects.toThrow(/not a valid email/);
+    // MD-6: linear-time htmlToText handles thousands of unclosed <style> / <a> tags without ReDoS.
+    const t0 = performance.now();
+    expect(htmlToText(`${'<style>'.repeat(4_000)}x`)).toBe('');
+    expect(htmlToText(`${'<a href="https://example.com">'.repeat(4_000)}hi`)).toBe('hi');
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(htmlToText('<p>See <a href="https://example.com/a">docs</a></p>')).toBe('See docs (https://example.com/a)');
     await expect(
       loadMailConfig(fakeConn({ appId: IMAP_APP_ID, secrets: { email: 'me@x.test' } })),
     ).rejects.toBeInstanceOf(AuthError);

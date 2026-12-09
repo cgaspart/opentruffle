@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { calendarOf } from '../../src/caldav/app.js';
 import { CALDAV_APP_ID, createCaldavApp, loadDavConfig, openDav } from '../../src/caldav/index.js';
 import { AuthError } from '../../src/imap/kit.js';
 import { call, fakeConn, memorySink, mockHttp } from '../mail-helpers.js';
@@ -372,5 +373,33 @@ describe('CalDAV configuration and transport', () => {
       openDav({ serverUrl: 'https://dav.example/', username: 'me', password: 'pw', calendars: [] }, http.fetch),
     ).rejects.toBeInstanceOf(AuthError);
     expect(auth).toBe(`Basic ${Buffer.from('me:pw').toString('base64')}`);
+  });
+
+  it('rejects loopback/metadata CalDAV URLs and canonicalizes calendarOf URLs (HI-5)', async () => {
+    for (const bad of [
+      'http://127.0.0.1:5232/',
+      'http://[::1]:5232/',
+      'http://localhost/',
+      'http://169.254.169.254/',
+    ]) {
+      await expect(
+        loadDavConfig(fakeConn({ appId: CALDAV_APP_ID, secrets: { server_url: bad, username: 'u', password: 'p' } })),
+      ).rejects.toThrow(/not allowed/);
+    }
+    // RFC 1918 LAN IP stays allowed.
+    const lan = await loadDavConfig(
+      fakeConn({
+        appId: CALDAV_APP_ID,
+        secrets: { server_url: 'http://192.168.1.30:5232/', username: 'u', password: 'p' },
+      }),
+    );
+    expect(lan.serverUrl).toBe('http://192.168.1.30:5232/');
+
+    // calendarOf requires identical origin and slash-terminated path prefix.
+    const cals = [{ url: 'https://dav.example/cal', name: 'Cal', raw: {} as never }];
+    expect(calendarOf(cals, 'https://dav.example/cal/ev1.ics')?.name).toBe('Cal');
+    expect(calendarOf(cals, 'https://dav.example/cal-other/ev1.ics')).toBeUndefined();
+    expect(calendarOf(cals, 'https://dav.example/cal/../other/ev1.ics')).toBeUndefined();
+    expect(calendarOf(cals, 'https://evil.example/cal/ev1.ics')).toBeUndefined();
   });
 });

@@ -12,6 +12,8 @@
 #   mdns.sh publish NAME
 
 : "${OT_MDNS_POLL_SECONDS:=30}"
+# Re-check certificate expiry periodically even when LAN IPs never change (static-IP boxes).
+: "${OT_MDNS_CERT_CHECK_SECONDS:=86400}"
 
 OT_MDNS_PIDS=()
 
@@ -50,7 +52,7 @@ ot_mdns_cert_refresh() {
 }
 
 ot_mdns_publish_loop() {
-  local name=$1 host current='' ips ip publish=1
+  local name=$1 host current='' ips ip publish=1 last_cert_check=0 now=0
   host=$(ot_short_hostname || true)
   if [[ -n "$host" && "$host.local" == "$name" ]]; then
     # Avahi publishes the host name itself; only the certificate follows the addresses.
@@ -61,8 +63,10 @@ ot_mdns_publish_loop() {
   trap 'ot_mdns_stop_all' EXIT
   while true; do
     ips=$(ot_lan_ips | tr '\n' ' ')
-    if [[ "$ips" != "$current" ]]; then
+    now=$(ot_now)
+    if [[ "$ips" != "$current" ]] || ((now - last_cert_check >= OT_MDNS_CERT_CHECK_SECONDS)); then
       ot_mdns_cert_refresh "$ips"
+      last_cert_check=$now
     fi
     if [[ $publish == 1 ]] && { [[ "$ips" != "$current" ]] || ! ot_mdns_all_alive; }; then
       ot_mdns_stop_all

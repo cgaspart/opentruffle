@@ -38,7 +38,7 @@ export const SetupResponse = z.object({
 export type SetupResponse = z.infer<typeof SetupResponse>;
 
 export const LoginRequest = z.object({
-  passphrase: z.string().min(1),
+  passphrase: z.string().min(1).max(1024),
   device_name: z.string().max(100).optional(),
   /**
    * Non-browser clients (`ot login`) set this to get the session token in the body instead of
@@ -59,7 +59,7 @@ export type LoginResponse = z.infer<typeof LoginResponse>;
 export const SESSION_COOKIE_NAME = 'ot_session';
 
 export const RecoveryRequest = z.object({
-  code: z.string().min(1),
+  code: z.string().min(1).max(128),
   new_passphrase: Passphrase,
   device_name: z.string().max(100).optional(),
 });
@@ -95,7 +95,7 @@ export const Passkey = z.object({
 export type Passkey = z.infer<typeof Passkey>;
 
 /** `POST /auth/passphrase`: change the passphrase (requires the current one). */
-export const PassphraseChange = z.object({ current: z.string().min(1), new: Passphrase });
+export const PassphraseChange = z.object({ current: z.string().min(1).max(1024), new: Passphrase });
 export type PassphraseChange = z.infer<typeof PassphraseChange>;
 
 /** `POST /auth/recovery-codes`: regenerate; invalidates all previous codes, shown once. */
@@ -415,7 +415,27 @@ export const AirgapVerify = z.object({
 });
 export type AirgapVerify = z.infer<typeof AirgapVerify>;
 
-export const RemoteRequest = z.object({ on: z.boolean(), login_server: z.string().url().optional() });
+export const RemoteRequest = z.object({
+  on: z.boolean(),
+  login_server: z
+    .string()
+    .min(1)
+    .max(2048)
+    .refine(
+      (s) => {
+        if (/\s/.test(s)) return false;
+        try {
+          const u = new URL(s);
+          return u.protocol === 'https:' || u.protocol === 'http:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'login_server must be an http:// or https:// URL' },
+    )
+    .nullable()
+    .optional(),
+});
 export type RemoteRequest = z.infer<typeof RemoteRequest>;
 
 export const RemoteStatus = z.object({

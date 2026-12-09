@@ -43,10 +43,11 @@ import {
   UserCircle,
   Wrench,
 } from '@phosphor-icons/react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
 import { api } from '../../lib/api';
-import { useEvent } from '../../lib/events';
+import { qk } from '../../lib/query';
+import { useAirgap } from '../settings/data';
 import { type ToolIconSpec, toolIconFor } from './tool-icons';
 
 /**
@@ -105,26 +106,28 @@ export function phosphorByName(name: string): Icon | null {
   return PHOSPHOR[name] ?? null;
 }
 
-/** `GET /api/tools/icons`, refreshed when apps change. */
+/** `GET /api/tools/icons`, refreshed globally by lib/events.ts when apps change. */
 export function useToolIcons(): Record<string, string> | undefined {
-  const qc = useQueryClient();
   const q = useQuery({
-    queryKey: ['tools', 'icons'],
+    queryKey: qk.toolIcons,
     queryFn: ({ signal }) => api.call('GET /tools/icons', { signal }).then((r) => r.icons),
     staleTime: 5 * 60_000,
     retry: false,
   });
-  useEvent('app.installed', () => void qc.invalidateQueries({ queryKey: ['tools', 'icons'] }));
-  useEvent('app.updated', () => void qc.invalidateQueries({ queryKey: ['tools', 'icons'] }));
   return q.data;
 }
 
 export function ToolIconGlyph({ spec, size = 14 }: { spec: ToolIconSpec | null; size?: number }) {
+  const airgap = useAirgap();
+  const src = spec?.kind === 'image' ? spec.src : null;
   const [broken, setBroken] = useState(false);
-  if (spec?.kind === 'image' && !broken) {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retry loading whenever the icon URL changes
+  useEffect(() => setBroken(false), [src]);
+  const showImage = src !== null && !broken && !(airgap && /^https:\/\//i.test(src));
+  if (showImage) {
     return (
       <img
-        src={spec.src}
+        src={src}
         alt=""
         width={size}
         height={size}

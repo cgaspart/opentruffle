@@ -1,12 +1,17 @@
 import type { AuthStatus, SessionInfo, Settings } from '@opentruffle/shared';
 import { type QueryClient, queryOptions, useQuery } from '@tanstack/react-query';
 import { useConvoUi } from '../views/convo/store';
+import { cancelActivationPolling } from '../views/dream/data';
+import { useDreamProgress } from '../views/dream/events';
+import { resetEngagedCards } from '../views/home/data';
+import { useImageConsent } from '../views/home/hooks';
+import { saveStep } from '../views/onboarding/flow';
 import { api } from './api';
 import { clearAllDrafts } from './drafts';
 import { forgetEventCursor } from './events';
 import { useMeetingStore } from './meeting';
 import { qk } from './query';
-import { useRunStore, useStreamStore } from './stores';
+import { useRunStore, useStreamStore, useUiStore } from './stores';
 import { safeZone } from './time';
 import { credentialToJSON, passkeysSupported, requestOptionsFromJSON } from './webauthn';
 
@@ -103,18 +108,36 @@ export async function loginWithPasskey(qc: QueryClient, deviceName: string): Pro
   await afterSignIn(qc, res.session);
 }
 
+/**
+ * Tear down every client-side cache, draft, store and local session marker (sign-out, revoking
+ * this device, or factory reset).
+ */
+export function clearLocalSession(qc: QueryClient, o: { setupComplete?: boolean } = {}): void {
+  forgetEventCursor();
+  clearAllDrafts();
+  saveStep(null);
+  cancelActivationPolling();
+  useMeetingStore.getState().discard();
+  useStreamStore.getState().clearAll();
+  useRunStore.getState().reset();
+  useConvoUi.getState().reset();
+  useDreamProgress.getState().reset();
+  useImageConsent.getState().reset();
+  useUiStore.getState().setViewingThread(null);
+  resetEngagedCards();
+  qc.clear();
+  qc.setQueryData<AuthStatus>(qk.authStatus, {
+    setup_complete: o.setupComplete ?? true,
+    authenticated: false,
+    device_id: null,
+  });
+}
+
 export async function logout(qc: QueryClient): Promise<void> {
   try {
     await api.call('POST /auth/logout');
   } finally {
-    forgetEventCursor();
-    clearAllDrafts();
-    useMeetingStore.getState().discard();
-    qc.clear();
-    useStreamStore.getState().clearAll();
-    useRunStore.getState().reset();
-    useConvoUi.getState().reset();
-    qc.setQueryData<AuthStatus>(qk.authStatus, { setup_complete: true, authenticated: false, device_id: null });
+    clearLocalSession(qc, { setupComplete: true });
   }
 }
 

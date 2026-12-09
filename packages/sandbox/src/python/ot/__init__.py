@@ -116,15 +116,16 @@ class _Channel:
     def __init__(self, rfile: BinaryIO, wfile: TextIO) -> None:
         self._r = rfile
         self._w = wfile
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._next = 1
 
     def send(self, message: dict[str, Any]) -> None:
         # Strict JSON: NaN/Infinity are refused here (core could not parse them), and non-ASCII
         # text (including lone surrogates) is escaped so the line always encodes.
         line = _encode(message, default=str)
-        self._w.write(line + "\n")
-        self._w.flush()
+        with self._lock:
+            self._w.write(line + "\n")
+            self._w.flush()
 
     def request(self, method: str, params: dict[str, Any]) -> Any:
         with self._lock:

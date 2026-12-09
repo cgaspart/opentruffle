@@ -15,7 +15,7 @@ import {
   type Tool,
 } from '@opentruffle/shared';
 import { z } from 'zod';
-import { classifyIp, guardedDispatcher, type Lookup } from '../web/fetch.js';
+import { classifyIp, guardedDispatcher, isCgnatIp, type Lookup } from '../web/fetch.js';
 import { ensureOk, HttpError, readLimited, request } from '../web/http.js';
 import { clip, defineTool, READ, ToolFailure } from '../web/kit.js';
 import { type FeedEntry, NotAFeedError, type ParsedFeed, parseFeed } from './parse.js';
@@ -141,9 +141,37 @@ const thisBox = (host: string, via?: string) =>
     `${host}${via ? ` resolves to this box (${via})` : ' is this box itself'}; feeds must come from another host`,
   );
 
+const cgnatHost = (host: string, via?: string) =>
+  new ToolFailure(
+    `${host}${via ? ` resolves to a CGNAT address (${via})` : ' is a CGNAT address'}; feeds cannot fetch CGNAT addresses`,
+  );
+
+const privatePivot = (host: string, via?: string) =>
+  new ToolFailure(
+    `${host}${via ? ` resolves to a private network address (${via})` : ' is on a private network'}; public feeds cannot redirect or link to private networks`,
+  );
+
+const normalizeHost = (u: URL): string =>
+  u.hostname
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '')
+    .toLowerCase();
+
+/** Wrap DNS lookup so CGNAT (100.64.0.0/10) is rejected both pre-connect and on socket connect. */
+const feedLookup = (base?: Lookup): Lookup => {
+  const inner = base ?? defaultLookup;
+  return async (host) => {
+    const addrs = await inner(host);
+    for (const a of addrs) {
+      if (isCgnatIp(a.address)) throw cgnatHost(host, a.address);
+    }
+    return addrs;
+  };
+};
+
 /**
  * Refuse URLs that are not http(s) or that literally name this box (localhost, loopback,
- * link-local). Host names are checked after resolution by `checkFeedUrl`.
+ * link-local, *.internal) or CGNAT space. Host names are checked after resolution by `checkFeedUrl`.
  */
 export function assertFeedUrl(raw: string): URL {
   let u: URL;
@@ -153,21 +181,35 @@ export function assertFeedUrl(raw: string): URL {
     throw new ToolFailure(`"${raw}" is not a valid URL`);
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new ToolFailure(`${raw}: only http and https feeds`);
-  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (host === 'localhost' || host.endsWith('.localhost') || (isIP(host) && classifyIp(host) === 'local')) {
-    throw thisBox(host);
+  const host = normalizeHost(u);
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'internal' ||
+    host.endsWith('.internal') ||
+    (isIP(host) && classifyIp(host) === 'local')
+  ) {
+    throw thisBox(host || raw);
   }
+  if (isIP(host) && isCgnatIp(host)) throw cgnatHost(host);
   return u;
 }
 
-/**
- * `assertFeedUrl` plus DNS: a host name that resolves to a local address (loopback, link-local,
- * unspecified) is refused. LAN addresses are allowed (a self-hosted reader).
- */
-export async function checkFeedUrl(raw: string, o: FeedNetOptions = {}): Promise<URL> {
+async function resolveFeedUrl(
+  raw: string,
+  o: FeedNetOptions & { allowPrivate?: boolean } = {},
+): Promise<{ url: URL; isPrivate: boolean }> {
   const u = assertFeedUrl(raw);
-  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (isIP(host)) return u;
+  const host = normalizeHost(u);
+  const allowPrivate = o.allowPrivate ?? true;
+  if (isIP(host)) {
+    const cls = classifyIp(host);
+    if (cls === 'local') throw thisBox(host);
+    if (isCgnatIp(host)) throw cgnatHost(host);
+    if (cls === 'private' && !allowPrivate) throw privatePivot(host);
+    return { url: u, isPrivate: cls === 'private' };
+  }
   let addrs: { address: string }[];
   try {
     addrs = await (o.lookup ?? defaultLookup)(host);
@@ -175,8 +217,25 @@ export async function checkFeedUrl(raw: string, o: FeedNetOptions = {}): Promise
     throw new HttpError(0, `cannot resolve ${host}: ${(err as { code?: string }).code ?? errText(err)}`);
   }
   if (!addrs.length) throw new HttpError(0, `cannot resolve ${host}`);
-  for (const a of addrs) if (classifyIp(a.address) === 'local') throw thisBox(host, a.address);
-  return u;
+  let hasPrivate = false;
+  for (const a of addrs) {
+    const cls = classifyIp(a.address);
+    if (cls === 'local') throw thisBox(host, a.address);
+    if (isCgnatIp(a.address)) throw cgnatHost(host, a.address);
+    if (cls === 'private') {
+      if (!allowPrivate) throw privatePivot(host, a.address);
+      hasPrivate = true;
+    }
+  }
+  return { url: u, isPrivate: hasPrivate };
+}
+
+/**
+ * `assertFeedUrl` plus DNS: a host name that resolves to a local address (loopback, link-local,
+ * unspecified) or CGNAT is refused. LAN addresses are allowed only when `allowPrivate` is true.
+ */
+export async function checkFeedUrl(raw: string, o: FeedNetOptions & { allowPrivate?: boolean } = {}): Promise<URL> {
+  return (await resolveFeedUrl(raw, o)).url;
 }
 
 export interface FeedValidators {
@@ -202,18 +261,29 @@ export interface FetchFeedOptions extends FeedNetOptions {
   validators?: FeedValidators;
   /** Follow an HTML page to the feed it advertises (default true). */
   discover?: boolean;
+  /** Allow private RFC 1918/ULA networks (default: only when the root configured URL is private). */
+  allowPrivate?: boolean;
 }
 
 /**
  * GET a feed (following up to five checked redirects). With `validators`, a 304 resolves
  * `not_modified`. An HTML page that advertises a feed is followed to it once (autodiscovery);
  * the page itself is never sent validators then, and the result names the discovered feed.
+ *
+ * Private LAN addresses are permitted only when the root configured URL itself resolves to a
+ * private LAN address; public feeds can never redirect or autodiscover into private networks.
  */
 export async function fetchFeed(fetchFn: typeof fetch, url: string, o: FetchFeedOptions = {}): Promise<FeedFetch> {
   const net: FeedNetOptions = o.lookup ? { lookup: o.lookup } : {};
+  const initial = await resolveFeedUrl(url, {
+    ...net,
+    ...(o.allowPrivate !== undefined ? { allowPrivate: o.allowPrivate } : {}),
+  });
+  // Only allow private LAN hops when the configured root URL itself is on the private LAN.
+  const allowPrivateHops = o.allowPrivate === false ? false : initial.isPrivate;
   // Connect-time check: the address the socket uses is checked again (rebinding).
-  const dispatcher = guardedDispatcher({ ...net, allowPrivateNetworks: true });
-  let current = (await checkFeedUrl(url, net)).toString();
+  const dispatcher = guardedDispatcher({ lookup: feedLookup(o.lookup), allowPrivateNetworks: allowPrivateHops });
+  let current = initial.url.toString();
   let res: Response | undefined;
   for (let hop = 0; ; hop++) {
     res = await request(fetchFn, current, {
@@ -233,7 +303,9 @@ export async function fetchFeed(fetchFn: typeof fetch, url: string, o: FetchFeed
     await res.body?.cancel().catch(() => undefined);
     if (!loc) throw new HttpError(res.status, `${new URL(current).host} redirected without a location`);
     if (hop >= MAX_REDIRECTS) throw new ToolFailure(`too many redirects fetching ${url}`);
-    current = (await checkFeedUrl(new URL(loc, current).toString(), net)).toString();
+    current = (
+      await checkFeedUrl(new URL(loc, current).toString(), { ...net, allowPrivate: allowPrivateHops })
+    ).toString();
   }
   if (res.status === 304) {
     await res.body?.cancel().catch(() => undefined);
@@ -256,6 +328,7 @@ export async function fetchFeed(fetchFn: typeof fetch, url: string, o: FetchFeed
         ...net,
         ...(o.signal ? { signal: o.signal } : {}),
         discover: false,
+        allowPrivate: allowPrivateHops,
       });
       return next.status === 'ok' ? { ...next, discovered: feedUrl } : next;
     }
@@ -493,10 +566,12 @@ async function pollSubscription(
   const base = { ...(o.lookup ? { lookup: o.lookup } : {}), signal: o.signal };
   const validators = validatorsOf(before);
   if (before?.resolved) {
+    const root = await resolveFeedUrl(url, base);
     try {
       const fetched = await fetchFeed(fetchFn, before.resolved, {
         ...base,
         discover: false,
+        allowPrivate: root.isPrivate,
         ...(validators ? { validators } : {}),
       });
       return { fetched, resolved: before.resolved };

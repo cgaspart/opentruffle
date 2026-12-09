@@ -4,12 +4,20 @@ import * as appsPkg from '@opentruffle/apps';
 import * as browserPkg from '@opentruffle/browser';
 import * as notifyPkg from '@opentruffle/notify';
 import * as sandboxPkg from '@opentruffle/sandbox';
-import { API_PREFIX } from '@opentruffle/shared';
+import { API_PREFIX, APP_BUNDLE_UPLOAD_LIMIT } from '@opentruffle/shared';
 import * as speechPkg from '@opentruffle/speech';
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { type AuthEnv, authMiddleware } from './auth/index.js';
 import type { Core } from './core.js';
-import { apiError, HttpError } from './http-util.js';
+import {
+  apiError,
+  DEFAULT_JSON_MAX_BYTES,
+  errorResponse,
+  HttpError,
+  isSecureRequest,
+  OPENAI_CHAT_MAX_BYTES,
+  readBodyBytes,
+} from './http-util.js';
 import { mcpRoutes } from './mcp.js';
 import { openaiRoutesApp } from './openai.js';
 import { clientAddress, DEFAULT_RATE_RULES, RateLimiter, type RateRule } from './ratelimit.js';
@@ -35,6 +43,71 @@ export interface ServerApp {
   close(): Promise<void>;
 }
 
+/** Route-aware maximum request body size in bytes (HI-26). */
+function maxBodyBytesFor(method: string, path: string): number {
+  if (method === 'POST' && path === `${API_PREFIX}/attachments`) return 260 * 1024 * 1024;
+  if (method === 'POST' && path === `${API_PREFIX}/speech/transcribe`) return 100 * 1024 * 1024;
+  if (method === 'POST' && /^\/api\/apps\/install\/[^/]+\/step\/?$/.test(path)) return 72 * 1024 * 1024;
+  if (method === 'POST' && path === `${API_PREFIX}/apps/bundles`) return APP_BUNDLE_UPLOAD_LIMIT;
+  if (method === 'POST' && (path === '/v1/chat/completions' || path === '/if2/v1/chat/completions')) {
+    return OPENAI_CHAT_MAX_BYTES;
+  }
+  if (method === 'POST' && /^\/api\/meetings\/[^/]+\/audio\/?$/.test(path)) return 16 * 1024 * 1024;
+  if (method === 'POST' && /^\/api\/threads\/[^/]+\/messages\/?$/.test(path)) return 4 * 1024 * 1024;
+  if (method === 'POST' && path === `${API_PREFIX}/apps/context`) return 2 * 1024 * 1024;
+  return DEFAULT_JSON_MAX_BYTES;
+}
+
+/** Reject oversized request bodies across every API/v1/MCP route before handlers buffer them. */
+function bodyLimitMiddleware(): MiddlewareHandler {
+  return async (c, next) => {
+    const m = c.req.method;
+    if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return next();
+    const limit = maxBodyBytesFor(m, c.req.path);
+    const clHeader = c.req.header('content-length');
+    const hasTe = c.req.header('transfer-encoding') !== undefined;
+    if (clHeader !== undefined && !hasTe) {
+      const cl = Number(clHeader);
+      if (!Number.isFinite(cl) || cl < 0) {
+        return errorResponse(400, 'invalid_content_length', 'invalid Content-Length');
+      }
+      if (cl > limit) {
+        return errorResponse(413, 'payload_too_large', `request body exceeds ${limit} bytes`);
+      }
+    }
+    // For chunked/unknown-length requests (or small JSON routes up to 4 MiB), stream-bound the body
+    // upfront so downstream package handlers using `c.req.json()` cannot be OOM'd.
+    if (c.req.raw.body && (hasTe || clHeader === undefined || limit <= 4 * 1024 * 1024)) {
+      const bytes = await readBodyBytes(c.req.raw, limit);
+      const headers = new Headers(c.req.raw.headers);
+      headers.delete('transfer-encoding');
+      headers.set('content-length', String(bytes.byteLength));
+      c.req.raw = new Request(c.req.raw.url, {
+        method: m,
+        headers,
+        body: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
+        signal: c.req.raw.signal,
+      });
+    }
+    return next();
+  };
+}
+
+/** Security headers on API / v1 / MCP responses (preserving explicit cache-control like immutable blobs). */
+function apiSecurityHeaders(): MiddlewareHandler {
+  return async (c, next) => {
+    await next();
+    const p = c.req.path;
+    const isApi = p.startsWith(`${API_PREFIX}/`) || p.startsWith('/v1/') || p.startsWith('/if2/') || p === '/mcp';
+    if (!isApi) return;
+    if (!c.res.headers.has('x-content-type-options')) c.res.headers.set('x-content-type-options', 'nosniff');
+    if (!c.res.headers.has('cache-control')) c.res.headers.set('cache-control', 'no-store');
+    if (isSecureRequest(c) && !c.res.headers.has('strict-transport-security')) {
+      c.res.headers.set('strict-transport-security', 'max-age=31536000');
+    }
+  };
+}
+
 /**
  * The HTTP surface (§3.4): auth and rate limiting in front, then every package's routes under
  * `/api`, SSE, `/v1` (+ `/if2/v1`), `/mcp`, and the PWA.
@@ -57,7 +130,9 @@ export function createApp(core: Core, o: AppOptions = {}): ServerApp {
   });
   app.notFound((c) => c.json(apiError('not_found', `no route for ${c.req.method} ${c.req.path}`), 404));
 
+  app.use('*', apiSecurityHeaders());
   app.use('*', limiter.middleware(clientAddress));
+  app.use('*', bodyLimitMiddleware());
   app.use(
     '*',
     authMiddleware({
@@ -143,6 +218,8 @@ export function createApp(core: Core, o: AppOptions = {}): ServerApp {
     cards: () => core.proactive.cards,
     version: core.version,
     log,
+    trustedOrigins: trusted,
+    allowedHosts: () => [core.config.server.host, ...(core.config.lan.enabled ? [core.config.lan.hostname] : [])],
   });
   app.route('/', mcp.app);
 

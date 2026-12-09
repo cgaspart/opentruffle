@@ -9,7 +9,7 @@ Key facts for agents:
 - Exit codes: 0 ok · 1 failure · 2 usage · 3 not connected (no or rejected key, untrusted TLS) · 75 temporary (unreachable, engines loading, 429/503, or a run waiting for an approval) · 124 timeout · 130 interrupted.
 - `ot convo --json "<message>"` runs a full agent turn and returns `{ok, status, exit_code, run_id, text, tool_calls, citations, approvals, error}`. Exit 75 with `status: "interaction_required"` means a tool call waits for the user's approval. Never approve without the user.
 - Never approve tool calls, hard-reset threads, factory reset, restore backups or disable air-gap unless the user asked for exactly that.
-- API key scopes: `infer` (/v1), `mcp` (/mcp), `shortcuts`, `api` (/api), `admin` (system routes).
+- API key scopes: `infer` (/v1), `mcp` (/mcp), `shortcuts`, `api` (/api conversations, memory, approvals, read-only status/settings), `admin` (privileged/mutating system, settings, secrets, devices, keys, apps, connections, browser profiles, sandbox tools, Dream, and long-job routes).
 
 ## Agent skills
 

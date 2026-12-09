@@ -181,66 +181,81 @@ export function createRebuilder(d: RebuilderDeps): Rebuilder {
       const pathById = new Map<string, string>();
       const labels = new Map<string, string>();
       const nodeById = new Map<string, ClusterNode>();
+      // Label breadth-first by depth and disambiguate siblings at each depth before labelling
+      // their children, so child clusters always see the disambiguated parentLabel (N-MD-19).
+      const byDepth = new Map<number, typeof stable>();
       for (const s of stable) {
-        const parentPath = s.parentId ? pathById.get(s.parentId) : undefined;
-        const path = parentPath ? `${parentPath}/${s.id}` : s.id;
-        paths.set(s.node, path);
-        pathById.set(s.id, path);
-        let label = s.label;
-        let source = s.labelSource;
-        if (label === null || source === 'fallback') {
-          const reuse =
-            view === 'now'
-              ? allLabelled
-                  .map((a) => ({ a, cos: dot(a.centroid, s.node.centroid) }))
-                  .filter((x) => x.cos > KEEP_ID_COSINE && x.a.source === 'llm')
-                  .sort((x, y) => y.cos - x.cos)[0]?.a
-              : undefined;
-          if (reuse) {
-            label = reuse.label;
-            source = reuse.source;
-          } else {
-            const res = await labeller.label(
-              {
-                titles: representativeTitles(s.node, items, data, tuning.labelTitles),
-                parentLabel: s.parentId ? (labels.get(s.parentId) ?? null) : null,
-              },
-              o.signal,
-            );
-            label = res.label;
-            source = res.source;
-            labelled++;
+        const list = byDepth.get(s.node.depth);
+        if (list) list.push(s);
+        else byDepth.set(s.node.depth, [s]);
+      }
+      const depths = [...byDepth.keys()].sort((a, b) => a - b);
+      for (const depth of depths) {
+        const depthClusters: BuiltCluster[] = [];
+        for (const s of byDepth.get(depth)!) {
+          const parentPath = s.parentId ? pathById.get(s.parentId) : undefined;
+          const path = parentPath ? `${parentPath}/${s.id}` : s.id;
+          paths.set(s.node, path);
+          pathById.set(s.id, path);
+          let label = s.label;
+          let source = s.labelSource;
+          if (label === null || source === 'fallback') {
+            const reuse =
+              view === 'now'
+                ? allLabelled
+                    .map((a) => ({ a, cos: dot(a.centroid, s.node.centroid) }))
+                    .filter((x) => Number.isFinite(x.cos) && x.cos > KEEP_ID_COSINE && x.a.source === 'llm')
+                    .sort((x, y) => y.cos - x.cos)[0]?.a
+                : undefined;
+            if (reuse) {
+              label = reuse.label;
+              source = reuse.source;
+            } else {
+              const res = await labeller.label(
+                {
+                  titles: representativeTitles(s.node, items, data, tuning.labelTitles),
+                  parentLabel: s.parentId ? (labels.get(s.parentId) ?? null) : null,
+                },
+                o.signal,
+              );
+              label = res.label;
+              source = res.source;
+              labelled++;
+            }
+            check();
           }
-          check();
+          labels.set(s.id, label);
+          const geo = geometry(s.node, coords, extent);
+          const cluster: BuiltCluster = {
+            id: s.id,
+            parent_id: s.parentId,
+            depth: s.node.depth,
+            label,
+            label_source: source ?? 'llm',
+            size: s.node.members.length,
+            x: geo.x,
+            y: geo.y,
+            radius: geo.radius,
+            centroid: s.node.centroid,
+            path,
+            created_epoch: (s.matched ? createdEpoch.get(s.matched.id) : null) ?? epoch,
+          };
+          built[view].push(cluster);
+          depthClusters.push(cluster);
+          nodeById.set(s.id, s.node);
+          if (view === 'all') {
+            allLabelled.push({ id: s.id, centroid: s.node.centroid, label, source: cluster.label_source });
+          }
         }
-        labels.set(s.id, label);
-        const geo = geometry(s.node, coords, extent);
-        const cluster: BuiltCluster = {
-          id: s.id,
-          parent_id: s.parentId,
-          depth: s.node.depth,
-          label,
-          label_source: source ?? 'llm',
-          size: s.node.members.length,
-          x: geo.x,
-          y: geo.y,
-          radius: geo.radius,
-          centroid: s.node.centroid,
-          path,
-          created_epoch: (s.matched ? createdEpoch.get(s.matched.id) : null) ?? epoch,
-        };
-        built[view].push(cluster);
-        nodeById.set(s.id, s.node);
-        if (view === 'all') {
-          allLabelled.push({ id: s.id, centroid: s.node.centroid, label, source: cluster.label_source });
+        const renamed = uniqueSiblingLabels(depthClusters, (id) => {
+          const node = nodeById.get(id);
+          return node ? representativeTitles(node, items, data, tuning.labelTitles) : [];
+        });
+        for (const [id, next] of renamed) labels.set(id, next);
+        if (view === 'all' && renamed.size > 0) {
+          for (const a of allLabelled) a.label = renamed.get(a.id) ?? a.label;
         }
       }
-      // Siblings never share a label (labelled one by one, or reused from `all` for Now, they can).
-      const renamed = uniqueSiblingLabels(built[view], (id) => {
-        const node = nodeById.get(id);
-        return node ? representativeTitles(node, items, data, tuning.labelTitles) : [];
-      });
-      for (const a of allLabelled) a.label = (view === 'all' ? renamed.get(a.id) : undefined) ?? a.label;
       for (const [row, nodes] of leafPaths(tree)) leafPath[view].set(row, paths.get(nodes[nodes.length - 1]!)!);
     }
 
@@ -319,7 +334,7 @@ export function uniqueSiblingLabels(clusters: BuiltCluster[], titlesOf: (id: str
     const seen = new Set<string>();
     let dup = false;
     for (const c of siblings) {
-      const k = c.label.trim().toLowerCase();
+      const k = c.label.trim().replace(/\s+/g, ' ').toLowerCase();
       if (seen.has(k)) dup = true;
       seen.add(k);
     }
@@ -460,23 +475,31 @@ function denseCore(xs: readonly number[], ys: readonly number[], extent?: number
   if (!(own > 0)) return all;
   const ext = extent !== undefined && extent > 0 ? extent : own;
 
-  // Typical spacing: the median nearest-neighbour distance within the sample.
-  const nn = new Array<number>(m).fill(Number.POSITIVE_INFINITY);
+  // Typical spacing: the median nearest-neighbour distance within the sample (squared distances).
+  const nnSq = new Float64Array(m).fill(Number.POSITIVE_INFINITY);
   for (let a = 0; a < m; a++) {
+    const xa = xs[sample[a]!]!;
+    const ya = ys[sample[a]!]!;
     for (let b = a + 1; b < m; b++) {
-      const d = Math.hypot(xs[sample[a]!]! - xs[sample[b]!]!, ys[sample[a]!]! - ys[sample[b]!]!);
-      if (d < nn[a]!) nn[a] = d;
-      if (d < nn[b]!) nn[b] = d;
+      const dx = xa - xs[sample[b]!]!;
+      const dy = ya - ys[sample[b]!]!;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < nnSq[a]!) nnSq[a] = d2;
+      if (d2 < nnSq[b]!) nnSq[b] = d2;
     }
   }
-  const sortedNn = nn.filter(Number.isFinite).sort((a, b) => a - b);
-  const medianNn = sortedNn[Math.floor((sortedNn.length - 1) / 2)] ?? 0;
+  const sortedNnSq = Array.from(nnSq)
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+  const medianNn = Math.sqrt(sortedNnSq[Math.floor((sortedNnSq.length - 1) / 2)] ?? 0);
   // Without the layout's extent there is no scale for "a real gap", so only the spacing decides.
   const loose = Math.max(LINK_MIN_SHARE * ext, LINK_NN * medianNn);
   const link = extent !== undefined && extent > 0 ? Math.min(LINK_MAX_SHARE * ext, loose) : loose;
+  const linkSq = link * link;
 
   // Single linkage over the sample (union-find).
-  const parent = Array.from({ length: m }, (_, i) => i);
+  const parent = new Int32Array(m);
+  for (let i = 0; i < m; i++) parent[i] = i;
   const find = (i: number): number => {
     while (parent[i] !== i) {
       parent[i] = parent[parent[i]!]!;
@@ -485,8 +508,12 @@ function denseCore(xs: readonly number[], ys: readonly number[], extent?: number
     return i;
   };
   for (let a = 0; a < m; a++) {
+    const xa = xs[sample[a]!]!;
+    const ya = ys[sample[a]!]!;
     for (let b = a + 1; b < m; b++) {
-      if (Math.hypot(xs[sample[a]!]! - xs[sample[b]!]!, ys[sample[a]!]! - ys[sample[b]!]!) > link) continue;
+      const dx = xa - xs[sample[b]!]!;
+      const dy = ya - ys[sample[b]!]!;
+      if (dx * dx + dy * dy > linkSq) continue;
       const ra = find(a);
       const rb = find(b);
       if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
@@ -504,17 +531,45 @@ function denseCore(xs: readonly number[], ys: readonly number[], extent?: number
       bestCount = c;
     }
   }
+  // If the points are spread thinly with no dominant dense core, fall back to all points rather
+  // than collapsing the cluster to a tiny 1-point island (N-MD-14).
+  if (bestCount < Math.max(2, Math.ceil(0.2 * m))) return all;
   const inCore = sample.filter((_, a) => find(a) === best);
   if (m === n) return inCore;
-  // Unsampled members join the core when they lie within the link gap of a core sample.
+  // Unsampled members join the core when within `link` of a core sample (uniform 2D grid, O(n)).
+  if (!(link > 0)) return inCore;
+  const invCell = 1 / link;
+  const grid = new Map<string, number[]>();
+  for (const j of inCore) {
+    const cx = Math.floor(xs[j]! * invCell);
+    const cy = Math.floor(ys[j]! * invCell);
+    const key = `${cx},${cy}`;
+    const bucket = grid.get(key);
+    if (bucket) bucket.push(j);
+    else grid.set(key, [j]);
+  }
   const core: number[] = [];
   for (let i = 0; i < n; i++) {
-    for (const j of inCore) {
-      if (Math.hypot(xs[i]! - xs[j]!, ys[i]! - ys[j]!) <= link) {
-        core.push(i);
-        break;
+    const xi = xs[i]!;
+    const yi = ys[i]!;
+    const cx = Math.floor(xi * invCell);
+    const cy = Math.floor(yi * invCell);
+    let hit = false;
+    for (let dxCell = -1; dxCell <= 1 && !hit; dxCell++) {
+      for (let dyCell = -1; dyCell <= 1 && !hit; dyCell++) {
+        const bucket = grid.get(`${cx + dxCell},${cy + dyCell}`);
+        if (!bucket) continue;
+        for (const j of bucket) {
+          const dx = xi - xs[j]!;
+          const dy = yi - ys[j]!;
+          if (dx * dx + dy * dy <= linkSq) {
+            hit = true;
+            break;
+          }
+        }
       }
     }
+    if (hit) core.push(i);
   }
   return core.length > 0 ? core : inCore;
 }

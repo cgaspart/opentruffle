@@ -22,18 +22,26 @@ After=network-online.target
 ContainerName=ot-searxng
 Image=localhost/opentruffle/searxng:current
 Pull=never
+ReadOnly=true
 PublishPort=127.0.0.1:7304:8080
-Volume=%h/.config/opentruffle/searxng/settings.yml:/etc/searxng/settings.yml:ro
+Volume=%h/.config/opentruffle/searxng/settings.yml:/etc/searxng/settings.yml:ro,Z
+Tmpfs=/tmp:rw,noexec,nosuid,size=64m
 Environment=SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml
 Environment=SEARXNG_BASE_URL=http://127.0.0.1:7304/
 Environment=SEARXNG_LIMITER=false
 Environment=SEARXNG_PUBLIC_INSTANCE=false
+DropCapability=ALL
 NoNewPrivileges=true
 PodmanArgs=--memory=512m --pids-limit=256
 Label=io.opentruffle.unit=ot-searxng
+HealthCmd=wget -q -T 3 -O /dev/null http://127.0.0.1:8080/healthz || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
 
 [Service]
-ExecStartPre=/bin/sh -c 'd=%h/.config/opentruffle/searxng; [ -s "$$d/settings.yml" ] && exit 0; mkdir -p "$$d" && s=$$(od -An -N32 -tx1 /dev/urandom | tr -dc 0-9a-f) && { echo "use_default_settings: true"; echo "server:"; echo "  secret_key: ot-$$s"; echo "  limiter: false"; echo "  image_proxy: false"; echo "  public_instance: false"; echo "search:"; echo "  safe_search: 1"; echo "  formats: [html, json]"; } >"$$d/settings.yml.tmp" && chmod 0644 "$$d/settings.yml.tmp" && mv "$$d/settings.yml.tmp" "$$d/settings.yml"'
+ExecStartPre=/bin/sh -c 'd=%h/.config/opentruffle/searxng; [ -s "$$d/settings.yml" ] && exit 0; mkdir -p "$$d" && chmod 0750 "$$d" && s=$$(od -An -N32 -tx1 /dev/urandom | tr -dc 0-9a-f) && { echo "use_default_settings: true"; echo "server:"; echo "  secret_key: ot-$$s"; echo "  limiter: false"; echo "  image_proxy: false"; echo "  public_instance: false"; echo "search:"; echo "  safe_search: 1"; echo "  formats: [html, json]"; } >"$$d/settings.yml.tmp" && chmod 0640 "$$d/settings.yml.tmp" && mv "$$d/settings.yml.tmp" "$$d/settings.yml"'
 Restart=always
 RestartSec=5
 TimeoutStartSec=5min

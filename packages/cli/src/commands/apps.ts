@@ -56,12 +56,26 @@ async function confirmed(ctx: Ctx, a: Args, question: string): Promise<boolean> 
   return /^y(es)?$/i.test(answer.trim());
 }
 
+function cancelled(ctx: Ctx): number {
+  if (ctx.json) {
+    ctx.printJson({
+      ok: false,
+      exit_code: EXIT.error,
+      cancelled: true,
+      error: { code: 'cancelled', message: 'cancelled' },
+    });
+  } else {
+    ctx.err('cancelled');
+  }
+  return EXIT.error;
+}
+
 /** "Delete data from this connection" (O10): separate from removing it. */
 async function forget(ctx: Ctx, a: Args, kind: 'connection' | 'app'): Promise<number> {
   const id = requirePositional(a, 0, kind === 'app' ? 'app id' : 'connection id');
   const what = kind === 'app' ? `everything ${id} brought in` : `everything connection ${id} brought in`;
   const question = `Delete ${what}, with its Bulletin posts and Home cards? It stays connected (if it still is); facts already learned from it stay in memory. [y/N] `;
-  if (!(await confirmed(ctx, a, question))) return EXIT.error;
+  if (!(await confirmed(ctx, a, question))) return cancelled(ctx);
   const r =
     kind === 'app'
       ? await ctx.client().call('DELETE /apps/:id/data', { params: { id } })
@@ -183,28 +197,26 @@ async function runUpdate(ctx: Ctx, a: Args, p: DeployPlan): Promise<number> {
 }
 
 /**
- * `--replace`: uninstall the installed app (its data stays) before installing the new version.
- * Returns false when the user declined.
+ * `--replace`: find and confirm replacing the installed app BEFORE uploading a bundle (N-MD-3),
+ * then return the installed app to uninstall (or null if not installed yet, or `'cancelled'`).
  */
-async function replaceInstalled(
+async function prepareReplace(
   ctx: Ctx,
   a: Args,
   client: ApiClient,
   body: InstallRequest,
   manifest: AppManifestParsed | null | undefined,
-): Promise<boolean> {
+): Promise<Awaited<ReturnType<typeof installedApp>> | 'cancelled'> {
   // A git / OCI / catalog / remote MCP source: work out which app it is without installing it.
   const appId = manifest?.bundle_id ?? (await identifyApp(client, body));
   const installed = appId ? await installedApp(client, appId) : undefined;
   if (!installed) {
     if (!ctx.json) ctx.err(`${appId ?? 'the app'} is not installed yet; installing it`);
-    return true;
+    return undefined;
   }
   if (installed.source === 'builtin') throw new CliError(`${installed.name} is built in and cannot be replaced`);
-  if (!(await confirmReplace(ctx, installed, bool(a, 'yes')))) return false;
-  await client.call('DELETE /apps/:id', { params: { id: installed.id }, query: { purge_data: false } });
-  if (!ctx.json) ctx.err(`uninstalled ${installed.id} ${installed.version}`);
-  return true;
+  if (!(await confirmReplace(ctx, installed, bool(a, 'yes')))) return 'cancelled';
+  return installed;
 }
 
 async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
@@ -318,15 +330,22 @@ async function runDeploy(ctx: Ctx, a: Args): Promise<number> {
   for (const w of warnings) ctx.err(`! ${w}`);
   const client = ctx.client();
   let body = request;
+  // Confirm --replace BEFORE uploading a bundle so a declined prompt never leaves an orphan upload (N-MD-3).
+  let toUninstall: Awaited<ReturnType<typeof installedApp>>;
+  if (replace) {
+    const prep = await prepareReplace(ctx, a, client, body, check?.manifest);
+    if (prep === 'cancelled') return cancelled(ctx);
+    toUninstall = prep;
+  }
   if (upload) {
     const packed = packAppDir(upload);
     if (!ctx.json) ctx.err(`uploading ${upload} (${packed.files} files, ${formatBytes(packed.data.length)})…`);
     const up = await client.uploadBundle(packed.data);
     body = { source: up.source, kind: 'upload', ...(request.label ? { label: request.label } : {}) };
   }
-  if (replace && !(await replaceInstalled(ctx, a, client, body, check?.manifest))) {
-    ctx.err('cancelled');
-    return EXIT.error;
+  if (toUninstall) {
+    await client.call('DELETE /apps/:id', { params: { id: toUninstall.id }, query: { purge_data: false } });
+    if (!ctx.json) ctx.err(`uninstalled ${toUninstall.id} ${toUninstall.version}`);
   }
   const session = await client.call('POST /apps/install', { body });
   if (!ctx.json) ctx.err(`installing ${session.app_id} (session ${session.id})…`);
@@ -507,7 +526,7 @@ Examples:
             `Uninstall ${id}${bool(a, 'purge-data') ? ' and delete its data' : ''}? [y/N] `,
           );
           if (answer === null) throw new UsageError('confirm with --yes');
-          if (!/^y(es)?$/i.test(answer.trim())) return EXIT.error;
+          if (!/^y(es)?$/i.test(answer.trim())) return cancelled(ctx);
         }
         await ctx.client().call('DELETE /apps/:id', { params: { id }, query: { purge_data: bool(a, 'purge-data') } });
         if (ctx.json) ctx.printJson({ ok: true });
@@ -666,7 +685,7 @@ export const connectionsCommand: Command = {
             `Remove connection ${id}${bool(a, 'purge-data') ? ' and its data' : ''}? [y/N] `,
           );
           if (answer === null) throw new UsageError('confirm with --yes');
-          if (!/^y(es)?$/i.test(answer.trim())) return EXIT.error;
+          if (!/^y(es)?$/i.test(answer.trim())) return cancelled(ctx);
         }
         await ctx
           .client()

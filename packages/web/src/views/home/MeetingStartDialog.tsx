@@ -2,7 +2,7 @@ import type { MeetingMode } from '@opentruffle/shared';
 import { Microphone, Monitor } from '@phosphor-icons/react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '../../components/ui/Button';
 import { Dialog } from '../../components/ui/Overlay';
 import { displayAudioSupported, useMeetingStore } from '../../lib/meeting';
@@ -26,9 +26,14 @@ export function MeetingStartDialog({ request, onClose }: { request: MeetingStart
   const [busy, setBusy] = useState<MeetingMode | null>(null);
   // Set while (and after) this dialog starts the recorder, so its own meeting is not "another one".
   const [startedHere, setStartedHere] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset whenever a new request opens or closes
+  useEffect(() => {
+    setStartedHere(false);
+  }, [request]);
   const onlineSupported = displayAudioSupported() && !isTouchPrimary();
   const { mode, downgraded } = effectiveMeetingMode(request?.mode ?? 'in_person', onlineSupported);
   const title = request?.title ?? 'this meeting';
+  const linkedToCalendar = Boolean(request?.calendar_event_id);
 
   const start = async (m: MeetingMode) => {
     if (!request || busy) return;
@@ -88,12 +93,13 @@ export function MeetingStartDialog({ request, onClose }: { request: MeetingStart
               {mode === 'online' ? (
                 <>
                   Records the audio of the tab you share for <strong className="text-ink">{title}</strong>, plus your
-                  microphone, and writes notes in a thread linked to the calendar event.
+                  microphone, and writes notes in{' '}
+                  {linkedToCalendar ? 'a thread linked to the calendar event.' : 'a new meeting thread.'}
                 </>
               ) : (
                 <>
                   Records <strong className="text-ink">{title}</strong> with this device’s microphone and writes notes
-                  in a thread linked to the calendar event.
+                  in {linkedToCalendar ? 'a thread linked to the calendar event.' : 'a new meeting thread.'}
                 </>
               )}
             </p>

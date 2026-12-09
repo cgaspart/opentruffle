@@ -2,8 +2,15 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:
 import { join } from 'node:path';
 import { DreamDoctorCheck, DreamDoctorReport, SLOTS } from '@opentruffle/shared';
 import { z } from 'zod';
-import { type AdapterRegistry, adapterGguf, adapterIdOfPath, scalesFor } from './adapters.js';
-import { CONTAINER, type DreamContext } from './context.js';
+import { type AdapterRegistry, adapterGguf, adapterIdOfPath, DreamConflictError, scalesFor } from './adapters.js';
+import {
+  CONTAINER,
+  type DreamContext,
+  ENGINES_STOPPED_KEY,
+  type StoppedEnginesMarker,
+  shouldManageRerank,
+  WEIGHT_PROFILES,
+} from './context.js';
 import { evalPackReason, verifyEvalPack } from './evalpack.js';
 import type { DoctorRunOptions } from './trainer-client.js';
 import { errorMessage } from './util.js';
@@ -46,6 +53,10 @@ export async function runDoctor(
   runner: DoctorRunner,
   o: { signal?: AbortSignal; steps?: number; maxSeqLen?: number; onLine?: (line: unknown) => void } = {},
 ): Promise<DoctorOutcome> {
+  const profile = ctx.profile();
+  if (!WEIGHT_PROFILES.has(profile)) {
+    throw new DreamConflictError(`Dream smoke test needs the standard or lean profile (current: ${profile})`);
+  }
   const signal = o.signal ?? new AbortController().signal;
   // The trainer cannot evaluate a candidate without the likelihood eval pack (§4.7.5): check it
   // (every file against its sha256) before stopping the engines for the smoke test. A missing pack
@@ -63,24 +74,50 @@ export async function runDoctor(
   const workDir = join(ctx.paths.dream, 'doctor');
   rmSync(workDir, { recursive: true, force: true });
   mkdirSync(workDir, { recursive: true });
+  mkdirSync(join(workDir, 'adapters'), { recursive: true });
   let report: DoctorReport | null = null;
   let serveCheck: DoctorOutcome['serveCheck'] = null;
   let reason: string | null = null;
 
+  const manageRerank = await shouldManageRerank(ctx);
+  let stoppedCore = false;
+  let stoppedEmbed = false;
+  let stoppedRerank = false;
+
   const restore = async () => {
     try {
-      await registry.restartCore(registry.coreSet());
+      if (stoppedCore) await registry.restartCore(registry.coreSet());
     } finally {
-      await ctx.supervisor.start('ot-llm-embed').catch((e: unknown) => {
-        ctx.log.warn('dream doctor: embedding engine did not restart', { err: errorMessage(e) });
-      });
+      if (stoppedEmbed) {
+        await ctx.supervisor.start('ot-llm-embed').catch((e: unknown) => {
+          ctx.log.warn('dream doctor: embedding engine did not restart', { err: errorMessage(e) });
+        });
+      }
+      if (stoppedRerank) {
+        await ctx.supervisor.start('ot-llm-rerank').catch((e: unknown) => {
+          ctx.log.warn('dream doctor: rerank engine did not restart', { err: errorMessage(e) });
+        });
+      }
     }
   };
 
-  await ctx.supervisor.stop('ot-llm-core');
-  await ctx.supervisor.stop('ot-llm-embed');
   let restored = false;
+  ctx.store.setState(
+    ENGINES_STOPPED_KEY,
+    { by: 'doctor', rerank: manageRerank, at: ctx.clock.now() } satisfies StoppedEnginesMarker,
+    ctx.clock.now(),
+  );
   try {
+    stoppedCore = true;
+    await ctx.supervisor.stop('ot-llm-core');
+    stoppedEmbed = true;
+    await ctx.supervisor.stop('ot-llm-embed');
+    if (manageRerank) {
+      stoppedRerank = true;
+      await ctx.supervisor.stop('ot-llm-rerank').catch((e: unknown) => {
+        ctx.log.warn('dream doctor: rerank engine stop skipped', { err: errorMessage(e) });
+      });
+    }
     const res = await runner.doctor(
       { workDir, ...(o.steps ? { steps: o.steps } : {}), ...(o.maxSeqLen ? { maxSeqLen: o.maxSeqLen } : {}) },
       signal,
@@ -125,6 +162,7 @@ export async function runDoctor(
     try {
       await restore();
       restored = true;
+      ctx.store.setState(ENGINES_STOPPED_KEY, null, ctx.clock.now());
     } catch (e) {
       ctx.log.error('dream doctor: core engine did not come back', { err: errorMessage(e) });
       reason ??= `the core engine did not restart: ${errorMessage(e)}`;

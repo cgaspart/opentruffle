@@ -6,10 +6,17 @@ import { cx } from './cx';
 const FOCUSABLE =
   'a[href],button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
-/** Esc to close, Tab cycles inside, focus restored on close. */
-function useModalFocus(open: boolean, ref: React.RefObject<HTMLElement | null>, onClose: () => void) {
+/** Esc to close (when dismissible), Tab cycles inside, focus restored on close. */
+function useModalFocus(
+  open: boolean,
+  ref: React.RefObject<HTMLElement | null>,
+  onClose: () => void,
+  dismissible: boolean,
+) {
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  const dismissRef = useRef(dismissible);
+  dismissRef.current = dismissible;
   useEffect(() => {
     if (!open) return;
     const prev = document.activeElement as HTMLElement | null;
@@ -22,7 +29,7 @@ function useModalFocus(open: boolean, ref: React.RefObject<HTMLElement | null>, 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        closeRef.current();
+        if (dismissRef.current) closeRef.current();
       } else if (e.key === 'Tab' && el) {
         const items = [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.offsetParent !== null);
         if (items.length === 0) return;
@@ -52,15 +59,18 @@ interface OverlayProps {
   title: string;
   /** Visually hide the title (it still labels the dialog). */
   hideTitle?: boolean;
+  /** Whether Escape or clicking the backdrop closes the dialog (default true). */
+  dismissible?: boolean;
   children: ReactNode;
   className?: string;
 }
 
-export function Dialog({ open, onClose, title, hideTitle, children, className }: OverlayProps) {
+export function Dialog({ open, onClose, title, hideTitle, dismissible = true, children, className }: OverlayProps) {
   const ref = useRef<HTMLDivElement>(null);
   const id = useId();
   const reduce = useReducedMotion();
-  useModalFocus(open, ref, onClose);
+  useModalFocus(open, ref, onClose, dismissible);
+  if (typeof document === 'undefined') return null;
   return createPortal(
     <AnimatePresence>
       {open && (
@@ -70,7 +80,7 @@ export function Dialog({ open, onClose, title, hideTitle, children, className }:
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={onClose}
+            onClick={dismissible ? onClose : undefined}
           />
           <motion.div
             ref={ref}
@@ -101,6 +111,7 @@ export function Drawer({
   onClose,
   title,
   hideTitle,
+  dismissible = true,
   children,
   className,
   side = 'left',
@@ -108,7 +119,8 @@ export function Drawer({
   const ref = useRef<HTMLDivElement>(null);
   const id = useId();
   const reduce = useReducedMotion();
-  useModalFocus(open, ref, onClose);
+  useModalFocus(open, ref, onClose, dismissible);
+  if (typeof document === 'undefined') return null;
   const offset = side === 'left' ? '-104%' : '104%';
   return createPortal(
     <AnimatePresence>
@@ -119,7 +131,7 @@ export function Drawer({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={onClose}
+            onClick={dismissible ? onClose : undefined}
           />
           <motion.div
             ref={ref}

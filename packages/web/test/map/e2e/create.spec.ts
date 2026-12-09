@@ -93,6 +93,9 @@ test.describe('Map: projects and mood boards', () => {
     await expect(peek.getByTestId('moodboard-tile')).toHaveCount(2);
 
     await page.getByTestId('moodboard-remove').click();
+    const confirm = page.getByRole('dialog', { name: 'Remove this mood board?' });
+    await expect(confirm).toBeVisible();
+    await confirm.getByRole('button', { name: 'Remove board' }).click();
     await expect(peek).toHaveCount(0);
     const reqs = await mock.requests();
     expect(reqs.some((r) => r.method === 'DELETE' && r.path === '/api/map/moodboards/board-2')).toBe(true);

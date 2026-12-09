@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   type ActivitySource,
@@ -25,7 +25,14 @@ import {
   DreamConflictError,
   scalesFor,
 } from './adapters.js';
-import type { DreamContext, TrainerRunner } from './context.js';
+import {
+  type DreamContext,
+  ENGINES_STOPPED_KEY,
+  type StoppedEnginesMarker,
+  shouldManageRerank,
+  type TrainerRunner,
+  WEIGHT_PROFILES,
+} from './context.js';
 import { generateLessons } from './datagen.js';
 import { loadGenerationSuite, runGenerationEvals } from './evalgen.js';
 import { type EvalPackStatus, evalPackReason } from './evalpack.js';
@@ -104,9 +111,10 @@ interface Flight {
   backBy: number | null;
   /** Engines stopped for training and not yet restored. */
   enginesDown: boolean;
+  /** Optional rerank engine was stopped alongside core and embed. */
+  rerankDown: boolean;
 }
 
-const WEIGHT_PROFILES = new Set(['standard', 'lean']);
 /** Training gets this long past its deadline before the orchestrator stops the trainer itself. */
 const TRAINER_GRACE_MS = 10 * MINUTE;
 
@@ -194,12 +202,26 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     return store.updateDream(d.id, { status, ...patch });
   }
 
+  function purgeTrainingArtifacts(night: string): void {
+    const nightDir = join(ctx.paths.dream, night);
+    for (const file of ['dataset.jsonl', 'teacher_topk.safetensors']) {
+      try {
+        rmSync(join(nightDir, file), { force: true });
+      } catch (e) {
+        log.warn('dream: could not purge training artifact', { night, file, err: errorMessage(e) });
+      }
+    }
+  }
+
   function finish(
     d: DreamRecord,
     status: DreamRunStatus,
     patch: Parameters<typeof store.updateDream>[1] = {},
   ): DreamRecord {
     const row = store.updateDream(d.id, { status, ended_at: now(), ...patch });
+    if (status === 'promoted' || status === 'rejected' || status === 'failed' || status === 'skipped') {
+      purgeTrainingArtifacts(row.night);
+    }
     ctx.bus.emit('dream.finished', {
       dream_id: row.id,
       status,
@@ -221,8 +243,35 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
           const a = store.adapter(d.adapter_id);
           if (a?.status === 'candidate') store.updateAdapter(a.id, { status: 'rejected' });
         }
+        purgeTrainingArtifacts(d.night);
       }
     }
+  }
+
+  function canResume(row: DreamRecord | undefined): boolean {
+    if (row?.status !== 'aborted' || !row.adapter_id) return false;
+    if (store.adapter(row.adapter_id)?.status !== 'candidate') return false;
+    if (
+      !existsSync(join(ctx.paths.dream, row.night, 'dataset.jsonl')) ||
+      !existsSync(join(ctx.paths.dream, row.night, 'config.json'))
+    ) {
+      return false;
+    }
+    // If the user rejected any assigned lesson while awake, do not reuse the stale dataset/checkpoint.
+    const trained = store.trainedLessons(row.id);
+    if (trained.some((l) => l.rejected)) return false;
+    return true;
+  }
+
+  /** Find an aborted night that can resume in the current window (including an older night under review_before). */
+  function findResumableAborted(night: string): DreamRecord | null {
+    const direct = store.dreamByNight(night);
+    if (canResume(direct)) return direct as DreamRecord;
+    if (direct?.status === 'awaiting_review') {
+      const older = store.dreams(50).find((d) => d.night < night && d.status === 'aborted' && canResume(d));
+      if (older) return older;
+    }
+    return null;
   }
 
   function lastPalette(): Palette | null {
@@ -247,6 +296,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
   async function restoreEngines(f: Flight): Promise<void> {
     if (!f.enginesDown) return;
     progress('restoring', 98, 'Waking up');
+    const restartRerank = f.rerankDown;
     try {
       await registry.restartCore(registry.coreSet());
     } catch (e) {
@@ -258,8 +308,17 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       } catch (e) {
         log.error('dream: restarting the embedding engine failed', { err: errorMessage(e) });
       }
+      if (restartRerank) {
+        try {
+          await ctx.supervisor.start('ot-llm-rerank');
+        } catch (e) {
+          log.error('dream: restarting the rerank engine failed', { err: errorMessage(e) });
+        }
+      }
     }
     f.enginesDown = false;
+    f.rerankDown = false;
+    store.setState(ENGINES_STOPPED_KEY, null, now());
   }
 
   // -------------------------------------------------------------------------
@@ -270,12 +329,16 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     const at = now();
     const duration = ctx.settings.get('dream').duration;
     let row = store.dreamByNight(night);
-    const resumable =
-      row?.status === 'aborted' &&
-      !!row.adapter_id &&
-      store.adapter(row.adapter_id)?.status === 'candidate' &&
-      existsSync(join(ctx.paths.dream, night, 'dataset.jsonl')) &&
-      existsSync(join(ctx.paths.dream, night, 'config.json'));
+    const resumable = canResume(row);
+    if (row?.status === 'aborted' && !resumable) {
+      // Stale aborted night (e.g. a lesson was rejected while awake): release lessons and purge stale artifacts.
+      store.releaseTrained(row.id);
+      if (row.adapter_id && store.adapter(row.adapter_id)?.status === 'candidate') {
+        store.updateAdapter(row.adapter_id, { status: 'rejected' });
+      }
+      purgeTrainingArtifacts(night);
+      rmSync(join(ctx.paths.dream, night, 'checkpoint'), { recursive: true, force: true });
+    }
     if (!row) {
       row = store.insertDream({ id: ctx.newId(), night, status: 'generating', duration, at });
     } else {
@@ -298,6 +361,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       pct: 0,
       backBy: null,
       enginesDown: false,
+      rerankDown: false,
     };
     flight = f;
     const startRow = row;
@@ -386,8 +450,6 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
         if (!candidate) throw new Error('nothing to resume: the candidate adapter is gone');
         trained = store.trainedLessons(trainRow.id);
         personalMetrics = store.getState<string[]>(PERSONAL_KEY(trainRow.id), []);
-        const resumes = store.getState<number>(RESUME_KEY(trainRow.night), 0);
-        store.setState(RESUME_KEY(trainRow.night), resumes + 1, now());
       } else {
         progress('exporting', 50, 'Gathering what matters most to you');
         const pool = consolidation
@@ -469,7 +531,20 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       }
       const deadline = hardEnd - ctx.tuning.postTrainerReserveMs;
       if (deadline - now() < ctx.tuning.minTrainingMs) {
-        throw new Error('not enough time left in the dream window to train');
+        if (o.resume) {
+          // Keep the resumed night aborted with its checkpoint/candidate intact rather than failing it.
+          finish(trainRow, 'aborted', { error: 'not enough time left in the dream window to resume training' });
+          return;
+        }
+        finish(trainRow, 'skipped', {
+          lessons_count: trained.length,
+          error: 'not enough time left in the dream window to train',
+        });
+        return;
+      }
+      if (o.resume) {
+        const resumes = store.getState<number>(RESUME_KEY(trainRow.night), 0);
+        store.setState(RESUME_KEY(trainRow.night), resumes + 1, now());
       }
       const cfg = buildTrainerConfig({
         night: trainRow.night,
@@ -485,9 +560,21 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       trainRow = setStatus(trainRow, 'training');
       f.backBy = deadline + RESTART_ESTIMATE_MS;
       progress('stopping_engines', 0, 'Going to sleep');
+      const manageRerank = await shouldManageRerank(ctx);
+      store.setState(
+        ENGINES_STOPPED_KEY,
+        { by: 'dream', rerank: manageRerank, at: now() } satisfies StoppedEnginesMarker,
+        now(),
+      );
       f.enginesDown = true;
+      f.rerankDown = manageRerank;
       await ctx.supervisor.stop('ot-llm-core');
       await ctx.supervisor.stop('ot-llm-embed');
+      if (manageRerank) {
+        await ctx.supervisor.stop('ot-llm-rerank').catch((e: unknown) => {
+          log.warn('dream: rerank engine stop skipped', { err: errorMessage(e) });
+        });
+      }
       let fatal: string | null = null;
       // Watchdog: a trainer that hangs past its deadline (GPU hang, stuck conversion) is stopped,
       // so the engines come back and later nights can run.
@@ -528,11 +615,19 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       const active = registry.active();
       const previous = registry.previous();
       progress('converting', 0, 'Waking up to check what I learned');
+      const restartRerank = f.rerankDown;
       await registry.restartCore(ggufOk ? { active, previous, candidate } : { active, previous });
       f.enginesDown = false;
+      f.rerankDown = false;
       await ctx.supervisor.start('ot-llm-embed').catch((e: unknown) => {
         log.warn('dream: embedding engine did not start after training', { err: errorMessage(e) });
       });
+      if (restartRerank) {
+        await ctx.supervisor.start('ot-llm-rerank').catch((e: unknown) => {
+          log.warn('dream: rerank engine did not start after training', { err: errorMessage(e) });
+        });
+      }
+      store.setState(ENGINES_STOPPED_KEY, null, now());
 
       let gen: EvalResult[] = [];
       if (ggufOk) {
@@ -541,20 +636,28 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
         else {
           progress('evals_generation', 0, 'Checking I can still follow instructions');
           const loaded = registry.loaded();
-          gen = await runGenerationEvals({
-            chat: ctx.chat,
-            log,
-            candidateScales: scalesFor(loaded, candidate.id),
-            bestScales: scalesFor(loaded, active?.id ?? null),
-            suite: loadGenerationSuite(ctx.paths.evals, log),
-            signal,
-            deadline: hardEnd - 10 * MINUTE,
-            now,
-            seed: cfg.seed,
-            resamples: cfg.evals.bootstrap,
-            onProgress: (done, total) =>
-              progress('evals_generation', (100 * done) / Math.max(1, total), undefined, false),
-          });
+          let suite: ReturnType<typeof loadGenerationSuite> | null = null;
+          try {
+            suite = loadGenerationSuite(ctx.paths.evals, log, { requirePack: Boolean(ctx.evalPack) });
+          } catch (e) {
+            extraReasons.push(`generation eval pack invalid: ${errorMessage(e)}`);
+          }
+          if (suite) {
+            gen = await runGenerationEvals({
+              chat: ctx.chat,
+              log,
+              candidateScales: scalesFor(loaded, candidate.id),
+              bestScales: scalesFor(loaded, active?.id ?? null),
+              suite,
+              signal,
+              deadline: hardEnd - 10 * MINUTE,
+              now,
+              seed: cfg.seed,
+              resamples: cfg.evals.bootstrap,
+              onProgress: (done, total) =>
+                progress('evals_generation', (100 * done) / Math.max(1, total), undefined, false),
+            });
+          }
         }
       }
 
@@ -658,11 +761,17 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
   async function candidateServed(candidateId: string): Promise<boolean> {
     try {
       const core = (await ctx.supervisor.status()).find((s) => s.unit === 'ot-llm-core');
-      if (!core?.adapters) return true; // engines managed externally: trust the restart
+      if (core?.state !== 'active') {
+        log.warn('dream: core engine is not active while checking candidate adapter', {
+          state: core?.state ?? 'missing',
+        });
+        return false;
+      }
+      if (!core.adapters) return true; // external supervisor without adapter listing (core confirmed active)
       return core.adapters.some((a) => adapterIdOfPath(a.path) === candidateId);
     } catch (e) {
-      log.warn('dream: could not confirm the candidate is loaded', { err: errorMessage(e) });
-      return true;
+      log.warn('dream: could not confirm the candidate is loaded; failing closed', { err: errorMessage(e) });
+      return false;
     }
   }
 
@@ -685,19 +794,39 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
   // -------------------------------------------------------------------------
 
   async function recover(): Promise<void> {
-    let enginesMayBeDown = false;
+    const marker = store.getState<StoppedEnginesMarker | null>(ENGINES_STOPPED_KEY, null);
+    let enginesMayBeDown = marker !== null;
+    let restoreRerank = marker?.rerank ?? false;
     for (const d of store.openDreams()) {
       if (d.status === 'awaiting_review') continue;
       if (d.status === 'training' || d.status === 'evaluating') enginesMayBeDown = true;
       finish(d, 'aborted', { error: 'interrupted by a restart' });
     }
     if (enginesMayBeDown) {
+      // Stop any orphaned 96 GiB trainer or doctor containers BEFORE restarting ot-llm-core.
+      if (trainer.stopOrphans) {
+        await trainer.stopOrphans().catch((e: unknown) => {
+          log.warn('dream: orphan trainer cleanup failed during recovery', { err: errorMessage(e) });
+        });
+      }
+      if (!restoreRerank) restoreRerank = Boolean(ctx.config.engines.rerank_url);
+      let coreRestored = false;
       try {
         await registry.restartCore(registry.coreSet());
-        await ctx.supervisor.start('ot-llm-embed');
+        coreRestored = true;
       } catch (e) {
-        log.error('dream: could not restore the engines after a restart', { err: errorMessage(e) });
+        log.error('dream: could not restore the core engine after a restart', { err: errorMessage(e) });
+      } finally {
+        await ctx.supervisor.start('ot-llm-embed').catch((e: unknown) => {
+          log.error('dream: could not restore the embedding engine after a restart', { err: errorMessage(e) });
+        });
+        if (restoreRerank) {
+          await ctx.supervisor.start('ot-llm-rerank').catch((e: unknown) => {
+            log.error('dream: could not restore the rerank engine after a restart', { err: errorMessage(e) });
+          });
+        }
       }
+      if (coreRestored) store.setState(ENGINES_STOPPED_KEY, null, now());
     } else {
       await registry.reconcile().catch((e: unknown) => log.warn('dream: reconcile failed', { err: errorMessage(e) }));
     }
@@ -720,7 +849,11 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     coreSeen = key;
     if (!changed || flight || maintenance) return;
     log.info('dream: the core engine restarted; checking its adapters');
-    await registry.reconcile().catch((e: unknown) => log.warn('dream: reconcile failed', { err: errorMessage(e) }));
+    await exclusive('reconciling adapters', () => registry.reconcile()).catch((e: unknown) => {
+      if (!(e instanceof DreamConflictError)) {
+        log.warn('dream: reconcile failed', { err: errorMessage(e) });
+      }
+    });
   }
 
   async function tick(): Promise<void> {
@@ -733,12 +866,19 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     const at = now();
     const win = dreamWindow(at, s.window, tz());
     if (!win.current || !idle.isIdle(at)) return;
+    const remainingMs = win.current.end - at;
+    if (remainingMs < ctx.tuning.minTrainingMs + ctx.tuning.postTrainerReserveMs) return;
+    const resumable = findResumableAborted(win.current.night);
+    if (resumable) {
+      if (store.getState<number>(RESUME_KEY(resumable.night), 0) >= 2) return;
+      beginNight(resumable.night, win.current.end);
+      return;
+    }
     const existing = store.dreamByNight(win.current.night);
     if (existing && existing.status !== 'scheduled') {
       // An aborted night (woken, restarted) resumes once the user is idle again, at most twice.
       if (existing.status !== 'aborted' || store.getState<number>(RESUME_KEY(existing.night), 0) >= 2) return;
     }
-    if (win.current.end - at < ctx.tuning.minTrainingMs) return;
     beginNight(win.current.night, win.current.end);
   }
 
@@ -797,9 +937,11 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     registry,
     start() {
       stopped = false;
-      void recover().finally(() => {
-        if (!stopped && !timerCancel) schedule();
-      });
+      void exclusive('recovering after restart', () => recover())
+        .catch((e: unknown) => log.error('dream: boot recovery failed', { err: errorMessage(e) }))
+        .finally(() => {
+          if (!stopped && !timerCancel) schedule();
+        });
     },
     async stop() {
       stopped = true;

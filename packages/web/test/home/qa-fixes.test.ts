@@ -143,23 +143,29 @@ describe('tracker spans and step times', () => {
   });
 
   it('renders the tracker with day-sized countdowns and dated steps', () => {
-    const c = card(NOW, {
-      id: 'card_countertop',
-      kind: 'tracker',
-      title: 'Kitchen countertop',
-      data: {
-        status: 'Fabrication',
-        eta: NOW + 96 * HOUR + MIN,
-        steps: [
-          { label: 'Templated', done: true, at: NOW - 9 * DAY - 3 * HOUR },
-          { label: 'Fabrication', done: false },
-        ],
-      },
-    });
-    const html = render(c, TrackerCard, { timeZone: NYC });
-    expect(html).toContain('4 days');
-    expect(html).not.toMatch(/\d+ h \d+ min/);
-    expect(html).toContain('Nov 29');
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    try {
+      const c = card(NOW, {
+        id: 'card_countertop',
+        kind: 'tracker',
+        title: 'Kitchen countertop',
+        data: {
+          status: 'Fabrication',
+          eta: NOW + 96 * HOUR + MIN,
+          steps: [
+            { label: 'Templated', done: true, at: NOW - 9 * DAY - 3 * HOUR },
+            { label: 'Fabrication', done: false },
+          ],
+        },
+      });
+      const html = render(c, TrackerCard, { timeZone: NYC });
+      expect(html).toContain('4 days');
+      expect(html).not.toMatch(/\d+ h \d+ min/);
+      expect(html).toContain('Nov 29');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

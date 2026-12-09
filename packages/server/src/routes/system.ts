@@ -14,7 +14,7 @@ import {
   type SqlDb,
 } from '@opentruffle/shared';
 import { Hono } from 'hono';
-import type { AuthEnv } from '../auth/index.js';
+import { type AuthEnv, requireRecentIfSession } from '../auth/index.js';
 import type { ExportDownloads } from '../backup.js';
 import { HttpError, readJson, readQuery } from '../http-util.js';
 import { RestoreError } from '../restore.js';
@@ -175,6 +175,7 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
   );
 
   app.post(R['POST /system/restore'].path, async (c) => {
+    requireRecentIfSession(c.get('principal'), d.now());
     const body = await readJson(c, R['POST /system/restore'].body);
     if (!d.restore) throw new HttpError(501, 'not_supported', 'restore is not available here (use: ot restore)');
     try {
@@ -220,6 +221,7 @@ export function systemRoutes(d: SystemRoutesDeps): Hono<AuthEnv> {
   });
 
   app.post(R['POST /system/factory-reset'].path, async (c) => {
+    requireRecentIfSession(c.get('principal'), d.now());
     const body = await readJson(c, R['POST /system/factory-reset'].body);
     log('system.factory_reset', body.keep_models ? 'keep-models' : 'all');
     try {

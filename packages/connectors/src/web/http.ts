@@ -38,7 +38,7 @@ export interface RequestOptions {
   body?: string | URLSearchParams;
   timeoutMs?: number;
   signal?: AbortSignal;
-  /** Fetch redirect mode (default 'follow'). */
+  /** Fetch redirect mode (default 'error' to protect authenticated API clients from credential leaks, HI-5). */
   redirect?: 'follow' | 'manual' | 'error';
   /** undici dispatcher for this request (Node's and undici's fetch honour it). */
   dispatcher?: unknown;
@@ -73,7 +73,7 @@ export async function request(fetchFn: typeof fetch, url: string, o: RequestOpti
     method: o.method ?? (body === undefined ? 'GET' : 'POST'),
     headers,
     signal: timeoutSignal(o),
-    redirect: o.redirect ?? 'follow',
+    redirect: o.redirect ?? 'error',
   };
   if (body !== undefined) init.body = body;
   if (o.dispatcher !== undefined) Object.assign(init, { dispatcher: o.dispatcher });
@@ -114,10 +114,15 @@ export function errorMessage(body: unknown): string | undefined {
   return undefined;
 }
 
-/** Throw an HttpError for a non-2xx response (reading its body for the message). */
+/** Max error response body read by `ensureOk` (HI-1). */
+export const MAX_ERROR_BODY_BYTES = 64 * 1024;
+/** Default max JSON response body read by `requestJson` (HI-1). */
+export const DEFAULT_MAX_JSON_BYTES = 10 * 1024 * 1024;
+
+/** Throw an HttpError for a non-2xx response (reading a bounded body for the message). */
 export async function ensureOk(res: Response, what: string): Promise<Response> {
   if (res.ok) return res;
-  const text = await res.text().catch(() => '');
+  const { text } = await readLimited(res, MAX_ERROR_BODY_BYTES).catch(() => ({ text: '', truncated: false }));
   let body: unknown = text;
   try {
     body = text ? JSON.parse(text) : undefined;
@@ -133,20 +138,28 @@ export async function ensureOk(res: Response, what: string): Promise<Response> {
   throw new HttpError(res.status, msg, body, ra);
 }
 
-/** Request and parse a JSON response; resolves undefined for 204/205 or an empty body. */
+/** Request and parse a bounded JSON response; resolves undefined for 204/205 or an empty body. */
 export async function requestJson<T>(
   fetchFn: typeof fetch,
   url: string,
-  o: RequestOptions & { what?: string } = {},
+  o: RequestOptions & { what?: string; maxBytes?: number } = {},
 ): Promise<T | undefined> {
-  const res = await ensureOk(await request(fetchFn, url, o), o.what ?? new URL(url).host);
-  if (res.status === 204 || res.status === 205) return undefined;
-  const text = await res.text();
+  const what = o.what ?? new URL(url).host;
+  const res = await ensureOk(await request(fetchFn, url, o), what);
+  if (res.status === 204 || res.status === 205) {
+    await res.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+  const maxBytes = o.maxBytes ?? DEFAULT_MAX_JSON_BYTES;
+  const { text, truncated } = await readLimited(res, maxBytes);
+  if (truncated) {
+    throw new HttpError(res.status, `${what} response exceeded ${maxBytes} bytes`);
+  }
   if (!text.trim()) return undefined;
   try {
     return JSON.parse(text) as T;
   } catch {
-    throw new HttpError(res.status, `${o.what ?? new URL(url).host} sent a response that is not JSON`, text);
+    throw new HttpError(res.status, `${what} sent a response that is not JSON`, text.slice(0, 512));
   }
 }
 

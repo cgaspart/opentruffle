@@ -443,11 +443,11 @@ async function catchUpFolder(
   if (!prev || prev.uv !== st.uidValidity) {
     // First run (or the folder was recreated): read a recent window.
     const since = prev ? state.synced_at - 3600_000 : now - (o.backfillDays ?? 3) * 86_400_000;
-    uids = await s.search(folder, { since: new Date(since) });
+    uids = (await s.search(folder, { since: new Date(since) })).filter((u) => Number.isInteger(u) && u > 0);
     uids = uids.slice(-(prev ? max : (o.backfillMax ?? 50)));
   } else {
-    if (st.uidNext - 1 <= prev.last) return { items: 0, folder: prev };
-    uids = (await s.search(folder, { uid: `${prev.last + 1}:*` })).filter((u) => u > prev.last);
+    if (st.uidNext > 0 && st.uidNext - 1 <= prev.last) return { items: 0, folder: prev };
+    uids = (await s.search(folder, { uid: `${prev.last + 1}:*` })).filter((u) => Number.isInteger(u) && u > prev.last);
     if (uids.length > max) {
       uids = uids.slice(0, max);
       complete = false;
@@ -460,7 +460,9 @@ async function catchUpFolder(
     const batch = uids.slice(i, i + 20);
     for (const m of await s.fetch(folder, batch, { body: true })) {
       if (signal.aborted) return { items, folder: { uv: st.uidValidity, last } };
-      const uid = parseMessageId(m.id)!.uid;
+      const parsedId = parseMessageId(m.id);
+      if (!parsedId) continue;
+      const { uid } = parsedId;
       if (!m.labels.includes('\\Draft')) {
         await sink.submit(
           mailContext(m, {
@@ -476,7 +478,7 @@ async function catchUpFolder(
       last = Math.max(last, uid);
     }
   }
-  if (complete) last = Math.max(last, st.uidNext - 1);
+  if (complete && st.uidNext > 0) last = Math.max(last, st.uidNext - 1);
   return { items, folder: { uv: st.uidValidity, last } };
 }
 

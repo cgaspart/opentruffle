@@ -71,7 +71,7 @@ function CodeBlock({ code, label, testId }: { code: string; label: string; testI
 }
 
 export function DevelopersSection() {
-  const s = agentSetup(typeof window === 'undefined' ? 'http://opentruffle.local:7300' : window.location.origin);
+  const s = agentSetup(typeof window === 'undefined' ? 'https://opentruffle.local:7443' : window.location.origin);
   return (
     <div data-testid="coding-agents">
       <SectionHeader

@@ -224,6 +224,17 @@ describe('Spotify tools', () => {
     const none = setup([], {});
     expect((await run(none.tools, 'spotify_devices')).content).toMatch(/missing access_token/);
   });
+
+  it('rejects path-traversal playlist_id values (HI-5)', async () => {
+    const { tools, f } = setup([]);
+    expect((await run(tools, 'spotify_playlist_add', { playlist_id: '..', uris: ['spotify:track:abc'] })).isError).toBe(
+      true,
+    );
+    expect(
+      (await run(tools, 'spotify_playlist_add', { playlist_id: '../me', uris: ['spotify:track:abc'] })).isError,
+    ).toBe(true);
+    expect(f.calls).toHaveLength(0);
+  });
 });
 
 describe('Spotify listening cycle', () => {

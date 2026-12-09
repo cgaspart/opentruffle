@@ -20,7 +20,7 @@ import type { ChunkOwnerType, EmbedEngine, Logger, MapItemType, SqlDb } from '@o
 import { errorMessage, truncate } from './context.js';
 import { attachmentRefs } from './refs.js';
 import { tablePreview } from './tables.js';
-import { blobToVec, MAP_DIM, meanUnit } from './vec.js';
+import { blobToVec, isFiniteVec, MAP_DIM, meanUnit } from './vec.js';
 
 export interface ItemOwner {
   type: ChunkOwnerType;
@@ -268,11 +268,14 @@ export function previewText(content: string, title: string): string {
   return lines.join('\n').trim();
 }
 
-function bodyText(text: string): string {
-  return text
-    .split('\n')
-    .filter((l) => !HEADER_LINE.test(l.trim()))
-    .join('\n');
+/** Strip RFC-style mail headers only from the leading header block, keeping body lines intact. */
+export function bodyText(text: string): string {
+  const i = text.search(/\n\s*\n/);
+  const head = i < 0 ? text : text.slice(0, i);
+  const rest = i < 0 ? '' : text.slice(i);
+  const keptHead = head.split('\n').filter((l) => !HEADER_LINE.test(l.trim()));
+  if (keptHead.length === 0) return rest.replace(/^\n\s*\n/, '');
+  return `${keptHead.join('\n')}${rest}`;
 }
 
 function parseJsonArray(s: string | null): string[] {
@@ -342,8 +345,8 @@ function tableExists(db: SqlDb, name: string): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = ?").get(name);
 }
 
-/** Embedded chunk ids per owner, most recent first: key `${owner_type}:${owner_id}`. */
-function chunkIndex(db: SqlDb, types: readonly ChunkOwnerType[]): Map<string, number[]> {
+/** Embedded chunk ids per owner, most recent first (capped per owner): key `${owner_type}:${owner_id}`. */
+function chunkIndex(db: SqlDb, types: readonly ChunkOwnerType[], cap: number): Map<string, number[]> {
   const out = new Map<string, number[]>();
   const stmt = db.prepare<{ id: number; owner_type: string; owner_id: string }>(
     'SELECT id, owner_type, owner_id FROM chunks WHERE owner_type = ? AND embedded = 1 ORDER BY id DESC',
@@ -352,8 +355,11 @@ function chunkIndex(db: SqlDb, types: readonly ChunkOwnerType[]): Map<string, nu
     for (const r of stmt.iterate(t)) {
       const k = `${r.owner_type}:${r.owner_id}`;
       const list = out.get(k);
-      if (list) list.push(r.id);
-      else out.set(k, [r.id]);
+      if (list) {
+        if (list.length < cap) list.push(r.id);
+      } else {
+        out.set(k, [r.id]);
+      }
     }
   }
   return out;
@@ -381,7 +387,7 @@ interface Segment {
 export function collectItems(db: SqlDb, o: CollectOptions = {}): ItemSource[] {
   const cap = o.maxChunksPerItem ?? 64;
   const convKey = o.conversationKey ?? defaultConversationKey;
-  const chunks = chunkIndex(db, ['document', 'attachment', 'caption', 'context_item', 'memory', 'entity']);
+  const chunks = chunkIndex(db, ['document', 'attachment', 'caption', 'context_item', 'memory', 'entity'], cap);
   const chunksOf = (owners: readonly ItemOwner[]): number[] => {
     const ids: number[] = [];
     for (const ow of owners) ids.push(...(chunks.get(`${ow.type}:${ow.id}`) ?? []));
@@ -771,9 +777,12 @@ export async function resolveVectors(
   const pending: ItemSource[] = [];
   for (const it of items) {
     const s = stored.get(it.id);
-    if (s?.embedding && s.sig === it.sig && s.embedding.length === MAP_DIM) {
-      out.set(it.id, s.embedding);
-      continue;
+    if (s?.embedding && s.sig === it.sig && s.embedding.length === MAP_DIM && isFiniteVec(s.embedding, 0, MAP_DIM)) {
+      const unit = meanUnit([s.embedding], MAP_DIM);
+      if (unit) {
+        out.set(it.id, unit);
+        continue;
+      }
     }
     if (it.chunkIds.length) {
       const vecs: Float32Array[] = [];

@@ -1,13 +1,14 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { lstat, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, Tool } from '@opentruffle/shared';
 import { z } from 'zod';
 import { clip, DESTRUCTIVE, defineTool, READ, ToolFailure } from '../web/kit.js';
 import {
   type FileEntry,
   hasExtension,
+  MAX_TEXT_BYTES,
   parseExtensions,
   parseNote,
   readText,
@@ -31,6 +32,8 @@ export const FILES_FIRST_SYNC_LOOKBACK_MS = 3 * 86_400_000;
 export const FILES_FIRST_SYNC_MAX = 20;
 const EXCERPT_CHARS = 3_000;
 const SEARCH_MAX_FILES = 5_000;
+export const SEARCH_MAX_BYTES = 64 * 1024 * 1024;
+export const MAX_WRITE_BYTES = 2 * 1024 * 1024;
 
 /**
  * What the watch cycle has seen per file: size, mtime and ctime (ms) plus a hash of the text it
@@ -66,9 +69,17 @@ async function readManifest(conn: ConnectionCtx, root: string): Promise<Manifest
 async function writeManifest(conn: ConnectionCtx, m: Manifest): Promise<void> {
   await mkdir(conn.dataDir, { recursive: true });
   const path = join(conn.dataDir, MANIFEST_FILE);
-  const tmp = `${path}.tmp`;
-  await writeFile(tmp, JSON.stringify(m), { mode: 0o600 });
-  await rename(tmp, path);
+  const tmp = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(m), {
+      mode: 0o600,
+      flag: constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+    });
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
 }
 
 /** The pre-manifest cursor ({t: mtime, p: path}); only used to seed a manifest once. */
@@ -183,14 +194,17 @@ export function filesTools(conn: ConnectionCtx): Tool[] {
             .sort((x, y) => y.mtimeMs - x.mtimeMs)
             .slice(0, SEARCH_MAX_FILES);
           const hits: { rel: string; score: number; lines: string[]; mtimeMs: number }[] = [];
+          let totalBytesRead = 0;
           for (const f of files) {
-            if (ctx.signal.aborted) break;
+            if (ctx.signal.aborted || totalBytesRead >= SEARCH_MAX_BYTES) break;
+            const remaining = SEARCH_MAX_BYTES - totalBytesRead;
             let text: string;
             try {
-              text = (await readText(f.abs)).text;
+              text = (await readText(f.abs, Math.min(MAX_TEXT_BYTES, remaining))).text;
             } catch {
               continue;
             }
+            totalBytesRead += Buffer.byteLength(text, 'utf8');
             const lower = text.toLowerCase();
             const name = f.rel.toLowerCase();
             if (!terms.every((t) => lower.includes(t) || name.includes(t))) continue;
@@ -236,30 +250,49 @@ export function filesTools(conn: ConnectionCtx): Tool[] {
         }),
         annotations: DESTRUCTIVE,
         async run(a) {
+          if (Buffer.byteLength(a.content, 'utf8') > MAX_WRITE_BYTES) {
+            throw new ToolFailure(`content exceeds the ${MAX_WRITE_BYTES} byte limit`);
+          }
           const { root, extensions } = await folder(conn);
           if (!hasExtension(a.path, extensions)) {
             throw new ToolFailure(`only ${extensions.map((e) => `.${e}`).join(', ')} files can be written here`);
           }
+          // Refuse writing through a symlink at the target path before resolution (MD-1).
+          const lexical = resolve(root, a.path.trim().replace(/^\/+/, ''));
+          const lexicalStat = await lstat(lexical).catch((err: NodeJS.ErrnoException) => {
+            if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+            throw err;
+          });
+          if (lexicalStat?.isSymbolicLink()) {
+            throw new ToolFailure(`${a.path} is a symbolic link; refusing to write through it`);
+          }
           const abs = await resolveInside(root, a.path, { mustExist: false });
-          const exists = await stat(abs).then(
-            (s) => {
-              if (!s.isFile()) throw new ToolFailure(`${a.path} is not a file`);
-              return true;
-            },
-            (err: unknown) => {
-              if (err instanceof ToolFailure) throw err;
-              return false;
-            },
-          );
+          // Re-check extension after canonical resolution (MD-1).
+          if (!hasExtension(abs, extensions)) {
+            throw new ToolFailure(`only ${extensions.map((e) => `.${e}`).join(', ')} files can be written here`);
+          }
+          const existing = await lstat(abs).catch((err: NodeJS.ErrnoException) => {
+            if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+            throw err;
+          });
+          if (existing?.isSymbolicLink()) {
+            throw new ToolFailure(`${a.path} is a symbolic link; refusing to write through it`);
+          }
+          if (existing && !existing.isFile()) {
+            throw new ToolFailure(`${a.path} is not a file`);
+          }
+          const exists = existing !== null;
           await mkdir(dirname(abs), { recursive: true });
           const rel = toRel(root, abs);
           if (a.mode === 'create') {
             if (exists) throw new ToolFailure(`${rel} already exists; use mode "append" or "overwrite"`);
-            await writeFile(abs, a.content, { flag: constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY });
+            await writeFile(abs, a.content, {
+              flag: constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+            });
             return `Created ${rel}.`;
           }
           if (a.mode === 'append') {
-            const sep = exists && (await stat(abs)).size > 0 && !a.content.startsWith('\n') ? '\n' : '';
+            const sep = exists && existing.size > 0 && !a.content.startsWith('\n') ? '\n' : '';
             // O_NOFOLLOW: a symlink swapped in after the check is refused, never written through.
             const fh = await open(
               abs,
@@ -272,11 +305,17 @@ export function filesTools(conn: ConnectionCtx): Tool[] {
             }
             return exists ? `Appended to ${rel}.` : `Created ${rel}.`;
           }
-          const tmp = `${abs}.ot-${process.pid}.tmp`;
-          await rm(tmp, { force: true });
-          // O_EXCL: never write through a link planted at the temp name; rename replaces `abs` itself.
-          await writeFile(tmp, a.content, { flag: constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY });
-          await rename(tmp, abs);
+          const tmp = `${abs}.ot-${process.pid}-${randomBytes(8).toString('hex')}.tmp`;
+          try {
+            // O_EXCL | O_NOFOLLOW: never write through a link planted at the temp name; rename replaces `abs`.
+            await writeFile(tmp, a.content, {
+              flag: constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+            });
+            await rename(tmp, abs);
+          } catch (err) {
+            await rm(tmp, { force: true }).catch(() => undefined);
+            throw err;
+          }
           return exists ? `Overwrote ${rel}.` : `Created ${rel}.`;
         },
       },

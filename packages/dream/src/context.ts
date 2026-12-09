@@ -38,7 +38,7 @@ export function loadPrompts(overrides: Partial<Prompts> = {}, dir: string = DREA
       out[name] = o;
       continue;
     }
-    const file = `${dir}${name}.md`;
+    const file = join(dir, `${name}.md`);
     if (!existsSync(file)) throw new Error(`dream prompt missing: ${file}`);
     out[name] = readFileSync(file, 'utf8').trim();
   }
@@ -71,7 +71,33 @@ export function dreamPaths(dataDir: string, baseModelDir?: string): DreamPaths {
 /** Container paths of the trainer's mounts (TrainerConfig defaults). */
 export const CONTAINER = { base: '/base', work: '/work', adapters: '/adapters', evals: '/evals' } as const;
 
-export type TrainerRunner = NonNullable<DreamDeps['trainer']>;
+export type TrainerRunner = NonNullable<DreamDeps['trainer']> & {
+  /** Stop and remove orphaned trainer/doctor containers left running after a crash. */
+  stopOrphans?(): Promise<void>;
+};
+
+/** Profiles that run llama.cpp (`ot-llm-core`) and support Dream LoRA weight updates. */
+export const WEIGHT_PROFILES: ReadonlySet<EngineProfile> = new Set<EngineProfile>(['standard', 'lean']);
+
+/** `dream_state` key recording that Dream or `doctor` stopped inference engines (for crash recovery). */
+export const ENGINES_STOPPED_KEY = 'engines.stopped_by';
+
+export interface StoppedEnginesMarker {
+  by: 'dream' | 'doctor';
+  rerank: boolean;
+  at: number;
+}
+
+/** Whether `ot-llm-rerank` is configured or currently running and should be stopped/restarted around training. */
+export async function shouldManageRerank(ctx: Pick<DreamContext, 'config' | 'supervisor'>): Promise<boolean> {
+  if (ctx.config.engines.rerank_url) return true;
+  try {
+    const st = (await ctx.supervisor.status()).find((s) => s.unit === 'ot-llm-rerank');
+    return st?.state === 'active' || st?.state === 'activating';
+  } catch {
+    return false;
+  }
+}
 
 /** Tunables; defaults follow the spec (§4.7, shared DREAM constants). */
 export interface DreamTuning {

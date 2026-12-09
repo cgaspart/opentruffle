@@ -5,7 +5,7 @@ import { Spinner } from '../../components/ui/Spinner';
 import { useMarkRead, useNodes, useThread } from '../../lib/convo';
 import { latestReadableId } from '../../lib/convo-cache';
 import { qk } from '../../lib/query';
-import { isActiveRun, isTerminalRunStatus, useRunStore } from '../../lib/stores';
+import { isActiveRun, isTerminalRunStatus, useRunStore, useUiStore } from '../../lib/stores';
 import { errorMessage } from '../../lib/toast';
 import { buildRows, FAILED_RUN_STATUSES, type FailedRun, type FailedRunStatus } from '../convo/grouping';
 import { AssistantTurn, EventRow, PendingRow, RunStatusRow } from '../convo/Message';
@@ -38,6 +38,17 @@ export function MiniThread({ threadId }: { threadId: number }) {
   const active = isActiveRun(run);
   const status = run?.status;
   const runId = run?.runId;
+
+  // Report the inline card thread as currently viewed (suppresses duplicate global error toasts
+  // and keeps presence pings aware of the thread).
+  useEffect(() => {
+    useUiStore.getState().setViewingThread(threadId);
+    return () => {
+      if (useUiStore.getState().viewingThreadId === threadId) {
+        useUiStore.getState().setViewingThread(null);
+      }
+    };
+  }, [threadId]);
 
   // A `node.completed` that raced the first snapshot of this thread would leave a reply
   // streaming forever; re-read the thread once its run is over.

@@ -44,6 +44,10 @@ test.describe('app update', () => {
     await expect(dialog.getByRole('button', { name: 'Update', exact: true })).toHaveCount(0);
 
     await dialog.getByRole('button', { name: 'Reinstall' }).click();
+    const confirm = page.getByRole('dialog', { name: 'Reinstall Slack?' });
+    await expect(confirm).toBeVisible();
+    await expect(confirm).toContainText('saved accounts and credentials');
+    await confirm.getByRole('button', { name: 'Reinstall' }).click();
     await expect(dialog).toBeHidden();
     await expect.poll(async () => (await fake.state()).connections.filter((c) => c.app_id === 'com.slack')).toEqual([]);
     // The fresh install starts with the new source.

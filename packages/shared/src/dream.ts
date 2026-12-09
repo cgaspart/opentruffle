@@ -121,7 +121,7 @@ export const EvalResult = z.object({
   best: z.number(),
   delta: z.number(),
   /** Paired-bootstrap standard error of the delta (1,000 resamples). */
-  se: z.number(),
+  se: z.number().finite().nonnegative(),
   regressed: z.boolean(),
   improved: z.boolean(),
   n: z.number().int().optional(),
@@ -443,7 +443,7 @@ export type DreamDoctorReport = z.infer<typeof DreamDoctorReport>;
 /** `POST /dreams/doctor` (`ot dream doctor`). Runs for minutes: it stops the core engine. */
 export const DreamDoctorRequest = z.object({
   steps: z.number().int().min(1).max(100).optional(),
-  max_seq_len: z.number().int().min(128).optional(),
+  max_seq_len: z.number().int().min(128).max(16_384).optional(),
 });
 export type DreamDoctorRequest = z.infer<typeof DreamDoctorRequest>;
 

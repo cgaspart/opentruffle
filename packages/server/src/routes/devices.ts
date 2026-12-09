@@ -1,6 +1,12 @@
 import { type AgentApi, type DreamApi, routes, type SqlDb } from '@opentruffle/shared';
 import { Hono } from 'hono';
-import { type AuthEnv, type AuthServices, clearSessionCookie, toDevice } from '../auth/index.js';
+import {
+  type AuthEnv,
+  type AuthServices,
+  clearSessionCookie,
+  requireRecentIfSession,
+  toDevice,
+} from '../auth/index.js';
 import { HttpError, isSecureRequest, readJson, readParams } from '../http-util.js';
 import { audit } from '../state.js';
 
@@ -65,6 +71,7 @@ export function deviceRoutes(d: DeviceRoutesDeps): Hono<AuthEnv> {
   app.get(R['GET /api-keys'].path, (c) => c.json({ keys: apiKeys.list() }));
 
   app.post(R['POST /api-keys'].path, async (c) => {
+    requireRecentIfSession(c.get('principal'), d.now());
     const body = await readJson(c, R['POST /api-keys'].body);
     const created = apiKeys.create(body.label, body.scopes);
     audit(d.db, { now: d.now }, 'user', 'api_key.created', created.id, { scopes: created.scopes });

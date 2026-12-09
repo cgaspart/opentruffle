@@ -17,9 +17,10 @@
  * A marker file (`<data>/engines/long-context.json`) records that core runs in long-context mode,
  * so a core process that died mid-job restores the normal context at its next start (`recover`).
  */
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { EngineArgs, EngineProfile, InferenceDeps, OtConfig, Supervisor } from '@opentruffle/shared';
+import type { EngineArgs, EngineProfile, EngineUnit, InferenceDeps, OtConfig, Supervisor } from '@opentruffle/shared';
 import { PROFILES } from './profiles.js';
 
 /** Qwen4-35B-A3B's native context (docs/research/strix-models.md). */
@@ -45,7 +46,10 @@ export class LongContextError extends Error {
 }
 
 export interface LongContextOptions extends InferenceDeps {
-  supervisor: Supervisor & { profile?(): EngineProfile };
+  supervisor: Supervisor & {
+    profile?(): EngineProfile;
+    start(unit: EngineUnit, args?: EngineArgs, o?: { signal?: AbortSignal }): Promise<void>;
+  };
   /** Data directory (default `config.data_dir`); the marker goes to `<dataDir>/engines`. */
   dataDir?: string;
 }
@@ -55,8 +59,10 @@ export interface LongContextEngine {
   readonly maxTokens: number;
   /** Whether the active engine profile can run the mode (llama.cpp core: standard or lean). */
   available(): { ok: true } | { ok: false; reason: string };
-  /** Set while core runs (or is being switched to) the long context. */
+  /** Set while a long-context job or recovery actively owns the core engine. */
   active(): { since: number; ctx_total: number } | null;
+  /** True when the on-disk marker remains because a prior restore was skipped or failed. */
+  markerPending?(): boolean;
   /**
    * Restart core with the long context, run `fn`, then restart core with its normal context.
    * One at a time: a second call while one runs throws `LongContextError('busy')`.
@@ -71,10 +77,12 @@ export interface LongContextEngine {
        * waiting for a restart).
        */
       skipRestore?: () => boolean;
+      /** Cancels engine start/health-wait (e.g. on core shutdown). */
+      signal?: AbortSignal;
     },
   ): Promise<T>;
   /** Boot recovery: restore the normal context if a previous process left core in long mode. */
-  recover(): Promise<boolean>;
+  recover(o?: { signal?: AbortSignal }): Promise<boolean>;
 }
 
 interface Marker {
@@ -90,6 +98,7 @@ export function createLongContextEngine(o: LongContextOptions): LongContextEngin
   const markerPath = join(dir, 'long-context.json');
   let state: Marker | null = null;
   let busy = false;
+  let pendingMarker = existsSync(markerPath);
 
   const profile = (): EngineProfile => {
     try {
@@ -101,13 +110,23 @@ export function createLongContextEngine(o: LongContextOptions): LongContextEngin
 
   function writeMarker(m: Marker): void {
     mkdirSync(dir, { recursive: true });
-    const tmp = `${markerPath}.tmp-${process.pid}`;
+    const tmp = `${markerPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
     writeFileSync(tmp, `${JSON.stringify(m)}\n`, { mode: 0o640 });
     renameSync(tmp, markerPath);
+    pendingMarker = true;
+  }
+
+  function clearMarker(): void {
+    rmSync(markerPath, { force: true });
+    pendingMarker = false;
   }
 
   function readMarker(): Marker | null {
-    if (!existsSync(markerPath)) return null;
+    if (!existsSync(markerPath)) {
+      pendingMarker = false;
+      return null;
+    }
+    pendingMarker = true;
     try {
       const m = JSON.parse(readFileSync(markerPath, 'utf8')) as Partial<Marker>;
       return { since: Number(m.since) || 0, ctx_total: Number(m.ctx_total) || 0 };
@@ -116,11 +135,17 @@ export function createLongContextEngine(o: LongContextOptions): LongContextEngin
     }
   }
 
+  async function startCore(args?: EngineArgs, signal?: AbortSignal): Promise<void> {
+    if (signal) await o.supervisor.start('ot-llm-core', args, { signal });
+    else if (args) await o.supervisor.start('ot-llm-core', args);
+    else await o.supervisor.start('ot-llm-core');
+  }
+
   /** Core back on its normal launch environment; the marker goes once that worked. */
-  async function restore(): Promise<void> {
+  async function restore(signal?: AbortSignal): Promise<void> {
     await o.supervisor.stop('ot-llm-core');
-    await o.supervisor.start('ot-llm-core');
-    rmSync(markerPath, { force: true });
+    await startCore(undefined, signal);
+    clearMarker();
     state = null;
   }
 
@@ -138,7 +163,8 @@ export function createLongContextEngine(o: LongContextOptions): LongContextEngin
   return {
     maxTokens: LONG_CONTEXT_TOKENS,
     available,
-    active: () => (state ? { ...state } : null),
+    active: () => (busy && state ? { ...state } : null),
+    markerPending: () => pendingMarker || existsSync(markerPath),
     async run(fn, ro = {}) {
       if (busy) throw new LongContextError('busy', 'another long-context job is using the core engine');
       const av = available();
@@ -152,12 +178,14 @@ export function createLongContextEngine(o: LongContextOptions): LongContextEngin
         log.info('restarting the core engine with a long context', { ctx_total: args.ctx_total });
         try {
           await o.supervisor.stop('ot-llm-core');
-          await o.supervisor.start('ot-llm-core', args);
+          await startCore(args, ro.signal);
         } catch (e) {
           log.error('the core engine did not start with the long context; restoring it', { err: errorMessage(e) });
-          await restore().catch((re: unknown) =>
-            log.error('restoring the core engine failed', { err: errorMessage(re) }),
-          );
+          if (!ro.skipRestore?.() && !ro.signal?.aborted) {
+            await restore(ro.signal).catch((re: unknown) =>
+              log.error('restoring the core engine failed', { err: errorMessage(re) }),
+            );
+          }
           throw new LongContextError(
             'start_failed',
             `the core engine did not start with a ${args.ctx_total}-token context: ${errorMessage(e)}`,
@@ -173,7 +201,7 @@ export function createLongContextEngine(o: LongContextOptions): LongContextEngin
           ro.onPhase?.('restoring');
           log.info('restoring the core engine context');
           try {
-            await restore();
+            await restore(ro.signal);
           } catch (e) {
             // The marker stays: the next start of core (recover) tries again. The job's result
             // is still good, so this does not fail it.
@@ -190,16 +218,29 @@ export function createLongContextEngine(o: LongContextOptions): LongContextEngin
         await restoreAfter();
         return out;
       } finally {
+        state = null;
         busy = false;
       }
     },
-    async recover() {
+    async recover(ro = {}) {
       const m = readMarker();
       if (!m || busy) return false;
-      log.warn('core was left in long-context mode by a previous run; restoring its normal context');
+      const av = available();
+      if (!av.ok) {
+        log.warn('removing stale long-context marker on non-llama.cpp profile', { reason: av.reason });
+        clearMarker();
+        return false;
+      }
+      busy = true;
       state = m;
-      await restore();
-      return true;
+      try {
+        log.warn('core was left in long-context mode by a previous run; restoring its normal context');
+        await restore(ro.signal);
+        return true;
+      } finally {
+        state = null;
+        busy = false;
+      }
     },
   };
 }

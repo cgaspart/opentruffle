@@ -416,8 +416,13 @@ async function repl(ctx: Ctx, a: Args, initialThread: number): Promise<number> {
           });
           threadId = thread.id;
           ctx.err(`switched to side chat ${thread.id}`);
-        } else if (cmd === 'history') await printHistory(ctx, client, threadId, Number(arg) || 10);
-        else if (cmd === 'reset') {
+        } else if (cmd === 'history') {
+          const n = arg ? Number(arg) : 10;
+          if (!Number.isInteger(n) || n < 1 || n > 200) {
+            throw new UsageError('/history takes a positive integer between 1 and 200');
+          }
+          await printHistory(ctx, client, threadId, n);
+        } else if (cmd === 'reset') {
           await client.call('POST /threads/:id/reset', { params: { id: threadId }, body: { hard: arg === 'hard' } });
           ctx.err(arg === 'hard' ? 'thread reset (history deleted)' : 'thread context reset');
         } else if (cmd === 'approve' || cmd === 'reject') {
@@ -493,14 +498,15 @@ async function printThreads(ctx: Ctx, client: ApiClient, all: boolean): Promise<
 }
 
 async function printHistory(ctx: Ctx, client: ApiClient, threadId: number, limit: number): Promise<void> {
+  const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
   const { nodes } = await client.call('GET /threads/:id/nodes', {
     params: { id: threadId },
-    query: { limit: Math.min(200, Math.max(1, limit * 4)) },
+    query: { limit: Math.min(200, safeLimit * 4) },
   });
   const messages = nodes
     .filter((n) => n.kind === 'message' && (n.role === 'user' || n.role === 'assistant'))
     .sort((x, y) => x.id - y.id)
-    .slice(-limit);
+    .slice(-safeLimit);
   if (ctx.json) return ctx.printJson({ thread_id: threadId, messages });
   for (const n of messages) {
     ctx.out(`${n.role === 'user' ? 'you' : 'assistant'} (#${n.id}, ${new Date(n.created_at).toISOString()}):`);
@@ -662,7 +668,16 @@ pauses on a new approval. --return-on-approval exits 75 as soon as the run is pa
           const answer = await ctx.io.prompt(`Delete the history of thread ${threadLabel(threadId)} for good? [y/N] `);
           if (answer === null) throw new UsageError('--hard deletes history: confirm with --yes');
           if (!/^y(es)?$/i.test(answer.trim())) {
-            ctx.err('cancelled');
+            if (ctx.json) {
+              ctx.printJson({
+                ok: false,
+                exit_code: EXIT.error,
+                cancelled: true,
+                error: { code: 'cancelled', message: 'cancelled' },
+              });
+            } else {
+              ctx.err('cancelled');
+            }
             return EXIT.error;
           }
         }

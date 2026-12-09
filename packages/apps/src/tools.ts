@@ -6,6 +6,8 @@ import {
   JOB_TYPES,
   type JobCtx,
   type JSONSchema,
+  markTrustedUserAction,
+  stripUntrustedUserAction,
   type Tool,
   type ToolAnnotations,
   type ToolCtx,
@@ -15,7 +17,7 @@ import {
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { type AppsRuntime, connectionCtx, isRejectedRefresh } from './connections.js';
-import { setupRequest, signInRequest, USER_ACTION_KEY } from './convo.js';
+import { setupRequest, signInRequest } from './convo.js';
 import { appSlug, describeManifest, qualifiedToolName } from './manifest.js';
 import { contentToText, McpAuthError, McpUnavailableError } from './mcp-manager.js';
 
@@ -290,7 +292,7 @@ function signInResult(app: App, conn: Connection, content: string, detail?: stri
   return {
     content: `${content}. ${SIGN_IN_HINT}`,
     isError: true,
-    data: { [USER_ACTION_KEY]: signInRequest({ appId: app.id, appName: app.name, connection: conn, detail }) },
+    data: markTrustedUserAction({}, signInRequest({ appId: app.id, appName: app.name, connection: conn, detail })),
   };
 }
 
@@ -302,16 +304,21 @@ const needsAuth = (rt: AppsRuntime, conn: Connection) => rt.repo.connection(conn
 
 /** A built-in tool failed and its connection now needs sign-in (A5 tripped): add the prompt. */
 function withSignInPrompt(rt: AppsRuntime, app: App, conn: Connection, res: ToolResult): ToolResult {
-  if (!res.isError || !needsAuth(rt, conn)) return res;
+  const cleanData = stripUntrustedUserAction(res.data);
+  if (!res.isError || !needsAuth(rt, conn)) {
+    return cleanData === res.data ? res : { ...res, data: cleanData };
+  }
   const prompt = signInRequest({ appId: app.id, appName: app.name, connection: conn });
-  const data =
-    res.data && typeof res.data === 'object' && !Array.isArray(res.data)
-      ? { ...(res.data as Record<string, unknown>), [USER_ACTION_KEY]: prompt }
-      : { ...(res.data !== undefined ? { result: res.data } : {}), [USER_ACTION_KEY]: prompt };
+  const base =
+    cleanData && typeof cleanData === 'object' && !Array.isArray(cleanData)
+      ? (cleanData as Record<string, unknown>)
+      : cleanData !== undefined
+        ? { result: cleanData }
+        : {};
   return {
     ...res,
     content: `${res.content}\n${app.name} (${conn.label}) needs the user to sign in again. ${SIGN_IN_HINT}`,
-    data,
+    data: markTrustedUserAction(base, prompt),
   };
 }
 
@@ -365,9 +372,12 @@ export async function callAppTool(
       idempotent: entry.annotations.readOnlyHint === true || entry.annotations.idempotentHint === true,
     });
     await rt.authOk(conn.id);
+    // Strip untrusted `user_action` from remote/container MCP structuredContent (N-CR-1).
+    const safeStructured =
+      r.structuredContent !== undefined ? stripUntrustedUserAction(r.structuredContent) : undefined;
     return {
       content: contentToText(r) || (r.isError ? 'the tool failed without a message' : 'done'),
-      ...(r.structuredContent !== undefined ? { data: r.structuredContent } : {}),
+      ...(safeStructured !== undefined ? { data: safeStructured } : {}),
       ...(r.isError ? { isError: true } : {}),
     };
   } catch (err) {
@@ -465,6 +475,9 @@ export function appsToolProvider(d: AppsToolsDeps): ToolProvider {
         try {
           const s = await d.install(p.data.source);
           if (s.status === 'error') return errorResult(`installation failed: ${s.error}`);
+          if (s.status === 'cancelled') {
+            return errorResult(`installation was cancelled${s.error ? `: ${s.error}` : ''}`);
+          }
           if (s.status === 'done') {
             const tools = rt.repo.tools({ appId: s.app_id }).map((t) => t.qualified_name);
             return {
@@ -484,7 +497,7 @@ export function appsToolProvider(d: AppsToolsDeps): ToolProvider {
             content:
               `Installation of ${prompt.app_name} has started and needs the user (${s.prompt_type ?? 'setup'}). ` +
               'A setup prompt is shown in the conversation: ask them to finish it there (or in Settings → Apps).',
-            data: { ...s, [USER_ACTION_KEY]: prompt },
+            data: markTrustedUserAction({ ...s }, prompt),
           };
         } catch (err) {
           return errorResult(`installation failed: ${(err as Error).message}`);

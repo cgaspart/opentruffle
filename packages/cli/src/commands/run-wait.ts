@@ -184,7 +184,17 @@ async function waitOne(client: ApiClient, o: WaitOptions, runId: string, ctl: Ct
   if (o.throughApprovals) {
     if (first && Array.isArray(o.expectApprovals)) for (const id of o.expectApprovals) expected.add(id);
     if (first && o.expectApprovals === 'current') {
-      for (const id of await pendingApprovalIds(client, o, runId, signal)) expected.add(id);
+      for (;;) {
+        try {
+          for (const id of await pendingApprovalIds(client, o, runId, signal)) expected.add(id);
+          break;
+        } catch (err) {
+          if (signal.aborted || !isTransient(err)) throw err;
+          await o.sleep(backoff, signal);
+          backoff = Math.min(backoff * 2, 5000);
+        }
+      }
+      backoff = 250;
     }
   }
   /** Is the run parked on an approval nobody is expected to decide? */

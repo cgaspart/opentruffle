@@ -1,7 +1,7 @@
 import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, Tool } from '@opentruffle/shared';
 import { XMLParser } from 'fast-xml-parser';
 import { z } from 'zod';
-import { ensureOk, request } from '../web/http.js';
+import { ensureOk, readLimited, request } from '../web/http.js';
 import { clip, defineTool, READ, squash, ToolFailure, toMs } from '../web/kit.js';
 
 // ---------------------------------------------------------------------------
@@ -37,6 +37,8 @@ export interface ArxivFeed {
   papers: ArxivPaper[];
 }
 
+const MAX_ARXIV_BYTES = 5 * 1024 * 1024;
+
 const parser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
@@ -44,6 +46,12 @@ const parser = new XMLParser({
   textNodeName: '#text',
   parseTagValue: false,
   parseAttributeValue: false,
+  processEntities: {
+    enabled: true,
+    maxEntityCount: 0,
+    maxTotalExpansions: 10_000,
+    maxExpandedLength: 65_536,
+  },
   isArray: (name) => ['entry', 'author', 'link', 'category'].includes(name),
 });
 
@@ -150,7 +158,9 @@ export async function queryArxiv(
     ...(signal ? { signal } : {}),
   });
   await ensureOk(res, 'arXiv');
-  return parseArxivFeed(await res.text());
+  const { text: xmlText, truncated } = await readLimited(res, MAX_ARXIV_BYTES);
+  if (truncated) throw new ToolFailure('arXiv response exceeded size limit');
+  return parseArxivFeed(xmlText);
 }
 
 const year = (ms: number | null) => (ms ? new Date(ms).toISOString().slice(0, 10) : 'n.d.');

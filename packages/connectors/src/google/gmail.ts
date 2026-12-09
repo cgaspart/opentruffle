@@ -1,4 +1,5 @@
 import { addressParser } from 'postal-mime';
+import { MAX_EMAIL_ATTACHMENT_BYTES } from '../imap/attachments.js';
 import { ConnectorError, htmlToText, mapLimit, type Person, UserInputError } from '../imap/kit.js';
 import type { MailAttachment, MailMessage } from '../imap/mail.js';
 import { base64UrlDecode, base64UrlEncode, GOOGLE_HOSTS, type GoogleClient } from './api.js';
@@ -190,10 +191,14 @@ export class Gmail {
 
   /** `users.messages.attachments.get`: one attachment's bytes (attachment ids change between reads). */
   async attachment(messageId: string, attachmentId: string, signal?: AbortSignal): Promise<Buffer> {
-    const r = await this.client.get<{ size?: number; data?: string }>(
+    const r = await this.client.request<{ size?: number; data?: string }>(
+      'GET',
       this.url(`messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`),
-      undefined,
-      signal,
+      {
+        signal,
+        // Base64url expands binary bytes by ~4/3 plus JSON envelope overhead.
+        maxBytes: Math.ceil(MAX_EMAIL_ATTACHMENT_BYTES * 1.4) + 64 * 1024,
+      },
     );
     return base64UrlDecode(r.data ?? '');
   }

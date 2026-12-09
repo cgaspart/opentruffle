@@ -39,9 +39,11 @@ describe('proactive tools', () => {
       ].sort(),
     );
     for (const t of BULLETIN_ONLY_TOOLS) expect(names).toContain(t);
-    // Every tool is a local write at most: none needs the destructive approval path.
-    for (const t of h.agent.providers[0]!.tools({ threadKind: 'main' }))
-      expect(t.annotations?.destructiveHint).not.toBe(true);
+    // schedule_delete is destructive; all other proactive tools stay non-destructive (CR-2).
+    for (const t of h.agent.providers[0]!.tools({ threadKind: 'main' })) {
+      if (t.name === 'schedule_delete') expect(t.annotations?.destructiveHint).toBe(true);
+      else expect(t.annotations?.destructiveHint).not.toBe(true);
+    }
   });
 
   it('reminder_create reminds in the conversation it was set in', async () => {
@@ -93,6 +95,33 @@ describe('proactive tools', () => {
 
     const sys = h.p.automations.scheduleFor('backup')!;
     expect(await h.agent.runTool('schedule_update', { id: sys.id, name: 'mine' })).toMatchObject({ isError: true });
+    // CR-2: proactive/schedule triggers cannot modify system/app schedules even to toggle enabled,
+    // nor create schedules targeting Main (0) or System (-2) threads.
+    expect(
+      await h.agent.runTool('schedule_update', { id: sys.id, enabled: false }, { trigger: 'proactive' }),
+    ).toMatchObject({ isError: true });
+    expect(
+      await h.agent.runTool(
+        'schedule_create',
+        {
+          name: 'inject',
+          spec: { kind: 'interval', every: '1h' },
+          action: { type: 'prompt', prompt: 'x', thread_id: 0 },
+        },
+        { trigger: 'proactive' },
+      ),
+    ).toMatchObject({ isError: true });
+    expect(
+      await h.agent.runTool(
+        'schedule_create',
+        {
+          name: 'inject-sys',
+          spec: { kind: 'interval', every: '1h' },
+          action: { type: 'prompt', prompt: 'x', thread_id: -2 },
+        },
+        { trigger: 'schedule' },
+      ),
+    ).toMatchObject({ isError: true });
     expect(await h.agent.runTool('schedule_update', { id: sys.id, enabled: false })).toMatchObject({
       data: { schedule: { enabled: false } },
     });
@@ -132,14 +161,14 @@ describe('proactive tools', () => {
       body: JSON.stringify({
         name: 'Ping',
         spec: { kind: 'interval', every: '1h' },
-        action: { type: 'job', job: 't.x' },
+        action: { type: 'tool', tool: 'ha.c.ping', args: {} },
       }),
       headers: { 'content-type': 'application/json' },
     });
     expect(res.status).toBe(201);
     const { id } = (await res.json()) as Schedule;
     await h.clock.advanceAsync(HOUR);
-    expect(h.jobs.list({ type: 't.x' })).toHaveLength(1);
+    expect(h.agent.toolCalls.map((c) => c.name)).toContain('ha.c.ping');
     expect(h.p.scheduler.get(id)!.last_run_at).toBe(T0 + HOUR);
   });
 
@@ -227,6 +256,29 @@ describe('proactive http', () => {
       json({ name: 'x', spec: { kind: 'interval', every: '1h' }, action: { type: 'app_cycle', connection_id: 'c' } }),
     );
     expect(cycle.status).toBe(400);
+    // HI-7: POST/PATCH /schedules reject user 'job' actions and 'always' specs.
+    const jobRes = await app.request(
+      '/schedules',
+      json({ name: 'x', spec: { kind: 'interval', every: '1h' }, action: { type: 'job', job: 'system.backup' } }),
+    );
+    expect(jobRes.status).toBe(400);
+    const alwaysRes = await app.request(
+      '/schedules',
+      json({ name: 'x', spec: { kind: 'always' }, action: { type: 'prompt', prompt: 'hi' } }),
+    );
+    expect(alwaysRes.status).toBe(400);
+    const patchJob = await app.request(`/schedules/${s.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ action: { type: 'job', job: 'system.backup' } }),
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(patchJob.status).toBe(400);
+    const patchAlways = await app.request(`/schedules/${s.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ spec: { kind: 'always' } }),
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(patchAlways.status).toBe(400);
     const badCron = await app.request(
       '/schedules',
       json({ name: 'x', spec: { kind: 'cron', expr: 'x' }, action: { type: 'prompt', prompt: 'x' } }),

@@ -24,6 +24,20 @@ import { localCaSha256, prettyFingerprint } from './auth.js';
  * the engines and rolls back on failure (docs/install.md, "Profiles").
  */
 
+function cancelled(ctx: Ctx): number {
+  if (ctx.json) {
+    ctx.printJson({
+      ok: false,
+      exit_code: EXIT.error,
+      cancelled: true,
+      error: { code: 'cancelled', message: 'cancelled' },
+    });
+  } else {
+    ctx.err('cancelled');
+  }
+  return EXIT.error;
+}
+
 async function confirm(ctx: Ctx, question: string, yes: boolean, word?: string): Promise<boolean> {
   if (yes) return true;
   const answer = await ctx.io.prompt(question);
@@ -380,10 +394,7 @@ export const resetCommand: Command = {
       bool(a, 'yes'),
       'RESET',
     );
-    if (!ok) {
-      ctx.err('cancelled');
-      return EXIT.error;
-    }
+    if (!ok) return cancelled(ctx);
     await ctx.client().call('POST /system/factory-reset', { body: { keep_models: keep, confirm: 'RESET' } });
     if (ctx.json) ctx.printJson({ ok: true, keep_models: keep });
     else ctx.out('factory reset started; the box restarts into onboarding');
@@ -474,7 +485,7 @@ export const updateCommand: Command = {
       maxPositionals: 0,
       options: { yes: { type: 'boolean', short: 'y', description: 'do not ask for confirmation' } },
       async run(ctx, a) {
-        if (!(await confirm(ctx, 'Apply the update now? Core restarts. [y/N] ', bool(a, 'yes')))) return EXIT.error;
+        if (!(await confirm(ctx, 'Apply the update now? Core restarts. [y/N] ', bool(a, 'yes')))) return cancelled(ctx);
         const u = await ctx.client().call('POST /system/updates/apply');
         if (ctx.json) ctx.printJson(u);
         else if (u.downloading)
@@ -649,7 +660,7 @@ const clearOther: Command = {
         bool(a, 'yes'),
       ))
     ) {
-      return EXIT.error;
+      return cancelled(ctx);
     }
     for (const d of others) await client.call('DELETE /devices/:id', { params: { id: d.id } });
     if (ctx.json) ctx.printJson({ ok: true, removed: others.map((d) => d.id) });

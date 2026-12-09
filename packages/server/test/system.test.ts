@@ -109,6 +109,7 @@ describe('SystemService', () => {
       expect(settings.get('remote').enabled).toBe(false);
       expect(run.calls.map((c) => [c.cmd, ...c.args].join(' '))).toEqual([
         'systemctl start opentruffle-airgap.service',
+        'tailscale serve reset',
         'tailscale down',
         'systemctl start opentruffle-airgap-status.service',
       ]);

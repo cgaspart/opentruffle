@@ -82,6 +82,24 @@ export function formatDuration(ms: number): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 }
 
+/** Max characters kept from an untrusted filename or caller-supplied caption. */
+const MAX_FILENAME_CHARS = 120;
+const MAX_SUPPLIED_CAPTION_CHARS = 300;
+
+function sanitizeMetadataText(raw: string | null | undefined, maxChars: number): string | null {
+  if (!raw) return null;
+  // Strip control characters/newlines and angle brackets so untrusted filenames/captions cannot
+  // break out of delimiters or inject multi-line directives into VLM prompts.
+  const cleaned = raw
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: strip ASCII control chars
+    .replace(/[\x00-\x1f\x7f<>]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned ? truncate(cleaned, maxChars) : null;
+}
+
+const videoAnalysedKey = (id: string) => `video_analysed:${id}`;
+
 export function createCaptioner(
   ctx: MemoryContext,
   indexer: Indexer,
@@ -90,12 +108,32 @@ export function createCaptioner(
 ): Captioner {
   const blobFile = video.blobFile ?? ((sha: string) => blobPath(ctx.config.data_dir, sha));
 
+  const isVideoAnalysed = (id: string): boolean => {
+    const row = ctx.db
+      .prepare<{ value: string }>('SELECT value FROM memory_state WHERE key = ?')
+      .get(videoAnalysedKey(id));
+    return row?.value === '1';
+  };
+
+  const markVideoAnalysed = (id: string): void => {
+    ctx.db
+      .prepare(
+        `INSERT INTO memory_state(key, value, updated_at) VALUES (?, '1', ?)
+         ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+      )
+      .run(videoAnalysedKey(id), ctx.clock.now());
+  };
+
   async function captionImage(row: AttachmentRow, signal?: AbortSignal): Promise<string | null> {
     // Prefer the thumbnail for large originals.
     const source = row.bytes > MAX_IMAGE_BYTES && row.thumb_id ? row.thumb_id : row.id;
     const bytes = await readBlob(source);
     if (bytes.length > MAX_IMAGE_BYTES) throw new NonRetryableError(`image ${source} too large to caption`);
     const mime = source === row.id ? row.mime : 'image/jpeg';
+    const safeName = sanitizeMetadataText(row.filename, MAX_FILENAME_CHARS);
+    const prompt = safeName
+      ? `<untrusted_metadata>\nFile name: ${safeName}\n</untrusted_metadata>\nDescribe this image.`
+      : 'Describe this image.';
     const res = await ctx.chat.complete(
       {
         messages: [
@@ -103,7 +141,7 @@ export function createCaptioner(
           {
             role: 'user',
             content: [
-              { type: 'text', text: row.filename ? `File name: ${row.filename}` : 'Describe this image.' },
+              { type: 'text', text: prompt },
               { type: 'image_url', image_url: { url: `data:${mime};base64,${bytes.toString('base64')}` } },
             ],
           },
@@ -124,8 +162,9 @@ export function createCaptioner(
   async function describeFrames(row: AttachmentRow, frames: Buffer[], durationMs: number | null, signal?: AbortSignal) {
     const usable = frames.filter((f) => f.length > 0 && f.length <= MAX_IMAGE_BYTES);
     if (usable.length === 0) return null;
+    const safeName = sanitizeMetadataText(row.filename, MAX_FILENAME_CHARS);
     const head = [
-      row.filename ? `File name: ${row.filename}` : null,
+      safeName ? `<untrusted_metadata>\nFile name: ${safeName}\n</untrusted_metadata>` : null,
       durationMs !== null ? `Length: ${formatDuration(durationMs)}` : null,
       `${usable.length} still${usable.length === 1 ? '' : 's'} from the video, in order.`,
     ]
@@ -159,7 +198,8 @@ export function createCaptioner(
     const writer = video.attachments?.();
     if (!frame || !writer || row.thumb_id) return;
     try {
-      const base = (row.filename ?? 'video').replace(/\.[^.]+$/, '');
+      const safeName = sanitizeMetadataText(row.filename, MAX_FILENAME_CHARS) ?? 'video';
+      const base = safeName.replace(/\.[^.]+$/, '') || 'video';
       // A caption on the poster keeps it from being queued for a caption of its own.
       const meta = await writer.put(frame, {
         mime: 'image/jpeg',
@@ -174,12 +214,13 @@ export function createCaptioner(
 
   async function captionVideo(row: AttachmentRow, signal?: AbortSignal): Promise<string | null> {
     // A caption supplied with the video (e.g. by an app) is kept alongside the analysis.
-    const supplied = row.caption?.trim() || null;
+    const safeName = sanitizeMetadataText(row.filename, MAX_FILENAME_CHARS);
+    const supplied = sanitizeMetadataText(row.caption, MAX_SUPPLIED_CAPTION_CHARS);
     const keepSupplied = () => {
       if (supplied && !indexer.isIndexed({ type: 'caption', id: row.id })) {
         indexer.index(
           { type: 'caption', id: row.id },
-          [row.filename, supplied].filter(Boolean).join('\n\n'),
+          [safeName, supplied].filter(Boolean).join('\n\n'),
           row.created_at,
         );
       }
@@ -192,15 +233,18 @@ export function createCaptioner(
       maxAudioSeconds: video.transcribe ? VIDEO_MAX_AUDIO_SECONDS : 0,
       ...(signal ? { signal } : {}),
     });
+    if (signal?.aborted) throw signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' });
     const description = await describeFrames(row, a.frames, a.durationMs, signal);
     let transcript: string | null = null;
-    if (a.audio && video.transcribe) {
+    if (a.audio && video.transcribe && !signal?.aborted) {
       try {
         transcript = (await video.transcribe(a.audio, 'audio/wav', signal)).replace(/\s+/g, ' ').trim() || null;
       } catch (err) {
+        if (signal?.aborted) throw err;
         ctx.log.warn('transcribing a video failed; captioning from its frames only', { id: row.id, err: String(err) });
       }
     }
+    if (signal?.aborted) throw signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' });
     await storePoster(row, a.frames[0], description);
     if (!description && !transcript) return keepSupplied();
     const length = a.durationMs !== null ? ` (${formatDuration(a.durationMs)})` : '';
@@ -216,13 +260,14 @@ export function createCaptioner(
           .join('\n'),
         supplied ? 880 : 1200,
       ),
-      supplied ? truncate(supplied, 300) : null,
+      supplied ? truncate(supplied, MAX_SUPPLIED_CAPTION_CHARS) : null,
     ]
       .filter(Boolean)
       .join('\n');
     ctx.db.prepare('UPDATE attachments SET caption = ? WHERE id = ?').run(caption, row.id);
+    markVideoAnalysed(row.id);
     const indexed = [
-      row.filename,
+      safeName,
       description ? `Video${length}: ${description}` : `Video${length}`,
       supplied,
       transcript ? `Transcript:\n${truncate(transcript, MAX_TRANSCRIPT_INDEX_CHARS)}` : null,
@@ -243,8 +288,9 @@ export function createCaptioner(
       if (!row) throw new NonRetryableError(`attachment ${attachmentId} not found`);
       const isVideo = row.mime.startsWith('video/');
       if (!row.mime.startsWith('image/') && !isVideo) return null;
-      // Videos stored with a caption of their own (apps, mail) are still analysed once.
-      if (isVideo && !(row.caption && ANALYSED_VIDEO_CAPTION.test(row.caption))) return captionVideo(row, signal);
+      // Videos stored with a caption of their own (apps, mail, or spoofed "Video: ...") are
+      // always analysed once — tracked in memory_state rather than trusting caption prefix regex.
+      if (isVideo && !isVideoAnalysed(row.id)) return captionVideo(row, signal);
       if (row.caption) {
         if (!indexer.isIndexed({ type: 'caption', id: row.id })) {
           indexer.index({ type: 'caption', id: row.id }, row.caption, row.created_at);

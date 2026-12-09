@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { ApiKeyScope, PORTS, type RouteResponse } from '@opentruffle/shared';
 import { type Args, bool, type Command, list, str } from '../command.js';
 import type { Ctx } from '../context.js';
-import { readCredentials, removeCredentials, writeCredentials } from '../credentials.js';
+import { readCredentialsLenient, removeCredentials, writeCredentials } from '../credentials.js';
 import { ApiCallError, CliError, EXIT, errorMessage, UsageError } from '../exit.js';
 import type { ApiClient } from '../http/client.js';
 
@@ -116,7 +116,19 @@ interface Target {
 
 function resolveTarget(ctx: Ctx, a: Args, positional?: string): Target {
   const raw = positional ?? ctx.opts.url ?? ctx.env.OT_URL;
-  const url = raw ? normalizeBoxUrl(raw) : ctx.baseUrl();
+  let url: string;
+  if (raw) {
+    url = normalizeBoxUrl(raw);
+  } else {
+    try {
+      url = ctx.baseUrl();
+    } catch {
+      // Corrupt cli.json must not prevent `ot login` recovery: fall back to config/loopback (MD-34).
+      const c = ctx.configLenient();
+      const host = c.server.host === '0.0.0.0' || c.server.host === '::' ? '127.0.0.1' : c.server.host;
+      url = `http://${host.includes(':') ? `[${host}]` : host}:${c.server.port ?? PORTS.core}`;
+    }
+  }
   const explicitCa = ctx.opts.ca ?? str(a, 'ca') ?? ctx.env.OT_CA_FILE;
   const caFile = explicitCa ? resolve(ctx.deps.cwd, explicitCa) : localCaFile(ctx, url);
   return { url, caFile };
@@ -219,11 +231,43 @@ async function bootstrapCa(ctx: Ctx, a: Args, t: Target): Promise<Target> {
 }
 
 async function probe(ctx: Ctx, t: Target, a?: Args): Promise<{ status: AuthStatusOut; target: Target }> {
+  const expectedFp = a ? str(a, 'ca-fingerprint') : undefined;
+  const fetchCa = a ? bool(a, 'fetch-ca') : false;
+  // Whenever --ca-fingerprint is explicitly provided, ALWAYS verify the CA fingerprint BEFORE
+  // probing or sending credentials, even if OS/public roots or a local CA would otherwise succeed (N-HI-6).
+  if (expectedFp) {
+    if (!t.url.startsWith('https://')) {
+      throw new UsageError('--ca-fingerprint requires an https:// URL');
+    }
+    const explicitCa = ctx.opts.ca ?? (a ? str(a, 'ca') : undefined) ?? ctx.env.OT_CA_FILE;
+    if (explicitCa && t.caFile) {
+      const { fp } = parseFetchedCa(readCa(t.caFile), t.caFile);
+      if (normalizeFingerprint(expectedFp) !== fp) {
+        throw new CliError(
+          `the CA certificate in ${t.caFile} has fingerprint ${prettyFingerprint(fp)}, not the one given: not trusting it`,
+          EXIT.auth,
+        );
+      }
+      return { status: await anonClient(ctx, t).call('GET /auth/status', { timeoutMs: 15_000 }), target: t };
+    }
+    const trusted = await bootstrapCa(ctx, a!, { url: t.url, caFile: undefined });
+    return {
+      status: await anonClient(ctx, trusted).call('GET /auth/status', { timeoutMs: 15_000 }),
+      target: trusted,
+    };
+  }
+  if (fetchCa && t.url.startsWith('https://') && !t.caFile) {
+    const trusted = await bootstrapCa(ctx, a!, t);
+    return {
+      status: await anonClient(ctx, trusted).call('GET /auth/status', { timeoutMs: 15_000 }),
+      target: trusted,
+    };
+  }
   try {
     return { status: await anonClient(ctx, t).call('GET /auth/status', { timeoutMs: 15_000 }), target: t };
   } catch (err) {
     if (err instanceof CliError && err.exitCode === EXIT.auth && !t.caFile && t.url.startsWith('https://')) {
-      if (a && (str(a, 'ca-fingerprint') || bool(a, 'fetch-ca'))) {
+      if (a && fetchCa) {
         const trusted = await bootstrapCa(ctx, a, t);
         return {
           status: await anonClient(ctx, trusted).call('GET /auth/status', { timeoutMs: 15_000 }),
@@ -298,12 +342,14 @@ async function login(ctx: Ctx, a: Args, target: Target): Promise<number> {
   const secret = await passphrase(ctx, a);
   const client = anonClient(ctx, t);
   const deviceName = str(a, 'device-name') ?? `ot CLI on ${ctx.deps.hostname}`;
+  let tempDeviceId: string | undefined;
   try {
     // `return_token`: the session token in the body, so the CLI needs no cookie jar (an older core
     // ignores the flag and only sets the cookie, which is still read).
     const r = await client.call('POST /auth/login', {
       body: { passphrase: secret, device_name: deviceName.slice(0, 100), return_token: true },
     });
+    tempDeviceId = r.session?.device_id;
     if (r.token) client.useSessionToken(r.token);
   } catch (err) {
     if (err instanceof ApiCallError && err.status === 401) throw new CliError('wrong passphrase', EXIT.auth);
@@ -316,10 +362,14 @@ async function login(ctx: Ctx, a: Args, target: Target): Promise<number> {
       body: { label: `ot CLI (${ctx.deps.hostname})`.slice(0, 100), scopes },
     });
   } finally {
-    // The session existed only to mint the key.
+    // Clean up both the temporary device row and session created only to mint the key (MD-34).
+    if (tempDeviceId) {
+      await client.call('DELETE /devices/:id', { params: { id: tempDeviceId } }).catch(() => undefined);
+    }
     await client.call('POST /auth/logout').catch(() => undefined);
   }
-  const previous = readCredentials(file);
+  // Ignore a corrupt cli.json so `ot login` can always recover and save the newly minted key (MD-34).
+  const previous = readCredentialsLenient(file);
   writeCredentials(file, {
     url: t.url,
     api_key: created.key,
@@ -327,7 +377,15 @@ async function login(ctx: Ctx, a: Args, target: Target): Promise<number> {
     ...(t.caFile ? { ca_file: t.caFile } : {}),
     created_at: ctx.deps.now(),
   });
-  if (previous?.key_id && previous.url === t.url) {
+  let sameBox = false;
+  if (previous?.key_id) {
+    try {
+      sameBox = normalizeBoxUrl(previous.url).toLowerCase() === t.url.toLowerCase();
+    } catch {
+      sameBox = previous.url.trim().replace(/\/+$/, '').toLowerCase() === t.url.toLowerCase();
+    }
+  }
+  if (previous?.key_id && sameBox) {
     // Replace the key a previous login minted on the same box.
     await ctx
       .client({ baseUrl: t.url, apiKey: created.key, ...(t.caFile ? { ca: readCa(t.caFile) } : {}) })

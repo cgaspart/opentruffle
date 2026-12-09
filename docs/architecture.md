@@ -335,7 +335,7 @@ isWrite   = not readOnlyHint, or destructiveHint, or an always-write tool (payme
 read                                     → allow
 write and effective = read_only          → deny
 write from a proactive or scheduled run
-  without allow_proactive_writes         → ask for approval
+  without allow_proactive_writes         → ask for approval (applies to mutating built-in and app tools)
 write and effective = read_write         → allow (payment tools ask unless under the auto-pay limit)
 write and effective = auto_review        → a reviewer pass on slot 3 allows or escalates to approval
 ```
@@ -344,15 +344,22 @@ Every decision goes to `audit_log`. A rejected approval becomes a reflector sign
 learn what you do not want.
 
 **Browser and sandbox.** `packages/browser` drives agent-browser with Chromium in the
-`ot-browser` container. Each site gets a persistent profile, and you sign in yourself through
-noVNC, proxied and authenticated at `/api/browser/vnc`. Signing in is not a licence to browse:
-once a profile holds a sign-in, the browser tools only open sites you granted for that profile
-(`site-grants.ts`, Settings → Browser); profiles nobody signed in to browse anonymously. Browser
-tools classify each call (`Tool.classify`): following links and filling fields are ordinary
-writes, submits are destructive, and purchase buttons count as payments for the gate. `packages/sandbox` runs
-self-authored Python tools (`tools/<name>/tool.py`) in a throwaway container with a 60 s timeout
-and 1 GB of memory. Tools reach other tools only through an RPC bridge that goes back through the
-permission gate, and never see raw credentials.
+`ot-browser` container, configured with rootless Podman host-gateway isolation
+(`pasta:--no-map-gw`, `--no-hosts`) so browser workloads cannot reach host loopback services
+(`127.0.0.1:7300..7307`). Each site gets a persistent profile, and you sign in yourself through
+noVNC: the viewer page at `/api/browser/vnc` launches a headed session only on a CSRF-protected
+`POST /api/browser/vnc/start` request that mints a short-lived, single-use, profile-bound
+WebSocket token. Signing in is not a licence to browse: once a profile holds a sign-in, the
+browser tools only open sites you granted for that profile (`site-grants.ts`, Settings → Browser,
+stored on the host side outside the container-writable `/profiles` volume); profiles nobody
+signed in to browse anonymously. Browser tools classify each call (`Tool.classify`): purchase
+actions are checked before navigation roles and count as payments for the gate, submits are
+destructive, and following links or filling fields are ordinary writes. `packages/sandbox` runs
+self-authored Python tools (`tools/<name>/tool.py`) in a throwaway `--network none` container
+(with `pasta:--no-map-gw`, `--no-hosts` and read-only root + `noexec` tmpfs) with a 60 s timeout
+and 1 GB of memory. Tools reach other tools only through an `ot.call_tool` RPC bridge restricted
+to an explicit capability allowlist (with shared recursive call budgets across nested `tool_run`
+calls), going back through the permission gate and never seeing raw credentials.
 
 ## 8. Map
 
@@ -475,24 +482,32 @@ payloads, which also work on iOS without a service worker.
 ## 12. Security and privacy
 
 - **Authentication** (`server/src/auth`): a passphrase hashed with argon2id, passkeys
-  (WebAuthn), 10 single-use recovery codes, sliding sessions in an HttpOnly cookie, and API keys
-  with scopes (`infer`, `mcp`, `shortcuts`, `api`, `admin`). Cookie-authenticated writes must come
-  from the PWA's own origin. Requests are rate limited per client, with a tight budget on the
-  sign-in routes. Being on the tailnet is not enough: every request is authenticated. Routes
-  that manage credentials or replace the database (passphrase, passkeys, recovery codes, API
-  keys, secrets, factory reset, restore) take a browser session or an `admin` key, never a plain
-  `api` key.
+  (WebAuthn with user verification required), 10 single-use recovery codes, sliding sessions in
+  an HttpOnly cookie, and API keys with scopes (`infer`, `mcp`, `shortcuts`, `api`, `admin`).
+  Cookie-authenticated writes must come from the PWA's own origin. Requests are rate limited per
+  client, with a tight budget on the sign-in routes. Being on the tailnet is not enough: every
+  request is authenticated. All privileged routes listed in `CREDENTIAL_ROUTE_KEYS`
+  (`packages/shared/src/api.ts`) — credentials and auth (passphrase, passkeys, recovery codes,
+  API keys, devices, vault secrets), box posture (`PUT /settings`, air-gap, remote access,
+  permissions, browser profiles and site grants), app and sandbox lifecycle (install, update,
+  bundles, uninstall, data purge, self-authored tool management), engine/Dream/long-job controls
+  (model profile, Dream doctor/run/wake/settings, adapter activation/reset, long jobs), and
+  operations (updates, backups, exports, restore, logs, factory reset) — require a browser
+  session or an `admin`-scoped key, never a plain `api` key.
 - **LAN trust bootstrap.** The LAN CA is name-constrained to `.local` names, `localhost` and
   private addresses. `GET /api/system/lan/ca.crt` serves it without a sign-in, but clients never
   trust it for having downloaded it: they pin it by its SHA-256 fingerprint, which Settings →
   Remote access shows and `ot status` prints on the box. `ot login --ca-fingerprint` (or
   `--fetch-ca` with a confirmation on the terminal) keeps only that one certificate.
-- **Loopback only.** Engines, SearXNG and the browser listen on `127.0.0.1` only. App containers
-  run on the `ot-apps` Podman network. On Linux their MCP port is not published: core relays it
-  from the rootless network namespace through a Unix socket, fronted by a 127.0.0.1 proxy that
-  only forwards requests carrying the connection's app token. Where no rootless namespace exists
-  (a remote Podman client) the port is published on a random loopback port instead, still guarded
-  by the app token. Core is the only way in from outside.
+- **Loopback only and host-gateway isolation.** Engines, SearXNG and the browser listen on
+  `127.0.0.1` only. Engine, browser and sandbox containers disable rootless Podman's host-gateway
+  loopback mapping (`pasta:--no-map-gw`, `--no-hosts`) so container workloads cannot reach host
+  `127.0.0.1:7300..7307` via `host.containers.internal`. App containers run on the `ot-apps`
+  Podman network. On Linux their MCP port is not published: core relays it from the rootless
+  network namespace through a Unix socket, fronted by a 127.0.0.1 proxy that only forwards
+  requests carrying the connection's app token. Where no rootless namespace exists (a remote
+  Podman client) the port is published on a random loopback port instead, still guarded by the
+  app token. Core is the only way in from outside.
 - **Secrets** live in the age-encrypted vault, whose key is sealed with `systemd-creds`. App
   containers get their secrets as environment variables at start, and self-authored tools never
   get them.

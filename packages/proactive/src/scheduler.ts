@@ -18,6 +18,7 @@ import { z } from 'zod';
 import { type ProactiveContext, stateDelete, stateGet, stateSet, threadInfo, userTimeZone } from './context.js';
 import { notifyReminder, reminderKey, reminderMeta, reminderSchedule, saveReminderMeta } from './reminders.js';
 import { allowedAt, fitAllowed, nextTick, ticksBetween, validateCron } from './schedule-time.js';
+import { isAllowedReadOnlyTool } from './tool-index.js';
 import { durationMs, errorMessage, MINUTE, parseJson, truncate } from './util.js';
 
 /**
@@ -50,6 +51,9 @@ export const ALWAYS_WATCHDOG_MS = 5 * MINUTE;
 export const RUN_WAIT_MS = 30 * MINUTE;
 /** Interval schedules may not fire more often than this. */
 export const MIN_INTERVAL_MS = 30_000;
+/** Stagger between overdue schedules armed at boot/wake to prevent catch-up storms (MD-4). */
+export const OVERDUE_STAGGER_MS = 2_000;
+const MAX_OVERDUE_STAGGER_MS = 60_000;
 
 export class ScheduleNotFoundError extends Error {
   override name = 'ScheduleNotFoundError';
@@ -151,10 +155,24 @@ const automationThreadKey = (id: string) => `schedule_thread:${id}`;
  * Pass `at` (the current instant and user timezone) to check that a recurring spec fires again.
  */
 export function checkSpec(spec: ScheduleSpec, at?: { now: number; tz: string }): void {
-  if (spec.kind === 'interval' && durationMs(spec.every) < MIN_INTERVAL_MS) {
-    throw new ScheduleValidationError(`interval must be at least ${MIN_INTERVAL_MS / 1000}s`);
+  if (spec.kind === 'interval') {
+    let ms: number;
+    try {
+      ms = durationMs(spec.every);
+    } catch (err) {
+      throw new ScheduleValidationError(errorMessage(err));
+    }
+    if (ms < MIN_INTERVAL_MS) {
+      throw new ScheduleValidationError(`interval must be at least ${MIN_INTERVAL_MS / 1000}s`);
+    }
   }
-  if (spec.kind === 'always' && spec.restart_backoff) durationMs(spec.restart_backoff);
+  if (spec.kind === 'always' && spec.restart_backoff) {
+    try {
+      durationMs(spec.restart_backoff);
+    } catch (err) {
+      throw new ScheduleValidationError(errorMessage(err));
+    }
+  }
   if (spec.kind === 'cron') {
     try {
       validateCron(spec.expr);
@@ -252,10 +270,10 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
     timers.delete(id);
   };
 
-  const arm = (s: Schedule) => {
+  const arm = (s: Schedule, minDelay = 0) => {
     disarm(s.id);
     if (!isStarted || !s.enabled || s.next_run_at === null) return;
-    const delay = Math.max(0, s.next_run_at - clock.now());
+    const delay = Math.max(minDelay, s.next_run_at - clock.now());
     const cancel = clock.setTimeout(
       () => {
         timers.delete(s.id);
@@ -267,7 +285,7 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
   };
 
   /** Recompute and persist next_run_at, then (re)arm. */
-  const reschedule = (id: string, anchor?: number): Schedule | undefined => {
+  const reschedule = (id: string, anchor?: number, minDelay = 0): Schedule | undefined => {
     const s = get(id);
     if (!s) {
       disarm(id);
@@ -289,7 +307,7 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
     }
     writeNext(id, next);
     const updated = { ...s, next_run_at: next };
-    arm(updated);
+    arm(updated, minDelay);
     return updated;
   };
 
@@ -354,6 +372,9 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
     runRecord: string,
   ): Promise<{ wake: true; context?: string } | { wake: false } | { error: string }> => {
     if (!s.gate_tool) return { wake: true };
+    if (!isAllowedReadOnlyTool(db, s.gate_tool)) {
+      return { error: `gate ${s.gate_tool} is not a known read-only tool; gates must be read-only` };
+    }
     let res: Awaited<ReturnType<typeof agent.callTool>>;
     try {
       res = await agent.callTool(
@@ -550,10 +571,24 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
     db.prepare("UPDATE schedules SET last_status = 'error' WHERE last_status = 'running'").run();
   };
 
-  const parseCreate = (input: unknown): z.infer<typeof ScheduleCreate> => {
+  const checkOwnerPolicy = (owner: ScheduleOwner, c: z.infer<typeof ScheduleCreate>): void => {
+    if (owner === 'user') {
+      if (c.action.type !== 'prompt' && c.action.type !== 'tool') {
+        throw new ScheduleValidationError(
+          `user schedules only support prompt and tool actions (got "${c.action.type}")`,
+        );
+      }
+      if (c.spec.kind === 'always') {
+        throw new ScheduleValidationError('user schedules cannot use spec kind "always"');
+      }
+    }
+  };
+
+  const parseCreate = (input: unknown, owner: ScheduleOwner): z.infer<typeof ScheduleCreate> => {
     const r = ScheduleCreate.safeParse(input);
     if (!r.success) throw new ScheduleValidationError(`invalid schedule: ${z.prettifyError(r.error)}`);
     checkSpec(r.data.spec, { now: clock.now(), tz: tz() });
+    checkOwnerPolicy(owner, r.data);
     return r.data;
   };
 
@@ -573,19 +608,24 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
     started: () => isStarted,
 
     rearmAll() {
+      const now = clock.now();
+      let overdue = 0;
       for (const s of list()) {
         if (!s.enabled) {
           disarm(s.id);
           if (s.next_run_at !== null) writeNext(s.id, null);
           continue;
         }
-        reschedule(s.id);
+        const next = computeNext(s, now);
+        const stagger =
+          next !== null && next <= now ? Math.min(overdue++ * OVERDUE_STAGGER_MS, MAX_OVERDUE_STAGGER_MS) : 0;
+        reschedule(s.id, undefined, stagger);
       }
     },
 
     create(input) {
       const { owner = 'user', app_id = null, ...rest } = input;
-      const c = parseCreate(rest);
+      const c = parseCreate(rest, owner);
       if (owner === 'app' && !app_id) throw new ScheduleValidationError('app schedules need an app_id');
       const now = clock.now();
       const id = ctx.newId();
@@ -617,7 +657,7 @@ export function createScheduler(ctx: ProactiveContext): ProactiveScheduler {
         gate_tool: patch.gate_tool === undefined ? cur.gate_tool : patch.gate_tool,
         enabled: patch.enabled ?? cur.enabled,
       };
-      const c = parseCreate(merged);
+      const c = parseCreate(merged, cur.owner);
       db.prepare(
         'UPDATE schedules SET name = ?, kind = ?, spec = ?, action = ?, gate_tool = ?, enabled = ? WHERE id = ?',
       ).run(

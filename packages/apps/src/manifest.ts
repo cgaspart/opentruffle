@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { AppManifest, type AppManifestParsed, type InstallStepParsed, type StepScope } from '@opentruffle/shared';
 import { parse as parseYaml } from 'yaml';
@@ -195,11 +195,74 @@ export function resolveInside(base: string, rel: string): string | null {
   return target === root || target.startsWith(root + sep) ? target : null;
 }
 
-/** Read `opentruffle.app.yaml` from an app directory. */
+/** Reject untrusted regex patterns prone to catastrophic backtracking (ReDoS). */
+export function isSafeValidatorRegex(pattern: string): boolean {
+  if (pattern.length > 256) return false;
+  // Disallow backreferences (NP-complete matching) and consecutive quantifiers like `a++`, `a+*`, `a{1,5}+`.
+  if (/\\[1-9]/.test(pattern)) return false;
+  if (/[+*?}]\s*[+*{]/.test(pattern)) return false;
+  // Detect any group containing a quantifier or alternation that is itself quantified.
+  let depth = 0;
+  const hasQuantOrAlt: boolean[] = [];
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (c === '\\') {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (c === ']') inClass = false;
+      continue;
+    }
+    if (c === '[') {
+      inClass = true;
+      continue;
+    }
+    if (c === '(') {
+      depth++;
+      hasQuantOrAlt.push(false);
+      continue;
+    }
+    if (c === ')') {
+      const inner = hasQuantOrAlt.pop() ?? false;
+      depth = Math.max(0, depth - 1);
+      const next = pattern[i + 1];
+      if (inner && (next === '+' || next === '*' || next === '{')) return false;
+      if (inner && hasQuantOrAlt.length > 0) hasQuantOrAlt[hasQuantOrAlt.length - 1] = true;
+      continue;
+    }
+    if (depth > 0 && (c === '+' || c === '*' || c === '{' || c === '|')) {
+      hasQuantOrAlt[hasQuantOrAlt.length - 1] = true;
+    }
+  }
+  return true;
+}
+
+const MAX_MANIFEST_BYTES = 256 * 1024;
+
+/** Read `opentruffle.app.yaml` from an app directory (refusing symlinks and oversized files). */
 export function readManifestDir(dir: string): LoadedManifest {
   for (const name of MANIFEST_FILENAMES) {
     const file = join(dir, name);
-    if (existsSync(file)) return parseManifest(readFileSync(file, 'utf8'));
+    if (!existsSync(file)) continue;
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(file);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new ManifestError(`${name} must be a regular file inside the app directory (symlinks are not allowed)`);
+    }
+    const real = resolveInside(dir, name);
+    if (!real) {
+      throw new ManifestError(`${name} escapes the app directory`);
+    }
+    if (st.size > MAX_MANIFEST_BYTES) {
+      throw new ManifestError(`${name} exceeds ${MAX_MANIFEST_BYTES} bytes`);
+    }
+    return parseManifest(readFileSync(real, 'utf8'));
   }
   throw new ManifestError(`no ${MANIFEST_FILENAMES[0]} in ${dir}`);
 }

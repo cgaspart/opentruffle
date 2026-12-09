@@ -1,7 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
 import type { Readable } from 'node:stream';
-import tls from 'node:tls';
 import { CliError, ConnectError, EXIT } from '../exit.js';
 
 /**
@@ -38,7 +37,7 @@ export interface Transport {
 }
 
 export interface TransportOptions {
-  /** PEM CA certificate(s) to trust in addition to the system store (the box's local CA). */
+  /** PEM CA certificate(s) to pin exclusively (replaces system roots so only this CA is trusted, N-HI-6). */
   ca?: string | Buffer;
   /**
    * Skip certificate verification. Only for fetching the box's public CA certificate before it
@@ -49,12 +48,11 @@ export interface TransportOptions {
 }
 
 /**
- * The CA list for an extra trusted CA. Node's `ca` option replaces its bundled roots, so the local
- * CA is added to them: public certificates (a tailnet or Let's Encrypt URL) stay trusted while
- * --ca / OT_CA_FILE is set.
+ * The CA list for a pinned box CA. Trusts ONLY the pinned CA (never merging `tls.rootCertificates`)
+ * so an attacker with a public or OS-trusted root cannot MITM a fingerprint-pinned LAN box (N-HI-6).
  */
 export function trustedCas(extra: string | Buffer | undefined): string[] | undefined {
-  return extra ? [...tls.rootCertificates, extra.toString()] : undefined;
+  return extra ? [extra.toString()] : undefined;
 }
 
 interface Target {

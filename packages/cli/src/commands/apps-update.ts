@@ -59,13 +59,14 @@ export async function localUpdatePreview(
   next: AppManifestParsed,
   connections: number,
 ): Promise<Pick<UpdateResult, 'app_id' | 'from_version' | 'to_version' | 'changes' | 'blockers' | 'connections'>> {
-  const { manifestChanges, updateBlockers } = await appsPkg();
+  const { manifestChanges, notUpdatable, updateBlockers } = await appsPkg();
+  const nonUpdatable = notUpdatable(installed);
   return {
     app_id: installed.id,
     from_version: installed.version,
     to_version: next.version,
     changes: manifestChanges(installed.manifest, next),
-    blockers: updateBlockers(installed.manifest, next, connections),
+    blockers: nonUpdatable ? [nonUpdatable] : updateBlockers(installed.manifest, next, connections),
     connections,
   };
 }

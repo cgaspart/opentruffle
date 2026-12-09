@@ -109,8 +109,18 @@ export function classifyIp(ip: string): 'local' | 'private' | 'public' {
   if (zone >= 0) addr = addr.slice(0, zone);
   const v4 = ipv4Parts(addr);
   if (v4) {
-    const [a, b] = v4 as [number, number, number, number];
-    if (a === 0 || a === 127 || (a === 169 && b === 254) || a >= 224) return 'local';
+    const [a, b, c] = v4 as [number, number, number, number];
+    // Unspecified, loopback, link-local, IETF protocol assignments (192.0.0.0/24), benchmarking (198.18.0.0/15), multicast/reserved.
+    if (
+      a === 0 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 192 && b === 0 && c === 0) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      a >= 224
+    ) {
+      return 'local';
+    }
     if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127))
       return 'private';
     return 'public';
@@ -118,11 +128,19 @@ export function classifyIp(ip: string): 'local' | 'private' | 'public' {
   const g = ipv6Groups(addr);
   // Not an address we understand: never treat it as public.
   if (!g) return 'local';
-  const [g0, g1, g2, , , g5, g6, g7] = g as [number, number, number, number, number, number, number, number];
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [number, number, number, number, number, number, number, number];
   const zeroTo = (n: number) => g.slice(0, n).every((x) => x === 0);
   // ::/96 — unspecified, loopback and IPv4-compatible (::a.b.c.d); ::ffff:0:0/96 — IPv4-mapped.
   if (zeroTo(6)) return classifyIp(v4From(g6, g7));
   if (zeroTo(5) && g5 === 0xffff) return classifyIp(v4From(g6, g7));
+  // ::ffff:0:0:0/96 — IPv4-translated (RFC 2765) (MD-7).
+  if (zeroTo(4) && g4 === 0xffff && g5 === 0) return classifyIp(v4From(g6, g7));
+  // 100::/64 — Discard-Only prefix (RFC 6666) (MD-7).
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return 'local';
+  // AWS IPv6 EC2 Instance Metadata endpoint fd00:ec2::254 (HI-5).
+  if (g0 === 0xfd00 && g1 === 0x0ec2 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0x0254) {
+    return 'local';
+  }
   // NAT64: well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48 embed the IPv4 address last.
   if (g0 === 0x64 && g1 === 0xff9b) {
     const inner = classifyIp(v4From(g6, g7));
@@ -135,6 +153,47 @@ export function classifyIp(ip: string): 'local' | 'private' | 'public' {
   // Unique local (fc00::/7) and deprecated site-local (fec0::/10).
   if ((g0 & 0xfe00) === 0xfc00 || (g0 & 0xffc0) === 0xfec0) return 'private';
   return 'public';
+}
+
+/** True when `ip` lies in CGNAT / Tailscale range (100.64.0.0/10). */
+export function isCgnatIp(ip: string): boolean {
+  let addr = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  const zone = addr.indexOf('%');
+  if (zone >= 0) addr = addr.slice(0, zone);
+  const v4 = ipv4Parts(addr);
+  if (v4) return v4[0] === 100 && v4[1]! >= 64 && v4[1]! <= 127;
+  const g = ipv6Groups(addr);
+  if (!g) return false;
+  const zeroTo = (n: number) => g.slice(0, n).every((x) => x === 0);
+  if (zeroTo(5) && g[5] === 0xffff) return isCgnatIp(v4From(g[6]!, g[7]!));
+  if (zeroTo(4) && g[4] === 0xffff && g[5] === 0) return isCgnatIp(v4From(g[6]!, g[7]!));
+  return false;
+}
+
+/**
+ * Reject loopback, link-local/metadata, and container-gateway hostnames/IPs for LAN-capable
+ * connectors (Home Assistant, CalDAV, IMAP), while allowing RFC 1918 LAN private IPs (HI-5).
+ */
+export function assertNotLoopbackOrMetadataHost(rawHost: string, label = 'host'): void {
+  const host = rawHost
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '')
+    .toLowerCase();
+  if (!host) throw new ToolFailure(`${label} cannot be empty`);
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'host.containers.internal' ||
+    host === 'host.docker.internal' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.internal')
+  ) {
+    throw new ToolFailure(`${label} "${rawHost}" points to a loopback or internal host, which is not allowed`);
+  }
+  if (isIP(host) && classifyIp(host) === 'local') {
+    throw new ToolFailure(`${label} "${rawHost}" points to a loopback or link-local address, which is not allowed`);
+  }
 }
 
 const isRefused = (kind: ReturnType<typeof classifyIp>, allowPrivate: boolean | undefined) =>
@@ -210,7 +269,10 @@ export async function assertFetchable(raw: string, o: Pick<WebFetchOptions, 'loo
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:')
     throw new ToolFailure('only http and https URLs can be fetched');
-  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const host = u.hostname
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '')
+    .toLowerCase();
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal')) {
     throw new ToolFailure(`${host} is a local address; web_fetch only reaches the public web`);
   }

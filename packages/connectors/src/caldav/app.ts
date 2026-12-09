@@ -87,8 +87,36 @@ function watched(cals: CalendarInfo[], cfg: DavConfig): CalendarInfo[] {
   return cals.filter((c) => want.has(c.name.toLowerCase()) || want.has(c.url.toLowerCase()));
 }
 
-const calendarOf = (cals: CalendarInfo[], url: string) =>
-  [...cals].sort((a, b) => b.url.length - a.url.length).find((c) => url.startsWith(c.url));
+/**
+ * Resolve which calendar owns an event URL by canonicalizing both URLs and requiring identical
+ * origin plus a slash-terminated path prefix (HI-5: prevents prefix/path-traversal confusion).
+ */
+export function calendarOf(cals: CalendarInfo[], url: string): CalendarInfo | undefined {
+  let target: URL;
+  try {
+    target = new URL(url);
+  } catch {
+    return undefined;
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return undefined;
+  if (target.username || target.password) return undefined;
+  const targetPath = target.pathname;
+  let best: { cal: CalendarInfo; prefixLen: number } | undefined;
+  for (const c of cals) {
+    let calUrl: URL;
+    try {
+      calUrl = new URL(c.url);
+    } catch {
+      continue;
+    }
+    if (calUrl.origin !== target.origin) continue;
+    const prefix = calUrl.pathname.endsWith('/') ? calUrl.pathname : `${calUrl.pathname}/`;
+    if (targetPath.startsWith(prefix) && targetPath.length > prefix.length) {
+      if (!best || prefix.length > best.prefixLen) best = { cal: c, prefixLen: prefix.length };
+    }
+  }
+  return best?.cal;
+}
 
 const zoneOf = (cal: CalendarInfo, tz: string) => (isValidTimeZone(cal.timeZone) ? cal.timeZone : tz);
 

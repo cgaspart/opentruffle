@@ -1,7 +1,7 @@
 import { CARD_DATA_BY_KIND, type Card, THREAD_IDS } from '@opentruffle/shared';
 import type { z } from 'zod';
 import type { ProactiveContext } from '../context.js';
-import { indexedTool, isReadOnlyTool } from '../tool-index.js';
+import { isAllowedReadOnlyTool } from '../tool-index.js';
 import { durationMs, errorMessage, isRecord, MINUTE, truncate } from '../util.js';
 import type { CardRepo } from './repo.js';
 
@@ -152,9 +152,8 @@ export function createLivePoller(ctx: ProactiveContext, cards: CardRepo): LivePo
     t.busy = true;
     let nextDelay = intervalOf(c);
     try {
-      const indexed = indexedTool(ctx.db, c.live.tool);
-      if (indexed && !isReadOnlyTool(indexed)) {
-        finish(c, `tool ${c.live.tool} is not read-only`);
+      if (!isAllowedReadOnlyTool(ctx.db, c.live.tool)) {
+        finish(c, `tool ${c.live.tool} is not a known read-only tool`);
         return;
       }
       const res = await agent.callTool(c.live.tool, c.live.args, {

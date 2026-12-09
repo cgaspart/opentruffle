@@ -569,7 +569,7 @@ describe('trainer client', () => {
     });
     const res = await t.run('/data/dream/n/config.json', ac.signal, () => {});
     expect(res.code).toBe(143);
-    expect(calls.map((c) => c[1])).toEqual(['rm', 'run', 'stop']);
+    expect(calls.map((c) => c[1])).toEqual(['rm', 'run', 'stop', 'rm']);
   });
 
   it('reports a spawn failure as a fatal line', async () => {

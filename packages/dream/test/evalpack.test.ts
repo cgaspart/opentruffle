@@ -10,7 +10,10 @@ import { type Harness, harness, seedHistory } from './helpers.js';
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 /** A built pack like scripts/build-evals-pack.py writes: one jsonl per metric, anchors, generation suites. */
-function writePack(dir: string, o: { skip?: string[]; noCounts?: boolean; noGeneration?: boolean } = {}): void {
+function writePack(
+  dir: string,
+  o: { skip?: string[]; noCounts?: boolean; noGeneration?: boolean; genCount?: number } = {},
+): void {
   mkdirSync(dir, { recursive: true });
   const metrics: Record<string, unknown> = {};
   for (const name of EVAL_METRICS.likelihood) {
@@ -32,17 +35,18 @@ function writePack(dir: string, o: { skip?: string[]; noCounts?: boolean; noGene
   const suites: Record<string, unknown> = {};
   if (!o.noGeneration) {
     mkdirSync(join(dir, 'generation'), { recursive: true });
+    const count = o.genCount ?? 1;
     const items = {
-      ifeval: {
+      ifeval: Array.from({ length: count }, (_, idx) => ({
         kind: 'ifeval',
-        id: 'ifeval-1',
-        prompt: 'Write a haiku in lowercase.',
+        id: `ifeval-${idx + 1}`,
+        prompt: `Write a haiku in lowercase (${idx + 1}).`,
         checks: [{ type: 'lowercase' }],
-      },
-      hermes_fc: {
+      })),
+      hermes_fc: Array.from({ length: count }, (_, idx) => ({
         kind: 'hermes_fc',
-        id: 'hermes_fc-1',
-        messages: [{ role: 'user', content: 'Weather in Oslo?' }],
+        id: `hermes_fc-${idx + 1}`,
+        messages: [{ role: 'user', content: `Weather in Oslo (${idx + 1})?` }],
         tools: [
           {
             type: 'function',
@@ -54,16 +58,16 @@ function writePack(dir: string, o: { skip?: string[]; noCounts?: boolean; noGene
           },
         ],
         expect: { name: 'get_weather', args: { city: 'Oslo' } },
-      },
+      })),
     };
-    for (const [name, item] of Object.entries(items)) {
-      const body = `${JSON.stringify(item)}\n`;
+    for (const [name, list] of Object.entries(items)) {
+      const body = `${list.map((it) => JSON.stringify(it)).join('\n')}\n`;
       writeFileSync(join(dir, 'generation', `${name}.jsonl`), body);
       suites[name] = {
         kind: 'generation',
-        n: 1,
+        n: count,
         file: `generation/${name}.jsonl`,
-        ...(o.noCounts ? {} : { count: 1, sha256: sha(body) }),
+        ...(o.noCounts ? {} : { count, sha256: sha(body) }),
       };
     }
   }
@@ -186,7 +190,7 @@ describe('Dream without the eval pack (L12, L18)', () => {
 
   it('trains once the installer has put the pack in place', async () => {
     h = harness({ requireEvalPack: true });
-    writePack(join(h.dataDir, 'evals'));
+    writePack(join(h.dataDir, 'evals'), { genCount: 5 });
     expect(h.dream.status()).toMatchObject({ mode: 'weights', mode_reason: null });
     seedHistory(h);
     await h.dream.runNow();

@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 // ---------------------------------------------------------------------------
@@ -14,6 +14,8 @@ import { dirname } from 'node:path';
 /** Browser profile names: one persistent Chromium profile per site or account (§4.10). */
 export const PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const DEFAULT_PROFILE = 'default';
+/** Maximum PNG screenshot size accepted from the browser driver (12 MiB). */
+export const MAX_SCREENSHOT_BYTES = 12 * 1024 * 1024;
 
 export interface PageInfo {
   url: string;
@@ -183,9 +185,41 @@ export function classifyError(message: string): BrowserErrorCode {
   return 'failed';
 }
 
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
 /**
- * The shared secret between core and the browser container's control server, kept in a 0600 file
- * on the profiles volume. Whichever side starts first creates it.
+ * Validate a URL passed into the driver or container control server: only http(s) (and optionally
+ * `about:blank` to clear a tab), never a flag (`-…`), `file://`, `chrome://`, or control chars.
+ */
+export function validateDriverUrl(raw: unknown, o: { allowBlank?: boolean } = {}): string {
+  if (typeof raw !== 'string') throw new BrowserError('invalid_url', 'url must be a string');
+  const text = raw.trim();
+  if (!text || text.startsWith('-') || hasControlChar(text)) {
+    throw new BrowserError('invalid_url', 'invalid URL');
+  }
+  if (o.allowBlank && text === 'about:blank') return 'about:blank';
+  let u: URL;
+  try {
+    u = new URL(text);
+  } catch {
+    throw new BrowserError('invalid_url', `"${raw}" is not a valid URL`);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new BrowserError('invalid_url', `only http and https pages can be opened (not ${u.protocol})`);
+  }
+  return u.href;
+}
+
+/**
+ * The shared secret between core and the browser container's control server, kept in a 0600 file.
+ * Written atomically via temp file + hard-link (falling back to rename) so a crash can never leave
+ * a 0-byte token file behind. Whichever side starts first creates it.
  */
 export function ensureControlToken(path: string): string {
   const read = () => readFileSync(path, 'utf8').trim();
@@ -197,24 +231,36 @@ export function ensureControlToken(path: string): string {
   }
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const token = randomBytes(32).toString('hex');
-  let fd: number;
-  try {
-    fd = openSync(path, 'wx', 0o600);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-    // The other side created it a moment ago and may still be writing it.
-    const pause = new Int32Array(new SharedArrayBuffer(4));
-    for (let i = 0; i < 50; i++) {
-      const t = read();
-      if (t) return t;
-      Atomics.wait(pause, 0, 0, 20);
-    }
-    throw new BrowserError('unavailable', `the browser control token file ${path} is empty`);
-  }
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  const fd = openSync(tmp, 'wx', 0o600);
   try {
     writeSync(fd, `${token}\n`);
   } finally {
     closeSync(fd);
   }
-  return token;
+  try {
+    linkSync(tmp, path);
+    return token;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') {
+      const existing = read();
+      if (existing) return existing;
+      // Existing file was 0-byte (e.g. from an older interrupted run): atomically replace it.
+      renameSync(tmp, path);
+      return token;
+    }
+    if (code === 'EPERM' || code === 'EXDEV' || code === 'ENOTSUP' || code === 'ENOSYS') {
+      // Filesystem without hard links: fall back to atomic rename.
+      renameSync(tmp, path);
+      return read() || token;
+    }
+    throw err;
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // already renamed or gone
+    }
+  }
 }

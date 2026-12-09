@@ -204,13 +204,21 @@ describe('ot restore', () => {
       ['stop', 'opentruffle-core.service'],
       ['start', 'opentruffle-core.service'],
     ]);
-    expect(t.ran.find((x) => x.cmd === 'tar')?.args).toEqual([
-      '--zstd',
-      '-xf',
-      expect.stringContaining('extras.tar.zst'),
-      '-C',
-      data,
-    ]);
+    const tarCalls = t.ran.filter((x) => x.cmd === 'tar');
+    expect(tarCalls.some((x) => x.args.includes('-tvf'))).toBe(true);
+    expect(tarCalls.some((x) => x.args.includes('-tf'))).toBe(true);
+    const extract = tarCalls.find((x) => x.args.includes('-xf'));
+    expect(extract?.args).toEqual(
+      expect.arrayContaining([
+        '--zstd',
+        '--no-same-owner',
+        '--no-same-permissions',
+        '-xf',
+        expect.stringContaining('extras.tar.zst'),
+        '-C',
+        data,
+      ]),
+    );
   });
 
   it('refuses a file that is not a database and leaves everything in place', async () => {

@@ -89,10 +89,82 @@ export const fmtTransaction = (t: MercuryTransaction) =>
     t.status !== 'sent' ? ` (${t.status})` : ''
   }${t.note ? ` — ${clip(t.note, 120)}` : ''}`;
 
-const publicAccount = (a: MercuryAccount) => {
-  const { accountNumber, routingNumber: _r, ...rest } = a;
-  return { ...rest, accountNumber: maskAccountNumber(accountNumber) };
-};
+const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
+const MAX_SEEN_IDS = 2_000;
+
+export interface MercuryAccountCursor {
+  at: string;
+  seenIds: string[];
+  dayOffset?: { day: string; offset: number };
+}
+
+export interface MercuryCursorState {
+  v: 1;
+  defaultAt: string;
+  accounts: Record<string, MercuryAccountCursor>;
+}
+
+/** Parse a Mercury cycle cursor (either structured v1 JSON or a legacy ISO timestamp string). */
+export function readMercuryCursor(raw: string | undefined, nowMs = Date.now()): MercuryCursorState {
+  const fallback = new Date(nowMs - 86_400_000).toISOString();
+  if (!raw) return { v: 1, defaultAt: fallback, accounts: {} };
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Partial<MercuryCursorState>;
+      if (
+        parsed &&
+        parsed.v === 1 &&
+        typeof parsed.defaultAt === 'string' &&
+        Number.isFinite(Date.parse(parsed.defaultAt))
+      ) {
+        const accounts: Record<string, MercuryAccountCursor> = {};
+        if (parsed.accounts && typeof parsed.accounts === 'object') {
+          for (const [id, entry] of Object.entries(parsed.accounts)) {
+            if (!ACCOUNT_ID_RE.test(id) || !entry || typeof entry !== 'object') continue;
+            if (typeof entry.at !== 'string' || !Number.isFinite(Date.parse(entry.at))) continue;
+            const seenIds = Array.isArray(entry.seenIds)
+              ? entry.seenIds.filter((s): s is string => typeof s === 'string' && s.length > 0).slice(-MAX_SEEN_IDS)
+              : [];
+            const dayOffset =
+              entry.dayOffset &&
+              typeof entry.dayOffset === 'object' &&
+              typeof entry.dayOffset.day === 'string' &&
+              /^\d{4}-\d{2}-\d{2}$/.test(entry.dayOffset.day) &&
+              typeof entry.dayOffset.offset === 'number' &&
+              Number.isInteger(entry.dayOffset.offset) &&
+              entry.dayOffset.offset >= 0
+                ? { day: entry.dayOffset.day, offset: entry.dayOffset.offset }
+                : undefined;
+            accounts[id] = { at: entry.at, seenIds, ...(dayOffset ? { dayOffset } : {}) };
+          }
+        }
+        return { v: 1, defaultAt: parsed.defaultAt, accounts };
+      }
+    } catch {
+      // Corrupt cursor: fall back cleanly.
+    }
+    return { v: 1, defaultAt: fallback, accounts: {} };
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedMs)) {
+    return { v: 1, defaultAt: trimmed, accounts: {} };
+  }
+  return { v: 1, defaultAt: fallback, accounts: {} };
+}
+
+const publicAccount = (a: MercuryAccount) => ({
+  id: a.id,
+  name: a.name,
+  ...(a.nickname !== undefined ? { nickname: a.nickname } : {}),
+  status: a.status,
+  ...(a.type !== undefined ? { type: a.type } : {}),
+  ...(a.kind !== undefined ? { kind: a.kind } : {}),
+  availableBalance: a.availableBalance,
+  currentBalance: a.currentBalance,
+  accountNumber: maskAccountNumber(a.accountNumber),
+  ...(a.createdAt !== undefined ? { createdAt: a.createdAt } : {}),
+});
 
 /**
  * What the model and the trace see of a transaction: an allowlist. Mercury's transaction objects
@@ -118,6 +190,8 @@ const isoDate = z
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'use YYYY-MM-DD')
   .optional();
 
+const accountIdArg = z.string().regex(ACCOUNT_ID_RE, 'invalid Mercury account id');
+
 export function mercuryTools(conn: ConnectionCtx): Tool[] {
   const api = createMercuryClient(conn);
   const env = { service: 'Mercury', conn };
@@ -141,7 +215,7 @@ export function mercuryTools(conn: ConnectionCtx): Tool[] {
       {
         name: 'mercury_account',
         description: 'One Mercury account by id (from mercury_accounts): balances and status.',
-        args: z.object({ account_id: z.string().min(1).max(100) }),
+        args: z.object({ account_id: accountIdArg }),
         annotations: READ,
         async run(a, ctx) {
           const acct = await api<MercuryAccount>(`/account/${encodeURIComponent(a.account_id)}`, {}, ctx.signal);
@@ -156,7 +230,7 @@ export function mercuryTools(conn: ConnectionCtx): Tool[] {
         description:
           'Transactions of a Mercury account, newest first. Optional date range (YYYY-MM-DD), text search on the counterparty or description, and status (pending, sent, cancelled, failed).',
         args: z.object({
-          account_id: z.string().min(1).max(100),
+          account_id: accountIdArg,
           start: isoDate,
           end: isoDate,
           search: z.string().max(200).optional(),
@@ -200,58 +274,103 @@ export function txPriority(t: MercuryTransaction): ContextPriority {
   return 'low';
 }
 
+const isMercuryAuthError = (err: unknown): err is Error =>
+  (err instanceof HttpError && err.unauthorized) ||
+  (err instanceof ToolFailure && /missing api_token/.test(err.message));
+
 /**
- * Background cycle: transactions created at or after the cursor (an ISO timestamp), across all
- * accounts, oldest first, one context item each (deduped by transaction id, so the transactions
- * at the cursor's own timestamp may be submitted again harmlessly). Each account is read oldest
- * first with `offset` paging, so a busy account never loses transactions between runs; at most
- * MERCURY_CYCLE_MAX are submitted per run and the cursor moves only to the last one submitted.
+ * Background cycle: tracks a per-account `{ at, seenIds, dayOffset }` cursor so multi-account
+ * polling, timestamp ties, and saturated high-volume days never drop or loop on transactions.
+ * Backward compatible with legacy ISO timestamp string cursors.
  */
 export async function mercuryCycle(conn: ConnectionCtx, sink: ContextSink, signal: AbortSignal): Promise<CycleResult> {
   const api = createMercuryClient(conn);
-  const since = conn.cursor.get();
+  const state = readMercuryCursor(conn.cursor.get());
+  const nextState: MercuryCursorState = {
+    v: 1,
+    defaultAt: state.defaultAt,
+    accounts: Object.fromEntries(
+      Object.entries(state.accounts).map(([id, c]) => [
+        id,
+        { at: c.at, seenIds: [...c.seenIds], ...(c.dayOffset ? { dayOffset: { ...c.dayOffset } } : {}) },
+      ]),
+    ),
+  };
+
   let accounts: MercuryAccount[];
+  const found: { tx: MercuryTransaction; account: MercuryAccount; at: number }[] = [];
+  // Track how many already-processed cursor-day transactions preceded new items for each account.
+  const scanOffsets = new Map<string, { day: string; offset: number }>();
+
   try {
     accounts = (await api<{ accounts?: MercuryAccount[] }>('/accounts', {}, signal)).accounts ?? [];
-  } catch (err) {
-    if (err instanceof HttpError && err.unauthorized) return { items: 0, auth_failure: true, error: err.message };
-    if (err instanceof ToolFailure && /missing api_token/.test(err.message)) {
-      return { items: 0, auth_failure: true, error: err.message };
-    }
-    throw err;
-  }
-  // First run: only the last day, not the whole history.
-  const start = since ?? new Date(Date.now() - 86_400_000).toISOString();
-  const startMs = Date.parse(start);
-  const found: { tx: MercuryTransaction; account: MercuryAccount; at: number }[] = [];
-  for (const account of accounts) {
-    // The oldest MERCURY_CYCLE_MAX of each account after the cursor are enough to pick the
-    // oldest MERCURY_CYCLE_MAX overall.
-    let kept = 0;
-    for (let page = 0; page < MERCURY_MAX_PAGES && kept < MERCURY_CYCLE_MAX && !signal.aborted; page++) {
-      const body = await api<{ transactions?: MercuryTransaction[] }>(
-        `/account/${encodeURIComponent(account.id)}/transactions`,
-        // `start` is a date: the listing also holds the cursor day's earlier transactions.
-        { limit: MERCURY_PAGE, offset: page * MERCURY_PAGE, order: 'asc', start: start.slice(0, 10) },
-        signal,
-      );
-      const txs = body.transactions ?? [];
-      for (const tx of txs) {
-        const at = Date.parse(tx.createdAt);
-        if (Number.isFinite(at) && at >= startMs) {
+    for (const account of accounts) {
+      if (!ACCOUNT_ID_RE.test(account.id)) {
+        conn.log.warn('ignoring Mercury account with invalid id', { accountId: account.id });
+        continue;
+      }
+      const accCursor = nextState.accounts[account.id] ?? { at: state.defaultAt, seenIds: [] };
+      const accStartMs = Date.parse(accCursor.at);
+      const effectiveAt = Number.isFinite(accStartMs) ? accCursor.at : state.defaultAt;
+      const effectiveMs = Date.parse(effectiveAt);
+      const accDay = effectiveAt.slice(0, 10);
+      const baseOffset = accCursor.dayOffset?.day === accDay ? accCursor.dayOffset.offset : 0;
+      const seenAtCursor = new Set(accCursor.seenIds);
+
+      let kept = 0;
+      let oldPrefixOnDay = 0;
+      let sawShortPage = false;
+
+      for (let page = 0; page < MERCURY_MAX_PAGES && kept < MERCURY_CYCLE_MAX && !signal.aborted; page++) {
+        const body = await api<{ transactions?: MercuryTransaction[] }>(
+          `/account/${encodeURIComponent(account.id)}/transactions`,
+          // `start` is a date: the listing also holds the cursor day's earlier transactions.
+          { limit: MERCURY_PAGE, offset: baseOffset + page * MERCURY_PAGE, order: 'asc', start: accDay },
+          signal,
+        );
+        const txs = body.transactions ?? [];
+        for (const tx of txs) {
+          const at = Date.parse(tx.createdAt);
+          if (!Number.isFinite(at)) continue;
+          const alreadyProcessed = at < effectiveMs || (at === effectiveMs && seenAtCursor.has(tx.id));
+          if (alreadyProcessed) {
+            if (kept === 0 && tx.createdAt.slice(0, 10) === accDay) oldPrefixOnDay++;
+            continue;
+          }
           found.push({ tx, account, at });
           kept++;
+          if (kept >= MERCURY_CYCLE_MAX) break;
+        }
+        if (txs.length < MERCURY_PAGE) {
+          sawShortPage = true;
+          break;
         }
       }
-      if (txs.length < MERCURY_PAGE) break;
+
+      if (baseOffset + oldPrefixOnDay >= MERCURY_PAGE) {
+        scanOffsets.set(account.id, { day: accDay, offset: baseOffset + oldPrefixOnDay });
+      }
+      if (kept === 0 && !sawShortPage && oldPrefixOnDay > 0) {
+        // Saturated cursor day: advance the page offset so the next cycle continues past old rows.
+        nextState.accounts[account.id] = {
+          at: effectiveAt,
+          seenIds: [...seenAtCursor].slice(-MAX_SEEN_IDS),
+          dayOffset: { day: accDay, offset: baseOffset + oldPrefixOnDay },
+        };
+      } else if (!nextState.accounts[account.id]) {
+        nextState.accounts[account.id] = { at: effectiveAt, seenIds: [...seenAtCursor].slice(-MAX_SEEN_IDS) };
+      }
     }
+  } catch (err) {
+    if (isMercuryAuthError(err)) return { items: 0, auth_failure: true, error: err.message };
+    throw err;
   }
-  if (signal.aborted) return { items: 0, cursor: start };
-  found.sort((x, y) => x.at - y.at);
+
+  if (signal.aborted) return { items: 0, cursor: JSON.stringify(state) };
+  found.sort((x, y) => x.at - y.at || x.tx.id.localeCompare(y.tx.id));
   const batch = found.slice(0, MERCURY_CYCLE_MAX);
-  let cursor = start;
   let items = 0;
-  for (const { tx, account } of batch) {
+  for (const { tx, account, at } of batch) {
     if (signal.aborted) break;
     const direction = tx.amount < 0 ? 'Paid' : 'Received';
     const occurred = toMs(tx.postedAt || tx.createdAt);
@@ -266,10 +385,31 @@ export async function mercuryCycle(conn: ConnectionCtx, sink: ContextSink, signa
       priority: txPriority(tx),
       ...(occurred !== undefined ? { occurred_at: occurred } : {}),
     });
-    cursor = tx.createdAt;
+    const cur = nextState.accounts[account.id] ?? { at: state.defaultAt, seenIds: [] };
+    const curMs = Date.parse(cur.at);
+    const txDay = tx.createdAt.slice(0, 10);
+    const scan = scanOffsets.get(account.id);
+    if (!Number.isFinite(curMs) || at > curMs) {
+      nextState.accounts[account.id] = {
+        at: tx.createdAt,
+        seenIds: [tx.id],
+        ...(scan && scan.day === txDay ? { dayOffset: scan } : {}),
+      };
+    } else if (at === curMs) {
+      const merged = cur.seenIds.includes(tx.id) ? cur.seenIds : [...cur.seenIds, tx.id].slice(-MAX_SEEN_IDS);
+      nextState.accounts[account.id] = {
+        at: cur.at,
+        seenIds: merged,
+        ...(scan && scan.day === txDay
+          ? { dayOffset: scan }
+          : cur.dayOffset?.day === txDay
+            ? { dayOffset: cur.dayOffset }
+            : {}),
+      };
+    }
     items++;
   }
-  return { items, cursor };
+  return { items, cursor: JSON.stringify(nextState) };
 }
 
 export const mercury: BuiltinApp = {

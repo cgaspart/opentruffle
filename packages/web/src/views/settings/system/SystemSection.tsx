@@ -1,4 +1,4 @@
-import type { AuthStatus, BackupResult, LongJobList, UpdateInfo, UpdateLastResult } from '@opentruffle/shared';
+import type { BackupResult, LongJobList, UpdateInfo, UpdateLastResult } from '@opentruffle/shared';
 import { Archive, ArrowClockwise, ArrowsClockwise, DownloadSimple, Warning, X } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
@@ -8,19 +8,13 @@ import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
 import { Spinner } from '../../../components/ui/Spinner';
 import { api } from '../../../lib/api';
-import { useBoxTimeZone } from '../../../lib/auth';
-import { clearAllDrafts } from '../../../lib/drafts';
-import { forgetEventCursor } from '../../../lib/events';
+import { clearLocalSession, useBoxTimeZone } from '../../../lib/auth';
 import { longJobDetail, longJobEngineText, longJobOpen, longJobStatusText } from '../../../lib/long-job-text';
 import { renderMarkdown } from '../../../lib/markdown';
-import { useMeetingStore } from '../../../lib/meeting';
-import { qk } from '../../../lib/query';
-import { useRunStore, useStreamStore } from '../../../lib/stores';
 import { errorMessage, toast } from '../../../lib/toast';
-import { useConvoUi } from '../../convo/store';
-import { sk } from '../data';
+import { sk, useAirgap } from '../data';
 import { formatWhen } from '../schedules/spec';
-import { Badge, Loaded, Panel, Row, SCROLL_DIALOG, SectionHeader, Select, type Tone } from '../ui';
+import { AirgapNote, Badge, Loaded, Panel, Row, SCROLL_DIALOG, SectionHeader, Select, type Tone } from '../ui';
 import { LatencyPanel, StoragePanel } from './DevicePanels';
 import { formatBytesShort } from './format';
 
@@ -28,6 +22,7 @@ export const LOG_UNITS: readonly { value: string; label: string }[] = [
   { value: 'opentruffle-core', label: 'Core service' },
   { value: 'ot-llm-core', label: 'Core model' },
   { value: 'ot-llm-embed', label: 'Embeddings' },
+  { value: 'ot-llm-rerank', label: 'Reranker' },
   { value: 'ot-gufo', label: 'Gufo' },
   { value: 'ot-searxng', label: 'Web search' },
   { value: 'ot-browser', label: 'Browser' },
@@ -68,10 +63,11 @@ export function lastUpdateLine(
 function UpdatesPanel() {
   const qc = useQueryClient();
   const tz = useBoxTimeZone();
+  const airgap = useAirgap();
   const query = useQuery({
     queryKey: sk.updates,
     queryFn: ({ signal }) => api.call('GET /system/updates', { signal }),
-    refetchInterval: (q) => updatesPollInterval(q.state.data),
+    refetchInterval: (q) => (q.state.error ? false : updatesPollInterval(q.state.data)),
   });
   const check = useMutation({
     mutationFn: () => api.call('POST /system/updates/check'),
@@ -101,14 +97,17 @@ function UpdatesPanel() {
     onSuccess: (u) => qc.setQueryData(sk.updates, u),
     onError: (e) => toast.error('Download not started', { body: errorMessage(e) }),
   });
+  const busy = download.isPending || apply.isPending;
   return (
     <Panel
+      id="updates"
       title="Updates"
       actions={
         <Button
           size="sm"
           variant="ghost"
           icon={<ArrowClockwise size={14} />}
+          disabled={airgap}
           loading={check.isPending}
           onClick={() => check.mutate()}
         >
@@ -117,6 +116,11 @@ function UpdatesPanel() {
       }
       testId="updates"
     >
+      {airgap ? (
+        <div className="mb-3">
+          <AirgapNote>Update checks and downloads are off while air-gap is on.</AirgapNote>
+        </div>
+      ) : null}
       <Loaded query={query} label="Checking">
         {(u: UpdateInfo) => {
           const last = lastUpdateLine(u.last_result, tz);
@@ -148,6 +152,7 @@ function UpdatesPanel() {
                       <Button
                         variant="ghost"
                         icon={<DownloadSimple size={16} />}
+                        disabled={airgap || busy}
                         loading={download.isPending}
                         onClick={() => download.mutate()}
                       >
@@ -157,6 +162,7 @@ function UpdatesPanel() {
                     <Button
                       variant="primary"
                       icon={<ArrowsClockwise size={16} />}
+                      disabled={(airgap && !u.downloaded) || busy}
                       loading={apply.isPending}
                       onClick={() => apply.mutate()}
                     >
@@ -209,8 +215,9 @@ function LongJobsPanel() {
   const query = useQuery({
     queryKey: sk.longJobs,
     queryFn: ({ signal }) => api.call('GET /long-jobs', { query: { limit: 10 }, signal }),
-    // Follow a job while it is queued or running.
-    refetchInterval: (q) => (q.state.data?.jobs.some(longJobOpen) || q.state.data?.engine.active ? 3000 : false),
+    // Follow a job while it is queued or running; stop on error.
+    refetchInterval: (q) =>
+      q.state.error ? false : q.state.data?.jobs.some(longJobOpen) || q.state.data?.engine.active ? 3000 : false,
   });
   const cancel = useMutation({
     mutationFn: (id: string) => api.call('POST /long-jobs/:id/cancel', { params: { id } }).then((r) => r.job),
@@ -380,15 +387,8 @@ function FactoryResetPanel() {
       api.call('POST /system/factory-reset', { body: { keep_models: keepModels, confirm: RESET_WORD } }),
     onSuccess: () => {
       setOpen(false);
-      // Everything this device holds belongs to the erased box (mirrors lib/auth's sign-out).
-      forgetEventCursor();
-      clearAllDrafts();
-      useMeetingStore.getState().discard();
-      useStreamStore.getState().clearAll();
-      useRunStore.getState().reset();
-      useConvoUi.getState().reset();
-      qc.clear();
-      qc.setQueryData<AuthStatus>(qk.authStatus, { setup_complete: false, authenticated: false, device_id: null });
+      // Everything this device holds belongs to the erased box.
+      clearLocalSession(qc, { setupComplete: false });
       void navigate({ to: '/onboarding', replace: true });
     },
     onError: (e) => toast.error('Reset failed', { body: errorMessage(e) }),

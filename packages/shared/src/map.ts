@@ -128,7 +128,10 @@ export const MapItemsQuery = z.object({
 });
 export type MapItemsQuery = z.input<typeof MapItemsQuery>;
 
-export const MapProjectRequest = z.object({ name: z.string().min(1), query: z.string().min(1) });
+export const MapProjectRequest = z.object({
+  name: z.string().min(1).max(200),
+  query: z.string().min(1).max(500),
+});
 export type MapProjectRequest = z.infer<typeof MapProjectRequest>;
 
 /** `project_create`: gathers items semantically, asks confirmation, links them to a project entity (M8). */

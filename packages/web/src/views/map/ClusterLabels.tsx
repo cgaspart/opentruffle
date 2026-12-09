@@ -36,10 +36,8 @@ export function ClusterLabels({
   const focusDepth = focusId ? (index.clusters.get(focusId)?.depth ?? -1) : -1;
   const refs = useRef(new Map<string, HTMLButtonElement>());
   const reduce = useReducedMotion() ?? false;
-  const insetsRef = useRef(insets);
-  insetsRef.current = insets;
-  const accentRef = useRef(accentCluster);
-  accentRef.current = accentCluster;
+  const insetTop = insets.top;
+  const insetBottom = insets.bottom;
 
   useEffect(() => {
     const update = () => {
@@ -47,7 +45,6 @@ export function ClusterLabels({
       ensureProcessed(sigma);
       const { width, height } = sigma.getDimensions();
       const vmin = Math.min(width, height);
-      const ins = insetsRef.current;
       // Sizes first (reads), then every write: no layout thrash on each frame.
       const sizes = new Map<string, { w: number; h: number }>();
       for (const c of candidates) {
@@ -75,16 +72,16 @@ export function ClusterLabels({
           compareLabels(
             { id: a.c.id, depth: a.c.depth, size: a.c.size, opacity: a.opacity },
             { id: b.c.id, depth: b.c.depth, size: b.c.size, opacity: b.opacity },
-            accentRef.current,
+            accentCluster,
           ),
         );
       const placed = placeLabels(
         order.map((s) => ({ id: s.c.id, x: s.p.x, y: s.p.y, ...sizes.get(s.c.id)! })),
         {
           left: 6,
-          top: Math.min(ins.top, height / 3),
+          top: Math.min(insetTop, height / 3),
           right: width - 6,
-          bottom: height - Math.min(ins.bottom, height / 3),
+          bottom: height - Math.min(insetBottom, height / 3),
         },
       );
       for (const { c, p, opacity } of state) {
@@ -107,7 +104,7 @@ export function ClusterLabels({
       sigma.off('afterRender', update);
       sigma.off('resize', update);
     };
-  }, [sigma, candidates, index, focusDepth]);
+  }, [sigma, candidates, index, focusDepth, insetTop, insetBottom, accentCluster]);
 
   return (
     <motion.div

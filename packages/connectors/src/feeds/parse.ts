@@ -91,15 +91,110 @@ export function decodeEntities(s: string): string {
   });
 }
 
+const BLOCK_DROP_TAGS = new Set(['script', 'style', 'noscript', 'iframe']);
+const BLOCK_SPACE_TAGS = new Set([
+  'p',
+  'div',
+  'br',
+  'li',
+  'ul',
+  'ol',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'blockquote',
+  'tr',
+  'td',
+  'figure',
+  'figcaption',
+]);
+
+const isTagBoundary = (ch: string | undefined): boolean =>
+  ch === undefined ||
+  ch === '>' ||
+  ch === '/' ||
+  ch === ' ' ||
+  ch === '\t' ||
+  ch === '\n' ||
+  ch === '\r' ||
+  ch === '\f';
+
+/**
+ * Linear-time HTML → plain-text stripper: drops comments, `<script>`/`<style>`/`<noscript>`/`<iframe>`
+ * blocks, and tags without regex backtracking.
+ */
+function stripHtmlLinear(s: string): string {
+  const lower = s.toLowerCase();
+  const out: string[] = [];
+  let i = 0;
+  const len = s.length;
+  while (i < len) {
+    const lt = s.indexOf('<', i);
+    if (lt === -1) {
+      out.push(s.slice(i));
+      break;
+    }
+    if (lt > i) out.push(s.slice(i, lt));
+    if (s.startsWith('<!--', lt)) {
+      const end = s.indexOf('-->', lt + 4);
+      if (end === -1) break;
+      out.push(' ');
+      i = end + 3;
+      continue;
+    }
+    // Extract tag name (after optional leading '/').
+    let nameStart = lt + 1;
+    const closing = s[nameStart] === '/';
+    if (closing) nameStart++;
+    let nameEnd = nameStart;
+    while (nameEnd < len) {
+      const c = lower.charCodeAt(nameEnd);
+      if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) nameEnd++;
+      else break;
+    }
+    const tag = lower.slice(nameStart, nameEnd);
+    if (!closing && BLOCK_DROP_TAGS.has(tag) && isTagBoundary(s[nameEnd])) {
+      const openEnd = s.indexOf('>', nameEnd);
+      if (openEnd === -1) break;
+      const closeNeedle = `</${tag}`;
+      let searchFrom = openEnd + 1;
+      let closedAt = -1;
+      while (searchFrom < len) {
+        const idx = lower.indexOf(closeNeedle, searchFrom);
+        if (idx === -1) break;
+        const afterName = idx + closeNeedle.length;
+        // Require optional whitespace then '>'.
+        let p = afterName;
+        while (p < len && (s[p] === ' ' || s[p] === '\t' || s[p] === '\n' || s[p] === '\r')) p++;
+        if (s[p] === '>') {
+          closedAt = p + 1;
+          break;
+        }
+        searchFrom = afterName;
+      }
+      out.push(' ');
+      if (closedAt === -1) break;
+      i = closedAt;
+      continue;
+    }
+    const gt = s.indexOf('>', lt + 1);
+    if (gt === -1) {
+      out.push(s.slice(lt));
+      break;
+    }
+    if (BLOCK_SPACE_TAGS.has(tag) && isTagBoundary(s[nameEnd])) out.push(' ');
+    i = gt + 1;
+  }
+  return out.join('');
+}
+
 /** Markup → readable plain text (scripts and styles dropped, block breaks become spaces). */
 export function htmlToText(s: string): string {
   if (!s) return '';
-  const noBlocks = s
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|iframe)\b[\s\S]*?<\/\1\s*>/gi, ' ')
-    .replace(/<\/?(p|div|br|li|ul|ol|h[1-6]|blockquote|tr|td|figure|figcaption)\b[^>]*>/gi, ' ')
-    .replace(/<[^>]*>/g, '');
-  return squash(decodeEntities(noBlocks));
+  return squash(decodeEntities(stripHtmlLinear(s)));
 }
 
 /** An absolute http(s) URL (resolved against `base`), or undefined. */
@@ -124,18 +219,27 @@ type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : v === undefined || v === null ? [] : [v]);
 
-/** Text content of a parsed XML node (string, number or `{#text}`). */
-function text(v: unknown): string {
+const MAX_TEXT_DEPTH = 64;
+
+/** Text content of a parsed XML node (string, number or `{#text}`), bounded by recursion depth. */
+function text(v: unknown, depth = 0): string {
+  if (depth > MAX_TEXT_DEPTH) return '';
   if (typeof v === 'string') return v;
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
-  if (Array.isArray(v)) return v.map(text).find((x) => x.trim()) ?? '';
-  if (isObj(v) && '#text' in v) return text(v['#text']);
+  if (Array.isArray(v)) {
+    for (const item of v) {
+      const s = text(item, depth + 1);
+      if (s.trim()) return s;
+    }
+    return '';
+  }
+  if (isObj(v) && '#text' in v) return text(v['#text'], depth + 1);
   // Inline XHTML (Atom `type="xhtml"`): the text of every child element, attributes ignored.
   if (isObj(v)) {
     return Object.entries(v)
       .filter(([k]) => !k.startsWith('@_'))
       .flatMap(([, c]) => (Array.isArray(c) ? c : [c]))
-      .map(text)
+      .map((c) => text(c, depth + 1))
       .filter((t) => t.trim())
       .join(' ');
   }
@@ -153,14 +257,18 @@ const xml = new XMLParser({
   parseTagValue: false,
   parseAttributeValue: false,
   trimValues: true,
-  // Entity expansion stays at the XML built-ins (no DOCTYPE entities: see stripDoctype).
-  processEntities: true,
+  // Reject DOCTYPE/ENTITY outright before parsing and bound built-in entity expansion in parser.
+  processEntities: {
+    enabled: true,
+    maxEntityCount: 0,
+    maxTotalExpansions: 10_000,
+    maxExpandedLength: 65_536,
+  },
   htmlEntities: false,
   isArray: (name) => ['item', 'entry', 'link', 'author', 'category', 'contributor'].includes(name),
 });
 
-/** Drop the DOCTYPE (and any internal subset), so declared entities cannot expand (billion laughs). */
-const stripDoctype = (s: string): string => s.replace(/<!DOCTYPE[^[>]*(\[[\s\S]*?\])?\s*>/gi, '');
+const FORBIDDEN_XML_DECL = /<!(?:doctype|entity)\b/i;
 
 function entryId(parts: { id?: string; url?: string; title: string; published?: number }): string {
   const id = parts.id?.trim();
@@ -415,9 +523,12 @@ export function parseFeed(body: string, url?: string): ParsedFeed {
   if (looksLikeHtml(src)) {
     throw new NotAFeedError('this is a web page, not a feed', url ? discoverFeeds(src, url) : []);
   }
+  if (FORBIDDEN_XML_DECL.test(src)) {
+    throw new NotAFeedError('XML DOCTYPE and ENTITY declarations are not allowed in feeds');
+  }
   let doc: Obj;
   try {
-    doc = xml.parse(stripDoctype(src)) as Obj;
+    doc = xml.parse(src) as Obj;
   } catch (err) {
     throw new NotAFeedError(`the feed is malformed XML: ${(err as Error).message}`);
   }

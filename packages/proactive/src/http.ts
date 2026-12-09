@@ -112,8 +112,11 @@ export function createProactiveHttp(d: ProactiveHttpDeps): Hono {
   app.post(create.path, async (c) => {
     const b = await readBody(c, create.body);
     if (!b.ok) return b.res;
-    if (b.data.action.type === 'app_cycle') {
-      return fail(400, 'validation_error', 'app cycles are scheduled by their app');
+    if (b.data.action.type !== 'prompt' && b.data.action.type !== 'tool') {
+      return fail(400, 'validation_error', 'user schedules only support prompt and tool actions');
+    }
+    if (b.data.spec.kind === 'always') {
+      return fail(400, 'validation_error', 'user schedules cannot use spec kind "always"');
     }
     return c.json(scheduler.create({ ...b.data, owner: 'user' }), 201);
   });
@@ -127,8 +130,11 @@ export function createProactiveHttp(d: ProactiveHttpDeps): Hono {
     if (cur.owner !== 'user' && Object.entries(b.data).some(([k, v]) => k !== 'enabled' && v !== undefined)) {
       return fail(409, 'managed_schedule', `${cur.owner} schedules can only be enabled or disabled`);
     }
-    if (cur.owner === 'user' && b.data.action?.type === 'app_cycle') {
-      return fail(400, 'validation_error', 'app cycles are scheduled by their app');
+    if (cur.owner === 'user' && b.data.action && b.data.action.type !== 'prompt' && b.data.action.type !== 'tool') {
+      return fail(400, 'validation_error', 'user schedules only support prompt and tool actions');
+    }
+    if (cur.owner === 'user' && b.data.spec?.kind === 'always') {
+      return fail(400, 'validation_error', 'user schedules cannot use spec kind "always"');
     }
     return c.json(scheduler.update(id, b.data), 200);
   });

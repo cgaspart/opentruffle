@@ -171,8 +171,11 @@ def test_bundled_anchors_come_from_the_pack(eval_pack: Path) -> None:
 def test_too_few_items_are_flagged(first_night: dict[str, Any]) -> None:
     notes = [line["message"] for line in first_night["lines"] if line["type"] == "error"]
     assert any("gold_ppl" in m and "too few to judge" in m for m in notes)
+    assert any("wikitext_ppl" in m and "too few to check for regressions" in m for m in notes)
     evals = json.loads((first_night["root"] / "work" / "evals.json").read_text())
-    assert all(not r["improved"] and not r["regressed"] for r in evals["likelihood"] + evals["personalization"])
+    # Likelihood metrics fail closed on < MIN_JUDGE_ITEMS; personalization metrics never promote.
+    assert all(r["regressed"] and not r["improved"] for r in evals["likelihood"])
+    assert all(not r["improved"] and not r["regressed"] for r in evals["personalization"])
 
 
 def test_continual_night_from_the_active_adapter(

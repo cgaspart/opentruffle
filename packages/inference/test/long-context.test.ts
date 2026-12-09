@@ -206,4 +206,57 @@ describe('long-context mode (§1.4 L4)', () => {
     expect(await engine.recover()).toBe(false);
     expect(sup.calls).toHaveLength(2);
   });
+
+  it('N-CR-4: recover() removes stale marker without starting core on turbo/max profiles', async () => {
+    mkdirSync(join(dir, 'engines'), { recursive: true });
+    writeFileSync(join(dir, 'engines', 'long-context.json'), '{"since":1,"ctx_total":1441792}\n');
+    const sup = createFakeSupervisor();
+    const engine = createLongContextEngine({
+      ...deps({ data_dir: dir, profile: 'turbo' }),
+      supervisor: { ...sup, profile: () => 'turbo' },
+    });
+    expect(await engine.recover()).toBe(false);
+    expect(sup.calls).toEqual([]);
+    expect(existsSync(join(dir, 'engines', 'long-context.json'))).toBe(false);
+    expect(engine.active()).toBeNull();
+    expect(engine.markerPending?.()).toBe(false);
+  });
+
+  it('N-CR-4: failed restore clears active() while keeping markerPending() so profile switches are not locked out', async () => {
+    const { sd, engine } = setup();
+    const out = await engine.run(async () => {
+      // Fail the restore start once the job body runs.
+      sd.failNext.add('start ot-llm-core.service');
+      return 'done';
+    });
+    expect(out).toBe('done');
+    expect(engine.active()).toBeNull();
+    expect(engine.markerPending?.()).toBe(true);
+    expect(existsSync(join(dir, 'engines', 'long-context.json'))).toBe(true);
+    // Subsequent recover() succeeds and clears the marker.
+    expect(await engine.recover()).toBe(true);
+    expect(engine.markerPending?.()).toBe(false);
+    expect(engine.active()).toBeNull();
+  });
+
+  it('N-CR-4: run() honors AbortSignal during slow core startup', async () => {
+    const sd = fakeSystemd();
+    const d = deps({ data_dir: dir });
+    const loading: EngineProbe = { health: async () => ({ status: 'loading', checked_at: 0 }) };
+    const supervisor = createSupervisorControl({
+      ...d,
+      run: sd.run,
+      probes: { 'ot-llm-core': loading },
+      manifest: () => null,
+      healthPollMs: 5,
+      healthTimeoutMs: 60_000,
+    });
+    const engine = createLongContextEngine({ ...d, supervisor });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    await expect(engine.run(async () => 1, { signal: ac.signal, skipRestore: () => true })).rejects.toMatchObject({
+      code: 'start_failed',
+    });
+    expect(engine.active()).toBeNull();
+  });
 });

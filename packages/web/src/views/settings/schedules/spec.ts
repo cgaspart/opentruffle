@@ -31,6 +31,7 @@ const WEEKEND: readonly Weekday[] = ['sat', 'sun'];
 
 export type EveryUnit = 's' | 'm' | 'h' | 'd';
 export const EVERY_UNITS: readonly { unit: EveryUnit; label: string }[] = [
+  { unit: 's', label: 'seconds' },
   { unit: 'm', label: 'minutes' },
   { unit: 'h', label: 'hours' },
   { unit: 'd', label: 'days' },

@@ -4,15 +4,21 @@ import type { Weekday } from '@opentruffle/shared';
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
+/** Upper bound on parsed durations so `Date` arithmetic never overflows into NaN (MD-4). */
+export const MAX_DURATION_MS = 365 * DAY;
 
 const DURATION_RE = /^(\d+)(ms|s|m|h|d)$/;
 const UNIT_MS: Record<string, number> = { ms: 1, s: 1000, m: MINUTE, h: HOUR, d: DAY };
 
-/** `30s`, `15m`, `1h`, `2d` → ms. Throws on anything else (the shared Duration schema). */
+/** `30s`, `15m`, `1h`, `2d` → ms (capped at 365 days). Throws on anything else. */
 export function durationMs(d: string): number {
   const m = DURATION_RE.exec(d.trim());
   if (!m) throw new Error(`invalid duration: ${d}`);
-  return Number(m[1]) * UNIT_MS[m[2]!]!;
+  const ms = Number(m[1]) * UNIT_MS[m[2]!]!;
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_DURATION_MS) {
+    throw new Error(`duration out of range (max 365d): ${d}`);
+  }
+  return ms;
 }
 
 export function parseJson<T>(s: string | null | undefined, fallback: T): T {
@@ -107,6 +113,7 @@ function formatter(tz: string): Intl.DateTimeFormat {
       weekday: 'short',
       hourCycle: 'h23',
     });
+    if (formatters.size > 128) formatters.clear();
     formatters.set(tz, f);
   }
   return f;

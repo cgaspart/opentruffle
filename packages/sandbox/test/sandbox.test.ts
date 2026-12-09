@@ -303,7 +303,7 @@ describe.skipIf(!hasPython)('self-authored tools', () => {
       const children: { left: number; deadline: number; ended: number }[] = [];
       let parentDeadline = 0;
       h2.onCall = async (name, args, ctx) => {
-        if (name === 'pause') {
+        if (name === 'test.helper.pause') {
           // Leave the parent 2 s, measured from its own deadline rather than from when the call
           // arrives: how long Python takes to start depends on how busy the machine is.
           parentDeadline = toolScope.getStore()!.deadline;
@@ -327,7 +327,7 @@ describe.skipIf(!hasPython)('self-authored tools', () => {
         schema: {},
         code: [
           'def run(args, ot):',
-          '    ot.call_tool("pause", {})',
+          '    ot.call_tool("test.helper.pause", {})',
           '    try:',
           '        ot.call_tool("tool_run", {"name": "sleeper", "args": {}})',
           '    except ot.ToolError as e:',
@@ -383,7 +383,8 @@ describe.skipIf(!hasPython)('self-authored tools', () => {
     expect((await run('counter', { reset: true })).data).toEqual({ n: 3, keys: [], has: false });
     await create('other', 'def run(args, ot):\n    return ot.kv.get("n")\n');
     expect((await run('other')).data).toBeNull();
-    expect(JSON.parse(readFileSync(join(h.dataDir, 'tools', 'counter', 'kv.json'), 'utf8'))).toEqual({});
+    // KV persists outside the container-mounted `/tool` dir (MD-12).
+    expect(JSON.parse(readFileSync(join(h.dataDir, 'tools', '.kv', 'counter.json'), 'utf8'))).toEqual({});
   });
 
   it('ot.notify and ot.submit_context reach the notifier and the context sink', async () => {

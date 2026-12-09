@@ -38,7 +38,7 @@ export interface ActionRunner {
 export function useActionRunner(card: Card): ActionRunner {
   const router = useRouter();
   const mutation = useCardAction(card.id);
-  const [confirming, setConfirming] = useState<CardAction | null>(null);
+  const [confirmingState, setConfirmingState] = useState<{ action: CardAction; options: RunOptions } | null>(null);
   const [doneId, setDoneId] = useState<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => (timer.current ? clearTimeout(timer.current) : undefined), []);
@@ -55,6 +55,7 @@ export function useActionRunner(card: Card): ActionRunner {
         } else {
           toast.error('This link cannot be opened', { body: 'It does not point to a page in the app or a website.' });
         }
+        o.onResult?.(false);
         return;
       }
       // Toasts come from the mutation's own callbacks (data.ts) so they survive an unmount; these
@@ -79,18 +80,29 @@ export function useActionRunner(card: Card): ActionRunner {
   return {
     run: (action, o = {}) => {
       engageCard(card.id);
-      if (action.type === 'tool' && action.confirm) setConfirming(action);
-      else execute(action, o);
+      if (action.type === 'tool' && action.confirm) {
+        setConfirmingState((prev) => {
+          prev?.options.onResult?.(false);
+          return { action, options: o };
+        });
+      } else {
+        execute(action, o);
+      }
     },
     pendingId: mutation.isPending ? (mutation.variables?.action.id ?? null) : null,
-    confirming,
+    confirming: confirmingState?.action ?? null,
     confirm: () => {
-      if (!confirming) return;
-      const a = confirming;
-      setConfirming(null);
-      execute(a, {});
+      if (!confirmingState) return;
+      const { action, options } = confirmingState;
+      setConfirmingState(null);
+      execute(action, options);
     },
-    cancel: () => setConfirming(null),
+    cancel: () => {
+      if (!confirmingState) return;
+      const { options } = confirmingState;
+      setConfirmingState(null);
+      options.onResult?.(false);
+    },
     doneId,
   };
 }
@@ -136,10 +148,25 @@ function ActionButton({
   );
 }
 
+/** Summarize tool arguments concisely so a confirmed button cannot disguise what it invokes. */
+export function summarizeToolArgs(args: Record<string, unknown> | undefined): string | null {
+  if (!args) return null;
+  const entries = Object.entries(args);
+  if (entries.length === 0) return null;
+  const parts = entries.slice(0, 4).map(([k, v]) => {
+    const raw = typeof v === 'string' ? v : JSON.stringify(v);
+    const val = raw && raw.length > 48 ? `${raw.slice(0, 47)}…` : (raw ?? '');
+    return `${k}: ${val}`;
+  });
+  if (entries.length > 4) parts.push(`+${entries.length - 4} more`);
+  return parts.join(', ');
+}
+
 /** The confirm strip that replaces the buttons while a `confirm: true` action waits. */
 function ConfirmStrip({ action, runner }: { action: CardAction; runner: ActionRunner }) {
   const ref = useRef<HTMLButtonElement>(null);
   useEffect(() => ref.current?.focus({ preventScroll: true }), []);
+  const argSummary = action.type === 'tool' ? summarizeToolArgs(action.args) : null;
   return (
     <div
       role="alertdialog"
@@ -155,9 +182,17 @@ function ConfirmStrip({ action, runner }: { action: CardAction; runner: ActionRu
       }}
     >
       <ShieldCheck size={17} weight="duotone" className="shrink-0 text-ink-2" />
-      <p className="min-w-0 flex-1 text-[13.5px] text-ink">
-        <span className="font-medium">{action.label}?</span> <span className="text-ink-2">This acts for you.</span>
-      </p>
+      <div className="min-w-0 flex-1 text-[13.5px] text-ink">
+        <p>
+          <span className="font-medium">{action.label}?</span> <span className="text-ink-2">This acts for you.</span>
+        </p>
+        {action.type === 'tool' ? (
+          <p className="mt-0.5 truncate text-[12px] text-ink-3" data-testid="action-confirm-tool">
+            <code className="font-mono text-ink-2">{action.tool}</code>
+            {argSummary ? ` (${argSummary})` : ''}
+          </p>
+        ) : null}
+      </div>
       <div className="flex gap-1.5">
         <Button
           size="sm"

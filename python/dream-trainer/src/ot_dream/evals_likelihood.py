@@ -188,8 +188,19 @@ def load_manifest(pack_dir: str | Path) -> PackManifest:
         raise PackError(f"{p}: invalid eval pack manifest: {e}") from e
 
 
+def _safe_pack_file(pack_dir: str | Path, rel_file: str) -> Path:
+    rel = Path(rel_file)
+    if not rel_file or "\x00" in rel_file or rel.is_absolute() or ".." in rel.parts:
+        raise PackError(f"invalid pack file path: {rel_file!r}")
+    root = Path(pack_dir).resolve()
+    target = (root / rel).resolve()
+    if not target.is_relative_to(root):
+        raise PackError(f"pack file escapes pack directory: {rel_file!r}")
+    return Path(pack_dir) / rel
+
+
 def load_items(pack_dir: str | Path, metric: str, spec: PackMetric) -> list[BaseModel]:
-    path = Path(pack_dir) / spec.file
+    path = _safe_pack_file(pack_dir, spec.file)
     if not path.exists():
         raise PackError(f"{metric}: {path} is missing from the eval pack")
     if spec.sha256 and _sha256(path) != spec.sha256:
@@ -216,7 +227,7 @@ def load_pack_anchors(pack_dir: str | Path) -> list[AnchorRecord]:
     manifest = load_manifest(pack_dir)
     if manifest.anchors is None:
         raise PackError(f"{Path(pack_dir) / 'manifest.json'}: the eval pack has no bundled anchors")
-    path = Path(pack_dir) / manifest.anchors.file
+    path = _safe_pack_file(pack_dir, manifest.anchors.file)
     if not path.exists():
         raise PackError(f"anchors: {path} is missing from the eval pack")
     if manifest.anchors.sha256 and _sha256(path) != manifest.anchors.sha256:
@@ -338,6 +349,8 @@ def regression_delta(measure: Measure, best_value: float) -> float:
 
 def judge(measure: Measure, higher_is_better: bool, cand: float, best: float, se: float) -> tuple[bool, bool]:
     """``(regressed, improved)``: regressed beyond ``max(2·SE, δ)``, improved beyond ``2·SE``."""
+    if not (math.isfinite(cand) and math.isfinite(best) and math.isfinite(se)) or se < 0.0:
+        return True, False
     gain = (cand - best) if higher_is_better else (best - cand)
     regressed = -gain > max(2.0 * se, regression_delta(measure, best))
     improved = gain > 2.0 * se
@@ -354,10 +367,19 @@ def build_result(
     c = aggregate(task.measure, *cand)
     b = aggregate(task.measure, *best)
     se = paired_bootstrap_se(task.measure, cand, best, resamples, rng)
+    # Pydantic's `se: float = Field(ge=0)` rejects NaN at construction time; represent a
+    # diverged/non-finite bootstrap SE as +inf so callers still detect `not result_is_finite(r)`.
+    if not math.isfinite(se):
+        se = math.inf
     n = int(cand[0].shape[0])
     if n < MIN_JUDGE_ITEMS:
-        # Too few paired items for "beyond 2·SE" to mean anything: report, never promote or reject on it.
-        regressed, improved = False, False
+        if task.kind in ("likelihood", "generation"):
+            # Required capability/safety metrics with too few paired items cannot rule out regressions:
+            # fail closed instead of silently clearing regressions.
+            regressed, improved = True, False
+        else:
+            # Personalization metric with too few paired items: report, never promote on it.
+            regressed, improved = False, False
     else:
         regressed, improved = judge(task.measure, task.higher_is_better, c, b, se)
     return EvalResult(

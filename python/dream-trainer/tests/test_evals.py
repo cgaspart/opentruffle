@@ -281,16 +281,23 @@ def test_pack_anchors_load_and_are_checked(eval_pack: Path, tmp_path: Path) -> N
         load_pack_anchors(pack)
 
 
-def test_too_few_items_are_reported_but_never_judged() -> None:
+def test_too_few_items_fail_closed_for_likelihood_and_never_promote_personalization() -> None:
+    # CR-8: required capability/safety metrics with < MIN_JUDGE_ITEMS fail closed (regressed=True).
     task = _task("text")
     n = MIN_JUDGE_ITEMS - 1
     cand = (np.full(n, -5.0), np.ones(n))
-    best = (np.full(n, -1.0), np.ones(n))  # the candidate is far worse ...
+    best = (np.full(n, -1.0), np.ones(n))
     r = build_result(task, cand, best, 100, np.random.default_rng(0))
     assert r.n == n and r.candidate > r.best
-    assert not r.regressed and not r.improved  # ... but n is too small to call it
+    assert r.regressed and not r.improved
     one = build_result(task, (best[0][:1], best[1][:1]), (cand[0][:1], cand[1][:1]), 100, np.random.default_rng(0))
-    assert one.se == 0.0 and one.candidate < one.best and not one.improved
+    assert one.se == 0.0 and one.regressed and not one.improved
+    # Personalization metrics with too few items never promote on their own.
+    pers = EvalTask("gold_ppl", "personalization", "text", "ppl", False)
+    pr = build_result(pers, (best[0][:n], best[1][:n]), (cand[0][:n], cand[1][:n]), 100, np.random.default_rng(0))
+    assert not pr.regressed and not pr.improved
+    # Negative SE fails closed in judge().
+    assert judge("ppl", False, 10.0, 10.0, -0.1) == (True, False)
     n = MIN_JUDGE_ITEMS
     r = build_result(
         task, (np.full(n, -5.0), np.ones(n)), (np.full(n, -1.0), np.ones(n)), 100, np.random.default_rng(0)

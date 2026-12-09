@@ -394,7 +394,11 @@ async function repl(ctx: Ctx, client: ApiClient, a: Args): Promise<number> {
   let tools: McpTool[] = [];
   if (bool(a, 'mcp')) ({ mcp, tools } = await connectMcp(ctx, client));
   const showReasoning = bool(a, 'show-reasoning');
-  let pending: ImageAttachment[] = list(a, 'attach').map((f) => loadImage(ctx.deps.cwd, f, ctx.env.HOME));
+  const attachArgs = list(a, 'attach');
+  if (attachArgs.length > MAX_IMAGES_PER_MESSAGE) {
+    throw new UsageError(`at most ${MAX_IMAGES_PER_MESSAGE} images per message`);
+  }
+  let pending: ImageAttachment[] = attachArgs.map((f) => loadImage(ctx.deps.cwd, f, ctx.env.HOME));
   if (pending.length) ctx.err(`${pending.length} image(s) will go with your first message`);
   ctx.err(
     `Connected to ${client.origin}${CHAT_PATH}${mcp ? ` with ${tools.length} MCP tools` : ''}. /help for commands, Ctrl-D to quit.`,
@@ -479,8 +483,9 @@ async function repl(ctx: Ctx, client: ApiClient, a: Args): Promise<number> {
         continue;
       }
       const images = pending;
+      const msg = userMessage(input, images);
       pending = [];
-      messages.push(userMessage(input, images));
+      messages.push(msg);
       const before = messages.length;
       let wroteText = false;
       let turnSignal: AbortSignal | undefined;
@@ -570,7 +575,11 @@ Examples:
     const s = settingsFrom(ctx, a);
     const system = systemPrompt(ctx, a);
     const timeout = intOption(a, 'timeout', { min: 1 });
-    const images = list(a, 'attach').map((f) => loadImage(ctx.deps.cwd, f, ctx.env.HOME));
+    const attachArgs = list(a, 'attach');
+    if (attachArgs.length > MAX_IMAGES_PER_MESSAGE) {
+      throw new UsageError(`at most ${MAX_IMAGES_PER_MESSAGE} images per message`);
+    }
+    const images = attachArgs.map((f) => loadImage(ctx.deps.cwd, f, ctx.env.HOME));
     const messages: ChatMessage[] = [
       ...(system ? [{ role: 'system' as const, content: system }] : []),
       userMessage(prompt, images),

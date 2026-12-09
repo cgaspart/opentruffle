@@ -259,4 +259,26 @@ describe('files watch cycle', () => {
       error: expect.stringMatching(/does not exist/),
     });
   });
+
+  it('refuses in-root symlink extension bypass, oversized writes, and sensitive roots (MD-1)', async () => {
+    write('script.sh', '#!/bin/sh\necho hi');
+    symlinkSync(join(root, 'script.sh'), join(root, 'alias.md'));
+    const tools = files.foreground!(conn());
+    // Symlink at target path cannot bypass extension allowlist or overwrite target.
+    const sym = await run(tools, 'files_write', { path: 'alias.md', content: 'pwned', mode: 'overwrite' });
+    expect(sym.isError).toBe(true);
+    expect(readFileSync(join(root, 'script.sh'), 'utf8')).toBe('#!/bin/sh\necho hi');
+
+    // Content exceeding 2 MiB is rejected.
+    const big = await run(tools, 'files_write', { path: 'big.md', content: 'a'.repeat(2 * 1024 * 1024 + 10) });
+    expect(big.isError).toBe(true);
+    expect(big.content).toMatch(/byte limit/);
+
+    // Sensitive system roots are refused.
+    for (const dir of ['/', '/etc']) {
+      const r = await run(files.foreground!(fakeConn({ secrets: { path: dir } })), 'files_list');
+      expect(r.isError).toBe(true);
+      expect(r.content).toMatch(/sensitive system folder/);
+    }
+  });
 });

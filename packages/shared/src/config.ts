@@ -32,7 +32,14 @@ export const EngineProfile = z.enum(['standard', 'lean', 'turbo', 'max']);
 export type EngineProfile = z.infer<typeof EngineProfile>;
 
 /** Systemd/Quadlet units the supervisor manages. */
-export const EngineUnit = z.enum(['ot-llm-core', 'ot-llm-embed', 'ot-gufo', 'ot-searxng', 'ot-browser']);
+export const EngineUnit = z.enum([
+  'ot-llm-core',
+  'ot-llm-embed',
+  'ot-llm-rerank',
+  'ot-gufo',
+  'ot-searxng',
+  'ot-browser',
+]);
 export type EngineUnit = z.infer<typeof EngineUnit>;
 
 /** Default paths (§2.3). */
@@ -348,7 +355,27 @@ export const SettingsSchema = z.object({
   briefing: z.object({ enabled: z.boolean().default(true), time: TimeOfDay.default('08:30') }).prefault({}),
   airgap: z.boolean().default(false),
   remote: z
-    .object({ enabled: z.boolean().default(false), login_server: z.string().nullable().default(null) })
+    .object({
+      enabled: z.boolean().default(false),
+      login_server: z
+        .string()
+        .min(1)
+        .max(2048)
+        .refine(
+          (s) => {
+            if (/\s/.test(s)) return false;
+            try {
+              const u = new URL(s);
+              return u.protocol === 'https:' || u.protocol === 'http:';
+            } catch {
+              return false;
+            }
+          },
+          { message: 'login_server must be an http:// or https:// URL' },
+        )
+        .nullable()
+        .default(null),
+    })
     .prefault({}),
   update_check: z.boolean().default(false),
   dream: z

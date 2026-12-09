@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Clock, SqlDb } from '@opentruffle/shared';
+import { BrowserError, MAX_SCREENSHOT_BYTES } from './driver.js';
 
 // ---------------------------------------------------------------------------
 // Screenshots become ordinary attachments: a content-addressed blob (`blobs/sha256/ab/cd/<hash>`,
@@ -23,11 +24,17 @@ export function storeAttachment(
   data: Buffer,
   o: { mime: string; filename: string; caption?: string },
 ): StoredAttachment {
+  if (data.length > MAX_SCREENSHOT_BYTES) {
+    throw new BrowserError(
+      'failed',
+      `screenshot exceeds ${Math.round(MAX_SCREENSHOT_BYTES / (1024 * 1024))} MiB limit`,
+    );
+  }
   const id = createHash('sha256').update(data).digest('hex');
   const path = join(blobsDir, id.slice(0, 2), id.slice(2, 4), id);
   if (!existsSync(path)) {
     mkdirSync(dirname(path), { recursive: true });
-    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+    const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     writeFileSync(tmp, data);
     renameSync(tmp, path);
   }

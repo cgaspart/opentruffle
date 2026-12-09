@@ -54,22 +54,30 @@ export interface Briefing {
 /** How many feed headlines the briefing prompt carries. */
 export const BRIEFING_MAX_HEADLINES = 25;
 
+const oneLine = (s: string): string => s.replace(/\s+/g, ' ').trim();
+const escapeUntrustedTag = (s: string, tag: string): string =>
+  s.replace(new RegExp(`</?${tag}\\b[^>]*>`, 'gi'), (m) => m.replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+
 /** The `{{feeds}}` block of the briefing prompt. */
 export function headlineLines(
   r: { headlines: FeedHeadline[]; sources: number; failures: string[] },
   zone: string,
 ): string {
-  if (r.sources === 0) return '(no feeds connected: use web_search for news)';
+  const safeFailures = r.failures.map((f) => oneLine(f)).filter(Boolean);
+  if (r.sources === 0) {
+    const base = '(no feeds connected: use web_search for news)';
+    return safeFailures.length ? `${base}\n(unreadable feeds: ${truncate(safeFailures.join('; '), 300)})` : base;
+  }
   const lines = r.headlines
     .slice(0, BRIEFING_MAX_HEADLINES)
     .map(
       (h) =>
-        `- [${h.feed}] ${h.title}${h.published !== undefined ? ` (${localHHMM(h.published, zone)})` : ''}${
-          h.url ? ` <${h.url}>` : ''
-        }${h.summary ? `: ${truncate(h.summary, 200)}` : ''}`,
+        `- [${oneLine(h.feed)}] ${oneLine(h.title)}${h.published !== undefined ? ` (${localHHMM(h.published, zone)})` : ''}${
+          h.url ? ` <${oneLine(h.url)}>` : ''
+        }${h.summary ? `: ${truncate(oneLine(h.summary), 200)}` : ''}`,
     );
   if (!lines.length) lines.push('(nothing new in the last day)');
-  if (r.failures.length) lines.push(`(unreadable feeds: ${truncate(r.failures.join('; '), 300)})`);
+  if (safeFailures.length) lines.push(`(unreadable feeds: ${truncate(safeFailures.join('; '), 300)})`);
   return lines.join('\n');
 }
 
@@ -132,21 +140,22 @@ export function createBriefing(
       try {
         news = await feeds.recent(now - DAY, o.signal ? { signal: o.signal } : {});
       } catch (err) {
-        // Feeds are one input among several: a briefing without them beats none.
+        // Feeds are one input among several: a briefing without them beats none, and setting
+        // sources: 0 allows the model to fall back to web_search (N-HI-16).
         ctx.log.warn('briefing feeds failed', { err: String(err) });
-        news = { headlines: [], sources: 1, failures: [String(err)] };
+        news = { headlines: [], sources: 0, failures: [oneLine(String(err))] };
       }
       const eventLines = today.length
         ? today
             .map((e) => {
               const who = e.attendees?.length
                 ? ` with ${e.attendees
-                    .map((a) => a.name)
+                    .map((a) => oneLine(a.name))
                     .slice(0, 6)
                     .join(', ')}`
                 : '';
-              return `- ${localHHMM(e.starts_at, zone)}${e.ends_at ? `–${localHHMM(e.ends_at, zone)}` : ''} ${e.title}${
-                e.location ? ` @ ${e.location}` : ''
+              return `- ${localHHMM(e.starts_at, zone)}${e.ends_at ? `–${localHHMM(e.ends_at, zone)}` : ''} ${oneLine(e.title)}${
+                e.location ? ` @ ${oneLine(e.location)}` : ''
               }${who}`;
             })
             .join('\n')
@@ -156,9 +165,9 @@ export function createBriefing(
         today: `${humanDay(now, zone, settings.get('locale'))} (${day})`,
         timezone: zone,
         profile: profileText(ctx),
-        events: eventLines,
-        items: attentionItems(now - DAY),
-        feeds: headlineLines(news, zone),
+        events: `<untrusted_events>\n${escapeUntrustedTag(eventLines, 'untrusted_events')}\n</untrusted_events>`,
+        items: `<untrusted_items>\n${escapeUntrustedTag(attentionItems(now - DAY), 'untrusted_items')}\n</untrusted_items>`,
+        feeds: `<untrusted_feeds>\n${escapeUntrustedTag(headlineLines(news, zone), 'untrusted_feeds')}\n</untrusted_feeds>`,
       });
       const runId = await agent.startRun(thread(), 'schedule', [
         {

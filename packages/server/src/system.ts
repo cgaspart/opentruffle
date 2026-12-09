@@ -190,6 +190,12 @@ export interface SystemDeps {
   sysfs?: string;
   /** `tailscale serve` target (default the core port on loopback). */
   serveTarget?: string;
+  /** Shared engine mutual-exclusion lock (wired to Dream's `orchestrator.exclusive`, N-CR-4). */
+  engineLock?: <T>(label: string, fn: () => Promise<T>) => Promise<T>;
+  /** Synchronous check for whether another engine owner (Dream doctor, adapter switch, recover) holds the lock. */
+  engineBusy?: () => string | null;
+  /** Called when air-gap is enabled so active network work (e.g. update downloads) aborts immediately. */
+  onAirgapEnable?: () => void;
   /** Disk statistics (tests; default fs.statfsSync). */
   statfs?: StatFs;
 }
@@ -210,10 +216,21 @@ export class SystemService {
   private profileSwitch: Promise<void> | null = null;
   private pendingProfile: EngineProfile | null = null;
   private lastProfileError: string | null = null;
+  /** Serializes `setAirgap` and `setRemote` transitions so concurrent calls never interleave (MD-31, N-HI-5). */
+  private networkLock: Promise<void> = Promise.resolve();
   readonly systemd: boolean;
 
   constructor(private readonly d: SystemDeps) {
     this.systemd = d.systemd ?? d.config.engines.supervisor === 'systemd';
+  }
+
+  private withNetworkLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.networkLock;
+    let release!: () => void;
+    this.networkLock = new Promise<void>((r) => {
+      release = r;
+    });
+    return prev.then(fn).finally(release);
   }
 
   // ---- status ---------------------------------------------------------------------------------
@@ -395,10 +412,19 @@ export class SystemService {
         'a long-context job is running on the core engine; cancel it or wait for it to finish before switching profile',
       );
     }
+    const busy = this.d.engineBusy?.();
+    if (busy) {
+      throw new SystemError(
+        409,
+        'engine_busy',
+        `the engines are busy (${busy}); wait for it to finish before switching profile`,
+      );
+    }
     this.pendingProfile = profile;
     this.lastProfileError = null;
-    const done = this.d.supervisor
-      .applyProfile(profile)
+    const apply = () => this.d.supervisor.applyProfile(profile);
+    const runApply = this.d.engineLock ? this.d.engineLock('an engine profile switch', apply) : apply();
+    const done = runApply
       .then(() => this.d.log.info('engine profile switched', { profile }))
       .catch((err: Error) => {
         this.lastProfileError = err.message;
@@ -438,37 +464,58 @@ export class SystemService {
     if (r.code !== 0) throw new SystemError(502, 'systemctl_failed', commandError('systemctl', args, r));
   }
 
-  /** `POST /system/airgap`: marker, nftables unit, Tailscale down, then verify. */
+  /** `POST /system/airgap`: marker, nftables unit, Tailscale reset & down, then verify. */
   async setAirgap(on: boolean, o: { syncOnly?: boolean } = {}): Promise<AirgapVerify> {
-    const marker = airgapMarker(this.d.config.data_dir);
-    if (!o.syncOnly) {
-      if (on) {
-        mkdirSync(dirname(marker), { recursive: true });
-        writeFileSync(marker, '', { mode: 0o644 });
-      } else rmSync(marker, { force: true });
-      if (this.systemd) {
-        try {
-          await this.systemctl(on ? 'start' : 'stop', 'opentruffle-airgap.service');
-        } catch (err) {
-          // Keep the marker and the unit in step: undo the marker when the unit did not follow.
-          if (on) rmSync(marker, { force: true });
-          else writeFileSync(marker, '', { mode: 0o644 });
-          throw err;
+    return this.withNetworkLock(async () => {
+      const marker = airgapMarker(this.d.config.data_dir);
+      const existed = existsSync(marker);
+      if (!o.syncOnly) {
+        if (on) {
+          mkdirSync(dirname(marker), { recursive: true });
+          writeFileSync(marker, '', { mode: 0o644 });
+        } else rmSync(marker, { force: true });
+        if (this.systemd) {
+          try {
+            await this.systemctl(on ? 'start' : 'stop', 'opentruffle-airgap.service');
+          } catch (err) {
+            // Keep the marker and the unit in step: restore the exact prior marker state (MD-31).
+            if (existed) {
+              mkdirSync(dirname(marker), { recursive: true });
+              writeFileSync(marker, '', { mode: 0o644 });
+            } else {
+              rmSync(marker, { force: true });
+            }
+            throw err;
+          }
         }
       }
-    }
-    this.d.settings.set('airgap', on);
-    if (on) {
-      if (this.d.settings.get('remote').enabled)
-        this.d.settings.set('remote', { ...this.d.settings.get('remote'), enabled: false });
-      if (this.systemd && !o.syncOnly) {
-        const r = await this.d.run('tailscale', ['down'], { timeoutMs: 30_000 });
-        if (r.code !== 0 && r.code !== 127)
-          this.d.log.warn('tailscale down failed', { detail: commandError('tailscale', ['down'], r) });
+      this.d.settings.set('airgap', on);
+      if (on) {
+        // Invalidate any in-flight `setRemote`/`ensureServe` and abort active update downloads (N-HI-5, N-HI-2).
+        this.remoteGen++;
+        this.pendingLogin = null;
+        this.serving = false;
+        this.remoteUrlCache = null;
+        this.d.onAirgapEnable?.();
+        if (this.d.settings.get('remote').enabled) {
+          this.d.settings.set('remote', { ...this.d.settings.get('remote'), enabled: false });
+        }
+        await this.serveInflight?.catch(() => false);
+        if (this.systemd && !o.syncOnly) {
+          const reset = await this.d.run('tailscale', ['serve', 'reset'], { timeoutMs: 30_000 });
+          if (reset.code !== 0 && reset.code !== 127) {
+            this.d.log.warn('tailscale serve reset failed', {
+              detail: commandError('tailscale', ['serve', 'reset'], reset),
+            });
+          }
+          const r = await this.d.run('tailscale', ['down'], { timeoutMs: 30_000 });
+          if (r.code !== 0 && r.code !== 127)
+            this.d.log.warn('tailscale down failed', { detail: commandError('tailscale', ['down'], r) });
+        }
       }
-    }
-    this.d.log.info('air-gap mode changed', { on });
-    return this.verifyAirgap();
+      this.d.log.info('air-gap mode changed', { on });
+      return this.verifyAirgap();
+    });
   }
 
   /** `GET /system/airgap/verify`: nft counters from the status unit, plus a test connect that must fail. */
@@ -608,7 +655,11 @@ export class SystemService {
     try {
       return (JSON.parse(r.stdout) as { AuthURL?: string }).AuthURL || null;
     } catch {
-      return /https:\/\/\S+/.exec(`${r.stdout}\n${r.stderr}`)?.[0] ?? null;
+      // Avoid matching documentation links in stderr (e.g. `https://tailscale.com/kb/...`).
+      const m = /(?:authenticate|visit|login)[^\n]*?(https:\/\/[^\s"'<>]+)/i.exec(`${r.stdout}\n${r.stderr}`);
+      if (m?.[1]) return m[1];
+      const fromStdout = /https:\/\/[^\s"'<>]+/.exec(r.stdout)?.[0];
+      return fromStdout && !/^https:\/\/tailscale\.com\/kb\//i.test(fromStdout) ? fromStdout : null;
     }
   }
 
@@ -675,50 +726,81 @@ export class SystemService {
   /**
    * `POST /system/remote`: on runs `tailscale up` when the node is not signed in, then
    * `tailscale serve --bg --https=443` once it runs; off runs `tailscale serve reset`.
+   * Passing `loginServer: null` explicitly clears a saved Headscale server URL.
    */
-  async setRemote(on: boolean, loginServer?: string): Promise<RemoteStatus> {
-    if (on && this.d.settings.get('airgap'))
-      throw new SystemError(409, 'airgap_on', 'remote access is off in air-gap mode');
-    const before = this.d.settings.get('remote');
-    const login = loginServer ?? before.login_server ?? undefined;
-    if (!on) {
-      // A serve started before this discards itself (applyServe); wait for one in flight so the
-      // reset below runs after it.
-      this.remoteGen++;
-      this.pendingLogin = null;
-      await this.serveInflight?.catch(() => false);
-      const r = await this.d.run('tailscale', ['serve', 'reset'], { timeoutMs: 30_000 });
-      if (r.code !== 0 && r.code !== 127)
-        throw new SystemError(502, 'tailscale_failed', commandError('tailscale', ['serve', 'reset'], r));
+  async setRemote(on: boolean, loginServer?: string | null): Promise<RemoteStatus> {
+    return this.withNetworkLock(async () => {
+      if (on && this.d.settings.get('airgap'))
+        throw new SystemError(409, 'airgap_on', 'remote access is off in air-gap mode');
+      const before = this.d.settings.get('remote');
+      let nextLogin: string | null;
+      if (loginServer === null) {
+        nextLogin = null;
+      } else if (loginServer !== undefined) {
+        const trimmed = loginServer.trim();
+        let parsed: URL;
+        try {
+          parsed = new URL(trimmed);
+        } catch {
+          throw new SystemError(400, 'invalid_login_server', 'login_server must be an http(s) URL');
+        }
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          throw new SystemError(400, 'invalid_login_server', 'login_server must use http:// or https://');
+        }
+        nextLogin = trimmed;
+      } else {
+        nextLogin = before.login_server;
+      }
+      const login = nextLogin ?? undefined;
+      if (!on) {
+        // A serve started before this discards itself (applyServe); wait for one in flight so the
+        // reset below runs after it.
+        this.remoteGen++;
+        this.pendingLogin = null;
+        await this.serveInflight?.catch(() => false);
+        const r = await this.d.run('tailscale', ['serve', 'reset'], { timeoutMs: 30_000 });
+        if (r.code !== 0 && r.code !== 127)
+          throw new SystemError(502, 'tailscale_failed', commandError('tailscale', ['serve', 'reset'], r));
+        this.serving = false;
+        this.remoteUrlCache = null;
+        this.d.settings.set('remote', { enabled: false, login_server: nextLogin });
+        return this.remoteStatus();
+      }
+      const gen = this.remoteGen;
+      const first = await this.d.run('tailscale', ['status', '--json'], { timeoutMs: 15_000 });
+      if (first.code === 127) throw new SystemError(409, 'tailscale_missing', 'Tailscale is not installed');
+      let running = false;
+      try {
+        running = (JSON.parse(first.stdout) as { BackendState?: string }).BackendState === 'Running';
+      } catch {
+        // unparsable status: bring the node up
+      }
+      let authUrl: string | null = null;
+      if (!running) {
+        await this.upInflight;
+        if (gen !== this.remoteGen || this.d.settings.get('airgap')) {
+          throw new SystemError(409, 'airgap_on', 'remote access is off in air-gap mode');
+        }
+        authUrl = await this.tailscaleUp(login);
+        if (gen === this.remoteGen && !this.d.settings.get('airgap')) {
+          this.pendingLogin = authUrl ? { url: authUrl, at: this.d.clock.now() } : null;
+        }
+      }
+      if (gen !== this.remoteGen || this.d.settings.get('airgap')) {
+        throw new SystemError(409, 'airgap_on', 'remote access is off in air-gap mode');
+      }
+      // Saved before the sign-in finishes: remoteStatus (polled by Settings) and the background
+      // reconcile put `tailscale serve` in place as soon as the node runs.
+      this.d.settings.set('remote', { enabled: true, login_server: nextLogin });
       this.serving = false;
-      this.d.settings.set('remote', { enabled: false, login_server: login ?? null });
-      return this.remoteStatus();
-    }
-    const first = await this.d.run('tailscale', ['status', '--json'], { timeoutMs: 15_000 });
-    if (first.code === 127) throw new SystemError(409, 'tailscale_missing', 'Tailscale is not installed');
-    let running = false;
-    try {
-      running = (JSON.parse(first.stdout) as { BackendState?: string }).BackendState === 'Running';
-    } catch {
-      // unparsable status: bring the node up
-    }
-    let authUrl: string | null = null;
-    if (!running) {
-      await this.upInflight;
-      authUrl = await this.tailscaleUp(login);
-      this.pendingLogin = authUrl ? { url: authUrl, at: this.d.clock.now() } : null;
-    }
-    // Saved before the sign-in finishes: remoteStatus (polled by Settings) and the background
-    // reconcile put `tailscale serve` in place as soon as the node runs.
-    this.d.settings.set('remote', { enabled: true, login_server: login ?? null });
-    this.serving = false;
-    const st = await this.remoteStatus();
-    if (st.tailscale !== 'running') return { ...st, login_url: authUrl ?? st.login_url };
-    if (!st.url) {
-      this.d.settings.set('remote', before);
-      throw new SystemError(502, 'tailscale_failed', this.lastServeError ?? 'tailscale serve did not start');
-    }
-    return st;
+      const st = await this.remoteStatus();
+      if (st.tailscale !== 'running') return { ...st, login_url: authUrl ?? st.login_url };
+      if (!st.url) {
+        this.d.settings.set('remote', before);
+        throw new SystemError(502, 'tailscale_failed', this.lastServeError ?? 'tailscale serve did not start');
+      }
+      return st;
+    });
   }
 
   /**

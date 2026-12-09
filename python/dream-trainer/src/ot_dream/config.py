@@ -297,7 +297,7 @@ class EvalResult(ContractModel):
     candidate: float
     best: float
     delta: float
-    se: float
+    se: float = Field(ge=0)
     regressed: bool
     improved: bool
     n: Int = Field(default=None)

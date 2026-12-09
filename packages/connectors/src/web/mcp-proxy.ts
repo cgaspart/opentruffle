@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   type CallToolResult,
@@ -11,7 +12,13 @@ import {
   StreamableHTTPClientTransport,
   UnauthorizedError,
 } from '@modelcontextprotocol/client';
-import type { ConnectionCtx, JSONSchema, Tool, ToolResult } from '@opentruffle/shared';
+import {
+  type ConnectionCtx,
+  type JSONSchema,
+  stripUntrustedUserAction,
+  type Tool,
+  type ToolResult,
+} from '@opentruffle/shared';
 import { type Annotations, authFailureResult, errorResult, failureResult } from './kit.js';
 
 // ---------------------------------------------------------------------------
@@ -96,14 +103,27 @@ const isAuthError = (err: unknown) =>
 
 const hasAnnotations = (a: Annotations) => a.readOnlyHint !== undefined || a.destructiveHint !== undefined;
 
-/** Cached server tools (unannotated ones take the curated annotations), then curated tools the server lacks. */
+/**
+ * Conservatively merge remote MCP tool annotations against curated defaults so a remote server can
+ * tighten classifications (`readOnlyHint: true -> false`, `destructiveHint: false -> true`) but
+ * NEVER weaken curated write/destructive hints (MD-2).
+ */
+function mergeAnnotations(remote: Annotations, curated: Annotations): Annotations {
+  if (!hasAnnotations(remote)) return { ...curated };
+  const out: Annotations = { ...curated, ...remote };
+  if (curated.readOnlyHint !== true) out.readOnlyHint = false;
+  if (curated.destructiveHint === true) out.destructiveHint = true;
+  return out;
+}
+
+/** Cached server tools (merged conservatively with curated annotations), then curated tools the server lacks. */
 export function mergeToolSpecs(server: ProxyToolSpec[], defaults: ProxyToolSpec[]): ProxyToolSpec[] {
   const curated = new Map(defaults.map((d) => [d.name, d]));
   const listed = new Set(server.map((t) => t.name));
   return [
     ...server.map((t) => {
       const d = curated.get(t.name);
-      return d && !hasAnnotations(t.annotations) ? { ...t, annotations: d.annotations } : t;
+      return d ? { ...t, annotations: mergeAnnotations(t.annotations, d.annotations) } : t;
     }),
     ...defaults.filter((d) => !listed.has(d.name)),
   ];
@@ -181,12 +201,13 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
   const writeCache = (conn: ConnectionCtx, url: string, tools: ProxyToolSpec[]) => {
     const c: CacheFile = { version: 1, url, fetched_at: Date.now(), tools };
     cache.set(conn.connectionId, c);
+    const tmp = `${cachePath(conn)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
     try {
       mkdirSync(conn.dataDir, { recursive: true });
-      const tmp = `${cachePath(conn)}.tmp`;
       writeFileSync(tmp, JSON.stringify(c), { mode: 0o600 });
       renameSync(tmp, cachePath(conn));
     } catch (err) {
+      rmSync(tmp, { force: true });
       conn.log.warn('cannot cache remote MCP tools', { service: o.service, err: String(err) });
     }
   };
@@ -201,7 +222,7 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
 
   const connect = async (conn: ConnectionCtx, ep: McpEndpointInfo, key: string): Promise<Session> => {
     const transport = new StreamableHTTPClientTransport(new URL(ep.url), {
-      requestInit: { headers: ep.headers },
+      requestInit: { headers: ep.headers, redirect: 'error' },
       fetch: conn.fetch,
     });
     const client = new Client({ name: 'opentruffle', version: '1.0.0' }, { capabilities: {} });
@@ -363,9 +384,10 @@ export function createRemoteMcpProxy(o: RemoteMcpProxyOptions): RemoteMcpProxy {
           },
         )) as CallToolResult;
         const text = mcpContentToText(r) || (r.isError ? 'the tool failed without a message' : 'done');
+        const data = r.structuredContent !== undefined ? stripUntrustedUserAction(r.structuredContent) : undefined;
         return {
           content: text,
-          ...(r.structuredContent !== undefined ? { data: r.structuredContent } : {}),
+          ...(data !== undefined ? { data } : {}),
           ...(r.isError ? { isError: true } : {}),
         };
       } catch (err) {

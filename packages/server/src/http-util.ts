@@ -39,12 +39,79 @@ export class HttpError extends Error {
   }
 }
 
-/** Parse and validate the JSON body against `schema` (400 on bad JSON or validation failure). */
-export async function readJson<S extends z.ZodType>(c: Context, schema: S): Promise<z.infer<S>> {
+/** Default JSON request body limit (1 MiB). */
+export const DEFAULT_JSON_MAX_BYTES = 1024 * 1024;
+/** OpenAI `/v1/chat/completions` body limit (32 MiB, covers vision data URLs). */
+export const OPENAI_CHAT_MAX_BYTES = 32 * 1024 * 1024;
+
+const JSON_CONTENT_TYPE = /^\s*application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;|$)/i;
+
+/**
+ * Stream a request body up to `maxBytes`, aborting with 413 as soon as the cap is exceeded
+ * (regardless of whether `Content-Length` is present or accurate).
+ */
+export async function readBodyBytes(req: Request, maxBytes: number): Promise<Uint8Array> {
+  const clHeader = req.headers.get('content-length');
+  if (clHeader !== null && !req.headers.has('transfer-encoding')) {
+    const cl = Number(clHeader);
+    if (!Number.isFinite(cl) || cl < 0) throw new HttpError(400, 'invalid_content_length', 'invalid Content-Length');
+    if (cl > maxBytes) {
+      throw new HttpError(413, 'payload_too_large', `request body exceeds ${maxBytes} bytes`);
+    }
+  }
+  if (!req.body) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new HttpError(413, 'payload_too_large', `request body exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/** Read a UTF-8 request body with a hard byte cap (413 on overflow). */
+export async function readBodyText(req: Request, maxBytes: number): Promise<string> {
+  const bytes = await readBodyBytes(req, maxBytes);
+  return new TextDecoder().decode(bytes);
+}
+
+/** Parse and validate the JSON body against `schema` (415 on wrong Content-Type, 413 if too large, 400 on bad JSON). */
+export async function readJson<S extends z.ZodType>(
+  c: Context,
+  schema: S,
+  maxBytes: number = DEFAULT_JSON_MAX_BYTES,
+): Promise<z.infer<S>> {
+  const ct = c.req.header('content-type');
+  if (ct !== undefined && ct.trim() !== '' && !JSON_CONTENT_TYPE.test(ct)) {
+    throw new HttpError(415, 'unsupported_media_type', 'Content-Type must be application/json');
+  }
+  const text = await readBodyText(c.req.raw, maxBytes);
   let raw: unknown;
-  const text = await c.req.text();
   if (text.trim() === '') raw = {};
   else {
+    if (!ct || !JSON_CONTENT_TYPE.test(ct)) {
+      throw new HttpError(415, 'unsupported_media_type', 'Content-Type must be application/json');
+    }
     try {
       raw = JSON.parse(text);
     } catch {
@@ -94,8 +161,37 @@ export function isSecureRequest(c: Context): boolean {
   return forwarded(c, 'x-forwarded-proto') === 'https';
 }
 
+const HOST_FORBIDDEN = /[\s/@?#\\]/;
+
+/** Parse and validate the browser-visible origin of a request, or null if Host is malformed. */
+export function parseRequestOrigin(c: Context): { origin: string; hostname: string } | null {
+  const url = new URL(c.req.url);
+  const proto = isSecureRequest(c) ? 'https' : url.protocol.replace(':', '');
+  const host = forwarded(c, 'x-forwarded-host') || c.req.header('host') || url.host;
+  if (!host || HOST_FORBIDDEN.test(host)) return null;
+  try {
+    const parsed = new URL(`${proto}://${host}`);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      !parsed.hostname ||
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+    return { origin: parsed.origin, hostname: parsed.hostname };
+  } catch {
+    return null;
+  }
+}
+
 /** The browser-visible origin of the request (`proto://host[:port]`). */
 export function requestOrigin(c: Context): string {
+  const parsed = parseRequestOrigin(c);
+  if (parsed) return parsed.origin;
   const url = new URL(c.req.url);
   const proto = isSecureRequest(c) ? 'https' : url.protocol.replace(':', '');
   const host = forwarded(c, 'x-forwarded-host') || c.req.header('host') || url.host;

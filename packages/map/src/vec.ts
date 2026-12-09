@@ -30,24 +30,61 @@ export function dot(a: Float32Array, b: Float32Array): number {
   return s;
 }
 
-/** L2-normalise in place; returns the original norm (0 leaves the vector untouched). */
+/** Whether every component of `v[offset .. offset + dim)` is finite. */
+export function isFiniteVec(v: Float32Array, offset = 0, dim = v.length - offset): boolean {
+  if (dim <= 0 || offset < 0 || offset + dim > v.length) return false;
+  for (let d = 0; d < dim; d++) if (!Number.isFinite(v[offset + d]!)) return false;
+  return true;
+}
+
+/** L2-normalise in place; returns the original norm (0 leaves the vector untouched or if non-finite). */
 export function normalizeInPlace(v: Float32Array, offset = 0, dim = v.length - offset): number {
+  if (dim <= 0 || offset < 0 || offset + dim > v.length) return 0;
   let n = 0;
-  for (let d = 0; d < dim; d++) n += v[offset + d]! * v[offset + d]!;
+  for (let d = 0; d < dim; d++) {
+    const x = v[offset + d]!;
+    if (!Number.isFinite(x)) return 0;
+    n += x * x;
+  }
   const norm = Math.sqrt(n);
-  if (norm > 0) for (let d = 0; d < dim; d++) v[offset + d] = v[offset + d]! / norm;
+  if (!Number.isFinite(norm) || !(norm > 0)) return 0;
+  for (let d = 0; d < dim; d++) v[offset + d] = v[offset + d]! / norm;
   return norm;
 }
 
-/** Normalised mean of vectors (the item embedding is the mean of its chunk vectors); null when empty or zero. */
+/** Normalised mean of vectors (the item embedding is the mean of its chunk vectors); null when empty, non-finite or zero. */
 export function meanUnit(vectors: readonly Float32Array[], dim: number): Float32Array | null {
-  if (vectors.length === 0) return null;
-  const out = new Float32Array(dim);
+  if (vectors.length === 0 || dim <= 0) return null;
+  const acc = new Float64Array(dim);
+  let used = 0;
   for (const v of vectors) {
-    if (v.length !== dim) continue;
-    for (let d = 0; d < dim; d++) out[d] = out[d]! + v[d]!;
+    if (v.length !== dim || !isFiniteVec(v, 0, dim)) continue;
+    for (let d = 0; d < dim; d++) acc[d] = acc[d]! + v[d]!;
+    used++;
   }
-  return normalizeInPlace(out) > 0 ? out : null;
+  if (used === 0) return null;
+  let n = 0;
+  for (let d = 0; d < dim; d++) {
+    const x = acc[d]!;
+    if (!Number.isFinite(x)) return null;
+    n += x * x;
+  }
+  const norm = Math.sqrt(n);
+  if (!Number.isFinite(norm) || !(norm > 0)) return null;
+  const out = new Float32Array(dim);
+  for (let d = 0; d < dim; d++) {
+    const q = acc[d]! / norm;
+    if (!Number.isFinite(q)) return null;
+    out[d] = q;
+  }
+  return out;
+}
+
+/** Validate dimension and finiteness, returning a fresh unit-normalised vector or null. */
+export function normalizeQueryVec(v: Float32Array | null | undefined, dim: number = MAP_DIM): Float32Array | null {
+  if (!v || v.length !== dim || !isFiniteVec(v, 0, dim)) return null;
+  const copy = new Float32Array(v);
+  return normalizeInPlace(copy, 0, dim) > 0 ? copy : null;
 }
 
 /** Copy row `i` of a packed matrix. */
@@ -67,12 +104,12 @@ export function vecToBlob(v: Float32Array): Buffer {
   return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
 }
 
-/** BLOB → Float32 vector (copied, so it does not alias SQLite's buffer). */
+/** BLOB → Float32 vector (copied, so it does not alias SQLite's buffer); null if empty or non-finite. */
 export function blobToVec(b: Uint8Array | null | undefined): Float32Array | null {
   if (!b || b.byteLength === 0 || b.byteLength % 4 !== 0) return null;
   const out = new Float32Array(b.byteLength / 4);
   new Uint8Array(out.buffer).set(b);
-  return out;
+  return isFiniteVec(out) ? out : null;
 }
 
 /** 32-bit FNV-1a of a string (seeds and signatures). */

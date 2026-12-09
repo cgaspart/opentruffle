@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakeClock } from '@opentruffle/kernel';
@@ -291,7 +291,14 @@ describe('supervisor', () => {
     const core = probe();
     const sup = make(sd, { 'ot-llm-core': core, 'ot-searxng': probe(['loading']) });
     const st = await sup.status();
-    expect(st.map((s) => s.unit)).toEqual(['ot-llm-core', 'ot-llm-embed', 'ot-gufo', 'ot-searxng', 'ot-browser']);
+    expect(st.map((s) => s.unit)).toEqual([
+      'ot-llm-core',
+      'ot-llm-embed',
+      'ot-llm-rerank',
+      'ot-gufo',
+      'ot-searxng',
+      'ot-browser',
+    ]);
     const c = st[0]!;
     expect(c).toMatchObject({
       state: 'active',
@@ -302,8 +309,9 @@ describe('supervisor', () => {
     });
     expect(st[1]).toMatchObject({ unit: 'ot-llm-embed', state: 'failed' });
     expect(st[1]!.health).toBeUndefined();
-    expect(st[2]).toMatchObject({ unit: 'ot-gufo', state: 'inactive' });
-    expect(st[3]).toMatchObject({ state: 'activating', health: { status: 'loading' } });
+    expect(st[2]).toMatchObject({ unit: 'ot-llm-rerank', state: 'inactive' });
+    expect(st[3]).toMatchObject({ unit: 'ot-gufo', state: 'inactive' });
+    expect(st[4]).toMatchObject({ state: 'activating', health: { status: 'loading' } });
   });
 
   it('applies a profile by stopping unused units and starting the rest', async () => {
@@ -551,6 +559,65 @@ describe('supervisor', () => {
       'end stop ot-llm-core.service',
       'begin stop ot-llm-embed.service',
       'end stop ot-llm-embed.service',
+    ]);
+  });
+
+  it('MD-14: manages ot-llm-rerank launch env, GTT admission, and profile switching', async () => {
+    const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active', 'ot-llm-rerank': 'active' });
+    const sup = make(
+      sd,
+      { 'ot-llm-core': probe(), 'ot-llm-embed': probe(), 'ot-llm-rerank': probe(), 'ot-gufo': probe() },
+      { engines: { rerank_url: 'http://127.0.0.1:7307' } },
+      { manifest: () => fullManifest() },
+    );
+    expect(sup.launchEnv('ot-llm-rerank').OT_ENGINE_ARGS).toContain('--reranking --pooling rank');
+    // Switching standard → max stops ot-llm-rerank because max does not run rerank.
+    await sup.applyProfile('max');
+    expect(sd.verbs()).toContain('stop ot-llm-rerank.service');
+    expect(sd.state.get('ot-llm-rerank.service')).toBe('inactive');
+    // Admission control accounts for active ot-llm-rerank (~2.5 GB).
+    const tight = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-rerank': 'active' });
+    const tightSup = make(tight, { 'ot-llm-embed': probe() }, {}, { memoryBudgetBytes: 70e9 });
+    await expect(tightSup.start('ot-llm-embed')).rejects.toBeInstanceOf(AdmissionError);
+  });
+
+  it('N-CR-4: start() and waitHealthy() respect AbortSignal', async () => {
+    const sd = fakeSystemd();
+    const loading = probe(['loading']);
+    const sup = make(sd, { 'ot-llm-core': loading }, {}, { healthTimeoutMs: 60_000, healthPollMs: 10 });
+    const ac = new AbortController();
+    const p = sup.start('ot-llm-core', undefined, { signal: ac.signal }).catch((e: unknown) => e);
+    while (loading.checks() === 0) await new Promise((r) => setTimeout(r, 1));
+    ac.abort();
+    expect(await p).toBeInstanceOf(StartCancelledError);
+  });
+
+  it('preserves updated OT_LORA_SCALES across non-adapter core starts (e.g. long-context after instant rollback)', async () => {
+    const sd = fakeSystemd();
+    const applied: { id: number; scale: number }[][] = [];
+    const coreProbe = {
+      ...probe(),
+      setAdapterScales: async (s: { id: number; scale: number }[]) => {
+        applied.push(s);
+      },
+    };
+    const sup = make(sd, { 'ot-llm-core': coreProbe }, {}, { manifest: () => fullManifest() });
+    const a1 = join(dir, 'adapters', 'a1', 'adapter.gguf');
+    const a2 = join(dir, 'adapters', 'a2', 'adapter.gguf');
+    await sup.restartCore({ activePath: a1, previousPath: a2 });
+    expect(applied.at(-1)).toEqual([
+      { id: 0, scale: 1 },
+      { id: 1, scale: 0 },
+    ]);
+    // Simulate Dream instant rollback updating OT_LORA_SCALES in ot-llm-core.env.
+    const envPath = join(dir, 'engines', 'ot-llm-core.env');
+    const updated = readFileSync(envPath, 'utf8').replace('OT_LORA_SCALES="0:1 1:0"', 'OT_LORA_SCALES="0:0 1:1"');
+    writeFileSync(envPath, updated);
+    // A subsequent start (e.g. long-context job) must keep the rolled-back scales!
+    await sup.start('ot-llm-core', { ctx_total: 262_144 });
+    expect(applied.at(-1)).toEqual([
+      { id: 0, scale: 0 },
+      { id: 1, scale: 1 },
     ]);
   });
 });

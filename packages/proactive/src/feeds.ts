@@ -52,6 +52,8 @@ const httpUrl = (v: unknown): string | undefined => {
   }
 };
 
+const oneLine = (s: string): string => s.replace(/\s+/g, ' ').trim();
+
 /** Headlines from one `feeds_recent` result `data`. */
 export function parseFeedsRecent(data: unknown, appId: string): { headlines: FeedHeadline[]; failures: string[] } {
   if (!isRecord(data)) return { headlines: [], failures: [] };
@@ -60,18 +62,16 @@ export function parseFeedsRecent(data: unknown, appId: string): { headlines: Fee
     if (!isRecord(it) || typeof it.title !== 'string' || !it.title.trim()) continue;
     const url = httpUrl(it.url);
     const feed =
-      typeof it.feed_title === 'string' && it.feed_title.trim()
-        ? it.feed_title.trim()
-        : typeof it.feed_url === 'string'
-          ? it.feed_url
+      typeof it.feed_title === 'string' && oneLine(it.feed_title)
+        ? oneLine(it.feed_title)
+        : typeof it.feed_url === 'string' && oneLine(it.feed_url)
+          ? oneLine(it.feed_url)
           : 'feed';
     headlines.push({
       feed: truncate(feed, 80),
-      title: truncate(it.title.replace(/\s+/g, ' ').trim(), 200),
+      title: truncate(oneLine(it.title), 200),
       ...(url ? { url } : {}),
-      ...(typeof it.summary === 'string' && it.summary.trim()
-        ? { summary: truncate(it.summary.replace(/\s+/g, ' ').trim(), 400) }
-        : {}),
+      ...(typeof it.summary === 'string' && oneLine(it.summary) ? { summary: truncate(oneLine(it.summary), 400) } : {}),
       ...(typeof it.published === 'number' && Number.isFinite(it.published) ? { published: it.published } : {}),
       app_id: appId,
     });
@@ -79,7 +79,9 @@ export function parseFeedsRecent(data: unknown, appId: string): { headlines: Fee
   const failures: string[] = [];
   for (const f of Array.isArray(data.feeds) ? data.feeds : []) {
     if (isRecord(f) && f.ok === false && typeof f.url === 'string') {
-      failures.push(`${f.url}: ${typeof f.error === 'string' ? truncate(f.error, 160) : 'unreadable'}`);
+      const fUrl = truncate(oneLine(f.url), 200);
+      const fErr = typeof f.error === 'string' && oneLine(f.error) ? truncate(oneLine(f.error), 160) : 'unreadable';
+      failures.push(`${fUrl}: ${fErr}`);
     }
   }
   return { headlines, failures };
@@ -117,17 +119,22 @@ export function toolFeeds(ctx: Pick<ProactiveContext, 'db' | 'clock' | 'agent' |
             const res = await ctx.agent.callTool(
               t.qualified_name,
               { hours, max_per_feed: MAX_PER_FEED },
-              { runId: `feeds:${ctx.clock.now()}`, threadId: THREAD_IDS.system, trigger: 'proactive' },
+              {
+                runId: `feeds:${ctx.clock.now()}`,
+                threadId: THREAD_IDS.system,
+                trigger: 'proactive',
+                ...(o.signal ? { signal: o.signal } : {}),
+              },
             );
             if ('approval' in res) return { headlines: [], failures: [] };
             if (res.isError) {
               ctx.log.warn('feed listing failed', { tool: t.qualified_name, err: truncate(res.content, 300) });
-              return { headlines: [], failures: [`${t.qualified_name}: ${truncate(res.content, 160)}`] };
+              return { headlines: [], failures: [`${t.qualified_name}: ${truncate(oneLine(res.content), 160)}`] };
             }
             return parseFeedsRecent(res.data, t.app_id);
           } catch (err) {
             ctx.log.warn('feed listing failed', { tool: t.qualified_name, err: errorMessage(err) });
-            return { headlines: [], failures: [`${t.qualified_name}: ${errorMessage(err)}`] };
+            return { headlines: [], failures: [`${t.qualified_name}: ${truncate(oneLine(errorMessage(err)), 160)}`] };
           }
         }),
       );

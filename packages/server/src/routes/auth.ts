@@ -11,7 +11,7 @@ import {
   type RelyingParty,
   sessionCookie,
 } from '../auth/index.js';
-import { HttpError, isSecureRequest, readJson, readParams, requestOrigin } from '../http-util.js';
+import { HttpError, isSecureRequest, parseRequestOrigin, readJson, readParams } from '../http-util.js';
 import { audit } from '../state.js';
 
 export interface AuthRoutesDeps {
@@ -25,8 +25,9 @@ const R = routes;
 
 /** The relying party for a WebAuthn ceremony: the host the PWA was opened on. */
 function relyingParty(c: Context): RelyingParty {
-  const origin = requestOrigin(c);
-  return { rpID: new URL(origin).hostname, origin };
+  const parsed = parseRequestOrigin(c);
+  if (!parsed) throw new HttpError(400, 'invalid_host', 'invalid Host header');
+  return { rpID: parsed.hostname, origin: parsed.origin };
 }
 
 function requireSession(p: Principal): Extract<Principal, { kind: 'session' }> {
@@ -52,6 +53,7 @@ function requireRecentSession(p: Principal, now: number): Extract<Principal, { k
 export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
   const app = new Hono<AuthEnv>();
   const { auth } = d;
+  let setupInFlight = false;
 
   /** Start a session (and a device unless the caller is already signed in on one) and set the cookie. */
   const signIn = (c: Context<AuthEnv>, o: { deviceId?: string | null; deviceName?: string | undefined }) => {
@@ -80,9 +82,7 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
 
   app.post(R['POST /auth/setup'].path, async (c) => {
     const body = await readJson(c, R['POST /auth/setup'].body);
-    if (auth.passphrase.exists())
-      throw new HttpError(409, 'already_setup', 'this box is already set up; sign in instead');
-    await auth.passphrase.set(body.passphrase);
+    // Validate all inputs (including timezone) before hashing or modifying the database.
     const patch: Parameters<SettingsRepo['patch']>[0] = {};
     if (body.user_name !== undefined) patch.user_name = body.user_name;
     if (body.assistant_name) patch.assistant_name = body.assistant_name;
@@ -94,10 +94,40 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
         throw new HttpError(400, 'invalid_timezone', `unknown time zone: ${body.timezone}`);
       }
     }
-    if (Object.keys(patch).length) d.settings.patch(patch);
-    const recovery_codes = auth.recovery.regenerate();
-    const session = signIn(c, { deviceName: body.device_name }).info;
-    audit(d.db, { now: d.now }, 'user', 'auth.setup', session.device_id);
+    if (setupInFlight || auth.passphrase.exists()) {
+      throw new HttpError(409, 'already_setup', 'this box is already set up; sign in instead');
+    }
+    setupInFlight = true;
+    let committed: Awaited<
+      ReturnType<
+        typeof auth.passphrase.setInitial<{
+          recovery_codes: string[];
+          session: { device_id: string; expires_at: number };
+          token: string;
+        }>
+      >
+    >;
+    try {
+      const ua = c.req.header('user-agent') ?? null;
+      committed = await auth.passphrase.setInitial(body.passphrase, () => {
+        if (Object.keys(patch).length) d.settings.patch(patch);
+        const recovery_codes = auth.recovery.regenerate();
+        const device = auth.sessions.createDevice(body.device_name?.trim() || deviceNameFromUserAgent(ua), ua);
+        const { token, info: session } = auth.sessions.create(device.id);
+        audit(d.db, { now: d.now }, 'user', 'auth.setup', session.device_id);
+        return { recovery_codes, session, token };
+      });
+    } finally {
+      setupInFlight = false;
+    }
+    if (!committed.ok) {
+      throw new HttpError(409, 'already_setup', 'this box is already set up; sign in instead');
+    }
+    const { recovery_codes, session, token } = committed.result;
+    c.header(
+      'set-cookie',
+      sessionCookie(token, { expiresAt: session.expires_at, now: d.now(), secure: isSecureRequest(c) }),
+    );
     return c.json({ session, recovery_codes }, 201);
   });
 
@@ -142,8 +172,9 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
 
   app.post(R['POST /auth/passkey/login/options'].path, async (c) => {
     await readJson(c, R['POST /auth/passkey/login/options'].body);
+    const rp = relyingParty(c);
     if (auth.passkeys.count() === 0) throw new HttpError(404, 'no_passkeys', 'no passkey is registered');
-    return c.json(await auth.passkeys.authenticationOptions(relyingParty(c)));
+    return c.json(await auth.passkeys.authenticationOptions(rp));
   });
 
   app.post(R['POST /auth/passkey/login/verify'].path, async (c) => {
@@ -171,8 +202,9 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
       throw new HttpError(401, 'invalid_recovery_code', 'that recovery code is not valid');
     }
     await auth.passphrase.set(body.new_passphrase);
-    // Whoever lost the passphrase may have lost a device too: sign everything else out.
+    // Whoever lost the passphrase may have lost a device too: sign everything else out and revoke passkeys.
     auth.sessions.revokeAllExcept(null);
+    auth.passkeys.revokeAll();
     const recovery_codes = auth.recovery.regenerate();
     const session = signIn(c, { deviceName: body.device_name }).info;
     audit(d.db, { now: d.now }, 'user', 'auth.recovered', session.device_id);

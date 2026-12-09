@@ -68,7 +68,7 @@ import type { ThreadStore } from './threads.js';
 import type { AgentGate } from './tools/gate.js';
 import { audit, isWriteCall } from './tools/gate.js';
 import type { Registry } from './tools/registry.js';
-import { type UserActions, userActionOf } from './user-actions.js';
+import { trustedUserActionOf, type UserActions } from './user-actions.js';
 import {
   AgentError,
   type AgentLimitValues,
@@ -1554,7 +1554,7 @@ export class RunManager {
    * `pending_user_response` set instead (C5), until apps reports the outcome.
    */
   private settleAction(threadId: number, actionId: number | undefined, result: ToolResult, progress?: string): void {
-    const req = this.d.userActions ? userActionOf(result.data) : null;
+    const req = this.d.userActions ? trustedUserActionOf(result.data) : null;
     if (req && actionId !== undefined && this.d.userActions?.attach(actionId, req)) return;
     this.finishAction(actionId, result.isError !== true, progress);
     // No chip to turn into the prompt: the user still has to be asked.
@@ -2017,7 +2017,7 @@ export class RunManager {
       });
       if (this.d.threads.get(threadId)) {
         const label = `${resolved.name} (approved)`;
-        const req = this.d.userActions ? userActionOf(result.data) : null;
+        const req = this.d.userActions ? trustedUserActionOf(result.data) : null;
         if (req && this.d.userActions?.request(threadId, req, { tool: resolved.name, label })) return;
         this.d.nodes.insert(threadId, {
           role: NODE_ROLE_BY_KIND.action,

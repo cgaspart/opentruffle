@@ -136,7 +136,7 @@ export function archiveTools(conn: ConnectionCtx): Tool[] {
         annotations: READ,
         async run(a, ctx) {
           const id = /archive\.org\/details\/([^/?#]+)/.exec(a.identifier)?.[1] ?? a.identifier.trim();
-          if (!/^[A-Za-z0-9._-]+$/.test(id))
+          if (!/^[A-Za-z0-9._-]{1,200}$/.test(id) || id === '.' || id === '..')
             throw new ToolFailure(`"${a.identifier}" is not an archive.org identifier`);
           const body = await requestJson<{
             metadata?: Record<string, unknown>;
@@ -256,19 +256,21 @@ export function archiveTools(conn: ConnectionCtx): Tool[] {
             timeoutMs: 120_000,
             signal: ctx.signal,
           });
-          await res.body?.cancel().catch(() => undefined);
           const loc = res.headers.get('content-location') ?? res.headers.get('location');
           if (loc && /\/web\/\d{8,14}/.test(loc)) {
+            await res.body?.cancel().catch(() => undefined);
             const snapshot = new URL(loc, 'https://web.archive.org').toString();
             return { content: `Saved: ${snapshot}`, data: { url: target, snapshot } };
           }
           if (res.status === 429) {
+            await res.body?.cancel().catch(() => undefined);
             throw new HttpError(
               429,
               'Save Page Now is rate limited for anonymous captures; try again in a few minutes',
             );
           }
           await ensureOk(res, 'Wayback Machine');
+          await res.body?.cancel().catch(() => undefined);
           return {
             content: `The Wayback Machine accepted ${target}; the capture may take a few minutes to appear (check with wayback_lookup).`,
             data: { url: target, snapshot: null },

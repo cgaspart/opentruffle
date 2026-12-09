@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ChatEngine, ChatMessage, ChatResult, EvalResult, Logger, SlotId, ToolSpec } from '@opentruffle/shared';
 import { z } from 'zod';
+import { readPackGenerationSpec } from './evalpack.js';
 import { buildResult } from './gate.js';
 import { errorMessage, parseJson } from './util.js';
 
@@ -150,10 +152,10 @@ export function checkFunctionCall(expect: FcExpect, res: Pick<ChatResult, 'tool_
   if (call.function.name !== expect.name) return false;
   const args = parseJson<Record<string, unknown> | null>(call.function.arguments, null);
   if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
-  for (const [k, v] of Object.entries(expect.args)) if (!(k in args) || !sameValue(args[k], v)) return false;
+  for (const [k, v] of Object.entries(expect.args)) if (!Object.hasOwn(args, k) || !sameValue(args[k], v)) return false;
   const spec = tools.find((t) => t.function.name === expect.name);
   const props = (spec?.function.parameters as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
-  for (const k of Object.keys(args)) if (!(k in props)) return false;
+  for (const k of Object.keys(args)) if (!Object.hasOwn(props, k)) return false;
   return true;
 }
 
@@ -440,21 +442,80 @@ export function builtinHermesFcSuite(): GenerationItem[] {
   return out;
 }
 
-/** Items from the eval pack when present (`<evalsDir>/generation/<metric>.jsonl`), else the built-ins. */
+/**
+ * Load the generation eval suites from the eval pack (`<evalsDir>/generation/<metric>.jsonl`).
+ *
+ * When `o.requirePack` is true (production / container trainer), this verifies `manifest.json`,
+ * the pinned file path, SHA-256 digest, item count, uniqueness of IDs and schema validity for
+ * every line, failing closed (throwing) instead of silently falling back to the synthetic suites.
+ */
 export function loadGenerationSuite(
   evalsDir: string | null,
   log?: Logger,
+  o: { requirePack?: boolean } = {},
 ): { ifeval: GenerationItem[]; hermes_fc: GenerationItem[] } {
+  const requirePack = o.requirePack === true;
+
+  const parsePackStrict = (dir: string, name: 'ifeval' | 'hermes_fc'): GenerationItem[] => {
+    const specRes = readPackGenerationSpec(dir, name);
+    if (!specRes.ok) throw new Error(`generation eval pack invalid: ${specRes.reason}`);
+    const { spec } = specRes;
+    const raw = readFileSync(spec.path);
+    const digest = createHash('sha256').update(raw).digest('hex');
+    if (digest !== spec.sha256.toLowerCase()) {
+      throw new Error(`generation.${name}: ${spec.path} does not match its sha256 in the manifest`);
+    }
+    const items: GenerationItem[] = [];
+    const seenIds = new Set<string>();
+    for (const [i, line] of raw.toString('utf8').split('\n').entries()) {
+      if (!line.trim()) continue;
+      const r = GenerationItem.safeParse(parseJson(line, null));
+      if (!r.success || r.data.kind !== name) {
+        throw new Error(`generation.${name}: malformed eval item at line ${i + 1}`);
+      }
+      if (seenIds.has(r.data.id)) {
+        throw new Error(`generation.${name}: duplicate eval item id ${JSON.stringify(r.data.id)} at line ${i + 1}`);
+      }
+      seenIds.add(r.data.id);
+      items.push(r.data);
+    }
+    if (items.length !== spec.count) {
+      throw new Error(`generation.${name}: expected ${spec.count} items from manifest, found ${items.length}`);
+    }
+    return items;
+  };
+
+  if (requirePack) {
+    if (!evalsDir) throw new Error('generation eval pack required, but evalsDir is not set');
+    return {
+      ifeval: parsePackStrict(evalsDir, 'ifeval'),
+      hermes_fc: parsePackStrict(evalsDir, 'hermes_fc'),
+    };
+  }
+
   const fromPack = (name: 'ifeval' | 'hermes_fc'): GenerationItem[] | null => {
     if (!evalsDir) return null;
+    // When a built manifest is present, verify its pinned file + sha256 strictly.
+    if (existsSync(join(evalsDir, 'manifest.json'))) {
+      return parsePackStrict(evalsDir, name);
+    }
     const file = join(evalsDir, 'generation', `${name}.jsonl`);
     if (!existsSync(file)) return null;
     const items: GenerationItem[] = [];
+    const seenIds = new Set<string>();
     for (const [i, line] of readFileSync(file, 'utf8').split('\n').entries()) {
       if (!line.trim()) continue;
       const r = GenerationItem.safeParse(parseJson(line, null));
-      if (r.success && r.data.kind === name) items.push(r.data);
-      else log?.warn('dream: invalid generation eval item skipped', { file, line: i + 1 });
+      if (!r.success || r.data.kind !== name) {
+        log?.warn('dream: invalid generation eval item skipped', { file, line: i + 1 });
+        continue;
+      }
+      if (seenIds.has(r.data.id)) {
+        log?.warn('dream: duplicate generation eval item id skipped', { file, line: i + 1, id: r.data.id });
+        continue;
+      }
+      seenIds.add(r.data.id);
+      items.push(r.data);
     }
     return items.length ? items : null;
   };
@@ -510,10 +571,14 @@ async function runItem(
   return checkFunctionCall(item.expect, res, item.tools);
 }
 
-/** Run both suites for both configurations; a failed request drops its item from the paired set. */
+/** Minimum fraction of suite items that must complete without error for a metric to be emitted. */
+export const MIN_GENERATION_COMPLETION = 0.9;
+
+/** Run both suites for both configurations; incomplete suites are omitted so the gate fails closed. */
 export async function runGenerationEvals(o: GenerationEvalOptions): Promise<EvalResult[]> {
   const now = o.now ?? Date.now;
-  const slots = o.slots?.length ? o.slots : ([3, 2, 1, 0] as SlotId[]);
+  // Keep Slot 0 (Main user chat) free so live conversations are not thrashed during generation evals.
+  const slots = o.slots?.length ? o.slots : ([3, 2, 1] as SlotId[]);
   const items = [...o.suite.ifeval, ...o.suite.hermes_fc];
   const outcome = new Map<string, { cand: boolean; best: boolean }>();
   let next = 0;
@@ -541,10 +606,22 @@ export async function runGenerationEvals(o: GenerationEvalOptions): Promise<Eval
 
   const results: EvalResult[] = [];
   for (const metric of ['ifeval', 'hermes_fc'] as const) {
+    const total = o.suite[metric].length;
     const paired = o.suite[metric]
       .map((i) => outcome.get(i.id))
       .filter((x): x is { cand: boolean; best: boolean } => !!x);
-    if (paired.length === 0) continue;
+    const minRequired = Math.ceil(total * MIN_GENERATION_COMPLETION);
+    if (total === 0 || paired.length < minRequired) {
+      if (total > 0) {
+        o.log.warn('dream: generation eval incomplete; omitting metric so the gate rejects', {
+          metric,
+          completed: paired.length,
+          total,
+          minRequired,
+        });
+      }
+      continue;
+    }
     const ones = paired.map(() => 1);
     results.push(
       buildResult({

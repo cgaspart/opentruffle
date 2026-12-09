@@ -1,9 +1,10 @@
+import { existsSync } from 'node:fs';
 import { type ApiError, type DreamDoctorResult, type DreamSettings, routes } from '@opentruffle/shared';
 import { type Context, Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { z } from 'zod';
-import { DreamConflictError, DreamNotFoundError } from './adapters.js';
-import type { DreamContext } from './context.js';
+import { adapterGguf, DreamConflictError, DreamNotFoundError } from './adapters.js';
+import { type DreamContext, WEIGHT_PROFILES } from './context.js';
 import type { DoctorOutcome } from './doctor.js';
 import type { Orchestrator } from './orchestrator.js';
 import { publicDream, publicLesson } from './store.js';
@@ -94,6 +95,10 @@ export function createDreamHttp(d: DreamHttpDeps): Hono {
   }
 
   app.post(routes['POST /adapters/reset'].path, async (c) => {
+    const profile = ctx.profile();
+    if (!WEIGHT_PROFILES.has(profile)) {
+      return fail(409, 'conflict', `adapter changes require the standard or lean profile (current: ${profile})`);
+    }
     const busy = orchestrator.busyReason();
     if (busy) return fail(409, 'conflict', `cannot change adapters now: ${busy}`);
     background('reset to the base model', orchestrator.activate(null));
@@ -101,11 +106,18 @@ export function createDreamHttp(d: DreamHttpDeps): Hono {
   });
 
   app.post(routes['POST /adapters/:id/activate'].path, async (c) => {
+    const profile = ctx.profile();
+    if (!WEIGHT_PROFILES.has(profile)) {
+      return fail(409, 'conflict', `adapter changes require the standard or lean profile (current: ${profile})`);
+    }
     const id = c.req.param('id');
     const a = store.adapter(id);
     if (!a) return fail(404, 'not_found', 'adapter not found');
     if (a.promoted_at === null || a.status === 'rejected' || a.status === 'candidate') {
       return fail(409, 'conflict', 'this adapter was never promoted and cannot be activated');
+    }
+    if (!existsSync(adapterGguf(ctx, a.id))) {
+      return fail(409, 'conflict', `adapter ${id} has no GGUF on disk`);
     }
     const busy = orchestrator.busyReason();
     if (busy) return fail(409, 'conflict', `cannot change adapters now: ${busy}`);

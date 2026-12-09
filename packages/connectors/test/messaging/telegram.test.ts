@@ -1,7 +1,9 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AppManifest, InstallStep, ScheduleSpec } from '@opentruffle/shared';
+import { HttpError as GrammyHttpError } from 'grammy';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { describeTelegramError } from '../../src/telegram/client.js';
 import {
   grammyFetch,
   resolveChat,
@@ -341,5 +343,18 @@ describe('telegram helpers', () => {
       ),
     );
     expect(Object.keys((await store.read()).chats)).toHaveLength(20);
+    // MD-3: telegram store written with 0600 permissions.
+    expect((await stat(store.path)).mode & 0o777).toBe(0o600);
+  });
+
+  it('scrubs bot tokens from Telegram HttpError and generic error messages (MD-3)', () => {
+    const token = '123456789:AAH_secret_Token-Value12345';
+    const rawErr = new Error(`request to https://api.telegram.org/bot${token}/getUpdates failed`);
+    const httpErr = new GrammyHttpError('Network request failed (redacted)', rawErr);
+    const desc = describeTelegramError(httpErr);
+    expect(desc).not.toContain(token);
+    expect(desc).toContain('Network request failed');
+    expect(describeTelegramError(rawErr)).not.toContain(token);
+    expect(describeTelegramError(rawErr)).toContain('bot[REDACTED]');
   });
 });

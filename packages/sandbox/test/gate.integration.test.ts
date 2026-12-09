@@ -180,9 +180,28 @@ describe.skipIf(!hasPython)('sandbox RPC through the agent and the permission ga
     expect(appCalls.map((c) => c.name)).toEqual(['shop.me.search', 'shop.me.add_to_cart']);
   });
 
-  it('read_write under a schedule: the write is parked on an approval', async () => {
+  it('read_write under a schedule: tool_run and inner writes are parked on an approval', async () => {
     setup('read_write');
-    const r = await runTool('schedule');
+    // Under global read_only, unattended schedule calls to tool_run are denied by PermissionGate.
+    const denied = await runTool('schedule');
+    expect(denied).toMatchObject({ isError: true, content: expect.stringContaining('read_only') });
+    // Under global read_write, unattended schedule calls to tool_run are parked on approval.
+    settings.set('global_permission', 'read_write');
+    const gated = await runTool('schedule');
+    expect('approval' in gated).toBe(true);
+    // And when a sandboxed tool runs under trigger: 'schedule', its inner write app call is parked on approval.
+    db.prepare('DELETE FROM approvals').run();
+    const r = await sandbox.run(
+      'shopper',
+      { item: 'tea' },
+      {
+        runId: 'r1',
+        threadId: THREAD_IDS.main,
+        trigger: 'schedule',
+        signal: new AbortController().signal,
+        progress: () => {},
+      },
+    );
     const added = 'content' in r ? (r.data as { added: string }).added : '';
     expect(added).toMatch(/^approval: /);
     const approval = db.prepare('SELECT tool, state, reason FROM approvals').get();
@@ -194,7 +213,7 @@ describe.skipIf(!hasPython)('sandbox RPC through the agent and the permission ga
     expect(appCalls.map((c) => c.name)).toEqual(['shop.me.search']);
   });
 
-  it('a self-authored tool works as a schedule gate: called by name with {} (§4.10)', async () => {
+  it('a self-authored tool is gated under unattended schedules and runs directly on user turns (§4.10)', async () => {
     setup('read_only');
     const saved = await sandbox.create({
       name: 'tea_in_stock',
@@ -207,11 +226,18 @@ describe.skipIf(!hasPython)('sandbox RPC through the agent and the permission ga
       ].join('\n'),
     });
     expect(saved.isError).toBeFalsy();
-    // What the proactive scheduler's runGate does: agent.callTool(gate_tool, {}) under a schedule.
-    const r = await agent.callTool(
+    // Under read_only + schedule, PermissionGate blocks unattended user-tool runs (N-MD-12).
+    const sched = await agent.callTool(
       'tea_in_stock',
       {},
       { runId: 'schedule:s1:r1:gate', threadId: THREAD_IDS.system, trigger: 'schedule' },
+    );
+    expect(sched).toMatchObject({ isError: true, content: expect.stringContaining('read_only') });
+    // User-triggered direct call succeeds and respects enable/disable.
+    const r = await agent.callTool(
+      'tea_in_stock',
+      {},
+      { runId: 'r-user-1', threadId: THREAD_IDS.main, trigger: 'user' },
     );
     expect(r).not.toHaveProperty('approval');
     expect('content' in r && r.isError).toBeFalsy();
@@ -220,7 +246,7 @@ describe.skipIf(!hasPython)('sandbox RPC through the agent and the permission ga
     const off = await agent.callTool(
       'tea_in_stock',
       {},
-      { runId: 'schedule:s1:r2:gate', threadId: THREAD_IDS.system, trigger: 'schedule' },
+      { runId: 'r-user-2', threadId: THREAD_IDS.main, trigger: 'user' },
     );
     expect(off).toMatchObject({ isError: true, content: expect.stringContaining('disabled') });
   });

@@ -33,7 +33,7 @@ export async function discordToken(conn: ConnectionCtx): Promise<string> {
 
 export function createDiscordRest(token: string, f: typeof fetch, o: DiscordRuntimeOptions = {}): REST {
   return new REST({
-    makeRequest: (url, init) => f(url, init as RequestInit) as Promise<ResponseLike>,
+    makeRequest: (url, init) => f(url, { ...(init as RequestInit), redirect: 'error' }) as Promise<ResponseLike>,
     // One REST instance per tool set / cycle: no background sweep timers.
     handlerSweepInterval: 0,
     hashSweepInterval: 0,

@@ -1,7 +1,15 @@
 import { createHash } from 'node:crypto';
-import type { BuiltinApp, ConnectionCtx, Tool } from '@opentruffle/shared';
+import { type BuiltinApp, type ConnectionCtx, stripUntrustedUserAction, type Tool } from '@opentruffle/shared';
 import { z } from 'zod';
-import { HttpError, type Query, request, requestJson } from '../web/http.js';
+import {
+  DEFAULT_MAX_JSON_BYTES,
+  HttpError,
+  MAX_ERROR_BODY_BYTES,
+  type Query,
+  readLimited,
+  request,
+  requestJson,
+} from '../web/http.js';
 import { clip, defineTool, READ, requireSecret, squash, ToolFailure } from '../web/kit.js';
 
 // ---------------------------------------------------------------------------
@@ -104,10 +112,11 @@ export async function ebayAppToken(conn: ConnectionCtx, signal?: AbortSignal): P
     throw err;
   });
   if (!body?.access_token) throw new ToolFailure('eBay did not issue an application token');
+  const ttlSec = typeof body.expires_in === 'number' && Number.isFinite(body.expires_in) ? body.expires_in : 7200;
   tokens.set(tokenKey(conn), {
     token: body.access_token,
     fingerprint,
-    expiresAt: Date.now() + Math.max(60, body.expires_in ?? 7200) * 1000,
+    expiresAt: Date.now() + Math.max(60, ttlSec) * 1000,
   });
   return body.access_token;
 }
@@ -118,6 +127,7 @@ export function createEbayClient(conn: ConnectionCtx) {
     const call = async () =>
       request(conn.fetch, `${EBAY_API}${path}`, {
         query,
+        redirect: 'error',
         headers: {
           authorization: `Bearer ${await ebayAppToken(conn, signal)}`,
           'x-ebay-c-marketplace-id': marketplace,
@@ -127,6 +137,7 @@ export function createEbayClient(conn: ConnectionCtx) {
       });
     let res = await call();
     if (res.status === 401) {
+      await res.body?.cancel().catch(() => undefined);
       // The cached token expired early or was revoked: one fresh token, then give up.
       tokens.delete(tokenKey(conn));
       res = await call();
@@ -138,7 +149,10 @@ export function createEbayClient(conn: ConnectionCtx) {
 }
 
 async function requestJsonFrom<T>(res: Response): Promise<T | undefined> {
-  const text = await res.text();
+  const { text, truncated } = await readLimited(res, res.ok ? DEFAULT_MAX_JSON_BYTES : MAX_ERROR_BODY_BYTES);
+  if (res.ok && truncated) {
+    throw new HttpError(res.status, 'eBay response exceeded size limit');
+  }
   let body: unknown;
   try {
     body = text ? JSON.parse(text) : undefined;
@@ -188,6 +202,9 @@ export function fmtSummary(s: EbayItemSummary): string {
 
 const SORTS = { best: undefined, price: 'price', price_desc: '-price', newest: 'newlyListed', ending: 'endingSoonest' };
 
+const CURRENCY_RE = /^[A-Za-z]{3}$/;
+const ITEM_ID_RE = /^[A-Za-z0-9|._-]{3,100}$/;
+
 /** Browse API `filter` from the tool's simple arguments. */
 export function buildFilter(a: {
   min_price?: number | undefined;
@@ -198,13 +215,57 @@ export function buildFilter(a: {
 }): string | undefined {
   const f: string[] = [];
   if (a.min_price !== undefined || a.max_price !== undefined) {
+    const currency = a.currency ?? 'USD';
+    if (!CURRENCY_RE.test(currency)) throw new ToolFailure('currency must be a 3-letter ISO code');
     f.push(`price:[${a.min_price ?? ''}..${a.max_price ?? ''}]`);
-    f.push(`priceCurrency:${(a.currency ?? 'USD').toUpperCase()}`);
+    f.push(`priceCurrency:${currency.toUpperCase()}`);
   }
   if (a.condition) f.push(`conditions:{${a.condition === 'new' ? 'NEW' : 'USED'}}`);
   if (a.buying) f.push(`buyingOptions:{${a.buying === 'auction' ? 'AUCTION' : 'FIXED_PRICE'}}`);
   return f.length ? f.join(',') : undefined;
 }
+
+/** Explicit allowlist projection for `ebay_item` tool `data` (never passes raw remote JSON). */
+const publicEbayItem = (it: EbayItem) =>
+  stripUntrustedUserAction({
+    item_id: it.itemId,
+    title: it.title,
+    price: it.price ?? null,
+    current_bid_price: it.currentBidPrice ?? null,
+    condition: it.condition ?? null,
+    url: it.itemWebUrl ?? null,
+    image: it.image?.imageUrl ?? null,
+    seller: it.seller
+      ? {
+          username: it.seller.username ?? null,
+          feedback_percentage: it.seller.feedbackPercentage ?? null,
+          feedback_score: it.seller.feedbackScore ?? null,
+        }
+      : null,
+    buying_options: it.buyingOptions ?? [],
+    item_end_date: it.itemEndDate ?? null,
+    brand: it.brand ?? null,
+    category_path: it.categoryPath ?? null,
+    short_description: it.shortDescription ?? null,
+    availability: it.estimatedAvailabilities?.[0]
+      ? {
+          status: it.estimatedAvailabilities[0].estimatedAvailabilityStatus ?? null,
+          quantity: it.estimatedAvailabilities[0].estimatedAvailableQuantity ?? null,
+        }
+      : null,
+    return_terms: it.returnTerms
+      ? {
+          returns_accepted: it.returnTerms.returnsAccepted ?? null,
+          return_period: it.returnTerms.returnPeriod
+            ? {
+                value: it.returnTerms.returnPeriod.value ?? null,
+                unit: it.returnTerms.returnPeriod.unit ?? null,
+              }
+            : null,
+        }
+      : null,
+    aspects: (it.localizedAspects ?? []).slice(0, 12).map((x) => ({ name: x.name, value: x.value })),
+  });
 
 export function ebayTools(conn: ConnectionCtx): Tool[] {
   const api = createEbayClient(conn);
@@ -219,7 +280,7 @@ export function ebayTools(conn: ConnectionCtx): Tool[] {
           query: z.string().min(1).max(350),
           min_price: z.number().nonnegative().optional(),
           max_price: z.number().positive().optional(),
-          currency: z.string().length(3).optional(),
+          currency: z.string().regex(CURRENCY_RE, 'use a 3-letter ISO currency code').optional(),
           condition: z.enum(['new', 'used']).optional(),
           buying: z.enum(['buy_it_now', 'auction']).optional(),
           sort: z.enum(['best', 'price', 'price_desc', 'newest', 'ending']).default('best'),
@@ -261,7 +322,12 @@ export function ebayTools(conn: ConnectionCtx): Tool[] {
       {
         name: 'ebay_item',
         description: 'Details of one eBay listing by item id (from ebay_search, e.g. "v1|1234567890|0").',
-        args: z.object({ item_id: z.string().min(3).max(100) }),
+        args: z.object({
+          item_id: z
+            .string()
+            .regex(ITEM_ID_RE, 'invalid eBay item id')
+            .refine((s) => s !== '.' && s !== '..' && !s.includes('..'), 'invalid eBay item id'),
+        }),
         annotations: READ,
         async run(a, ctx) {
           const it = await api<EbayItem>(`/buy/browse/v1/item/${encodeURIComponent(a.item_id)}`, {}, ctx.signal);
@@ -284,7 +350,7 @@ export function ebayTools(conn: ConnectionCtx): Tool[] {
           ].filter(Boolean);
           return {
             content: lines.join('\n'),
-            data: it,
+            data: publicEbayItem(it),
             ...(it.itemWebUrl
               ? { citations: [{ owner_type: 'web', owner_id: it.itemWebUrl, uri: it.itemWebUrl, title: it.title }] }
               : {}),

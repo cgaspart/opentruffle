@@ -71,19 +71,17 @@ function entry(path: string, type: '0' | '5', mode: number, size: number, mtimeM
   return out;
 }
 
-function paxRecord(key: string, value: string): Buffer {
+export function paxRecord(key: string, value: string): Buffer {
   const body = ` ${key}=${value}\n`;
-  let len = Buffer.byteLength(body);
-  // The length prefix counts its own digits.
+  const bodyLen = Buffer.byteLength(body, 'utf8');
+  // The length prefix counts its own decimal digits; iterate from the invariant bodyLen (N-MD-2).
+  let len = bodyLen + 1;
   for (;;) {
-    const total = len + String(len).length;
-    if (String(total).length === String(len).length) {
-      len = total;
-      break;
-    }
+    const total = bodyLen + String(len).length;
+    if (total === len) break;
     len = total;
   }
-  return Buffer.from(`${len}${body}`);
+  return Buffer.from(`${len}${body}`, 'utf8');
 }
 
 function header(name: string, type: string, mode: number, size: number, mtimeMs: number): Buffer {

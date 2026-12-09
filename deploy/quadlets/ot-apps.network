@@ -12,4 +12,5 @@ Driver=bridge
 Subnet=10.89.0.0/24
 Gateway=10.89.0.1
 IPv6=false
+Options=isolate=true
 Label=io.opentruffle.network=ot-apps

@@ -137,18 +137,31 @@ export function parseCalendarItem(
   return null;
 }
 
-/** The default EventsSource: calendar events found in ingested context items. */
-export function contextItemEvents(ctx: Pick<ProactiveContext, 'db' | 'clock'>): EventsSource {
+/** Trusted calendar app IDs allowed to supply JSON fallback events from `context_items` (HI-4). */
+export const TRUSTED_CALENDAR_APP_IDS: readonly string[] = [
+  'dev.opentruffle.google-calendar',
+  'dev.opentruffle.caldav',
+  'google-calendar',
+  'caldav',
+  'gcal',
+];
+
+/** The default EventsSource: calendar events found in ingested context items from trusted calendar apps only. */
+export function contextItemEvents(
+  ctx: Pick<ProactiveContext, 'db' | 'clock'>,
+  allowedAppIds: readonly string[] = TRUSTED_CALENDAR_APP_IDS,
+): EventsSource {
   return {
     async between(from, to) {
+      if (allowedAppIds.length === 0) return [];
       const rows = ctx.db
         .prepare<Parameters<typeof rowToItem>[0]>(
           `SELECT id, app_id, connection_id, external_id, content, uris, priority, occurred_at, ingested_at, triage,
                   triaged_at, node_id, content_hash
-           FROM context_items WHERE content LIKE '%"start%' AND ingested_at >= ?
+           FROM context_items WHERE app_id IN (${allowedAppIds.map(() => '?').join(', ')}) AND content LIKE '%"start%' AND ingested_at >= ?
            ORDER BY ingested_at DESC, id DESC LIMIT ?`,
         )
-        .all(ctx.clock.now() - LOOKBACK_MS, MAX_CANDIDATES);
+        .all(...allowedAppIds, ctx.clock.now() - LOOKBACK_MS, MAX_CANDIDATES);
       const byKey = new Map<string, CalendarEvent>();
       for (const r of rows) {
         const ev = parseCalendarItem(rowToItem(r));

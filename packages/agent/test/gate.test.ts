@@ -184,6 +184,43 @@ describe('permission gate decision table (§4.3)', () => {
     expect(isWriteCall(app('x.y.transfer_funds', { readOnlyHint: true }))).toBe(true);
     expect(isWriteCall(builtin('memory_write', {}))).toBe(false);
   });
+
+  it('gates mutating built-ins under proactive/schedule triggers while allowing Bulletin cards & notifications (CR-2, N-HI-14)', () => {
+    const gatedNames = [
+      'schedule_create',
+      'schedule_update',
+      'schedule_delete',
+      'reminder_create',
+      'memory_write',
+      'memory_update',
+      'memory_retire',
+      'profile_set',
+      'insight_write',
+      'insight_revise',
+      'long_context_job',
+      'tool_run',
+      'browser_open',
+    ];
+    for (const toolName of gatedNames) {
+      const c = builtin(toolName, { readOnlyHint: false, destructiveHint: false });
+      expect(evaluateGate(c, 'proactive', inputs('read_only')).kind).toBe('deny');
+      expect(evaluateGate(c, 'proactive', inputs('read_write')).kind).toBe('approve');
+      expect(evaluateGate(c, 'schedule', inputs('read_write')).kind).toBe('approve');
+    }
+    // Bulletin card & notification tools stay allowed for background Bulletin runs.
+    for (const safe of ['home_card_upsert', 'home_card_remove', 'notify_user']) {
+      const c = builtin(safe, { readOnlyHint: false, destructiveHint: false });
+      expect(evaluateGate(c, 'proactive', inputs('read_only')).kind).toBe('allow');
+      expect(evaluateGate(c, 'schedule', inputs('read_only')).kind).toBe('allow');
+    }
+    // long_context_job also requires approval when triggered from a card.
+    expect(evaluateGate(builtin('long_context_job', { readOnlyHint: false }), 'card', inputs('read_write')).kind).toBe(
+      'approve',
+    );
+    expect(evaluateGate(builtin('long_context_job', { readOnlyHint: false }), 'user', inputs('read_only')).kind).toBe(
+      'allow',
+    );
+  });
 });
 
 describe('createPermissionGate with the auto-review reviewer', () => {

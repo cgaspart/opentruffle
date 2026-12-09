@@ -11,6 +11,7 @@ describe('scheduler (fake clock)', () => {
     const h = harness(opts);
     const s = h.p.scheduler.create({
       name: 'ping',
+      owner: 'system',
       spec: { kind: 'interval', every: '15m' },
       action: { type: 'job', job: 'test.ping', payload: { n: 1 } },
     });
@@ -34,6 +35,7 @@ describe('scheduler (fake clock)', () => {
     const h = harness(opts);
     const s = h.p.scheduler.create({
       name: 'window',
+      owner: 'system',
       spec: { kind: 'interval', every: '1h', daily_window: ['08:00', '10:00'] },
       action: { type: 'job', job: 'test.win' },
     });
@@ -51,6 +53,7 @@ describe('scheduler (fake clock)', () => {
     const h = harness({ ...opts, settings: { timezone: 'America/New_York' } });
     h.p.scheduler.create({
       name: 'weekdays',
+      owner: 'system',
       spec: { kind: 'times', run_times: ['09:00'], forbidden_days: ['sat', 'sun'] },
       action: { type: 'job', job: 'test.days' },
     });
@@ -73,6 +76,7 @@ describe('scheduler (fake clock)', () => {
     const h = harness(opts);
     const s = h.p.scheduler.create({
       name: 'hourly',
+      owner: 'system',
       spec: { kind: 'interval', every: '1h' },
       action: { type: 'job', job: 'test.hourly' },
     });
@@ -96,6 +100,7 @@ describe('scheduler (fake clock)', () => {
     const h = harness({ automations: false });
     const s = h.p.scheduler.create({
       name: 'once',
+      owner: 'system',
       spec: { kind: 'once', at: T0 + HOUR },
       action: { type: 'job', job: 'test.once' },
     });
@@ -150,19 +155,28 @@ describe('scheduler (fake clock)', () => {
     expect(h.p.scheduler.runs(s.id)[0]!.error).toBe('engine down');
   });
 
-  it('a gate returning {wake:false} skips the LLM; wake:true passes its context', async () => {
+  it('a gate returning {wake:false} skips the LLM; wake:true passes its context; non-read-only gates are rejected (MD-4)', async () => {
     const h = harness(opts);
+    h.db
+      .prepare(
+        `INSERT INTO tool_index(qualified_name, app_id, connection_id, name, description, input_schema, annotations, updated_at)
+         VALUES ('github.c1.prs_assigned', 'github', 'c1', 'prs_assigned', 'x', '{}', '{"readOnlyHint":true}', 0),
+                ('github.c1.merge_pr', 'github', 'c1', 'merge_pr', 'x', '{}', '{"readOnlyHint":false}', 0)`,
+      )
+      .run();
     let wake = false;
     h.agent.toolHandler = (name) =>
-      name === 'prs_assigned' ? { content: '', data: { wake, context: '2 PRs need review' } } : { content: 'ok' };
+      name === 'github.c1.prs_assigned'
+        ? { content: '', data: { wake, context: '2 PRs need review' } }
+        : { content: 'ok' };
     const s = h.p.scheduler.create({
       name: 'pr check',
       spec: { kind: 'interval', every: '5m' },
       action: { type: 'prompt', prompt: 'DM me on Slack about my PRs', thread_id: 0 },
-      gate_tool: 'prs_assigned',
+      gate_tool: 'github.c1.prs_assigned',
     });
     await h.clock.advanceAsync(5 * MIN);
-    expect(h.agent.toolCalls[0]).toMatchObject({ name: 'prs_assigned', ctx: { trigger: 'schedule' } });
+    expect(h.agent.toolCalls[0]).toMatchObject({ name: 'github.c1.prs_assigned', ctx: { trigger: 'schedule' } });
     expect(h.agent.runs).toHaveLength(0);
     expect(h.p.scheduler.get(s.id)!.last_status).toBe('skipped_gate');
 
@@ -183,6 +197,25 @@ describe('scheduler (fake clock)', () => {
     h.agent.toolHandler = () => ({ content: '{"wake": false}' });
     await h.clock.advanceAsync(5 * MIN);
     expect(h.p.scheduler.get(s.id)!.last_status).toBe('skipped_gate');
+
+    // Write or unknown gate_tool is refused before calling agent.callTool (MD-4, N-MD-12).
+    const beforeCalls = h.agent.toolCalls.length;
+    const writeGate = h.p.scheduler.create({
+      name: 'bad gate',
+      spec: { kind: 'interval', every: '5m' },
+      action: { type: 'prompt', prompt: 'x' },
+      gate_tool: 'github.c1.merge_pr',
+    });
+    const userGate = h.p.scheduler.create({
+      name: 'user tool gate',
+      spec: { kind: 'interval', every: '5m' },
+      action: { type: 'prompt', prompt: 'x' },
+      gate_tool: 'custom_python_tool',
+    });
+    await h.clock.advanceAsync(5 * MIN);
+    expect(h.agent.toolCalls.length).toBe(beforeCalls + 1); // only github.c1.prs_assigned ran
+    expect(h.p.scheduler.get(writeGate.id)!.last_status).toBe('error');
+    expect(h.p.scheduler.get(userGate.id)!.last_status).toBe('error');
   });
 
   it('runNow bypasses the gate and returns the run id', async () => {
@@ -282,6 +315,7 @@ describe('scheduler (fake clock)', () => {
     const h = harness({ automations: false });
     const s = h.p.scheduler.create({
       name: 'x',
+      owner: 'system',
       spec: { kind: 'interval', every: '1h' },
       action: { type: 'job', job: 'test.x' },
     });
@@ -296,22 +330,74 @@ describe('scheduler (fake clock)', () => {
     expect(h.p.scheduler.runs(s.id)[0]).toMatchObject({ status: 'error', error: 'interrupted by restart' });
 
     const bad = (spec: unknown) => () =>
-      h.p.scheduler.create({ name: 'bad', spec: spec as never, action: { type: 'job', job: 'j' } });
+      h.p.scheduler.create({ name: 'bad', owner: 'system', spec: spec as never, action: { type: 'job', job: 'j' } });
     expect(bad({ kind: 'cron', expr: 'nope' })).toThrow(ScheduleValidationError);
     expect(bad({ kind: 'cron', expr: '* * * * * *' })).toThrow(ScheduleValidationError);
     // A valid cron that never falls on an allowed day never fires.
     expect(bad({ kind: 'cron', expr: '0 9 * * 1', allowed_days: ['tue'] })).toThrow(/never fires/);
     expect(bad({ kind: 'interval', every: '5s' })).toThrow(ScheduleValidationError);
+    expect(bad({ kind: 'interval', every: '999999d' })).toThrow(ScheduleValidationError);
     expect(bad({ kind: 'times', run_times: ['25:00'] })).toThrow(ScheduleValidationError);
     expect(bad({ kind: 'times', run_times: ['09:00'], allowed_days: ['mon'], forbidden_days: ['mon'] })).toThrow(
       ScheduleValidationError,
     );
+
+    // HI-7: owner === 'user' rejects job, app_cycle, and spec kind 'always'.
+    expect(() =>
+      h.p.scheduler.create({
+        name: 'user-job',
+        spec: { kind: 'interval', every: '1h' },
+        action: { type: 'job', job: 'system.backup' },
+      }),
+    ).toThrow(ScheduleValidationError);
+    expect(() =>
+      h.p.scheduler.create({
+        name: 'user-always',
+        spec: { kind: 'always' },
+        action: { type: 'prompt', prompt: 'spam' },
+      }),
+    ).toThrow(ScheduleValidationError);
+    const userSched = h.p.scheduler.create({
+      name: 'ok',
+      spec: { kind: 'interval', every: '1h' },
+      action: { type: 'prompt', prompt: 'hi' },
+    });
+    expect(() => h.p.scheduler.update(userSched.id, { spec: { kind: 'always' } })).toThrow(ScheduleValidationError);
+    expect(() => h.p.scheduler.update(userSched.id, { action: { type: 'job', job: 'x' } })).toThrow(
+      ScheduleValidationError,
+    );
+  });
+
+  it('staggers multiple overdue schedules in rearmAll() to avoid catch-up storms (MD-4)', async () => {
+    const h = harness({ automations: false });
+    h.p.scheduler.create({
+      name: 'a',
+      owner: 'system',
+      spec: { kind: 'interval', every: '1h' },
+      action: { type: 'job', job: 'test.stagger.a' },
+    });
+    h.p.scheduler.create({
+      name: 'b',
+      owner: 'system',
+      spec: { kind: 'interval', every: '1h' },
+      action: { type: 'job', job: 'test.stagger.b' },
+    });
+    h.clock.advance(2 * HOUR);
+    h.p.start();
+    await h.clock.advanceAsync(0);
+    await settle();
+    expect(jobsOf(h, 'test.stagger.a')).toHaveLength(1);
+    expect(jobsOf(h, 'test.stagger.b')).toHaveLength(0);
+    await h.clock.advanceAsync(2_000);
+    await settle();
+    expect(jobsOf(h, 'test.stagger.b')).toHaveLength(1);
   });
 
   it('disabling, re-enabling and changing the cadence reschedule from now', async () => {
     const h = harness(opts);
     const s = h.p.scheduler.create({
       name: 'x',
+      owner: 'system',
       spec: { kind: 'interval', every: '1h' },
       action: { type: 'job', job: 'test.x' },
     });
@@ -327,6 +413,7 @@ describe('scheduler (fake clock)', () => {
     const h = harness(opts);
     const s = h.p.scheduler.create({
       name: 'morning',
+      owner: 'system',
       spec: { kind: 'times', run_times: ['18:00'] },
       action: { type: 'job', job: 'test.tz' },
     });

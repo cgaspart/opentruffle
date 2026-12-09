@@ -25,6 +25,8 @@ Pull=never
 AddDevice=/dev/dri
 GroupAdd=keep-groups
 SecurityLabelDisable=true
+# Do not map host loopback via the pasta gateway; PublishPort still exposes :7301 on 127.0.0.1.
+Network=pasta:--no-map-gw
 PublishPort=127.0.0.1:7301:7301
 Volume=/var/lib/opentruffle/models:/models:ro
 Volume=/var/lib/opentruffle/adapters:/adapters:ro

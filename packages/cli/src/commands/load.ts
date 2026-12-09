@@ -8,7 +8,6 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -97,6 +96,60 @@ const frontMatter = (text: string): Record<string, string> => {
   return out;
 };
 
+export const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+function assertValidSkillName(name: string): void {
+  if (!SKILL_NAME_RE.test(name)) {
+    throw new CliError(`invalid skill name "${name}" (must match ${SKILL_NAME_RE.source})`);
+  }
+}
+
+/** Check whether a directory contains any symbolic links (optionally skipping dirs like `.venv`). */
+function containsSymlink(root: string, skipNames?: ReadonlySet<string>, rel = ''): boolean {
+  for (const e of readdirSync(join(root, rel), { withFileTypes: true })) {
+    if (skipNames?.has(e.name)) continue;
+    if (e.isSymbolicLink()) return true;
+    if (e.isDirectory()) {
+      const p = rel ? `${rel}/${e.name}` : e.name;
+      if (containsSymlink(root, skipNames, p)) return true;
+    }
+  }
+  return false;
+}
+
+/** Write a file atomically via temp+rename, refusing to overwrite a symlink target (N-HI-1). */
+function writeFileAtomic(path: string, data: string | Buffer): void {
+  try {
+    if (lstatSync(path).isSymbolicLink()) throw new CliError(`refusing to overwrite symbolic link: ${path}`);
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const parent = dirname(path);
+  mkdirSync(parent, { recursive: true });
+  const tmp = join(parent, `.${basename(path)}.tmp-${randomBytes(6).toString('hex')}`);
+  try {
+    writeFileSync(tmp, data, { flag: 'wx' });
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+/** Verify an existing path is a real non-symlink directory (or does not exist yet). */
+function assertRealDirOrAbsent(path: string): void {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new CliError(`${path} exists and is not a real directory`);
+    }
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
 function walkFiles(root: string, rel = ''): string[] {
   const out: string[] = [];
   for (const e of readdirSync(join(root, rel), { withFileTypes: true })) {
@@ -140,7 +193,9 @@ export function readSkillBundles(docsDir: string): SkillBundle[] {
     files.set(`${REFERENCES}/${CONNECTING}`, Buffer.from(overview));
     if (llms) files.set(`${REFERENCES}/llms.txt`, llms);
     const fm = frontMatter(md);
-    bundles.push({ name: fm.name || e.name, description: fm.description ?? '', files });
+    const skillName = fm.name || e.name;
+    assertValidSkillName(skillName);
+    bundles.push({ name: skillName, description: fm.description ?? '', files });
   }
   if (!bundles.length) throw new CliError(`no skills in ${root}`);
   return bundles;
@@ -214,22 +269,43 @@ export function installSkill(
   skillsDir: string,
   o: { agent: SkillResult['agent']; force: boolean; dryRun: boolean; version: string; now: number },
 ): SkillResult {
-  const dest = join(skillsDir, bundle.name);
+  assertValidSkillName(bundle.name);
+  const rootDir = resolve(skillsDir);
+  assertRealDirOrAbsent(rootDir);
+  const dest = resolve(rootDir, bundle.name);
+  if (dirname(dest) !== rootDir || basename(dest) !== bundle.name) {
+    throw new CliError(`refusing skill path outside ${rootDir}: ${bundle.name}`);
+  }
   const want: Record<string, string> = {};
   for (const [rel, data] of bundle.files) want[rel] = sha256(data);
   const base = { agent: o.agent, skill: bundle.name, path: dest };
   let action: SkillAction = 'installed';
-  if (existsSync(dest)) {
-    if (!lstatSync(dest).isDirectory()) {
+  let destStat: ReturnType<typeof lstatSync> | null = null;
+  try {
+    destStat = lstatSync(dest);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  if (destStat) {
+    if (destStat.isSymbolicLink() || !destStat.isDirectory()) {
       if (!o.force) return { ...base, action: 'skipped', reason: `${dest} exists and is not a folder` };
+      action = 'replaced';
+    } else if (containsSymlink(dest)) {
+      if (!o.force) {
+        return {
+          ...base,
+          action: 'skipped',
+          reason: 'contains a symbolic link (pass --force to replace it)',
+        };
+      }
       action = 'replaced';
     } else {
       const have = currentHashes(dest);
       const stamp = readStamp(dest);
       if (sameHashes(have, want)) {
-        // Same content: just (re)write the stamp so later updates know these files are ours.
+        // Same content: atomically update the stamp so later updates know these files are ours.
         if (!o.dryRun && (!stamp || stamp.version !== o.version || !sameHashes(stamp.files, want))) {
-          writeFileSync(
+          writeFileAtomic(
             join(dest, SKILL_STAMP),
             `${JSON.stringify({ name: bundle.name, version: o.version, installed_at: new Date(o.now).toISOString(), files: want }, null, 2)}\n`,
           );
@@ -407,7 +483,8 @@ export function copyExamples(
     .map((e) => e.name)
     .sort();
   if (!names.length) throw new CliError(`no example apps in ${assets.templatesDir}`);
-  if (existsSync(dest) && !statSync(dest).isDirectory()) throw new CliError(`${dest} exists and is not a folder`);
+  assertRealDirOrAbsent(dest);
+  assertRealDirOrAbsent(join(dest, 'docs'));
   const stamp = readExamplesStamp(dest);
   const written: Record<string, string> = {};
   const record = (prefix: string, hashes: Record<string, string>) => {
@@ -420,8 +497,15 @@ export function copyExamples(
     const path = join(dest, name);
     const want = exampleHashes(src);
     let action: ExampleResult['action'] = 'copied';
-    if (existsSync(path)) {
-      const have = lstatSync(path).isDirectory() ? exampleHashes(path) : null;
+    let pathStat: ReturnType<typeof lstatSync> | null = null;
+    try {
+      pathStat = lstatSync(path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    if (pathStat) {
+      const hasLinks = !pathStat.isSymbolicLink() && pathStat.isDirectory() && containsSymlink(path, EXAMPLE_SKIP);
+      const have = !pathStat.isSymbolicLink() && pathStat.isDirectory() && !hasLinks ? exampleHashes(path) : null;
       const ours = stampedUnder(stamp.files, name);
       if (have && sameHashes(have, want)) {
         record(name, want);
@@ -437,13 +521,15 @@ export function copyExamples(
           name,
           path,
           action: 'skipped',
-          reason: 'already there and changed (pass --force to replace it)',
+          reason: hasLinks
+            ? 'contains a symbolic link (pass --force to replace it)'
+            : 'already there and changed (pass --force to replace it)',
         });
         continue;
       }
     }
     if (!o.dryRun) {
-      if (existsSync(path)) clearExample(path);
+      if (pathStat) clearExample(path);
       mkdirSync(dest, { recursive: true });
       cpSync(src, path, { recursive: true, filter: copyFilter });
     }
@@ -462,8 +548,14 @@ export function copyExamples(
     const path = join(dest, rel);
     const want = sha256(data);
     let action: ExampleResult['action'] = 'copied';
-    if (existsSync(path)) {
-      const have = lstatSync(path).isFile() ? sha256(readFileSync(path)) : null;
+    let fileStat: ReturnType<typeof lstatSync> | null = null;
+    try {
+      fileStat = lstatSync(path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    if (fileStat) {
+      const have = !fileStat.isSymbolicLink() && fileStat.isFile() ? sha256(readFileSync(path)) : null;
       if (have === want) {
         written[rel] = want;
         files.push({ name: rel, path, action: 'unchanged' });
@@ -477,27 +569,30 @@ export function copyExamples(
           name: rel,
           path,
           action: 'skipped',
-          reason: 'changed since ot wrote it (pass --force to replace it)',
+          reason: fileStat.isSymbolicLink()
+            ? 'is a symbolic link (pass --force to replace it)'
+            : 'changed since ot wrote it (pass --force to replace it)',
         });
         continue;
       }
     }
     if (!o.dryRun) {
-      rmSync(path, { recursive: true, force: true });
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, data);
+      assertRealDirOrAbsent(dirname(path));
+      if (fileStat) rmSync(path, { recursive: true, force: true });
+      writeFileAtomic(path, data);
     }
     written[rel] = want;
     files.push({ name: rel, path, action });
   }
 
-  if (!o.dryRun) {
+  const anyNotSkipped = [...examples, ...files].some((r) => r.action !== 'skipped');
+  if (!o.dryRun && (anyNotSkipped || existsSync(join(dest, EXAMPLES_STAMP)))) {
     const next: ExamplesStamp = {
       version: o.version,
       installed_at: new Date(o.now ?? Date.now()).toISOString(),
       files: written,
     };
-    writeFileSync(join(dest, EXAMPLES_STAMP), `${JSON.stringify(next, null, 2)}\n`);
+    writeFileAtomic(join(dest, EXAMPLES_STAMP), `${JSON.stringify(next, null, 2)}\n`);
   }
   return { examples, files };
 }

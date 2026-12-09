@@ -8,7 +8,7 @@ import { Dialog } from '../../../components/ui/Overlay';
 import { api } from '../../../lib/api';
 import { errorMessage, toast } from '../../../lib/toast';
 import { useAirgap } from '../data';
-import { Badge, SCROLL_DIALOG } from '../ui';
+import { Badge, ConfirmDialog, SCROLL_DIALOG } from '../ui';
 import type { useInstallStarter } from './InstallFlow';
 import { airgapSourceVerdict, guessSourceKind, SOURCE_KIND_LABEL, type SourceKind } from './install-model';
 import {
@@ -50,6 +50,7 @@ export function UpdateDialog({
   /** The person typed a source: the recorded one arriving later must not replace it. */
   const [edited, setEdited] = useState(false);
   const [preview, setPreview] = useState<AppUpdateResult | null>(null);
+  const [confirmReinstall, setConfirmReinstall] = useState(false);
   const info = useQuery({
     queryKey: ['apps', 'update-info', app?.id ?? ''],
     queryFn: ({ signal }) => fetchUpdateInfo(app!.id, { signal }),
@@ -61,6 +62,7 @@ export function UpdateDialog({
     setPreview(null);
     setEdited(false);
     setSource('');
+    setConfirmReinstall(false);
   }, [app?.id]);
   useEffect(() => {
     if (!edited) setSource(info.data?.source ?? '');
@@ -95,6 +97,7 @@ export function UpdateDialog({
       await api.call('DELETE /apps/:id', { params: { id: a.id }, query: { purge_data: false } });
     },
     onSuccess: (_r, a) => {
+      setConfirmReinstall(false);
       void qc.invalidateQueries({ queryKey: ['apps'] });
       const s = body?.source ?? info.data?.source;
       const kind = body?.kind ?? info.data?.kind ?? undefined;
@@ -103,6 +106,9 @@ export function UpdateDialog({
     },
     onError: (e) => toast.error('Not reinstalled', { body: errorMessage(e) }),
   });
+
+  const canCheck = (!!info.data?.updatable || edited) && verdict !== 'blocked' && !needsSource;
+  const blockedOrMissing = verdict === 'blocked' || needsSource;
 
   const sourceError =
     verdict === 'blocked' && body?.kind
@@ -195,25 +201,34 @@ export function UpdateDialog({
             Cancel
           </Button>
           {!preview ? (
-            <Button
-              type="submit"
-              variant="primary"
-              loading={check.isPending}
-              disabled={!info.data?.updatable || verdict === 'blocked' || needsSource}
-            >
+            <Button type="submit" variant="primary" loading={check.isPending} disabled={!canCheck}>
               Check
             </Button>
           ) : blocked ? (
-            <Button variant="stop" loading={reinstall.isPending} onClick={() => app && reinstall.mutate(app)}>
+            <Button
+              variant="stop"
+              disabled={blockedOrMissing || reinstall.isPending}
+              loading={reinstall.isPending}
+              onClick={() => setConfirmReinstall(true)}
+            >
               Reinstall
             </Button>
           ) : (
-            <Button type="submit" variant="primary" loading={apply.isPending}>
+            <Button type="submit" variant="primary" disabled={blockedOrMissing} loading={apply.isPending}>
               Update
             </Button>
           )}
         </div>
       </form>
+      <ConfirmDialog
+        open={confirmReinstall && app !== null}
+        onClose={() => setConfirmReinstall(false)}
+        title={app ? `Reinstall ${app.name}?` : 'Reinstall app?'}
+        body="Reinstalling removes the installed app and all saved accounts and credentials, then starts setup from scratch. What it learned stays on the box."
+        confirmLabel="Reinstall"
+        busy={reinstall.isPending}
+        onConfirm={() => app && !blockedOrMissing && reinstall.mutate(app)}
+      />
     </Dialog>
   );
 }

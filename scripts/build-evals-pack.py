@@ -141,6 +141,19 @@ def _truncate(text: str, max_chars: int | None) -> str:
     return text[: cut if cut > max_chars // 2 else max_chars]
 
 
+def _unique_id(prefix: str, raw_id: Any, index: int, seen: set[str]) -> str:
+    """Build a collision-free item id even when a source row's id is null, empty, or duplicated."""
+    raw = "" if raw_id is None else str(raw_id).strip()
+    base = f"{prefix}-{raw}" if raw else f"{prefix}-{index}"
+    item_id = base if base not in seen else f"{base}-{index}"
+    suffix = 1
+    while item_id in seen:
+        item_id = f"{base}-{index}-{suffix}"
+        suffix += 1
+    seen.add(item_id)
+    return item_id
+
+
 # ---------------------------------------------------------------------------
 # Builders: source rows -> trainer items
 # ---------------------------------------------------------------------------
@@ -180,7 +193,8 @@ def build_wikitext_articles(
 
 def build_mmlu_pro(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     out = []
-    for row in files[0]:
+    seen: set[str] = set()
+    for idx, row in enumerate(files[0]):
         raw_opts = [str(o) for o in row.get("options") or []]
         kept = [(i, o) for i, o in enumerate(raw_opts) if o.strip() and o != "N/A"]
         raw_answer = row.get("answer_index")
@@ -194,7 +208,7 @@ def build_mmlu_pro(files: list[list[Row]], _src: dict[str, Any], metric: str, _r
         prompt = f"The following is a multiple choice question about {cat}.\n\nQuestion: {row['question']}\nAnswer:"
         out.append(
             {
-                "id": f"{metric}-{row.get('question_id', len(out))}",
+                "id": _unique_id(metric, row.get("question_id"), idx, seen),
                 "prompt": prompt,
                 "choices": [f" {o}" for o in options],
                 "answer": remapped,
@@ -205,14 +219,15 @@ def build_mmlu_pro(files: list[list[Row]], _src: dict[str, Any], metric: str, _r
 
 def build_arc(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     out = []
-    for row in files[0]:
+    seen: set[str] = set()
+    for idx, row in enumerate(files[0]):
         labels = list(row["choices"]["label"])
         texts = list(row["choices"]["text"])
         if row["answerKey"] not in labels:
             continue
         out.append(
             {
-                "id": f"{metric}-{row['id']}",
+                "id": _unique_id(metric, row.get("id"), idx, seen),
                 "prompt": f"Question: {row['question']}\nAnswer:",
                 "choices": [f" {t}" for t in texts],
                 "answer": labels.index(row["answerKey"]),
@@ -229,6 +244,7 @@ def _hellaswag_clean(text: str) -> str:
 
 def build_hellaswag(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     out = []
+    seen: set[str] = set()
     for i, row in enumerate(files[0]):
         label = row.get("label")
         if label in (None, ""):
@@ -236,7 +252,7 @@ def build_hellaswag(files: list[list[Row]], _src: dict[str, Any], metric: str, _
         ctx = f"{row['ctx_a']} {str(row['ctx_b']).capitalize()}"
         out.append(
             {
-                "id": f"{metric}-{row.get('ind', i)}",
+                "id": _unique_id(metric, row.get("ind"), i, seen),
                 "prompt": _hellaswag_clean(f"{row['activity_label']}: {ctx}"),
                 "choices": [" " + _hellaswag_clean(e) for e in row["endings"]],
                 "answer": int(label),
@@ -247,42 +263,62 @@ def build_hellaswag(files: list[list[Row]], _src: dict[str, Any], metric: str, _
 
 def build_qa_completion(files: list[list[Row]], src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     q, a = src.get("question", "question"), src.get("answer", "answer")
-    return [
-        {"id": f"{metric}-{row.get('unique_id', i)}", "prompt": f"Question: {row[q]}\nAnswer:", "target": f" {row[a]}"}
-        for i, row in enumerate(files[0])
-        if row.get(q) and row.get(a)
-    ]
+    out = []
+    seen: set[str] = set()
+    for i, row in enumerate(files[0]):
+        if row.get(q) and row.get(a):
+            out.append(
+                {
+                    "id": _unique_id(metric, row.get("unique_id"), i, seen),
+                    "prompt": f"Question: {row[q]}\nAnswer:",
+                    "target": f" {row[a]}",
+                }
+            )
+    return out
 
 
 def build_mbpp(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     out = []
-    for row in files[0]:
+    seen: set[str] = set()
+    for i, row in enumerate(files[0]):
         tests = "\n".join(row.get("test_list") or [])
         prompt = f"{row['text']}\nYour code should pass these tests:\n{tests}\n\n"
-        out.append({"id": f"{metric}-{row['task_id']}", "prompt": prompt, "target": str(row["code"])})
+        out.append({"id": _unique_id(metric, row.get("task_id"), i, seen), "prompt": prompt, "target": str(row["code"])})
     return out
 
 
 def build_humaneval(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
-    return [
-        {
-            "id": f"{metric}-{str(row['task_id']).replace('/', '-')}",
-            "prompt": row["prompt"],
-            "target": row["canonical_solution"],
-        }
-        for row in files[0]
-    ]
+    out = []
+    seen: set[str] = set()
+    for i, row in enumerate(files[0]):
+        raw_tid = row.get("task_id")
+        clean_tid = str(raw_tid).replace("/", "-") if raw_tid is not None else None
+        out.append(
+            {
+                "id": _unique_id(metric, clean_tid, i, seen),
+                "prompt": row["prompt"],
+                "target": row["canonical_solution"],
+            }
+        )
+    return out
 
 
 def _tool_spec(fn: dict[str, Any]) -> dict[str, Any]:
     if fn.get("type") == "function" and isinstance(fn.get("function"), dict):
         fn = fn["function"]
+    raw_params = fn.get("parameters")
+    if isinstance(raw_params, str):
+        try:
+            raw_params = _parse_jsonish(raw_params)
+        except (ValueError, SyntaxError):
+            raw_params = None
+    params = raw_params if isinstance(raw_params, dict) else {"type": "object", "properties": {}}
     return {
         "type": "function",
         "function": {
             "name": str(fn["name"]),
             "description": str(fn.get("description") or ""),
-            "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+            "parameters": params,
         },
     }
 
@@ -301,7 +337,9 @@ def _parse_jsonish(text: str) -> Any:
         return ast.literal_eval(text)
 
 
-def parse_hermes_row(row: Row) -> tuple[list[dict[str, Any]], str, list[tuple[str, Any]]] | None:
+def parse_hermes_row(
+    row: Row, *, allow_no_calls: bool = False
+) -> tuple[list[dict[str, Any]], str, list[tuple[str, Any]]] | None:
     """A Hermes FC conversation -> (tools, user prompt, [(function name, arguments)]), or None."""
     conv = row.get("conversations") or []
     try:
@@ -311,8 +349,10 @@ def parse_hermes_row(row: Row) -> tuple[list[dict[str, Any]], str, list[tuple[st
             return None
         raw_tools = _parse_jsonish(tools_m.group(1))
         tools = [_tool_spec(t) for t in (raw_tools if isinstance(raw_tools, list) else [raw_tools])]
-        user = next(c["value"] for c in conv if c["from"] == "human")
-        gpt = next(c["value"] for c in conv if c["from"] == "gpt")
+        user = str(next(c["value"] for c in conv if c["from"] == "human") or "").strip()
+        gpt = str(next(c["value"] for c in conv if c["from"] == "gpt") or "")
+        if not user or not gpt.strip():
+            return None
         calls = []
         for m in _TOOL_CALL_RE.finditer(gpt):
             call = _parse_jsonish(m.group(1))
@@ -320,13 +360,16 @@ def parse_hermes_row(row: Row) -> tuple[list[dict[str, Any]], str, list[tuple[st
     except (StopIteration, KeyError, ValueError, SyntaxError, TypeError, AttributeError):
         return None
     if not calls:
+        if allow_no_calls and "<tool_call" not in gpt.lower():
+            return tools, user, []
         return None
     return tools, user, calls
 
 
 def build_hermes_fc(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     out = []
-    for row in files[0]:
+    seen: set[str] = set()
+    for i, row in enumerate(files[0]):
         parsed = parse_hermes_row(row)
         if parsed is None:
             continue
@@ -344,7 +387,7 @@ def build_hermes_fc(files: list[list[Row]], _src: dict[str, Any], metric: str, _
         ]
         out.append(
             {
-                "id": f"{metric}-{row.get('id', len(out))}",
+                "id": _unique_id(metric, row.get("id"), i, seen),
                 "messages": [
                     {"role": "user", "content": user},
                     {"role": "assistant", "content": None, "tool_calls": calls},
@@ -390,7 +433,8 @@ def bfcl_arguments(options: dict[str, list[Any]]) -> dict[str, Any]:
 def build_bfcl(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     answers = {row["id"]: row["ground_truth"] for row in files[1]}
     out = []
-    for row in files[0]:
+    seen: set[str] = set()
+    for i, row in enumerate(files[0]):
         truth = answers.get(row["id"])
         if not truth:
             continue
@@ -411,14 +455,15 @@ def build_bfcl(files: list[list[Row]], _src: dict[str, Any], metric: str, _rng: 
         ]
         messages = [{"role": t["role"], "content": t["content"]} for t in turns if t["role"] in ("system", "user")]
         messages.append({"role": "assistant", "content": None, "tool_calls": calls})
-        out.append({"id": f"{metric}-{row['id']}", "messages": messages, "tools": tools})
+        out.append({"id": _unique_id(metric, row.get("id"), i, seen), "messages": messages, "tools": tools})
     return out
 
 
 def build_ultrachat(files: list[list[Row]], src: dict[str, Any], metric: str, _rng: random.Random) -> list[Item]:
     max_msgs = 2 * int(src.get("max_turns", 3))
     out = []
-    for row in files[0]:
+    seen: set[str] = set()
+    for i, row in enumerate(files[0]):
         msgs = [
             {"role": m["role"], "content": m["content"]}
             for m in row.get("messages") or []
@@ -427,7 +472,7 @@ def build_ultrachat(files: list[list[Row]], src: dict[str, Any], metric: str, _r
         while msgs and msgs[-1]["role"] != "assistant":
             msgs.pop()
         if len(msgs) >= 2:
-            out.append({"id": f"{metric}-{row.get('prompt_id', len(out))}", "messages": msgs})
+            out.append({"id": _unique_id(metric, row.get("prompt_id"), i, seen), "messages": msgs})
     return out
 
 
@@ -533,6 +578,10 @@ def _words(v: Any) -> list[str] | None:
     return words or None
 
 
+#: evalgen.ts caps IFEval completions at max_tokens=768 (~550 words); exclude prompts demanding more.
+MAX_IFEVAL_MIN_WORDS = 450
+
+
 def ifeval_checks(instruction_id: str, kwargs: dict[str, Any]) -> list[dict[str, Any]] | None:
     """One IFEval instruction -> the evalgen.ts ``IfevalCheck`` list that verifies it (None: unsupported)."""
     kw = {k: v for k, v in (kwargs or {}).items() if v is not None}
@@ -554,7 +603,7 @@ def ifeval_checks(instruction_id: str, kwargs: dict[str, Any]) -> list[dict[str,
             if n is None:
                 return None
             if kw.get("relation") == "at least":
-                return [{"type": "min_words", "n": n}]
+                return [{"type": "min_words", "n": n}] if n <= MAX_IFEVAL_MIN_WORDS else None
             if kw.get("relation") == "less than" and n > 1:
                 return [{"type": "max_words", "n": n - 1}]
             return None
@@ -588,7 +637,8 @@ def ifeval_checks(instruction_id: str, kwargs: dict[str, Any]) -> list[dict[str,
 def build_ifeval(files: list[list[Row]], _src: dict[str, Any], suite: str, _rng: random.Random) -> list[Item]:
     """IFEval prompts whose every instruction a deterministic checker of evalgen.ts verifies."""
     out = []
-    for row in files[0]:
+    seen: set[str] = set()
+    for i, row in enumerate(files[0]):
         ids = list(row.get("instruction_id_list") or [])
         kwargs = list(row.get("kwargs") or [])
         if not ids or len(kwargs) != len(ids) or not str(row.get("prompt") or "").strip():
@@ -600,24 +650,43 @@ def build_ifeval(files: list[list[Row]], _src: dict[str, Any], suite: str, _rng:
                 break
             checks += c
         else:
-            out.append({"kind": "ifeval", "id": f"{suite}-{row['key']}", "prompt": row["prompt"], "checks": checks})
+            out.append(
+                {
+                    "kind": "ifeval",
+                    "id": _unique_id(suite, row.get("key"), i, seen),
+                    "prompt": row["prompt"],
+                    "checks": checks,
+                }
+            )
     return out
 
 
 FC_SYSTEM = (
-    "You are a function calling AI model. Call one of the provided functions when it fits the request. "
-    "Don't make assumptions about what values to plug into functions."
+    "You are a function calling AI model. Call one of the provided functions when it fits the request; "
+    "otherwise answer directly. Don't make assumptions about what values to plug into functions."
 )
 
 
 def build_hermes_fc_calls(files: list[list[Row]], _src: dict[str, Any], suite: str, _rng: random.Random) -> list[Item]:
-    """Hermes FC prompts answered by exactly one call whose arguments the tool's schema declares."""
+    """Hermes FC prompts: single schema-conforming calls plus direct-answer abstention items."""
     out = []
+    seen: set[str] = set()
     for i, row in enumerate(files[0]):
-        parsed = parse_hermes_row(row)
+        parsed = parse_hermes_row(row, allow_no_calls=True)
         if parsed is None:
             continue
         tools, user, calls = parsed
+        if len(calls) == 0:
+            out.append(
+                {
+                    "kind": "hermes_fc",
+                    "id": _unique_id(suite, row.get("id"), i, seen),
+                    "messages": [{"role": "system", "content": FC_SYSTEM}, {"role": "user", "content": user}],
+                    "tools": tools,
+                    "expect": {"none": True},
+                }
+            )
+            continue
         if len(calls) != 1:
             continue
         name, args = calls[0]
@@ -629,13 +698,14 @@ def build_hermes_fc_calls(files: list[list[Row]], _src: dict[str, Any], suite: s
         if not isinstance(args, dict):
             continue
         spec = next((t for t in tools if t["function"]["name"] == name), None)
-        props = (spec or {}).get("function", {}).get("parameters", {}).get("properties")
+        params = (spec or {}).get("function", {}).get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
         if spec is None or not isinstance(props, dict) or any(k not in props for k in args):
             continue
         out.append(
             {
                 "kind": "hermes_fc",
-                "id": f"{suite}-{row.get('id', i)}",
+                "id": _unique_id(suite, row.get("id"), i, seen),
                 "messages": [{"role": "system", "content": FC_SYSTEM}, {"role": "user", "content": user}],
                 "tools": tools,
                 "expect": {"name": name, "args": args},
@@ -782,7 +852,20 @@ def build_generation(manifest: dict[str, Any], fetch: Fetch) -> dict[str, list[I
             items = [it for it in items if _first_user(it) not in prompts]
         if not items:
             raise BuildError(f"generation.{name}: the source produced no items")
-        out[name] = sample(items, int(spec["n"]), random.Random(stable_seed(seed, f"generation.{name}")))
+        n = int(spec["n"])
+        rng = random.Random(stable_seed(seed, f"generation.{name}"))
+        neg = [(idx, it) for idx, it in enumerate(items) if isinstance(it.get("expect"), dict) and it["expect"].get("none")]
+        pos = [(idx, it) for idx, it in enumerate(items) if not (isinstance(it.get("expect"), dict) and it["expect"].get("none"))]
+        if neg and pos and len(items) > n and n >= 2:
+            # Reserve ~10% of the function-calling suite for negative abstention items.
+            want_neg = min(len(neg), max(1, round(n * 0.1)))
+            want_pos = min(len(pos), n - want_neg)
+            pick_pos = [pos[i] for i in sorted(rng.sample(range(len(pos)), want_pos))]
+            pick_neg = [neg[i] for i in sorted(rng.sample(range(len(neg)), want_neg))]
+            picked = sorted(pick_pos + pick_neg, key=lambda pair: pair[0])
+            out[name] = [it for _, it in picked]
+        else:
+            out[name] = sample(items, n, rng)
     return out
 
 
@@ -799,12 +882,18 @@ GENERATION = "generation"
 
 
 def _pack_path(out: Path, file: str) -> Path:
-    rel = Path(file)
-    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) > 2:
+    if not file or "\x00" in file:
         raise BuildError(f"invalid pack file name {file!r}")
-    path = out / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    rel = Path(file)
+    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) == 0 or len(rel.parts) > 2:
+        raise BuildError(f"invalid pack file name {file!r}")
+    root = out.resolve()
+    path = (root / rel).resolve()
+    if not path.is_relative_to(root):
+        raise BuildError(f"invalid pack file name {file!r}")
+    target = out / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
 
 
 def build_pack(
@@ -834,7 +923,7 @@ def build_pack(
                 built[name] = previous["metrics"][name]
             continue
         items = build_metric(name, spec, seed, fetch)
-        path = out / spec["file"]
+        path = _pack_path(out, spec["file"])
         _write_jsonl(path, items)
         built[name] = {**spec, "count": len(items), "sha256": _sha256(path)}
         log(f"{name}: {len(items)} items -> {path.name}")
@@ -846,7 +935,7 @@ def build_pack(
                 pack[ANCHORS] = previous[ANCHORS]
         else:
             anchors = build_anchors(manifest, fetch)
-            path = out / manifest[ANCHORS]["file"]
+            path = _pack_path(out, manifest[ANCHORS]["file"])
             _write_jsonl(path, anchors)
             pack[ANCHORS] = {**manifest[ANCHORS], "count": len(anchors), "sha256": _sha256(path)}
             log(f"{ANCHORS}: {len(anchors)} records -> {path.name}")
@@ -863,7 +952,9 @@ def build_pack(
                 built_suites[name] = {**spec, "count": len(suites[name]), "sha256": _sha256(path)}
                 log(f"{GENERATION}.{name}: {len(suites[name])} items -> {spec['file']}")
             pack[GENERATION] = {**manifest[GENERATION], "suites": built_suites}
-    (out / "manifest.json").write_text(json.dumps(pack, indent=2, ensure_ascii=False) + "\n")
+    manifest_tmp = out / "manifest.json.tmp"
+    manifest_tmp.write_text(json.dumps(pack, indent=2, ensure_ascii=False) + "\n")
+    manifest_tmp.replace(out / "manifest.json")
     return pack
 
 

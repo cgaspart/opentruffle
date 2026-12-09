@@ -21,6 +21,8 @@ export interface ListenOptions {
   controlSocket?: string | null;
   /** Certificate poll interval (default 30 s). */
   tlsPollMs?: number;
+  /** Additional origins allowed for WebSocket upgrades (mirrors `AppOptions.trustedOrigins`). */
+  trustedOrigins?: string[];
 }
 
 export interface RunningServer {
@@ -49,6 +51,68 @@ const closeServer = (server: Server | HttpsServer) =>
     server.closeAllConnections?.();
   });
 
+const LOOPBACK = /^(127\.|::1$|::ffff:127\.)/;
+const HOST_FORBIDDEN = /[\s/@?#\\]/;
+
+const headerFirst = (v: string | string[] | undefined): string | undefined => {
+  const raw = Array.isArray(v) ? v[0] : v;
+  return raw?.split(',')[0]?.trim() || undefined;
+};
+
+/** Expected `proto://host[:port]` origin for a WebSocket upgrade request (null if Host is malformed). */
+export function upgradeRequestOrigin(req: IncomingMessage, isTls: boolean): string | null {
+  const remote = req.socket?.remoteAddress;
+  const fromLoopback = remote === undefined || LOOPBACK.test(remote);
+  const fwdProto = fromLoopback ? headerFirst(req.headers['x-forwarded-proto']) : undefined;
+  const fwdHost = fromLoopback ? headerFirst(req.headers['x-forwarded-host']) : undefined;
+  const proto = isTls || fwdProto === 'https' ? 'https' : 'http';
+  const host = fwdHost || (typeof req.headers.host === 'string' ? req.headers.host.trim() : '');
+  if (!host || HOST_FORBIDDEN.test(host)) return null;
+  try {
+    const parsed = new URL(`${proto}://${host}`);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      !parsed.hostname ||
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/** Check WebSocket `Origin` / `Sec-Fetch-Site` using full scheme + host + `trustedOrigins` (HI-32). */
+export function isAllowedUpgradeOrigin(req: IncomingMessage, isTls: boolean, trusted: readonly string[]): boolean {
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
+  if (!originHeader) {
+    const site = headerFirst(req.headers['sec-fetch-site']);
+    return !site || site === 'same-origin' || site === 'none';
+  }
+  let parsedOrigin: string;
+  try {
+    const u = new URL(originHeader);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    parsedOrigin = u.origin;
+  } catch {
+    return false;
+  }
+  const expected = upgradeRequestOrigin(req, isTls);
+  if (expected && parsedOrigin === expected) return true;
+  return trusted.some((t) => {
+    try {
+      return new URL(t).origin === parsedOrigin;
+    } catch {
+      return t.replace(/\/+$/, '') === parsedOrigin;
+    }
+  });
+}
+
 /**
  * Bind core: HTTP on loopback (Tailscale serve and the PWA in dev), HTTPS on the LAN port with
  * the installer's certificate (hot-reloaded when it is renewed), the noVNC WebSocket proxy on both,
@@ -57,26 +121,41 @@ const closeServer = (server: Server | HttpsServer) =>
 export async function listen(core: Core, server: ServerApp, o: ListenOptions = {}): Promise<RunningServer> {
   const { config, log } = core;
   const listener = getRequestListener(server.app.fetch);
+  const trustedOrigins = () => [
+    ...(o.trustedOrigins ?? []),
+    ...(config.server.public_url ? [config.server.public_url] : []),
+    ...(config.lan.enabled ? [`https://${config.lan.hostname}:${config.lan.port}`] : []),
+  ];
 
-  // noVNC WebSocket: same session cookie as the page, and only from the box's own origin.
-  const authorize = (req: IncomingMessage) => {
-    const who = identify(core.auth, { cookie: req.headers.cookie });
-    if (who === 'invalid_key' || who.kind !== 'session') return false;
-    const origin = req.headers.origin;
-    if (!origin) return true;
-    try {
-      return new URL(origin).host === req.headers.host;
-    } catch {
-      return false;
-    }
-  };
-  const vnc = core.browser.upgradeHandler({ authorize });
-  const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    if (!vnc(req, socket, head)) socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
+  // noVNC WebSocket: same session cookie as the page, and strict scheme+host Origin check (HI-32).
+  const makeOnUpgrade = (isTls: boolean) => {
+    const authorize = (req: IncomingMessage) => {
+      const who = identify(core.auth, { cookie: req.headers.cookie });
+      if (who === 'invalid_key' || who.kind !== 'session') return false;
+      return isAllowedUpgradeOrigin(req, isTls, trustedOrigins());
+    };
+    const vnc = core.browser.upgradeHandler({ authorize });
+    return (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+      // Guard against malformed upgrade URLs (HI-8) before handing off to upgrade handlers.
+      try {
+        new URL(req.url ?? '/', 'http://localhost');
+      } catch {
+        socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
+        return;
+      }
+      try {
+        if (!vnc(req, socket, head)) {
+          socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
+        }
+      } catch (err) {
+        log.warn('websocket upgrade failed', { err });
+        socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
+      }
+    };
   };
 
   const http = createHttpServer(listener);
-  http.on('upgrade', onUpgrade);
+  http.on('upgrade', makeOnUpgrade(false));
   const host = o.host ?? config.server.host;
   await listenOn(http, o.port ?? config.server.port, host);
   const addr = http.address() as AddressInfo;
@@ -85,8 +164,12 @@ export async function listen(core: Core, server: ServerApp, o: ListenOptions = {
   // ---- LAN HTTPS with certificate hot reload ------------------------------------------------------
   const certFile = config.lan.cert_file;
   const keyFile = config.lan.key_file;
+  const lanEnabled = o.lan ?? config.lan.enabled;
+  const lanPortOpt = o.lanPort ?? config.lan.port;
+  const lanHostOpt = o.lanHost ?? '0.0.0.0';
   let https: HttpsServer | null = null;
   let lanUrl: string | null = null;
+  let httpsStarting = false;
   const readTls = () => {
     if (!certFile || !keyFile || !existsSync(certFile) || !existsSync(keyFile)) return null;
     try {
@@ -96,10 +179,38 @@ export async function listen(core: Core, server: ServerApp, o: ListenOptions = {
       return null;
     }
   };
+  const startHttpsLate = (tls: { cert: Buffer; key: Buffer }): boolean => {
+    if (https || httpsStarting) return false;
+    try {
+      const srv = createHttpsServer(tls, listener);
+      srv.on('upgrade', makeOnUpgrade(true));
+      httpsStarting = true;
+      void listenOn(srv, lanPortOpt, lanHostOpt).then(
+        () => {
+          httpsStarting = false;
+          https = srv;
+          const a = srv.address() as AddressInfo;
+          lanUrl = `https://${config.lan.hostname}:${a.port}`;
+          log.info('LAN HTTPS listener started after certificate appeared', { lan: lanUrl });
+        },
+        (err) => {
+          httpsStarting = false;
+          log.warn('LAN HTTPS late start failed', { err });
+          void closeServer(srv);
+        },
+      );
+      return true;
+    } catch (err) {
+      log.warn('LAN certificate rejected; cannot start HTTPS listener', { err });
+      return false;
+    }
+  };
   const reloadTls = (): boolean => {
-    if (!https) return false;
     const tls = readTls();
     if (!tls) return false;
+    if (!https) {
+      return lanEnabled ? startHttpsLate(tls) : false;
+    }
     try {
       https.setSecureContext(tls);
       log.info('LAN certificate reloaded');
@@ -109,23 +220,29 @@ export async function listen(core: Core, server: ServerApp, o: ListenOptions = {
       return false;
     }
   };
-  if (o.lan ?? config.lan.enabled) {
+  if (lanEnabled) {
     const tls = readTls();
     if (tls) {
-      https = createHttpsServer(tls, listener);
-      https.on('upgrade', onUpgrade);
-      await listenOn(https, o.lanPort ?? config.lan.port, o.lanHost ?? '0.0.0.0');
-      const a = https.address() as AddressInfo;
-      lanUrl = `https://${config.lan.hostname}:${a.port}`;
-      const poll = o.tlsPollMs ?? 30_000;
-      for (const f of [certFile, keyFile]) {
-        if (f)
-          watchFile(f, { interval: poll, persistent: false }, (cur, prev) => {
-            if (cur.mtimeMs !== prev.mtimeMs) reloadTls();
-          });
+      try {
+        https = createHttpsServer(tls, listener);
+        https.on('upgrade', makeOnUpgrade(true));
+        await listenOn(https, lanPortOpt, lanHostOpt);
+        const a = https.address() as AddressInfo;
+        lanUrl = `https://${config.lan.hostname}:${a.port}`;
+      } catch (err) {
+        if (https) await closeServer(https);
+        await closeServer(http);
+        throw err;
       }
     } else {
       log.warn('LAN HTTPS is enabled but the certificate is missing; serving loopback only', { cert: certFile });
+    }
+    const poll = o.tlsPollMs ?? 30_000;
+    for (const f of [certFile, keyFile]) {
+      if (f)
+        watchFile(f, { interval: poll, persistent: false }, (cur, prev) => {
+          if (cur.mtimeMs !== prev.mtimeMs) reloadTls();
+        });
     }
   }
 
@@ -143,10 +260,14 @@ export async function listen(core: Core, server: ServerApp, o: ListenOptions = {
   log.info('listening', { url, lan: lanUrl, control: control ? controlPath : null });
   return {
     url,
-    lanUrl,
+    get lanUrl() {
+      return lanUrl;
+    },
     controlSocket: control ? controlPath : null,
     http,
-    https,
+    get https() {
+      return https;
+    },
     reloadTls,
     async close() {
       for (const f of [certFile, keyFile]) if (f) unwatchFile(f);

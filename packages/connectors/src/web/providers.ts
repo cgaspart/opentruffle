@@ -21,8 +21,18 @@ export function stripTags(s: string): string {
     s.replace(/<[^>]*>/g, '').replace(/&(#x?[0-9a-f]+|[a-z]+|#39);/gi, (m, e: string) => {
       const lower = e.toLowerCase();
       if (ENTITIES[lower]) return ENTITIES[lower];
-      if (lower.startsWith('#x')) return String.fromCodePoint(Number.parseInt(lower.slice(2), 16));
-      if (lower.startsWith('#')) return String.fromCodePoint(Number.parseInt(lower.slice(1), 10));
+      if (lower.startsWith('#x')) {
+        const cp = Number.parseInt(lower.slice(2), 16);
+        return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)
+          ? String.fromCodePoint(cp)
+          : m;
+      }
+      if (lower.startsWith('#')) {
+        const cp = Number.parseInt(lower.slice(1), 10);
+        return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)
+          ? String.fromCodePoint(cp)
+          : m;
+      }
       return m;
     }),
   );

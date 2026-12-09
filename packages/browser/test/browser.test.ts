@@ -249,19 +249,33 @@ describe('noVNC sign-in routes', () => {
     return new Hono().route('/api', http(deps));
   };
 
-  it('starts a headed sign-in session and serves the page with the noVNC viewer', async () => {
-    const res = await app().request('/api/browser/vnc?profile=amc&url=https%3A%2F%2Fshop.example.com%2F');
+  it('renders a read-only confirmation page on GET and starts headed sign-in on POST /browser/vnc/start', async () => {
+    const a = app();
+    const res = await a.request('/api/browser/vnc?profile=amc&url=https%3A%2F%2Fshop.example.com%2F');
     expect(res.status).toBe(200);
     expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('x-frame-options')).toBe('SAMEORIGIN');
     const html = await res.text();
     expect(html).toContain('Sign in to shop.example.com');
-    expect(html).toContain('/api/browser/vnc/novnc/vnc.html?autoconnect=1');
-    expect(html).toContain('path=api%2Fbrowser%2Fvnc%2Fwebsockify%3Fprofile%3Damc');
+    expect(html).toContain('Start sign-in');
+    // GET never launches a headed browser session (HI-11 CSRF fix).
+    expect(cli.calls).toHaveLength(0);
+
+    const started = await a.request('/api/browser/vnc/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ profile: 'amc', url: 'https://shop.example.com/' }),
+    });
+    expect(started.status).toBe(200);
+    const body = (await started.json()) as { token: string; profile: string; ws_path: string; expires_at: number };
+    expect(body.profile).toBe('amc');
+    expect(body.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(body.ws_path).toContain(`profile=amc&token=${body.token}`);
     expect(cli.calls[0]!.global.headed).toBe(true);
     expect(cli.calls[0]!.cmd).toEqual(['open', 'https://shop.example.com/']);
-    const status = await (await app().request('/api/browser/vnc/status?profile=amc')).json();
+    const status = await (await a.request('/api/browser/vnc/status?profile=amc')).json();
     expect(status).toMatchObject({ profile: 'amc', login: true, url: 'https://shop.example.com/' });
-    const done = await app().request('/api/browser/vnc/done', {
+    const done = await a.request('/api/browser/vnc/done', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ profile: 'amc' }),
@@ -271,20 +285,32 @@ describe('noVNC sign-in routes', () => {
   });
 
   it('refuses bad profiles and URLs; proxies only the noVNC static files', async () => {
-    expect((await app().request('/api/browser/vnc?profile=..%2Fx')).status).toBe(400);
-    const bad = await app().request('/api/browser/vnc?profile=amc&url=file%3A%2F%2F%2Fetc%2Fpasswd');
-    expect(bad.status).toBe(502);
+    const a = app();
+    expect((await a.request('/api/browser/vnc?profile=..%2Fx')).status).toBe(400);
+    const bad = await a.request('/api/browser/vnc?profile=amc&url=file%3A%2F%2F%2Fetc%2Fpasswd');
+    expect(bad.status).toBe(400);
     expect(await bad.text()).toContain('only http and https');
-    const loop = await app().request('/api/browser/vnc?profile=amc&url=http%3A%2F%2Flocaltest.me%3A7306%2F');
-    expect(loop.status).toBe(502);
+    const badPost = await a.request('/api/browser/vnc/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ profile: 'amc', url: 'file:///etc/passwd' }),
+    });
+    expect(badPost.status).toBe(400);
+    const loop = await a.request('/api/browser/vnc/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ profile: 'amc', url: 'http://localtest.me:7306/' }),
+    });
+    expect(loop.status).toBe(400);
     expect(await loop.text()).toContain('points at this box');
-    const asset = await app().request('/api/browser/vnc/novnc/vnc.html');
+    const asset = await a.request('/api/browser/vnc/novnc/vnc.html');
     expect(asset.status).toBe(200);
+    expect(asset.headers.get('x-frame-options')).toBe('SAMEORIGIN');
     expect(await asset.text()).toBe('<html>noVNC</html>');
-    expect((await app().request('/api/browser/vnc/novnc/missing.js')).status).toBe(404);
-    expect((await app().request('/api/browser/vnc/novnc/..%2F..%2Fetc')).status).toBe(404);
-    expect((await app().request('/api/browser/vnc/done', { method: 'POST', body: '{}' })).status).toBe(400);
-    expect((await app().request('/api/browser/profiles')).status).toBe(200);
+    expect((await a.request('/api/browser/vnc/novnc/missing.js')).status).toBe(404);
+    expect((await a.request('/api/browser/vnc/novnc/..%2F..%2Fetc')).status).toBe(404);
+    expect((await a.request('/api/browser/vnc/done', { method: 'POST', body: '{}' })).status).toBe(400);
+    expect((await a.request('/api/browser/profiles')).status).toBe(200);
   });
 
   it('escapes the profile and site in the page', () => {

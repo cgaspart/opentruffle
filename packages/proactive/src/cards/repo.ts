@@ -1,4 +1,5 @@
 import {
+  CARD_DATA_BY_KIND,
   type Card,
   CardAction,
   CardDraft,
@@ -7,11 +8,13 @@ import {
   type CardRemoveReason,
   type CardState,
   type CardStore,
+  isSafeCardHref,
+  isSafeCardUrl,
   type Urgency,
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { insightsText, type ProactiveContext } from '../context.js';
-import { indexedTool, isReadOnlyTool } from '../tool-index.js';
+import { isAllowedReadOnlyTool } from '../tool-index.js';
 import { DAY, parseJson } from '../util.js';
 import { type EngagementStats, MAX_ACTIVE_CARDS, type ScoreBreakdown, scoreCard } from './score.js';
 
@@ -280,12 +283,21 @@ export function createCardRepo(ctx: ProactiveContext): CardRepo {
       const r = CardDraft.safeParse(input);
       if (!r.success) throw new CardValidationError(`invalid card: ${z.prettifyError(r.error)}`, r.error.issues);
       const d: CardDraftParsed = r.data;
+      // Defense-in-depth server-side URL scheme validation for actions and card data (MD-5).
+      for (const a of d.actions) {
+        if (a.type === 'navigate' && !isSafeCardHref(a.href)) {
+          throw new CardValidationError(`invalid card: unsafe action href ${a.href}`, [
+            { path: ['actions', a.id, 'href'], message: 'unsafe card href' },
+          ]);
+        }
+      }
+      validateCardDataUrls(d.data);
       if (d.live) {
-        // Background polls run unattended: only tools known to be read-only may be polled.
-        const t = indexedTool(db, d.live.tool);
-        if (t && !isReadOnlyTool(t)) {
+        // Background polls run unattended: fail closed unless the tool is a known read-only app tool
+        // or in the explicit local read-only built-in allowlist (CR-1, N-MD-12).
+        if (!isAllowedReadOnlyTool(db, d.live.tool)) {
           throw new CardValidationError(`invalid card: live.tool ${d.live.tool} is not a read-only tool`, [
-            { path: ['live', 'tool'], message: 'live cards can only poll read-only tools' },
+            { path: ['live', 'tool'], message: 'live cards can only poll known read-only tools' },
           ]);
         }
       }
@@ -451,9 +463,24 @@ export function createCardRepo(ctx: ProactiveContext): CardRepo {
     patch(id, p) {
       const c = require(id);
       const now = clock.now();
+      let nextData = c.data;
+      if (p.data) {
+        const merged = { ...c.data, ...p.data };
+        const parsed = CARD_DATA_BY_KIND[c.kind].safeParse(merged);
+        if (!parsed.success) {
+          throw new CardValidationError(`invalid card patch: ${z.prettifyError(parsed.error)}`, parsed.error.issues);
+        }
+        validateCardDataUrls(parsed.data);
+        nextData = parsed.data as Record<string, unknown>;
+      }
+      if (p.live && !isAllowedReadOnlyTool(db, p.live.tool)) {
+        throw new CardValidationError(`invalid card: live.tool ${p.live.tool} is not a read-only tool`, [
+          { path: ['live', 'tool'], message: 'live cards can only poll known read-only tools' },
+        ]);
+      }
       const next: Card = {
         ...c,
-        ...(p.data ? { data: { ...c.data, ...p.data } } : {}),
+        data: nextData,
         ...(p.title !== undefined ? { title: p.title } : {}),
         ...(p.body !== undefined ? { body: p.body } : {}),
         ...(p.live !== undefined ? { live: p.live } : {}),
@@ -516,4 +543,23 @@ export function createCardRepo(ctx: ProactiveContext): CardRepo {
     },
   };
   return api;
+}
+
+const URL_KEYS = new Set(['url', 'art_url', 'map_url', 'avatar_url', 'image_url', 'href']);
+
+/** Recursively check URL-bearing properties inside card data for safe http(s)/relative schemes. */
+function validateCardDataUrls(value: unknown, path: (string | number)[] = ['data']): void {
+  if (!value || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) validateCardDataUrls(value[i], [...path, i]);
+    return;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (URL_KEYS.has(k) && typeof v === 'string' && !isSafeCardUrl(v)) {
+      throw new CardValidationError(`invalid card: unsafe URL in ${[...path, k].join('.')}`, [
+        { path: [...path, k], message: 'unsafe card url' },
+      ]);
+    }
+    if (v && typeof v === 'object') validateCardDataUrls(v, [...path, k]);
+  }
 }

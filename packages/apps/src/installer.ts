@@ -28,6 +28,7 @@ import {
   newAppToken,
   type RunnerKind,
   type StoredSecrets,
+  withAppLock,
 } from './connections.js';
 import { reportInstallEnded, reportReconnected } from './convo.js';
 import {
@@ -473,21 +474,53 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     return join(rt.appsDir, '.checkout', randomBytes(6).toString('hex'));
   };
 
-  /** Shallow-clone `git+url#ref` into a fresh staging folder; the caller owns (and removes) it. */
+  const GIT_REF_RE = /^[A-Za-z0-9._/-]{1,256}$/;
+
+  /** Shallow-clone `git+https://...#ref` into a fresh staging folder; the caller owns (and removes) it. */
   const gitCheckout = async (source: string): Promise<string> => {
     if (rt.deps.settings.get('airgap')) {
       throw new InstallError('installing apps from git is disabled in air-gap mode', 'unavailable');
     }
-    const [url, ref] = source.replace(/^git\+/, '').split('#') as [string, string | undefined];
+    const stripped = source.replace(/^git\+/, '');
+    const parts = stripped.split('#');
+    if (parts.length > 2) {
+      throw new InstallError('git URL must contain at most one #ref fragment');
+    }
+    const [rawUrl, ref] = parts as [string, string | undefined];
+    let parsedUrl: URL;
+    try {
+      parsedUrl = validateExternalUrl(rawUrl, { dev: rt.deps.config.dev, label: 'git URL' });
+    } catch (err) {
+      throw new InstallError(err instanceof OAuthError ? err.message : `"${rawUrl}" is not a valid git URL`);
+    }
+    if (parsedUrl.protocol !== 'https:') {
+      throw new InstallError(`git URL must use https:// (got ${parsedUrl.protocol})`);
+    }
+    if (ref !== undefined) {
+      if (
+        !ref ||
+        !GIT_REF_RE.test(ref) ||
+        ref.startsWith('-') ||
+        ref.startsWith('/') ||
+        ref.endsWith('/') ||
+        ref.includes('..')
+      ) {
+        throw new InstallError(`invalid git ref "${ref}"`);
+      }
+    }
     if (!processAllowed('git') && !rt.runners.podman) {
       throw new InstallError('apps installed from git run in a container, but Podman is not available', 'unavailable');
     }
     const tmp = stagingDir();
     try {
-      const res = await rt.exec('git', ['clone', '--depth', '1', ...(ref ? ['--branch', ref] : []), '--', url, tmp], {
-        timeoutMs: 10 * 60_000,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      });
+      const res = await rt.exec(
+        'git',
+        ['clone', '--depth', '1', ...(ref ? ['--branch', ref] : []), '--', parsedUrl.href, tmp],
+        {
+          timeoutMs: 10 * 60_000,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'https' },
+        },
+      );
       if (res.code !== 0)
         throw new InstallError(`git clone failed: ${res.stderr.trim().split('\n').at(-1) ?? res.code}`, 'unavailable');
       return tmp;
@@ -744,8 +777,25 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       return;
     }
     const appId = r.app_id;
+    await withAppLock(rt, appId, async () => {
+      await finalizeLocked(id, appId, r.connection_id, st, manifest);
+    });
+  }
+
+  async function finalizeLocked(
+    id: string,
+    appId: string,
+    connectionIdParam: string | null,
+    st: SessionState,
+    manifest: AppManifestParsed,
+  ): Promise<void> {
+    const r = row(id);
+    if (!r || r.status === 'cancelled') {
+      removeStaging(st);
+      return;
+    }
     if (st.kind === 'reconnect') {
-      const conn = rt.repo.connection(r.connection_id!);
+      const conn = rt.repo.connection(connectionIdParam!);
       if (!conn) throw new InstallError('the connection was removed', 'not_found');
       const prev = await loadSecrets(rt, conn);
       const next: StoredSecrets = {
@@ -776,7 +826,7 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
 
     const createdApp = st.kind === 'install' && !rt.repo.app(appId);
     let conn: Connection | undefined;
-    const connectionId = r.connection_id!;
+    const connectionId = connectionIdParam!;
     let movedSource: string | undefined;
     try {
       if (createdApp && st.staging) {
@@ -943,8 +993,8 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     sourceRef: string;
     /** Build or pull the new version (the slow part; never runs on a dry run). */
     build(): Promise<UpdateTarget>;
-    /** Remove a staged checkout that was not moved into place. */
-    cleanup(): void;
+    /** Remove any staged checkout or temporary pulled image that was not applied. */
+    cleanup(applied?: boolean): Promise<void> | void;
   }
 
   /**
@@ -952,7 +1002,11 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
    * checked out into a staging folder first, like an install; `cleanup` removes it unless
    * applyUpdate moved it to `<apps>/<id>/src`.
    */
-  const loadUpdate = async (source: string, kind: ReturnType<typeof detect>): Promise<UpdatePlan> => {
+  const loadUpdate = async (
+    source: string,
+    kind: ReturnType<typeof detect>,
+    o: { dryRun?: boolean } = {},
+  ): Promise<UpdatePlan> => {
     const none = () => undefined;
     if (kind === 'builtin') throw new InstallError(`${source} is built in; it updates with opentruffle itself`);
     if (kind === 'remote_mcp') {
@@ -1003,8 +1057,34 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
       }
     }
     if (kind === 'oci') {
+      if (!isValidOciRef(source)) throw new InstallError(`"${source}" is not a valid OCI image reference`);
+      const podman = needPodman();
+      const local = podman.inspectImage ? await podman.inspectImage(source) : null;
+      if (o.dryRun && local) {
+        // Inspect the already-present local image without pulling on dry_run.
+        const text = await podman.readFile(source, '/opentruffle.app.yaml');
+        if (!text) throw new InstallError(`${source} has no /opentruffle.app.yaml`);
+        const loaded = parseManifest(text);
+        const base = source.split('@')[0]!;
+        const pinned = local.digest ? `${imageRepository(base)}@${local.digest}` : source;
+        loaded.manifest.image = pinned;
+        return {
+          loaded,
+          sourceRef: source,
+          build: () => fromImage(source, source, undefined, 'oci'),
+          cleanup: none,
+        };
+      }
       const pulled = await fromImage(source, source, undefined, 'oci');
-      return { loaded: pulled, sourceRef: source, build: async () => pulled, cleanup: none };
+      const removeIfUnused = async (applied?: boolean) => {
+        if (applied || local) return;
+        const refToRemove = pulled.imageRef ?? source;
+        const inUse = rt.repo.apps().some((a) => rt.repo.runtime(a.id)?.image_ref === refToRemove);
+        if (!inUse && podman.removeImage) {
+          await podman.removeImage(refToRemove).catch(() => undefined);
+        }
+      };
+      return { loaded: pulled, sourceRef: source, build: async () => pulled, cleanup: removeIfUnused };
     }
     // catalog
     if (rt.deps.settings.get('airgap')) {
@@ -1044,68 +1124,80 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
         source = d.source;
         kind = d.kind ?? undefined;
       }
-      const plan = await loadUpdate(source, kind ?? detect(source));
+      const plan = await loadUpdate(source, kind ?? detect(source), { dryRun: !!req.dry_run });
       let locked: string | null = null;
+      let applied = false;
       try {
         const next = plan.loaded.manifest;
         const appId = next.bundle_id;
         if (target && target.id !== appId) {
           throw new InstallError(`${source} is the app ${appId}, not ${target.id}`);
         }
-        const app = rt.repo.app(appId);
-        if (!app) {
+        const initialApp = rt.repo.app(appId);
+        if (!initialApp) {
           throw new InstallError(
             `${next.name} (${appId}) is not installed; deploy it without --update first`,
             'not_found',
           );
         }
-        const why = notUpdatable(app);
-        if (why) throw new InstallError(why);
-        if (updating.has(appId)) throw new InstallError(`${app.name} is already being redeployed`, 'conflict');
+        if (updating.has(appId)) throw new InstallError(`${initialApp.name} is already being redeployed`, 'conflict');
         updating.add(appId);
         locked = appId;
-        const conns = rt.repo.connections(appId);
-        const connections = conns.length;
-        const answers = conns.map((c) => rt.repo.state(c.id)?.config ?? {});
-        const blockers = updateBlockers(app.manifest, next, connections, answers);
-        const base = {
-          app_id: appId,
-          from_version: app.version,
-          source: plan.sourceRef,
-          blockers,
-          connections,
-        };
-        if (req.dry_run) {
+        return await withAppLock(rt, appId, async () => {
+          const app = rt.repo.app(appId);
+          if (!app) {
+            throw new InstallError(
+              `${next.name} (${appId}) is not installed; deploy it without --update first`,
+              'not_found',
+            );
+          }
+          const why = notUpdatable(app);
+          if (why) throw new InstallError(why);
+          const conns = rt.repo.connections(appId);
+          const connections = conns.length;
+          const answers = conns.map((c) => rt.repo.state(c.id)?.config ?? {});
+          const blockers = updateBlockers(app.manifest, next, connections, answers);
+          const base = {
+            app_id: appId,
+            from_version: app.version,
+            source: plan.sourceRef,
+            blockers,
+            connections,
+          };
+          if (req.dry_run) {
+            return {
+              ...base,
+              to_version: next.version,
+              changes: manifestChanges(app.manifest, next),
+              dry_run: true,
+              applied: false,
+            };
+          }
+          if (blockers.length) {
+            throw new InstallError(
+              `${app.name} cannot be updated in place: ${blockers.join('; ')}. Uninstall it and install the new version instead (ot apps deploy --replace).`,
+              'conflict',
+              { blockers, changes: manifestChanges(app.manifest, next) },
+            );
+          }
+          const built = await plan.build();
+          const changes = manifestChanges(app.manifest, built.manifest);
+          const res = await applyUpdate(rt, appId, built);
+          applied = true;
           return {
             ...base,
-            to_version: next.version,
-            changes: manifestChanges(app.manifest, next),
-            dry_run: true,
-            applied: false,
+            connections: res.connections,
+            to_version: built.manifest.version,
+            changes,
+            dry_run: false,
+            applied: true,
+            tools: res.tools,
+            app: res.app,
           };
-        }
-        if (blockers.length) {
-          throw new InstallError(
-            `${app.name} cannot be updated in place: ${blockers.join('; ')}. Uninstall it and install the new version instead (ot apps deploy --replace).`,
-            'conflict',
-            { blockers, changes: manifestChanges(app.manifest, next) },
-          );
-        }
-        const built = await plan.build();
-        const changes = manifestChanges(app.manifest, built.manifest);
-        const res = await applyUpdate(rt, appId, built);
-        return {
-          ...base,
-          to_version: built.manifest.version,
-          changes,
-          dry_run: false,
-          applied: true,
-          tools: res.tools,
-          app: res.app,
-        };
+        });
       } finally {
         if (locked) updating.delete(locked);
-        plan.cleanup();
+        await plan.cleanup(applied);
       }
     },
 

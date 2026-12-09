@@ -192,6 +192,28 @@ export function isWriteCall(call: ResolvedToolCall): boolean {
   );
 }
 
+/** Built-in tools allowed to write without approval in background Bulletin/proactive runs (cards & notifications). */
+const PROACTIVE_ALLOWED_BUILTIN_WRITES = new Set(['home_card_upsert', 'home_card_remove', 'notify_user']);
+
+/** Built-in tools that are always gated under unattended background triggers (CR-2, N-HI-14). */
+const PROACTIVE_GATED_BUILTINS = new Set([
+  'schedule_create',
+  'schedule_update',
+  'schedule_delete',
+  'reminder_create',
+  'memory_write',
+  'memory_update',
+  'memory_retire',
+  'profile_set',
+  'insight_write',
+  'insight_revise',
+  'long_context_job',
+  'tool_run',
+  'tool_create',
+  'app_install',
+  'app_uninstall',
+]);
+
 /**
  * The §4.3 decision table:
  * ```
@@ -203,8 +225,11 @@ export function isWriteCall(call: ResolvedToolCall): boolean {
  * effective == read_write                              → allow (payment → approve unless under auto-pay)
  * effective == auto_review                             → reviewer (allow | escalate → approve)
  * ```
- * Plus: `app_install`, `app_uninstall`, `tool_create` always need approval, and `ask_frontier`
- * does when the frontier policy is per-use. Annotations are the call's own when the tool
+ * Plus: `app_install`, `app_uninstall`, `tool_create` always need approval, `ask_frontier`
+ * does when the frontier policy is per-use, `long_context_job` requires approval outside direct
+ * user turns, and unattended background triggers (`proactive`, `schedule`) gate built-in write
+ * tools (anything with `readOnlyHint === false` or in `PROACTIVE_GATED_BUILTINS`, except the
+ * explicit Bulletin card/notification tools). Annotations are the call's own when the tool
  * classifies calls (`Tool.classify`), else the tool's static ones.
  */
 export function evaluateGate(resolved: ResolvedToolCall, trigger: ToolCtx['trigger'], s: GateInputs): GateRule {
@@ -217,11 +242,20 @@ export function evaluateGate(resolved: ResolvedToolCall, trigger: ToolCtx['trigg
   if (!call.appId && name === 'ask_frontier' && s.frontierApproval === 'per_use') {
     return { kind: 'approve', reason: 'frontier handoff requires approval for each use' };
   }
-  if (!isWriteCall(call)) return { kind: 'allow', reason: 'read-only tool' };
+  if (!call.appId && name === 'long_context_job' && trigger === 'card') {
+    return { kind: 'approve', reason: 'long_context_job requires approval outside a direct user turn' };
+  }
+  const isBackgroundTrigger = trigger === 'proactive' || trigger === 'schedule';
+  const isBackgroundBuiltinWrite =
+    !call.appId &&
+    isBackgroundTrigger &&
+    !PROACTIVE_ALLOWED_BUILTIN_WRITES.has(name) &&
+    (PROACTIVE_GATED_BUILTINS.has(name) || call.annotations?.readOnlyHint === false);
+  if (!isWriteCall(call) && !isBackgroundBuiltinWrite) return { kind: 'allow', reason: 'read-only tool' };
   const level: PermissionLevel = call.connection?.permission ?? 'default';
   const effective: GlobalPermission = level === 'default' ? s.globalPermission : level;
   if (effective === 'read_only') return { kind: 'deny', reason: 'blocked by permission (read_only)' };
-  if ((trigger === 'proactive' || trigger === 'schedule') && !call.connection?.allow_proactive_writes) {
+  if (isBackgroundTrigger && !call.connection?.allow_proactive_writes) {
     return { kind: 'approve', reason: 'proactive writes need approval' };
   }
   if (call.annotations?.payment) {

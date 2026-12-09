@@ -40,6 +40,30 @@ const CardActionBase = {
  *   `/settings/system#updates` (O6 "Update ready"), `/?meeting=start&…` (meeting prep "Join to
  *   take notes", built with `meetingStartHref` in system.ts), or an absolute https URL.
  */
+/** Safe card href: app-relative path (`/...`, never `//` or `/\`) or `http(s)://` URL without control chars. */
+export function isSafeCardHref(s: string): boolean {
+  if (!s) return false;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  if (s.startsWith('/')) return !s.startsWith('//') && !s.startsWith('/\\');
+  try {
+    const u = new URL(s);
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+/** Safe external or same-origin URL for card media/links (`http(s)://` or relative `/api/...`, never `javascript:`/`data:`). */
+export function isSafeCardUrl(s: string): boolean {
+  return isSafeCardHref(s);
+}
+
+const SafeCardHref = z.string().min(1).max(4096).refine(isSafeCardHref, { message: 'unsafe card href' });
+const SafeCardUrl = z.string().min(1).max(4096).refine(isSafeCardUrl, { message: 'unsafe card url' });
+
 export const CardAction = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('tool'),
@@ -52,7 +76,7 @@ export const CardAction = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('navigate'),
     ...CardActionBase,
-    href: z.string().min(1),
+    href: SafeCardHref,
   }),
 ]);
 export type CardAction = z.infer<typeof CardAction>;
@@ -73,7 +97,7 @@ export const MediaCardData = z.object({
   items: z.array(
     z.object({
       attachment_id: Sha256.optional(),
-      url: z.string().optional(),
+      url: SafeCardUrl.optional(),
       mime: z.string().optional(),
       alt: z.string().optional(),
       caption: z.string().optional(),
@@ -85,7 +109,7 @@ export const PlayerCardData = z.object({
   track: z.string(),
   artist: z.string().optional(),
   album: z.string().optional(),
-  art_url: z.string().optional(),
+  art_url: SafeCardUrl.optional(),
   is_playing: z.boolean(),
   progress_ms: z.number().int().optional(),
   duration_ms: z.number().int().optional(),
@@ -99,7 +123,7 @@ export const TrackerCardData = z.object({
   /** 0..1 */
   progress: z.number().min(0).max(1).optional(),
   steps: z.array(z.object({ label: z.string(), done: z.boolean(), at: Timestamp.optional() })).optional(),
-  map_url: z.string().optional(),
+  map_url: SafeCardUrl.optional(),
 });
 export const TableCardData = z.object({
   columns: z.array(
@@ -128,7 +152,7 @@ export const EventCardData = z.object({
   starts_at: Timestamp,
   ends_at: Timestamp.optional(),
   location: z.string().optional(),
-  url: z.string().optional(),
+  url: SafeCardUrl.optional(),
   change: z.string().optional(),
   attendees: z
     .array(
@@ -137,7 +161,7 @@ export const EventCardData = z.object({
         email: z.string().optional(),
         entity_id: Id.optional(),
         status: z.enum(['accepted', 'declined', 'tentative', 'needs_action']).optional(),
-        avatar_url: z.string().optional(),
+        avatar_url: SafeCardUrl.optional(),
       }),
     )
     .optional(),
@@ -155,18 +179,18 @@ export const TilesCardData = z.object({
 });
 export const ActionCardData = z.object({
   prompt: z.string().optional(),
-  image_url: z.string().optional(),
+  image_url: SafeCardUrl.optional(),
   price: z.string().optional(),
 });
 export const ApprovalCardData = z.object({ approval_id: Id });
 export const LinkCardData = z.object({
-  url: z.string(),
+  url: SafeCardUrl,
   title: z.string().optional(),
   description: z.string().optional(),
-  image_url: z.string().optional(),
+  image_url: SafeCardUrl.optional(),
   site_name: z.string().optional(),
   attachments: z
-    .array(z.object({ name: z.string(), url: z.string().optional(), attachment_id: Sha256.optional() }))
+    .array(z.object({ name: z.string(), url: SafeCardUrl.optional(), attachment_id: Sha256.optional() }))
     .optional(),
 });
 export const MoodboardCardData = z.object({

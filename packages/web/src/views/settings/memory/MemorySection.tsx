@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useEvent } from '../../../lib/events';
+import { sk } from '../data';
 import { SectionHeader, Segmented } from '../ui';
 import { EntitiesTab } from './EntitiesTab';
 import { InsightsTab } from './InsightsTab';
@@ -25,11 +26,15 @@ export function MemorySection() {
   // The reflector, sweeper and weekly review change memory in the background.
   useEvent('memory.changed', (e) => {
     const entity = e.payload.entity;
-    if (entity === 'memory') void qc.invalidateQueries({ queryKey: ['memory', 'items'] });
-    else if (entity === 'profile') void qc.invalidateQueries({ queryKey: ['memory', 'profile'] });
-    else if (entity === 'insight') void qc.invalidateQueries({ queryKey: ['memory', 'insights'] });
-    else if (entity === 'entity') void qc.invalidateQueries({ queryKey: ['memory', 'entities'] });
-    else void qc.invalidateQueries({ queryKey: ['memory', 'custom-instructions'] });
+    if (entity === 'memory') {
+      void qc.invalidateQueries({ queryKey: sk.memoryItemsAll });
+      void qc.invalidateQueries({ queryKey: sk.memoryTags });
+    } else if (entity === 'profile') void qc.invalidateQueries({ queryKey: sk.profile });
+    else if (entity === 'insight') void qc.invalidateQueries({ queryKey: sk.insightsAll });
+    else if (entity === 'entity') {
+      void qc.invalidateQueries({ queryKey: ['memory', 'entities'] });
+      void qc.invalidateQueries({ queryKey: ['memory', 'entity'] });
+    } else void qc.invalidateQueries({ queryKey: sk.customInstructions });
   });
 
   return (

@@ -11,6 +11,12 @@ export const qk = {
   approval: (id: string) => ['approval', id] as const,
   search: (q: string, thread: number | null) => ['search', q, thread] as const,
   remote: ['system', 'remote'] as const,
+  toolIcons: ['tools', 'icons'] as const,
+  dreamAll: ['dream'] as const,
+  dreamOverview: ['dream', 'overview'] as const,
+  dreamDetail: (id: string) => ['dream', 'detail', id] as const,
+  dreamPending: ['dream', 'pending'] as const,
+  dreamSettings: ['dream', 'settings'] as const,
 };
 
 export function createQueryClient(): QueryClient {

@@ -94,6 +94,27 @@ export function airgapSourceVerdict(kind: SourceKind): 'ok' | 'cached_only' | 'b
   return 'blocked';
 }
 
+/**
+ * Verify that a `browser_login` VNC link points strictly to same-origin `/api/browser/vnc`
+ * (relative path, or absolute URL matching `origin`). Returns a same-origin path or null.
+ */
+export function safeVncUrl(
+  raw: string | null | undefined,
+  origin: string | undefined = typeof window !== 'undefined' ? window.location.origin : undefined,
+): string | null {
+  const s = raw?.trim();
+  if (!s || /[\s"'<>\\]/.test(s)) return null;
+  if (/^\/api\/browser\/vnc(?:\?[^\s"'<>\\]*)?$/.test(s)) return s;
+  if (!origin) return null;
+  try {
+    const u = new URL(s);
+    if (u.origin === new URL(origin).origin && u.pathname === '/api/browser/vnc') return `${u.pathname}${u.search}`;
+  } catch {
+    // not a valid URL
+  }
+  return null;
+}
+
 /** A browser File → the `{name, data}` (base64) shape the files step accepts. */
 export async function fileToAnswer(f: File): Promise<{ name: string; data: string }> {
   const buf = new Uint8Array(await f.arrayBuffer());

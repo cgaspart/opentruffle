@@ -33,20 +33,31 @@ function sandboxProvider(runs: { args: unknown; ctx: ToolCtx }[]) {
   ]);
 }
 
-const ctx = { runId: 'schedule:s1:r1:gate', threadId: THREAD_IDS.system, trigger: 'schedule' as const };
+const userCtx = { runId: 'r1', threadId: THREAD_IDS.main, trigger: 'user' as const };
+const scheduleCtx = { runId: 'schedule:s1:r1:gate', threadId: THREAD_IDS.system, trigger: 'schedule' as const };
 
 describe('self-authored tools by name', () => {
-  it('a gate call with empty args runs the tool through tool_run (allowed under read_only)', async () => {
+  it('runs a user tool through tool_run on direct user turns, and gates unattended schedule/proactive triggers (CR-2, N-MD-12)', async () => {
     h = await harness();
     const runs: { args: unknown; ctx: ToolCtx }[] = [];
     h.agent.registerProvider(sandboxProvider(runs));
     seedUserTool(h.db, 'prs_waiting');
-    const res = await h.agent.callTool('prs_waiting', {}, ctx);
+    // Unattended schedule/proactive triggers cannot silently run self-authored Python tools.
+    expect(await h.agent.callTool('prs_waiting', {}, scheduleCtx)).toMatchObject({
+      isError: true,
+      content: 'blocked by permission (read_only)',
+    });
+    expect(runs).toHaveLength(0);
+    h.settings.set('global_permission', 'read_write');
+    expect('approval' in (await h.agent.callTool('prs_waiting', {}, scheduleCtx))).toBe(true);
+    expect(runs).toHaveLength(0);
+    // Direct user turns execute through tool_run and are audited as tool_run.
+    h.settings.set('global_permission', 'read_only');
+    const res = await h.agent.callTool('prs_waiting', {}, userCtx);
     expect(res).toMatchObject({ data: { wake: true } });
     expect(runs).toHaveLength(1);
     expect(runs[0]!.args).toEqual({ name: 'prs_waiting', args: {} });
-    expect(runs[0]!.ctx).toMatchObject({ trigger: 'schedule', runId: ctx.runId });
-    // The call is audited as tool_run (the gate decision for the wrapper).
+    expect(runs[0]!.ctx).toMatchObject({ trigger: 'user', runId: userCtx.runId });
     const audited = h.db.prepare<{ target: string }>("SELECT target FROM audit_log WHERE action LIKE 'tool%'").all();
     expect(audited.map((r) => r.target)).toContain('tool_run');
   });
@@ -56,10 +67,10 @@ describe('self-authored tools by name', () => {
     const runs: { args: unknown; ctx: ToolCtx }[] = [];
     h.agent.registerProvider(sandboxProvider(runs));
     seedUserTool(h.db, 'digest');
-    await h.agent.callTool('digest', { since: '1d' }, ctx);
+    await h.agent.callTool('digest', { since: '1d' }, userCtx);
     expect(runs.at(-1)!.args).toEqual({ name: 'digest', args: { since: '1d' } });
     seedUserTool(h.db, 'threads_list');
-    const list = await h.agent.callTool('threads_list', {}, ctx);
+    const list = await h.agent.callTool('threads_list', {}, scheduleCtx);
     expect('content' in list && list.content).toMatch(/thread/);
     expect(runs).toHaveLength(1);
   });
@@ -68,18 +79,21 @@ describe('self-authored tools by name', () => {
     h = await harness();
     seedUserTool(h.db, 'prs_waiting');
     // Without the sandbox provider there is no tool_run to run it.
-    expect(await h.agent.callTool('prs_waiting', {}, ctx)).toMatchObject({
+    expect(await h.agent.callTool('prs_waiting', {}, userCtx)).toMatchObject({
       isError: true,
       content: 'Unknown tool "prs_waiting".',
     });
     const runs: { args: unknown; ctx: ToolCtx }[] = [];
     h.agent.registerProvider(sandboxProvider(runs));
     seedUserTool(h.db, 'paused', false);
-    expect(await h.agent.callTool('paused', {}, ctx)).toMatchObject({
+    expect(await h.agent.callTool('paused', {}, userCtx)).toMatchObject({
       isError: true,
       content: expect.stringContaining('disabled'),
     });
-    expect(await h.agent.callTool('nope', {}, ctx)).toMatchObject({ isError: true, content: 'Unknown tool "nope".' });
+    expect(await h.agent.callTool('nope', {}, userCtx)).toMatchObject({
+      isError: true,
+      content: 'Unknown tool "nope".',
+    });
     expect(runs).toHaveLength(0);
   });
 });

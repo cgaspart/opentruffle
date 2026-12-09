@@ -51,7 +51,8 @@ describe('videos', () => {
 
   it('still analyses videos stored with a caption of their own (apps, mail)', async () => {
     const h = await setup();
-    const mailed = await h.agent.attachments.put(new Uint8Array([1, 2, 3]), {
+    const mp4 = new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    const mailed = await h.agent.attachments.put(mp4, {
       mime: 'video/mp4',
       filename: 'packaging.mp4',
       caption: 'Email attachment from Evino: new packaging',
@@ -60,14 +61,36 @@ describe('videos', () => {
     expect(h.jobs.list({ type: JOB_TYPES.captionImage }).map((j) => j.payload)).toEqual([{ attachment_id: mailed.id }]);
   });
 
+  it('rejects video files without valid MP4/MOV or WebM/MKV magic bytes before queueing ffmpeg captioning (N-CR-2)', async () => {
+    const h = await setup();
+    const hls = new TextEncoder().encode('#EXTM3U\n#EXT-X-VERSION:3\nhttp://127.0.0.1:7300/secret\n');
+    await h.agent.attachments.put(hls, { mime: 'video/mp4', filename: 'evil.mp4' });
+    await h.agent.attachments.put(new TextEncoder().encode('ffconcat version 1.0\nfile /etc/passwd\n'), {
+      mime: 'video/webm',
+      filename: 'evil.webm',
+    });
+    // Cross-container mismatch: EBML header claiming video/mp4 is also rejected.
+    await h.agent.attachments.put(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02, 0x03, 0x04]), {
+      mime: 'video/mp4',
+      filename: 'mismatch.mp4',
+    });
+    expect(h.jobs.list({ type: JOB_TYPES.captionImage })).toEqual([]);
+  });
+
   it('queues long videos stored from disk without reading them into memory', async () => {
     const h = await setup();
     const dir = mkdtempSync(join(tmpdir(), 'ot-video-'));
     try {
       const src = join(dir, 'talk.webm');
-      writeFileSync(src, Buffer.from('webm video bytes'));
+      writeFileSync(src, Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]));
       const meta = await h.agent.attachments.putFile(src, { mime: 'video/webm' });
       expect(h.jobs.list({ type: JOB_TYPES.captionImage }).map((j) => j.payload)).toEqual([{ attachment_id: meta.id }]);
+
+      // Disguised non-EBML file via putFile does not queue captioning.
+      const fake = join(dir, 'fake.webm');
+      writeFileSync(fake, Buffer.from('#EXTM3U\nhttp://127.0.0.1:7300/\n'));
+      await h.agent.attachments.putFile(fake, { mime: 'video/webm' });
+      expect(h.jobs.list({ type: JOB_TYPES.captionImage })).toHaveLength(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -93,6 +116,7 @@ describe('videos', () => {
     const bad = await app.request(`/attachments/${meta.id}`, { headers: { range: 'bytes=20-30' } });
     expect(bad.status).toBe(416);
     expect(bad.headers.get('content-range')).toBe('bytes */10');
+    expect(bad.headers.get('cache-control')).toBe('no-store');
     const multi = await app.request(`/attachments/${meta.id}`, { headers: { range: 'bytes=0-1,4-5' } });
     expect(multi.status).toBe(200);
   });

@@ -105,34 +105,54 @@ export function removeSkills(rt: Pick<AppsRuntime, 'db' | 'deps'>, appId: string
   rt.db.prepare('DELETE FROM skills WHERE app_id = ?').run(appId);
 }
 
+export interface PreparedSkills {
+  folders: readonly { name: string; description: string; rel: string; scratchFrom?: string }[];
+  hasSource: boolean;
+  cleanup(): void;
+}
+
 /**
- * Install the manifest's skills for an app, replacing the ones it had. Folders come from the app's
- * source directory or, for image-only apps, are copied out of the image.
+ * Validate every skill listed in `manifest.skills` (reading from `src.dir` or copying out of
+ * `src.image` into a temporary scratch dir) without modifying installed skills or the DB.
+ * Callers must always invoke `cleanup()` in a `finally` block.
  */
-export async function installSkills(
+export async function prepareSkills(
   rt: AppsRuntime,
   appId: string,
   manifest: AppManifestParsed,
   src: { dir?: string; image?: string },
-): Promise<Skill[]> {
+): Promise<PreparedSkills> {
   const folders = manifest.skills ?? [];
-  if (!folders.length) {
-    removeSkills(rt, appId);
-    return [];
-  }
+  if (!folders.length) return { folders: [], hasSource: true, cleanup: () => undefined };
   const log = rt.deps.log.child({ pkg: 'apps', part: 'skills', app: appId });
   if (!src.dir && !(src.image && rt.runners.podman)) {
     log.warn('the app lists skills but has no source to read them from');
-    return [];
+    return { folders: [], hasSource: false, cleanup: () => undefined };
   }
   const root = skillsRoot(rt);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const scratch = join(rt.appsDir, '.skills', randomBytes(6).toString('hex'));
-  const prepared: { name: string; description: string; from: string }[] = [];
-  let replaced = false;
+  const cleanup = () => rmSync(scratch, { recursive: true, force: true });
+  const prepared: { name: string; description: string; rel: string; scratchFrom?: string }[] = [];
+  const plannedNames = new Set<string>();
+  const otherTaken = rt.db.prepare<{ app_id: string | null }>('SELECT app_id FROM skills WHERE name = ?');
+  const existingOwned = new Set(
+    rt.db
+      .prepare<{ name: string }>('SELECT name FROM skills WHERE app_id = ?')
+      .all(appId)
+      .map((r) => r.name),
+  );
+  const takenByOther = (name: string): boolean => {
+    if (plannedNames.has(name)) return true;
+    const row = otherTaken.get(name);
+    if (row && row.app_id !== appId) return true;
+    if (!existingOwned.has(name) && existsSync(join(root, name))) return true;
+    return false;
+  };
   try {
     for (const [i, rel] of folders.entries()) {
       let from: string;
+      let scratchFrom: string | undefined;
       if (src.dir) {
         const real = resolveInside(src.dir, rel);
         if (!real || lstatSync(real).isSymbolicLink() || !lstatSync(real).isDirectory()) {
@@ -141,6 +161,7 @@ export async function installSkills(
         from = real;
       } else {
         from = join(scratch, String(i));
+        scratchFrom = from;
         await rt.runners.podman!.copyOut(src.image!, rel, from);
         if (!existsSync(from)) {
           throw new ManifestError(`skills[${i}]: ${rel} not found in image`);
@@ -159,15 +180,50 @@ export async function installSkills(
       const meta = parseSkillMd(readFileSync(md, 'utf8'));
       const base = slugify(meta.name ?? rel.split(/[\\/]/).filter(Boolean).at(-1) ?? '', '');
       if (!base) throw new ManifestError(`skills[${i}]: the skill needs a name`);
-      prepared.push({ name: base, description: meta.description || base, from });
+      let finalName = base;
+      if (takenByOther(finalName)) finalName = `${appSlug(appId)}-${base}`;
+      if (takenByOther(finalName)) throw new ManifestError(`a skill called ${base} already exists`);
+      plannedNames.add(finalName);
+      prepared.push({
+        name: base,
+        description: meta.description || base,
+        rel,
+        ...(scratchFrom ? { scratchFrom } : {}),
+      });
     }
+    return { folders: prepared, hasSource: true, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
 
-    // Everything checked out: replace the app's previous skills.
+/** Commit skills prepared by `prepareSkills`, replacing the app's previous skills. */
+export function commitPreparedSkills(
+  rt: AppsRuntime,
+  appId: string,
+  prepared: PreparedSkills,
+  srcDir?: string,
+): Skill[] {
+  if (!prepared.hasSource) return [];
+  if (!prepared.folders.length) {
+    removeSkills(rt, appId);
+    return [];
+  }
+  const log = rt.deps.log.child({ pkg: 'apps', part: 'skills', app: appId });
+  const root = skillsRoot(rt);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  let replaced = false;
+  try {
     removeSkills(rt, appId);
     replaced = true;
     const out: Skill[] = [];
     const taken = rt.db.prepare<{ app_id: string | null }>('SELECT app_id FROM skills WHERE name = ?');
-    for (const p of prepared) {
+    for (const [i, p] of prepared.folders.entries()) {
+      const from = p.scratchFrom ?? (srcDir ? resolveInside(srcDir, p.rel) : null);
+      if (!from || lstatSync(from).isSymbolicLink() || !lstatSync(from).isDirectory()) {
+        throw new ManifestError(`skills[${i}]: ${p.rel} is not a folder inside the app`);
+      }
       // Another app's (or the user's) skill keeps its name; this one gets the app's prefix.
       let name = p.name;
       if (taken.get(name) || existsSync(join(root, name))) name = `${appSlug(appId)}-${p.name}`;
@@ -175,7 +231,7 @@ export async function installSkills(
         throw new ManifestError(`a skill called ${p.name} already exists`);
       }
       const dest = join(root, name);
-      copySkillFolder(p.from, dest);
+      copySkillFolder(from, dest);
       const skill: Skill = {
         id: newId(),
         name,
@@ -194,7 +250,23 @@ export async function installSkills(
     // Half-copied skills are removed; a source that failed validation leaves the old ones alone.
     if (replaced) removeSkills(rt, appId);
     throw err;
+  }
+}
+
+/**
+ * Install the manifest's skills for an app, replacing the ones it had. Folders come from the app's
+ * source directory or, for image-only apps, are copied out of the image.
+ */
+export async function installSkills(
+  rt: AppsRuntime,
+  appId: string,
+  manifest: AppManifestParsed,
+  src: { dir?: string; image?: string },
+): Promise<Skill[]> {
+  const prepared = await prepareSkills(rt, appId, manifest, src);
+  try {
+    return commitPreparedSkills(rt, appId, prepared, src.dir);
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    prepared.cleanup();
   }
 }

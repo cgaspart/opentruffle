@@ -51,7 +51,9 @@ export function createMemoryWrites(ctx: MemoryContext, writer: Writer, entities:
         },
         { cause: o.cause ?? 'user_edit' },
       );
-      if (!r.memory) throw new MemoryWriteError('not_saved', r.reason ?? 'memory not saved');
+      if (!r.memory) {
+        throw new MemoryWriteError(r.op === 'blocked' ? 'trust_blocked' : 'not_saved', r.reason ?? 'memory not saved');
+      }
       return r.memory;
     },
 

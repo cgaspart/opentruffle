@@ -377,12 +377,13 @@ export class ContextAssembler {
       }
       const ex = this.d.attachments.extractedText(a.id);
       const head = `<attachment${attrs({ id: a.id, name: a.filename, type: a.mime, bytes: a.bytes, pages: ex?.pages })}>`;
+      const escClose = (s: string) => s.replace(/<\/attachment\s*>/gi, '&lt;/attachment&gt;');
       if (ex?.text) {
         text.push(
-          `${head}\n${truncate(ex.text, 8000)}${ex.truncated || ex.text.length > 8000 ? '\n(Use doc_extract to read the rest.)' : ''}\n</attachment>`,
+          `${head}\n${escClose(truncate(ex.text, 8000))}${ex.truncated || ex.text.length > 8000 ? '\n(Use doc_extract to read the rest.)' : ''}\n</attachment>`,
         );
       } else {
-        text.push(`${head}${a.caption ? `\n${a.caption}` : ''}\n</attachment>`);
+        text.push(`${head}${a.caption ? `\n${escClose(a.caption)}` : ''}\n</attachment>`);
       }
     }
     if (images.length === 0 && attached.length === 0) return text.join('\n\n');

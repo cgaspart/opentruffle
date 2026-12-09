@@ -19,7 +19,10 @@ export function renderDiscordText(
     .replace(/<#(\d+)>/g, (_w, id: string) => `#${channelName(id) ?? id}`)
     .replace(/<@&(\d+)>/g, '@role')
     .replace(/<a?:(\w+):\d+>/g, ':$1:')
-    .replace(/<t:(\d+)(?::[tTdDfFR])?>/g, (_w, s: string) => new Date(Number(s) * 1000).toISOString());
+    .replace(/<t:(\d+)(?::[tTdDfFR])?>/g, (whole, s: string) => {
+      const d = new Date(Number(s) * 1000);
+      return Number.isNaN(d.getTime()) ? whole : d.toISOString();
+    });
 }
 
 /** Body plus attachments, embeds and stickers. */

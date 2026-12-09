@@ -181,7 +181,13 @@ export function layout(input: LayoutInput): Float64Array {
   const X: number[][] = new Array(m);
   for (let s = 0; s < m; s++) {
     const r = sample[s]!;
-    X[s] = Array.from(data.subarray(r * dim, r * dim + dim));
+    const slice = data.subarray(r * dim, r * dim + dim);
+    const rowArr = new Array<number>(dim);
+    for (let d = 0; d < dim; d++) {
+      const v = slice[d]!;
+      rowArr[d] = Number.isFinite(v) ? v : 0;
+    }
+    X[s] = rowArr;
   }
 
   // 2. Warm start when most of the sample has previous coordinates.
@@ -251,15 +257,22 @@ export function layout(input: LayoutInput): Float64Array {
 function recenter(coords: Float64Array, rows: Int32Array): void {
   let sx = 0;
   let sy = 0;
+  let count = 0;
   for (const r of rows) {
-    sx += coords[2 * r]!;
-    sy += coords[2 * r + 1]!;
+    const x = coords[2 * r]!;
+    const y = coords[2 * r + 1]!;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    sx += x;
+    sy += y;
+    count++;
   }
-  const cx = sx / rows.length;
-  const cy = sy / rows.length;
+  const cx = count > 0 ? sx / count : 0;
+  const cy = count > 0 ? sy / count : 0;
   for (const r of rows) {
-    coords[2 * r] = coords[2 * r]! - cx;
-    coords[2 * r + 1] = coords[2 * r + 1]! - cy;
+    const x = coords[2 * r]!;
+    const y = coords[2 * r + 1]!;
+    coords[2 * r] = Number.isFinite(x) ? x - cx : 0;
+    coords[2 * r + 1] = Number.isFinite(y) ? y - cy : 0;
   }
 }
 
@@ -334,15 +347,23 @@ export type ProjectionWorker = Pick<Worker, 'on' | 'once' | 'off' | 'postMessage
  * warm). Aborting terminates the worker. Typed arrays are transferred, not copied. The worker
  * posts `{ready}` once its module has loaded; a failure before that is a `ProjectionStartError`.
  */
+/** Default projection worker caps: bounded V8 heap and wall-clock timeout (MD-21). */
+export const DEFAULT_WORKER_LIMITS = { maxOldGenerationSizeMb: 2048 } as const;
+export const DEFAULT_WORKER_TIMEOUT_MS = 10 * 60_000;
+
 export function workerRunner(
   o: {
     resourceLimits?: { maxOldGenerationSizeMb?: number };
+    /** Wall-clock timeout in ms before terminating a hung projection worker (default 10 min). */
+    timeoutMs?: number;
     /** Worker entry (defaults to `WORKER_URL`). */
     url?: URL;
     /** Starts the worker (defaults to `new Worker(url, options)`); for tests. */
     spawn?: (url: URL, options: WorkerOptions) => ProjectionWorker;
   } = {},
 ): ProjectionRunner {
+  const limits = o.resourceLimits ?? DEFAULT_WORKER_LIMITS;
+  const timeoutMs = o.timeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
   return {
     run(input, signal) {
       return new Promise<ComputeOutput>((resolve, reject) => {
@@ -351,7 +372,7 @@ export function workerRunner(
         try {
           worker = (o.spawn ?? ((url, options) => new Worker(url, options)))(o.url ?? WORKER_URL, {
             workerData: { marker: WORKER_MARKER },
-            ...(o.resourceLimits ? { resourceLimits: o.resourceLimits } : {}),
+            resourceLimits: limits,
           });
         } catch (err) {
           return reject(
@@ -360,9 +381,17 @@ export function workerRunner(
         }
         let ready = false;
         let settled = false;
+        const timer =
+          timeoutMs > 0
+            ? setTimeout(() => {
+                finish(() => reject(new Error(`map projection worker timed out after ${timeoutMs} ms`)));
+              }, timeoutMs)
+            : undefined;
+        timer?.unref?.();
         const finish = (fn: () => void) => {
           if (settled) return;
           settled = true;
+          if (timer) clearTimeout(timer);
           signal?.removeEventListener('abort', onAbort);
           worker.off('message', onMessage);
           fn();

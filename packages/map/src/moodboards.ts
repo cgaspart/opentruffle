@@ -20,8 +20,10 @@ import type { CardStore, MapItem, SqlDb } from '@opentruffle/shared';
 import { errorMessage, type MapContext, type MapTuning, truncate } from './context.js';
 import { isMoodboardItemId, moodboardItemId } from './items.js';
 import { enqueueRebuild } from './job.js';
+import { queryTerms } from './query.js';
 import { attachmentRefs, isSha256 } from './refs.js';
 import type { Repo } from './repo.js';
+import { MAP_DIM, normalizeQueryVec } from './vec.js';
 
 /** Images a board keeps at most. */
 export const MOODBOARD_MAX_IMAGES = 48;
@@ -196,6 +198,7 @@ export function createMoodboards(ctx: MapContext, repo: Repo, tuning: MapTuning)
       .prepare<{ id: string }>(
         `SELECT a.id FROM entity_links l JOIN attachments a ON a.id = l.target_id
          WHERE l.entity_id = ? AND l.rel = 'project_item' AND l.valid_to IS NULL AND a.mime LIKE 'image/%'
+           AND NOT EXISTS (SELECT 1 FROM attachments o WHERE o.thumb_id = a.id AND o.id <> a.id)
          GROUP BY a.id ORDER BY MIN(l.valid_from), a.id`,
       )
       .all(entityId)
@@ -232,14 +235,15 @@ export function createMoodboards(ctx: MapContext, repo: Repo, tuning: MapTuning)
   const isImageItem = (i: MapItem) => i.item_type === 'image' && isSha256(i.item_id);
 
   async function gather(query: string): Promise<string[]> {
-    let v: Float32Array | undefined;
+    let v: Float32Array | null = null;
     try {
-      [v] = await ctx.embed.embed([query], 'query');
+      const [raw] = await ctx.embed.embed([query], 'query');
+      v = normalizeQueryVec(raw, MAP_DIM);
     } catch (err) {
       ctx.log.warn('map: mood board query embedding failed', { err: errorMessage(err) });
     }
     let ranked: { item: MapItem; sim: number }[];
-    if (v && v.length > 0) {
+    if (v) {
       const rows = repo.nearest(v, 'all', 400);
       const byId = new Map(
         repo
@@ -254,7 +258,7 @@ export function createMoodboards(ctx: MapContext, repo: Repo, tuning: MapTuning)
         return item ? [{ item, sim: r.sim }] : [];
       });
     } else {
-      const ids = repo.lexical(query.split(/\s+/), 'all', 200);
+      const ids = repo.lexical(queryTerms(query), 'all', 200);
       const byId = new Map(repo.items(ids, 'all').map((i) => [i.id, i]));
       ranked = ids.flatMap((id, k) => {
         const item = byId.get(id);
@@ -322,20 +326,34 @@ export function createMoodboards(ctx: MapContext, repo: Repo, tuning: MapTuning)
 
     save(s) {
       const ids = storedImages(s.attachment_ids).slice(0, MOODBOARD_MAX_IMAGES);
+      if (ids.length < MOODBOARD_MIN_IMAGES) {
+        throw new Error(`a mood board needs at least ${MOODBOARD_MIN_IMAGES} saved images`);
+      }
       const projectId = s.project_entity_id ?? null;
       const key = projectId ? `project:${projectId}` : `title:${normalizeAlias(s.title) || s.title}`;
       const now = ctx.clock.now();
-      const prev = db.prepare<BoardRow>('SELECT * FROM map_moodboards WHERE board_key = ?').get(key);
-      const id = prev?.id ?? ctx.newId();
-      const layout = s.layout ?? prev?.layout ?? 'collage';
-      db.prepare(
-        `INSERT INTO map_moodboards(id, board_key, title, query, attachment_ids, layout, project_entity_id, card_id,
-                                    created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
-         ON CONFLICT(board_key) DO UPDATE SET title = excluded.title, query = excluded.query,
-           attachment_ids = excluded.attachment_ids, layout = excluded.layout, updated_at = excluded.updated_at`,
-      ).run(id, key, truncate(s.title, 200), s.query, JSON.stringify(ids), layout, projectId, now, now);
-      let board = get(id)!;
+      const { row, created } = db
+        .transaction(() => {
+          const prev = db.prepare<BoardRow>('SELECT * FROM map_moodboards WHERE board_key = ?').get(key);
+          const id = prev?.id ?? ctx.newId();
+          const layout = s.layout ?? prev?.layout ?? 'collage';
+          const upserted = db
+            .prepare<BoardRow>(
+              `INSERT INTO map_moodboards(id, board_key, title, query, attachment_ids, layout, project_entity_id, card_id,
+                                          created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+               ON CONFLICT(board_key) DO UPDATE SET title = excluded.title, query = excluded.query,
+                 attachment_ids = excluded.attachment_ids, layout = excluded.layout, updated_at = excluded.updated_at
+               RETURNING *`,
+            )
+            .get(id, key, truncate(s.title, 200), s.query, JSON.stringify(ids), layout, projectId, now, now);
+          const resolved =
+            upserted ?? db.prepare<BoardRow>('SELECT * FROM map_moodboards WHERE board_key = ?').get(key);
+          if (!resolved) throw new Error('mood board upsert returned no row');
+          return { row: resolved, created: !prev };
+        })
+        .immediate();
+      let board = toBoard(row);
       const cards = ctx.cards?.();
       if (cards) {
         const body =
@@ -343,12 +361,12 @@ export function createMoodboards(ctx: MapContext, repo: Repo, tuning: MapTuning)
           `${ids.length} saved image${ids.length === 1 ? '' : 's'}${s.query ? ` for “${truncate(s.query, 120)}”` : ''}.`;
         const cardId = upsertCard(cards, board, body);
         if (cardId !== board.card_id) {
-          db.prepare('UPDATE map_moodboards SET card_id = ? WHERE id = ?').run(cardId, id);
+          db.prepare('UPDATE map_moodboards SET card_id = ? WHERE id = ?').run(cardId, board.id);
           board = { ...board, card_id: cardId };
         }
       }
       enqueueRebuild(ctx, false);
-      return { board, created: !prev };
+      return { board, created };
     },
 
     async build(req) {

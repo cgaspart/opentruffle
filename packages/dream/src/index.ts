@@ -173,6 +173,7 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
           image: deps.config.dream.trainer_image,
           paths,
           log,
+          stopTimeoutS: Math.ceil(ctx.tuning.wakeStopTimeoutMs / 1000),
           ...(deps.containerBin ? { bin: deps.containerBin } : {}),
         });
   const trainer = deps.trainer ?? (container as NonNullable<typeof container>);

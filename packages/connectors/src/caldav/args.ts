@@ -61,7 +61,10 @@ export const FreeTimeArgs = z.object({
     .max(24 * 60)
     .default(30),
   working_hours: z
-    .tuple([z.string().regex(/^\d{2}:\d{2}$/), z.string().regex(/^\d{2}:\d{2}$/)])
+    .tuple([
+      z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/, 'use HH:MM (00:00–23:59)'),
+      z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$|^24:00$/, 'use HH:MM (00:00–24:00)'),
+    ])
     .default(['09:00', '18:00'])
     .describe('Daily window as ["HH:MM","HH:MM"] in the time zone'),
   weekdays_only: z.boolean().default(true),

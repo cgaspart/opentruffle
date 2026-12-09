@@ -49,7 +49,8 @@ export interface RelyingParty {
  * in flight, which the PWA simply retries).
  */
 export class PasskeyService {
-  private readonly pending = new Map<string, Pending>();
+  private readonly pendingRegister = new Map<string, Pending>();
+  private readonly pendingLogin = new Map<string, Pending>();
 
   constructor(
     private readonly db: SqlDb,
@@ -57,6 +58,10 @@ export class PasskeyService {
     private readonly state: ServerState,
     private readonly rpName: () => string,
   ) {}
+
+  private mapFor(kind: Pending['kind']): Map<string, Pending> {
+    return kind === 'register' ? this.pendingRegister : this.pendingLogin;
+  }
 
   private userId(): Uint8Array<ArrayBuffer> {
     let id = this.state.get<string>('webauthn.user_id');
@@ -97,23 +102,34 @@ export class PasskeyService {
     );
   }
 
+  /** Revoke every passkey and discard in-flight ceremonies (used on account recovery). */
+  revokeAll(): number {
+    this.pendingRegister.clear();
+    this.pendingLogin.clear();
+    return this.db
+      .prepare("UPDATE credentials SET revoked_at = ? WHERE kind = 'passkey' AND revoked_at IS NULL")
+      .run(this.clock.now()).changes;
+  }
+
   private remember(challenge: string, p: Pending) {
+    const map = this.mapFor(p.kind);
     const now = this.clock.now();
-    for (const [k, v] of this.pending) if (v.expiresAt <= now) this.pending.delete(k);
-    while (this.pending.size >= MAX_PENDING) {
-      const oldest = this.pending.keys().next().value;
+    for (const [k, v] of map) if (v.expiresAt <= now) map.delete(k);
+    while (map.size >= MAX_PENDING) {
+      const oldest = map.keys().next().value;
       if (oldest === undefined) break;
-      this.pending.delete(oldest);
+      map.delete(oldest);
     }
-    this.pending.set(challenge, p);
+    map.set(challenge, p);
   }
 
   /** Single-use challenge check for simplewebauthn's expectedChallenge callback. */
   private take(kind: Pending['kind'], rpID: string) {
+    const map = this.mapFor(kind);
     let found: Pending | undefined;
     const check = (challenge: string) => {
-      const p = this.pending.get(challenge);
-      this.pending.delete(challenge);
+      const p = map.get(challenge);
+      map.delete(challenge);
       if (!p || p.kind !== kind || p.rpID !== rpID || p.expiresAt <= this.clock.now()) return false;
       found = p;
       return true;
@@ -133,7 +149,7 @@ export class PasskeyService {
         id: r.id,
         ...(r.transports ? { transports: JSON.parse(r.transports) as string[] } : {}),
       })),
-      authenticatorSelection: { residentKey: 'preferred', userVerification: 'preferred' },
+      authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
     });
     this.remember(options.challenge, {
       kind: 'register',
@@ -158,7 +174,7 @@ export class PasskeyService {
         expectedChallenge: t.check,
         expectedOrigin: rp.origin,
         expectedRPID: rp.rpID,
-        requireUserVerification: false,
+        requireUserVerification: true,
       });
     } catch (err) {
       throw new PasskeyError((err as Error).message);
@@ -195,7 +211,7 @@ export class PasskeyService {
         id: r.id,
         ...(r.transports ? { transports: JSON.parse(r.transports) as string[] } : {}),
       })),
-      userVerification: 'preferred',
+      userVerification: 'required',
     });
     this.remember(options.challenge, { kind: 'login', expiresAt: this.clock.now() + CHALLENGE_TTL_MS, rpID: rp.rpID });
     return options;
@@ -232,7 +248,7 @@ export class PasskeyService {
           counter: row.sign_count ?? 0,
           ...(row.transports ? { transports: JSON.parse(row.transports) as string[] } : {}),
         },
-        requireUserVerification: false,
+        requireUserVerification: true,
       });
     } catch (err) {
       throw new PasskeyError((err as Error).message);

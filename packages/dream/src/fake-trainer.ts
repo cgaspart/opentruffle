@@ -40,10 +40,14 @@ export interface FakeTrainerCall {
   configPath: string;
   config: TrainerConfig;
   records: number;
+  /** Parsed dataset.jsonl lines observed when the trainer ran (before post-night purge). */
+  dataset: Record<string, unknown>[];
 }
 
 export interface FakeTrainer extends TrainerRunner, DoctorRunner {
   readonly calls: FakeTrainerCall[];
+  /** Number of times `stopOrphans()` was called during boot recovery. */
+  orphansStopped: number;
   outcome: FakeTrainerOutcome;
   /** Doctor result: `served` false makes the orchestrator run its own serve check. */
   doctorResult: { ok: boolean; served: boolean; failCheck?: string };
@@ -128,16 +132,21 @@ export function createFakeTrainer(paths: DreamPaths, o: { outcome?: FakeTrainerO
 
   const fake: FakeTrainer = {
     calls,
+    orphansStopped: 0,
     outcome: o.outcome ?? 'promote',
     doctorResult: { ok: true, served: false },
     started: () => startedP,
+    async stopOrphans() {
+      fake.orphansStopped++;
+    },
 
     async run(configPath, signal, onLine) {
       const nightDir = dirname(configPath);
       const config = TrainerConfig.parse(JSON.parse(readFileSync(configPath, 'utf8')));
       const datasetPath = join(nightDir, 'dataset.jsonl');
       const lines = existsSync(datasetPath) ? readFileSync(datasetPath, 'utf8').split('\n').filter(Boolean) : [];
-      calls.push({ configPath, config, records: lines.length });
+      const dataset = lines.map((l) => parseJson<Record<string, unknown>>(l, {}));
+      calls.push({ configPath, config, records: lines.length, dataset });
       const emit = (l: TrainerLine) => onLine(JSON.stringify(l));
       const kinds = new Set(
         lines

@@ -16,14 +16,28 @@ function octal(n: number, width: number): string {
   return `${n.toString(8).padStart(width - 1, '0')}\0`;
 }
 
-/** A POSIX ustar header (names over 100 bytes use the 155-byte prefix field). */
+/** Maximum file size representable in an 11-octal-digit POSIX ustar field (8 GiB - 1). */
+const MAX_USTAR_SIZE = 0o77777777777;
+
+/** A POSIX ustar header (names over 100 UTF-8 bytes use the 155-byte prefix field). */
 function header(name: string, size: number, mtimeMs: number): Buffer {
+  if (!Number.isInteger(size) || size < 0 || size > MAX_USTAR_SIZE) {
+    throw new Error(`tar entry size out of ustar range (${size}): ${name}`);
+  }
   const h = Buffer.alloc(BLOCK, 0);
   let base = name;
   let prefix = '';
-  if (Buffer.byteLength(name) > 100) {
-    const cut = name.lastIndexOf('/', 155);
-    if (cut <= 0 || Buffer.byteLength(name.slice(cut + 1)) > 100) throw new Error(`path too long for tar: ${name}`);
+  if (Buffer.byteLength(name, 'utf8') > 100) {
+    // Split at a '/' boundary where both UTF-8 byte lengths fit ustar limits (prefix ≤ 155, name ≤ 100).
+    let cut = -1;
+    for (let i = name.indexOf('/'); i !== -1; i = name.indexOf('/', i + 1)) {
+      const pBytes = Buffer.byteLength(name.slice(0, i), 'utf8');
+      if (pBytes > 155) break;
+      if (pBytes > 0 && Buffer.byteLength(name.slice(i + 1), 'utf8') <= 100) {
+        cut = i;
+      }
+    }
+    if (cut <= 0) throw new Error(`path too long for tar: ${name}`);
     prefix = name.slice(0, cut);
     base = name.slice(cut + 1);
   }

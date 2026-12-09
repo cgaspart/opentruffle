@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
@@ -14,7 +15,7 @@ import { splitForDay } from './datagen.js';
 import { localDate } from './idle.js';
 import { createMoments, type MomentRef, type Moments } from './moments.js';
 import type { LessonRecord } from './store.js';
-import { completionTokens, errorMessage, hash32, messageText, mulberry32, shuffled } from './util.js';
+import { completionTokens, errorMessage, hash32, messageText, mulberry32, parseJson, shuffled } from './util.js';
 
 /**
  * Dataset export (§4.7.2 step 7): for each (moment, lesson) pair rebuild the exact prompt from
@@ -47,23 +48,113 @@ export interface ExtrasExport {
 const isEmptyCompletion = (p: ReconstructedPrompt) =>
   !p.completion.content && !p.completion.tool_calls?.length && !p.completion.reasoning_content;
 
-/** The insight changes the pool's lessons point at, fetched once per export. */
+/** The insight changes the pool's lessons point at, fetched by explicit IDs once per export. */
 type ChangeLookup = (id: string | null) => InsightChange | undefined;
 
+interface InsightChangeRow {
+  id: string;
+  insight_id: string;
+  op: InsightChange['op'];
+  before_text: string | null;
+  after_text: string | null;
+  cause_kind: InsightChange['cause_kind'];
+  cause_node_ids: string;
+  created_at: number;
+  dreamed_in: string | null;
+}
+
 function changeLookup(ctx: DreamContext, pool: readonly LessonRecord[]): ChangeLookup {
-  const ids = new Set(pool.map((l) => l.insight_change_id).filter((id): id is string => id !== null));
+  const ids = [...new Set(pool.map((l) => l.insight_change_id).filter((id): id is string => id !== null))];
   const byId = new Map<string, InsightChange>();
-  if (ids.size) {
-    const since = Math.max(0, Math.min(...pool.filter((l) => l.insight_change_id).map((l) => l.moment_at)) - 1);
-    for (const c of ctx.memory.insightChanges({ since, limit: 100_000 })) if (ids.has(c.id)) byId.set(c.id, c);
+  if (ids.length) {
+    // Query insight_changes directly by explicit IDs (avoids scanning up to 100k rows from a coarse `since`).
+    try {
+      for (let i = 0; i < ids.length; i += 400) {
+        const part = ids.slice(i, i + 400);
+        const placeholders = part.map(() => '?').join(',');
+        const rows = ctx.db
+          .prepare<InsightChangeRow>(
+            `SELECT id, insight_id, op, before_text, after_text, cause_kind, cause_node_ids, created_at, dreamed_in
+             FROM insight_changes WHERE id IN (${placeholders})`,
+          )
+          .all(...part);
+        for (const r of rows) {
+          byId.set(r.id, {
+            id: r.id,
+            insight_id: r.insight_id,
+            op: r.op,
+            before_text: r.before_text,
+            after_text: r.after_text,
+            cause_kind: r.cause_kind,
+            cause_node_ids: parseJson<number[]>(r.cause_node_ids, []),
+            created_at: r.created_at,
+            dreamed_in: r.dreamed_in,
+          });
+        }
+      }
+    } catch {
+      // Table unavailable; fall back to MemoryApi below.
+    }
+    // Fall back to MemoryApi for any IDs not in SQLite (e.g. in-memory test fakes).
+    const missing = new Set(ids.filter((id) => !byId.has(id)));
+    if (missing.size) {
+      for (const c of ctx.memory.insightChanges({ since: 0, limit: 100_000 })) {
+        if (missing.has(c.id)) byId.set(c.id, c);
+      }
+    }
   }
   return (id) => (id ? byId.get(id) : undefined);
 }
 
-function teacherTime(l: LessonRecord, momentAt: number, changes: ChangeLookup): number {
-  const change = changes(l.insight_change_id);
-  if (change) return Math.max(momentAt, change.created_at + 1);
-  return Math.max(momentAt, l.created_at);
+interface StepManifestMeta {
+  insightsAsof: number | null;
+  insightIds: string[] | null;
+}
+
+function readStepManifestMeta(ctx: DreamContext, runId: string, step: number): StepManifestMeta {
+  const row = ctx.db
+    .prepare<{ manifest: string }>('SELECT manifest FROM run_steps WHERE run_id = ? AND step = ?')
+    .get(runId, step);
+  if (!row?.manifest) return { insightsAsof: null, insightIds: null };
+  const m = parseJson<{ insights_asof?: unknown; insight_ids?: unknown }>(row.manifest, {});
+  const insightsAsof = typeof m.insights_asof === 'number' && Number.isFinite(m.insights_asof) ? m.insights_asof : null;
+  const insightIds =
+    Array.isArray(m.insight_ids) && m.insight_ids.every((x) => typeof x === 'string')
+      ? (m.insight_ids as string[])
+      : null;
+  return { insightsAsof, insightIds };
+}
+
+/**
+ * Apply only the lesson's own `insight_change` onto the student's exact historical insight set.
+ * Unrelated insights created later never leak into `teacher_prompt`.
+ */
+function applyInsightChange(base: readonly Insight[], change: InsightChange | undefined): Insight[] {
+  if (!change) return [...base];
+  if (change.op === 'retire') {
+    return base.filter((i) => i.id !== change.insight_id);
+  }
+  const text = change.after_text ?? '';
+  if (!text) return [...base];
+  const idx = base.findIndex((i) => i.id === change.insight_id);
+  if (idx >= 0) {
+    const next = [...base];
+    const existing = base[idx] as Insight;
+    next[idx] = { ...existing, text, updated_at: change.created_at };
+    return next;
+  }
+  return [
+    ...base,
+    {
+      id: change.insight_id,
+      text,
+      scope: 'global',
+      scope_ref: null,
+      created_at: change.created_at,
+      updated_at: change.created_at,
+      retired_at: null,
+    },
+  ];
 }
 
 async function pair(
@@ -82,10 +173,20 @@ async function pair(
     return v;
   };
   try {
-    const student = await ctx.agent.reconstructPrompt(ref.runId, ref.step, { insights: asOf(ref.at) });
+    // Reconstruct student_prompt using run_steps.manifest.insights_asof (no override to completion time).
+    const student = await ctx.agent.reconstructPrompt(ref.runId, ref.step);
     if (isEmptyCompletion(student)) return null;
+    const meta = readStepManifestMeta(ctx, ref.runId, ref.step);
+    const baseAll = asOf(meta.insightsAsof ?? ref.at);
+    const studentInsights = meta.insightIds
+      ? (() => {
+          const byId = new Map(baseAll.map((i) => [i.id, i]));
+          return meta.insightIds.map((id) => byId.get(id)).filter((i): i is Insight => i !== undefined);
+        })()
+      : baseAll;
+    const teacherInsights = applyInsightChange(studentInsights, changes(lesson.insight_change_id));
     const teacher = await ctx.agent.reconstructPrompt(ref.runId, ref.step, {
-      insights: asOf(teacherTime(lesson, ref.at, changes)),
+      insights: teacherInsights,
       lesson: lesson.text,
     });
     return { student, teacher };
@@ -166,10 +267,20 @@ export async function exportLessons(
   return { records, scoredTokens: scored, trainLessons: train, heldoutLessons: heldout, exported };
 }
 
-/** Messages before the last user turn (the context in which the user wrote it). */
-function beforeLastUser(messages: ChatMessage[]): ChatMessage[] | null {
+/**
+ * Messages before the last user turn (the context in which the user wrote it).
+ * Verifies the sliced-off turn matches `expectedTarget` and does not appear verbatim in the prefix.
+ */
+function beforeLastUser(messages: ChatMessage[], expectedTarget: string): ChatMessage[] | null {
+  const want = expectedTarget.trim();
   for (let i = messages.length - 1; i >= 0; i--) {
-    if ((messages[i] as ChatMessage).role === 'user') return messages.slice(0, i);
+    const m = messages[i] as ChatMessage;
+    if (m.role === 'user') {
+      if (messageText(m).trim() !== want) return null;
+      const prefix = messages.slice(0, i);
+      if (prefix.some((p) => p.role === 'user' && messageText(p).trim() === want)) return null;
+      return prefix;
+    }
   }
   return null;
 }
@@ -246,9 +357,7 @@ export async function exportExtras(
     const g = goldFor(mom, l, changes);
     if (!g) continue;
     try {
-      const p = await ctx.agent.reconstructPrompt(l.moment_run_id, l.moment_step, {
-        insights: ctx.memory.insightsAsOf(l.moment_at),
-      });
+      const p = await ctx.agent.reconstructPrompt(l.moment_run_id, l.moment_step);
       const original = p.completion.content ?? '';
       if (!original.trim() || original.trim() === g.target.trim()) continue;
       personalization.push({
@@ -278,23 +387,29 @@ export async function exportExtras(
   const userMsgs = ctx.db
     .prepare<{ id: number; thread_id: number; content: string; created_at: number }>(
       `SELECT n.id, n.thread_id, n.content, n.created_at FROM nodes n JOIN threads th ON th.id = n.thread_id
-       WHERE n.role = 'user' AND n.kind = 'message' AND n.created_at >= ? AND n.created_at < ?
+       WHERE n.role = 'user' AND n.kind = 'message' AND n.source_app IS NULL
+         AND n.created_at >= ? AND n.created_at < ?
          AND th.kind IN ('main','side','card') AND length(n.content) BETWEEN 20 AND 1500
        ORDER BY n.id DESC LIMIT 2000`,
     )
     .all(from, o.until)
     .filter((n) => splitForDay(localDate(n.created_at, tz)) === 'heldout');
+  const userBetween = ctx.db.prepare<{ id: number }>(
+    `SELECT id FROM nodes WHERE thread_id = ? AND role = 'user' AND kind = 'message' AND id > ? AND id < ? LIMIT 1`,
+  );
   let authored = 0;
   for (const u of userMsgs) {
     if (authored >= t.maxPersonalization) break;
     if (o.signal?.aborted) throw o.signal.reason;
     const answer = mom.after(u.thread_id, u.id);
     if (!answer) continue;
+    // Skip u1 when a consecutive user turn u2 precedes `answer`, otherwise u1 leaks verbatim into prompt.
+    if (userBetween.get(u.thread_id, u.id, answer.nodeId)) continue;
     let prompt: ChatMessage[] | null = null;
     let rp: ReconstructedPrompt | null = null;
     try {
       rp = await ctx.agent.reconstructPrompt(answer.runId, answer.step);
-      prompt = beforeLastUser(rp.messages);
+      prompt = beforeLastUser(rp.messages, u.content);
     } catch {
       prompt = null;
     }
@@ -357,12 +472,12 @@ export async function exportExtras(
   return { anchors, personalization, personalizationMetrics: [...metrics], personalizationItems };
 }
 
-/** Write `dataset.jsonl` atomically; every line is validated against the shared contract. */
+/** Write `dataset.jsonl` atomically with 0600 permissions; every line is validated against the shared contract. */
 export function writeDataset(path: string, records: readonly DatasetRecordInput[]): number {
   mkdirSync(dirname(path), { recursive: true });
   const lines = records.map((r) => JSON.stringify(DatasetRecord.parse(r)));
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, lines.length ? `${lines.join('\n')}\n` : '');
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  writeFileSync(tmp, lines.length ? `${lines.join('\n')}\n` : '', { mode: 0o600 });
   renameSync(tmp, path);
   return lines.length;
 }

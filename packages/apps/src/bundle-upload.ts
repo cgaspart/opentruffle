@@ -145,6 +145,12 @@ export function parseBundle(archive: Buffer): Entry[] {
   return entries;
 }
 
+/** Map filesystem path-collision errors (e.g. file `a` and `a/b`) to 400 BundleError (N-MD-6). */
+function isFsCollisionError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOTDIR' || code === 'EISDIR' || code === 'EEXIST' || code === 'ENAMETOOLONG';
+}
+
 /** Write entries under `dest` (which must not exist yet). */
 function writeEntries(dest: string, entries: Entry[]): number {
   mkdirSync(dest, { recursive: true, mode: 0o700 });
@@ -154,14 +160,21 @@ function writeEntries(dest: string, entries: Entry[]): number {
     if (seen.has(e.path)) throw new BundleError(`duplicate path in bundle: ${e.path}`);
     seen.add(e.path);
     const target = join(dest, ...e.path.split('/'));
-    if (e.dir) {
-      mkdirSync(target, { recursive: true, mode: 0o755 });
-      continue;
+    try {
+      if (e.dir) {
+        mkdirSync(target, { recursive: true, mode: 0o755 });
+        continue;
+      }
+      mkdirSync(join(target, '..'), { recursive: true, mode: 0o755 });
+      // `wx`: never follow or replace something already there.
+      writeFileSync(target, e.data, { flag: 'wx', mode: e.mode & 0o111 ? 0o755 : 0o644 });
+      files++;
+    } catch (err) {
+      if (isFsCollisionError(err)) {
+        throw new BundleError(`conflicting file and directory paths in bundle: ${e.path}`);
+      }
+      throw err;
     }
-    mkdirSync(join(target, '..'), { recursive: true, mode: 0o755 });
-    // `wx`: never follow or replace something already there.
-    writeFileSync(target, e.data, { flag: 'wx', mode: e.mode & 0o111 ? 0o755 : 0o644 });
-    files++;
   }
   return files;
 }
@@ -187,32 +200,87 @@ export function uploadedBundleDir(appsDir: string, source: string): string | nul
   return existsSync(dir) ? bundleRoot(dir) : null;
 }
 
+const MAX_UPLOAD_BUNDLES = 32;
+const UPLOAD_BUNDLE_TTL_MS = 24 * 3600_000;
+
+/** Prune expired or excess uploaded bundle directories (LRU + TTL, N-MD-6). */
+export function pruneUploadsDir(appsDir: string, keepSha256?: string, now = Date.now()): void {
+  const root = uploadsDir(appsDir);
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return;
+  }
+  const entries: { name: string; path: string; mtimeMs: number }[] = [];
+  for (const name of names) {
+    // Skip active temp staging dirs (`.<sha>.<rand>`) and the just-stored bundle.
+    if (name.startsWith('.') || name === keepSha256) continue;
+    const p = join(root, name);
+    try {
+      const st = statSync(p);
+      if (now - st.mtimeMs > UPLOAD_BUNDLE_TTL_MS) {
+        rmSync(p, { recursive: true, force: true });
+        continue;
+      }
+      entries.push({ name, path: p, mtimeMs: st.mtimeMs });
+    } catch {
+      // already removed
+    }
+  }
+  const maxOthers = Math.max(0, MAX_UPLOAD_BUNDLES - (keepSha256 ? 1 : 0));
+  if (entries.length > maxOthers) {
+    entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const stale of entries.slice(maxOthers)) {
+      rmSync(stale.path, { recursive: true, force: true });
+    }
+  }
+}
+
 /** Unpack an uploaded bundle into `<apps>/uploads/<sha256>/` (idempotent per content hash). */
 export function storeBundle(appsDir: string, archive: Buffer): AppBundleUploaded {
   const sha256 = createHash('sha256').update(archive).digest('hex');
   const root = uploadsDir(appsDir);
   const dest = join(root, sha256);
+  let loaded: ReturnType<typeof readManifestDir> | undefined;
   if (!existsSync(dest)) {
     const entries = parseBundle(archive);
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const tmp = join(root, `.${sha256}.${randomBytes(4).toString('hex')}`);
     try {
       writeEntries(tmp, entries);
-      bundleRoot(tmp);
-      renameSync(tmp, dest);
+      // Validate the manifest BEFORE moving `tmp` into `dest` so an invalid bundle never races
+      // with or corrupts an existing valid bundle (N-MD-6).
+      const rootDir = bundleRoot(tmp);
+      try {
+        loaded = readManifestDir(rootDir);
+      } catch (err) {
+        throw new BundleError(`invalid app manifest: ${(err as Error).message}`);
+      }
+      try {
+        renameSync(tmp, dest);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if ((code === 'EEXIST' || code === 'ENOTEMPTY' || code === 'ENOTDIR') && existsSync(dest)) {
+          // A concurrent identical upload won the rename race: idempotent success.
+          rmSync(tmp, { recursive: true, force: true });
+        } else {
+          throw err;
+        }
+      }
     } catch (err) {
       rmSync(tmp, { recursive: true, force: true });
       throw err;
     }
   }
-  let loaded: ReturnType<typeof readManifestDir>;
-  const dir = bundleRoot(dest);
-  try {
-    loaded = readManifestDir(dir);
-  } catch (err) {
-    rmSync(dest, { recursive: true, force: true });
-    throw new BundleError(`invalid app manifest: ${(err as Error).message}`);
+  if (!loaded) {
+    try {
+      loaded = readManifestDir(bundleRoot(dest));
+    } catch (err) {
+      throw new BundleError(`invalid app manifest: ${(err as Error).message}`);
+    }
   }
+  pruneUploadsDir(appsDir, sha256);
   let files = 0;
   const walk = (d: string) => {
     for (const f of readdirSync(d, { withFileTypes: true })) {

@@ -14,7 +14,7 @@ import {
   Tag,
   User,
 } from '@phosphor-icons/react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { cx } from '../../components/ui/cx';
 import { formatSeparator } from '../../lib/time';
 import { useMoodboard } from './create';
@@ -67,8 +67,10 @@ export function itemLabel(item: Pick<MapItem, 'item_type' | 'preview'>): string 
 }
 
 export function Thumb({ item, className }: { item: MapItem; className?: string }) {
-  const [failed, setFailed] = useState(false);
   const src = thumbUrl(item);
+  const [failed, setFailed] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retry loading when the thumbnail URL changes
+  useEffect(() => setFailed(false), [src]);
   if (!src || failed) return null;
   return (
     <img

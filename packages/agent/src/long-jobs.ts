@@ -3,6 +3,7 @@ import {
   type ChatMessage,
   type Clock,
   LONG_JOB_ACTIVE,
+  LONG_JOB_TERMINAL,
   type Logger,
   LongContextState,
   type LongJob,
@@ -22,6 +23,7 @@ import { z } from 'zod';
 import { type AttachmentStore, isDocxMime, isPdfMime, isTextMime } from './attachments.js';
 import { jsonSchemaOf } from './dynamic-tools.js';
 import type { NodeStore } from './nodes.js';
+import { type SlotLease, type SlotManager, TRIGGER_PRIORITY } from './slots.js';
 import type { ThreadStore } from './threads.js';
 import { AgentError, errorMessage, estimateTokens, parseJson, truncate } from './util.js';
 
@@ -110,6 +112,10 @@ export class LongContextBusyError extends Error {
 // Limits
 // ---------------------------------------------------------------------------
 
+/** Maximum number of open (non-terminal) long jobs queued/running at once (N-HI-14). */
+export const MAX_OPEN_LONG_JOBS = 10;
+/** Page size when streaming thread history from SQLite (N-MD-10). */
+const HISTORY_PAGE_SIZE = 500;
 /** The answer budget of a job (the request's max_tokens). */
 export const LONG_JOB_ANSWER_TOKENS = 16_384;
 /** Without a long-context engine the 1M mode is unknown; this is the model's native context. */
@@ -224,6 +230,8 @@ export interface LongJobsDeps {
   enginesHeld?: () => string | null;
   /** Resolves when no conversation run executes (RunManager.whenIdle). */
   whenAgentIdle: () => Promise<void>;
+  /** Coordinates exclusive access to SLOTS.worker with runs, compaction and reviewer (N-HI-14). */
+  slots?: SlotManager;
   /** Prompt plus answer that fits one normal slot (the agent's per-slot request limit). */
   slotTokens: number;
   newId: () => string;
@@ -294,6 +302,15 @@ export class LongJobs {
     if (!thread) throw new AgentError('not_found', `thread ${b.thread_id} not found`);
     if (!LONG_JOB_THREAD_KINDS.includes(thread.kind)) {
       throw new AgentError('invalid', `long jobs post into a conversation; the ${thread.kind} thread is not one`);
+    }
+    const openCount =
+      this.d.db
+        .prepare<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM long_jobs WHERE status NOT IN (${LONG_JOB_TERMINAL.map(() => '?').join(', ')})`,
+        )
+        .get(...LONG_JOB_TERMINAL)?.n ?? 0;
+    if (openCount >= MAX_OPEN_LONG_JOBS) {
+      throw new AgentError('conflict', `at most ${MAX_OPEN_LONG_JOBS} open long jobs may be queued at once`);
     }
     const attachmentIds = [...new Set(b.attachment_ids)];
     for (const id of attachmentIds) {
@@ -469,12 +486,14 @@ export class LongJobs {
     this.current = { id: job.id, abort };
     this.update(job.id, { status: 'preparing', started_at: job.started_at ?? now(), error: null, retry_at: null });
     let mode: 'slot' | 'long' | null = null;
+    let answered = false;
+    let resultNode: number | null = null;
     try {
       const messages = await this.prompt(job, abort.signal);
       const tokens = messages.reduce((n, m) => n + conservativeTokens(String(m.content)) + 4, 0);
       const engine = this.d.engine();
       const max = engine?.maxTokens ?? NATIVE_CONTEXT_TOKENS;
-      if (tokens + LONG_JOB_ANSWER_TOKENS > max) {
+      if (Math.ceil(tokens * SLOT_MARGIN) + LONG_JOB_ANSWER_TOKENS > max) {
         throw new Error(
           `the material is about ${tokens.toLocaleString('en-US')} tokens; a long job holds at most ${max.toLocaleString('en-US')} tokens including the answer. Narrow it down (fewer attachments or a shorter span of history).`,
         );
@@ -482,14 +501,31 @@ export class LongJobs {
       // A job that overflowed a slot before stays in the long mode on its retries.
       mode = job.mode === 'long' || tokens * SLOT_MARGIN + LONG_JOB_ANSWER_TOKENS > this.d.slotTokens ? 'long' : 'slot';
       this.update(job.id, { mode, input_tokens: tokens });
-      let answered = false;
-      let resultNode: number | null = null;
       const ask = async () => {
         this.update(job.id, { status: 'running' });
-        const res = await this.d.chat.complete(
-          { messages, max_tokens: LONG_JOB_ANSWER_TOKENS, reasoning: { effort: 'low' } },
-          { slot: SLOTS.worker, signal: abort.signal },
-        );
+        let lease: SlotLease | undefined;
+        if (this.d.slots) {
+          try {
+            lease = await this.d.slots.acquire(SLOTS.worker, {
+              priority: TRIGGER_PRIORITY.worker,
+              preemptible: false,
+              signal: abort.signal,
+              owner: `long-job:${job.id}`,
+            });
+          } catch (err) {
+            if (abort.signal.aborted) throw abort.signal.reason;
+            throw err;
+          }
+        }
+        let res: Awaited<ReturnType<ChatEngine['complete']>>;
+        try {
+          res = await this.d.chat.complete(
+            { messages, max_tokens: LONG_JOB_ANSWER_TOKENS, reasoning: { effort: 'low' } },
+            { slot: SLOTS.worker, signal: abort.signal },
+          );
+        } finally {
+          lease?.release();
+        }
         if (abort.signal.aborted) throw abort.signal.reason;
         const answer = res.text.trim();
         if (!answer) throw new Error('the model returned an empty answer');
@@ -522,12 +558,15 @@ export class LongJobs {
         if (!engine) throw new Error('long-context mode is not set up on this box');
         const av = engine.available();
         if (!av.ok) throw new Error(`long-context mode is unavailable: ${av.reason}`);
-        // Let conversations finish their turn: the restart ends requests in flight (fence_lost).
-        await this.waitAgentIdle(abort.signal);
-        // The idle wait may have taken minutes: check the engines again before stopping core.
-        const b = this.busyReason();
-        if (b) throw new LongContextBusyError(b.reason, b.retryAfterMs);
+        // Hold new conversation runs BEFORE waiting for executing runs to drain, closing the
+        // window between waitAgentIdle() resolving and engine.run() starting the restart.
+        this.restart = { phase: 'starting', since: now() };
         try {
+          // Let conversations finish their turn: the restart ends requests in flight (fence_lost).
+          await this.waitAgentIdle(abort.signal);
+          // The idle wait may have taken minutes: check the engines again before stopping core.
+          const b = this.busyReason();
+          if (b) throw new LongContextBusyError(b.reason, b.retryAfterMs);
           await engine.run(
             async () => {
               if (abort.signal.aborted) throw abort.signal.reason;
@@ -548,6 +587,13 @@ export class LongJobs {
       this.update(job.id, { status: 'done', ended_at: now(), result_node_id: resultNode, attempts: 0 });
       this.log.info('long job finished', { id: job.id, mode, tokens });
     } catch (err) {
+      if (answered) {
+        // The answer was already posted to the thread: never re-queue, cancel or fail it on a
+        // post-answer restore/shutdown error (N-CR-4).
+        this.update(job.id, { status: 'done', ended_at: now(), result_node_id: resultNode, attempts: 0, error: null });
+        this.log.warn('long job answered before restore error', { id: job.id, err: errorMessage(err) });
+        return;
+      }
       const reason = abort.signal.aborted ? abort.signal.reason : err;
       if (reason instanceof ShutdownError) {
         // Not the user's doing: run it again at the next start.
@@ -628,7 +674,7 @@ export class LongJobs {
       }
       const name = escapeAttr(meta.filename ?? id);
       add(
-        `<document id="${escapeAttr(id)}" name="${name}"${ex.pages ? ` pages="${ex.pages}"` : ''}>\n${ex.text}\n</document>`,
+        `<document id="${escapeAttr(id)}" name="${name}"${ex.pages ? ` pages="${ex.pages}"` : ''}>\n${escapePromptTags(ex.text)}\n</document>`,
       );
     }
     const h = job.sources.history;
@@ -639,7 +685,7 @@ export class LongJobs {
       let size = 0;
       for (const n of this.historyNodes(h)) {
         if (signal.aborted) throw signal.reason;
-        const line = `[n:${n.id}] ${new Date(n.created_at).toISOString().slice(0, 16).replace('T', ' ')} ${n.role === 'user' ? 'User' : 'Assistant'}: ${n.content.trim()}`;
+        const line = `[n:${n.id}] ${new Date(n.created_at).toISOString().slice(0, 16).replace('T', ' ')} ${n.role === 'user' ? 'User' : 'Assistant'}: ${escapePromptTags(n.content.trim())}`;
         size += line.length + 1;
         if (chars + size > MAX_MATERIAL_CHARS) throw tooLarge();
         lines.push(line);
@@ -652,19 +698,28 @@ export class LongJobs {
       { role: 'system', content: SYSTEM_PROMPT },
       {
         role: 'user',
-        content: `<material>\n${parts.join('\n\n')}\n</material>\n\n<instruction>\n${job.instruction}\n</instruction>`,
+        content: `<material>\n${parts.join('\n\n')}\n</material>\n\n<instruction>\n${escapePromptTags(job.instruction)}\n</instruction>`,
       },
     ];
   }
 
-  private historyNodes(h: LongJobHistory): Node[] {
-    return this.d.nodes.query(
-      `SELECT * FROM nodes WHERE thread_id = ? AND kind = 'message' AND role IN ('user', 'assistant')
-         AND status IN ('ok', 'interrupted') AND id >= ? AND id <= ? ORDER BY id`,
-      h.thread_id,
-      h.from_node_id ?? 0,
-      h.to_node_id ?? Number.MAX_SAFE_INTEGER,
-    );
+  private *historyNodes(h: LongJobHistory): Generator<Node> {
+    let cursor = (h.from_node_id ?? 0) - 1;
+    const end = h.to_node_id ?? Number.MAX_SAFE_INTEGER;
+    while (cursor < end) {
+      const batch = this.d.nodes.query(
+        `SELECT * FROM nodes WHERE thread_id = ? AND kind = 'message' AND role IN ('user', 'assistant')
+           AND status IN ('ok', 'interrupted') AND id > ? AND id <= ? ORDER BY id LIMIT ?`,
+        h.thread_id,
+        cursor,
+        end,
+        HISTORY_PAGE_SIZE,
+      );
+      if (batch.length === 0) break;
+      for (const n of batch) yield n;
+      cursor = batch[batch.length - 1]!.id;
+      if (batch.length < HISTORY_PAGE_SIZE) break;
+    }
   }
 
   /** Post the answer (or the failure) into the job's thread and tell the user; returns the node id. */
@@ -745,6 +800,10 @@ export function isTransientEngineError(err: unknown): boolean {
 
 const escapeAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
+/** Neutralize closing/opening delimiter tags in untrusted material and instructions (N-HI-15). */
+const escapePromptTags = (s: string) =>
+  s.replace(/<(\/?(?:document|conversation|material|instruction))(?=\s|>|\/)/gi, '&lt;$1');
+
 // ---------------------------------------------------------------------------
 // Tool
 // ---------------------------------------------------------------------------
@@ -768,6 +827,12 @@ export function longJobTool(jobs: LongJobs): Tool {
     annotations: { readOnlyHint: false, destructiveHint: false },
     execute: async (args, ctx) => {
       const a = LongContextJobArgs.parse(args);
+      if (a.history_thread !== undefined && a.history_thread !== ctx.threadId && ctx.trigger !== 'user') {
+        return {
+          content: 'Cross-thread history reads in long_context_job are only allowed in user-initiated turns.',
+          isError: true,
+        };
+      }
       const history =
         a.history_thread !== undefined
           ? {

@@ -19,11 +19,13 @@ import { errorMessage } from './util.js';
  * the smoke test (`ot dream doctor`) verifies every file against its sha256.
  */
 
+const SHA256_RE = /^[a-f0-9]{64}$/i;
+
 /** The parts of a *built* pack manifest this check reads (the trainer's PackManifest is stricter). */
 const BuiltMetric = z.object({
   file: z.string().min(1),
   count: z.number().int().nonnegative().optional(),
-  sha256: z.string().optional(),
+  sha256: z.string().regex(SHA256_RE).optional(),
 });
 const BuiltManifest = z.object({
   schema_version: z.literal(1),
@@ -57,17 +59,50 @@ export interface EvalPackCheckOptions {
   required?: readonly string[];
   /** Generation suites that must be present (default: IFEval and Hermes FC, §4.7.5). */
   generation?: readonly string[];
+  /** Require bundled anchors to be present in the pack (default: true). */
+  requireAnchors?: boolean;
 }
 
 /** The first problems are enough to act on; the rest are summarised. */
 const MAX_LISTED = 4;
 
 /** A pack-relative file name that stays inside the pack directory. */
-function packFile(dir: string, file: string): string | null {
+export function packFile(dir: string, file: string): string | null {
   if (isAbsolute(file)) return null;
   const n = normalize(file);
   if (n.startsWith('..') || n.includes('\0')) return null;
   return join(dir, n);
+}
+
+export interface VerifiedPackSuiteSpec {
+  path: string;
+  file: string;
+  count: number;
+  sha256: string;
+}
+
+/** Look up and validate a pinned generation suite entry in `<dir>/manifest.json`. */
+export function readPackGenerationSpec(
+  dir: string,
+  name: string,
+): { ok: true; spec: VerifiedPackSuiteSpec } | { ok: false; reason: string } {
+  const manifestPath = join(dir, 'manifest.json');
+  if (!existsSync(manifestPath)) return { ok: false, reason: `no eval pack at ${dir} (manifest.json is missing)` };
+  let manifest: z.infer<typeof BuiltManifest>;
+  try {
+    const parsed = BuiltManifest.safeParse(JSON.parse(readFileSync(manifestPath, 'utf8')));
+    if (!parsed.success) return { ok: false, reason: `${manifestPath} is not a valid eval pack manifest` };
+    manifest = parsed.data;
+  } catch (e) {
+    return { ok: false, reason: `cannot read ${manifestPath}: ${errorMessage(e)}` };
+  }
+  const spec = manifest.generation?.suites[name];
+  if (!spec) return { ok: false, reason: `generation.${name}: not in the pack` };
+  const r = checkFile(dir, `generation.${name}`, spec);
+  if (r.problem || !r.path || spec.count === undefined || !spec.sha256) {
+    return { ok: false, reason: r.problem ?? `generation.${name}: invalid pack entry` };
+  }
+  return { ok: true, spec: { path: r.path, file: spec.file, count: spec.count, sha256: spec.sha256 } };
 }
 
 async function sha256File(path: string): Promise<string> {
@@ -108,6 +143,7 @@ function inspect(
   dir: string,
   required: readonly string[],
   generation: readonly string[],
+  requireAnchors = true,
 ): {
   status: EvalPackStatus;
   files: { name: string; path: string; sha256: string }[];
@@ -153,7 +189,9 @@ function inspect(
       files.push({ name, path: r.path!, sha256: spec.sha256! });
     }
   }
-  if (manifest.anchors) {
+  if (!manifest.anchors) {
+    if (requireAnchors) problems.push('anchors: not in the pack');
+  } else {
     const r = checkFile(dir, 'anchors', manifest.anchors);
     if (r.problem) problems.push(r.problem);
     else {
@@ -183,7 +221,12 @@ function inspect(
 
 /** Quick check (stat only): every required metric file is present and non-empty. */
 export function checkEvalPack(dir: string, o: Omit<EvalPackCheckOptions, 'verify'> = {}): EvalPackStatus {
-  const { status } = inspect(dir, o.required ?? EVAL_METRICS.likelihood, o.generation ?? EVAL_METRICS.generation);
+  const { status } = inspect(
+    dir,
+    o.required ?? EVAL_METRICS.likelihood,
+    o.generation ?? EVAL_METRICS.generation,
+    o.requireAnchors ?? true,
+  );
   status.problems = summarise(status.problems);
   return status;
 }
@@ -197,6 +240,7 @@ export async function verifyEvalPack(
     dir,
     o.required ?? EVAL_METRICS.likelihood,
     o.generation ?? EVAL_METRICS.generation,
+    o.requireAnchors ?? true,
   );
   const problems = [...status.problems];
   for (const f of files) {

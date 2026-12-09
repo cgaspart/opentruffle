@@ -1,7 +1,8 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { newId } from '@opentruffle/kernel';
-import type { Clock, JSONSchema, SqlDb, UserTool } from '@opentruffle/shared';
+import { BUILTIN_TOOL_ARGS, type Clock, type JSONSchema, type SqlDb, type UserTool } from '@opentruffle/shared';
 import { z } from 'zod';
 
 // ---------------------------------------------------------------------------
@@ -17,8 +18,19 @@ export const TOOL_LIMITS = {
   maxSchemaBytes: 64 * 1024,
 } as const;
 
-/** Names that would shadow the agent's own tools (and confuse `tools_find` results). */
-const RESERVED = new Set(['tool_create', 'tool_run', 'skill_read', 'app_call', 'tools_find']);
+/** Names that would shadow the agent's own built-in tools (MD-12). */
+export const RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
+  ...Object.keys(BUILTIN_TOOL_ARGS),
+  'tool_create',
+  'tool_run',
+  'skill_read',
+  'app_call',
+  'tools_find',
+  'meeting_start',
+  'meeting_stop',
+  'meeting_status',
+  'long_context_job',
+]);
 
 export class ToolDefinitionError extends Error {
   override name = 'ToolDefinitionError';
@@ -73,7 +85,7 @@ export function validateToolName(name: unknown): asserts name is string {
   if (name.length > TOOL_LIMITS.maxNameLength) {
     throw new ToolDefinitionError(`name longer than ${TOOL_LIMITS.maxNameLength} characters`);
   }
-  if (RESERVED.has(name)) throw new ToolDefinitionError(`"${name}" is reserved`);
+  if (RESERVED_TOOL_NAMES.has(name)) throw new ToolDefinitionError(`"${name}" is reserved`);
 }
 
 /**
@@ -126,6 +138,8 @@ export interface ToolDefinition {
 export interface UserToolStore {
   readonly root: string;
   dir(name: string): string;
+  /** Path to the tool's private KV store outside the container's `/tool` mount (`<root>/.kv/<name>.json`). */
+  kvPath(name: string): string;
   get(name: string): UserTool | undefined;
   list(o?: { enabledOnly?: boolean }): UserTool[];
   /** Validate a definition (name, description, schema, code shape) without writing it. */
@@ -133,24 +147,31 @@ export interface UserToolStore {
   /** Write tool.py and tool.json and upsert the row (a new version when the tool exists). */
   save(def: ToolDefinition, o?: { createdByNodeId?: number | null }): UserTool;
   setEnabled(name: string, enabled: boolean): UserTool | undefined;
-  /** Delete the row and the tool's folder (including its kv store). */
+  /** Delete the row, the tool's folder, and its kv store. */
   remove(name: string): boolean;
   code(name: string): string | null;
 }
 
 function writeAtomic(path: string, content: string, mode: number) {
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   writeFileSync(tmp, content, { mode });
   renameSync(tmp, path);
 }
 
 export function createUserToolStore(db: SqlDb, clock: Clock, root: string): UserToolStore {
   const absRoot = resolve(root);
+  const kvRoot = resolve(absRoot, '.kv');
   const dir = (name: string) => {
     validateToolName(name);
     const d = resolve(absRoot, name);
     if (!d.startsWith(absRoot + sep)) throw new ToolDefinitionError('invalid tool name');
     return d;
+  };
+  const kvPath = (name: string) => {
+    validateToolName(name);
+    const p = resolve(kvRoot, `${name}.json`);
+    if (!p.startsWith(kvRoot + sep)) throw new ToolDefinitionError('invalid tool name');
+    return p;
   };
   const getRow = (name: string) => db.prepare<UserToolRow>('SELECT * FROM user_tools WHERE name = ?').get(name);
 
@@ -175,6 +196,7 @@ export function createUserToolStore(db: SqlDb, clock: Clock, root: string): User
   return {
     root: absRoot,
     dir,
+    kvPath,
     get(name) {
       if (typeof name !== 'string' || !TOOL_NAME_RE.test(name)) return undefined;
       const r = getRow(name);
@@ -192,40 +214,62 @@ export function createUserToolStore(db: SqlDb, clock: Clock, root: string): User
     save(def, o = {}) {
       const v = validate(def);
       const d = dir(v.name);
-      const now = clock.now();
-      const existing = getRow(v.name);
-      const version = existing ? existing.version + 1 : 1;
-      const createdAt = existing?.created_at ?? now;
-      mkdirSync(d, { recursive: true, mode: 0o755 });
       const toolPy = join(d, 'tool.py');
-      const manifest: ToolManifestFile = {
-        name: v.name,
-        description: v.description,
-        input_schema: v.schema,
-        version,
-        created_at: createdAt,
-        updated_at: now,
-      };
-      // Readable by the sandbox's unprivileged user through the read-only mount.
-      writeAtomic(toolPy, v.code.endsWith('\n') ? v.code : `${v.code}\n`, 0o644);
-      writeAtomic(join(d, 'tool.json'), `${JSON.stringify(manifest, null, 2)}\n`, 0o644);
-      const schemaText = JSON.stringify(v.schema);
-      if (existing) {
-        db.prepare(
-          'UPDATE user_tools SET description = ?, input_schema = ?, path = ?, version = ?, enabled = 1 WHERE name = ?',
-        ).run(v.description, schemaText, toolPy, version, v.name);
-      } else {
-        db.prepare(
-          `INSERT INTO user_tools(id, name, description, input_schema, path, version, created_by_node_id, enabled, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-        ).run(newId(), v.name, v.description, schemaText, toolPy, version, o.createdByNodeId ?? null, createdAt);
-      }
-      return rowToTool(getRow(v.name)!);
+      const toolJson = join(d, 'tool.json');
+      const dirExisted = existsSync(d);
+      const prevPy = existsSync(toolPy) ? readFileSync(toolPy, 'utf8') : null;
+      const prevJson = existsSync(toolJson) ? readFileSync(toolJson, 'utf8') : null;
+
+      return db.transaction(() => {
+        const now = clock.now();
+        const existing = getRow(v.name);
+        const version = existing ? existing.version + 1 : 1;
+        const createdAt = existing?.created_at ?? now;
+        const manifest: ToolManifestFile = {
+          name: v.name,
+          description: v.description,
+          input_schema: v.schema,
+          version,
+          created_at: createdAt,
+          updated_at: now,
+        };
+        const schemaText = JSON.stringify(v.schema);
+        if (existing) {
+          db.prepare(
+            'UPDATE user_tools SET description = ?, input_schema = ?, path = ?, version = ?, enabled = 1 WHERE name = ?',
+          ).run(v.description, schemaText, toolPy, version, v.name);
+        } else {
+          db.prepare(
+            `INSERT INTO user_tools(id, name, description, input_schema, path, version, created_by_node_id, enabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+          ).run(newId(), v.name, v.description, schemaText, toolPy, version, o.createdByNodeId ?? null, createdAt);
+        }
+        try {
+          mkdirSync(d, { recursive: true, mode: 0o755 });
+          // Readable by the sandbox's unprivileged user through the read-only mount.
+          writeAtomic(toolPy, v.code.endsWith('\n') ? v.code : `${v.code}\n`, 0o644);
+          writeAtomic(toolJson, `${JSON.stringify(manifest, null, 2)}\n`, 0o644);
+        } catch (err) {
+          // Restore disk state before the transaction rolls back DB changes (MD-12).
+          try {
+            if (prevPy !== null) writeAtomic(toolPy, prevPy, 0o644);
+            else rmSync(toolPy, { force: true });
+            if (prevJson !== null) writeAtomic(toolJson, prevJson, 0o644);
+            else rmSync(toolJson, { force: true });
+            if (!dirExisted) rmSync(d, { recursive: true, force: true });
+          } catch {
+            // best-effort rollback
+          }
+          throw err;
+        }
+        return rowToTool(getRow(v.name)!);
+      })();
     },
     setEnabled(name, enabled) {
       if (!getRow(name)) return undefined;
       db.prepare('UPDATE user_tools SET enabled = ? WHERE name = ?').run(enabled ? 1 : 0, name);
-      return rowToTool(getRow(name)!);
+      const row = getRow(name);
+      return row ? rowToTool(row) : undefined;
     },
     remove(name) {
       const r = getRow(name);
@@ -233,6 +277,8 @@ export function createUserToolStore(db: SqlDb, clock: Clock, root: string): User
       db.prepare('DELETE FROM user_tools WHERE name = ?').run(name);
       const d = dir(name);
       if (existsSync(d)) rmSync(d, { recursive: true, force: true });
+      const kv = kvPath(name);
+      if (existsSync(kv)) rmSync(kv, { force: true });
       return true;
     },
     code(name) {

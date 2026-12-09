@@ -70,8 +70,8 @@ Exit code 1 means a real deploy would fail. Fix `problems` first.
 ## Deploy
 
 ```sh
-ot apps deploy ./weather-desk --answer name=Ada --answer api_key="$KEY" --json
-ot apps deploy ./weather-desk --answers-file answers.json --file credentials=./creds.json
+ot apps deploy ./weather-desk --answer name=Ada --json
+ot apps deploy ./weather-desk --answers-file answers.json --file credentials=./creds.json   # put secrets in answers.json (chmod 600), not argv
 ot apps deploy https://github.com/me/whoop-app.git --label personal
 ot apps deploy ghcr.io/me/notes-app:1.2 --kind oci
 ot apps deploy https://mcp.notion.com/mcp            # a remote MCP server
@@ -79,10 +79,12 @@ ot apps deploy dev.opentruffle.weather                # from the catalog (ot app
 ```
 
 - A **local directory** is validated first. When core runs on the same machine
-  (`http://127.0.0.1:7300` or its unix socket) it is sent as an absolute path that core reads
+  (`http://127.0.0.1:7300` or an HTTP API Unix socket) it is sent as an absolute path that core reads
   from its own disk. Otherwise (or with `--upload`) the CLI packs it and uploads it to core
   (`POST /api/apps/bundles`), then installs the uploaded bundle.
-- Install steps run in order. Text and secret fields take `--answer`. `files` steps take `--file`.
+- Install steps run in order. Text fields take `--answer`; pass secrets via a `0600` `--answers-file`
+  (or interactively) rather than `--answer` on the command line so they do not appear in process lists.
+  `files` steps take `--file`.
 - **Sign-in steps** (`oauth`, `device_code`, `browser_login`) need the user. The CLI prints the
   URL or code on stderr and waits up to `--sign-in-timeout` (default 600 s). Tell the user what
   to open, and do not try to complete the sign-in yourself.
@@ -123,6 +125,8 @@ ot connections reconnect <conn-id>               # sign in again after an app.ne
 ot apps remove <app-id> --yes
 ```
 
-Permissions are `default`, `read_only`, `read_write` and `auto_review`. Write tools of a
-`read_write` connection still ask for approval unless the user changed that in Settings.
-Do not raise permissions without the user's say-so.
+Permissions are `default` (inherits `global_permission`), `read_only` (blocks write tools),
+`auto_review` (reviews write tools and escalates to approval when needed) and `read_write` (allows
+write tools directly, except payments above the auto-pay limit and unattended proactive/scheduled
+writes unless `allow_proactive_writes` is enabled). Do not raise permissions without the user's
+say-so.

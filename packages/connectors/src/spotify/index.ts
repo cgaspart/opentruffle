@@ -420,7 +420,10 @@ export function spotifyTools(conn: ConnectionCtx, api: SpotifyApi = createSpotif
         args: z.object({ playlist_id: z.string().min(1), uris: z.array(z.string().min(1)).min(1).max(100) }),
         annotations: WRITE,
         async run(a, ctx) {
-          const id = toSpotifyUri(a.playlist_id, 'playlist').split(':').at(-1)!;
+          const id = toSpotifyUri(a.playlist_id, 'playlist').split(':').at(-1) ?? '';
+          if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+            throw new ToolFailure(`"${a.playlist_id}" is not a valid Spotify playlist id`);
+          }
           const uris = a.uris.map((u) => toSpotifyUri(u));
           const add = (path: string) =>
             api<{ snapshot_id: string }>(`/playlists/${encodeURIComponent(id)}/${path}`, {

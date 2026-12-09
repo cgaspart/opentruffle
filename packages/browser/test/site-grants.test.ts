@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createEventBus } from '@opentruffle/kernel';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -47,7 +47,7 @@ const call = (name: string, args: Record<string, unknown>) =>
 describe('site names', () => {
   it('normalises hosts and URLs, and covers subdomains', () => {
     expect(normaliseSite('https://www.AMCTheatres.com/showtimes?x=1')).toBe('amctheatres.com');
-    expect(normaliseSite('shop.example.com:8443/path')).toBe('shop.example.com');
+    expect(normaliseSite('shop.example.com:8443/path')).toBe('https://shop.example.com:8443');
     expect(normaliseSite('example.com.')).toBe('example.com');
     for (const bad of ['', 'localhost', '10.0.0.1', 'file:///etc', 'a b.com', 'javascript:alert(1)']) {
       expect(normaliseSite(bad), bad).toBeNull();
@@ -92,10 +92,11 @@ describe('navigation grants', () => {
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM attachments').get()).toEqual({ n: 0 });
   });
 
-  it('persists grants beside the profiles and forgets them with the profile', async () => {
+  it('persists grants outside the profiles dir and forgets them with the profile', async () => {
     browser.grants.markSignedIn('amc');
     browser.grants.grant('amc', 'amctheatres.com');
-    const file = JSON.parse(readFileSync(join(profilesDir(), SITE_GRANTS_FILE), 'utf8'));
+    const grantsFile = join(dirname(profilesDir()), SITE_GRANTS_FILE);
+    const file = JSON.parse(readFileSync(grantsFile, 'utf8'));
     expect(file.profiles.amc).toMatchObject({
       signed_in_at: h.clock.now(),
       sites: { 'amctheatres.com': h.clock.now() },
@@ -112,11 +113,13 @@ describe('navigation grants', () => {
     const g = createSiteGrants({ profilesDir: profilesDir(), now: () => 5 });
     expect(g.access('amc')).toMatchObject({ signed_in: true, sites: [] });
     expect(g.access('default').signed_in).toBe(false);
-    // A damaged file fails closed the same way.
-    writeFileSync(join(profilesDir(), SITE_GRANTS_FILE), '{nope');
-    expect(
-      createSiteGrants({ profilesDir: profilesDir(), now: () => 5 }).check('amc', 'https://x.example.com/'),
-    ).toMatch(/has not allowed/);
+    // A damaged file fails closed for every profile (including default) without overwriting disk.
+    const grantsFile = join(dirname(profilesDir()), SITE_GRANTS_FILE);
+    writeFileSync(grantsFile, '{nope');
+    const damaged = createSiteGrants({ profilesDir: profilesDir(), now: () => 5 });
+    expect(damaged.check('amc', 'https://x.example.com/')).toMatch(/has not allowed/);
+    expect(damaged.check('default', 'https://x.example.com/')).toMatch(/has not allowed/);
+    expect(readFileSync(grantsFile, 'utf8')).toBe('{nope');
   });
 });
 
@@ -137,12 +140,20 @@ describe('sign-in page and profile routes', () => {
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
 
-  it('opening a sign-in marks the profile; Done with allow_site grants the site', async () => {
+  it('GET /browser/vnc is read-only; POST /browser/vnc/start marks the profile; Done with allow_site grants the site', async () => {
     const page = await app().request('/api/browser/vnc?profile=shop&url=https%3A%2F%2Fshop.example.com%2F');
     const html = await page.text();
     expect(html).toContain('Let the assistant browse shop.example.com with this sign-in');
     expect(html).toContain('<input id="allow" type="checkbox">');
+    expect(html).toContain('Start sign-in');
     const list = async () => (await (await app().request('/api/browser/profiles')).json()) as Record<string, unknown>;
+    // GET must not mutate state or mark signed_in (HI-11 CSRF protection).
+    expect((await list()).access).toEqual([]);
+    const started = await app().request(
+      '/api/browser/vnc/start',
+      json('POST', { profile: 'shop', url: 'https://shop.example.com/' }),
+    );
+    expect(started.status).toBe(200);
     expect((await list()).access).toEqual([expect.objectContaining({ profile: 'shop', signed_in: true, sites: [] })]);
     const done = await app().request(
       '/api/browser/vnc/done',
@@ -197,7 +208,7 @@ describe('sign-in page and profile routes', () => {
     // A second module on the same profiles directory (its own bus, so its own SiteGrants).
     const other = app();
     expect((await call('browser_open', { url: 'https://bank.example.org/', profile: 'bank' })).isError).toBeFalsy();
-    await other.request('/api/browser/vnc?profile=bank&url=https%3A%2F%2Fbank.example.org%2F');
+    await other.request('/api/browser/vnc/start', json('POST', { profile: 'bank', url: 'https://bank.example.org/' }));
     expect(await call('browser_open', { url: 'https://bank.example.org/', profile: 'bank' })).toMatchObject({
       isError: true,
       data: { blocked: true },

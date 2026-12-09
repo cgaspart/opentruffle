@@ -299,6 +299,9 @@ describe('system, remote and dream', () => {
     expect(dl.ok).toBe(true);
     expect(await dl.json()).toHaveProperty('settings');
     expect((await api.call('GET /system/logs', { query: { unit: 'ot-llm-core', tail: 10 } })).lines).toHaveLength(10);
+    // While air-gap is on, downloading an un-staged update is blocked.
+    await expect(api.call('POST /system/updates/apply')).rejects.toMatchObject({ status: 409, code: 'airgap' });
+    await api.call('POST /system/airgap', { body: { on: false } });
     // Not downloaded yet: apply downloads first (in the background), then installs.
     const u = await api.call('POST /system/updates/apply');
     expect(u.downloaded).toBe(false);
@@ -327,6 +330,14 @@ describe('system, remote and dream', () => {
     const st = await api.call('POST /adapters/:id/activate', { params: { id: 'ad_2' } });
     expect(st.active_adapter_id).toBe('ad_2');
     expect((await api.call('POST /adapters/reset')).active_adapter_id).toBeNull();
+  });
+
+  it('rejects update download and un-staged apply with 409 while air-gap is on (N-MD-23)', async () => {
+    await login();
+    await api.call('POST /system/airgap', { body: { on: true } });
+    await expect(api.call('POST /system/updates/check')).rejects.toMatchObject({ status: 409, code: 'airgap' });
+    await expect(api.call('POST /system/updates/download')).rejects.toMatchObject({ status: 409, code: 'airgap' });
+    await expect(api.call('POST /system/updates/apply')).rejects.toMatchObject({ status: 409, code: 'airgap' });
   });
 
   it('factory reset returns the box to setup', async () => {

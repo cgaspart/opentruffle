@@ -46,6 +46,27 @@ export function bareName(name: string): string {
   return parts.length >= 3 ? parts.slice(2).join('.') : name;
 }
 
+/**
+ * Local, side-effect-free read-only built-in tools safe for unattended polling (`live.tool`) and
+ * schedule gates (`gate_tool`). Excludes mutating built-ins (`notify_user`, `schedule_*`,
+ * `memory_write`, `profile_set`, `home_card_*`, `browser_*`, `long_context_job`, `tool_run`, etc.),
+ * outbound-network built-ins (`web_fetch`, `web_search`), and self-authored `user_tools` (CR-1, MD-4, N-MD-12).
+ */
+export const READ_ONLY_BUILTIN_TOOLS: ReadonlySet<string> = new Set([
+  'schedule_list',
+  'connection_status',
+  'threads_list',
+  'memory_search',
+  'history_search',
+  'history_read',
+  'history_expand',
+  'map_query',
+  'tools_find',
+  'skill_read',
+  'attachment_read',
+  'doc_extract',
+]);
+
 /** Whether an app tool only reads (mirrors the permission gate's `isWrite`, §4.3). */
 export function isReadOnlyTool(t: Pick<IndexedTool, 'name' | 'annotations'>): boolean {
   const a = t.annotations;
@@ -55,6 +76,17 @@ export function isReadOnlyTool(t: Pick<IndexedTool, 'name' | 'annotations'>): bo
     a.payment !== true &&
     !ALWAYS_WRITE_PATTERNS.some((re) => re.test(bareName(t.name)))
   );
+}
+
+/**
+ * Fail-closed check for read-only tools used unattended (live-card polling, schedule gates,
+ * card-action read classification): requires EITHER an indexed app tool with `isReadOnlyTool(t)`
+ * OR explicit membership in `READ_ONLY_BUILTIN_TOOLS`.
+ */
+export function isAllowedReadOnlyTool(db: SqlDb, toolName: string): boolean {
+  if (READ_ONLY_BUILTIN_TOOLS.has(toolName)) return true;
+  const t = indexedTool(db, toolName);
+  return t !== undefined && isReadOnlyTool(t);
 }
 
 /** One indexed tool by qualified name (undefined for built-ins and unknown names). */

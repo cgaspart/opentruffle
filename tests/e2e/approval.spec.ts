@@ -58,11 +58,10 @@ test.describe('approvals', () => {
     const result = nodes.nodes.filter((n) => n.role === 'tool' && n.kind === 'tool_result').at(-1);
     expect(result?.content ?? '').toMatch(/reject/i);
     expect(await stack.scenarios()).toContain('devworld-approval-after');
-    // ...and kept it: after a reload the card is no longer actionable. (The contract has no
-    // `GET /approvals/:id`, so a cold page knows only that it was decided, not which way.)
+    // ...and kept it: after a reload the card reflects the persisted rejection and is not actionable.
     await page.reload();
     const reloaded = page.getByTestId('approval').last();
-    await expect(reloaded).toHaveAttribute('data-state', /^(decided|rejected)$/);
+    await expect(reloaded).toHaveAttribute('data-state', 'rejected');
     await expect(reloaded.getByRole('button', { name: 'Approve' })).toHaveCount(0);
     await expect(reloaded.getByRole('button', { name: 'Reject' })).toHaveCount(0);
   });

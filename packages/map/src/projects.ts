@@ -18,8 +18,10 @@ import type { CardStore, MapItem, MapProjectResult } from '@opentruffle/shared';
 import { errorMessage, type MapContext, type MapTuning, truncate } from './context.js';
 import { isMoodboardItemId } from './items.js';
 import { enqueueRebuild } from './job.js';
-import { findProjectEntity, hasTable, type Moodboards, normalizeAlias } from './moodboards.js';
+import { findProjectEntity, hasTable, MOODBOARD_MIN_IMAGES, type Moodboards, normalizeAlias } from './moodboards.js';
+import { queryTerms } from './query.js';
 import type { Repo } from './repo.js';
+import { MAP_DIM, normalizeQueryVec } from './vec.js';
 
 export const PROJECT_LINK_REL = 'project_item';
 
@@ -79,9 +81,10 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning, b
   }
 
   async function gather(query: string, entityId: string | null): Promise<MapItem[]> {
-    let v: Float32Array | undefined;
+    let v: Float32Array | null = null;
     try {
-      [v] = await ctx.embed.embed([query], 'query');
+      const [raw] = await ctx.embed.embed([query], 'query');
+      v = normalizeQueryVec(raw, MAP_DIM);
     } catch (err) {
       ctx.log.warn('map: project query embedding failed', { err: errorMessage(err) });
     }
@@ -97,13 +100,13 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning, b
         : [],
     );
     let ids: string[];
-    if (v && v.length > 0) {
+    if (v) {
       const rows = repo.nearest(v, 'all', 120);
       const top = rows.find((r) => r.id !== self)?.sim ?? 0;
       const floor = Math.max(tuning.queryMinCosine, top * tuning.projectRelative);
       ids = rows.filter((r) => r.id !== self && r.sim >= floor).map((r) => r.id);
     } else {
-      ids = repo.lexical(query.split(/\s+/), 'all', 120).filter((id) => id !== self);
+      ids = repo.lexical(queryTerms(query), 'all', 120).filter((id) => id !== self);
     }
     // Mood boards are collages of other items (their images are candidates on their own): filing
     // one would file every image on it without the user seeing them.
@@ -141,11 +144,10 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning, b
     return filed;
   }
 
-  /** The project's mood board, once two or more of its filed items are saved images. */
-  function moodboard(entityId: string, name: string, items: readonly MapItem[]): void {
-    if (!items.some((i) => i.item_type === 'image')) return;
+  /** The project's mood board, once two or more of its filed items are saved images (handles 1+1 filings). */
+  function moodboard(entityId: string, name: string): void {
     const all = boards.projectImages(entityId);
-    if (all.length < 2) return;
+    if (all.length < MOODBOARD_MIN_IMAGES) return;
     boards.save({
       title: `${name} mood board`,
       query: null,
@@ -212,10 +214,12 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning, b
         );
         const p = ensure();
         const filed = file(p.id, items);
-        try {
-          moodboard(p.id, name, items);
-        } catch (err) {
-          ctx.log.warn('map: project mood board failed', { err: errorMessage(err) });
+        if (filed > 0) {
+          try {
+            moodboard(p.id, name);
+          } catch (err) {
+            ctx.log.warn('map: project mood board failed', { err: errorMessage(err) });
+          }
         }
         if (cards) dismissConfirmation(cards, name, req.card_id);
         return outcome(p.id, items, filed, null, p.created);
@@ -225,7 +229,15 @@ export function createProjects(ctx: MapContext, repo: Repo, tuning: MapTuning, b
       if (candidates.length === 0 || !cards) {
         // Nothing to confirm (no matches yet, or no confirmation surface): start the project and file at once.
         const p = ensure();
-        return outcome(p.id, candidates, candidates.length ? file(p.id, candidates) : 0, null, p.created);
+        const filed = candidates.length ? file(p.id, candidates) : 0;
+        if (filed > 0) {
+          try {
+            moodboard(p.id, name);
+          } catch (err) {
+            ctx.log.warn('map: project mood board failed', { err: errorMessage(err) });
+          }
+        }
+        return outcome(p.id, candidates, filed, null, p.created);
       }
       const entityId = existing ?? ctx.newId();
       const card = cards.upsert({

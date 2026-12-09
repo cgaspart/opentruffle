@@ -7,6 +7,8 @@
  * fail with {@link SlackUncertainError} instead of risking a duplicate.
  */
 
+import { DEFAULT_MAX_JSON_BYTES, readLimited } from '../web/http.js';
+
 export const SLACK_API_BASE = 'https://slack.com/api';
 
 /** `error` codes that mean the token itself is no longer usable (A5: counts toward needs_auth). */
@@ -163,6 +165,7 @@ export class SlackClient {
       try {
         res = await this.o.fetch(`${this.base}/${method}`, {
           method: 'POST',
+          redirect: 'error',
           headers: {
             authorization: `Bearer ${this.o.token}`,
             'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
@@ -196,8 +199,11 @@ export class SlackClient {
       }
       let json: (T & SlackResponse) | undefined;
       try {
-        json = (await res.json()) as T & SlackResponse;
-      } catch {
+        const { text, truncated } = await readLimited(res, DEFAULT_MAX_JSON_BYTES);
+        if (truncated) throw new SlackApiError(method, `http_${res.status}_too_large`);
+        json = JSON.parse(text) as T & SlackResponse;
+      } catch (err) {
+        if (err instanceof SlackApiError) throw err;
         throw new SlackApiError(method, `http_${res.status}_invalid_json`);
       }
       if (!json || typeof json !== 'object') throw new SlackApiError(method, 'invalid_response');

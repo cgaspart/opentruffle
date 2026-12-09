@@ -4,6 +4,7 @@ import {
   type BrowserErrorCode,
   cancelled,
   checkProfile,
+  MAX_SCREENSHOT_BYTES,
   type PageInfo,
   type ProfileStatus,
   type Snapshot,
@@ -43,6 +44,43 @@ const CODES = new Set<BrowserErrorCode>([
   'failed',
 ]);
 
+/** Maximum JSON response size from the control server (accommodates a 12 MiB base64 PNG + metadata). */
+const MAX_RESPONSE_BYTES = Math.ceil((MAX_SCREENSHOT_BYTES * 4) / 3) + 1024 * 1024;
+
+async function readLimitedText(res: Response, maxBytes: number): Promise<string> {
+  const lenHeader = res.headers.get('content-length');
+  if (lenHeader && Number(lenHeader) > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new BrowserError(
+      'failed',
+      `browser service response exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`,
+    );
+  }
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new BrowserError(
+          'failed',
+          `browser service response exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
 export function createHttpDriver(o: HttpDriverOptions): BrowserDriver {
   const doFetch = o.fetch ?? globalThis.fetch;
   const base = o.baseUrl.replace(/\/+$/, '');
@@ -73,8 +111,10 @@ export function createHttpDriver(o: HttpDriverOptions): BrowserDriver {
     }
     let json: unknown = null;
     try {
-      json = await res.json();
-    } catch {
+      const text = await readLimitedText(res, MAX_RESPONSE_BYTES);
+      json = text ? JSON.parse(text) : null;
+    } catch (err) {
+      if (err instanceof BrowserError) throw err;
       if (signal?.aborted) throw cancelled();
       if (deadline.aborted) throw new BrowserError('timeout', 'the browser did not answer in time');
       json = null;
@@ -114,7 +154,20 @@ export function createHttpDriver(o: HttpDriverOptions): BrowserDriver {
         { full_page: so.fullPage === true },
         so.signal,
       );
-      return { url: r.url, title: r.title, png: Buffer.from(r.png_base64, 'base64') };
+      if (typeof r.png_base64 !== 'string' || r.png_base64.length > Math.ceil((MAX_SCREENSHOT_BYTES * 4) / 3) + 4) {
+        throw new BrowserError(
+          'failed',
+          `screenshot exceeds ${Math.round(MAX_SCREENSHOT_BYTES / (1024 * 1024))} MiB limit`,
+        );
+      }
+      const png = Buffer.from(r.png_base64, 'base64');
+      if (png.length > MAX_SCREENSHOT_BYTES) {
+        throw new BrowserError(
+          'failed',
+          `screenshot exceeds ${Math.round(MAX_SCREENSHOT_BYTES / (1024 * 1024))} MiB limit`,
+        );
+      }
+      return { url: r.url, title: r.title, png };
     },
     async close(profile) {
       if (profile === undefined) await call('POST', '/close-all', {});

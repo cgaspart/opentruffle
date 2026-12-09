@@ -13,6 +13,7 @@
  * plus any `EngineArgs.env` entries. The Quadlets reference this file with `EnvironmentFile=`.
  */
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sleep } from '@opentruffle/kernel';
@@ -39,6 +40,7 @@ import {
   initialAdapterScales,
   type LlamaCppEngine,
   loraArgs,
+  rerankEngineArgs,
   shellJoin,
   shellSplit,
 } from './llamacpp.js';
@@ -52,21 +54,31 @@ import {
   missingModelFiles,
   PROFILES,
 } from './profiles.js';
+import { createRerankEngineClient } from './rerank.js';
 
-export type CommandRunner = (cmd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
+export type CommandRunner = (
+  cmd: string,
+  args: string[],
+  signal?: AbortSignal,
+) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 /** Default runner: execFile without a shell; never rejects on a non-zero exit. */
-export const execRunner: CommandRunner = (cmd, args) =>
+export const execRunner: CommandRunner = (cmd, args, signal) =>
   new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 120_000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const code =
-        err && typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
-          ? ((err as unknown as { code: number }).code as number)
-          : err
-            ? 1
-            : 0;
-      resolve({ code, stdout: String(stdout), stderr: String(stderr || (err && !stdout ? err.message : '')) });
-    });
+    execFile(
+      cmd,
+      args,
+      { timeout: 120_000, maxBuffer: 4 * 1024 * 1024, ...(signal ? { signal } : {}) },
+      (err, stdout, stderr) => {
+        const code =
+          err && typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
+            ? ((err as unknown as { code: number }).code as number)
+            : err
+              ? 1
+              : 0;
+        resolve({ code, stdout: String(stdout), stderr: String(stderr || (err && !stdout ? err.message : '')) });
+      },
+    );
   });
 
 export class SupervisorError extends Error {
@@ -132,6 +144,7 @@ export interface SupervisorOptions extends InferenceDeps {
 }
 
 export interface SupervisorControl extends Supervisor {
+  start(unit: EngineUnit, args?: EngineArgs, o?: { signal?: AbortSignal }): Promise<void>;
   /**
    * Switch to `profile`: check its model files and memory budget first, stop the inference units
    * it does not use, then start (or restart with the new launch env) its units. On failure the
@@ -142,11 +155,11 @@ export interface SupervisorControl extends Supervisor {
   profile(): EngineProfile;
   /** The launch argv/env that start() would write for a unit. */
   launchEnv(unit: EngineUnit, args?: EngineArgs): Record<string, string>;
-  /** Wait until the unit's probe reports ok (throws on timeout or unit failure). */
-  waitHealthy(unit: EngineUnit, timeoutMs?: number): Promise<void>;
+  /** Wait until the unit's probe reports ok (throws on timeout, abort or unit failure). */
+  waitHealthy(unit: EngineUnit, timeoutMs?: number, signal?: AbortSignal): Promise<void>;
 }
 
-const INFERENCE_UNITS: readonly EngineUnit[] = ['ot-llm-core', 'ot-llm-embed', 'ot-gufo'];
+const INFERENCE_UNITS: readonly EngineUnit[] = ['ot-llm-core', 'ot-llm-embed', 'ot-llm-rerank', 'ot-gufo'];
 
 /** Raised when a start (or its health wait) was cancelled because a stop of that unit came in. */
 export class StartCancelledError extends SupervisorError {
@@ -295,10 +308,14 @@ function defaultProbes(o: SupervisorOptions): Partial<Record<EngineUnit, EngineP
   });
   const core = createLlamaCppEngine({ ...base, baseUrl: o.config.engines.core_url });
   const embed = createEmbedEngineClient({ ...base, baseUrl: o.config.engines.embed_url });
+  const rerank = o.config.engines.rerank_url
+    ? createRerankEngineClient({ ...base, baseUrl: o.config.engines.rerank_url })
+    : undefined;
   const gufo = createOpenAICompatClient({ ...base, baseUrl: o.config.engines.gufo_url });
   return {
     'ot-llm-core': llamaProbe(core),
     'ot-llm-embed': { health: embed.health },
+    ...(rerank ? { 'ot-llm-rerank': { health: rerank.health } } : {}),
     'ot-gufo': { health: gufo.health },
     // SearXNG serves its health check on /healthz (it has no /health route).
     'ot-searxng': httpHealthProbe(joinUrl(o.config.engines.searxng_url, '/healthz'), {
@@ -350,10 +367,10 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
 
   const svc = (unit: EngineUnit) => `${unit}.service`;
 
-  async function systemctlCmd(args: string[], unit?: EngineUnit) {
+  async function systemctlCmd(args: string[], unit?: EngineUnit, signal?: AbortSignal) {
     const full = ['--user', ...args];
     log.debug('systemctl', { args: full });
-    const r = await run(systemctl, full);
+    const r = signal ? await run(systemctl, full, signal) : await run(systemctl, full);
     return { ...r, unit };
   }
 
@@ -415,7 +432,11 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     if (active + need > budget) throw new AdmissionError(unit, need, active, budget);
   }
 
-  function launchEnv(unit: EngineUnit, args: EngineArgs = {}): Record<string, string> {
+  function launchEnv(
+    unit: EngineUnit,
+    args: EngineArgs = {},
+    opts?: { resetScales?: boolean },
+  ): Record<string, string> {
     const profile = profileOf();
     const extra = args.extra ?? [];
     const env: Record<string, string> = {};
@@ -423,8 +444,17 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
       const files = coreModelFiles(manifest(), profile);
       const previous = readEnvFile(join(envDir, `${unit}.env`));
       const loraList = coreAdapters ? loraArgs(coreAdapters, dataDir) : shellSplit(previous.OT_LORA_ARGS ?? '');
-      const scales = coreAdapters ? formatScales(initialAdapterScales(coreAdapters)) : (previous.OT_LORA_SCALES ?? '');
-      env.OT_LORA_ARGS = shellJoin(loraList);
+      const loraJoined = shellJoin(loraList);
+      // Preserve persisted OT_LORA_SCALES (e.g. updated by an instant rollback) across non-adapter
+      // restarts like long-context jobs, unless restartCore explicitly resets them.
+      const keepPrevScales =
+        !opts?.resetScales && previous.OT_LORA_SCALES !== undefined && previous.OT_LORA_ARGS === loraJoined;
+      const scales = keepPrevScales
+        ? (previous.OT_LORA_SCALES ?? '')
+        : coreAdapters
+          ? formatScales(initialAdapterScales(coreAdapters))
+          : (previous.OT_LORA_SCALES ?? '');
+      env.OT_LORA_ARGS = loraJoined;
       env.OT_LORA_SCALES = scales;
       env.OT_ENGINE_ARGS = shellJoin([
         ...coreEngineArgs({
@@ -438,6 +468,8 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
       ]);
     } else if (unit === 'ot-llm-embed') {
       env.OT_ENGINE_ARGS = shellJoin([...embedEngineArgs(), ...extra]);
+    } else if (unit === 'ot-llm-rerank') {
+      env.OT_ENGINE_ARGS = shellJoin([...rerankEngineArgs(), ...extra]);
     } else if (unit === 'ot-gufo') {
       const gufoProfile: EngineProfile = PROFILES[profile].engine === 'gufo' ? profile : 'turbo';
       const files = gufoModelFiles(manifest(), gufoProfile, maxPackage);
@@ -462,20 +494,22 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
 
   function writeFileAtomic(path: string, text: string): void {
     mkdirSync(envDir, { recursive: true });
-    const tmp = `${path}.tmp-${process.pid}`;
+    const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
     writeFileSync(tmp, text, { mode: 0o640 });
     renameSync(tmp, path);
   }
 
-  function writeLaunchEnv(unit: EngineUnit, args?: EngineArgs): void {
-    writeFileAtomic(join(envDir, `${unit}.env`), envFileText(launchEnv(unit, args)));
+  function writeLaunchEnv(unit: EngineUnit, args?: EngineArgs, opts?: { resetScales?: boolean }): void {
+    writeFileAtomic(join(envDir, `${unit}.env`), envFileText(launchEnv(unit, args, opts)));
   }
 
-  async function waitHealthy(unit: EngineUnit, timeoutMs = healthTimeout): Promise<void> {
+  async function waitHealthy(unit: EngineUnit, timeoutMs = healthTimeout, signal?: AbortSignal): Promise<void> {
     const probe = probes[unit];
     if (!probe) return;
-    if (stopRequested(unit)) throw new StartCancelledError(unit);
+    if (stopRequested(unit) || signal?.aborted) throw new StartCancelledError(unit);
     const ac = new AbortController();
+    const onAbort = () => ac.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
     let waits = healthWaits.get(unit);
     if (!waits) {
       waits = new Set();
@@ -487,7 +521,7 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
       let last: EngineHealth | undefined;
       for (;;) {
         last = await probe.health();
-        if (ac.signal.aborted) throw new StartCancelledError(unit);
+        if (ac.signal.aborted || signal?.aborted) throw new StartCancelledError(unit);
         if (last.status === 'ok') return;
         if (managed) {
           const st = mapActiveState((await showUnit(unit)).ActiveState);
@@ -507,6 +541,7 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
         }
       }
     } finally {
+      signal?.removeEventListener('abort', onAbort);
       waits.delete(ac);
     }
   }
@@ -526,22 +561,23 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     unit: EngineUnit,
     args?: EngineArgs,
     verb: 'start' | 'restart' = 'start',
-    opts: { preserveEnv?: boolean } = {},
+    opts: { preserveEnv?: boolean; resetScales?: boolean; signal?: AbortSignal } = {},
   ) {
-    if (stopRequested(unit)) throw new StartCancelledError(unit);
+    if (stopRequested(unit) || opts.signal?.aborted) throw new StartCancelledError(unit);
     if (!managed) {
       log.info('engines are managed externally (engines.supervisor = none); waiting for health only', { unit });
-      await waitHealthy(unit);
+      await waitHealthy(unit, healthTimeout, opts.signal);
       return;
     }
     await admit(unit, args);
-    if (!opts.preserveEnv) writeLaunchEnv(unit, args);
-    const r = await systemctlCmd([verb, svc(unit)], unit);
+    if (!opts.preserveEnv) writeLaunchEnv(unit, args, { resetScales: opts.resetScales });
+    const r = await systemctlCmd([verb, svc(unit)], unit, opts.signal);
+    if (opts.signal?.aborted) throw new StartCancelledError(unit);
     if (r.code !== 0) {
       throw new SupervisorError(`systemctl ${verb} ${svc(unit)} failed (${r.code}): ${r.stderr.trim()}`, unit);
     }
     log.info(`engine ${verb}ed`, { unit });
-    await waitHealthy(unit);
+    await waitHealthy(unit, healthTimeout, opts.signal);
     if (unit === 'ot-llm-core') {
       // llama-server loads --lora adapters at scale 0 (--lora-init-without-apply): apply the scales.
       const scales = parseScales(readEnvFile(join(envDir, `${unit}.env`)).OT_LORA_SCALES ?? '');
@@ -623,6 +659,14 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
   async function applyProfileLocked(profile: EngineProfile): Promise<void> {
     const spec = PROFILES[profile];
     const prev = currentProfile;
+    const before = new Map<EngineUnit, boolean>();
+    for (const u of INFERENCE_UNITS) before.set(u, await isActive(u));
+    const targetUnits: EngineUnit[] = [
+      ...spec.units,
+      ...(spec.optionalUnits ?? []).filter(
+        (u) => before.get(u) === true || (u === 'ot-llm-rerank' && Boolean(o.config.engines.rerank_url)),
+      ),
+    ];
     if (managed) {
       // Everything that can be known up front is checked before a single unit is touched.
       const missing = missingModelFiles(manifest(), profile, maxPackage);
@@ -633,20 +677,22 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
         );
       }
       let total = 0;
-      for (const u of spec.units) {
+      for (const u of targetUnits) {
         const need = PROFILES[profile].memoryBytes[u] ?? 0;
         if (total + need > budget) throw new AdmissionError(u, need, total, budget);
         total += need;
       }
     }
-    const before = new Map<EngineUnit, boolean>();
-    for (const u of INFERENCE_UNITS) before.set(u, await isActive(u));
     log.info('applying engine profile', { from: prev, to: profile });
 
     currentProfile = profile;
     try {
-      for (const u of INFERENCE_UNITS) if (!spec.units.includes(u)) await stopUnit(u);
-      for (const u of spec.units) await ensureRunning(u, before.get(u) === true);
+      for (const u of INFERENCE_UNITS) {
+        if (targetUnits.includes(u)) continue;
+        if (u === 'ot-llm-rerank' && !before.get(u)) continue;
+        await stopUnit(u);
+      }
+      for (const u of targetUnits) await ensureRunning(u, before.get(u) === true);
       await o.onProfileChange?.(profile);
       log.info('engine profile applied', { profile });
     } catch (e) {
@@ -655,7 +701,7 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
       log.error('engine profile switch failed; rolling back', { from: prev, to: profile, err: cause });
       const problems: string[] = [];
       // Stop what the new profile started, then bring back what ran before with its old env.
-      for (const u of spec.units) {
+      for (const u of targetUnits) {
         if (before.get(u)) continue;
         await stopUnit(u).catch((err: unknown) => problems.push(`stop ${u}: ${(err as Error).message}`));
       }
@@ -695,7 +741,7 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     }
     coreAdapters = { ...adapters };
     try {
-      await startUnit('ot-llm-core', undefined, 'restart');
+      await startUnit('ot-llm-core', undefined, 'restart', { resetScales: true });
     } catch (e) {
       // Never keep an adapter set the engine failed with: a later plain start, or systemd's
       // Restart=always reading the env file, would load it again.
@@ -724,7 +770,7 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
   }
 
   return {
-    start: (unit, args) => serial(() => startUnit(EngineUnit.parse(unit), args)),
+    start: (unit, args, opt) => serial(() => startUnit(EngineUnit.parse(unit), args, 'start', opt)),
     stop: (unit) => {
       const u = EngineUnit.parse(unit);
       // Cancel a start of this unit that is still waiting for health instead of queueing behind it.

@@ -192,23 +192,140 @@ export function decodeEntities(s: string): string {
   return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
     if (e[0] === '#') {
       const code = e[1] === 'x' || e[1] === 'X' ? Number.parseInt(e.slice(2), 16) : Number.parseInt(e.slice(1), 10);
-      return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : m;
+      return Number.isFinite(code) && code > 0 && code < 0x110000 && !(code >= 0xd800 && code <= 0xdfff)
+        ? String.fromCodePoint(code)
+        : m;
     }
     return ENTITIES[e.toLowerCase()] ?? m;
   });
 }
 
+const DROP_MAIL_BLOCKS = new Set(['head', 'style', 'script', 'title']);
+const isTagBoundary = (ch: string | undefined): boolean =>
+  ch === undefined ||
+  ch === '>' ||
+  ch === '/' ||
+  ch === ' ' ||
+  ch === '\t' ||
+  ch === '\n' ||
+  ch === '\r' ||
+  ch === '\f';
+
+/** Linear-time pass stripping HTML comments and `<head>`/`<style>`/`<script>`/`<title>` blocks (MD-6). */
+function stripCommentsAndBlocks(html: string): string {
+  const lower = html.toLowerCase();
+  const out: string[] = [];
+  let i = 0;
+  const len = html.length;
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      out.push(html.slice(i));
+      break;
+    }
+    if (lt > i) out.push(html.slice(i, lt));
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      if (end === -1) break;
+      i = end + 3;
+      continue;
+    }
+    let nameEnd = lt + 1;
+    while (nameEnd < len) {
+      const c = lower.charCodeAt(nameEnd);
+      if (c >= 97 && c <= 122) nameEnd++;
+      else break;
+    }
+    const tag = lower.slice(lt + 1, nameEnd);
+    if (DROP_MAIL_BLOCKS.has(tag) && isTagBoundary(html[nameEnd])) {
+      const openEnd = html.indexOf('>', nameEnd);
+      if (openEnd === -1) break;
+      const closeNeedle = `</${tag}`;
+      let searchFrom = openEnd + 1;
+      let closedAt = -1;
+      while (searchFrom < len) {
+        const idx = lower.indexOf(closeNeedle, searchFrom);
+        if (idx === -1) break;
+        let p = idx + closeNeedle.length;
+        while (p < len && (html[p] === ' ' || html[p] === '\t' || html[p] === '\n' || html[p] === '\r')) p++;
+        if (html[p] === '>') {
+          closedAt = p + 1;
+          break;
+        }
+        searchFrom = idx + closeNeedle.length;
+      }
+      if (closedAt === -1) break;
+      i = closedAt;
+      continue;
+    }
+    out.push('<');
+    i = lt + 1;
+  }
+  return out.join('');
+}
+
+/** Linear-time pass turning `<a href="...">text</a>` into `text (url)` without quadratic backtracking (MD-6). */
+function flattenAnchorsLinear(html: string): string {
+  const lower = html.toLowerCase();
+  const out: string[] = [];
+  let i = 0;
+  const len = html.length;
+  while (i < len) {
+    const lt = lower.indexOf('<a', i);
+    if (lt === -1) {
+      out.push(html.slice(i));
+      break;
+    }
+    if (!isTagBoundary(html[lt + 2])) {
+      out.push(html.slice(i, lt + 2));
+      i = lt + 2;
+      continue;
+    }
+    const openEnd = html.indexOf('>', lt + 2);
+    if (openEnd === -1) {
+      out.push(html.slice(i));
+      break;
+    }
+    // Find closing </a...> linearly; if none exists anywhere later, stop searching for anchors.
+    let closeStart = -1;
+    let closeEnd = -1;
+    let searchFrom = openEnd + 1;
+    while (searchFrom < len) {
+      const idx = lower.indexOf('</a', searchFrom);
+      if (idx === -1) break;
+      let p = idx + 3;
+      while (p < len && (html[p] === ' ' || html[p] === '\t' || html[p] === '\n' || html[p] === '\r')) p++;
+      if (html[p] === '>') {
+        closeStart = idx;
+        closeEnd = p + 1;
+        break;
+      }
+      searchFrom = idx + 3;
+    }
+    if (closeStart === -1) {
+      out.push(html.slice(i));
+      break;
+    }
+    out.push(html.slice(i, lt));
+    const openTag = html.slice(lt + 2, openEnd);
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(openTag);
+    const inner = html.slice(openEnd + 1, closeStart);
+    if (hrefMatch) {
+      const href = decodeEntities(hrefMatch[1] ?? hrefMatch[2] ?? '').trim();
+      const text = inner.replace(/<[^>]+>/g, '').trim();
+      if (!href || href.startsWith('mailto:') || /^#/.test(href)) out.push(text);
+      else out.push(text && decodeEntities(text) !== href ? `${text} (${href})` : href);
+    } else {
+      out.push(inner);
+    }
+    i = closeEnd;
+  }
+  return out.join('');
+}
+
 /** A readable plain-text rendering of an HTML email body (links kept as `text (url)`). */
 export function htmlToText(html: string): string {
-  let s = html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(head|style|script|title)\b[\s\S]*?<\/\1\s*>/gi, '')
-    .replace(/<a\b[^>]*?href\s*=\s*("([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a\s*>/gi, (_m, _q, d, s1, inner: string) => {
-      const href = decodeEntities(d ?? s1 ?? '').trim();
-      const text = inner.replace(/<[^>]+>/g, '').trim();
-      if (!href || href.startsWith('mailto:') || /^#/.test(href)) return text;
-      return text && decodeEntities(text) !== href ? `${text} (${href})` : href;
-    })
+  let s = flattenAnchorsLinear(stripCommentsAndBlocks(html))
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<li\b[^>]*>/gi, '\n• ')
     .replace(/<\/(p|div|h[1-6]|tr|table|ul|ol|blockquote|section|article|header|footer)\s*>/gi, '\n')

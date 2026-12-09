@@ -109,6 +109,11 @@ export function useDismissCard() {
 
 const engaged = new Set<string>();
 
+/** Clear per-session engagement tracking (on sign-out / factory reset). */
+export function resetEngagedCards(): void {
+  engaged.clear();
+}
+
 /**
  * Record engagement once per card per app session (§4.8: engagement rates by kind feed the
  * reflector). Failures are ignored: engagement is a signal, not something the person did wrong.

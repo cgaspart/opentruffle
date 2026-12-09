@@ -255,6 +255,12 @@ def _mutations() -> list[tuple[str, str, Any]]:
         {"schema_version": 1, "likelihood": [{**_result().model_dump(), "measure": "bleu"}], "personalization": []},
         lambda d: None,
     )
+    mut(
+        "evals: negative se",
+        "trainer-evals",
+        {"schema_version": 1, "likelihood": [{**_result().model_dump(), "se": -0.1}], "personalization": []},
+        lambda d: None,
+    )
     mut("metrics: missing adapter_dir", "trainer-metrics", {"schema_version": 1, "gguf_path": None}, lambda d: None)
     return cases
 
@@ -381,8 +387,14 @@ def test_fixture_config_file_is_valid() -> None:
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 def test_non_finite_numbers_are_refused_not_written_as_null(bad: float) -> None:
     # pydantic wraps the NonFiniteValueError in a PydanticSerializationError; both are ValueErrors.
-    with pytest.raises(ValueError, match=r"EvalResult.se is .*; contract numbers must be finite"):
-        _result(se=bad).model_dump(mode="json")
+    with pytest.raises(ValueError, match=r"EvalResult\.candidate is .*; contract numbers must be finite"):
+        _result(candidate=bad).model_dump(mode="json")
+    if bad == float("inf"):
+        with pytest.raises(ValueError, match=r"EvalResult\.se is .*; contract numbers must be finite"):
+            _result(se=bad).model_dump(mode="json")
+    else:
+        with pytest.raises(ValidationError):
+            _result(se=bad)
     with pytest.raises(ValueError, match=r"MetricLine\.value"):
         MetricLine(type="metric", name="train_loss", value=bad).to_json()
     # Nested: an evals file carrying a bad result fails too.

@@ -1,4 +1,4 @@
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { newId } from '@opentruffle/kernel';
@@ -35,6 +35,7 @@ import {
   type AppsRepo,
   type AppsRuntime,
   appDataDir,
+  createAppLocker,
   createAppsRepo,
   createForegroundRegistry,
   type ForegroundRegistry,
@@ -45,8 +46,8 @@ import { notifyConvo } from './convo.js';
 import { type ContextSocketServer, createAppsHttp, createContextSocketServer, type DataSource } from './http.js';
 import { createInstaller, InstallError, type Installer } from './installer.js';
 import { createMcpPool, type McpPool } from './mcp-manager.js';
-import { clientMetadataUrlFor, OAuthError } from './oauth.js';
-import { executePurge, hasTable, leftoverAppDirs, type PurgeScope, planPurge } from './purge.js';
+import { clientMetadataUrlFor, isPublicRedirectUri, OAuthError } from './oauth.js';
+import { executePurge, hasTable, leftoverAppDirs, type PurgeScope, planPurge, safeRemoveAppPath } from './purge.js';
 import { type Exec, nodeExec } from './runners/exec.js';
 import { CONTAINER_CONTEXT_SOCKET, createPodmanRunner, type PodmanRunner } from './runners/podman.js';
 import { createProcessRunner } from './runners/process.js';
@@ -321,6 +322,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   });
   const foreground = createForegroundRegistry(() => rt, { keepAliveMs });
   const supervisor = createSupervisor(() => rt);
+  const appLock = createAppLocker();
   Object.assign(rt, {
     deps,
     db: deps.db,
@@ -341,6 +343,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     foreground,
     supervisor,
     refreshing: new Map(),
+    withAppLock: appLock,
     builtins: new Map(deps.builtinApps.map((b) => [b.manifest.bundle_id, b])),
     ...(deps.convo ? { convo: deps.convo } : {}),
     authFailed: (id: string, detail?: string) => recordAuthFailure(rt, id, detail),
@@ -358,23 +361,33 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   /**
    * Delete what a source contributed and every copy the box made of it (purge.ts): context items,
    * their search chunks, the Bulletin nodes triage made, cards citing them, context-map items and
-   * entity links; memories citing only those nodes are retired. The count of items deleted.
+   * entity links; memories citing only those nodes are retracted and orphaned attachments pruned.
+   * Planning and execution run atomically in one transaction; UI/bus events emit only after commit.
    */
   const purgeContext = (scope: PurgeScope): number => {
-    const plan = planPurge(deps.db, scope);
-    if (!plan) return 0;
     try {
+      const committed = deps.db.transaction(() => {
+        const plan = planPurge(deps.db, scope);
+        if (!plan) return null;
+        const res = executePurge(deps.db, plan, deps.clock.now());
+        return { plan, res };
+      })();
+      if (!committed) return 0;
+      const { plan, res: r } = committed;
       for (const c of plan.cards) {
         if (!c.active) continue;
         try {
-          deps.cards.remove(c.id); // card.removed for open Home screens
+          deps.cards.remove(c.id);
         } catch (err) {
           log.warn('could not remove a card of purged data', { card: c.id, err: String(err) });
         }
+        // CardRepo.remove() skips emitting once the row was deleted inside the transaction; emit
+        // post-commit so open Home screens drop the card immediately.
+        deps.bus.emit('card.removed', { id: c.id, reason: 'removed' });
       }
-      const r = deps.db.transaction(() => executePurge(deps.db, plan, deps.clock.now()))();
-      for (const id of r.retiredMemories)
-        deps.bus.emit('memory.changed', { entity: 'memory', op: 'retire', id, cause: 'source deleted' });
+      for (const id of r.retiredMemories) {
+        deps.bus.emit('memory.changed', { entity: 'memory', op: 'retire', id, cause: 'deleted' });
+      }
       if (r.mapItems > 0) {
         const views = hasTable(deps.db, 'map_state')
           ? deps.db.prepare<{ view: 'all' | 'now'; epoch: number }>('SELECT view, epoch FROM map_state').all()
@@ -390,6 +403,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
         cards: r.cards,
         map_items: r.mapItems,
         retired_memories: r.retiredMemories.length,
+        deleted_attachments: r.deletedAttachments.length,
       });
       return r.items;
     } catch (err) {
@@ -402,7 +416,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   const dropLeftoverAppDir = (appId: string) => {
     if (repo.app(appId)) return;
     const left = deps.db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM context_items WHERE app_id = ?').get(appId);
-    if (!left?.n) rmSync(join(rt.appsDir, appId), { recursive: true, force: true });
+    if (!left?.n) safeRemoveAppPath(rt.appsDir, appId);
   };
 
   /** Every source of context on the box, removed apps and connections included (O10). */
@@ -413,16 +427,29 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
          FROM context_items GROUP BY app_id, connection_id ORDER BY app_id, connection_id`,
       )
       .all();
+    // Self-authored sandbox tools ingest context under `app_id = 'tool.<name>'` (N-MD-9).
+    const liveTools = hasTable(deps.db, 'user_tools')
+      ? new Map(
+          deps.db
+            .prepare<{ name: string }>('SELECT name FROM user_tools')
+            .all()
+            .map((t) => [`tool.${t.name}`, t.name]),
+        )
+      : new Map<string, string>();
     // Uninstalled apps whose files (settings, data) are all that is left. Their manifest also
     // names a removed app that still has items, so the list never falls back to a bare bundle id.
     const leftovers = leftoverAppDirs(rt.appsDir, (id) => repo.app(id) !== undefined);
     const leftoverNames = new Map(leftovers.map((d) => [d.id, d.name]));
     const nameOf = (appId: string): string | null =>
-      repo.app(appId)?.name ?? leftoverNames.get(appId) ?? rt.builtins.get(appId)?.manifest.name ?? null;
+      repo.app(appId)?.name ??
+      leftoverNames.get(appId) ??
+      rt.builtins.get(appId)?.manifest.name ??
+      liveTools.get(appId) ??
+      null;
     const sources: DataSource[] = rows.map((r) => {
       const app = repo.app(r.app_id);
       const conn = r.connection_id ? repo.connection(r.connection_id) : undefined;
-      const live = r.connection_id ? conn !== undefined : app !== undefined;
+      const live = r.connection_id ? conn !== undefined : app !== undefined || liveTools.has(r.app_id);
       return {
         app_id: r.app_id,
         app_name: nameOf(r.app_id),
@@ -468,7 +495,7 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
       if (!conn && appId === null) return { deleted: 0, found: false };
       const deleted = purgeContext({ appId, connectionId: id, sourceGone: !conn });
       if (!conn && appId) {
-        rmSync(join(rt.appsDir, appId, 'data', 'connections', id), { recursive: true, force: true });
+        safeRemoveAppPath(rt.appsDir, appId, 'data', 'connections', id);
         dropLeftoverAppDir(appId);
       }
       repo.audit('user', 'app.connection_purge', id, { app_id: appId, deleted, connected: !!conn });
@@ -481,13 +508,13 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     const leftover = !installed && leftoverAppDirs(rt.appsDir, () => false).some((d) => d.id === appId);
     if (!installed && !has?.n && !leftover) return { deleted: 0, found: false };
     const deleted = purgeContext({ appId, sourceGone: !installed });
-    if (!installed) rmSync(join(rt.appsDir, appId), { recursive: true, force: true });
+    if (!installed) safeRemoveAppPath(rt.appsDir, appId);
     repo.audit('user', 'app.data_purge', appId, { deleted, installed });
     log.info('app data deleted', { app: appId, deleted });
     return { deleted, found: true };
   };
 
-  const removeConnection = async (id: string, o: { purgeData?: boolean } = {}) => {
+  const removeConnectionUnlocked = async (id: string, o: { purgeData?: boolean } = {}) => {
     const conn = repo.connection(id);
     if (!conn) return false;
     await supervisor.stop(id);
@@ -504,40 +531,47 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
       } catch {
         // logged; the connection is gone either way, and its data can be deleted later (purgeData)
       }
-      rmSync(join(rt.appsDir, conn.app_id, 'data', 'connections', id), { recursive: true, force: true });
+      safeRemoveAppPath(rt.appsDir, conn.app_id, 'data', 'connections', id);
     }
     repo.audit('user', 'app.connection_remove', id, { app_id: conn.app_id, purge_data: !!o.purgeData });
     notifyConvo(rt, (c) => c.removed({ appId: conn.app_id, connectionId: id }));
     return true;
   };
 
-  const uninstall = async (appId: string, o: { purgeData?: boolean } = {}) => {
-    const app = repo.app(appId);
-    if (!app) return false;
-    for (const c of repo.connections(appId)) await removeConnection(c.id, o);
-    const runtime = repo.runtime(appId);
-    if (runtime?.runner === 'podman' && rt.runners.podman) {
-      await rt.runners.podman.removeAppContainers(appId).catch(() => undefined);
-      if (runtime.image_ref) await rt.runners.podman.removeImage(runtime.image_ref).catch(() => undefined);
-    }
-    repo.deleteTools({ appId });
-    removeSkills(rt, appId);
-    repo.deleteApp(appId);
-    if (o.purgeData) {
-      try {
-        purgeContext({ appId, sourceGone: true });
-      } catch {
-        // logged; the app is gone either way, and its data can be deleted later (purgeData)
-      }
-      rmSync(join(rt.appsDir, appId), { recursive: true, force: true });
-    } else {
-      rmSync(join(rt.appsDir, appId, 'src'), { recursive: true, force: true });
-    }
-    repo.audit('user', 'app.uninstall', appId, { purge_data: !!o.purgeData });
-    notifyConvo(rt, (c) => c.removed({ appId }));
-    log.info('app uninstalled', { app: appId, purge_data: !!o.purgeData });
-    return true;
+  const removeConnection = async (id: string, o: { purgeData?: boolean } = {}) => {
+    const conn = repo.connection(id);
+    if (!conn) return false;
+    return appLock(conn.app_id, () => removeConnectionUnlocked(id, o));
   };
+
+  const uninstall = async (appId: string, o: { purgeData?: boolean } = {}) =>
+    appLock(appId, async () => {
+      const app = repo.app(appId);
+      if (!app) return false;
+      for (const c of repo.connections(appId)) await removeConnectionUnlocked(c.id, o);
+      const runtime = repo.runtime(appId);
+      if (runtime?.runner === 'podman' && rt.runners.podman) {
+        await rt.runners.podman.removeAppContainers(appId).catch(() => undefined);
+        if (runtime.image_ref) await rt.runners.podman.removeImage(runtime.image_ref).catch(() => undefined);
+      }
+      repo.deleteTools({ appId });
+      removeSkills(rt, appId);
+      repo.deleteApp(appId);
+      if (o.purgeData) {
+        try {
+          purgeContext({ appId, sourceGone: true });
+        } catch {
+          // logged; the app is gone either way, and its data can be deleted later (purgeData)
+        }
+        safeRemoveAppPath(rt.appsDir, appId);
+      } else {
+        safeRemoveAppPath(rt.appsDir, appId, 'src');
+      }
+      repo.audit('user', 'app.uninstall', appId, { purge_data: !!o.purgeData });
+      notifyConvo(rt, (c) => c.removed({ appId }));
+      log.info('app uninstalled', { app: appId, purge_data: !!o.purgeData });
+      return true;
+    });
 
   const mod: AppsModule = {
     runtime: rt,
@@ -555,26 +589,30 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
     apps: () => repo.apps(),
     install: (req) => installer.start(req),
     async updateConnection(id, u) {
-      const conn = repo.connection(id);
-      if (!conn) return undefined;
-      if (u.label !== undefined && repo.labelTaken(conn.app_id, u.label, id)) {
-        throw new InstallError(`another ${conn.app_id} connection is already called "${u.label}"`, 'conflict');
-      }
-      repo.updateConnection(id, u);
-      repo.audit('user', 'app.connection_update', id, { ...u });
-      if (u.label !== undefined && u.label !== conn.label) {
-        // Qualified tool names embed the label.
-        const next = repo.connection(id)!;
-        try {
-          await discoverTools(rt, id);
-        } catch (err) {
-          log.warn('re-indexing after rename failed', { connection: id, err: String(err) });
+      const initial = repo.connection(id);
+      if (!initial) return undefined;
+      return appLock(initial.app_id, async () => {
+        const conn = repo.connection(id);
+        if (!conn) return undefined;
+        if (u.label !== undefined && repo.labelTaken(conn.app_id, u.label, id)) {
+          throw new InstallError(`another ${conn.app_id} connection is already called "${u.label}"`, 'conflict');
         }
-        const sched = repo.state(id)?.schedule_id;
-        const name = repo.app(conn.app_id)?.name ?? conn.app_id;
-        if (sched) scheduleConnection(rt, next, name);
-      }
-      return repo.connection(id);
+        repo.updateConnection(id, u);
+        repo.audit('user', 'app.connection_update', id, { ...u });
+        if (u.label !== undefined && u.label !== conn.label) {
+          // Qualified tool names embed the label.
+          const next = repo.connection(id)!;
+          try {
+            await discoverTools(rt, id);
+          } catch (err) {
+            log.warn('re-indexing after rename failed', { connection: id, err: String(err) });
+          }
+          const sched = repo.state(id)?.schedule_id;
+          const name = repo.app(conn.app_id)?.name ?? conn.app_id;
+          if (sched) scheduleConnection(rt, next, name);
+        }
+        return repo.connection(id);
+      });
     },
     removeConnection,
     uninstall,
@@ -651,7 +689,7 @@ export function http(deps: AppsModuleDeps & { apps?: AppsModule }): Hono {
     getGlobalPermission: () => m.globalPermission(),
     setGlobalPermission: (p) => m.setGlobalPermission(p),
     clientMetadata: () =>
-      m.runtime.clientMetadataUrl
+      m.runtime.clientMetadataUrl && isPublicRedirectUri(m.runtime.redirectUri)
         ? {
             client_id: m.runtime.clientMetadataUrl,
             client_name: 'opentruffle',

@@ -1,6 +1,13 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { type BrowserDriver, BrowserError, type BrowserErrorCode, checkProfile } from '../driver.js';
+import {
+  type BrowserDriver,
+  BrowserError,
+  type BrowserErrorCode,
+  checkProfile,
+  MAX_SCREENSHOT_BYTES,
+  validateDriverUrl,
+} from '../driver.js';
 
 // ---------------------------------------------------------------------------
 // Control server of the ot-browser container (§2.2 port 7305): exposes a BrowserDriver over a
@@ -113,7 +120,12 @@ export function createControlHandler(o: ControlServerOptions) {
     const signal = gone.signal;
     try {
       if (!authorized(req, o.token)) throw new BrowserError('unauthorized', 'missing or wrong control token');
-      const url = new URL(req.url ?? '/', 'http://localhost');
+      let url: URL;
+      try {
+        url = new URL(req.url ?? '/', 'http://localhost');
+      } catch {
+        throw new BrowserError('invalid_request', 'malformed request URL');
+      }
       const method = req.method ?? 'GET';
       if (method === 'GET' && url.pathname === '/health') {
         return send(res, 200, { ok: true, sessions: await driver.sessions() });
@@ -130,8 +142,10 @@ export function createControlHandler(o: ControlServerOptions) {
       if (method !== 'POST') return send(res, 405, { error: { code: 'invalid_request', message: 'use POST' } });
       const b = await readJson(req, max);
       switch (action) {
-        case 'open':
-          return send(res, 200, await driver.open(profile, reqStr(b, 'url'), { signal }));
+        case 'open': {
+          const safeUrl = validateDriverUrl(reqStr(b, 'url'), { allowBlank: true });
+          return send(res, 200, await driver.open(profile, safeUrl, { signal }));
+        }
         case 'snapshot':
           return send(res, 200, await driver.snapshot(profile, { interactive: b.interactive === true, signal }));
         case 'click':
@@ -152,13 +166,21 @@ export function createControlHandler(o: ControlServerOptions) {
           return send(res, 200, await driver.select(profile, reqStr(b, 'ref'), reqStr(b, 'value'), { signal }));
         case 'screenshot': {
           const shot = await driver.screenshot(profile, { fullPage: b.full_page === true, signal });
+          if (shot.png.length > MAX_SCREENSHOT_BYTES) {
+            throw new BrowserError(
+              'failed',
+              `screenshot exceeds ${Math.round(MAX_SCREENSHOT_BYTES / (1024 * 1024))} MiB limit`,
+            );
+          }
           return send(res, 200, { url: shot.url, title: shot.title, png_base64: shot.png.toString('base64') });
         }
         case 'close':
           await driver.close(profile);
           return send(res, 200, { ok: true });
-        case 'login':
-          return send(res, 200, await driver.login(profile, typeof b.url === 'string' ? b.url : undefined));
+        case 'login': {
+          const safeUrl = b.url !== undefined ? validateDriverUrl(b.url) : undefined;
+          return send(res, 200, await driver.login(profile, safeUrl));
+        }
         case 'login-finish':
           await driver.finishLogin(profile);
           return send(res, 200, { ok: true });

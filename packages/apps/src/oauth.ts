@@ -547,6 +547,25 @@ export function clientMetadataUrlFor(
   return `${base}${CLIENT_METADATA_PATH}`;
 }
 
+/** Whether a redirect URI is safe to publish in a public OAuth client metadata document (N-MD-8). */
+export function isPublicRedirectUri(uri: string | undefined | null): boolean {
+  if (!uri?.trim()) return false;
+  let u: URL;
+  try {
+    u = new URL(uri.trim());
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash) return false;
+  const host = normalizeHost(u.hostname);
+  if (!host.includes('.') && !isIPv6(host)) return false;
+  if (isLoopbackHost(host) || isMetadataHost(host) || isPrivateOrLocalHost(host)) return false;
+  // Never advertise LAN-only suffixes (`.ts.net` is permitted when Funnel metadata is enabled).
+  const LAN_ONLY = ['.lan', '.home', '.home.arpa', '.intranet', '.corp', '.private', '.onion'];
+  if (LAN_ONLY.some((s) => host.endsWith(s))) return false;
+  return true;
+}
+
 /**
  * The client ID metadata URL core uses, from `OT_OAUTH_CLIENT_METADATA_URL` (written to
  * /etc/opentruffle/core.env by `install.sh --oauth-client-metadata`), else `configured` (the
@@ -554,7 +573,8 @@ export function clientMetadataUrlFor(
  *   unset or `auto`  derived from `server.public_url` when it looks internet-reachable
  *   `on`             derived from `server.public_url` even on a tailnet name (Tailscale Funnel)
  *   `off`            no document (dynamic client registration or a user-supplied client id)
- *   an https URL     published at that address
+ *   an https URL     published at that address (must have a non-root path, no query/fragment;
+ *                    an invalid explicit override fails closed to null, never falling back).
  */
 export function resolveClientMetadataUrl(
   publicUrl: string | undefined | null,
@@ -568,9 +588,12 @@ export function resolveClientMetadataUrl(
     if (/^auto$/i.test(raw)) return clientMetadataUrlFor(publicUrl);
     try {
       const u = validateExternalUrl(raw, { label: 'OT_OAUTH_CLIENT_METADATA_URL' });
+      // RFC OAuth Client ID Metadata Document: https URL with a non-root path and no query/fragment.
+      if (u.protocol !== 'https:' || u.pathname === '/' || u.search || u.hash) return null;
       return u.href;
     } catch {
-      // A malformed override falls back to the derived URL.
+      // Fail closed on an invalid explicit override (N-MD-8).
+      return null;
     }
   }
   return clientMetadataUrlFor(publicUrl);

@@ -5,9 +5,10 @@ import { useCallback, useEffect, useState } from 'react';
 import { Spinner } from '../../components/ui/Spinner';
 import { api } from '../../lib/api';
 import { settingsQuery, useAuthStatus } from '../../lib/auth';
+import { applySendResult } from '../../lib/convo';
 import { isStandalone, prefersReducedMotion } from '../../lib/platform';
 import { qk } from '../../lib/query';
-import { errorMessage } from '../../lib/toast';
+import { errorMessage, toast } from '../../lib/toast';
 import { GradientCanvas } from '../../shell/GradientCanvas';
 import { PasskeyStep, PassphraseStep, RecoveryStep, WelcomeStep } from './AccountSteps';
 import { introPrompt, loadSavedStep, nextStep, prevStep, resumeStep, type Step, saveStep } from './flow';
@@ -48,11 +49,17 @@ export function OnboardingView() {
     try {
       const updated = await api.call('PUT /settings', { body: { onboarding_complete: true } });
       qc.setQueryData(qk.settings, updated);
-      await api.call('POST /threads/:id/messages', {
-        params: { id: 0 },
-        body: { text: introPrompt(updated.user_name || s?.user_name || '', updated.assistant_name) },
-      });
       saveStep(null);
+      try {
+        const res = await api.call('POST /threads/:id/messages', {
+          params: { id: 0 },
+          body: { text: introPrompt(updated.user_name || s?.user_name || '', updated.assistant_name) },
+        });
+        await applySendResult(qc, 0, res);
+      } catch (err) {
+        // Onboarding is already complete on the box; proceed to Convo rather than stranding here.
+        toast.error('Could not send the welcome message', { body: errorMessage(err) });
+      }
       void qc.invalidateQueries({ queryKey: qk.threads });
       void navigate({ to: '/convo', replace: true });
     } catch (e) {
@@ -61,10 +68,8 @@ export function OnboardingView() {
     }
   };
 
-  if (step === null) {
-    if (resume.kind === 'login') return <Navigate to="/login" search={{ redirect: '/onboarding' }} replace />;
-    if (resume.kind === 'done') return <Navigate to="/" replace />;
-  }
+  if (resume.kind === 'login') return <Navigate to="/login" search={{ redirect: '/onboarding' }} replace />;
+  if (resume.kind === 'done' && !finishing) return <Navigate to="/" replace />;
 
   const reduce = prefersReducedMotion();
   const body = (() => {

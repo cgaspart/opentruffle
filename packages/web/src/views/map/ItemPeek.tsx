@@ -2,9 +2,11 @@ import type { MapItem } from '@opentruffle/shared';
 import { ArrowSquareOut, ChatCircleDots, Crosshair, Trash, X } from '@phosphor-icons/react';
 import { Link } from '@tanstack/react-router';
 import { motion, useReducedMotion } from 'motion/react';
+import { useState } from 'react';
 import { buttonClass, IconButton } from '../../components/ui/Button';
 import { Spinner } from '../../components/ui/Spinner';
 import { errorMessage } from '../../lib/toast';
+import { ConfirmDialog } from '../settings/ui';
 import { useDeleteMoodboard, useMoodboard } from './create';
 import { ItemIcon, itemDate, itemLabel, Thumb } from './items';
 import { openTarget } from './links';
@@ -88,7 +90,7 @@ export function ItemPeek({
                 </button>
               ) : null}
               {target?.kind === 'href' ? (
-                <a href={target.href} target="_blank" rel="noopener" className={buttonClass('quiet', 'sm')}>
+                <a href={target.href} target="_blank" rel="noopener noreferrer" className={buttonClass('quiet', 'sm')}>
                   <ArrowSquareOut size={15} /> Open
                 </a>
               ) : target?.kind === 'thread' ? (
@@ -154,13 +156,14 @@ function PeekBody({ item }: { item: MapItem }) {
 
 function RemoveBoard({ boardId, onRemoved }: { boardId: string; onRemoved: () => void }) {
   const remove = useDeleteMoodboard();
+  const [confirming, setConfirming] = useState(false);
   return (
     <>
       <button
         type="button"
         className={buttonClass('quiet', 'sm')}
         disabled={remove.isPending}
-        onClick={() => remove.mutate(boardId, { onSuccess: onRemoved })}
+        onClick={() => setConfirming(true)}
         data-testid="moodboard-remove"
       >
         {remove.isPending ? <Spinner size={13} /> : <Trash size={15} />} Remove board
@@ -170,6 +173,22 @@ function RemoveBoard({ boardId, onRemoved }: { boardId: string; onRemoved: () =>
           {errorMessage(remove.error)}
         </p>
       ) : null}
+      <ConfirmDialog
+        open={confirming}
+        onClose={() => setConfirming(false)}
+        title="Remove this mood board?"
+        body="The board is removed from your Map and Home. The saved images themselves stay on the box."
+        confirmLabel="Remove board"
+        busy={remove.isPending}
+        onConfirm={() =>
+          remove.mutate(boardId, {
+            onSuccess: () => {
+              setConfirming(false);
+              onRemoved();
+            },
+          })
+        }
+      />
     </>
   );
 }

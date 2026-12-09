@@ -1,7 +1,8 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
 import {
   type Logger,
   TrainerConfig,
@@ -61,8 +62,8 @@ export function buildTrainerConfig(o: TrainerConfigOptions): TrainerConfig {
 
 function writeJsonAtomic(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, path);
 }
 
@@ -151,8 +152,68 @@ export interface DoctorRunOptions {
   steps?: number;
 }
 
+const MAX_STDOUT_LINE_BYTES = 256 * 1024;
+const MAX_STDERR_LINE_BYTES = 16 * 1024;
+const MAX_ORPHAN_LIST_BYTES = 64 * 1024;
+const ORPHAN_NAME_RE = /^ot-dream-(?:trainer-.+|doctor)$/;
+
+function validateMountPath(p: string, label: string): string {
+  if (!p || /[:\0\r\n]/.test(p)) {
+    throw new RangeError(`invalid trainer ${label} mount path: ${JSON.stringify(p)}`);
+  }
+  return p;
+}
+
+/** Stream lines with a hard per-line byte cap so an unruly container cannot OOM core. */
+function readBoundedLines(stream: Readable, maxBytes: number, onLine: (line: string) => void): void {
+  let chunks: Buffer[] = [];
+  let len = 0;
+  let overflow = false;
+  const flush = () => {
+    if (chunks.length > 0) {
+      const text = Buffer.concat(chunks, len).toString('utf8').replace(/\r$/, '');
+      chunks = [];
+      len = 0;
+      onLine(overflow ? `${text}…[truncated]` : text);
+    } else if (overflow) {
+      onLine('[truncated]');
+    }
+    overflow = false;
+  };
+  stream.on('data', (raw: Buffer | string) => {
+    const buf = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw;
+    let start = 0;
+    for (let i = 0; i < buf.length; i++) {
+      if (buf[i] === 0x0a) {
+        if (!overflow && i > start) {
+          const take = Math.min(i - start, maxBytes - len);
+          if (take > 0) {
+            chunks.push(buf.subarray(start, start + take));
+            len += take;
+          }
+          if (take < i - start) overflow = true;
+        }
+        flush();
+        start = i + 1;
+      }
+    }
+    if (!overflow && start < buf.length) {
+      const take = Math.min(buf.length - start, maxBytes - len);
+      if (take > 0) {
+        chunks.push(buf.subarray(start, start + take));
+        len += take;
+      }
+      if (take < buf.length - start) overflow = true;
+    }
+  });
+  stream.on('end', () => {
+    if (chunks.length > 0 || overflow) flush();
+  });
+}
+
 export interface ContainerTrainer extends TrainerRunner {
   doctor(o: DoctorRunOptions, signal: AbortSignal, onLine: (line: unknown) => void): Promise<{ code: number }>;
+  stopOrphans(): Promise<void>;
   /** The argv of `run` for a night (exposed for tests and `ot dream`). */
   runArgs(configPath: string): string[];
 }
@@ -164,26 +225,31 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
   const stopTimeoutS = o.stopTimeoutS ?? 45;
   const log = o.log;
 
-  const common = (name: string, work: string, adapters: string): string[] => [
-    'run',
-    '--rm',
-    '--name',
-    name,
-    ...(o.devices ?? ['/dev/kfd', '/dev/dri']).flatMap((d) => ['--device', d]),
-    ...(isDocker ? [] : ['--group-add', 'keep-groups']),
-    '--memory',
-    o.memory ?? '96g',
-    '-v',
-    `${o.paths.baseModel}:${CONTAINER.base}:ro`,
-    '-v',
-    `${work}:${CONTAINER.work}`,
-    '-v',
-    `${adapters}:${CONTAINER.adapters}`,
-    '-v',
-    `${o.paths.evals}:${CONTAINER.evals}:ro`,
-    ...(o.extraRunArgs ?? []),
-    o.image,
-  ];
+  const common = (name: string, work: string, adapters: string, includeEvals = true): string[] => {
+    const baseSrc = validateMountPath(o.paths.baseModel, 'base');
+    const workSrc = validateMountPath(work, 'work');
+    const adaptersSrc = validateMountPath(adapters, 'adapters');
+    const evalsMount = includeEvals ? ['-v', `${validateMountPath(o.paths.evals, 'evals')}:${CONTAINER.evals}:ro`] : [];
+    return [
+      'run',
+      '--rm',
+      '--name',
+      name,
+      ...(o.devices ?? ['/dev/kfd', '/dev/dri']).flatMap((d) => ['--device', d]),
+      ...(isDocker ? [] : ['--group-add', 'keep-groups']),
+      '--memory',
+      o.memory ?? '96g',
+      '-v',
+      `${baseSrc}:${CONTAINER.base}:ro`,
+      '-v',
+      `${workSrc}:${CONTAINER.work}`,
+      '-v',
+      `${adaptersSrc}:${CONTAINER.adapters}`,
+      ...evalsMount,
+      ...(o.extraRunArgs ?? []),
+      o.image,
+    ];
+  };
 
   const containerName = (work: string) =>
     `ot-dream-trainer-${basename(work).replace(/[^A-Za-z0-9_.-]/g, '_')}`.slice(0, 120);
@@ -191,7 +257,7 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
   const runArgs = (configPath: string) => {
     const work = dirname(configPath);
     return [
-      ...common(containerName(work), work, o.paths.adapters),
+      ...common(containerName(work), work, o.paths.adapters, true),
       'ot-dream',
       'run',
       '--config',
@@ -207,7 +273,7 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
   ): Promise<{ code: number }> {
     if (signal.aborted) return { code: 143 };
     // A container left behind by a crashed core would block the name.
-    await quick([...(o.binArgs ?? []), 'rm', '-f', name]);
+    await quick([...(o.binArgs ?? []), 'rm', '-f', name], 15_000);
     // A wake or shutdown that landed during the removal: never start the container.
     if (signal.aborted) return { code: 143 };
     return new Promise((resolve) => {
@@ -221,11 +287,56 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
         return;
       }
       let killTimer: NodeJS.Timeout | undefined;
+      let retryTimer: NodeJS.Timeout | undefined;
+      let retryWake: (() => void) | undefined;
+      let exited = false;
+      let aborted = false;
+      let settled = false;
+      let stopPromise: Promise<void> | null = null;
       const stderrTail: string[] = [];
+
+      const waitRetry = (ms: number) =>
+        new Promise<void>((r) => {
+          retryWake = r;
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            retryWake = undefined;
+            r();
+          }, ms);
+          retryTimer.unref?.();
+        });
+
+      const stopContainer = async () => {
+        const timeoutMs = (stopTimeoutS + 15) * 1000;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const rc = await quick([...(o.binArgs ?? []), 'stop', '-t', String(stopTimeoutS), name], timeoutMs);
+          if (rc === 0 || exited) return;
+          if (attempt < 2) await waitRetry(250);
+          if (exited) return;
+        }
+      };
+
       const onAbort = () => {
+        if (aborted) return;
+        aborted = true;
         log.info('dream: stopping the trainer container', { name });
-        void quick([...(o.binArgs ?? []), 'stop', '-t', String(stopTimeoutS), name]);
-        killTimer = setTimeout(() => child.kill('SIGKILL'), (stopTimeoutS + 15) * 1000);
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // child may already be gone
+        }
+        stopPromise = stopContainer();
+        killTimer = setTimeout(
+          () => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            void quick([...(o.binArgs ?? []), 'rm', '-f', name], 15_000);
+          },
+          (stopTimeoutS + 15) * 1000,
+        );
         killTimer.unref?.();
       };
       signal.addEventListener('abort', onAbort, { once: true });
@@ -235,7 +346,7 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
         onAbort();
       }
       if (child.stdout) {
-        createInterface({ input: child.stdout }).on('line', (line) => {
+        readBoundedLines(child.stdout, MAX_STDOUT_LINE_BYTES, (line) => {
           const parsed = parseTrainerLine(line);
           try {
             onLine(parsed ?? line);
@@ -245,17 +356,35 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
         });
       }
       if (child.stderr) {
-        createInterface({ input: child.stderr }).on('line', (line) => {
+        readBoundedLines(child.stderr, MAX_STDERR_LINE_BYTES, (line) => {
           stderrTail.push(line);
           if (stderrTail.length > 40) stderrTail.shift();
           log.debug('dream-trainer', { line });
         });
       }
       const finish = (code: number) => {
+        if (settled) return;
+        settled = true;
+        exited = true;
         signal.removeEventListener('abort', onAbort);
         if (killTimer) clearTimeout(killTimer);
-        if (code !== 0 && code !== 143) log.warn('dream: trainer exited', { code, stderr: stderrTail.slice(-10) });
-        resolve({ code });
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = undefined;
+          retryWake?.();
+          retryWake = undefined;
+        }
+        const finalize = async () => {
+          if (aborted || code !== 0) {
+            if (stopPromise) await stopPromise;
+            // Always confirm the container is gone before resolving so restoreEngines() never
+            // reloads ot-llm-core while the trainer still holds GPU GTT.
+            await quick([...(o.binArgs ?? []), 'rm', '-f', name], 15_000);
+          }
+          if (code !== 0 && code !== 143) log.warn('dream: trainer exited', { code, stderr: stderrTail.slice(-10) });
+          resolve({ code });
+        };
+        void finalize();
       };
       child.on('error', (e) => {
         onLine({ type: 'error', message: `trainer process error: ${errorMessage(e)}`, fatal: true });
@@ -265,28 +394,112 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
     });
   }
 
-  function quick(args: string[]): Promise<number> {
+  function quick(args: string[], timeoutMs = 30_000): Promise<number> {
     return new Promise((resolve) => {
+      let done = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (code: number) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve(code);
+      };
       try {
-        const c = doSpawn(bin, args);
-        c.on('error', () => resolve(-1));
-        c.on('close', (code) => resolve(code ?? -1));
+        const c = o.spawn ? o.spawn(bin, args) : spawn(bin, args, { stdio: 'ignore' });
+        c.stdout?.resume();
+        c.stderr?.resume();
+        timer = setTimeout(() => {
+          try {
+            c.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          finish(-1);
+        }, timeoutMs);
+        timer.unref?.();
+        c.on('error', () => finish(-1));
+        c.on('close', (code) => finish(code ?? -1));
       } catch {
-        resolve(-1);
+        finish(-1);
       }
     });
   }
 
+  function quickCapture(args: string[], timeoutMs = 15_000): Promise<{ code: number; stdout: string }> {
+    return new Promise((resolve) => {
+      let done = false;
+      let timer: NodeJS.Timeout | undefined;
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const finish = (code: number) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve({ code, stdout: Buffer.concat(chunks, total).toString('utf8') });
+      };
+      try {
+        const c = o.spawn ? o.spawn(bin, args) : spawn(bin, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+        c.stderr?.resume();
+        c.stdout?.on('data', (raw: Buffer | string) => {
+          const buf = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw;
+          const take = Math.min(buf.length, MAX_ORPHAN_LIST_BYTES - total);
+          if (take > 0) {
+            chunks.push(buf.subarray(0, take));
+            total += take;
+          }
+        });
+        timer = setTimeout(() => {
+          try {
+            c.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          finish(-1);
+        }, timeoutMs);
+        timer.unref?.();
+        c.on('error', () => finish(-1));
+        c.on('close', (code) => finish(code ?? -1));
+      } catch {
+        finish(-1);
+      }
+    });
+  }
+
+  async function stopOrphans(): Promise<void> {
+    const res = await quickCapture([...(o.binArgs ?? []), 'ps', '-a', '--format', '{{.Names}}'], 15_000);
+    if (res.code !== 0) {
+      log.warn('dream: could not list containers during orphan cleanup', { code: res.code });
+      return;
+    }
+    const names = res.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => ORPHAN_NAME_RE.test(s));
+    for (const name of names) {
+      log.warn('dream: stopping orphaned trainer container', { name });
+      await quick([...(o.binArgs ?? []), 'stop', '-t', '15', name], 30_000);
+      await quick([...(o.binArgs ?? []), 'rm', '-f', name], 15_000);
+    }
+  }
+
   return {
     runArgs,
+    stopOrphans,
     run(configPath, signal, onLine) {
+      try {
+        mkdirSync(o.paths.adapters, { recursive: true });
+      } catch (e) {
+        if (!o.spawn) throw e;
+      }
       const work = dirname(configPath);
       return exec(runArgs(configPath), containerName(work), signal, onLine);
     },
     doctor(d, signal, onLine) {
       mkdirSync(d.workDir, { recursive: true });
+      const adaptersDir = join(d.workDir, 'adapters');
+      mkdirSync(adaptersDir, { recursive: true });
       const args = [
-        ...common(`ot-dream-doctor`, d.workDir, join(d.workDir, 'adapters')),
+        ...common(`ot-dream-doctor`, d.workDir, adaptersDir, existsSync(o.paths.evals)),
         'ot-dream',
         'doctor',
         '--base',

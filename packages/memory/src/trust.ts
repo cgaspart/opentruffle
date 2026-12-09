@@ -30,7 +30,15 @@ export const minTrust = (a: MemoryTrust, b: MemoryTrust): MemoryTrust => (RANK[a
 export const INTERNAL_TOOLS = /^(memory_|profile_set|insight_|history_|tools_find|threads_list|context_message)/;
 
 /** Context-node purposes that carry ingested items (as opposed to internal observations). */
-const INGESTED_CONTEXT_PURPOSES = new Set(['card_seed', 'onboarding', 'recall', 'bulletin_digest']);
+const INGESTED_CONTEXT_PURPOSES = new Set([
+  'card_seed',
+  'onboarding',
+  'recall',
+  'bulletin_digest',
+  'long_job',
+  'briefing',
+  'card',
+]);
 
 export interface TrustNode {
   role: string;

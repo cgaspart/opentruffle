@@ -15,7 +15,7 @@ import type { Entities } from './entities.js';
 import { ftsQuery } from './fts.js';
 import { graphLeg } from './graph.js';
 import type { Indexer } from './indexer.js';
-import { isRetracted, type MemoryRow, type ProfileRow } from './repo.js';
+import { isRetracted, type MemoryRow, NOT_RETRACTED_SQL, type ProfileRow } from './repo.js';
 import { rerankScores } from './rerank.js';
 import { parseTemporal } from './temporal.js';
 import { nodeTrust } from './trust.js';
@@ -41,9 +41,6 @@ export const DEFAULT_LIMIT = 20;
 const RERANK_WEIGHT = 0.7;
 /** Max rows scanned during filtered cosine fallback when global KNN is starved by other owner types. */
 const MAX_FILTERED_VEC_SCAN = 10_000;
-
-const notRetractedSql = (alias: string) =>
-  `(${alias}.retired_at IS NULL OR (${alias}.valid_to IS NOT NULL AND (${alias}.retire_reason IS NULL OR ${alias}.retire_reason NOT IN ('corrected', 'deleted', 'incorrect'))))`;
 
 function interleave<T>(groups: T[][]): T[] {
   const nonEmpty = groups.filter((g) => g.length > 0);
@@ -103,7 +100,7 @@ interface Candidate {
   node?: NodeMeta;
   contextItem?: ContextItemMeta;
   entity?: { id: string; name: string; kind: string; updated_at: number };
-  attachment?: { id: string; filename: string | null; created_at: number };
+  attachment?: { id: string; filename: string | null; created_at: number; userOwned?: boolean };
   /** Owner timestamp (occurred_at / valid_from / created_at). */
   ts: number | null;
   prior: number;
@@ -330,7 +327,7 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
             .prepare<ChunkHit>(
               `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
                JOIN memories m ON c.owner_type = 'memory' AND m.id = c.owner_id
-               WHERE c.seq = 0 AND ${notRetractedSql('m')}
+               WHERE c.seq = 0 AND ${NOT_RETRACTED_SQL('m')}
                  AND COALESCE(m.valid_from, m.created_at) <= ?
                  AND (m.valid_to IS NULL OR (m.valid_to > COALESCE(m.valid_from, m.created_at) AND m.valid_to > ?))
                ORDER BY COALESCE(m.valid_from, m.created_at) DESC LIMIT ?`,
@@ -342,7 +339,7 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
             .prepare<ChunkHit>(
               `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
                JOIN profile_entries p ON c.owner_type = 'profile' AND p.id = c.owner_id
-               WHERE c.seq = 0 AND ${notRetractedSql('p')}
+               WHERE c.seq = 0 AND ${NOT_RETRACTED_SQL('p')}
                  AND COALESCE(p.valid_from, p.created_at) <= ?
                  AND (p.valid_to IS NULL OR (p.valid_to > COALESCE(p.valid_from, p.created_at) AND p.valid_to > ?))
                ORDER BY COALESCE(p.valid_from, p.created_at) DESC LIMIT ?`,
@@ -370,7 +367,7 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
           .prepare<ChunkHit>(
             `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
              JOIN memories m ON c.owner_type = 'memory' AND m.id = c.owner_id
-             WHERE c.seq = 0 AND ${notRetractedSql('m')}
+             WHERE c.seq = 0 AND ${NOT_RETRACTED_SQL('m')}
                AND COALESCE(m.valid_from, m.created_at) <= ?
                AND (m.valid_to IS NULL OR (m.valid_to > COALESCE(m.valid_from, m.created_at) AND m.valid_to > ?))
              ORDER BY COALESCE(m.valid_from, m.created_at) DESC LIMIT ?`,
@@ -382,7 +379,7 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
           .prepare<ChunkHit>(
             `SELECT c.id, c.owner_type, c.owner_id, c.text, c.occurred_at FROM chunks c
              JOIN profile_entries p ON c.owner_type = 'profile' AND p.id = c.owner_id
-             WHERE c.seq = 0 AND ${notRetractedSql('p')}
+             WHERE c.seq = 0 AND ${NOT_RETRACTED_SQL('p')}
                AND COALESCE(p.valid_from, p.created_at) <= ?
                AND (p.valid_to IS NULL OR (p.valid_to > COALESCE(p.valid_from, p.created_at) AND p.valid_to > ?))
              ORDER BY COALESCE(p.valid_from, p.created_at) DESC LIMIT ?`,
@@ -450,11 +447,24 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
       ).map((r) => [r.id, r]),
     );
     const attIds = uniq([...ids('attachment'), ...ids('caption'), ...ids('document')]);
+    const attProv = new Map(
+      fetch<{ attachment_id: string; user_nodes: number; ext_nodes: number }>(
+        (n) =>
+          `SELECT na.attachment_id,
+                  SUM(CASE WHEN n.role = 'user' AND n.kind = 'message' AND n.source_app IS NULL THEN 1 ELSE 0 END) AS user_nodes,
+                  SUM(CASE WHEN n.source_app IS NOT NULL OR n.role != 'user' OR n.kind != 'message' THEN 1 ELSE 0 END) AS ext_nodes
+           FROM node_attachments na
+           JOIN nodes n ON n.id = na.node_id
+           WHERE na.attachment_id IN (${placeholders(n)})
+           GROUP BY na.attachment_id`,
+        attIds,
+      ).map((r) => [r.attachment_id, r.user_nodes > 0 && r.ext_nodes === 0]),
+    );
     const atts = new Map(
       fetch<{ id: string; filename: string | null; created_at: number }>(
         (n) => `SELECT id, filename, created_at FROM attachments WHERE id IN (${placeholders(n)})`,
         attIds,
-      ).map((r) => [r.id, r]),
+      ).map((r) => [r.id, { ...r, userOwned: attProv.get(r.id) === true }]),
     );
     for (const c of cands.values()) {
       const id = c.owner.id;
@@ -639,6 +649,11 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
         ? 'external'
         : undefined;
     }
+    if (c.owner.type === 'caption' || c.owner.type === 'attachment' || c.owner.type === 'document') {
+      // Attachments/captions/documents without explicit direct user-message provenance come from
+      // external apps/connectors or untrusted uploads: treat as external (0.85 penalty + unverified).
+      return c.attachment?.userOwned ? undefined : 'external';
+    }
     return undefined;
   }
 
@@ -785,7 +800,13 @@ export function createRetrieval(ctx: MemoryContext, indexer: Indexer, entities: 
       const kind = c.memory?.kind;
       let prior = typeBoost(c.owner.type, kind) * trustBoost(candidateTrust(c));
       if (c.memory) prior *= 0.75 + 0.25 * Math.min(1, Math.max(0, c.memory.confidence));
-      const raw = c.owner.type === 'node' || c.owner.type === 'context_item' || kind === 'episode';
+      const raw =
+        c.owner.type === 'node' ||
+        c.owner.type === 'context_item' ||
+        c.owner.type === 'attachment' ||
+        c.owner.type === 'caption' ||
+        c.owner.type === 'document' ||
+        kind === 'episode';
       if (raw) prior *= recencyDecay(c.ts, ref);
       c.prior = prior;
       c.fused = rrfSum * prior;

@@ -63,8 +63,8 @@ describe('refs, URLs and the control token', () => {
     const failing = async () => {
       throw new Error('ENOTFOUND');
     };
-    expect((await checkUrlResolved('https://nowhere.test/', { airgap: false, lookup: failing })).host).toBe(
-      'nowhere.test',
+    await expect(checkUrlResolved('https://nowhere.test/', { airgap: false, lookup: failing })).rejects.toThrow(
+      BrowserError,
     );
     await expect(checkUrlResolved('http://127.0.0.1/', { airgap: false, lookup })).rejects.toThrow(BrowserError);
   });

@@ -1,6 +1,7 @@
 import type { DreamDetail, DreamStatus, Lesson, RouteResponse } from '@opentruffle/shared';
 import { type QueryClient, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../lib/api';
+import { qk } from '../../lib/query';
 import { errorMessage, toast } from '../../lib/toast';
 import { adaptersServe, DEFERRED_SWITCH, isInProgress } from './format';
 
@@ -12,11 +13,11 @@ export interface PendingLessons {
 }
 
 export const dk = {
-  all: ['dream'] as const,
-  overview: ['dream', 'overview'] as const,
-  detail: (id: string) => ['dream', 'detail', id] as const,
-  pending: ['dream', 'pending'] as const,
-  settings: ['dream', 'settings'] as const,
+  all: qk.dreamAll,
+  overview: qk.dreamOverview,
+  detail: qk.dreamDetail,
+  pending: qk.dreamPending,
+  settings: qk.dreamSettings,
 };
 
 /** While a dream runs, poll as a backstop for missed progress events (the stream may drop). */
@@ -27,7 +28,9 @@ export function useDreams() {
     queryKey: dk.overview,
     queryFn: ({ signal }) => api.call('GET /dreams', { signal }),
     refetchInterval: (q) =>
-      isInProgress((q.state.data as DreamsOverview | undefined)?.status.current?.status) ? IN_PROGRESS_POLL_MS : false,
+      !q.state.error && isInProgress((q.state.data as DreamsOverview | undefined)?.status.current?.status)
+        ? IN_PROGRESS_POLL_MS
+        : false,
   });
 }
 
@@ -132,28 +135,53 @@ export function usePendingLessonIds(): ReadonlySet<string> {
 export const ACTIVATE_POLL_MS = 1_000;
 export const ACTIVATE_POLL_LIMIT_MS = 120_000;
 
+let activationGen = 0;
+
+/** Cancel any in-flight `awaitActivation` polling loop (called on sign-out or when a new switch starts). */
+export function cancelActivationPolling(): void {
+  activationGen += 1;
+}
+
 /**
  * Refetch the Dream overview until the box reports `adapterId` (null: the base model) as active.
  * Activation runs in the background after the 202 (an instant swap of adapter scales, or a core
  * restart of about a minute) and emits no event, so the refetch right after the request can land
- * first and leave the gallery marking the old adapter active. Stops early when nothing shows the
- * overview any more. Exported for tests.
+ * first and leave the gallery marking the old adapter active. Stops early when superseded by a
+ * newer activation, aborted, errored, when adapters do not serve in the current profile, or when
+ * nothing shows the overview any more. Exported for tests.
  */
 export async function awaitActivation(
   qc: QueryClient,
   adapterId: string | null,
-  o: { intervalMs?: number; limitMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+  o: { intervalMs?: number; limitMs?: number; sleep?: (ms: number) => Promise<void>; signal?: AbortSignal } = {},
 ): Promise<boolean> {
+  const gen = ++activationGen;
   const interval = o.intervalMs ?? ACTIVATE_POLL_MS;
   const until = Date.now() + (o.limitMs ?? ACTIVATE_POLL_LIMIT_MS);
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const landed = () => qc.getQueryData<DreamsOverview>(dk.overview)?.status.active_adapter_id === adapterId;
+  const stale = () => gen !== activationGen || !!o.signal?.aborted;
+  const current = () => qc.getQueryData<DreamsOverview>(dk.overview);
+  const landed = () => current()?.status.active_adapter_id === adapterId;
+  const initialMode = current()?.status.mode;
+  if (initialMode && !adaptersServe(initialMode)) return false;
   while (!landed()) {
+    if (stale()) return false;
     if (Date.now() >= until) return false;
     if ((qc.getQueryCache().find({ queryKey: dk.overview, exact: true })?.getObserversCount() ?? 0) === 0) return false;
     await sleep(interval);
-    await qc.refetchQueries({ queryKey: dk.overview, exact: true });
+    if (stale()) return false;
+    try {
+      await qc.refetchQueries({ queryKey: dk.overview, exact: true }, { throwOnError: true });
+    } catch {
+      return false;
+    }
+    if (stale()) return false;
+    const entry = qc.getQueryCache().find({ queryKey: dk.overview, exact: true });
+    if (entry?.state.error) return false;
+    const mode = (entry?.state.data as DreamsOverview | undefined)?.status.mode;
+    if (mode && !adaptersServe(mode)) return false;
   }
+  if (stale()) return false;
   // The adapters' statuses (active, previous, retired) changed with it.
   await qc.invalidateQueries({ queryKey: dk.all });
   return true;
@@ -169,12 +197,13 @@ export function useActivateAdapter() {
         : api.call('POST /adapters/:id/activate', { params: { id: adapterId } }),
     onSuccess: async (status, adapterId) => {
       setStatus(qc, status);
+      const serves = adaptersServe(status.mode);
       toast.success(adapterId === null ? 'Back to the base model' : 'Rolled back', {
         // Under Turbo/Max the engine serves the bare model: nothing restarts until Standard.
-        body: adaptersServe(status.mode) ? 'I’m restarting with it now. This takes about a minute.' : DEFERRED_SWITCH,
+        body: serves ? 'I’m restarting with it now. This takes about a minute.' : DEFERRED_SWITCH,
       });
       await qc.invalidateQueries({ queryKey: dk.all });
-      if (status.active_adapter_id !== adapterId) void awaitActivation(qc, adapterId);
+      if (serves && status.active_adapter_id !== adapterId) void awaitActivation(qc, adapterId);
     },
     onError: (e, adapterId) =>
       toast.error(adapterId === null ? 'Could not reset to the base model' : 'Could not roll back', {

@@ -9,6 +9,8 @@ import { useBoxTimeZone } from '../../../lib/auth';
 import { useEvent } from '../../../lib/events';
 import { qk } from '../../../lib/query';
 import { errorMessage, toast } from '../../../lib/toast';
+import { awaitActivation, type DreamsOverview } from '../../dream/data';
+import { adaptersServe, DEFERRED_SWITCH } from '../../dream/format';
 import { sk } from '../data';
 import { formatWhen } from '../schedules/spec';
 import { Badge, ConfirmDialog, EmptyState, Loaded, Panel, Row, SectionHeader, Switch, type Tone } from '../ui';
@@ -21,7 +23,7 @@ export function dreamModeNote(s: Pick<DreamStatus, 'mode' | 'mode_reason'>): str
     case 'insights_only':
       return `Training is off on this box${s.mode_reason ? ` (${s.mode_reason})` : ''}. Each night it still reviews the day and writes insights, but the model itself does not change.`;
     case 'disabled_profile':
-      return 'The current model profile leaves no room for Dream. Switch to Standard or Max under Models to train at night.';
+      return 'The current model profile leaves no room for Dream. Switch to Standard or Lean under Models to train at night.';
     case 'disabled':
       return 'Dream is switched off.';
   }
@@ -106,25 +108,34 @@ function AdaptersPanel({ status, adapters }: { status: DreamStatus; adapters: Ad
   const qc = useQueryClient();
   const tz = useBoxTimeZone();
   const [confirmReset, setConfirmReset] = useState(false);
-  const done = (msg: string) => (next: DreamStatus) => {
-    qc.setQueryData(sk.dreams, (d: { status: DreamStatus } | undefined) => (d ? { ...d, status: next } : d));
-    void qc.invalidateQueries({ queryKey: sk.dreams, exact: true });
-    toast.success(msg, { body: 'The model reloads in a moment.' });
+  const [confirmActivate, setConfirmActivate] = useState<Adapter | null>(null);
+  const finishSwitch = (msg: string, targetId: string | null) => (next: DreamStatus) => {
+    qc.setQueryData<DreamsOverview>(sk.dreams, (d) => (d ? { ...d, status: next } : d));
+    const serves = adaptersServe(next.mode);
+    void qc.invalidateQueries({ queryKey: qk.dreamAll });
+    toast.success(msg, {
+      body: serves ? 'The model reloads in a moment.' : DEFERRED_SWITCH,
+    });
+    if (serves && next.active_adapter_id !== targetId) void awaitActivation(qc, targetId);
   };
   const activate = useMutation({
     mutationFn: (id: string) => api.call('POST /adapters/:id/activate', { params: { id } }),
-    onSuccess: done('Switched version'),
+    onSuccess: (next, id) => {
+      finishSwitch('Switched version', id)(next);
+      setConfirmActivate(null);
+    },
     onError: (e) => toast.error('Could not switch', { body: errorMessage(e) }),
   });
   const reset = useMutation({
     mutationFn: () => api.call('POST /adapters/reset'),
     onSuccess: (next) => {
-      done('Back to the base model')(next);
+      finishSwitch('Back to the base model', null)(next);
       setConfirmReset(false);
     },
     onError: (e) => toast.error('Could not reset', { body: errorMessage(e) }),
   });
   const sorted = [...adapters].sort((a, b) => b.created_at - a.created_at);
+  const deferred = !adaptersServe(status.mode);
   return (
     <Panel
       title="Versions"
@@ -173,7 +184,7 @@ function AdaptersPanel({ status, adapters }: { status: DreamStatus; adapters: Ad
                   <Button
                     size="sm"
                     loading={activate.isPending && activate.variables === a.id}
-                    onClick={() => activate.mutate(a.id)}
+                    onClick={() => setConfirmActivate(a)}
                   >
                     Use this version
                   </Button>
@@ -184,10 +195,28 @@ function AdaptersPanel({ status, adapters }: { status: DreamStatus; adapters: Ad
         </ul>
       )}
       <ConfirmDialog
+        open={confirmActivate !== null}
+        onClose={() => setConfirmActivate(null)}
+        title="Use this version?"
+        body={
+          deferred
+            ? `Later versions stay saved, so you can switch back at any time. ${DEFERRED_SWITCH}`
+            : 'The model restarts with this version, which takes about a minute. Later versions stay saved, so you can switch back at any time.'
+        }
+        confirmLabel="Use this version"
+        tone="primary"
+        busy={activate.isPending}
+        onConfirm={() => confirmActivate && activate.mutate(confirmActivate.id)}
+      />
+      <ConfirmDialog
         open={confirmReset}
         onClose={() => setConfirmReset(false)}
         title="Reset to the base model?"
-        body="It stops using what it trained into the model. Memories and insights are kept, and the next night starts fresh from the base."
+        body={
+          deferred
+            ? `It stops using what it trained into the model. Memories and insights are kept, and the next night starts fresh from the base. ${DEFERRED_SWITCH}`
+            : 'It stops using what it trained into the model. Memories and insights are kept, and the next night starts fresh from the base.'
+        }
         confirmLabel="Reset"
         busy={reset.isPending}
         onConfirm={() => reset.mutate()}
@@ -204,7 +233,7 @@ export function DreamSection() {
     queryFn: ({ signal }) => api.call('GET /dreams/settings', { signal }),
   });
   const dreams = useDreams();
-  useEvent('dream.finished', () => void qc.invalidateQueries({ queryKey: sk.dreams }));
+  useEvent('dream.finished', () => void qc.invalidateQueries({ queryKey: qk.dreamAll }));
   const note = dreams.data ? dreamModeNote(dreams.data.status) : null;
   const status = dreams.data?.status;
   // The window below is box-local wall-clock time, so the next night is shown in the box's zone.

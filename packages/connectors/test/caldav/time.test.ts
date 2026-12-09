@@ -128,6 +128,10 @@ describe('event argument resolution', () => {
     });
     expect(() => resolveWindow({ start: '2026-12-09', end: '2026-12-08' }, B, now)).toThrow('end must be after start');
     expect(() => resolveWindow({ start: '2026-01-01', end: '2028-01-01' }, B, now)).toThrow('one year');
+    // Low: invalid calendar dates and rollover values are rejected instead of silently rolling over.
+    expect(() => resolveWindow({ start: '2026-99-99' }, B, now)).toThrow(/not a valid date/);
+    expect(() => resolveWindow({ start: '2026-02-31' }, B, now)).toThrow(/not a valid date/);
+    expect(() => resolveWindow({ start: '2026-12-09T25:99' }, B, now)).toThrow(/not a valid date/);
   });
 });
 

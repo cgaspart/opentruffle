@@ -308,9 +308,30 @@ export function createCore(o: CoreOptions): Core {
     cards: () => requireProactive().cards,
     video: {
       ...(o.videoAnalyzer !== undefined ? { analyzer: o.videoAnalyzer } : {}),
-      transcribe: async (audio, mime) => {
+      transcribe: async (audio, mime, signal) => {
         if (!speechRef) throw new Error('speech is not ready');
-        return (await speechRef.transcribe(audio, mime)).text;
+        if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+        const fn = speechRef.transcribe as unknown as (
+          a: Buffer,
+          m: string,
+          s?: AbortSignal,
+        ) => Promise<{ text: string }>;
+        const pending = fn(audio, mime, signal);
+        if (!signal) return (await pending).text;
+        return await new Promise<string>((resolve, reject) => {
+          const onAbort = () => reject(signal.reason ?? new Error('aborted'));
+          signal.addEventListener('abort', onAbort, { once: true });
+          pending.then(
+            (r) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(r.text);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        });
       },
       attachments: () => agentRef?.attachments,
     },
@@ -363,6 +384,7 @@ export function createCore(o: CoreOptions): Core {
     blobsDir: join(dataDir, DATA_SUBDIRS.blobs),
     ...(o.agentLimits ? { limits: o.agentLimits } : {}),
     longContext,
+    deferRecover: true,
   };
   const agent = agentPkg.createAgent(agentDeps);
   agentRef = agent;
@@ -495,6 +517,7 @@ export function createCore(o: CoreOptions): Core {
     rpName: () => settings.get('assistant_name') || 'opentruffle',
     ...(o.argon2 ? { argon2: o.argon2 } : {}),
   });
+  let updatesRef: Updates | undefined;
   const system = new SystemService({
     db,
     config,
@@ -504,6 +527,9 @@ export function createCore(o: CoreOptions): Core {
     run,
     supervisor,
     dream: () => dream,
+    engineBusy: () => dream?.orchestrator.busyReason() ?? null,
+    engineLock: (label, fn) => requireDream().orchestrator.exclusive(label, fn),
+    onAirgapEnable: () => updatesRef?.abortDownload(),
     longContextActive: () => longEngine.active() !== null,
     longContext: () => agent.longJobs.engineState(),
     version,
@@ -525,6 +551,7 @@ export function createCore(o: CoreOptions): Core {
     cards: () => proactive?.cards,
     ...o.updates,
   });
+  updatesRef = updates;
   const downloads = new ExportDownloads(clock);
   const backupDeps = { db, dataDir, clock, log: log.child({ mod: 'backup' }) };
   // One run of each at a time: the nightly job, "Back up now" and a double click share the run in
@@ -550,6 +577,18 @@ export function createCore(o: CoreOptions): Core {
   }
 
   let started = false;
+  let stopped = false;
+  let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  const BUS_RETENTION_MS = 72 * 3600_000;
+  const MAINTENANCE_INTERVAL_MS = 3600_000;
+  const runMaintenance = () => {
+    try {
+      auth.sessions.prune();
+      bus.prune(clock.now() - BUS_RETENTION_MS);
+    } catch (err) {
+      log.warn('periodic maintenance failed', { err });
+    }
+  };
   const ensureUpdateSchedule = () => {
     const exists = db
       .prepare(
@@ -648,6 +687,7 @@ export function createCore(o: CoreOptions): Core {
     start() {
       if (started) return;
       started = true;
+      stopped = false;
       try {
         ensureUpdateSchedule();
       } catch (err) {
@@ -656,18 +696,25 @@ export function createCore(o: CoreOptions): Core {
       jobs.start();
       requireProactive().start();
       // A core process that died mid long-context job left core on the long launch: restore it
-      // (under the engine lock, taken before Dream can start a night).
+      // under the shared engine lock BEFORE Dream starts and BEFORE queued agent/long jobs recover (N-CR-4).
       void requireDream()
         .orchestrator.exclusive('restoring the core context', () => longEngine.recover())
-        .catch((err: unknown) => log.warn('could not restore the core engine context', { err }));
-      if (o.dreamAutoStart !== false) requireDream().start();
-      auth.sessions.prune();
+        .catch((err: unknown) => log.warn('could not restore the core engine context', { err }))
+        .finally(() => {
+          if (stopped) return;
+          if (o.dreamAutoStart !== false) requireDream().start();
+          agent.recover();
+        });
+      runMaintenance();
+      maintenanceTimer = setInterval(runMaintenance, MAINTENANCE_INTERVAL_MS);
+      maintenanceTimer.unref?.();
       // Remote access left on (a reboot, or a sign-in that finished after the toggle answered):
       // put `tailscale serve` back in place once the node runs.
       system.watchRemote();
       log.info('core started', { version, profile: supervisor.profile(), airgap: settings.get('airgap') });
     },
     async stop() {
+      stopped = true;
       const step = async (what: string, fn: () => unknown) => {
         try {
           await fn();
@@ -675,11 +722,18 @@ export function createCore(o: CoreOptions): Core {
           log.warn(`shutdown: ${what} failed`, { err });
         }
       };
+      if (maintenanceTimer) {
+        clearInterval(maintenanceTimer);
+        maintenanceTimer = null;
+      }
+      updates.abortDownload();
       system.unwatchRemote();
+      // Stop schedulers/timers first, then drain jobs BEFORE stopping agent so leased jobs
+      // cannot run against stopped subsystems (MD-32).
       await step('proactive', () => proactive?.stop());
       await step('dream', () => dream?.stop());
-      await step('agent', () => agent.stop());
       await step('jobs', () => jobs.stop());
+      await step('agent', () => agent.stop());
       await step('ambient', () => ambient.stop());
       await step('speech', () => speech.close());
       await step('apps', () => apps.close());

@@ -307,15 +307,16 @@ describe('apps HTTP routes', () => {
         h.db.prepare('SELECT id, retired_at IS NOT NULL AS retired, retire_reason FROM memories ORDER BY id').all(),
       ).toEqual([
         { id: 'm-mixed', retired: 0, retire_reason: null },
-        { id: 'm-only', retired: 1, retire_reason: 'source deleted' },
+        { id: 'm-only', retired: 1, retire_reason: 'deleted' },
       ]);
       expect(count('SELECT COUNT(*) AS n FROM entity_links')).toBe(0);
       expect(h.db.prepare('SELECT id FROM map_items').all()).toEqual([{ id: 'ctx:2' }]);
       expect(h.db.prepare('SELECT item_id FROM map_item_owners').all()).toEqual([{ item_id: 'ctx:2' }]);
       expect(items('1 = 1')).toBe(1);
       expect(h.events.map((e) => [e.type, e.payload])).toEqual([
-        ['memory.changed', { entity: 'memory', op: 'retire', id: 'm-only', cause: 'source deleted' }],
-        ['map.updated', { view: 'all', epoch: 7, full: false }],
+        ['card.removed', { id: card.id, reason: 'removed' }],
+        ['memory.changed', { entity: 'memory', op: 'retire', id: 'm-only', cause: 'deleted' }],
+        ['map.updated', { view: 'all', epoch: 8, full: false }],
       ]);
       expect(count("SELECT COUNT(*) AS n FROM jobs WHERE type = 'map.rebuild'")).toBe(1);
     });

@@ -183,13 +183,18 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
 
   const ledgers = {} as Record<CursorKey, SourceLedger>;
 
-  // 2. tool errors followed by recovery.
+  // 2. tool errors followed by recovery (interactive user-owned threads/runs only).
   const teCursor = store.getState<number>(CURSOR.toolError, 0);
   const toolErrors = db
     .prepare<NodeRow>(
-      `SELECT id, thread_id, run_id, role, kind, content, data, status, created_at FROM nodes
-       WHERE kind = 'tool_result' AND id > ? AND created_at < ? AND run_id IS NOT NULL
-         AND (status = 'error' OR json_extract(data, '$.is_error') = 1) ORDER BY id LIMIT 2000`,
+      `SELECT n.id, n.thread_id, n.run_id, n.role, n.kind, n.content, n.data, n.status, n.source_app, n.created_at
+       FROM nodes n
+       JOIN threads th ON th.id = n.thread_id
+       JOIN runs r ON r.id = n.run_id
+       WHERE n.kind = 'tool_result' AND n.id > ? AND n.created_at < ? AND n.run_id IS NOT NULL
+         AND r.trigger IN ('user', 'card') AND th.kind IN ('main', 'side', 'card') AND n.source_app IS NULL
+         AND (n.status = 'error' OR json_extract(n.data, '$.is_error') = 1)
+       ORDER BY n.id LIMIT 2000`,
     )
     .all(teCursor, until);
   ledgers[CURSOR.toolError] = { start: teCursor, entries: [] };
@@ -200,7 +205,7 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
     const call = data.tool_call_id
       ? db
           .prepare<NodeRow>(
-            `SELECT id, thread_id, run_id, role, kind, content, data, status, created_at FROM nodes
+            `SELECT id, thread_id, run_id, role, kind, content, data, status, source_app, created_at FROM nodes
              WHERE run_id = ? AND kind = 'tool_call' AND json_extract(data, '$.tool_call_id') = ? LIMIT 1`,
           )
           .get(tr.run_id, data.tool_call_id)
@@ -219,7 +224,7 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
       source: 'tool_error',
       sourceRef: String(tr.id),
       change: null,
-      why: `The tool call ${data.name ?? 'unknown'} failed (${truncate(tr.content.replace(/\s+/g, ' '), 300)}); the assistant then recovered.`,
+      why: describeToolError(data.name, tr.content),
       after: null,
     });
   }
@@ -259,13 +264,17 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
     });
   }
 
-  // 4. drafts the user edited before sending (voice).
+  // 4. drafts the user edited before sending (voice; interactive user-owned threads only).
   const deCursor = store.getState<number>(CURSOR.draftEdit, 0);
   const edits = db
     .prepare<NodeRow>(
-      `SELECT id, thread_id, run_id, role, kind, content, data, status, created_at FROM nodes
-       WHERE role = 'user' AND kind = 'message' AND id > ? AND created_at < ?
-         AND json_extract(data, '$.edited_from_node_id') IS NOT NULL ORDER BY id LIMIT 1000`,
+      `SELECT n.id, n.thread_id, n.run_id, n.role, n.kind, n.content, n.data, n.status, n.source_app, n.created_at
+       FROM nodes n
+       JOIN threads th ON th.id = n.thread_id
+       WHERE n.role = 'user' AND n.kind = 'message' AND n.id > ? AND n.created_at < ?
+         AND th.kind IN ('main', 'side', 'card') AND n.source_app IS NULL
+         AND json_extract(n.data, '$.edited_from_node_id') IS NOT NULL
+       ORDER BY n.id LIMIT 1000`,
     )
     .all(deCursor, until);
   ledgers[CURSOR.draftEdit] = { start: deCursor, entries: [] };
@@ -287,14 +296,17 @@ export async function discoverMoments(ctx: DreamContext, until: number, signal?:
   }
 
   // 5. corrections, and ungrounded claims the user disputed: a user turn right after an assistant
-  //    turn that corrects or disputes it.
+  //    turn that corrects or disputes it (interactive user-owned threads only).
   const coCursor = store.getState<number>(CURSOR.correction, 0);
   const userTurns = db
     .prepare<NodeRow>(
-      `SELECT id, thread_id, run_id, role, kind, content, data, status, created_at FROM nodes
-       WHERE role = 'user' AND kind = 'message' AND id > ? AND created_at < ? AND thread_id != ?
-         AND (data IS NULL OR json_extract(data, '$.edited_from_node_id') IS NULL)
-       ORDER BY id LIMIT 4000`,
+      `SELECT n.id, n.thread_id, n.run_id, n.role, n.kind, n.content, n.data, n.status, n.source_app, n.created_at
+       FROM nodes n
+       JOIN threads th ON th.id = n.thread_id
+       WHERE n.role = 'user' AND n.kind = 'message' AND n.id > ? AND n.created_at < ? AND n.thread_id != ?
+         AND th.kind IN ('main', 'side', 'card') AND n.source_app IS NULL
+         AND (n.data IS NULL OR json_extract(n.data, '$.edited_from_node_id') IS NULL)
+       ORDER BY n.id LIMIT 4000`,
     )
     .all(coCursor, until, THREAD_IDS.system);
   const userBetween = db.prepare<{ id: number }>(
@@ -417,15 +429,77 @@ function lastUserText(messages: ChatMessage[]): string {
   return '';
 }
 
+const EXTERNAL_TOOL_PREFIXES = ['web_', 'browser_', 'sandbox_', 'app_', 'mcp_', 'http_', 'fetch_'];
+const EXTERNAL_TOOL_NAMES = new Set(['tool_run', 'ask_frontier', 'web_search', 'web_fetch']);
+
+function isInternalToolName(name: string): boolean {
+  if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) return false;
+  if (EXTERNAL_TOOL_NAMES.has(name)) return false;
+  if (EXTERNAL_TOOL_PREFIXES.some((p) => name.startsWith(p))) return false;
+  return true;
+}
+
+function classifyToolError(content: string): string {
+  const lower = content.toLowerCase();
+  if (/timeout|timed out|deadline|abort/.test(lower)) return 'timeout';
+  if (/auth|unauthori|forbidden|401|403|permission|denied/.test(lower)) return 'permission or auth error';
+  if (/not found|404|missing|no such/.test(lower)) return 'not found or missing argument';
+  if (/rate limit|429|quota|too many/.test(lower)) return 'rate limit';
+  if (/invalid|validation|schema|parse|syntax|400/.test(lower)) return 'invalid input';
+  return 'external error';
+}
+
+function sanitizeInternalErrorReason(content: string): string {
+  return truncate(
+    content
+      .replace(/\p{Cc}+/gu, ' ')
+      .replace(/[<>]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+    160,
+  );
+}
+
+/**
+ * Describe a recovered tool error without feeding raw external API / webpage / sandbox error
+ * payloads into the Dream datagen model (prevents prompt injection poisoning LoRA weights).
+ */
+function describeToolError(rawName: string | undefined, content: string): string {
+  const name = rawName?.trim() ?? '';
+  const safeName = /^[a-zA-Z0-9_.-]{1,64}$/.test(name) ? name : 'unknown';
+  if (isInternalToolName(name)) {
+    const reason = sanitizeInternalErrorReason(content) || 'error';
+    return `The tool call ${safeName} failed (${reason}); the assistant then recovered.`;
+  }
+  return `The external tool call ${safeName} failed (${classifyToolError(content)}); the assistant then recovered.`;
+}
+
+function escapeMomentTags(s: string): string {
+  return s.replace(/<(\/?(?:moment|untrusted_conversation|lesson)\b)/gi, '&lt;$1');
+}
+
+function cleanMomentField(s: string): string {
+  return escapeMomentTags(
+    s
+      .replace(/\p{Cc}+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
+}
+
 export function renderMoment(m: Moment, tz: string): string {
   const when = new Date(m.at).toISOString().slice(0, 16).replace('T', ' ');
   const lines = [
+    `<moment node_id="${m.nodeId}">`,
     `[n:${m.nodeId}] (${when} UTC, local day ${localDate(m.at, tz)})`,
-    `Why: ${m.why}`,
+    `Why: ${cleanMomentField(m.why)}`,
     ...(m.change ? [`Insight change id: ${m.change.id}`] : []),
-    `User: ${truncate(lastUserText(m.prompt.messages).replace(/\s+/g, ' '), 800) || '(no user message)'}`,
-    `Assistant: ${truncate(completionText(m.prompt.completion).replace(/\s+/g, ' '), 1200) || '(empty)'}`,
-    ...(m.after ? [`Afterwards: ${m.after.replace(/\s+/g, ' ')}`] : []),
+    '<untrusted_conversation>',
+    `User: ${truncate(cleanMomentField(lastUserText(m.prompt.messages)), 800) || '(no user message)'}`,
+    `Assistant: ${truncate(cleanMomentField(completionText(m.prompt.completion)), 1200) || '(empty)'}`,
+    ...(m.after ? [`Afterwards: ${cleanMomentField(m.after)}`] : []),
+    '</untrusted_conversation>',
+    '</moment>',
   ];
   return lines.join('\n');
 }
