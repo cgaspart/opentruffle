@@ -1,6 +1,6 @@
 # opentruffle
 
-> opentruffle is an open, self-installable personal AI appliance for AMD Strix Halo boxes. It is a local assistant with long-term memory, apps (MCP tools), proactive home cards and nightly learning ("Dream"), served as a PWA. Coding agents drive a box with the `ot` CLI (JSON output, stable exit codes), the OpenAI-compatible `/v1` API, or the MCP server at `/mcp`.
+> opentruffle is a private, always-on personal AI that learns while you sleep — local memory, autonomous MCP agents, an interactive context map, proactive home cards, and nightly on-device QLoRA fine-tuning ("Dream"), served as a phone-first PWA (initial target hardware: AMD Strix Halo 128 GB). Coding agents drive a box with the `ot` CLI (JSON output, stable exit codes), the OpenAI-compatible `/v1` API, or the MCP server at `/mcp`.
 
 Key facts for agents:
 
@@ -21,6 +21,9 @@ Key facts for agents:
 
 ## Reference
 
+- [Hardware compatibility](hardware.md): initial target Strix Halo systems, planned hardware profiles, BIOS/OS setup, and community hardware reports
+- [Benchmarks & Dream experiment](benchmarks.md): target baselines, `ot doctor` / `pnpm test:hw` benchmark guide, and the 7-Night Dream Personalization Experiment protocol
+- [Roadmap](roadmap.md): milestones from `v0.1` hardware validation to `v2.0`
 - [Installing and operating](install.md): requirements, install.sh, profiles, remote access, air-gap, updates, backups, factory reset, troubleshooting
 - [App SDK](app-sdk.md): the `opentruffle.app.yaml` manifest, MCP foreground servers, background cycles, install steps, permissions
 - [HTTP route table](../packages/shared/src/api.ts): every `/api` route with its auth and zod request/response schemas (the source of truth)

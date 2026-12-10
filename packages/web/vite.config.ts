@@ -62,7 +62,7 @@ export default defineConfig({
         id: '/',
         name: 'opentruffle',
         short_name: 'opentruffle',
-        description: 'Your private assistant, running on your own box.',
+        description: 'Your private, always-on AI that learns while you sleep.',
         start_url: '/?source=pwa',
         scope: '/',
         display: 'standalone',

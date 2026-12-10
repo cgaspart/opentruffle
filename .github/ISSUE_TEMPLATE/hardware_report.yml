@@ -1,11 +1,11 @@
 name: Hardware report
-description: Results from installing or running opentruffle on a real Strix Halo machine, good or bad.
+description: Results from installing, benchmarking, or testing opentruffle on real hardware (Strix Halo or other platforms).
 labels: ["hardware-report"]
 body:
   - type: markdown
     attributes:
       value: |
-        opentruffle has not yet been verified on its target hardware, so every report from a real machine helps, whether it worked or not.
+        opentruffle has not yet been verified on real hardware, so every report from a physical machine helps — whether it worked or failed. Verified reports are added to the public Hardware Compatibility Matrix (`docs/hardware.md`) and benchmark log (`docs/benchmarks.md`).
 
         Read what you paste before you post it. `doctor.json` and install logs contain your host name and LAN addresses. Never post anything from `/etc/opentruffle/*.cred`, the vault, an API key, your passphrase or recovery codes.
   - type: input

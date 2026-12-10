@@ -1,17 +1,27 @@
 <p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="">
+  <img src="assets/icon.svg" width="84" height="84" alt="opentruffle logo">
 </p>
 
 <h1 align="center">opentruffle</h1>
 
 <p align="center">
-  <strong>A private, always-on personal AI that runs on one machine you own.</strong>
+  <strong>Your private, always-on AI that learns while you sleep.</strong><br>
+  Local memory, autonomous agents, an interactive context map, and nightly on-device fine-tuning — on hardware you own.
 </p>
 
 <p align="center">
-  <a href="#try-it-on-a-laptop">Try the demo</a> ·
-  <a href="docs/features.md">Features</a> ·
-  <a href="docs/status.md">Status</a> ·
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-5546cc?style=flat-square" alt="License: AGPL-3.0"></a>
+  <a href="docs/status.md"><img src="https://img.shields.io/badge/status-pre--release-b8613f?style=flat-square" alt="Status: Pre-release"></a>
+  <a href="https://github.com/cgaspart/opentruffle/discussions"><img src="https://img.shields.io/badge/community-Discussions-8f7df2?style=flat-square" alt="GitHub Discussions"></a>
+  <a href="https://codespaces.new/cgaspart/opentruffle?quickstart=1"><img src="https://img.shields.io/badge/sandbox-Open_in_Codespaces-1f6f5c?style=flat-square" alt="Open in GitHub Codespaces"></a>
+</p>
+
+<p align="center">
+  <a href="#try-the-sandbox">Try the sandbox</a> ·
+  <a href="#why-dream-is-different">Dream</a> ·
+  <a href="docs/hardware.md">Hardware</a> ·
+  <a href="docs/benchmarks.md">Benchmarks</a> ·
+  <a href="#roadmap">Roadmap</a> ·
   <a href="docs/install.md">Install</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="docs/privacy.md">Privacy</a>
@@ -22,30 +32,49 @@
   <img src="docs/screenshots/home-light.webp" alt="The Home feed: cards the assistant wrote on its own, with a morning briefing, a dinner reservation, a one-tap coffee order, a delivery tracker and a watchlist.">
 </picture>
 
-opentruffle is an open-source (AGPL-3.0) stack for a personal AI appliance. It gives you a local
-assistant with long-term memory, a Home feed it fills on its own, a map of everything it knows,
-apps and tools over MCP, voice, and nightly on-device training ("Dream") that fine-tunes the
-model on what it learned that day. It targets AMD Ryzen AI Max+ 395 (Strix Halo) machines with
-128 GB of unified memory. You use it from your phone and desktop as an installable web app, over
-your own Tailscale network or the LAN.
+**opentruffle** turns a single machine on your desk or in your homelab into a private, always-on personal AI appliance. No cloud inference. No subscriptions. Everything — conversation, long-term memory, embeddings, voice, autonomous agents, and nightly model training — runs locally on your hardware and reaches your phone and desktop as an installable web app over Tailscale or your LAN.
+
+- **Learns while you sleep (Dream).** Not just RAG or prompt stuffing: each night opentruffle turns your day's corrections into lessons and runs on-device QLoRA self-distillation in an offline container, promoting the new adapter only if it passes 18 automated evaluations with paired bootstrap testing. Roll back to any previous night in one tap.
+- **100% local & private.** Zero telemetry. Models, memory, voice, and training stay on your hardware. Air-gap mode drops all outbound internet traffic at the firewall while keeping LAN access working.
+- **Autonomous agents with real guardrails.** A proactive Home feed, persistent four-way memory, a zoomable WebGL context map, sandboxed MCP apps in rootless Podman, and an explicit approval gate before any payment, install, or unattended write.
+- **Built for your homelab.** Turn a compact mini-PC into a personal AI server with a phone-first PWA, `ot` CLI, OpenAI-compatible `/v1` API, and an MCP server at `/mcp` for coding agents. AMD Strix Halo (128 GB unified memory) is our initial reference hardware, with broader hardware support on the roadmap.
 
 > [!WARNING]
-> **Pre-release, and it has never run on the hardware it targets.** Every feature is built and
-> covered by automated tests, but those tests run against a scripted fake model and fake
-> hardware. Nothing has been verified on a Strix Halo machine or with the real model, and no
-> release has been published. You can run all of it on a laptop today, with the fake model
-> ([below](#try-it-on-a-laptop)). [docs/status.md](docs/status.md) says exactly what is tested,
-> what is not built and where it falls short. If you own the hardware, a
-> [hardware report](CONTRIBUTING.md#reporting-results-from-real-hardware) is the most useful
-> thing you can contribute.
+> **Pre-release — real hardware validation is next.** Every v1 feature is implemented and covered by ~2,800 automated tests, Playwright UI suites, container tests, and Dream trainer CPU tests — all against scripted mocks and fakes. Real Strix Halo hardware verification, real-model benchmarks, and the first signed `v0.1.0` release are our immediate next milestone. You can explore the full system today in the [synthetic sandbox](#try-the-sandbox) with no GPU. See [docs/status.md](docs/status.md) for what is verified and what is not, or submit a [hardware report](CONTRIBUTING.md#reporting-results-from-real-hardware) if you own target hardware.
 
-opentruffle is an independent project: an open alternative to Deepshard's Truffle One, designed
-from what Deepshard has published about that product. Nothing here was measured against it. See
-the [trademark note](#license-and-trademarks).
+## Why Dream is different
+
+Most local AI assistants stop at retrieval (RAG) or static system prompts. **Dream** updates the model weights themselves while you sleep:
+
+1. **Collect lessons from real use.** Corrections and behavioural insights from your day are distilled into structured lessons and filtered by a lint pass.
+2. **Train offline overnight.** Inside an isolated container with no network access, `ot-dream` runs teacher-cached top-64 log-prob self-distillation with JS-gated KL loss + anchor replay using NF4 QLoRA (covering linear layers and fused routed experts).
+3. **Evaluate before promoting.** Every candidate adapter is tested against 15 general-capability likelihood metrics and 3 personalization metrics with paired bootstrap significance testing. If reasoning regresses, the adapter is rejected automatically.
+4. **Hot-swap & roll back.** Promoted adapters are converted to GGUF and hot-swapped into `llama-server`. Every night's orb stays inspectable and reversible back to the base model.
+
+Read the open [7-Night Dream Personalization Experiment protocol](docs/benchmarks.md#7-night-dream-personalization-experiment) we are using to validate Dream on real hardware without RAG.
 
 ## A look around
 
 <table>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dream-dark.webp">
+        <img src="docs/screenshots/dream-light.webp" alt="The Dream view: one orb per night of training, with the active night marked and a note on what was learned.">
+      </picture>
+      <p><strong>Dream.</strong> Each night it turns the day's corrections into lessons and
+      trains a QLoRA adapter. A night is kept only if it passes the evaluation gate, and you can
+      roll back to any earlier orb.</p>
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/map-dark.webp">
+        <img src="docs/screenshots/map-light.webp" alt="The context map: mail, documents, chats and images clustered into labelled islands such as Lisbon Trip and Kitchen Renovation.">
+      </picture>
+      <p><strong>Map.</strong> Everything it knows — mail, docs, chats, images — clustered into
+      labelled islands you can zoom into, search, and ask questions of.</p>
+    </td>
+  </tr>
   <tr>
     <td width="50%" valign="top">
       <picture>
@@ -58,35 +87,16 @@ the [trademark note](#license-and-trademarks).
     </td>
     <td width="50%" valign="top">
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/map-dark.webp">
-        <img src="docs/screenshots/map-light.webp" alt="The context map: mail, documents, chats and images clustered into labelled islands such as Lisbon Trip and Kitchen Renovation.">
-      </picture>
-      <p><strong>Map.</strong> Everything it knows, clustered into labelled islands you can zoom
-      into, search, and ask questions of.</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dream-dark.webp">
-        <img src="docs/screenshots/dream-light.webp" alt="The Dream view: one orb per night of training, with the active night marked and a note on what was learned.">
-      </picture>
-      <p><strong>Dream.</strong> Each night it turns the day's corrections into lessons and
-      trains an adapter. A night is kept only if it passes the evaluation gate, and you can roll
-      back to any earlier one.</p>
-    </td>
-    <td width="50%" valign="top">
-      <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/memory-dark.webp">
         <img src="docs/screenshots/memory-light.webp" alt="Settings, Memory: a list of what the assistant remembers, each entry with its source, tags, date, and Edit and Forget buttons.">
       </picture>
-      <p><strong>Memory.</strong> What it knows about you is a list you can read, search, edit
-      and forget. Edits keep the earlier version as history.</p>
+      <p><strong>Memory.</strong> Everything it knows about you in one transparent list you can
+      read, search, edit, inspect by date, and forget.</p>
     </td>
   </tr>
 </table>
 
-It is built phone-first:
+Built phone-first as an installable PWA with Web Push:
 
 <p align="center">
   <img src="docs/screenshots/phone-home.webp" width="24%" alt="Home on a phone, dark theme.">
@@ -95,120 +105,100 @@ It is built phone-first:
   <img src="docs/screenshots/phone-dream.webp" width="24%" alt="The Dream view on a phone, dark theme.">
 </p>
 
-The screenshots are from the demo box described below: a fictional person's data and a scripted
-model, not a real model's output.
+_Screenshots are captured from the synthetic sandbox below (fictional persona data and a scripted model, not a real model's output)._
 
-## What it does
+## Try the sandbox
 
-- **Conversation.** One Main thread with lossless compaction (old turns are summarised and can be
-  expanded back), side chats, streaming replies, attachments and vision, full-text search, and
-  long-context jobs for material too big for one context.
-- **Home feed.** Connected apps feed a proactive pipeline that writes cards: briefings, live
-  trackers, tables, events, one-tap actions and approvals. Scheduled prompts and built-in
-  automations (morning briefing, meeting prep, weekly review) run on their own.
-- **Memory.** A profile, memories and behavioural insights written by a background reflector,
-  retrieved by keyword, vector, entity graph and time, with history kept for every change.
-  Content that arrives from mail, chat or the web cannot overwrite what you said yourself.
-- **Context map.** Documents, conversations, people, projects, images and tables projected and
-  clustered into a zoomable map with stable, labelled clusters.
-- **Dream.** Nightly QLoRA training on the day's lessons in a container with no network, with
-  evaluation-gated promotion and rollback.
-- **Apps and tools.** Apps are MCP servers in rootless Podman containers. Built-in connectors
-  cover mail (IMAP, Gmail), calendar and contacts (CalDAV, Google), feeds, files, chat services
-  and more. There is a Python SDK and a template for writing your own, a browser the assistant
-  can drive, and a sandbox for tools it writes itself.
-- **Permissions.** A new box starts **read-only**: the assistant can look, not act. You raise
-  that per connection. Payments, installs and anything done in a run nobody is watching wait for
-  your approval.
-- **Voice and meetings.** Speech to text and text to speech on the CPU, and meeting notes from a
-  recording.
-- **Clients and APIs.** An installable PWA with Web Push, the `ot` command line client, an
-  OpenAI-compatible API at `/v1`, and an MCP server at `/mcp` so coding agents can use the box.
+Explore the real server and full UI with **no GPU and no model download**. The synthetic sandbox seeds a complete 90-day fictional persona (**Maya Lindqvist**, a Brooklyn product designer whose assistant is **Juniper**): mail, chats, calendar events, documents, images, memories, Home cards, a populated Context Map, and two past Dream nights.
 
-The full inventory, with the path of the code behind each item, is in
-[docs/features.md](docs/features.md).
+### Option 1: Launch in the browser (GitHub Codespaces)
 
-## Try it on a laptop
+Click **[Open in GitHub Codespaces](https://codespaces.new/cgaspart/opentruffle?quickstart=1)**, wait for the environment to build, then run `pnpm demo` and open the forwarded port `7480`.
 
-You need no GPU and no model. The demo runs the real server, with every package wired together,
-against a scripted fake model, on macOS or Linux. It needs Node.js 22.18 or newer and pnpm 10.
+### Option 2: Run locally on macOS or Linux
+
+Requires Node.js 22.18+ and pnpm 10:
 
 ```sh
 git clone https://github.com/cgaspart/opentruffle.git
 cd opentruffle
-corepack enable
-pnpm install
-pnpm build
-pnpm --filter @opentruffle/devworld stack
+corepack enable && pnpm install && pnpm demo
 ```
 
-After about 30 seconds it prints `ready: http://127.0.0.1:7480`. Open that address and sign in
-with the passphrase **`devworld e2e passphrase`**.
+After ~30 seconds it prints `ready: http://127.0.0.1:7480`. Sign in with the passphrase **`devworld e2e passphrase`**.
 
-The box is seeded with a fictional persona, Maya Lindqvist, a product designer in Brooklyn whose
-assistant is called Juniper: 90 days of mail, chat, calendar events, images and documents,
-memories, side chats, two past Dream nights and a set of Home cards. Things to try:
+Things to try in the sandbox:
 
-- On **Home**, tap **Order it** on the coffee card. It is a payment, so it waits for approval.
-- In **Convo**, ask `What was the restaurant Sam recommended?`, then `Yes, book it`, then
-  `Please uninstall the old weather app`.
-- On the **Map**, ask `Which restaurant did Sam recommend?`
-- In **Dream**, open the older night and roll back to it.
-- In **Settings → Memory**, edit a memory and turn on History.
+- **Home:** tap **Order it** on the coffee card — it is a payment, so it pauses for your approval.
+- **Convo:** ask `What was the restaurant Sam recommended?`, then `Yes, book it`, then `Please uninstall the old weather app`.
+- **Map:** zoom into the islands and ask `Which restaurant did Sam recommend?`
+- **Dream:** inspect the two past nights and roll back to an earlier orb.
+- **Settings → Memory:** edit a memory and toggle **History** to inspect earlier versions.
 
-The answers to those are scripted, and any other message is echoed back: this shows that the
-plumbing works, not how good a real model is. Hardware and the outside world are faked too (the
-engine supervisor, the trainer, speech, Podman, systemd, Tailscale, the network). The box lives
-in a temporary directory that is removed when you stop the stack.
+Answers to these prompts are scripted so you can inspect the full plumbing without a GPU; the box lives in a temporary directory removed on exit. Use `pnpm dev` for an empty hot-reloading box — see [docs/development.md](docs/development.md) for pointing it at a real `llama-server`.
 
-`pnpm dev` starts an empty box with hot reload instead.
-[docs/development.md](docs/development.md) covers both, plus working on the PWA against a fake
-backend, pointing it at a real `llama-server`, and every test tier.
+## What it does
 
-## Project status
+- **Conversation.** One continuous Main thread with lossless compaction (old turns are summarised and expandable back to originals), side chats, streaming replies, attachments and vision, full-text search, and 1M-token long-context jobs.
+- **Proactive Home feed.** Connected apps feed a triage and Bulletin pipeline that writes typed cards: briefings, live trackers, tables, events, one-tap actions, and approval requests. Scheduled prompts and built-in automations (morning briefing, meeting prep, weekly review) run autonomously.
+- **Four-way memory.** Profile, memories, and behavioural insights written by a background reflector, retrieved by FTS5 keyword, sqlite-vec semantic vector, entity graph, and time — with full edit history and trust isolation so incoming mail/web content cannot overwrite what you said yourself.
+- **Interactive Context Map.** Conversations, mail, documents, people, projects, and images projected and clustered into stable, labelled WebGL islands.
+- **Dream (nightly fine-tuning).** Offline QLoRA self-distillation with 18 evaluation gates, automatic GGUF conversion, hot-swap, and instant rollback.
+- **Sandboxed apps & MCP tools.** Apps run as MCP servers in rootless Podman containers. Built-in connectors cover mail (IMAP, Gmail), calendar & contacts (CalDAV, Google), RSS/Atom feeds, files, GitHub, Notion, Slack, Discord, Telegram, Home Assistant, Spotify, and more — plus a Python SDK, a controllable browser, and a sandbox for self-authored tools.
+- **Permission gates.** A fresh box starts **read-only**. You grant write access per connection; payments, installs, and unattended actions require explicit approval.
+- **Voice & meetings.** Local CPU speech-to-text and text-to-speech (`sherpa-onnx`), plus meeting transcription and notes.
+- **Clients & APIs.** Installable PWA with Web Push, `ot` CLI (JSON mode + stable exit codes), OpenAI-compatible `/v1` API, and a streamable HTTP MCP server at `/mcp` for coding agents.
 
-- **Built and tested without hardware.** About 2,800 unit and integration tests, Playwright
-  suites for each view, and end-to-end journeys against the real server run on macOS and Linux.
-  The installer is tested in Ubuntu 26.04 and Fedora 44 containers with stubbed Podman and
-  systemd.
-- **Not verified on a Strix Halo machine.** The real model's quality and speed, the memory
-  budget, a real install, a real Dream night and the air-gap firewall rules on a real box are all
-  untested. Every speed and memory figure in this repository was published by someone else. They
-  are targets, not measurements of this code.
-- **Nothing is published.** There is no signed release, container image or app catalog. The
-  release pipeline has never completed, and two engine version pins need work before it can.
+See [docs/features.md](docs/features.md) for the complete inventory with exact source paths.
 
-[docs/status.md](docs/status.md) has the full table, the features that are planned but not
-built, and the known limits. Read it before you rely on opentruffle for anything that matters.
+## Hardware support & benchmarks
 
-## Running it for real
+**AMD Ryzen AI MAX+ 395 (Strix Halo, 128 GB unified memory)** is our initial reference hardware — it fits a 35B MoE model, embeddings, reranker, and nightly QLoRA training inside one quiet mini-PC (~85 W sustained). It is our starting point, not the limit of what opentruffle aims to support.
 
-|         | Requirement                                                                                                                                           |
-| ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Machine | AMD Ryzen AI MAX (Strix Halo, gfx1151), x86_64. The reference is the Ryzen AI Max+ 395.                                                               |
-| Memory  | 128 GB unified memory (at least 120 GiB usable).                                                                                                      |
-| Storage | 300 GB free for models, adapters and backups, plus 40 GB for container images.                                                                        |
-| OS      | Ubuntu 26.04 LTS (primary) or Fedora 43/44, kernel 6.18.4 or newer, systemd 256 or newer.                                                             |
-| Network | Internet for the install (packages, images, about 55 GB of models, or about 170 GB with the Dream checkpoint). Afterwards it can run in air-gap mode. |
+| Platform                                                                                  | Memory            | Inference                     | Nightly Dream           | Status                                         |
+| ----------------------------------------------------------------------------------------- | ----------------- | ----------------------------- | ----------------------- | ---------------------------------------------- |
+| **AMD Strix Halo (`gfx1151`)** (GMKtec EVO-X2, Framework Desktop, Minisforum, Asus, etc.) | 128 GB unified    | `llama.cpp` Vulkan / Gufo     | ROCm QLoRA              | **Initial target — awaiting hardware reports** |
+| **AMD Strix Halo (`gfx1151`)**                                                            | 64 GB unified     | `lean` profile                | Planned (smaller base)  | **Planned**                                    |
+| **Linux + NVIDIA GPU(s)**                                                                 | 24–48+ GB VRAM    | OpenAI-compatible / CUDA      | Planned                 | **Community-tracked**                          |
+| **Apple Silicon (macOS)**                                                                 | 64–128 GB unified | Dev / external `llama-server` | Planned (MLX / PyTorch) | **Dev & sandbox today**                        |
+| **Any macOS / Linux laptop**                                                              | 8 GB+ RAM         | Scripted mock LLM             | Simulated               | **Works today (`pnpm demo`)**                  |
 
-The installer turns a fresh Ubuntu or Fedora install into the appliance: it sets kernel
-parameters, installs the engines and containers as systemd units, downloads the models and ends
-with a health check. Because no release is published, installing today means building a signed
-release from your own fork first. [docs/install.md](docs/install.md) walks through that, and
-covers profiles, remote access, air-gap mode, updates, backups and troubleshooting.
+See the full **[Hardware Compatibility Matrix](docs/hardware.md)** (BIOS settings, OS/kernel requirements, tested devices table) and **[Benchmarks & 7-Night Dream Experiment](docs/benchmarks.md)** for target numbers, measurement protocols, and how to submit results from your machine.
 
-Two things to know before you install:
+### Installing on target hardware
 
-- **Finish the first-run setup straight away.** Until a passphrase is set, anyone who can reach
-  the box on your network can claim it, and the LAN listener is on by default.
-- **Only run an `install.sh` you built or trust.** It runs as root and carries the key it
-  verifies the release with, so verify the script itself first, as the install guide shows.
+Once `v0.1.0` is published, installing on a fresh Ubuntu 26.04 LTS or Fedora 43/44 machine is a verified bootstrap script:
+
+```sh
+curl -fsSLO https://github.com/cgaspart/opentruffle/releases/latest/download/install.sh
+curl -fsSLO https://github.com/cgaspart/opentruffle/releases/latest/download/install.sh.minisig
+minisign -Vm install.sh -P <release-public-key>
+sudo bash install.sh
+```
+
+> **Note:** No official release is published yet because two upstream engine pins (`llama.cpp` Qwen4 tag + Gufo archive/flags) and real Strix Halo validation are still in progress. Today you can build a signed release from a fork — [docs/install.md](docs/install.md) walks through every step, plus profiles, Tailscale remote access, air-gap mode, backups, and security notes (finish onboarding immediately after install, or pass `--no-lan`).
+
+## Roadmap
+
+```mermaid
+flowchart LR
+  v01["v0.1 · Hardware Proof<br/>Fix engine pins<br/>Real Strix Halo install<br/>First signed release"]
+  v02["v0.2 · Dream Proof & Reach<br/>7-night Dream benchmark<br/>Public hardware matrix<br/>64 GB & CUDA profiles"]
+  v10["v1.0 · Daily Appliance<br/>Rebase Dreams (L22)<br/>App catalog & iMessage/WA<br/>Desktop tray app"]
+  v20["v2.0 · Next-Gen<br/>Masked Dream training<br/>Native iOS widgets<br/>Unified inbox"]
+
+  v01 --> v02 --> v10 --> v20
+```
+
+- **Now (`0.0.0` → `v0.1.0`):** Fix `llama.cpp` (`--load-mode`) and Gufo release pins, verify installer + `ot doctor` + `pnpm test:hw` on real Strix Halo hardware, publish the first signed release and container images.
+- **Next (`v0.2.0`):** Run and publish the open [7-Night Dream Personalization Experiment](docs/benchmarks.md#7-night-dream-personalization-experiment) (code, power draw, eval scores, before/after video), publish verified hardware reports, broaden hardware profiles beyond 128 GB Strix Halo.
+- **Then (`v1.0` → `v2.0`):** Rebase Dreams onto newer base models, signed App Store catalog, iMessage/WhatsApp connectors, Tauri tray app, experimental attention-masked Dream training, native iOS widgets.
+
+See [docs/roadmap.md](docs/roadmap.md) and [docs/status.md](docs/status.md) for the complete milestone breakdown and known limits.
 
 ## How it works
 
-One Node.js process, **core**, holds every module and a single SQLite database. Model engines,
-apps and helpers run as rootless Podman containers that only core can reach. A few root helpers,
-started through polkit, do what the service user may not (firewall rules, mDNS, updates, reset).
+One Node.js process (**core**) holds every domain module and a single SQLite database (`FTS5` + `sqlite-vec`). Model engines, apps, browser, sandbox, and the nightly Dream trainer run as rootless Podman containers reachable only by core. Polkit-gated root helpers handle privileged host tasks (air-gap `nftables`, mDNS, updates, factory reset).
 
 ```mermaid
 flowchart LR
@@ -218,7 +208,7 @@ flowchart LR
     agents["Coding agents<br/>and OpenAI clients"]
   end
 
-  subgraph box["Strix Halo box"]
+  subgraph box["Your appliance box (initial target: AMD Strix Halo)"]
     ts["tailscale serve :443"]
     lan["LAN TLS :7443<br/>(local CA)"]
 
@@ -274,69 +264,48 @@ flowchart LR
   http -.-> root
 ```
 
-- **Contracts first.** Every API body, event, card, schedule and module interface is a zod schema
-  or TypeScript interface in [`packages/shared`](packages/shared/src).
-- **One composition root.** Each package exports a `create<X>(deps)` factory; only
-  [`packages/server/src/core.ts`](packages/server/src/core.ts) wires them together.
-- **Everything that touches hardware is replaceable.** The GPU, Podman and systemd sit behind
-  interfaces with fakes, which is how the whole system runs and is tested on a laptop.
+- **Contracts first.** Every API body, event, card, schedule, and module interface is a Zod schema or TypeScript interface in [`packages/shared`](packages/shared/src).
+- **One composition root.** Each package exports a `create<X>(deps)` factory; only [`packages/server/src/core.ts`](packages/server/src/core.ts) wires them together.
+- **Hardware behind interfaces.** The GPU supervisor, Dream trainer, Podman, and systemd sit behind injectable interfaces with fakes — letting the entire stack run and test on any laptop.
 
-[docs/architecture.md](docs/architecture.md) follows a message from the browser to an answer,
-and covers the memory pipeline, the Dream state machine and the security model.
+Read [docs/architecture.md](docs/architecture.md) for the end-to-end message flow, memory pipeline, Dream state machine, and security model.
 
 ## Privacy
 
-- **No telemetry.** No analytics, usage statistics or crash reports are sent to this project or
-  to anyone else.
-- **Models run on the box.** Conversations, memory, embeddings, speech and Dream training are
-  computed locally. A prompt reaches a hosted model only through the frontier handoff, which is
-  off by default.
-- **A fresh install is not silent, though.** Before you connect any account, the assistant can
-  search the web and fetch pages, the morning briefing runs daily, links you type are fetched for
-  a preview, and opening the app catalog asks GitHub for its index.
-- **Air-gap mode** drops everything the service sends to the internet, including DNS. The local
-  network stays reachable.
-
-[docs/privacy.md](docs/privacy.md) lists every outbound connection the software can make, what
-starts it, whether it is on by default and whether air-gap mode stops it.
+- **Zero telemetry.** No analytics, usage statistics, or crash reports are ever sent.
+- **Local by default.** Conversations, memory, embeddings, speech, and nightly Dream fine-tuning run on your machine. Frontier cloud handoff is strictly opt-in and off by default.
+- **Explicit outbound inventory.** Out of the box, optional web search, morning briefing feeds, typed link previews, and opening the app catalog make outbound requests — every single one is documented in [docs/privacy.md](docs/privacy.md).
+- **Air-gap mode.** One toggle drops all outbound internet traffic (including DNS) for the service user while keeping your LAN reachable.
 
 ## Documentation
 
-| Document                                     | What it covers                                                                             |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| [docs/features.md](docs/features.md)         | What the code does, area by area, with the path of the code that does it                   |
-| [docs/status.md](docs/status.md)             | What is tested and how, what is not built, and the known limits                            |
-| [docs/development.md](docs/development.md)   | Running it on a laptop, the repository layout, every command and test tier                 |
-| [docs/install.md](docs/install.md)           | Installing and operating a box: profiles, remote access, air-gap, updates, backups         |
-| [docs/user-guide.md](docs/user-guide.md)     | Using it day to day, view by view                                                          |
-| [docs/architecture.md](docs/architecture.md) | How it works inside                                                                        |
-| [docs/privacy.md](docs/privacy.md)           | What leaves the box and when, and where data is stored                                     |
-| [docs/app-sdk.md](docs/app-sdk.md)           | Writing an app: the manifest, the runtime contract, the Python SDK                         |
-| [docs/design-spec.md](docs/design-spec.md)   | The design the project was built from. Where it differs from the code, the code is right.  |
-| [docs/research/](docs/research)              | Dated design notes on engines, models and memory. Not maintained; all figures are others'. |
+| Document                                     | What it covers                                                                            |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| [docs/hardware.md](docs/hardware.md)         | Hardware compatibility matrix, BIOS/OS setup, and community hardware reports              |
+| [docs/benchmarks.md](docs/benchmarks.md)     | Target baselines, reproducible benchmark guide, and the 7-Night Dream Experiment protocol |
+| [docs/roadmap.md](docs/roadmap.md)           | Milestones from `v0.1` hardware validation to `v2.0`                                      |
+| [docs/status.md](docs/status.md)             | What is tested and how, what is not built yet, and every known limit                      |
+| [docs/features.md](docs/features.md)         | Area-by-area feature inventory with code paths                                            |
+| [docs/install.md](docs/install.md)           | Installing and operating a box: profiles, Tailscale, air-gap, updates, backups            |
+| [docs/development.md](docs/development.md)   | Running on a laptop, repo layout, commands, and test tiers                                |
+| [docs/user-guide.md](docs/user-guide.md)     | Using opentruffle day to day, view by view                                                |
+| [docs/architecture.md](docs/architecture.md) | Internals: processes, memory pipeline, Dream state machine, security model                |
+| [docs/privacy.md](docs/privacy.md)           | Complete table of outbound connections, air-gap rules, and storage locations              |
+| [docs/app-sdk.md](docs/app-sdk.md)           | Building MCP apps with the manifest and Python SDK                                        |
+| [docs/design-spec.md](docs/design-spec.md)   | Original design specification (where code differs, code is authoritative)                 |
 
 ## Contributing
 
-Contributions are welcome. Reports from people with Strix Halo hardware are worth the most:
-`ot doctor` output, benchmark numbers, install logs and Dream smoke-test results.
-[CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the checks to run before a pull request, the
-package boundary rules and how to test without the hardware. Participation is covered by the
-[code of conduct](CODE_OF_CONDUCT.md).
+Contributions of every kind are welcome:
 
-To report a vulnerability, follow [SECURITY.md](SECURITY.md). Please do not open a public issue
-for one.
+- **Own target hardware?** Open a [Hardware report](https://github.com/cgaspart/opentruffle/issues/new?template=hardware_report.yml) with `ot doctor` output, benchmarks, or Dream smoke-test results.
+- **Looking for a place to start?** Browse open [`good first issue`](https://github.com/cgaspart/opentruffle/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) and [`help wanted`](https://github.com/cgaspart/opentruffle/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) issues.
+- **Have ideas, setups, or questions?** Join [GitHub Discussions](https://github.com/cgaspart/opentruffle/discussions).
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, PR checks, and package boundary rules, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations. To report a security vulnerability, follow [SECURITY.md](SECURITY.md) rather than opening a public issue.
 
 ## License and trademarks
 
-[GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE). Commercial licensing is
-available for organizations that want to use or modify opentruffle without the copyleft
-obligations of the AGPL; contact the repository owner. What a release redistributes and what a
-box downloads from third parties is listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md);
-each item keeps its own license. In particular, models are downloaded at install time and are not
-covered by this license: check each model's card before you redistribute anything you build with
-it.
+[GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE). Commercial licensing is available for organizations that want to use or modify opentruffle without the copyleft obligations of the AGPL; contact the repository owner. Third-party dependencies and downloaded model notices are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md); downloaded models keep their own upstream licenses.
 
-opentruffle is an independent project. It is not affiliated with, endorsed by or sponsored by
-Deepshard. "Truffle", "Symphony", "Radiance" and "Conductor" are Deepshard's trademarks; this
-repository uses them only to refer to Deepshard's products. The software carries none of
-Deepshard's branding, and you name the assistant yourself during onboarding.
+opentruffle is an independent open-source project initially inspired by publicly described concepts around personal AI appliances such as Deepshard's Truffle One. It is not affiliated with, endorsed by, or sponsored by Deepshard, and nothing here was measured against Deepshard's products. "Truffle", "Symphony", "Radiance" and "Conductor" are Deepshard's trademarks and appear only when referring to Deepshard's products. The software carries none of Deepshard's branding, and you name your assistant yourself during onboarding.

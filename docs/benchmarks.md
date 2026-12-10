@@ -1,0 +1,110 @@
+# Benchmarks & 7-Night Dream Experiment
+
+> [!IMPORTANT]
+> **No figure on this page has been measured on real hardware running opentruffle yet.** Every
+> target below comes from upstream engine benchmarks and model-size arithmetic (documented in
+> [docs/research/](research)). Verified measurements will replace `Awaiting report` cells as soon as
+> real Strix Halo runs are submitted via [Hardware reports](../CONTRIBUTING.md#reporting-results-from-real-hardware).
+
+## 1. Inference & system targets (reference: AMD Strix Halo 128 GB)
+
+Default profile (`standard`): `Qwen4-35B-A3B` (GGUF via `llama.cpp` Vulkan + LoRA hot-swap),
+`harrier-oss-v1-0.6b` embeddings, optional `mxbai-rerank`, CPU `sherpa-onnx` speech, and nightly
+ROCm NF4 QLoRA via `ot-dream`.
+
+| Metric | Target (unverified upstream baseline) | Measured on opentruffle |
+| --- | --- | --- |
+| **Decode speed** (`Qwen4-35B-A3B`, base / with MTP) | ~41–65 tok/s (~56 tok/s with MTP) | *Awaiting report* |
+| **Prefill speed** (2K / 32K context) | ~920 tok/s (2K) · ~708 tok/s (32K) | *Awaiting report* |
+| **Time to first token (TTFT)** | *TBD on box* | *Awaiting report* |
+| **Idle power draw** (wall meter) | ~15–25 W | *Awaiting report* |
+| **Sustained inference power** (wall meter) | ~85 W reference cTDP | *Awaiting report* |
+| **Dream peak unified memory** (NF4 QLoRA, 8K seq) | ~70–85 GiB | *Awaiting report* |
+| **Dream night duration** (teacher pre-pass + train + 18 evals + GGUF) | 2–6 hours (time-boxed window) | *Awaiting report* |
+
+### How to collect reproducible hardware benchmarks
+
+On an installed opentruffle box:
+
+```sh
+# 1. System diagnostics + inference speed benchmark
+sudo -u opentruffle ot doctor --json
+
+# 2. Hardware contract suite: engine contract, baseline comparison, LoRA hot-swap, Dream smoke
+pnpm test:hw
+
+# 3. Dream trainer standalone smoke test (5 training steps + GGUF export + serve check)
+sudo -u opentruffle ot dream doctor
+```
+
+Outputs are written to `/var/lib/opentruffle/doctor.json` and
+`/var/lib/opentruffle/engines/benchmark.json` (`prefill_tok_s`, `decode_tok_s`, `ttft_ms`,
+`kv_compute_bytes`). For electricity measurements, log wall wattage via a smart plug or inline
+meter across: (a) 30 min idle, (b) 10 min interactive chat, and (c) one full Dream night (total kWh).
+
+---
+
+## 2. 7-Night Dream Personalization Experiment
+
+The central technical claim of opentruffle is that **a personal AI running entirely on a single
+consumer mini-PC can become measurably more personalized through autonomous overnight fine-tuning —
+without relying on RAG or prompt injection, and without degrading general reasoning.**
+
+This section defines the open, reproducible evaluation protocol we are running as our primary
+real-hardware benchmark.
+
+### Experimental design
+
+- **Hardware:** Single AMD Ryzen AI MAX+ 395 mini-PC (128 GB unified memory, Ubuntu 26.04 LTS,
+  no cloud inference, offline trainer container).
+- **Duration:** 7 consecutive days of realistic daily assistant usage + 7 autonomous overnight Dream
+  windows (01:00–07:00 local time).
+- **Control vs. Treatment:**
+  - **Night 0 (Base):** Unmodified `Qwen4-35B-A3B` base checkpoint.
+  - **Nights 1–7 (Dream):** Cumulative NF4 QLoRA adapters trained nightly by `ot-dream`
+    (`python/dream-trainer`):
+    1. Daily corrections and behavioural insights distilled into lessons and filtered by lesson lint.
+    2. Top-64 teacher log-prob pre-pass cached from the active adapter conditioned on the lesson.
+    3. Time-boxed self-distillation with JS-gated forward/reverse KL loss + anchor replay KL.
+    4. Automated promotion gate across 15 general-capability likelihood metrics + 3 personalization
+       metrics using paired bootstrap testing (`evals/manifest.json`).
+    5. Promoted adapter converted to GGUF and hot-swapped into `llama-server`.
+
+### Critical anti-cheating rule: No RAG during personalization evaluation
+
+To prove genuine weight-level learning (and not retrieval or system-prompt stuffing):
+
+- All held-out personalization prompts are evaluated **with memory retrieval (RAG) disabled and
+  without injecting the learned preference into the system prompt**.
+- Base model (Night 0) and Dream adapters (Nights 1–7) receive the **exact same bare prompt**.
+- Prompts test held-out paraphrases and novel contexts — never verbatim copies of training lessons.
+
+### Measurements to publish
+
+Every run publishes the full artifact bundle so anyone can audit or reproduce the result:
+
+1. **Personalization curve (Nights 0 → 7):** Held-out personalization score with RAG off, paired
+   bootstrap confidence intervals, and concrete side-by-side before/after transcripts.
+2. **Capability retention:** All 15 general likelihood metrics (`evals.json`) comparing Night 0 vs
+   Night 7 to verify reasoning, coding, and tool-use did not regress.
+3. **Promotion gate log:** Which nights passed, which (if any) were automatically rejected, and why.
+4. **Compute & electricity ledger:** Per-night training duration, peak unified memory (GiB), wall
+   power (W), total kWh for 7 nights, and estimated electricity cost.
+5. **Reproducible code & scripts:** Exact commit SHA, `config.json` hyperparameters, eval manifest
+   hash, and screen recording of a live before/after query against Night 0 vs Night 7.
+
+| Experiment stage | Status | Artifacts |
+| --- | --- | --- |
+| Trainer pipeline & paired-bootstrap gate (CPU synthetic test) | Passing in CI | `python/dream-trainer/tests/` |
+| Single-night Dream smoke test on Strix Halo (`ot dream doctor`) | *Pending hardware run* | `doctor.json` |
+| Full 7-Night Personalization Experiment | *Pending hardware run* | *Will be linked here* |
+
+---
+
+## 3. Community benchmark log
+
+Submitted via [Hardware reports](https://github.com/cgaspart/opentruffle/issues/new?template=hardware_report.yml):
+
+| Date | Machine | Profile | Prefill (tok/s) | Decode (tok/s) | TTFT (ms) | Dream smoke | Report |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| *—* | *Be the first to submit a real hardware run* | — | — | — | — | — | [Submit](https://github.com/cgaspart/opentruffle/issues/new?template=hardware_report.yml) |

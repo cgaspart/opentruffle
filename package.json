@@ -2,7 +2,7 @@
   "name": "opentruffle",
   "version": "0.0.0",
   "private": true,
-  "description": "An open, self-installable personal AI appliance for AMD Strix Halo.",
+  "description": "Your private, always-on AI that learns while you sleep. Local memory, autonomous agents and nightly fine-tuning.",
   "license": "AGPL-3.0-only",
   "type": "module",
   "packageManager": "pnpm@10.34.9",
@@ -12,6 +12,7 @@
   },
   "scripts": {
     "dev": "node packages/server/scripts/dev.mjs",
+    "demo": "pnpm build && pnpm --filter @opentruffle/devworld stack",
     "build": "pnpm -r --filter \"./packages/**\" build",
     "typecheck": "pnpm -r --filter \"./packages/**\" typecheck",
     "test": "vitest run",

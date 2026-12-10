@@ -1,0 +1,13 @@
+{
+  "name": "opentruffle Sandbox",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:22",
+  "postCreateCommand": "corepack enable && pnpm install && pnpm build",
+  "postAttachCommand": "printf '\\nopentruffle sandbox ready!\\nRun: pnpm demo\\nThen open port 7480 and sign in with passphrase: devworld e2e passphrase\\n\\n'",
+  "forwardPorts": [7480],
+  "portsAttributes": {
+    "7480": {
+      "label": "opentruffle Sandbox",
+      "onAutoForward": "openBrowser"
+    }
+  }
+}

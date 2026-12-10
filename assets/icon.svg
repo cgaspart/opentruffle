@@ -1,4 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#2563eb"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">O</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#251f3a"/>
+      <stop offset="55%" stop-color="#181326"/>
+      <stop offset="100%" stop-color="#110e1c"/>
+    </linearGradient>
+    <linearGradient id="frame" x1="18" y1="10" x2="110" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#ab9dff" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#f08cb4" stop-opacity="0.18"/>
+    </linearGradient>
+    <radialGradient id="ambient" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#a868d8" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#6b52c9" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#15121f" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orb-base" cx="34%" cy="28%" r="76%">
+      <stop offset="0%" stop-color="#ffd0b0"/>
+      <stop offset="34%" stop-color="#f596b8"/>
+      <stop offset="72%" stop-color="#9b82f2"/>
+      <stop offset="100%" stop-color="#5742b8"/>
+    </radialGradient>
+    <radialGradient id="orb-spec" cx="34%" cy="27%" r="36%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.92"/>
+      <stop offset="48%" stop-color="#fff0e8" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="orbit-front" x1="18" y1="82" x2="110" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffb48c" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#f4b6d2" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#ab9dff" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="orbit-back" x1="20" y1="78" x2="108" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffb48c" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#ab9dff" stop-opacity="0.28"/>
+    </linearGradient>
+    <radialGradient id="node-warm" cx="35%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#fff4ec"/>
+      <stop offset="100%" stop-color="#ffb48c"/>
+    </radialGradient>
+    <radialGradient id="node-cool" cx="35%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#f3efff"/>
+      <stop offset="100%" stop-color="#ab9dff"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Dusk glass squircle -->
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#bg)"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="29.25" stroke="url(#frame)" stroke-width="1.5"/>
+
+  <!-- Soft violet ambient halo -->
+  <circle cx="64" cy="64" r="50" fill="url(#ambient)"/>
+
+  <!-- Back half of dream orbit -->
+  <path d="M 22.8 78.6 A 46 18 -22 0 1 105.2 49.4" stroke="url(#orbit-back)" stroke-width="2.75" stroke-linecap="round"/>
+
+  <!-- Luminous Dream Orb -->
+  <circle cx="64" cy="64" r="29" fill="url(#orb-base)"/>
+  <circle cx="64" cy="64" r="29" fill="url(#orb-spec)"/>
+  <circle cx="64" cy="64" r="28.5" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1"/>
+
+  <!-- Front half of dream orbit -->
+  <path d="M 105.2 49.4 A 46 18 -22 0 1 22.8 78.6" stroke="url(#orbit-front)" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Memory / night constellation nodes -->
+  <circle cx="99.5" cy="52" r="5.2" fill="url(#node-cool)"/>
+  <circle cx="31.5" cy="75.8" r="4" fill="url(#node-warm)"/>
 </svg>

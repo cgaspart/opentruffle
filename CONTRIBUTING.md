@@ -3,11 +3,12 @@
 Thank you for looking at the project. Contributions of every size are welcome: bug reports, fixes,
 documentation, new connectors and apps, and above all results from real hardware.
 
-opentruffle is pre-release and **has not yet run on the Strix Halo hardware it targets**. It was
+opentruffle is pre-release and **has not yet run on its initial target hardware (AMD Strix Halo)**. It was
 developed on machines without that GPU, with everything that needs the GPU, Podman or systemd
-behind a fake. If you own a Ryzen AI Max+ 395 machine with 128 GB, running the installer and
-telling us what happened is the most valuable thing you can do. See
-[Reporting results from real hardware](#reporting-results-from-real-hardware).
+behind a fake. If you own a Ryzen AI Max+ 395 machine (or another Linux GPU box you want to test),
+running preflight or the installer and telling us what happened is the most valuable thing you can do. See
+[Reporting results from real hardware](#reporting-results-from-real-hardware) and
+[docs/hardware.md](docs/hardware.md).
 
 - [Ground rules](#ground-rules)
 - [Setting up](#setting-up)
@@ -148,7 +149,10 @@ Results that show a problem are as useful as results that show success.
   path, port, default, route or setting, update the document that mentions it in the same pull
   request.
 - Each fact has one home, and the other documents link to it: what a feature does in
-  [docs/features.md](docs/features.md), a limit or something untested in
+  [docs/features.md](docs/features.md), hardware compatibility in
+  [docs/hardware.md](docs/hardware.md), benchmarks and the Dream experiment in
+  [docs/benchmarks.md](docs/benchmarks.md), planned milestones in
+  [docs/roadmap.md](docs/roadmap.md), a limit or something untested in
   [docs/status.md](docs/status.md), an outbound connection in [docs/privacy.md](docs/privacy.md),
   a command, port or test variable in [docs/development.md](docs/development.md), and anything
   about installing or operating a box in [docs/install.md](docs/install.md).
