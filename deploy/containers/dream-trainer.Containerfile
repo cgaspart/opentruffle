@@ -4,7 +4,7 @@
 #
 # Ubuntu 24.04 + Python 3.13 with the training stack proven on gfx1151 (Strix Halo):
 #   torch 2.11.0+rocm7.13 and Triton 3.6 from TheRock's gfx1151 nightly index,
-#   transformers 5.4.0, peft 0.18.1, flash-linear-attention 0.5.x (Gated DeltaNet),
+#   transformers 5.27.0, peft 0.18.1, flash-linear-attention 0.5.x (Gated DeltaNet),
 #   bitsandbytes 0.50.0.dev0 built from a pinned source commit for ROCm (BNB_ROCM_VERSION=71),
 #   llama.cpp convert_lora_to_gguf.py + gguf-py from the engine's pinned tag, with
 #   python/dream-trainer/patches applied.
@@ -127,7 +127,7 @@ COPY python/dream-trainer/pyproject.toml python/dream-trainer/README.md /src/
 COPY python/dream-trainer/src /src/src
 RUN uv pip install "flash-linear-attention==${FLA_VERSION}" "/src[rocm]" \
  && python -c "from importlib.metadata import version; \
-assert version('transformers') == '5.4.0', version('transformers'); \
+assert version('transformers') == '5.27.0', version('transformers'); \
 assert version('peft') == '0.18.1', version('peft'); \
 assert version('accelerate') == '1.16.0', version('accelerate')" \
  && if grep -qw avx512_bf16 /proc/cpuinfo; then \
@@ -145,7 +145,7 @@ LABEL org.opencontainers.image.title="opentruffle dream-trainer" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
       ai.opentruffle.llama-cpp-tag="${LLAMA_CPP_TAG}"
 
-# OT_DREAM_TRUST_REMOTE_CODE=auto: architectures newer than transformers 5.4 (Qwen4) load with the
+# OT_DREAM_TRUST_REMOTE_CODE=auto: architectures newer than the pinned transformers load with the
 # modeling code shipped in /base (config.json auto_map); nothing is ever fetched (offline).
 ENV DEBIAN_FRONTEND=noninteractive \
     VIRTUAL_ENV=/opt/venv \

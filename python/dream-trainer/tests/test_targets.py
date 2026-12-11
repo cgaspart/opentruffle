@@ -22,7 +22,9 @@ from ot_dream.targets import (
 
 @pytest.fixture(scope="module")
 def model() -> Any:
-    return build_tiny_model(64)
+    from transformers import AutoModelForCausalLM
+
+    return AutoModelForCausalLM.from_config(build_tiny_model(64).config)
 
 
 def test_resolves_attention_deltanet_and_shared_expert(model: Any) -> None:

@@ -36,7 +36,7 @@ def main() -> int:
     lparams = json.loads((args.lora_path / "adapter_config.json").read_text())
     hparams = json.loads((args.base / "config.json").read_text())
     tensors = load_file(str(args.lora_path / "adapter_model.safetensors"))
-    arch = {"qwen3_5_moe_text": "qwen35moe", "qwen3_5_text": "qwen35"}.get(hparams.get("model_type"), "qwen35moe")
+    arch = {"qwen3_5_text": "qwen35"}.get(hparams.get("model_type"), "qwen4exp")
 
     writer = gguf.GGUFWriter(str(args.outfile), arch)
     writer.add_type(gguf.GGUFType.ADAPTER)

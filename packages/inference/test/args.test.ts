@@ -123,6 +123,8 @@ describe('profiles', () => {
     expect(modelSourcesFor('standard', { includeDreamBase: true }).at(-1)).toMatchObject({
       role: 'core_hf',
       repo: 'Qwen/Qwen4-35B-A3B',
+      // Qwen4's fast tokenizer and chat template.
+      include: expect.arrayContaining(['tokenizer-compat/*']),
     });
     // Dream base is never pulled for profiles that cannot train.
     expect(modelSourcesFor('turbo', { includeDreamBase: true }).some((s) => s.role === 'core_hf')).toBe(false);

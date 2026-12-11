@@ -149,11 +149,12 @@ def test_checkpoint_breakdown_reads_shard_headers(tmp_path: Path) -> None:
 
 
 def test_tiny_checkpoint_breakdown_counts_every_parameter(tiny_base: Path) -> None:
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
 
-    model = AutoModelForCausalLM.from_config(AutoConfig.from_pretrained(str(tiny_base)))
+    # The whole checkpoint, vision included: the trainer loads a little less than this.
+    model = Qwen4MoeForConditionalGeneration(Qwen4MoeConfig.from_pretrained(str(tiny_base)))
     b = checkpoint_breakdown(tiny_base)
-    assert b.total_params == sum(p.numel() for p in model.parameters())
+    assert b.total_params == sum(t.numel() for t in model.state_dict().values())
     assert b.quantized_params > b.kept_params > 0
 
 

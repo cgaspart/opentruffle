@@ -105,6 +105,15 @@ def test_overlong_completion_skips_the_record(records: list[Any], tokenizer: Any
     assert len(data.skipped) == 1 and "does not fit max_seq_len=256" in data.skipped[0][1]
 
 
+def test_a_conversation_the_template_refuses_skips_the_record(
+    records: list[Any], tokenizer: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refuse = "{{ raise_exception('Unexpected argument types. Expected dict.') }}"
+    monkeypatch.setattr(tokenizer, "chat_template", refuse)
+    data = prepare(records[:1], tokenizer, 512, 4)
+    assert len(data.skipped) == 1 and "Expected dict" in data.skipped[0][1]
+
+
 def test_raw_text_encoders(tokenizer: Any) -> None:
     seq = encode_text(tokenizer, "hello world", 100)
     assert seq.span_start == 1 and len(seq.input_ids) == 11

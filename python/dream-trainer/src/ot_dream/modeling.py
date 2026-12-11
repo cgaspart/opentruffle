@@ -91,8 +91,8 @@ def _auto_map_files(auto_map: dict[str, Any]) -> set[str]:
 def resolve_trust_remote_code(base_dir: str | Path) -> bool:
     """Whether loading ``base_dir`` needs (and may use) the modeling code shipped next to its weights.
 
-    Architectures known to the pinned transformers load without remote code. A newer one (Qwen4 is not
-    in transformers 5.4) loads only when its ``config.json`` has an ``auto_map`` whose modules exist in
+    Architectures known to the pinned transformers (Qwen4 included) load without remote code. A newer
+    one loads only when its ``config.json`` has an ``auto_map`` whose modules exist in
     ``base_dir`` and ``OT_DREAM_TRUST_REMOTE_CODE`` is ``auto`` (the default) or ``1``; nothing is fetched
     from the Hub (the image sets ``HF_HUB_OFFLINE=1``). Anything else raises
     :class:`UnsupportedArchitectureError` with an explanation instead of a raw ``from_pretrained`` traceback.
@@ -127,10 +127,19 @@ def resolve_trust_remote_code(base_dir: str | Path) -> bool:
     return True
 
 
+def tokenizer_dir(base_dir: str | Path) -> Path:
+    """Where the fast tokenizer and chat template are: Qwen4 ships them in ``tokenizer-compat/``, and only
+    remote code (tiktoken) next to the weights."""
+    base = Path(base_dir)
+    compat = base / "tokenizer-compat"
+    return compat if not (base / "tokenizer.json").is_file() and compat.is_dir() else base
+
+
 def load_tokenizer(base_dir: str | Path) -> Any:
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(str(base_dir), trust_remote_code=resolve_trust_remote_code(base_dir))
+    trust = resolve_trust_remote_code(base_dir)
+    tok = AutoTokenizer.from_pretrained(str(tokenizer_dir(base_dir)), trust_remote_code=trust)
     if not getattr(tok, "is_fast", False):
         raise RuntimeError(f"{base_dir}: a fast tokenizer (tokenizer.json) is required")
     if not getattr(tok, "chat_template", None):

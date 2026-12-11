@@ -1,10 +1,9 @@
-"""Shared fixtures: a tiny random Qwen3.5-MoE model with a byte-level tokenizer and chat template.
+"""Shared fixtures: a tiny random Qwen4 model laid out like ``Qwen/Qwen4-35B-A3B``.
 
-Qwen4 (``Qwen/Qwen4-35B-A3B``) is not in transformers 5.4. The closest architecture available is
-``Qwen3_5MoeForCausalLM`` (``qwen3_5_moe_text``): hybrid Gated DeltaNet linear attention + gated full
-attention, routed experts plus a shared expert, the same module names the LoRA allowlist targets,
-and the ``qwen35moe`` path in llama.cpp's converters. It lacks Qwen4's n-gram "engram" embeddings and
-MTP head, which the trainer never trains (they are frozen) and the converter skips for adapters.
+It has what the real checkpoint has: the multimodal config, hybrid Gated DeltaNet linear attention +
+indexed full attention, routed experts plus a shared expert, hyper-connections, the n-gram "engram"
+table in shards, and the fast tokenizer in ``tokenizer-compat/``. Only the sizes are small and the
+tokenizer is byte-level. ``dense=True`` builds the dense Qwen3.5 sibling for the converter tests.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ import pytest
 os.environ.setdefault("OT_DREAM_DEVICE", "cpu")
 os.environ.setdefault("OT_DREAM_QUANTIZE", "0")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")  # as in the image; bitsandbytes fetches CPU kernels otherwise
 # Remote-code models (test_modeling.py) are copied into the modules cache; keep it out of ~/.cache.
 os.environ.setdefault("HF_MODULES_CACHE", tempfile.mkdtemp(prefix="ot-dream-hf-modules-"))
 
@@ -93,6 +93,38 @@ TINY_CONFIG: dict[str, Any] = {
     "mtp_num_hidden_layers": 1,
 }
 
+#: What Qwen4 adds to Qwen3.5-MoE.
+TINY_QWEN4: dict[str, Any] = {
+    "hc_count": 4,
+    "hc_lowrank": 8,
+    "ple_layer_ids": [2],
+    "ple_embed_dim": 64,
+    "ngram_vocab_size_base": 101,
+    "make_ngram_vocab_size_divisible_by": 16,
+    "split_ngram_parts": 4,
+    "indexer_n_heads": 2,
+    "indexer_head_dim": 16,
+    "indexer_budget": 512,
+    "indexer_compress_ratio": 4,
+    "output_gate_type": "sigmoid",
+    "rope_parameters": {
+        "rope_type": "default",
+        "rope_theta": 10000000,
+        "partial_rotary_factor": 0.25,
+        "mrope_interleaved": True,
+        "mrope_section": [1, 1, 0],
+    },
+}
+
+TINY_VISION: dict[str, Any] = {
+    "depth": 1,
+    "hidden_size": 16,
+    "intermediate_size": 32,
+    "num_heads": 2,
+    "out_hidden_size": 64,
+    "num_position_embeddings": 16,
+}
+
 
 def build_tokenizer() -> Any:
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
@@ -125,27 +157,27 @@ def build_tiny_model(vocab_size: int, seed: int = 0, dense: bool = False, **over
         cfg = {k: v for k, v in TINY_CONFIG.items() if "expert" not in k}
         cfg["intermediate_size"] = 64
         return Qwen3_5ForCausalLM(Qwen3_5TextConfig(vocab_size=vocab_size, **{**cfg, **overrides}))
-    from transformers import Qwen3_5MoeTextConfig
-    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+    from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
 
-    return Qwen3_5MoeForCausalLM(Qwen3_5MoeTextConfig(vocab_size=vocab_size, **{**TINY_CONFIG, **overrides}))
+    text = {"vocab_size": vocab_size, "eos_token_id": 0, **TINY_CONFIG, **TINY_QWEN4, **overrides}
+    return Qwen4MoeForConditionalGeneration(Qwen4MoeConfig(text_config=text, vision_config=TINY_VISION))
 
 
 def save_tiny_base(path: Path, dense: bool = False, **overrides: Any) -> Path:
     """Write a tiny model + tokenizer as a Hugging Face model directory; ``overrides`` patch the config."""
     tok = build_tokenizer()
     vocab = ((len(tok) + 15) // 16) * 16
-    model = build_tiny_model(vocab, dense=dense, **overrides)
-    model.config.eos_token_id = tok.convert_tokens_to_ids("<|im_end|>")
-    model.config.pad_token_id = tok.pad_token_id
+    # The eos id feeds Qwen4's n-gram hash, so the model is built with the real one.
+    ids = {"eos_token_id": tok.convert_tokens_to_ids("<|im_end|>"), "pad_token_id": tok.pad_token_id}
+    model = build_tiny_model(vocab, dense=dense, **{**ids, **overrides})
     model.save_pretrained(str(path))
-    tok.save_pretrained(str(path))
+    tok.save_pretrained(str(path if dense else path / "tokenizer-compat"))
     return path
 
 
 @pytest.fixture(scope="session")
 def tiny_base(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return save_tiny_base(tmp_path_factory.mktemp("tiny-qwen35moe"))
+    return save_tiny_base(tmp_path_factory.mktemp("tiny-qwen4"))
 
 
 @pytest.fixture(scope="session")

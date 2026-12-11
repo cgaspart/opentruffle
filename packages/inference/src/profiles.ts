@@ -307,7 +307,7 @@ export function modelSourcesFor(profile: EngineProfile, o: ModelSourceOptions = 
       role: 'core_hf',
       repo: DREAM_BASE_REPO,
       revision: rev(DREAM_BASE_REPO),
-      include: ['*.safetensors', '*.json', 'tokenizer*', '*.jinja', 'merges.txt', 'vocab.json'],
+      include: ['*.safetensors', '*.json', 'tokenizer*', 'tokenizer-compat/*', '*.jinja', 'merges.txt', 'vocab.json'],
       localDir: 'core-hf/Qwen4-35B-A3B',
     });
   }
