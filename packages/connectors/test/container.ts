@@ -1,17 +1,35 @@
 import { execFileSync } from 'node:child_process';
 import { connect } from 'node:net';
+import { networkInterfaces } from 'node:os';
+import { classifyIp } from '../src/web/fetch.js';
 
 export interface Container {
   id: string;
+  /** Host address the ports are published on. */
+  host: string;
   /** Host port mapped to a container port. */
   port(containerPort: number): number;
   stop(): void;
 }
 
-/** Start a throwaway docker container with its ports published on random loopback ports. */
+/**
+ * A private IPv4 address of this machine: the mail and calendar connectors refuse loopback hosts, as
+ * they must, so the tests reach their servers the way a LAN server is reached. Docker's own bridge
+ * comes first, because other machines cannot reach it.
+ */
+function privateAddress(): string {
+  const all = networkInterfaces();
+  const candidates = [...(all.docker0 ?? []), ...Object.values(all).flatMap((a) => a ?? [])];
+  const found = candidates.find((a) => a.family === 'IPv4' && !a.internal && classifyIp(a.address) === 'private');
+  if (!found) throw new Error('container tests need a private IPv4 address on this machine');
+  return found.address;
+}
+
+/** Start a throwaway docker container with its ports published on random ports of a private address. */
 export function startContainer(image: string, ports: number[], env: Record<string, string> = {}): Container {
+  const host = privateAddress();
   const args = ['run', '-d', '--rm'];
-  for (const p of ports) args.push('-p', `127.0.0.1::${p}`);
+  for (const p of ports) args.push('-p', `${host}::${p}`);
   for (const [k, v] of Object.entries(env)) args.push('-e', `${k}=${v}`);
   const id = execFileSync('docker', [...args, image], { encoding: 'utf8' }).trim();
   const mapped = new Map<number, number>();
@@ -23,6 +41,7 @@ export function startContainer(image: string, ports: number[], env: Record<strin
   }
   return {
     id,
+    host,
     port: (p) => mapped.get(p)!,
     stop: () => {
       try {
@@ -34,12 +53,12 @@ export function startContainer(image: string, ports: number[], env: Record<strin
   };
 }
 
-/** Resolve once a TCP server on localhost sends a greeting starting with `prefix`. */
-export async function waitForBanner(port: number, prefix: string, timeoutMs = 60_000): Promise<void> {
+/** Resolve once a TCP server sends a greeting starting with `prefix`. */
+export async function waitForBanner(host: string, port: number, prefix: string, timeoutMs = 60_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const ok = await new Promise<boolean>((resolve) => {
-      const s = connect(port, '127.0.0.1');
+      const s = connect(port, host);
       let buf = '';
       const done = (v: boolean) => {
         s.destroy();
@@ -56,7 +75,7 @@ export async function waitForBanner(port: number, prefix: string, timeoutMs = 60
     if (ok) return;
     await new Promise((r) => setTimeout(r, 500));
   }
-  throw new Error(`port ${port} did not greet with "${prefix}" in time`);
+  throw new Error(`${host}:${port} did not greet with "${prefix}" in time`);
 }
 
 /** Resolve once an HTTP endpoint answers with a status below 500. */

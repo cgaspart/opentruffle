@@ -15,9 +15,9 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
   const secretsFor = (user: string, password = 'pw') => ({
     email: `${user}@example.com`,
     password,
-    imap_host: '127.0.0.1',
+    imap_host: c.host,
     imap_port: String(imapPort),
-    smtp_host: '127.0.0.1',
+    smtp_host: c.host,
     smtp_port: String(smtpPort),
     security: 'none',
     name: user === 'me' ? 'Me Myself' : undefined,
@@ -32,11 +32,11 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
     });
     imapPort = c.port(3143);
     smtpPort = c.port(3025);
-    await waitForBanner(imapPort, '* OK');
-    await waitForBanner(smtpPort, '220');
+    await waitForBanner(c.host, imapPort, '* OK');
+    await waitForBanner(c.host, smtpPort, '220');
     // A folder to move into (the app does not create folders).
     const admin = new ImapFlow({
-      host: '127.0.0.1',
+      host: c.host,
       port: imapPort,
       secure: false,
       doSTARTTLS: false,
@@ -132,7 +132,8 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
     const item = sink.items.at(-1)!;
     expect(item.content).toContain('Subject: Pushed');
     expect(item.app_id).toBe(IMAP_APP_ID);
-    expect(item.uris?.[0]).toMatch(/^imap:\/\/me%40example\.com@127\.0\.0\.1:\d+\/INBOX;UIDVALIDITY=\d+\/;UID=\d+$/);
+    expect(item.uris?.[0]).toContain(`imap://me%40example.com@${c.host}:${imapPort}/INBOX;`);
+    expect(item.uris?.[0]).toMatch(/;UIDVALIDITY=\d+\/;UID=\d+$/);
     expect(JSON.parse(r.cursor!).folders.INBOX.last).toBeGreaterThan(JSON.parse(again.cursor!).folders.INBOX.last);
   }, 60_000);
 

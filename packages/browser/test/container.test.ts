@@ -15,9 +15,7 @@ const REPO = join(import.meta.dirname, '../../..');
 const engine = (['podman', 'docker'] as const).find((b) => spawnSync(b, ['--version']).status === 0);
 const enabled = Boolean(process.env.OT_CONTAINER_TESTS) && engine !== undefined;
 
-const PAGE = `data:text/html,${encodeURIComponent(
-  '<title>Container page</title><h1>Hello</h1><label>Name <input name="n"></label><button>Go</button>',
-)}`;
+const HTML = '<title>Container page</title><h1>Hello</h1><label>Name <input name="n"></label><button>Go</button>';
 
 describe.skipIf(!enabled)('browser image (container tier)', () => {
   const image = `localhost/ot-browser-test:${process.pid}`;
@@ -27,6 +25,7 @@ describe.skipIf(!enabled)('browser image (container tier)', () => {
   let control: string;
   let novnc: string;
   let driver: BrowserDriver;
+  let pageUrl: string;
 
   beforeAll(async () => {
     const build = spawnSync(
@@ -72,6 +71,18 @@ describe.skipIf(!enabled)('browser image (container tier)', () => {
     control = `http://${port(7305).split('\n')[0]}`;
     novnc = `http://${port(7306).split('\n')[0]}`;
     driver = createHttpDriver({ baseUrl: control, token: () => token });
+    // The browser opens http(s) pages only and Chromium's policy blocks loopback, so the page is
+    // served inside the container and opened at the container's own address.
+    const node = (...args: string[]) => {
+      const r = spawnSync(engine!, args, { encoding: 'utf8' });
+      expect(r.status, r.stderr).toBe(0);
+      return r.stdout.trim();
+    };
+    const serve = `require('http').createServer((q, r) => r.setHeader('content-type', 'text/html').end(${JSON.stringify(HTML)})).listen(8099, '0.0.0.0')`;
+    node('exec', '-d', name, 'node', '-e', serve);
+    const findIp =
+      "Object.values(require('os').networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal).address";
+    pageUrl = `http://${node('exec', name, 'node', '-p', findIp)}:8099/`;
     const deadline = Date.now() + 60_000;
     for (;;) {
       try {
@@ -92,7 +103,7 @@ describe.skipIf(!enabled)('browser image (container tier)', () => {
   });
 
   it('drives Chromium through the control server with a persistent profile', async () => {
-    expect(await driver.open('ct', PAGE)).toMatchObject({ title: 'Container page' });
+    expect(await driver.open('ct', pageUrl)).toMatchObject({ title: 'Container page' });
     const snap = await driver.snapshot('ct');
     expect(snap.text).toContain('Hello');
     const input = Object.entries(snap.refs).find(([, r]) => r.role === 'textbox')![0];
@@ -109,7 +120,7 @@ describe.skipIf(!enabled)('browser image (container tier)', () => {
     const page = await fetch(`${novnc}/vnc.html`);
     expect(page.status).toBe(200);
     expect(await page.text()).toContain('noVNC');
-    await driver.login('signin', PAGE);
+    await driver.login('signin', pageUrl);
     expect(await driver.status('signin')).toMatchObject({ open: true, login: true, title: 'Container page' });
     const windows = spawnSync(engine!, ['exec', name, 'pgrep', '-f', 'chromium.*--headless'], { encoding: 'utf8' });
     const headed = spawnSync(engine!, ['exec', name, 'pgrep', '-c', '-f', 'chromium'], { encoding: 'utf8' });
