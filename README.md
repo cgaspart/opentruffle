@@ -204,15 +204,17 @@ sudo bash install.sh
 ```mermaid
 flowchart LR
   v01["v0.1 · Hardware Proof ✓<br/>Engine pins fixed<br/>Strix Halo on Omarchy<br/>First signed release"]
-  v02["v0.2 · Dream Proof & Reach<br/>7-night Dream benchmark<br/>Public hardware matrix<br/>64 GB & CUDA profiles"]
+  v02["v0.2 · Dream Works<br/>Trainer loads Qwen4<br/>Unattended nights<br/>7-night Dream benchmark"]
+  v03["v0.3 · Reach<br/>Ubuntu & Fedora appliance<br/>Public hardware matrix<br/>64 GB & CUDA profiles"]
   v10["v1.0 · Daily Appliance<br/>Rebase Dreams (L22)<br/>App catalog & iMessage/WA<br/>Desktop tray app"]
   v20["v2.0 · Next-Gen<br/>Masked Dream training<br/>Native iOS widgets<br/>Unified inbox"]
 
-  v01 --> v02 --> v10 --> v20
+  v01 --> v02 --> v03 --> v10 --> v20
 ```
 
 - **Released ([`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0)):** First signed release and public container images, with the desktop install verified on a Strix Halo machine running Omarchy.
-- **Now (`v0.2.0`):** Verify the appliance install on Ubuntu and Fedora, run and publish the open [7-Night Dream Personalization Experiment](docs/benchmarks.md#7-night-dream-personalization-experiment) (code, power draw, eval scores, before/after video), collect hardware reports, and broaden hardware profiles beyond 128 GB Strix Halo.
+- **Now (`v0.2.0`):** Make Dream work on real hardware: fix the trainer so it loads Qwen4, run unattended nights on a Strix Halo desktop, and publish the open [7-Night Dream Personalization Experiment](docs/benchmarks.md#2-7-night-dream-personalization-experiment), good or bad.
+- **Next (`v0.3.0`):** Verify the appliance install on Ubuntu and Fedora, collect hardware reports, and broaden hardware profiles beyond 128 GB Strix Halo.
 - **Then (`v1.0` → `v2.0`):** Rebase Dreams onto newer base models, signed App Store catalog, iMessage/WhatsApp connectors, Tauri tray app, experimental attention-masked Dream training, native iOS widgets.
 
 See [docs/roadmap.md](docs/roadmap.md) and [docs/status.md](docs/status.md) for the complete milestone breakdown and known limits.
