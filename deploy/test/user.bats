@@ -47,17 +47,40 @@ setup() {
   [ "$status" -eq 0 ]
 }
 
-@test "package lists cover the spec §6.1 step 2 packages on both distros" {
-  for pm in apt dnf; do
+@test "package lists cover the spec §6.1 step 2 packages on all supported distros" {
+  for pm in apt dnf pacman; do
     run ot_packages_list "$pm"
-    for p in podman passt nftables curl jq zstd minisign mesa-vulkan-drivers openssl; do
+    [ "$status" -eq 0 ]
+    for p in podman passt nftables curl jq zstd minisign openssl; do
       [[ " ${lines[*]} " == *" $p "* ]]
     done
   done
   [[ " $(ot_packages_list apt | tr '\n' ' ') " == *" avahi-daemon "* ]]
   [[ " $(ot_packages_list dnf | tr '\n' ' ') " == *" avahi "* ]]
-  run ot_packages_list pacman
+  [[ " $(ot_packages_list pacman | tr '\n' ' ') " == *" vulkan-radeon "* ]]
+  [[ " $(ot_packages_list pacman | tr '\n' ' ') " == *" nss-mdns "* ]]
+  run ot_packages_list apk
   [ "$status" -eq 1 ]
+}
+
+@test "pacman install uses omarchy-pkg-add on Omarchy and never runs pacman -Syu" {
+  OT_PKG=pacman
+  OT_TAILSCALE_VERSION=1.106.4
+  ot_stub omarchy-pkg-add pacman
+  ot_tailscale_installed_version() { return 1; }
+  ot_packages_install
+  grep -q '^omarchy-pkg-add podman passt ' "$STUB_LOG"
+  grep -qx 'omarchy-pkg-add tailscale' "$STUB_LOG"
+  run ! grep -q '^pacman ' "$STUB_LOG"
+
+  # Without omarchy-pkg-add (plain Arch), falls back to pacman -S --noconfirm --needed.
+  rm -f "$STUB_DIR/omarchy-pkg-add"
+  ot_have() { [[ "$1" != omarchy-pkg-add ]] && command -v "$1" >/dev/null 2>&1; }
+  : >"$STUB_LOG"
+  ot_packages_install
+  grep -q '^pacman -S --noconfirm --needed -- podman passt ' "$STUB_LOG"
+  grep -qx 'pacman -S --noconfirm --needed -- tailscale' "$STUB_LOG"
+  run ! grep -q -- '-Syu' "$STUB_LOG"
 }
 
 @test "tailscale apt source uses the distro codename and the signed-by keyring" {

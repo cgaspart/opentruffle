@@ -23,6 +23,7 @@
   <a href="docs/benchmarks.md">Benchmarks</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="docs/install.md">Install</a> ·
+  <a href="docs/omarchy.md">Omarchy</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="docs/privacy.md">Privacy</a>
 </p>
@@ -115,17 +116,25 @@ Explore the real server and full UI with **no GPU and no model download**. The s
 
 Click **[Open in GitHub Codespaces](https://codespaces.new/cgaspart/opentruffle?quickstart=1)**, wait for the environment to build, then run `pnpm demo` and open the forwarded port `7480`.
 
-### Option 2: Run locally on macOS or Linux
+### Option 2: Run locally on Omarchy, Linux, or macOS
 
-Requires Node.js 22.18+ and pnpm 10:
+Requires Node.js 22.18+ (on Omarchy, `mise` Node is auto-detected and `pnpm` 10 is resolved automatically without `corepack`):
 
 ```sh
 git clone https://github.com/cgaspart/opentruffle.git
 cd opentruffle
-corepack enable && pnpm install && pnpm demo
+./install.sh demo
 ```
 
-After ~30 seconds it prints `ready: http://127.0.0.1:7480`. Sign in with the passphrase **`devworld e2e passphrase`**.
+Or install it as a persistent local desktop service with the `ot` CLI and an **Omarchy Web App** launcher (`Super + Space`):
+
+```sh
+./install.sh
+```
+
+If you already have `pnpm` 10 installed directly, `pnpm install && pnpm demo` works as well.
+
+After ~30 seconds the demo prints `ready: http://127.0.0.1:7480`. Sign in with the passphrase **`devworld e2e passphrase`**.
 
 Things to try in the sandbox:
 
@@ -167,7 +176,19 @@ See the full **[Hardware Compatibility Matrix](docs/hardware.md)** (BIOS setting
 
 ### Installing on target hardware
 
-Once `v0.1.0` is published, installing on a fresh Ubuntu 26.04 LTS or Fedora 43/44 machine is a verified bootstrap script:
+The appliance installer supports **Omarchy**, **Arch Linux**, **Ubuntu 26.04 LTS**, and **Fedora 43/44**.
+
+To install directly from a local git checkout on Omarchy or Linux today:
+
+```sh
+git clone https://github.com/cgaspart/opentruffle.git
+cd opentruffle
+./install.sh preflight                 # check hardware, OS, kernel & firmware
+./install.sh                           # quick user-level desktop install (+ Omarchy web app)
+./install.sh appliance                 # full Strix Halo appliance install (--from-source)
+```
+
+Once `v0.1.0` is published, installing from a signed release is a verified bootstrap script:
 
 ```sh
 curl -fsSLO https://github.com/cgaspart/opentruffle/releases/latest/download/install.sh
@@ -176,7 +197,7 @@ minisign -Vm install.sh -P <release-public-key>
 sudo bash install.sh
 ```
 
-> **Note:** No official release is published yet because two upstream engine pins (`llama.cpp` Qwen4 tag + Gufo archive/flags) and real Strix Halo validation are still in progress. Today you can build a signed release from a fork — [docs/install.md](docs/install.md) walks through every step, plus profiles, Tailscale remote access, air-gap mode, backups, and security notes (finish onboarding immediately after install, or pass `--no-lan`).
+> **Note:** No official release is published yet because two upstream engine pins (`llama.cpp` Qwen4 tag + Gufo archive/flags) and real Strix Halo validation are still in progress. Today you can install directly from source with `./install.sh` / `sudo bash deploy/install.sh --from-source`, or build a signed release from a fork — see [docs/omarchy.md](docs/omarchy.md) for Omarchy-specific setup and [docs/install.md](docs/install.md) for full appliance operations, profiles, Tailscale, air-gap mode, backups, and security notes (finish onboarding immediately after install, or pass `--no-lan`).
 
 ## Roadmap
 
@@ -287,6 +308,7 @@ Read [docs/architecture.md](docs/architecture.md) for the end-to-end message flo
 | [docs/status.md](docs/status.md)             | What is tested and how, what is not built yet, and every known limit                      |
 | [docs/features.md](docs/features.md)         | Area-by-area feature inventory with code paths                                            |
 | [docs/install.md](docs/install.md)           | Installing and operating a box: profiles, Tailscale, air-gap, updates, backups            |
+| [docs/omarchy.md](docs/omarchy.md)           | Omarchy Linux guide: one-command desktop install, web app launcher, Limine & UFW setup    |
 | [docs/development.md](docs/development.md)   | Running on a laptop, repo layout, commands, and test tiers                                |
 | [docs/user-guide.md](docs/user-guide.md)     | Using opentruffle day to day, view by view                                                |
 | [docs/architecture.md](docs/architecture.md) | Internals: processes, memory pipeline, Dream state machine, security model                |

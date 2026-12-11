@@ -18,6 +18,11 @@ ot_packages_list() {
         avahi avahi-tools nftables curl jq zstd xz bzip2 tar minisign mesa-vulkan-drivers \
         openssl sqlite ca-certificates qrencode iproute gzip grubby util-linux
       ;;
+    pacman)
+      printf '%s\n' podman passt slirp4netns shadow dbus systemd polkit \
+        avahi nss-mdns nftables curl jq zstd xz bzip2 tar minisign vulkan-radeon \
+        openssl sqlite ca-certificates qrencode iproute2 gzip util-linux
+      ;;
     *) return 1 ;;
   esac
 }
@@ -43,7 +48,21 @@ ot_tailscale_repo_setup() {
         ot_run curl -fsSL --retry 3 -o /etc/yum.repos.d/tailscale.repo "$OT_TAILSCALE_REPO_BASE/fedora/tailscale.repo"
       fi
       ;;
+    pacman)
+      # Arch and Omarchy ship tailscale directly in the extra repository.
+      return 0
+      ;;
   esac
+}
+
+ot_pacman_install() {
+  if ot_have omarchy-pkg-add; then
+    ot_run omarchy-pkg-add "$@"
+  else
+    # Never pass -Syu: Omarchy guards direct system upgrades (use `omarchy update`),
+    # and Arch advises against partial upgrades (-Sy <pkg>).
+    ot_run pacman -S --noconfirm --needed -- "$@"
+  fi
 }
 
 ot_tailscale_installed_version() {
@@ -65,6 +84,9 @@ ot_packages_install() {
       ot_run dnf install -y -q "${pkgs[@]}"
       ot_tailscale_repo_setup
       ;;
+    pacman)
+      ot_pacman_install "${pkgs[@]}"
+      ;;
   esac
   ot_tailscale_install
 }
@@ -75,6 +97,14 @@ ot_tailscale_install() {
   have=$(ot_tailscale_installed_version || true)
   if [[ -n "$have" ]] && ot_version_ge "$have" "$want"; then
     ot_ok "tailscale $have already installed"
+    return 0
+  fi
+  if [[ "$OT_PKG" == pacman ]]; then
+    if [[ -n "$have" ]]; then
+      ot_warn "tailscale $have is installed from Arch/Omarchy repos (pinned reference is $want; keeping repo version)"
+      return 0
+    fi
+    ot_pacman_install tailscale
     return 0
   fi
   local pinned

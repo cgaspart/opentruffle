@@ -2,12 +2,12 @@
 # Deploy test runner (spec §8.2 chunk 15).
 #
 #   deploy/test/run.sh lint            shellcheck every installer script
-#   deploy/test/run.sh bats [DISTRO]   bats suite inside ubuntu:26.04 and/or fedora:44 containers
+#   deploy/test/run.sh bats [DISTRO]   bats suite inside ubuntu:26.04, fedora:44 and/or archlinux containers
 #   deploy/test/run.sh dry-run [DISTRO] full `install.sh --dry-run` on stock distro images
 #   deploy/test/run.sh flags           engine flags / toml vs. packages/shared (vitest)
 #   deploy/test/run.sh all             everything above
 #
-# DISTRO is ubuntu, fedora or all (default). The dry-run uses --platform
+# DISTRO is ubuntu, fedora, arch or all (default). The dry-run uses --platform
 # linux/amd64 because Strix Halo is x86_64 and preflight looks at the CPU. The
 # bats suite is architecture independent and runs on the host's native
 # platform: user-mode x86 emulation (qemu, Rosetta) lacks openat2, which GNU
@@ -19,7 +19,15 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-engine=${CONTAINER_ENGINE:-docker}
+if [[ -n "${CONTAINER_ENGINE:-}" ]]; then
+  engine=$CONTAINER_ENGINE
+elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  engine=docker
+elif command -v podman >/dev/null 2>&1; then
+  engine=podman
+else
+  engine=docker
+fi
 platform=${OT_TEST_PLATFORM:-linux/amd64}
 bats_platform=()
 if [[ -n "${OT_TEST_BATS_PLATFORM:-}" ]]; then
@@ -30,6 +38,7 @@ image_for() {
   case "$1" in
     ubuntu) echo docker.io/library/ubuntu:26.04 ;;
     fedora) echo docker.io/library/fedora:44 ;;
+    arch) echo docker.io/library/archlinux:latest ;;
     *)
       echo "unknown distro '$1'" >&2
       exit 2
@@ -39,13 +48,14 @@ image_for() {
 
 distros() {
   case "${1:-all}" in
-    all) echo ubuntu fedora ;;
+    all) echo ubuntu fedora arch ;;
     *) echo "$1" ;;
   esac
 }
 
 scripts() {
-  printf '%s\n' "$repo/deploy/install.sh" "$repo"/deploy/lib/*.sh "$repo/deploy/test/run.sh" "$repo/deploy/test/hw.sh" \
+  printf '%s\n' "$repo/install.sh" "$repo/scripts/assemble-release.sh" \
+    "$repo/deploy/install.sh" "$repo"/deploy/lib/*.sh "$repo/deploy/test/run.sh" "$repo/deploy/test/hw.sh" \
     "$repo/deploy/test/dry-run.sh"
 }
 
@@ -63,12 +73,15 @@ cmd_lint() {
       -x -P SCRIPTDIR -s bash "${files[@]/#$repo\//}"
     "$engine" run --rm -v "$repo:/src:ro" -w /src docker.io/koalaman/shellcheck:v0.11.0 \
       -s sh "${sh_files[@]/#$repo\//}"
+    local bats_files=("$repo"/deploy/test/*.bats "$repo/deploy/test/helpers.bash")
+    "$engine" run --rm -v "$repo:/src:ro" -w /src/deploy/test docker.io/koalaman/shellcheck:v0.11.0 \
+      -s bash -e SC2030,SC2031,SC2034,SC2154,SC2317,SC1091,SC2016,SC2089,SC2090,SC2329 "${bats_files[@]/#$repo\/deploy\/test\//}"
   fi
   echo "shellcheck: clean"
 }
 
 test_image() {
-  local distro=$1 tag="opentruffle-deploy-test:$1"
+  local distro=$1 tag="localhost/opentruffle-deploy-test:$1"
   "$engine" build -q ${bats_platform[@]+"${bats_platform[@]}"} --build-arg "BASE=$(image_for "$distro")" \
     -t "$tag" -f "$here/Containerfile.test" "$here" >/dev/null
   echo "$tag"
@@ -98,7 +111,13 @@ cmd_dry_run() {
 }
 
 cmd_flags() {
-  (cd "$repo" && pnpm exec vitest run --config deploy/test/vitest.config.ts)
+  local pnpm_bin=pnpm
+  if ! command -v pnpm >/dev/null 2>&1 || ! pnpm --version >/dev/null 2>&1; then
+    if command -v mise >/dev/null 2>&1; then
+      pnpm_bin=$(mise x pnpm@10.34.9 -- which pnpm 2>/dev/null || echo pnpm)
+    fi
+  fi
+  (cd "$repo" && PATH="$(dirname "$pnpm_bin"):$PATH" "$pnpm_bin" exec vitest run --config deploy/test/vitest.config.ts)
 }
 
 case "${1:-all}" in

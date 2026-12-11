@@ -12,7 +12,8 @@ ot_test_root() {
   TEST_ROOT=$(mktemp -d "$BATS_TEST_TMPDIR/root.XXXXXX")
   export OT_USER OT_HOME OT_OPT OT_ETC OT_DATA OT_CONFIG_FILE OT_VAULT_CRED OT_VAPID_CRED OT_TLS_DIR \
     OT_PUBKEY_FILE OT_STATE_FILE OT_SYSTEMD_SYSTEM_DIR OT_POLKIT_DIR OT_AVAHI_SERVICES_DIR OT_BIN_DIR \
-    OT_GRUB_DROPIN OT_DOWNLOAD_DIR
+    OT_GRUB_DROPIN OT_LIMINE_DROPIN_DIR OT_LIMINE_DEFAULT OT_CMDLINE_DROPIN_DIR OT_KERNEL_CMDLINE_FILE \
+    OT_UFW_CONF OT_DOWNLOAD_DIR
   OT_USER=$(id -un)
   OT_HOME="$TEST_ROOT/home/opentruffle"
   OT_OPT="$TEST_ROOT/opt/opentruffle"
@@ -29,6 +30,11 @@ ot_test_root() {
   OT_AVAHI_SERVICES_DIR="$TEST_ROOT/etc/avahi/services"
   OT_BIN_DIR="$TEST_ROOT/usr/local/bin"
   OT_GRUB_DROPIN="$TEST_ROOT/etc/default/grub.d/opentruffle.cfg"
+  OT_LIMINE_DROPIN_DIR="$TEST_ROOT/etc/limine-entry-tool.d"
+  OT_LIMINE_DEFAULT="$TEST_ROOT/etc/default/limine"
+  OT_CMDLINE_DROPIN_DIR="$TEST_ROOT/etc/cmdline.d"
+  OT_KERNEL_CMDLINE_FILE="$TEST_ROOT/etc/kernel/cmdline"
+  OT_UFW_CONF="$TEST_ROOT/etc/ufw/ufw.conf"
   OT_DOWNLOAD_DIR="$OT_DATA/updates"
   mkdir -p "$OT_HOME" "$OT_OPT/releases" "$OT_ETC" "$OT_DATA"
 }
@@ -60,7 +66,7 @@ ot_load() {
 }
 
 ot_load_all() {
-  ot_load common preflight packages user kernel release config engines images models evals units control airgap backup update reset steps
+  ot_load common preflight packages user kernel release config engines images models evals units control airgap backup update reset omarchy source steps
   ot_env_load "$DEPLOY_DIR/engines/versions.env"
   OT_SRC_DEPLOY=$DEPLOY_DIR
   OT_SELF="$DEPLOY_DIR/install.sh"
@@ -170,7 +176,7 @@ ot_test_release() {
   fi
   local asset="$dir/v$version/opentruffle-$version-linux-x64.tar.zst"
   tar -C "$stage" -cf - . | zstd -q -o "$asset" -f
-  minisign -S -s "$KEY_DIR/sec" -m "$asset" >/dev/null 2>&1
+  minisign -S -s "$KEY_DIR/sec" -m "$asset" -x "$asset.minisig" >/dev/null 2>&1
   printf '%s' "$asset"
 }
 

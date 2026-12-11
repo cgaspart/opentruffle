@@ -1,9 +1,13 @@
 # Installing and operating opentruffle
 
 opentruffle runs on one AMD Strix Halo machine (Ryzen AI MAX+ 395 with 128 GB of
-unified memory). `install.sh` turns a fresh Ubuntu 26.04 or Fedora 44
-installation into the appliance. It is safe to run again at any time: it
-checks what is done, resumes where it stopped, and changes only what differs.
+unified memory). `deploy/install.sh` turns an **Omarchy**, **Arch Linux**,
+**Ubuntu 26.04**, or **Fedora 43/44** installation into the appliance. It is safe
+to run again at any time: it checks what is done, resumes where it stopped, and
+changes only what differs.
+
+> **On Omarchy?** See [docs/omarchy.md](omarchy.md) for the one-command desktop
+> install (`./install.sh`), Omarchy web app launcher, and Limine / UFW details.
 
 ## Requirements
 
@@ -11,7 +15,7 @@ checks what is done, resumes where it stopped, and changes only what differs.
 | --- | --- | --- |
 | CPU | AMD Ryzen AI MAX (Strix Halo), x86_64 | `preflight` (warns on other CPUs, fails on other architectures) |
 | Memory | 128 GB (120 GiB usable) | `preflight` |
-| OS | Ubuntu 26.04 LTS (primary) or Fedora 43/44. Ubuntu 24.04 is not supported, even with the HWE kernel: its systemd 255 cannot seal the vault key for the service user and its Podman 4.9 has no Quadlet health notifications. Upgrade it with `sudo do-release-upgrade` first. | `preflight` |
+| OS | Omarchy, Arch Linux, Ubuntu 26.04 LTS (primary), or Fedora 43/44. Ubuntu 24.04 is not supported, even with the HWE kernel: its systemd 255 cannot seal the vault key for the service user and its Podman 4.9 has no Quadlet health notifications. Upgrade it with `sudo do-release-upgrade` first. | `preflight` |
 | Kernel | 6.18.4 or newer. On Ubuntu, HWE 6.17.0-19.19+ or OEM 6.14.0-1018+ also work. | `preflight` |
 | Kernel config | `CONFIG_HSA_AMD_SVM=y` (all stock kernels) | `preflight` |
 | linux-firmware | any version except 20251125, which breaks the GPU | `preflight` |
@@ -75,8 +79,16 @@ For a release you cut from your own fork, it is the second line of the
 `minisign.pub` you generated (the value you stored as `MINISIGN_PUBLIC_KEY`).
 This project has published no release and therefore no key yet; when it does,
 the key will be in the repository, and that copy is the one to use. Install
-`minisign` first if the machine does not have it (`sudo apt install minisign`
-or `sudo dnf install minisign`). If the check fails, do not run the file.
+`minisign` first if the machine does not have it (`omarchy pkg add minisign`,
+`sudo pacman -S minisign`, `sudo apt install minisign`, or
+`sudo dnf install minisign`). If the check fails, do not run the file.
+
+To install directly from a local git checkout without waiting for a signed
+release, pass `--from-source` (or run `./install.sh appliance` from the repo root):
+
+```sh
+sudo bash deploy/install.sh --from-source
+```
 
 **Always set `OT_GITHUB_REPO=<owner>/opentruffle` on the first run.** Without
 it the installer looks for releases under its built-in default,
@@ -109,19 +121,19 @@ The installer runs these steps in order. Progress is recorded in
 | # | Step | What it does |
 | --- | --- | --- |
 | 1 | preflight | Hardware, kernel, firmware, BIOS carve-out and disk checks |
-| 2 | packages | Podman, passt, avahi, nftables, minisign, Mesa Vulkan, Tailscale (pinned) |
+| 2 | packages | Podman, passt, avahi, nftables, minisign, Mesa Vulkan (`vulkan-radeon` on Omarchy/Arch), Tailscale (via `omarchy-pkg-add` / `pacman --needed` on Omarchy/Arch, never `pacman -Syu`) |
 | 3 | user | Creates the `opentruffle` system user, sets up subuid/subgid, adds it to `render`/`video` and enables linger. Creates `/var/lib/opentruffle` (mode 0700) and hands the install state over to the user with it. |
-| 4 | kernel | Sets `amd_iommu=off ttm.pages_limit=29360128`. Ubuntu gets a GRUB drop-in (the installer stops if `/etc/default/grub` or another drop-in sets the conflicting IOMMU option or `amdgpu.gttsize`); Fedora uses `grubby` on every boot entry (`grubby` is required). |
+| 4 | kernel | Sets `amd_iommu=off ttm.pages_limit=29360128` (any active `ttm.pages_limit >= 29360128`, such as Omarchy's `amd-gpu-memory.conf`, is accepted). Omarchy uses `omarchy-boot-cmdline` + `omarchy-boot-rebuild` (Limine and systemd-boot); Arch supports Limine drop-ins and `/etc/cmdline.d/`; Ubuntu gets a GRUB drop-in (stopping on conflicting IOMMU/`amdgpu.gttsize` options); Fedora uses `grubby` on every boot entry. |
 | 5 | power | Selects the performance power profile when `powerprofilesctl` is available |
-| 6 | runtime | Installs the release (`/opt/opentruffle/current`), Node.js 26 (verified by sha256), and `/usr/local/bin/ot` |
+| 6 | runtime | Installs the release (`/opt/opentruffle/current`, or builds it locally with `--from-source`), Node.js 26 (verified by sha256), and `/usr/local/bin/ot` |
 | 7 | config | Writes `/etc/opentruffle/opentruffle.toml`, creates the vault and VAPID keys with `systemd-creds`, and sets up the LAN CA and certificate |
 | 8 | images | Pulls every image of the release by digest into the service user's rootless Podman: `llama-vulkan` and `gufo` (whatever the profile, so a later switch in Settings finds both), `searxng`, `browser` and `sandbox`. `dream-trainer` is pulled by core on the first Dream night. |
 | 9 | models | Runs `ot models pull --profile P` (plus `--include-dream-base` for the Dream checkpoint). It resumes and verifies sha256. Then downloads the optional reranker model (see below). |
 | 10 | evals | Verifies the Dream eval pack the release ships (`evals/`: the 15 likelihood metrics of the promotion gate and the bundled anchors, each file checked against its sha256) and copies it into `/var/lib/opentruffle/evals`. It runs every time and repairs a damaged copy; a new pack makes the doctor step run the smoke test again. Without a pack Dream runs insights-only and Settings → Dreaming says why. |
 | 11 | units | Installs the Quadlets, the systemd user and root units, the polkit rule and the Avahi service, writes the engine launch environment for the profile and records the profile |
-| 12 | start | Stops the engines the profile does not use, then starts its engines and core, enables Tailscale with `opentruffle` as operator, and enables mDNS |
+| 12 | start | Stops the engines the profile does not use, then starts its engines and core, opens port `7443/tcp` to RFC 1918 LANs in UFW when UFW is enabled (such as on Omarchy) and LAN mode is on, enables Tailscale with `opentruffle` as operator, and enables mDNS |
 | 13 | doctor | Runs `ot doctor` (lowering the core context to 393216 when the benchmark measures more than 16 GB of KV cache and compute; a missing measurement is reported as a warning), plus `ot dream doctor` (the Dream smoke test, which fails before stopping any engine when the eval pack is missing or damaged) |
-| 14 | finish | Prints the onboarding URLs and a QR code for the LAN address |
+| 14 | finish | Prints the onboarding URLs and a QR code for the LAN address, and registers the Omarchy web app launcher (`Super + Space`) on Omarchy desktops unless `--no-desktop` is passed |
 
 ### Exit code 10: reboot, then run again
 
@@ -156,6 +168,10 @@ are one-shot: `packages`, `models` and `doctor` are skipped once done. Use
 | `--oauth-client-metadata auto\|on\|off\|URL` | Controls the OAuth client metadata document. `auto` (the default) publishes it when `--public-url` looks reachable from the internet. `on` also publishes it on a `.ts.net` name; use it with Tailscale Funnel. `off` never publishes it. An `https://` URL publishes it at that address. The installer writes the choice to `/etc/opentruffle/core.env` as `OT_OAUTH_CLIENT_METADATA_URL`, which `opentruffle-core.service` reads. Restart core to apply a change. |
 | `--version V` | Installs or updates to release V instead of the latest. |
 | `--release-tarball F` | Installs from a local tarball. `F.minisig` must sit next to it. Use this for offline installs. |
+| `--from-source` | Builds and installs directly from this local git checkout (via `scripts/assemble-release.sh`) instead of downloading a signed release. `--no-from-source` undoes it. |
+| `--source-dir DIR` | Explicit path to the local git checkout (implies `--from-source`). |
+| `--build-images` | With `--from-source`, builds container images locally with Podman when no `release-manifest.json` is present. |
+| `--no-desktop` | Skips registering the Omarchy desktop web app launcher at the end of install. `--desktop` undoes it. |
 | `--pubkey KEY\|FILE` | Supplies the minisign public key, for installs from a git checkout. |
 | `--force` | Continues even though preflight checks failed. This is unsupported. With `profile`, does not ask core: stops it for the switch and starts it again (see below). |
 
@@ -573,9 +589,9 @@ models again.
 | Symptom | What to do |
 | --- | --- |
 | Install stops with exit code 10 | Reboot and rerun. Check `cat /proc/cmdline` for `ttm.pages_limit=29360128`. |
-| Parameters still not active after the reboot | Look for `iommu=`, `amd_iommu=` or `amdgpu.gttsize=` in `/etc/default/grub` and `/etc/default/grub.d/` (Ubuntu), or check `sudo grubby --info=DEFAULT` (Fedora), then rerun. |
+| Parameters still not active after the reboot | Look for `iommu=`, `amd_iommu=` or `amdgpu.gttsize=` in `/etc/default/grub` and `/etc/default/grub.d/` (Ubuntu), `sudo grubby --info=DEFAULT` (Fedora), or `omarchy-boot-cmdline get opentruffle`, `/etc/limine-entry-tool.d/`, and `/etc/cmdline.d/` (Omarchy/Arch), then rerun. |
 | `preflight`: Ubuntu 24.04 not supported | `sudo do-release-upgrade` to 26.04, then rerun. |
-| `preflight`: kernel too old | Ubuntu: `sudo apt install linux-generic-hwe-26.04`. Fedora: `sudo dnf upgrade --refresh kernel`. |
+| `preflight`: kernel too old | Ubuntu: `sudo apt install linux-generic-hwe-26.04`. Fedora: `sudo dnf upgrade --refresh kernel`. Omarchy: `omarchy update`. |
 | `preflight`: firmware 20251125 | Upgrade linux-firmware, or downgrade it if no newer version exists. That release hangs the GPU. |
 | `preflight`: UMA carve-out too large | Lower the BIOS UMA frame buffer to 512 MB. |
 | Engines do not start | `sudo systemctl --user -M opentruffle@ status ot-llm-core` and `journalctl --user -M opentruffle@ -u ot-llm-core`. The command line is in `/var/lib/opentruffle/engines/ot-llm-core.env`. |
@@ -583,12 +599,12 @@ models again.
 | Dream says "eval pack is missing or damaged" | The trainer cannot score a candidate without it. `sudo install.sh --redo evals` reinstalls the pack of the active release (and the next run of the doctor step repeats the smoke test). |
 | No reranker | `ls /var/lib/opentruffle/models/rerank/`, `grep rerank_url /etc/opentruffle/opentruffle.toml`; download it with `sudo install.sh --redo models`. It does not run in `lean` and `max`. |
 | `ot doctor` left no KV + compute measurement | The core context stays at 524288. Run `ot doctor` and check `/var/lib/opentruffle/engines/benchmark.json`. |
-| Quadlet errors | `sudo -u opentruffle /usr/libexec/podman/quadlet -dryrun -user` |
+| Quadlet errors | `sudo -u opentruffle /usr/libexec/podman/quadlet -dryrun -user` (or `/usr/lib/podman/quadlet` on Omarchy/Arch) |
 | Core is unhealthy | `journalctl --user -M opentruffle@ -u opentruffle-core -n 200`, then `ot doctor` |
 | A step failed midway | Fix the cause and rerun `install.sh`. It resumes. Add `-v` for debug output. |
 | See everything without changing anything | `sudo bash install.sh --dry-run` |
 | LAN address shows a certificate warning | Check that the device trusts the CA (compare its fingerprint with `ot status`). After an address change, `journalctl -u opentruffle-lan-mdns` shows the reissue; `sudo install.sh lan-cert` renews by hand. |
-| Videos are never captioned, or dictation from an iPhone fails | Core extracts video keyframes and audio, and decodes the MP4/AAC audio that older iOS Safari records for dictation and voice input, with `ffmpeg`, which the installer does not install: `sudo apt install ffmpeg` on Ubuntu, or `ffmpeg` from RPM Fusion on Fedora (Fedora's own `ffmpeg-free` cannot decode H.264 video). Core looks for it on each use, so no restart is needed. |
+| Videos are never captioned, or dictation from an iPhone fails | Core extracts video keyframes and audio, and decodes the MP4/AAC audio that older iOS Safari records for dictation and voice input, with `ffmpeg`, which the installer does not install: `omarchy pkg add ffmpeg` on Omarchy, `sudo pacman -S ffmpeg` on Arch, `sudo apt install ffmpeg` on Ubuntu, or `ffmpeg` from RPM Fusion on Fedora (Fedora's own `ffmpeg-free` cannot decode H.264 video). Core looks for it on each use, so no restart is needed. |
 | Low disk space warning | Settings → System → Storage and `ot doctor` warn under 50 GiB free in `/var/lib/opentruffle` and fail under 5 GiB. Remove unused models or old exports. |
 
 ## For developers
@@ -598,8 +614,8 @@ models again.
 | Command | What it runs |
 | --- | --- |
 | `lint` | shellcheck |
-| `bats [ubuntu\|fedora]` | The bats suite, in Ubuntu 26.04 and Fedora 44 containers |
-| `dry-run [ubuntu\|fedora]` | `install.sh --dry-run` on stock images, and proves nothing on disk changed |
+| `bats [ubuntu\|fedora\|arch]` | The bats suite, in Ubuntu 26.04, Fedora 44, and Arch Linux containers |
+| `dry-run [ubuntu\|fedora\|arch]` | `install.sh --dry-run` on stock images, and proves nothing on disk changed |
 | `flags` | Runs the inference supervisor's launch environment and the installer's (`deploy/lib/engines.sh`) through the Quadlet `Exec=` lines and `ot-gufo-serve`, and checks them against each other and `packages/shared/src/config.ts` |
 
 CI runs all of these through `.github/workflows/images.yml`, which also builds

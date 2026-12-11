@@ -150,6 +150,11 @@ jobs:
           cp -R docs/agent-skills "$stage/docs/agent-skills"
           cp docs/llms.txt docs/app-sdk.md "$stage/docs/"
 
+          if [[ -f assets/icon.svg ]]; then
+            mkdir -p "$stage/assets"
+            cp assets/icon.svg "$stage/assets/icon.svg"
+          fi
+
           mkdir -p "$stage/deploy"
           tar -C deploy --exclude=./test --exclude=node_modules -cf - . | tar -C "$stage/deploy" -xf -
           # Units run deploy/install.sh and deploy/lib/*.sh directly (and a
@@ -261,8 +266,8 @@ jobs:
           printf '%s\n' "$MINISIGN_SECRET_KEY" >"$key"
           printf 'untrusted comment: opentruffle release key\n%s\n' "$MINISIGN_PUBLIC_KEY" >"$RUNNER_TEMP/minisign.pub"
           for f in "$asset" dist/release-manifest.json dist/install.sh; do
-            minisign -S -s "$key" -m "$f" -t "opentruffle $VERSION $(basename "$f")" </dev/null
-            minisign -V -p "$RUNNER_TEMP/minisign.pub" -m "$f"
+            minisign -S -s "$key" -m "$f" -x "$f.minisig" -t "opentruffle $VERSION $(basename "$f")" </dev/null
+            minisign -V -p "$RUNNER_TEMP/minisign.pub" -m "$f" -x "$f.minisig"
           done
           rm -f "$key"
           (cd dist && sha256sum -- * >SHA256SUMS)

@@ -22,13 +22,45 @@ ot_kernel_conflicting_param() {
 }
 
 # ot_cmdline_satisfied CMDLINE PARAMS CONFLICT: every wanted token present, the
-# conflicting one absent.
+# conflicting one absent. For `ttm.pages_limit=N`, the last occurrence on the
+# command line (what the kernel uses) satisfies any value >= N so higher limits
+# already configured by Omarchy (`amd-gpu-memory.conf`) pass without a reboot.
 ot_cmdline_satisfied() {
-  local cmdline=" $1 " params=$2 conflict=${3:-} p
+  local cmdline=" $1 " params=$2 conflict=${3:-} p word last_ttm=''
   for p in $params; do
-    [[ "$cmdline" == *" $p "* ]] || return 1
+    if [[ "$p" =~ ^ttm\.pages_limit=([0-9]+)$ ]]; then
+      local want=${BASH_REMATCH[1]}
+      last_ttm=''
+      for word in $1; do
+        if [[ "$word" =~ ^ttm\.pages_limit=([0-9]+)$ ]]; then
+          last_ttm=${BASH_REMATCH[1]}
+        fi
+      done
+      [[ -n "$last_ttm" ]] && ((10#$last_ttm >= 10#$want)) || return 1
+    else
+      [[ "$cmdline" == *" $p "* ]] || return 1
+    fi
   done
   [[ -z "$conflict" || "$cmdline" != *" $conflict "* ]]
+}
+
+ot_limine_dropin_render() {
+  local params=$1
+  cat <<EOF
+# Managed by opentruffle install.sh (spec §6.1 step 4). Do not edit; rerun
+# install.sh (with or without --keep-iommu) to change it.
+# ttm.pages_limit=$OT_TTM_PAGES_LIMIT raises the GPU (GTT) memory limit to 112 GiB.
+KERNEL_CMDLINE[default]+=" $params"
+EOF
+}
+
+ot_cmdline_dropin_render() {
+  local params=$1
+  cat <<EOF
+# Managed by opentruffle install.sh (spec §6.1 step 4). Do not edit; rerun
+# install.sh (with or without --keep-iommu) to change it.
+$params
+EOF
 }
 
 ot_grub_dropin_render() {
@@ -73,6 +105,52 @@ ot_grub_files_with_token() {
   done
 }
 
+# Limine configuration files (other than ours) that set a kernel command line
+# containing the whole token TOKEN.
+ot_limine_files_with_token() {
+  local token=$1 f line word own="$OT_LIMINE_DROPIN_DIR/opentruffle.conf"
+  for f in "$OT_LIMINE_DEFAULT" "$OT_LIMINE_DROPIN_DIR"/*.conf; do
+    [[ -r "$f" && "$f" != "$own" ]] || continue
+    while IFS= read -r line; do
+      [[ "$line" =~ ^[[:space:]]*KERNEL_CMDLINE(\[[^]]*\])?\+?=(.*)$ ]] || continue
+      line=${BASH_REMATCH[2]}
+      line=${line//\"/ }
+      line=${line//\'/ }
+      for word in $line; do
+        if [[ "$word" == "$token" || "$word" == "$token="* ]]; then
+          printf '%s\n' "$f"
+          break 2
+        fi
+      done
+    done <"$f"
+  done
+}
+
+# systemd-boot / mkinitcpio cmdline files (other than ours) containing TOKEN.
+ot_cmdline_files_with_token() {
+  local token=$1 f line word own="$OT_CMDLINE_DROPIN_DIR/opentruffle.conf"
+  for f in "$OT_KERNEL_CMDLINE_FILE" "$OT_CMDLINE_DROPIN_DIR"/*.conf; do
+    [[ -r "$f" && "$f" != "$own" ]] || continue
+    while IFS= read -r line; do
+      [[ "$line" =~ ^[[:space:]]*# ]] && continue
+      for word in $line; do
+        if [[ "$word" == "$token" || "$word" == "$token="* ]]; then
+          printf '%s\n' "$f"
+          break 2
+        fi
+      done
+    done <"$f"
+  done
+}
+
+ot__check_boot_conflicts() {
+  local fn=$1 params=$2 conflict=$3 bad f
+  for bad in "$conflict" amdgpu.gttsize; do
+    f=$("$fn" "$bad")
+    [[ -z "$f" ]] || ot_die "$(echo "$f" | tr '\n' ' ')sets '$bad' on the kernel command line; remove it there (it conflicts with '$params'), then rerun install.sh"
+  done
+}
+
 # Configure the boot loader. Returns 0 when the running kernel already has the
 # parameters, OT_EXIT_REBOOT when a reboot is needed.
 ot_kernel_configure() {
@@ -89,7 +167,28 @@ ot_kernel_configure() {
     return 0
   fi
 
-  if [[ "$OT_PKG" == dnf ]]; then
+  if { ot_have omarchy-boot-cmdline && ot_have omarchy-boot-rebuild; } || { ot_is_omarchy && ot_is_dry_run; }; then
+    # Omarchy manages both Limine (/etc/limine-entry-tool.d/) and systemd-boot
+    # (/etc/cmdline.d/) through omarchy-boot-cmdline + omarchy-boot-rebuild.
+    ot__check_boot_conflicts ot_limine_files_with_token "$params" "$conflict"
+    ot__check_boot_conflicts ot_cmdline_files_with_token "$params" "$conflict"
+    # shellcheck disable=SC2086 # omarchy-boot-cmdline takes each kernel parameter as an argument
+    ot_run omarchy-boot-cmdline set opentruffle $params
+    ot_run omarchy-boot-rebuild
+  elif [[ "$OT_PKG" == pacman ]] && { ot_have limine-update || ot_have limine-mkinitcpio; }; then
+    ot__check_boot_conflicts ot_limine_files_with_token "$params" "$conflict"
+    ot_mkdir "$OT_LIMINE_DROPIN_DIR" 0755 root root
+    ot_limine_dropin_render "$params" | ot_write_file "$OT_LIMINE_DROPIN_DIR/opentruffle.conf" 0644
+    if ot_have limine-update; then
+      ot_run limine-update
+    else
+      ot_run limine-mkinitcpio
+    fi
+  elif [[ "$OT_PKG" == pacman && -d "$OT_CMDLINE_DROPIN_DIR" ]] && ot_have mkinitcpio; then
+    ot__check_boot_conflicts ot_cmdline_files_with_token "$params" "$conflict"
+    ot_cmdline_dropin_render "$params" | ot_write_file "$OT_CMDLINE_DROPIN_DIR/opentruffle.conf" 0644
+    ot_run mkinitcpio -P
+  elif [[ "$OT_PKG" == dnf ]]; then
     # Fedora boots BLS entries; grubby edits every entry (and the default for
     # new kernels). Its grub2-mkconfig does not read /etc/default/grub.d/, so a
     # drop-in would silently do nothing there.
@@ -99,16 +198,14 @@ ot_kernel_configure() {
   elif [[ "$OT_PKG" == apt ]] || ot_have update-grub; then
     # A conflicting token elsewhere in the GRUB config would stay on the
     # command line next to ours, and the check above would never pass.
-    local bad f
-    for bad in "$conflict" amdgpu.gttsize; do
-      f=$(ot_grub_files_with_token "$bad")
-      [[ -z "$f" ]] || ot_die "$(echo "$f" | tr '\n' ' ')sets '$bad' on the kernel command line; remove it there (it conflicts with '$params'), then rerun install.sh"
-    done
+    ot__check_boot_conflicts ot_grub_files_with_token "$params" "$conflict"
     ot_mkdir "$(dirname "$OT_GRUB_DROPIN")" 0755 root root
     ot_grub_dropin_render "$params" | ot_write_file "$OT_GRUB_DROPIN" 0644
     ot_run update-grub
+  elif [[ "$OT_PKG" == pacman ]] && ot_is_dry_run; then
+    ot_info "(dry-run: would configure boot loader with '$params' via omarchy-boot-cmdline, limine-update, /etc/cmdline.d, or your Arch boot loader)"
   else
-    ot_die "no supported boot loader tool (grubby on Fedora, update-grub on Ubuntu); add '$params' to the kernel command line manually and rerun"
+    ot_die "no supported boot loader tool (omarchy-boot-cmdline/limine-update on Omarchy/Arch, grubby on Fedora, update-grub on Ubuntu); add '$params' to the kernel command line manually and rerun"
   fi
   return "$OT_EXIT_REBOOT"
 }

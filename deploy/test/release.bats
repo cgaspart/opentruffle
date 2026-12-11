@@ -69,7 +69,7 @@ setup() {
 @test "a release signed by another key fails verification" {
   asset=$(ot_test_release 1.0.0 "$MIRROR")
   minisign -G -W -f -p "$BATS_TEST_TMPDIR/other.pub" -s "$BATS_TEST_TMPDIR/other.sec" >/dev/null 2>&1
-  minisign -S -s "$BATS_TEST_TMPDIR/other.sec" -m "$asset" >/dev/null 2>&1
+  minisign -S -s "$BATS_TEST_TMPDIR/other.sec" -m "$asset" -x "$asset.minisig" >/dev/null 2>&1
   ot_pubkey_resolve
   run ot_release_download 1.0.0
   [ "$status" -eq 1 ]

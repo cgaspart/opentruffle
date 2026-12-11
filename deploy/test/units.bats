@@ -249,12 +249,44 @@ setup() {
   [ "$status" -eq 1 ]
 }
 
-@test "airgap: the unit follows nftables.service, whose stop and reload flush every table" {
+@test "ot-browser.container uses valid Quadlet key RunInit=true (Podman 5/6)" {
+  grep -qx 'RunInit=true' "$DEPLOY_DIR/quadlets/ot-browser.container"
+  run ! grep -qx 'Init=true' "$DEPLOY_DIR/quadlets/ot-browser.container"
+  local q
+  if q=$(ot_quadlet_binary 2>/dev/null); then
+    run env QUADLET_UNIT_DIRS="$DEPLOY_DIR/quadlets" "$q" -dryrun -user
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+  fi
+}
+
+@test "ufw firewall sync opens :7443 to RFC 1918 LANs when UFW is enabled and closes on --no-lan" {
+  ot_stub ufw
+  mkdir -p "$(dirname "$OT_UFW_CONF")"
+  printf 'ENABLED=yes\n' >"$OT_UFW_CONF"
+  ot_firewall_sync true
+  grep -qx 'ufw allow in proto tcp from 10.0.0.0/8 to any port 7443 comment opentruffle-lan' "$STUB_LOG"
+  grep -qx 'ufw allow in proto tcp from 172.16.0.0/12 to any port 7443 comment opentruffle-lan' "$STUB_LOG"
+  grep -qx 'ufw allow in proto tcp from 192.168.0.0/16 to any port 7443 comment opentruffle-lan' "$STUB_LOG"
+
+  : >"$STUB_LOG"
+  ot_firewall_sync false
+  grep -qx 'ufw --force delete allow in proto tcp from 10.0.0.0/8 to any port 7443' "$STUB_LOG"
+  grep -qx 'ufw --force delete allow in proto tcp from 192.168.0.0/16 to any port 7443' "$STUB_LOG"
+
+  # Disabled UFW: no-op.
+  printf 'ENABLED=no\n' >"$OT_UFW_CONF"
+  : >"$STUB_LOG"
+  ot_firewall_sync true
+  [ -z "$(stub_calls)" ]
+}
+
+@test "airgap: the unit follows nftables.service and orders after ufw.service" {
   # Static check only: a real systemd is needed to see the restart happen (container tier).
   local unit="$DEPLOY_DIR/systemd/opentruffle-airgap.service"
   # Restarted with nftables and ordered after it, so the table is loaded again after the flush.
   grep -qx 'PartOf=nftables.service' "$unit"
   grep -Eq '^After=(.* )?nftables\.service( |$)' "$unit"
+  grep -Eq '^After=(.* )?ufw\.service( |$)' "$unit"
   # `systemctl reload nftables` flushes too; a propagated reload needs an ExecReload to run.
   grep -qx 'ReloadPropagatedFrom=nftables.service' "$unit"
   [ "$(grep -c '^ExecReload=' "$unit")" -eq 1 ]

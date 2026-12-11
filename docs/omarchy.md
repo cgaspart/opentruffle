@@ -1,0 +1,105 @@
+# Installing opentruffle on Omarchy
+
+[Omarchy](https://omarchy.org/) (Arch Linux + Hyprland + Limine/systemd-boot + UFW + Podman + `mise`) is a supported platform for opentruffle — both as an instant desktop install on any Omarchy machine and as a full dedicated appliance on AMD Strix Halo hardware.
+
+## Quick desktop install (recommended first step)
+
+Works on **any** Omarchy machine with no reboot, no root password, and no 114 GB model download:
+
+```sh
+git clone https://github.com/cgaspart/opentruffle.git
+cd opentruffle
+./install.sh
+```
+
+What `./install.sh` does:
+
+1. Detects Omarchy's `mise` Node.js (installing it via `omarchy install dev-env node` if missing) and runs the pinned `pnpm@10.34.9` via `mise x` (no `corepack` required on Node 26).
+2. Installs dependencies and builds the server, CLI, and PWA.
+3. Writes `~/.config/opentruffle/opentruffle.toml` (data in `~/.local/share/opentruffle`, loopback-only `http://127.0.0.1:7300`).
+4. Installs the `ot` CLI shim at `~/.local/bin/ot`.
+5. Installs and starts `opentruffle-local.service` under your systemd user manager.
+6. Installs the opentruffle icon and registers an **Omarchy Web App** (`omarchy-webapp-install`) so you can launch it from `Super + Space` → **opentruffle**.
+
+### Connect a real local model
+
+By default, `./install.sh` bundles `mock-llm` so you can test the full server, memory, map, CLI, and UI immediately. Point it at any local OpenAI-compatible server (`llama-server`, `omarchy models`, etc.) at install time or later:
+
+```sh
+./install.sh --engine-url http://127.0.0.1:8080 --embed-url http://127.0.0.1:8081 --skip-build
+```
+
+### Try the seeded sandbox demo
+
+To explore the pre-populated 90-day Maya Lindqvist persona without installing a background service:
+
+```sh
+./install.sh demo
+```
+
+Open `http://127.0.0.1:7480` and sign in with **`devworld e2e passphrase`**.
+
+### Check status or uninstall
+
+```sh
+./install.sh status              # service, HTTP health, CLI, and launcher status
+./install.sh uninstall           # stop service and remove CLI + Omarchy web app (keeps data)
+./install.sh uninstall --purge   # also delete ~/.local/share/opentruffle and ~/.config/opentruffle
+```
+
+---
+
+## Full Strix Halo appliance install on Omarchy
+
+If you are running Omarchy on AMD Ryzen AI MAX+ 395 (Strix Halo, 128 GB unified memory) and want the full hardened appliance (`opentruffle` service user, rootless Podman Quadlets, TPM2-sealed `systemd-creds` vault, LAN TLS + Avahi, air-gap `nftables`, Tailscale, and nightly Dream training):
+
+1. Verify your hardware and Omarchy setup without changing anything:
+
+   ```sh
+   ./install.sh preflight
+   ```
+
+2. Preview every system change first:
+
+   ```sh
+   ./install.sh appliance --dry-run
+   ```
+
+3. Run the appliance installer from this checkout (uses `--from-source` automatically until signed GitHub releases are published):
+
+   ```sh
+   ./install.sh appliance
+   # Or directly:
+   sudo bash deploy/install.sh --from-source
+   ```
+
+   If a signed GitHub release is available (for example from your fork):
+
+   ```sh
+   sudo OT_GITHUB_REPO=<owner>/opentruffle bash deploy/install.sh
+   ```
+
+### How the appliance installer integrates with Omarchy
+
+- **Packages (`omarchy-pkg-add`)**: Uses `omarchy-pkg-add` (falling back to `pacman -S --noconfirm --needed` on plain Arch). It never runs `pacman -Syu`, so it stays compatible with Omarchy's `omarchy update` guard hook.
+- **Bootloader & GPU memory (`omarchy-boot-cmdline`)**: Writes the `opentruffle` parameter group (`amd_iommu=off ttm.pages_limit=29360128`, or `iommu=pt` with `--keep-iommu`) via `omarchy-boot-cmdline set opentruffle ...` and rebuilds boot images via `omarchy-boot-rebuild`. Both Limine (`/etc/limine-entry-tool.d/`) and `systemd-boot` (`/etc/cmdline.d/`) are supported. Omarchy's higher `amd-gpu-memory.conf` `ttm.pages_limit` values (e.g. `30524308`, ~116 GiB) are recognized and accepted by the installer's cmdline check.
+- **Firewall (UFW)**: Omarchy enables UFW with default-deny incoming rules. When LAN mode is enabled (default), the installer adds UFW rules allowing port `7443/tcp` from RFC 1918 private LAN ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) only. Multicast mDNS (`5353/udp`) is already allowed by Omarchy's default UFW `before.rules`. Passing `--no-lan` removes the port `7443` rules.
+- **Air-gap mode (`nftables`)**: `opentruffle-airgap.service` uses its own `inet opentruffle_airgap` table and orders after `ufw.service`, leaving Omarchy's UFW rules untouched.
+- **Tailscale**: Arch/Omarchy ships `tailscale` in `extra` (no external apt/dnf repo needed). Note that the appliance sets `tailscale set --operator=opentruffle` so core can manage `tailscale serve`; if you previously ran `omarchy install service tailscale`, Tailscale only supports one non-root operator at a time.
+- **Desktop Web App**: At the end of install (unless `--no-desktop` is passed), the installer registers the **opentruffle** web app for the invoking user (`$SUDO_USER`). Manage it anytime with:
+
+  ```sh
+  bash deploy/install.sh desktop-app            # install or refresh launcher
+  bash deploy/install.sh desktop-app --remove   # remove launcher
+  ```
+
+- **Optional video/audio decoding**: Install `ffmpeg` with `omarchy pkg add ffmpeg` for video captions and iOS Safari MP4 dictation.
+
+### Removing kernel parameters later
+
+If you uninstall the appliance and want to remove its kernel parameters on Omarchy:
+
+```sh
+sudo omarchy-boot-cmdline unset opentruffle
+sudo omarchy-boot-rebuild
+```

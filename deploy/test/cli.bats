@@ -402,7 +402,7 @@ slow_control_stub() {
 @test "bootstrap: verifies, extracts and hands over to the release's installer" {
   [ "$(id -u)" = 0 ] || skip "the bootstrap needs root"
   ot_test_keys
-  ot_stub apt-get dnf
+  ot_stub apt-get dnf pacman omarchy-pkg-add
   asset=$(ot_test_release 1.0.0 "$BATS_TEST_TMPDIR/mirror")
   cp "$DEPLOY_DIR/install.sh" "$BATS_TEST_TMPDIR/install.sh"
   run bash "$BATS_TEST_TMPDIR/install.sh" status --version 1.0.0 --release-tarball "$asset" --pubkey "$KEY_DIR/pub"
@@ -417,7 +417,7 @@ slow_control_stub() {
 @test "bootstrap: a resumed install leaves the release it already extracted in place" {
   [ "$(id -u)" = 0 ] || skip "the bootstrap needs root"
   ot_test_keys
-  ot_stub apt-get dnf
+  ot_stub apt-get dnf pacman omarchy-pkg-add
   asset=$(ot_test_release 1.0.0 "$BATS_TEST_TMPDIR/mirror")
   cp "$DEPLOY_DIR/install.sh" "$BATS_TEST_TMPDIR/install.sh"
   run bash "$BATS_TEST_TMPDIR/install.sh" status --version 1.0.0 --release-tarball "$asset" --pubkey "$KEY_DIR/pub"
@@ -434,7 +434,7 @@ slow_control_stub() {
 @test "bootstrap: a tampered tarball is rejected before extraction" {
   [ "$(id -u)" = 0 ] || skip "the bootstrap needs root"
   ot_test_keys
-  ot_stub apt-get dnf
+  ot_stub apt-get dnf pacman omarchy-pkg-add
   asset=$(ot_test_release 1.0.0 "$BATS_TEST_TMPDIR/mirror")
   printf 'x' >>"$asset"
   cp "$DEPLOY_DIR/install.sh" "$BATS_TEST_TMPDIR/install.sh"

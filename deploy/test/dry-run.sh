@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Full `install.sh --dry-run` on a *stock* distro image (no extra packages),
 # asserting the planned changes and that nothing on the system changed.
-#   bash deploy/test/dry-run.sh ubuntu|fedora     (run inside the container)
+#   bash deploy/test/dry-run.sh ubuntu|fedora|arch  (run inside the container)
 
 set -euo pipefail
 
-distro=${1:?usage: dry-run.sh ubuntu|fedora}
+distro=${1:?usage: dry-run.sh ubuntu|fedora|arch}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 installer="$here/../install.sh"
 out=$(mktemp)
@@ -93,6 +93,11 @@ case "$distro" in
     expect "+ dnf install -y -q podman passt"
     expect "tailscale-1.106.4"
     expect "+ grubby --update-kernel=ALL --args=amd_iommu=off\\ ttm.pages_limit=29360128"
+    ;;
+  arch)
+    expect "+ pacman -S --noconfirm --needed -- podman passt slirp4netns"
+    expect "+ pacman -S --noconfirm --needed -- tailscale"
+    expect "would configure boot loader with 'amd_iommu=off ttm.pages_limit=29360128'"
     ;;
 esac
 

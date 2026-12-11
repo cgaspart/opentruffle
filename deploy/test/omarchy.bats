@@ -1,0 +1,133 @@
+#!/usr/bin/env bats
+# Omarchy desktop integration (deploy/lib/omarchy.sh), local source install
+# (deploy/lib/source.sh), and the unified root ./install.sh entrypoint.
+
+load helpers
+
+setup() {
+  ot_test_root
+  ot_load_all
+  REPO_ROOT=$(cd "$DEPLOY_DIR/.." && pwd)
+}
+
+@test "omarchy desktop: installs icons and calls omarchy-webapp-install with icon theme name" {
+  local fake_home="$TEST_ROOT/user-home"
+  mkdir -p "$fake_home"
+  HOME="$fake_home"
+  ot_stub omarchy-webapp-install rsvg-convert gtk-update-icon-cache
+  STUB_BODY_rsvg_convert='out=""; while (($#)); do [ "$1" = -o ] && out=$2; shift; done; [ -n "$out" ] && printf PNG >"$out"'
+  export STUB_BODY_rsvg_convert
+
+  ot_omarchy_desktop_install http://127.0.0.1:7300 "$(id -un)"
+  [ -f "$fake_home/.local/share/icons/hicolor/scalable/apps/opentruffle.svg" ]
+  [ -f "$fake_home/.local/share/icons/hicolor/256x256/apps/opentruffle.png" ]
+  # Must pass the theme icon name ("opentruffle") rather than the 256x256 path so
+  # omarchy-webapp-install never attempts `cp file file` onto itself.
+  grep -qx 'omarchy-webapp-install opentruffle http://127.0.0.1:7300 opentruffle' "$STUB_LOG"
+
+  ot_stub omarchy-webapp-remove
+  : >"$STUB_LOG"
+  ot_omarchy_desktop_remove "$(id -un)"
+  grep -qx 'omarchy-webapp-remove opentruffle' "$STUB_LOG"
+  [ ! -e "$fake_home/.local/share/icons/hicolor/scalable/apps/opentruffle.svg" ]
+  [ ! -e "$fake_home/.local/share/icons/hicolor/256x256/apps/opentruffle.png" ]
+}
+
+@test "omarchy desktop: falls back to an XDG .desktop entry when omarchy-webapp-install is absent" {
+  local fake_home="$TEST_ROOT/xdg-home"
+  mkdir -p "$fake_home"
+  HOME="$fake_home"
+  ot_have() {
+    case "$1" in
+      omarchy-webapp-install | omarchy-webapp-remove | rsvg-convert | gtk-update-icon-cache) return 1 ;;
+      *) command -v "$1" >/dev/null 2>&1 ;;
+    esac
+  }
+  ot_omarchy_desktop_install http://127.0.0.1:7300 "$(id -un)"
+  local desktop="$fake_home/.local/share/applications/opentruffle.desktop"
+  [ -x "$desktop" ]
+  grep -q 'Exec=xdg-open "http://127.0.0.1:7300"' "$desktop"
+  grep -q 'Icon=opentruffle' "$desktop"
+
+  ot_omarchy_desktop_remove "$(id -un)"
+  [ ! -e "$desktop" ]
+}
+
+@test "source install: resolves checkout version and plans assembly in dry-run" {
+  local v
+  v=$(ot_source_version "$REPO_ROOT")
+  ot_valid_release_version "$v"
+  [[ "$v" == 0.0.0-local* ]]
+
+  OT_DRY_RUN=1 OT_FROM_SOURCE=1
+  run ot_source_install
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"assemble-release.sh --repo $REPO_ROOT --out $OT_OPT/releases/"* ]]
+}
+
+@test "deploy/install.sh --from-source --dry-run runs all 14 steps without needing a release" {
+  run bash "$DEPLOY_DIR/install.sh" --from-source --dry-run --yes --no-desktop
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"assemble-release.sh"* ]]
+  [[ "$output" == *"source install has no release-manifest.json; skipping container image pulls"* ]]
+  [[ "$output" == *"==> [14/14] finish"* ]]
+}
+
+@test "root ./install.sh: --help and usage errors" {
+  run bash "$REPO_ROOT/install.sh" --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"desktop (default)"* ]]
+  [[ "$output" == *"appliance"* ]]
+  [[ "$output" == *"uninstall"* ]]
+
+  run bash "$REPO_ROOT/install.sh" --bogus
+  [ "$status" -eq 2 ]
+  run bash "$REPO_ROOT/install.sh" --port notaport
+  [ "$status" -eq 2 ]
+  run bash "$REPO_ROOT/install.sh" --engine-url ftp://bad
+  [ "$status" -eq 2 ]
+  run bash "$REPO_ROOT/install.sh" --port
+  [ "$status" -eq 2 ]
+}
+
+@test "root ./install.sh desktop --dry-run plans config, CLI, systemd unit and Omarchy web app" {
+  local fake_home="$TEST_ROOT/desktop-home"
+  mkdir -p "$fake_home"
+  ot_stub node pnpm systemctl omarchy-webapp-install
+  STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  STUB_BODY_pnpm='[ "$1" = "--version" ] && echo 10.34.9'
+  export STUB_BODY_node STUB_BODY_pnpm
+
+  run env HOME="$fake_home" OT_LOCAL_CONFIG_DIR="$fake_home/.config/opentruffle" \
+    OT_LOCAL_DATA_DIR="$fake_home/.local/share/opentruffle" \
+    OT_LOCAL_BIN_DIR="$fake_home/.local/bin" \
+    OT_LOCAL_UNIT_DIR="$fake_home/.config/systemd/user" \
+    bash "$REPO_ROOT/install.sh" --dry-run
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"opentruffle.toml"* ]]
+  [[ "$output" == *"opentruffle-local-mock.service"* ]]
+  [[ "$output" == *"opentruffle-local.service"* ]]
+  [[ "$output" == *"omarchy-webapp-install opentruffle http://127.0.0.1:7300 opentruffle"* ]]
+  # Dry-run must not create anything on disk.
+  [ ! -e "$fake_home/.config/opentruffle" ]
+  [ ! -e "$fake_home/.local/bin/ot" ]
+}
+
+@test "root ./install.sh desktop --engine-url skips mock-llm and points core at the external engine" {
+  local fake_home="$TEST_ROOT/ext-home"
+  mkdir -p "$fake_home"
+  ot_stub node pnpm systemctl
+  STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  STUB_BODY_pnpm='[ "$1" = "--version" ] && echo 10.34.9'
+  export STUB_BODY_node STUB_BODY_pnpm
+
+  run env HOME="$fake_home" OT_LOCAL_CONFIG_DIR="$fake_home/.config/opentruffle" \
+    OT_LOCAL_DATA_DIR="$fake_home/.local/share/opentruffle" \
+    OT_LOCAL_BIN_DIR="$fake_home/.local/bin" \
+    OT_LOCAL_UNIT_DIR="$fake_home/.config/systemd/user" \
+    bash "$REPO_ROOT/install.sh" --dry-run --no-desktop --engine-url http://127.0.0.1:8080 --embed-url http://127.0.0.1:8081
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *'core_url = "http://127.0.0.1:8080"'* ]]
+  [[ "$output" == *'embed_url = "http://127.0.0.1:8081"'* ]]
+  [[ "$output" != *"write $fake_home/.config/systemd/user/opentruffle-local-mock.service"* ]]
+}

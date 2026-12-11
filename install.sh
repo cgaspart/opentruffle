@@ -1,0 +1,611 @@
+#!/usr/bin/env bash
+# opentruffle easy installer for Omarchy and Linux desktops.
+#
+#   ./install.sh                  Install and start opentruffle for your user
+#                                 (systemd user service, `ot` CLI, Omarchy web app)
+#   ./install.sh demo             Build and launch the Maya Lindqvist sandbox
+#   ./install.sh appliance [...]  Full dedicated Strix Halo appliance install
+#   ./install.sh preflight        Check hardware, Omarchy/OS, kernel and firmware
+#   ./install.sh status           Show local desktop and appliance status
+#   ./install.sh uninstall        Remove the local desktop install (--purge wipes data)
+#
+# See docs/omarchy.md and docs/install.md for details.
+
+set -euo pipefail
+
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+  echo "error: bash >= 4.4 is required" >&2
+  exit 1
+fi
+
+OT_REPO_ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)
+OT_SRC_DEPLOY="$OT_REPO_ROOT/deploy"
+
+# shellcheck source=deploy/lib/common.sh
+source "$OT_SRC_DEPLOY/lib/common.sh"
+# shellcheck source=deploy/lib/omarchy.sh
+source "$OT_SRC_DEPLOY/lib/omarchy.sh"
+
+# Defaults for user-level desktop install.
+: "${OT_LOCAL_PORT:=7300}"
+: "${OT_LOCAL_MOCK_PORT:=7301}"
+: "${OT_LOCAL_CONFIG_DIR:=${XDG_CONFIG_HOME:-$HOME/.config}/opentruffle}"
+: "${OT_LOCAL_DATA_DIR:=${XDG_DATA_HOME:-$HOME/.local/share}/opentruffle}"
+: "${OT_LOCAL_BIN_DIR:=$HOME/.local/bin}"
+: "${OT_LOCAL_UNIT_DIR:=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
+
+OT_LOCAL_CMD=''
+OT_LOCAL_ENGINE_URL=''
+OT_LOCAL_EMBED_URL=''
+OT_LOCAL_SKIP_BUILD=0
+OT_LOCAL_NO_SERVICE=0
+OT_LOCAL_NO_DESKTOP=0
+OT_LOCAL_RECONFIGURE=0
+OT_LOCAL_PURGE=0
+OT_LOCAL_PASSTHROUGH=()
+
+ot_local_usage() {
+  cat <<'EOF'
+Usage: ./install.sh [COMMAND] [OPTIONS]
+
+Commands:
+  desktop (default)   Install opentruffle for the current user: builds the repo,
+                      installs ~/.local/bin/ot, enables the systemd user service
+                      and registers an Omarchy web app launcher (Super + Space).
+  demo                Build and launch the seeded Maya Lindqvist sandbox
+                      (http://127.0.0.1:7480, passphrase: devworld e2e passphrase).
+  appliance [ARGS...] Run the full dedicated Strix Halo appliance installer
+                      (sudo bash deploy/install.sh). Automatically passes
+                      --from-source unless a release or OT_GITHUB_REPO is given.
+  preflight           Run hardware, OS, kernel, firmware and disk checks.
+  status              Show local desktop and/or appliance installation status.
+  uninstall           Stop and remove the user systemd service, ~/.local/bin/ot
+                      and desktop web app launcher. Pass --purge to also remove
+                      data (~/.local/share/opentruffle) and config.
+
+Options (desktop / uninstall):
+  -n, --dry-run             Print every change without making it
+  -y, --yes                 Non-interactive defaults
+      --port PORT           HTTP port for opentruffle core (default: 7300)
+      --mock-port PORT      Port for bundled mock-llm (default: 7301)
+      --engine-url URL      Use an external OpenAI-compatible LLM server (e.g.
+                            llama-server or `omarchy models`) instead of mock-llm
+      --embed-url URL       External embedding server URL (defaults to --engine-url)
+      --data-dir DIR        Data directory (default: ~/.local/share/opentruffle)
+      --config-dir DIR      Config directory (default: ~/.config/opentruffle)
+      --bin-dir DIR         Directory for `ot` CLI shim (default: ~/.local/bin)
+      --skip-build          Skip `pnpm install` and `pnpm build`
+      --no-service          Do not install or start systemd user services
+      --no-desktop          Do not register the Omarchy/XDG desktop web app
+      --reconfigure         Overwrite an existing ~/.config/opentruffle/opentruffle.toml
+      --purge               With `uninstall`: also delete data and config directories
+  -h, --help                Show this help
+
+Examples:
+  ./install.sh                                           # instant Omarchy desktop install
+  ./install.sh --engine-url http://127.0.0.1:8080        # connect to a local llama-server
+  ./install.sh demo                                      # try the Maya Lindqvist sandbox
+  ./install.sh appliance --profile standard              # full Strix Halo box install
+  ./install.sh uninstall                                 # cleanly remove local install
+EOF
+}
+
+ot_local_usage_error() {
+  ot_err "$*"
+  ot_local_usage >&2
+  exit 2
+}
+
+ot_local_valid_port() {
+  [[ "$1" =~ ^[0-9]+$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
+}
+
+ot_local_valid_url() {
+  [[ "$1" =~ ^https?://[^[:space:]]+$ ]]
+}
+
+# Ensure Node.js >= 22.18 is available; sets OT_NODE_BIN.
+OT_NODE_BIN=''
+ot_local_ensure_node() {
+  # Pick up mise shims on Omarchy even from minimal shells.
+  if ! ot_have node && [[ -d "$HOME/.local/share/mise/shims" ]]; then
+    PATH="$HOME/.local/share/mise/shims:$PATH"
+    export PATH
+  fi
+  if ! ot_have node; then
+    if ot_have omarchy-install-dev-env; then
+      ot_info "Node.js not found; installing via Omarchy (omarchy install dev-env node)"
+      ot_run omarchy-install-dev-env node
+      PATH="$HOME/.local/share/mise/shims:$PATH"
+      export PATH
+    elif ot_have mise; then
+      ot_info "Node.js not found; installing via mise (mise use --global node)"
+      ot_run mise use --global node
+      PATH="$HOME/.local/share/mise/shims:$PATH"
+      export PATH
+    fi
+  fi
+  if ! ot_have node; then
+    if ot_is_dry_run; then
+      OT_NODE_BIN=/usr/bin/node
+      return 0
+    fi
+    ot_die "Node.js >= 22.18 is required (on Omarchy: omarchy install dev-env node)"
+  fi
+  OT_NODE_BIN=$(command -v node)
+  local ver major minor
+  ver=$("$OT_NODE_BIN" --version 2>/dev/null || true)
+  ver=${ver#v}
+  major=${ver%%.*}
+  minor=${ver#*.}
+  minor=${minor%%.*}
+  if [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]]; then
+    if ((major < 22 || (major == 22 && minor < 18))); then
+      ot_die "Node.js v$ver is too old; opentruffle requires Node.js >= 22.18 (on Omarchy: omarchy install dev-env node)"
+    fi
+    ot_ok "Node.js v$ver ($OT_NODE_BIN)"
+  fi
+  # Standalone pnpm (such as `mise x pnpm@10`) does not prepend npm's bundled
+  # node-gyp-bin directory to PATH, which better-sqlite3 needs when compiling.
+  local node_gyp_bin
+  node_gyp_bin="$(cd "$(dirname "$OT_NODE_BIN")/.." && pwd -P)/lib/node_modules/npm/bin/node-gyp-bin"
+  if ! ot_have node-gyp && [[ -x "$node_gyp_bin/node-gyp" ]]; then
+    PATH="$node_gyp_bin:$PATH"
+    export PATH
+  fi
+}
+
+# Resolve pnpm 10 without relying on corepack (removed in Node 25+).
+# Populates OT_PNPM_CMD array.
+OT_PNPM_CMD=()
+ot_local_ensure_pnpm() {
+  local pinned=''
+  pinned=$("$OT_NODE_BIN" -e '
+    const fs = require("node:fs");
+    const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const m = /^pnpm@([0-9]+\.[0-9]+\.[0-9]+)/.exec(pkg.packageManager || "");
+    if (m) process.stdout.write(m[1]);
+  ' "$OT_REPO_ROOT/package.json" 2>/dev/null || true)
+  local spec="pnpm@${pinned:-10.34.9}"
+
+  if ot_have pnpm; then
+    local major
+    major=$(pnpm --version 2>/dev/null | cut -d. -f1 || true)
+    if [[ "$major" == 10 ]]; then
+      OT_PNPM_CMD=(pnpm)
+      ot_ok "pnpm $(pnpm --version) ($(command -v pnpm))"
+      return 0
+    fi
+  fi
+  if ot_have mise; then
+    if ot_is_dry_run; then
+      OT_PNPM_CMD=(mise x "$spec" -- pnpm)
+      ot_ok "using $spec via mise"
+      return 0
+    fi
+    local mise_pnpm=''
+    mise_pnpm=$(mise x "$spec" -- which pnpm 2>/dev/null || true)
+    if [[ -n "$mise_pnpm" && -x "$mise_pnpm" ]]; then
+      # Prepend the mise-installed pnpm directory to PATH (ahead of mise shims)
+      # so nested `pnpm` calls inside package.json scripts and dev.mjs resolve
+      # without needing a global mise pnpm default, while keeping node-gyp-bin.
+      PATH="$(dirname "$mise_pnpm"):$PATH"
+      export PATH
+      OT_PNPM_CMD=("$mise_pnpm")
+      ot_ok "using $spec ($mise_pnpm)"
+      return 0
+    fi
+    OT_PNPM_CMD=(mise x "$spec" -- pnpm)
+    ot_ok "using $spec via mise"
+    return 0
+  fi
+  if ot_have npx; then
+    OT_PNPM_CMD=(npx --yes "$spec")
+    ot_ok "using $spec via npx"
+    return 0
+  fi
+  if ot_have pnpm; then
+    OT_PNPM_CMD=(pnpm)
+    ot_warn "using system pnpm $(pnpm --version) (repo pins $spec)"
+    return 0
+  fi
+  if ot_is_dry_run; then
+    OT_PNPM_CMD=(npx --yes "$spec")
+    return 0
+  fi
+  ot_die "pnpm 10 is required (install with: mise use --global $spec)"
+}
+
+ot_local_build() {
+  if [[ "$OT_LOCAL_SKIP_BUILD" == 1 ]]; then
+    ot_info "skipping build (--skip-build)"
+    return 0
+  fi
+  ot_heading "installing dependencies and building workspace"
+  if ot_is_dry_run; then
+    printf '+ (cd %s && %s install --frozen-lockfile && %s build)\n' \
+      "$OT_REPO_ROOT" "$(ot_quote "${OT_PNPM_CMD[@]}")" "$(ot_quote "${OT_PNPM_CMD[@]}")"
+    return 0
+  fi
+  (cd "$OT_REPO_ROOT" && "${OT_PNPM_CMD[@]}" install --frozen-lockfile && "${OT_PNPM_CMD[@]}" build)
+  ot_ok "workspace built"
+}
+
+ot_local_render_toml() {
+  local core_url=$1 embed_url=$2 gufo_url=$3
+  cat <<EOF
+# opentruffle local desktop configuration, written by ./install.sh.
+# Edit freely and restart with: systemctl --user restart opentruffle-local
+data_dir = "$OT_LOCAL_DATA_DIR"
+dev = true
+log_level = "info"
+
+[server]
+host = "127.0.0.1"
+port = $OT_LOCAL_PORT
+
+[lan]
+enabled = false
+
+[engines]
+supervisor = "none"
+core_url = "$core_url"
+embed_url = "$embed_url"
+gufo_url = "$gufo_url"
+EOF
+}
+
+ot_local_render_cli_wrapper() {
+  local config_file=$1
+  cat <<EOF
+#!/bin/sh
+# opentruffle CLI shim installed by ./install.sh (local desktop mode).
+: "\${OT_CONFIG:=$config_file}"
+export OT_CONFIG
+exec "$OT_NODE_BIN" --enable-source-maps "$OT_REPO_ROOT/packages/cli/dist/ot.js" "\$@"
+EOF
+}
+
+ot_local_render_mock_unit() {
+  cat <<EOF
+# opentruffle local mock-llm engine (installed by ./install.sh).
+[Unit]
+Description=opentruffle local mock LLM engine
+PartOf=opentruffle-local.service
+
+[Service]
+Type=simple
+WorkingDirectory=$OT_REPO_ROOT
+Environment=MOCK_HOST=127.0.0.1
+Environment=MOCK_PORT=$OT_LOCAL_MOCK_PORT
+ExecStart=$OT_NODE_BIN $OT_REPO_ROOT/packages/mock-llm/dist/index.js
+Restart=on-failure
+RestartSec=2
+EOF
+}
+
+ot_local_render_core_unit() {
+  local config_file=$1 use_mock=$2
+  cat <<EOF
+# opentruffle local desktop server (installed by ./install.sh).
+[Unit]
+Description=opentruffle personal AI server (local desktop)
+After=network-online.target$([[ "$use_mock" == 1 ]] && printf ' opentruffle-local-mock.service')
+$([[ "$use_mock" == 1 ]] && printf 'Requires=opentruffle-local-mock.service\n')
+[Service]
+Type=simple
+WorkingDirectory=$OT_LOCAL_DATA_DIR
+Environment=OT_CONFIG=$config_file
+Environment=NODE_ENV=production
+ExecStart=$OT_NODE_BIN --enable-source-maps $OT_REPO_ROOT/packages/server/dist/main.js
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=25
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+ot_local_wait_healthy() {
+  local url="http://127.0.0.1:$OT_LOCAL_PORT/api/auth/status" timeout=${1:-30} deadline
+  if ot_is_dry_run; then
+    printf '+ wait for %s (up to %ss)\n' "$url" "$timeout"
+    return 0
+  fi
+  deadline=$(($(ot_now) + timeout))
+  while (($(ot_now) < deadline)); do
+    if curl -fsS -o /dev/null --max-time 3 "$url" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+ot_cmd_desktop() {
+  if [[ "$(id -u)" == 0 && "${OT_ALLOW_ROOT_DESKTOP:-0}" != 1 ]] && ! ot_is_dry_run; then
+    ot_die "run './install.sh desktop' as your regular user (not root). For the full system appliance install, run './install.sh appliance'."
+  fi
+  ot_parse_os_release || true
+  local mode_note=''
+  ot_is_dry_run && mode_note=' (dry-run: nothing is changed)'
+  ot_info "opentruffle desktop installer on ${OT_OS_PRETTY:-$(uname -s)}$mode_note"
+
+  ot_heading "checking Node.js and pnpm"
+  ot_local_ensure_node
+  ot_local_ensure_pnpm
+  ot_local_build
+
+  local use_mock=1 core_url embed_url gufo_url
+  if [[ -n "$OT_LOCAL_ENGINE_URL" ]]; then
+    use_mock=0
+    core_url=${OT_LOCAL_ENGINE_URL%/}
+    embed_url=${OT_LOCAL_EMBED_URL:-$core_url}
+    embed_url=${embed_url%/}
+    gufo_url=$core_url
+  else
+    core_url="http://127.0.0.1:$OT_LOCAL_MOCK_PORT"
+    embed_url=$core_url
+    gufo_url=$core_url
+  fi
+
+  local config_file="$OT_LOCAL_CONFIG_DIR/opentruffle.toml"
+  ot_heading "configuring directories, config and CLI"
+  ot_mkdir "$OT_LOCAL_DATA_DIR" 0700 "$(id -un)" "$(id -gn)"
+  ot_mkdir "$OT_LOCAL_CONFIG_DIR" 0700 "$(id -un)" "$(id -gn)"
+  ot_mkdir "$OT_LOCAL_BIN_DIR" 0755 "$(id -un)" "$(id -gn)"
+
+  if [[ -f "$config_file" && "$OT_LOCAL_RECONFIGURE" != 1 && -z "$OT_LOCAL_ENGINE_URL" ]]; then
+    ot_ok "keeping existing $config_file (pass --reconfigure to overwrite)"
+  else
+    ot_local_render_toml "$core_url" "$embed_url" "$gufo_url" |
+      ot_write_file "$config_file" 0600 "$(id -un)" "$(id -gn)"
+    ot_ok "wrote $config_file"
+  fi
+
+  ot_local_render_cli_wrapper "$config_file" |
+    ot_write_file "$OT_LOCAL_BIN_DIR/ot" 0755 "$(id -un)" "$(id -gn)"
+  ot_ok "installed CLI shim at $OT_LOCAL_BIN_DIR/ot"
+
+  if [[ "$OT_LOCAL_NO_SERVICE" != 1 ]] && ot_have systemctl; then
+    ot_heading "installing systemd user service"
+    ot_mkdir "$OT_LOCAL_UNIT_DIR" 0755 "$(id -un)" "$(id -gn)"
+    if [[ "$use_mock" == 1 ]]; then
+      ot_local_render_mock_unit |
+        ot_write_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-mock.service" 0644 "$(id -un)" "$(id -gn)"
+    else
+      ot_run systemctl --user stop opentruffle-local-mock.service 2>/dev/null || true
+      ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-mock.service"
+    fi
+    ot_local_render_core_unit "$config_file" "$use_mock" |
+      ot_write_file "$OT_LOCAL_UNIT_DIR/opentruffle-local.service" 0644 "$(id -un)" "$(id -gn)"
+    ot_run systemctl --user daemon-reload
+    ot_run systemctl --user enable opentruffle-local.service
+    ot_run systemctl --user restart opentruffle-local.service
+    if ot_local_wait_healthy 30; then
+      ot_ok "opentruffle-local.service is healthy at http://127.0.0.1:$OT_LOCAL_PORT"
+    else
+      ot_warn "opentruffle-local.service did not respond on http://127.0.0.1:$OT_LOCAL_PORT within 30s; check: journalctl --user -u opentruffle-local -n 50"
+    fi
+  elif [[ "$OT_LOCAL_NO_SERVICE" == 1 ]]; then
+    ot_info "skipping systemd user service (--no-service)"
+  else
+    ot_warn "systemctl not found; start manually with: OT_CONFIG=$config_file $OT_NODE_BIN $OT_REPO_ROOT/packages/server/dist/main.js"
+  fi
+
+  local url="http://127.0.0.1:$OT_LOCAL_PORT"
+  if [[ "$OT_LOCAL_NO_DESKTOP" != 1 ]]; then
+    ot_heading "installing desktop launcher"
+    ot_omarchy_desktop_install "$url" "$(id -un)"
+  fi
+
+  ot_heading "opentruffle is ready"
+  ot_info "  Web app:   $url"
+  if ot_have omarchy-webapp-install && [[ "$OT_LOCAL_NO_DESKTOP" != 1 ]]; then
+    ot_info "  Launcher:  press Super + Space and search for 'opentruffle'"
+  fi
+  ot_info "  CLI:       $OT_LOCAL_BIN_DIR/ot --help"
+  if [[ ":$PATH:" != *":$OT_LOCAL_BIN_DIR:"* ]]; then
+    ot_info "  Note:      add '$OT_LOCAL_BIN_DIR' to your PATH (in ~/.bashrc)"
+  fi
+  ot_info "  Config:    $config_file"
+  ot_info "  Data:      $OT_LOCAL_DATA_DIR"
+  if [[ "$use_mock" == 1 ]]; then
+    ot_info "  Backend:   mock-llm (scripted replies; connect a real local model with:"
+    ot_info "             ./install.sh --engine-url http://127.0.0.1:<port> --skip-build)"
+  else
+    ot_info "  Backend:   $core_url (embeddings: $embed_url)"
+  fi
+  if [[ "$OT_LOCAL_NO_SERVICE" != 1 ]] && ot_have systemctl; then
+    ot_info "  Logs:      journalctl --user -u opentruffle-local -f"
+  fi
+  ot_info "  Uninstall: ./install.sh uninstall"
+}
+
+ot_cmd_demo() {
+  ot_heading "starting the Maya Lindqvist sandbox demo"
+  ot_local_ensure_node
+  ot_local_ensure_pnpm
+  if ot_is_dry_run; then
+    printf '+ (cd %s && %s install --frozen-lockfile && %s demo)\n' \
+      "$OT_REPO_ROOT" "$(ot_quote "${OT_PNPM_CMD[@]}")" "$(ot_quote "${OT_PNPM_CMD[@]}")"
+    return 0
+  fi
+  ot_info "Sign in with passphrase: devworld e2e passphrase"
+  cd "$OT_REPO_ROOT"
+  "${OT_PNPM_CMD[@]}" install --frozen-lockfile
+  exec "${OT_PNPM_CMD[@]}" demo
+}
+
+ot_cmd_appliance() {
+  local args=("${OT_LOCAL_PASSTHROUGH[@]}")
+  local has_source=0 a
+  for a in "${args[@]}"; do
+    case "$a" in
+      --from-source | --no-from-source | --source-dir | --source-dir=* | --version | --version=* | --release-tarball | --release-tarball=* | --tarball | --tarball=*)
+        has_source=1
+        ;;
+    esac
+  done
+  if [[ $has_source == 0 && -z "${OT_GITHUB_REPO:-}" ]]; then
+    ot_info "no official GitHub release is published yet; defaulting to --from-source (pass --no-from-source or set OT_GITHUB_REPO to use a signed release)"
+    args=(--from-source "${args[@]}")
+  fi
+  if ot_is_dry_run; then
+    args=(--dry-run "${args[@]}")
+    exec bash "$OT_SRC_DEPLOY/install.sh" "${args[@]}"
+  fi
+  if [[ "$(id -u)" == 0 ]]; then
+    exec bash "$OT_SRC_DEPLOY/install.sh" "${args[@]}"
+  fi
+  exec sudo -E bash "$OT_SRC_DEPLOY/install.sh" "${args[@]}"
+}
+
+ot_cmd_status() {
+  ot_heading "local desktop install"
+  local config_file="$OT_LOCAL_CONFIG_DIR/opentruffle.toml"
+  ot_info "  config:   $([[ -f "$config_file" ]] && printf '%s' "$config_file" || printf 'not installed')"
+  ot_info "  data:     $([[ -d "$OT_LOCAL_DATA_DIR" ]] && printf '%s' "$OT_LOCAL_DATA_DIR" || printf 'not created')"
+  ot_info "  cli:      $([[ -x "$OT_LOCAL_BIN_DIR/ot" ]] && printf '%s' "$OT_LOCAL_BIN_DIR/ot" || printf 'not installed')"
+  local desktop_file="$HOME/.local/share/applications/$OT_DESKTOP_APP_NAME.desktop"
+  ot_info "  launcher: $([[ -f "$desktop_file" ]] && printf '%s' "$desktop_file" || printf 'not installed')"
+  if ot_have systemctl; then
+    local st
+    st=$(systemctl --user is-active opentruffle-local.service 2>/dev/null || true)
+    ot_info "  service:  ${st:-inactive}"
+  fi
+  if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$OT_LOCAL_PORT/api/auth/status" 2>/dev/null; then
+    ot_ok "  health:   responding on http://127.0.0.1:$OT_LOCAL_PORT"
+  else
+    ot_info "  health:   not listening on http://127.0.0.1:$OT_LOCAL_PORT"
+  fi
+  if [[ -e "$OT_OPT/current/VERSION" || -e "$OT_CONFIG_FILE" ]]; then
+    ot_heading "system appliance install"
+    bash "$OT_SRC_DEPLOY/install.sh" status || true
+  fi
+}
+
+ot_cmd_uninstall() {
+  ot_heading "removing local opentruffle desktop install"
+  if ot_have systemctl; then
+    ot_run systemctl --user disable --now opentruffle-local.service 2>/dev/null || true
+    ot_run systemctl --user stop opentruffle-local-mock.service 2>/dev/null || true
+  fi
+  ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local.service"
+  ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-mock.service"
+  if ot_have systemctl; then
+    ot_run systemctl --user daemon-reload 2>/dev/null || true
+  fi
+  ot_rm_file "$OT_LOCAL_BIN_DIR/ot"
+  ot_omarchy_desktop_remove "$(id -un)" || true
+
+  if [[ "$OT_LOCAL_PURGE" == 1 ]]; then
+    if ot_confirm "Delete all local opentruffle data ($OT_LOCAL_DATA_DIR) and config ($OT_LOCAL_CONFIG_DIR)?" n; then
+      ot_run rm -rf -- "$OT_LOCAL_DATA_DIR" "$OT_LOCAL_CONFIG_DIR"
+      ot_ok "removed data and config"
+    else
+      ot_info "kept $OT_LOCAL_DATA_DIR and $OT_LOCAL_CONFIG_DIR"
+    fi
+  else
+    ot_info "kept data ($OT_LOCAL_DATA_DIR) and config ($OT_LOCAL_CONFIG_DIR); pass --purge to delete them"
+  fi
+  ot_ok "local opentruffle install removed"
+}
+
+ot_local_parse_args() {
+  local arg inline value
+  # Detect `appliance` first so every remaining flag passes straight through.
+  if (($# > 0)) && [[ "$1" == appliance ]]; then
+    OT_LOCAL_CMD=appliance
+    shift
+    OT_LOCAL_PASSTHROUGH=("$@")
+    return 0
+  fi
+
+  while (($#)); do
+    arg=$1
+    shift
+    inline=0
+    if [[ "$arg" == --*=* ]]; then
+      set -- "${arg#*=}" "$@"
+      arg=${arg%%=*}
+      inline=1
+    fi
+    case "$arg" in
+      --port | --mock-port | --engine-url | --embed-url | --data-dir | --config-dir | --bin-dir)
+        if (($# == 0)) || [[ $inline == 0 && ("$1" == -* || -z "$1") ]]; then
+          ot_local_usage_error "$arg needs a value"
+        fi
+        value=$1
+        shift
+        inline=0
+        ;;
+    esac
+    case "$arg" in
+      -n | --dry-run) OT_DRY_RUN=1 ;;
+      -y | --yes) OT_ASSUME_YES=1 ;;
+      -v | --verbose) OT_VERBOSE=1 ;;
+      -h | --help)
+        ot_local_usage
+        exit 0
+        ;;
+      --port)
+        ot_local_valid_port "$value" || ot_local_usage_error "invalid port '$value'"
+        OT_LOCAL_PORT=$value
+        ;;
+      --mock-port)
+        ot_local_valid_port "$value" || ot_local_usage_error "invalid mock port '$value'"
+        OT_LOCAL_MOCK_PORT=$value
+        ;;
+      --engine-url)
+        ot_local_valid_url "$value" || ot_local_usage_error "invalid engine URL '$value' (expected http:// or https://)"
+        OT_LOCAL_ENGINE_URL=$value
+        ;;
+      --embed-url)
+        ot_local_valid_url "$value" || ot_local_usage_error "invalid embed URL '$value' (expected http:// or https://)"
+        OT_LOCAL_EMBED_URL=$value
+        ;;
+      --data-dir) OT_LOCAL_DATA_DIR=$value ;;
+      --config-dir) OT_LOCAL_CONFIG_DIR=$value ;;
+      --bin-dir) OT_LOCAL_BIN_DIR=$value ;;
+      --skip-build) OT_LOCAL_SKIP_BUILD=1 ;;
+      --no-service) OT_LOCAL_NO_SERVICE=1 ;;
+      --no-desktop) OT_LOCAL_NO_DESKTOP=1 ;;
+      --reconfigure) OT_LOCAL_RECONFIGURE=1 ;;
+      --purge) OT_LOCAL_PURGE=1 ;;
+      -*) ot_local_usage_error "unknown option '$arg'" ;;
+      *)
+        if [[ -z "$OT_LOCAL_CMD" ]]; then
+          OT_LOCAL_CMD=$arg
+          if [[ "$OT_LOCAL_CMD" == appliance ]]; then
+            OT_LOCAL_PASSTHROUGH=("$@")
+            break
+          fi
+        else
+          ot_local_usage_error "unexpected argument '$arg'"
+        fi
+        ;;
+    esac
+    [[ $inline == 0 ]] || ot_local_usage_error "$arg does not take a value"
+  done
+  OT_LOCAL_CMD=${OT_LOCAL_CMD:-desktop}
+  export OT_DRY_RUN OT_ASSUME_YES OT_VERBOSE
+}
+
+ot_local_main() {
+  ot_local_parse_args "$@"
+  case "$OT_LOCAL_CMD" in
+    desktop) ot_cmd_desktop ;;
+    demo) ot_cmd_demo ;;
+    appliance) ot_cmd_appliance ;;
+    preflight) exec bash "$OT_SRC_DEPLOY/install.sh" preflight ;;
+    status) ot_cmd_status ;;
+    uninstall) ot_cmd_uninstall ;;
+    help) ot_local_usage ;;
+    *) ot_local_usage_error "unknown command '$OT_LOCAL_CMD'" ;;
+  esac
+}
+
+ot_local_main "$@"

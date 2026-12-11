@@ -16,7 +16,7 @@ Everything below runs on macOS or Linux.
 | Tool | Version | Needed for |
 | --- | --- | --- |
 | Node.js | 22.18 or newer. `.nvmrc` pins 26.14.0, the version a box runs. | Everything. `pnpm dev` itself starts on 22.12, but the devworld stack and the PWA's fake backends are TypeScript files that Node runs directly, which needs 22.18. |
-| pnpm | 10 (`corepack enable` picks the pinned version) | Everything |
+| pnpm | 10 (`mise x pnpm@10.34.9 -- pnpm` on Omarchy, `npx pnpm@10.34.9`, or `corepack enable` on Node 22–24; Node 25+ no longer bundles `corepack`) | Everything |
 | Python with [uv](https://docs.astral.sh/uv/) | 3.14 (`python/dream-trainer/.python-version`) | The Dream trainer tests only |
 | Docker, and rootless Podman on Linux | Current | The container tier and the deploy checks only |
 | Playwright browsers | `pnpm exec playwright install chromium webkit` | The end-to-end suites only |
@@ -347,10 +347,10 @@ The tests run on CPU with a tiny random model. They check the loss against golde
 
 ### Deploy checks
 
-`deploy/test/run.sh` runs shellcheck, the bats suite and `install.sh --dry-run` in Ubuntu 26.04
-and Fedora 44 containers, and the engine-flag comparison between the installer and
-`packages/inference`. It needs Docker. The parts are listed in
-[install.md](install.md#for-developers).
+`deploy/test/run.sh` runs shellcheck, the bats suite and `install.sh --dry-run` in Ubuntu 26.04,
+Fedora 44 and Arch Linux containers, and the engine-flag comparison between the installer and
+`packages/inference`. It auto-detects Docker or rootless Podman (override with `CONTAINER_ENGINE`).
+The parts are listed in [install.md](install.md#for-developers).
 
 ### Running an app by hand
 

@@ -42,6 +42,24 @@ setup() {
   [[ "$OT_CHECK_MSG" == *"Ubuntu 26.04"* ]]
 }
 
+@test "os-release: Omarchy and Arch Linux are parsed and supported" {
+  ot_parse_os_release "$FIXTURES/os-release/omarchy-4.6.1"
+  [ "$OT_OS_ID" = omarchy ]
+  [ "$OT_OS_ID_LIKE" = arch ]
+  [ "$OT_OS_VERSION_ID" = 4.6.1 ]
+  [ "$OT_PKG" = pacman ]
+  ot_is_omarchy
+  ot_check_distro "$OT_OS_ID" "$OT_OS_VERSION_ID"
+  [[ "$OT_CHECK_MSG" == *"Omarchy 4.6.1"* ]]
+
+  ot_parse_os_release "$FIXTURES/os-release/arch"
+  [ "$OT_OS_ID" = arch ]
+  [ "$OT_PKG" = pacman ]
+  run ! ot_is_omarchy
+  ot_check_distro "$OT_OS_ID" "$OT_OS_VERSION_ID"
+  [[ "$OT_CHECK_MSG" == *"Arch Linux"* ]]
+}
+
 @test "os-release: single-quoted values parse and Debian is rejected" {
   ot_parse_os_release "$FIXTURES/os-release/debian-13"
   [ "$OT_OS_ID" = debian ]
@@ -125,9 +143,15 @@ setup() {
   [ "$status" -eq 1 ]
 }
 
-@test "kernel config: gzip-compressed /proc/config.gz is read" {
-  gzip -c "$FIXTURES/kernel-config-svm" >"$BATS_TEST_TMPDIR/config.gz"
-  ot_check_kernel_config "$BATS_TEST_TMPDIR/config.gz"
+@test "kernel config: gzip-compressed /proc/config.gz is read even when large under pipefail" {
+  {
+    echo "CONFIG_HSA_AMD_SVM=y"
+    # Pad well past pipe buffer (64 KiB) so grep -q would SIGPIPE gzip -dc under pipefail.
+    awk 'BEGIN { for (i = 0; i < 6000; i++) printf "CONFIG_DUMMY_OPTION_%05d=y\n", i }'
+  } | gzip -c >"$BATS_TEST_TMPDIR/config.gz"
+  run bash -c 'set -euo pipefail; source "$1/lib/common.sh"; source "$1/lib/preflight.sh"; ot_check_kernel_config "$2"' \
+    _ "$DEPLOY_DIR" "$BATS_TEST_TMPDIR/config.gz"
+  [ "$status" -eq 0 ]
 }
 
 @test "kernel config: missing file is a warning, not a failure" {
@@ -182,7 +206,16 @@ setup() {
   [ "$status" -eq 1 ]
 }
 
-@test "firmware: queried from the package manager, unknown is a warning" {
+@test "firmware: queried from the package manager (including Arch linux-firmware-amdgpu), unknown is a warning" {
+  ot_pkg_version() {
+    case "$1" in
+      linux-firmware) echo 20261124-1 ;;
+      linux-firmware-amdgpu) echo 20261124-1 ;;
+    esac
+  }
+  ot_check_firmware
+  [ "$OT_CHECK_MSG" = "linux-firmware 20261124" ]
+
   ot_pkg_version() {
     case "$1" in
       linux-firmware) echo 20260108.git9-0ubuntu1 ;;
@@ -273,7 +306,7 @@ strix_sysroot() {
   export OT_TEST_UNAME_R=7.0.0-15-generic OT_TEST_UNAME_M=x86_64
   ot_pkg_version() { [ "$1" = linux-firmware ] && echo 20260108.git1-0ubuntu1; return 0; }
   ot_avail_bytes() { echo 1000000000000; }
-  ot_systemd_version() { echo 259; }
+  ot_systemd_version() { echo "${OT_TEST_SYSTEMD:-259}"; }
 }
 
 @test "preflight passes on a Strix Halo box" {
@@ -312,6 +345,21 @@ strix_sysroot() {
   run ot_preflight
   [ "$status" -eq 1 ]
   [[ "$output" == *"firmware: linux-firmware 20251125"* ]]
+}
+
+@test "preflight passes on an Omarchy Strix Halo box with /proc/config.gz" {
+  strix_sysroot
+  cp "$FIXTURES/os-release/omarchy-4.6.1" "$OT_SYSROOT/etc/os-release"
+  rm -f "$OT_SYSROOT/boot/config-7.0.0-15-generic"
+  gzip -c "$FIXTURES/kernel-config-svm" >"$OT_SYSROOT/proc/config.gz"
+  export OT_TEST_UNAME_R=7.3.6-17-omarchy OT_TEST_SYSTEMD=262
+  ot_pkg_version() { [ "$1" = linux-firmware-amdgpu ] && echo 20261124-1; return 0; }
+  run ot_preflight
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Omarchy 4.6.1"* ]]
+  [[ "$output" == *"CONFIG_HSA_AMD_SVM=y"* ]]
+  [[ "$output" == *"linux-firmware 20261124"* ]]
+  [[ "$output" == *"preflight passed (0 warning(s))"* ]]
 }
 
 @test "preflight uses /proc/version_signature for Ubuntu HWE kernels" {

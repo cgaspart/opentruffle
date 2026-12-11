@@ -1,5 +1,5 @@
-# Test image for the deploy bats suite: a stock Ubuntu 26.04 or Fedora 44 plus
-# the tools the installer itself installs (jq, openssl, minisign, zstd, ...) and
+# Test image for the deploy bats suite: a stock Ubuntu 26.04, Fedora 44 or Arch Linux
+# plus the tools the installer itself installs (jq, openssl, minisign, zstd, ...) and
 # bats/shellcheck. Built and used by deploy/test/run.sh.
 ARG BASE=docker.io/library/ubuntu:26.04
 FROM ${BASE}
@@ -9,9 +9,16 @@ RUN if command -v apt-get >/dev/null; then \
          bats shellcheck jq openssl minisign zstd xz-utils sqlite3 nftables curl ca-certificates \
          iproute2 gzip passwd procps tar findutils diffutils \
       && rm -rf /var/lib/apt/lists/*; \
-    else \
+    elif command -v dnf >/dev/null; then \
       dnf install -y -q bats ShellCheck jq openssl minisign zstd xz sqlite nftables curl ca-certificates \
          iproute gzip shadow-utils procps-ng tar findutils util-linux diffutils \
       && dnf clean all; \
+    elif command -v pacman >/dev/null; then \
+      pacman -Sy --noconfirm --needed \
+         bats jq openssl minisign zstd xz sqlite nftables curl ca-certificates \
+         iproute2 gzip shadow procps-ng tar findutils util-linux diffutils \
+      && pacman -Scc --noconfirm; \
+    else \
+      echo "unsupported base image" >&2; exit 1; \
     fi
 WORKDIR /src
