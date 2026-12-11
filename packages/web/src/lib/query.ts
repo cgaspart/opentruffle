@@ -1,5 +1,6 @@
 import { QueryClient } from '@tanstack/react-query';
 import { isApiError } from './api';
+import { protectLiveNodes } from './live-nodes';
 
 /** Query keys shared by every view (they patch the same caches). */
 export const qk = {
@@ -36,6 +37,7 @@ export function createQueryClient(): QueryClient {
   });
   // Approvals arrive over SSE without a dedicated GET route; keep them cached until logout.
   qc.setQueryDefaults(['approval'], { gcTime: Number.POSITIVE_INFINITY });
+  protectLiveNodes(qc);
   return qc;
 }
 
