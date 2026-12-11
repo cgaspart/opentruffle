@@ -98,9 +98,15 @@ describe.skipIf(!enabled)('browser image (container tier)', () => {
   afterAll(() => {
     if (!engine) return;
     spawnSync(engine, ['rm', '-f', name]);
+    if (dir) {
+      // Under rootless podman the profiles belong to a subordinate uid: only the container's root,
+      // not this process, may delete them.
+      const empty = ['--entrypoint', 'find', image, '/profiles', '-mindepth', '1', '-delete'];
+      spawnSync(engine, ['run', '--rm', '--user', '0', '--volume', `${dir}:/profiles`, ...empty]);
+      rmSync(dir, { recursive: true, force: true });
+    }
     spawnSync(engine, ['rmi', '-f', image]);
-    if (dir) rmSync(dir, { recursive: true, force: true });
-  });
+  }, 60_000);
 
   it('drives Chromium through the control server with a persistent profile', async () => {
     expect(await driver.open('ct', pageUrl)).toMatchObject({ title: 'Container page' });

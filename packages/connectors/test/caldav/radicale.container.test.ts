@@ -61,7 +61,7 @@ describe.skipIf(!containerTests)('CalDAV against Radicale', () => {
     await provision('sam');
   }, 120_000);
 
-  afterAll(() => c?.stop());
+  afterAll(() => c?.stop(), 60_000);
 
   const setup = (user: string, now: () => number) => {
     const app = createCaldavApp({ now, timeZone: () => TZ });

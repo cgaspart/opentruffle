@@ -48,7 +48,8 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
     await admin.logout();
   }, 120_000);
 
-  afterAll(() => c?.stop());
+  // Removing the container can take longer than the default 10 s on a busy CI runner.
+  afterAll(() => c?.stop(), 60_000);
 
   it('sends, searches, reads, flags and moves mail', async () => {
     const app = createImapApp({ idle: false });
