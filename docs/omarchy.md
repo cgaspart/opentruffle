@@ -19,7 +19,9 @@ What `./install.sh` does:
 3. Writes `~/.config/opentruffle/opentruffle.toml` (data in `~/.local/share/opentruffle`, loopback-only `http://127.0.0.1:7300`).
 4. Installs the `ot` CLI shim at `~/.local/bin/ot`.
 5. Installs and starts `opentruffle-local.service` under your systemd user manager.
-6. Installs the opentruffle icon and registers an **Omarchy Web App** (`omarchy-webapp-install`) so you can launch it from `Super + Space` → **opentruffle**.
+6. Downloads the voice models (about 1 GB, for dictation, meeting transcription and speech) with `ot models pull --only stt,vad,tts`. Skip with `--no-voice`.
+7. Sets up web search and the browser as rootless Podman containers (`ot-searxng`, `ot-browser`), loopback-only. The first run builds the browser image, which takes a few minutes. Skip with `--no-web`.
+8. Installs the opentruffle icon and registers an **Omarchy Web App** (`omarchy-webapp-install`) so you can launch it from `Super + Space` → **opentruffle**.
 
 ### Connect a real local model
 
@@ -28,6 +30,16 @@ By default, `./install.sh` bundles `mock-llm` so you can test the full server, m
 ```sh
 ./install.sh --engine-url http://127.0.0.1:8080 --embed-url http://127.0.0.1:8081 --skip-build
 ```
+
+### Use it from your phone
+
+Serve it on your tailnet over HTTPS (phones only allow the microphone on HTTPS pages):
+
+```sh
+tailscale serve --bg --https=443 http://127.0.0.1:7300
+```
+
+Then open `https://<machine>.<tailnet>.ts.net` on the phone.
 
 ### Try the seeded sandbox demo
 
