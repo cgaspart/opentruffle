@@ -20,6 +20,7 @@ export const gufoFlavor: EngineFlavor = {
     const body = baseRequestBody(req, o);
     if (o.slot !== undefined) body.id_slot = o.slot;
     if (req.cache_prompt !== undefined) body.cache_prompt = req.cache_prompt;
+    if (req.cache_persist !== undefined) body.cache_persist = req.cache_persist;
     if (req.reasoning) {
       // OpenAI-style reasoning control plus the template kwargs llama-server-compatible routes read.
       body.reasoning_effort = req.reasoning.effort === 'off' ? 'none' : req.reasoning.effort;

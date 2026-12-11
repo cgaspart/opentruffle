@@ -91,9 +91,11 @@ export function upsertThread(list: Thread[] | undefined, thread: Thread): Thread
 
 /**
  * Bulletin and System threads hold proactive and maintenance output (C3). They are not `hidden`
- * in the database, but the person never opens them, so they never count as conversations.
+ * in the database, but the person never opens them, so they never count as conversations. Nor
+ * does the private chat, which is reached from the message box only.
  */
-export const isPersonThread = (t: Pick<Thread, 'kind'>): boolean => t.kind !== 'bulletin' && t.kind !== 'system';
+export const isPersonThread = (t: Pick<Thread, 'kind'>): boolean =>
+  t.kind !== 'bulletin' && t.kind !== 'system' && t.kind !== 'private';
 
 /** Sidebar order: Main first, then by most recent activity. System threads are excluded. */
 export function sortThreads(list: readonly Thread[]): Thread[] {

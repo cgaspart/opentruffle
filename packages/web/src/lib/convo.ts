@@ -1,4 +1,11 @@
-import type { Approval, ApprovalDecision, Node, SendMode, Thread } from '@opentruffle/shared';
+import {
+  type Approval,
+  type ApprovalDecision,
+  type Node,
+  type SendMode,
+  THREAD_IDS,
+  type Thread,
+} from '@opentruffle/shared';
 import { type QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useMemo } from 'react';
 import { api } from './api';
@@ -206,6 +213,13 @@ export function useCreateSideThread() {
 export function useRenameThread() {
   return useThreadMutation((v: { id: number; title: string }) =>
     api.call('PATCH /threads/:id', { params: { id: v.id }, body: { title: v.title } }),
+  );
+}
+
+/** Delete everything said in the private chat. */
+export function useEndPrivateChat() {
+  return useThreadMutation(() =>
+    api.call('POST /threads/:id/reset', { params: { id: THREAD_IDS.private }, body: { hard: true } }),
   );
 }
 

@@ -9,6 +9,7 @@ import {
   type ToolRegistry,
   type ToolSpec,
 } from '@opentruffle/shared';
+import { leavesNoTrace } from './gate.js';
 
 const BULLETIN_KINDS: readonly ThreadKind[] = ['bulletin', 'system'];
 
@@ -63,6 +64,7 @@ export class Registry implements ToolRegistry {
         if (o.bulletinFilter && !BULLETIN_KINDS.includes(kind) && (BULLETIN_ONLY_TOOLS as string[]).includes(t.name)) {
           continue;
         }
+        if (kind === 'private' && !leavesNoTrace({ name: t.name, args: {}, annotations: t.annotations })) continue;
         if (airgap && (AIRGAP_DISABLED_TOOLS as string[]).includes(t.name)) continue;
         if (!TOOL_NAME_RE.test(t.name)) {
           this.log.warn('tool name not accepted by the engine; skipped', { provider: p.id, tool: t.name });

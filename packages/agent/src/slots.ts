@@ -4,6 +4,7 @@ import {
   type RunTrigger,
   SLOTS,
   type SlotId,
+  THREAD_IDS,
   type Thread,
   type ThreadKind,
 } from '@opentruffle/shared';
@@ -16,6 +17,7 @@ const KIND_SLOT: Record<ThreadKind, SlotId> = {
   side: SLOTS.side,
   card: SLOTS.side,
   meeting: SLOTS.side,
+  private: SLOTS.side,
   automation: SLOTS.worker,
   system: SLOTS.worker,
 };
@@ -171,7 +173,8 @@ export class SlotManager {
   async prepareShared(slot: SlotId, threadId: number): Promise<void> {
     if (slot !== SLOTS.side || this.resident === threadId) return;
     const prev = this.resident;
-    if (prev !== null) {
+    // A slot save is a file: the private chat's cache is dropped instead.
+    if (prev !== null && prev !== THREAD_IDS.private) {
       const name = this.nameFor(prev);
       try {
         await this.chat.saveSlot(slot, name);

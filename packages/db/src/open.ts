@@ -35,6 +35,8 @@ export function openDb(path: string = MEMORY_DB, o: OpenDbOptions = {}): Db {
     db.pragma('foreign_keys = ON');
     db.pragma(`busy_timeout = ${Math.max(0, Math.floor(o.busyTimeoutMs ?? 5000))}`);
     if (!o.readonly) db.pragma('synchronous = NORMAL');
+    // Deleted rows are overwritten with zeros (an ended private chat must not stay in free pages).
+    if (!o.readonly) db.pragma('secure_delete = ON');
   } catch (err) {
     db.close();
     throw err;

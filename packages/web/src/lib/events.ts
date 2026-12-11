@@ -1,4 +1,4 @@
-import type { Approval, BusEvent, EventType, Node, Thread } from '@opentruffle/shared';
+import { type Approval, type BusEvent, type EventType, type Node, THREAD_IDS, type Thread } from '@opentruffle/shared';
 import type { QueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { api, notifyUnauthorized } from './api';
@@ -59,11 +59,24 @@ const RUN_FAILURE: Partial<Record<string, string>> = {
   fence_lost: 'A reply was cut off',
 };
 
+/** Forget the private chat's last run: its status is never replayed, so it can be out of date. */
+function forgetPrivateRun(): void {
+  useRunStore.setState((s) => {
+    const { [THREAD_IDS.private]: _, ...byThread } = s.byThread;
+    return { byThread };
+  });
+}
+
 /** Apply one event to the caches and stores. Exported for tests. */
 export function applyEvent(qc: QueryClient, e: BusEvent): void {
   switch (e.type) {
     case 'thread.updated': {
       const t: Thread = e.payload.thread;
+      // The private chat was wiped (here, on another device, or after an idle hour).
+      if (t.id === THREAD_IDS.private && t.latest_node_id === null) {
+        forgetPrivateRun();
+        void qc.resetQueries({ queryKey: qk.nodes(t.id) });
+      }
       qc.setQueryData<Thread[]>(qk.threads, (list) => (list ? upsertThread(list, t) : list));
       if (t.running === false) {
         const cur = useRunStore.getState().byThread[t.id];
@@ -175,6 +188,9 @@ async function resyncNode(qc: QueryClient, id: number): Promise<void> {
 export async function resyncAfterReconnect(qc: QueryClient): Promise<void> {
   const ids = streamingNodeIds(qc);
   await Promise.all(ids.map((id) => resyncNode(qc, id)));
+  // The private chat's events are never stored, so the stream cannot replay the ones missed.
+  forgetPrivateRun();
+  void qc.invalidateQueries({ queryKey: qk.nodes(THREAD_IDS.private) });
   await qc.invalidateQueries({ queryKey: qk.threads });
 }
 

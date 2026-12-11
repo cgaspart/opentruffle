@@ -8,6 +8,7 @@ import {
   type Memory,
   RETRIEVAL,
   ScheduleCreate,
+  THREAD_IDS,
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { audit, type MemoryContext, stateGet, stateSet } from './context.js';
@@ -583,7 +584,8 @@ export function createWeeklyReview(d: {
       rows = db
         .prepare<{ run_id: string; thread_id: number; data: string | null; created_at: number }>(
           `SELECT n.run_id, n.thread_id, n.data, n.created_at FROM nodes n JOIN runs r ON r.id = n.run_id
-           WHERE n.kind = 'tool_call' AND n.created_at >= ? AND r.trigger = 'user' ORDER BY n.run_id, n.id`,
+           WHERE n.kind = 'tool_call' AND n.created_at >= ? AND r.trigger = 'user'
+             AND n.thread_id <> ${THREAD_IDS.private} ORDER BY n.run_id, n.id`,
         )
         .all(since);
     } catch {

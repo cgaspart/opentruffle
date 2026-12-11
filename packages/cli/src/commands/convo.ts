@@ -451,7 +451,8 @@ async function repl(ctx: Ctx, a: Args, initialThread: number): Promise<number> {
   return EXIT.ok;
 }
 
-const threadLabel = (id: number) => (id === 0 ? 'main' : id === -1 ? 'bulletin' : id === -2 ? 'system' : `#${id}`);
+const threadLabel = (id: number) =>
+  id === 0 ? 'main' : id === -1 ? 'bulletin' : id === -2 ? 'system' : id === -3 ? 'private' : `#${id}`;
 
 /** `PATCH /threads/:id` with a new title (1–200 characters, like the PWA). */
 export async function renameThread(client: ApiClient, threadId: number, title: string): Promise<Thread> {

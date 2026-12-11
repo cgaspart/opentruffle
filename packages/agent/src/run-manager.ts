@@ -97,6 +97,8 @@ export type RunLimits = Pick<
 export const ANSWER_RESERVE_TOKENS = 8192;
 /** Default request limit: one core slot's context (§2.4) minus the answer reserve. */
 export const DEFAULT_CONTEXT_LIMIT_TOKENS = CORE_ENGINE_DEFAULTS.ctxPerSlot - ANSWER_RESERVE_TOKENS;
+/** How long a private chat stays after its last message. */
+export const PRIVATE_IDLE_MS = 60 * 60_000;
 /** Job priority of `agent.compact`. */
 export const COMPACTION_JOB_PRIORITY = 40;
 /** `runs.error` of a run cut off by a clean shutdown (it is fence-lost and retried at the next start). */
@@ -320,6 +322,7 @@ export class RunManager {
   private readonly dreamTimers = new Map<number, () => void>();
   private readonly idle = new Set<() => void>();
   private readonly limits: RunLimits;
+  private privateWipe?: () => void;
   private stopped = false;
 
   constructor(private readonly d: RunManagerDeps) {
@@ -426,6 +429,10 @@ export class RunManager {
     this.d.threads.require(threadId);
     if (this.resetting.has(threadId)) throw new AgentError('conflict', `thread ${threadId} is being reset`);
     this.checkAttachments(msg.attachment_ids);
+    if (threadId === THREAD_IDS.private) {
+      if (msg.attachment_ids.length) throw new AgentError('invalid', 'a private chat takes no attachments');
+      this.armPrivateWipe();
+    }
     this.checkReplyTo(threadId, msg.reply_to);
     this.noteUserActivity();
     const exec = this.executing.get(threadId);
@@ -456,6 +463,16 @@ export class RunManager {
     this.d.threads.emitUpdated(threadId);
     this.kick(threadId);
     return { nodeId: node.id, runId: run.id };
+  }
+
+  /** A private chat left open is wiped an hour after its last message. */
+  private armPrivateWipe(): void {
+    this.privateWipe?.();
+    this.privateWipe = this.d.clock.setTimeout(() => {
+      this.reset(THREAD_IDS.private, true).catch((err: unknown) =>
+        this.d.log.error('wiping the private chat failed', { err: errorMessage(err) }),
+      );
+    }, PRIVATE_IDLE_MS);
   }
 
   private toInsert(draft: NodeDraft): NodeInsert {
@@ -693,6 +710,7 @@ export class RunManager {
   /** Boot: runs that were executing when the process died are fence-lost (and retried once). */
   recover(): void {
     const now = this.d.clock.now();
+    this.d.threads.purge(THREAD_IDS.private);
     this.d.db.prepare("UPDATE nodes SET status = 'fence_lost' WHERE status = 'streaming'").run();
     for (const run of this.d.runs.byStatus(['running'])) {
       this.closeOpenCalls(run.id, 'the assistant restarted');
@@ -728,6 +746,8 @@ export class RunManager {
       await Promise.allSettled([...this.approvedCalls.values()]);
     }
     this.pendingCalls.clear();
+    this.privateWipe?.();
+    this.d.threads.purge(THREAD_IDS.private);
   }
 
   // =====================================================================================
@@ -1907,6 +1927,7 @@ export class RunManager {
   private index(n: Node): void {
     if (
       !this.d.retriever ||
+      n.thread_id === THREAD_IDS.private ||
       (n.kind !== 'message' && n.kind !== 'tool_result') ||
       n.content.length < RETRIEVAL.minNodeChars
     ) {
@@ -1920,7 +1941,7 @@ export class RunManager {
   }
 
   private enqueueReflect(threadId: number, sinceNode: number): void {
-    if (!this.d.memory) return;
+    if (!this.d.memory || threadId === THREAD_IDS.private) return;
     this.d.jobs.enqueue(
       JOB_TYPES.memoryReflect,
       { thread: threadId, since_node: sinceNode },

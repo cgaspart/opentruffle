@@ -10,7 +10,7 @@ import type {
   SqlDb,
   ToolSpec,
 } from '@opentruffle/shared';
-import { canonicalJson, parseJson, parseJsonObject, sha256 } from './util.js';
+import { canonicalJson, keep, parseJson, parseJsonObject, sha256 } from './util.js';
 
 interface RunRow {
   id: string;
@@ -117,14 +117,18 @@ export class RunStore {
   }
 
   emitStatus(run: Run): void {
-    this.bus.emit('run.status', {
-      run_id: run.id,
-      thread_id: run.thread_id,
-      trigger: run.trigger,
-      status: run.status,
-      error: run.error,
-      slot: run.slot,
-    });
+    this.bus.emit(
+      'run.status',
+      {
+        run_id: run.id,
+        thread_id: run.thread_id,
+        trigger: run.trigger,
+        status: run.status,
+        error: run.error,
+        slot: run.slot,
+      },
+      keep(run.thread_id),
+    );
   }
 
   // --- steps ----------------------------------------------------------------------------

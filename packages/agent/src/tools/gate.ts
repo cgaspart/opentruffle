@@ -11,6 +11,7 @@ import {
   type ReviewerVerdict,
   type SettingsRepo,
   type SqlDb,
+  THREAD_IDS,
   type Tool,
   type ToolAnnotations,
   type ToolCtx,
@@ -179,6 +180,15 @@ function classified(call: ResolvedToolCall): ResolvedToolCall {
   return call.tool?.classify ? { ...call, annotations: callAnnotations(call.tool, call.args) } : call;
 }
 
+/** Read-only by their hints, yet they leave something behind. */
+const LEAVES_TRACE = /^(context_message|notify_user|ambient_set|download_attachment|browser_.*)$/;
+
+/** Whether a call may run in the private chat: it only reads, and nothing of it is kept. */
+export function leavesNoTrace(resolved: Pick<ResolvedToolCall, 'name' | 'args' | 'annotations' | 'appId' | 'tool'>) {
+  const call = classified(resolved as ResolvedToolCall);
+  return call.annotations?.readOnlyHint === true && !isWriteCall(call) && !LEAVES_TRACE.test(bareToolName(call.name));
+}
+
 /** Whether a call writes (§4.3 `isWrite`). Built-ins without a connection are gated only when destructive. */
 export function isWriteCall(call: ResolvedToolCall): boolean {
   const a = call.annotations ?? {};
@@ -316,7 +326,10 @@ export function createPermissionGate(deps: GateDeps): AgentGate {
   });
 
   const explain = async (call: ResolvedToolCall, ctx: ToolCtx): Promise<GateResult> => {
-    const rule = evaluateGate(call, ctx.trigger, inputs());
+    const rule: GateRule =
+      ctx.threadId === THREAD_IDS.private && !leavesNoTrace(call)
+        ? { kind: 'deny', reason: 'not available in a private chat, which can only read' }
+        : evaluateGate(call, ctx.trigger, inputs());
     let result: GateResult;
     const approve = (reason: string, verdict?: ReviewerVerdict): PermissionDecision => ({
       approve: {

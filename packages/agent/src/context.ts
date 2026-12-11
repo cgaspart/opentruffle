@@ -12,6 +12,7 @@ import {
   type ReasoningEffort,
   type SettingsRepo,
   type SlotId,
+  THREAD_IDS,
   type Thread,
   type ThreadKind,
   type ToolCall,
@@ -99,6 +100,8 @@ const THREAD_RULES: Record<ThreadKind, string> = {
     "\n# This conversation\nYou are running a scheduled automation on the user's behalf. Do the task described, then report the outcome in one or two sentences.",
   meeting:
     '\n# This conversation\nThis thread holds a meeting. The transcript arrives as <context> blocks; answer questions about it, keep notes accurate, and summarise decisions and action items when asked.',
+  private:
+    '\n# This conversation\nThis is a private chat. You can read memory, past conversations and connected apps, but nothing said here is kept and you cannot save, send or change anything. When the user asks for that, tell them to ask in the Main conversation.',
 };
 
 const CONTEXT_TAGS: Record<string, string> = {
@@ -603,6 +606,7 @@ export class ContextAssembler {
       ...(o.reasoning ? { reasoning: o.reasoning } : {}),
     };
     const request: ChatRequest = { messages, tools, ...(o.reasoning ? { reasoning: { effort: o.reasoning } } : {}) };
+    if (o.thread.id === THREAD_IDS.private) request.cache_persist = false;
     return { request, manifest, tokens: estimateRequestTokens(request) };
   }
 

@@ -8,6 +8,7 @@ import { MAIN_THREAD_ID, useSendMessage } from '../lib/convo';
 import { useKeyboardInset } from '../lib/keyboard';
 import { useUiStore } from '../lib/stores';
 import { errorMessage, toast } from '../lib/toast';
+import { PrivateChatButton } from '../views/convo/PrivateChat';
 import { VoiceInput } from '../views/convo/VoiceInput';
 import { QuickMenu } from './QuickMenu';
 import { ConnectionPill, InstallHint } from './StatusLayer';
@@ -168,6 +169,7 @@ export function AskBar() {
         <IconButton label="Quick actions" onClick={() => setQuick(!quickOpen)} pressed={quickOpen}>
           <Plus size={20} weight="bold" className={cx('transition-transform', quickOpen && 'rotate-45')} />
         </IconButton>
+        <PrivateChatButton />
         <form
           className="flex min-w-0 flex-1"
           onSubmit={(e) => {

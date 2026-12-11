@@ -93,6 +93,8 @@ export const ChatRequest = z.object({
   response_format: ResponseFormat.optional(),
   /** llama-server: reuse the prompt cache (default true). */
   cache_prompt: z.boolean().optional(),
+  /** Gufo: false keeps this request out of the disk cache (default true). */
+  cache_persist: z.boolean().optional(),
   /** llama-server per-request LoRA scales (overrides the global scales). */
   lora: z.array(z.object({ id: z.number().int(), scale: z.number() })).optional(),
   /** Request top-k logprobs (Dream eval/generation helpers). */

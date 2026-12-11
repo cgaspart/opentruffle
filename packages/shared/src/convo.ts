@@ -6,7 +6,7 @@ import { SlotId } from './inference.js';
 // Threads (§1.2, §3.3 threads)
 // ---------------------------------------------------------------------------
 
-export const ThreadKind = z.enum(['main', 'side', 'card', 'bulletin', 'system', 'automation', 'meeting']);
+export const ThreadKind = z.enum(['main', 'side', 'card', 'bulletin', 'system', 'automation', 'meeting', 'private']);
 export type ThreadKind = z.infer<typeof ThreadKind>;
 
 export const Thread = z.object({
@@ -45,7 +45,7 @@ export const THREAD_KIND_NODE = 'NODE' as const;
  * usually `hidden`), meeting threads and automation threads.
  */
 export const ThreadCreate = z.object({
-  kind: ThreadKind.exclude(['main', 'bulletin', 'system']),
+  kind: ThreadKind.exclude(['main', 'bulletin', 'system', 'private']),
   title: z.string().max(200).optional(),
   parent_thread_id: ThreadId.optional(),
   parent_node_id: NodeId.optional(),

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { AGENT_LIMITS } from '@opentruffle/shared';
+import { type AGENT_LIMITS, THREAD_IDS } from '@opentruffle/shared';
 
 /** AGENT_LIMITS with plain number values (the constant is `as const`), for overrides. */
 export type AgentLimitValues = { [K in keyof typeof AGENT_LIMITS]: number };
@@ -128,3 +128,6 @@ export function deferred<T>(): Deferred<T> {
   });
   return { promise, resolve, reject };
 }
+
+/** Emit options for an event about a thread: the private chat's events are never stored. */
+export const keep = (threadId: number): { persist: boolean } => ({ persist: threadId !== THREAD_IDS.private });

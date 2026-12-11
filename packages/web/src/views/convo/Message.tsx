@@ -1,4 +1,4 @@
-import { ContextItemNodeData, type MessageNodeData, type Node } from '@opentruffle/shared';
+import { ContextItemNodeData, type MessageNodeData, type Node, THREAD_IDS } from '@opentruffle/shared';
 import {
   ArrowBendUpLeft,
   ArrowClockwise,
@@ -58,24 +58,26 @@ function MessageActions({ node, align, tuck = false }: { node: Node; align: 'sta
       <button type="button" className={btn} onClick={() => setReplyTo(node.thread_id, node.id)} aria-label="Reply">
         <ArrowBendUpLeft size={13} /> <span className="max-sm:sr-only">Reply</span>
       </button>
-      <button
-        type="button"
-        className={btn}
-        aria-label="Branch into a side chat"
-        disabled={branch.isPending}
-        onClick={() =>
-          branch.mutate(
-            { parentNodeId: node.id },
-            {
-              onSuccess: ({ thread }) =>
-                void navigate({ to: '/convo/$threadId', params: { threadId: String(thread.id) } }),
-              onError: (e) => toast.error('Side chat not created', { body: errorMessage(e) }),
-            },
-          )
-        }
-      >
-        <GitBranch size={13} /> <span className="max-sm:sr-only">Branch</span>
-      </button>
+      {node.thread_id === THREAD_IDS.private ? null : (
+        <button
+          type="button"
+          className={btn}
+          aria-label="Branch into a side chat"
+          disabled={branch.isPending}
+          onClick={() =>
+            branch.mutate(
+              { parentNodeId: node.id },
+              {
+                onSuccess: ({ thread }) =>
+                  void navigate({ to: '/convo/$threadId', params: { threadId: String(thread.id) } }),
+                onError: (e) => toast.error('Side chat not created', { body: errorMessage(e) }),
+              },
+            )
+          }
+        >
+          <GitBranch size={13} /> <span className="max-sm:sr-only">Branch</span>
+        </button>
+      )}
       <button
         type="button"
         className={btn}
