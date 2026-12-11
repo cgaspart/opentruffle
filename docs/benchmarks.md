@@ -1,7 +1,7 @@
 # Benchmarks & 7-Night Dream Experiment
 
 > [!IMPORTANT]
-> **No figure on this page has been measured on real hardware running opentruffle yet.** Every
+> **Only the figures under [Measured](#measured) come from real hardware.** Every
 > target below comes from upstream engine benchmarks and model-size arithmetic (documented in
 > [docs/research/](research)). Verified measurements will replace `Awaiting report` cells as soon as
 > real Strix Halo runs are submitted via [Hardware reports](../CONTRIBUTING.md#reporting-results-from-real-hardware).
@@ -21,6 +21,19 @@ ROCm NF4 QLoRA via `ot-dream`.
 | **Sustained inference power** (wall meter) | ~85 W reference cTDP | *Awaiting report* |
 | **Dream peak unified memory** (NF4 QLoRA, 8K seq) | ~70–85 GiB | *Awaiting report* |
 | **Dream night duration** (teacher pre-pass + train + 18 evals + GGUF) | 2–6 hours (time-boxed window) | *Awaiting report* |
+
+### Measured
+
+One box on 11 December 2026: Ryzen AI MAX+ 395, 128 GB, Omarchy (Linux 7.3), desktop install with
+external engines, llama.cpp `b13146` (Vulkan). The model is **not** the default one: a Q4_K_M
+finetune of Qwen4-35B-A3B, with MTP drafting.
+
+| Metric | Measured (`ot doctor`, 3,186-token prompt) |
+| --- | --- |
+| Prefill speed | 1,294 tok/s |
+| Decode speed | 74.5 tok/s |
+| Engine contract suite | 10 of 10 passed |
+| Tool-call canary | passed |
 
 ### How to collect reproducible hardware benchmarks
 

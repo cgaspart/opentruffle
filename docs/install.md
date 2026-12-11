@@ -77,8 +77,8 @@ checking: the key embedded in `install.sh` cannot vouch for `install.sh`,
 because whoever could replace the file could replace the key inside it too.
 For a release you cut from your own fork, it is the second line of the
 `minisign.pub` you generated (the value you stored as `MINISIGN_PUBLIC_KEY`).
-This project has published no release and therefore no key yet; when it does,
-the key will be in the repository, and that copy is the one to use. Install
+This project's key is [`minisign.pub`](../minisign.pub) in the repository, and that
+copy is the one to use. Install
 `minisign` first if the machine does not have it (`omarchy pkg add minisign`,
 `sudo pacman -S minisign`, `sudo apt install minisign`, or
 `sudo dnf install minisign`). If the check fails, do not run the file.
@@ -90,9 +90,9 @@ release, pass `--from-source` (or run `./install.sh appliance` from the repo roo
 sudo bash deploy/install.sh --from-source
 ```
 
-**Always set `OT_GITHUB_REPO=<owner>/opentruffle` on the first run.** Without
-it the installer looks for releases under its built-in default,
-`opentruffle/opentruffle`, which has none. The installer records the
+**To install from a fork, set `OT_GITHUB_REPO=<owner>/opentruffle` on the first
+run.** Without it the installer looks for releases under its built-in default,
+`cgaspart/opentruffle`. The installer records the
 repository as `[updates] repo` in `opentruffle.toml`, and both the in-app
 update check and `install.sh update` read it from there, so later updates
 need no variable. To move an existing install to another repository, edit
@@ -470,7 +470,7 @@ sudo install.sh update --version 1.4.2
 
 Releases come from `[updates] repo` in `opentruffle.toml`, which the install
 recorded (the built-in default when the key is absent is
-`opentruffle/opentruffle`). Setting `OT_GITHUB_REPO` for one command overrides
+`cgaspart/opentruffle`). Setting `OT_GITHUB_REPO` for one command overrides
 it, and `install.sh update` records the override in the file.
 
 **Updates only move forward on their own.** The update check offers a release
