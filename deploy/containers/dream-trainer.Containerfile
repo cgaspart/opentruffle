@@ -82,7 +82,10 @@ v = torch.__version__; assert v.startswith('${TORCH_VERSION}+rocm${ROCM_VERSION}
 t = triton.__version__; assert t == '${TRITON_VERSION}' or t.startswith('${TRITON_VERSION}.'), t; \
 print('torch', v, 'triton', t)"
 
-# 2. bitsandbytes from source against that ROCm (NF4 double quant for the frozen base).
+# 2. bitsandbytes from source against that ROCm (NF4 double quant for the frozen base). Its CPU code
+#    is compiled for AVX-512 with BF16, which the box has and some CI runners do not: there, importing
+#    it dies with an illegal instruction. Its version is read from the metadata instead, and step 4
+#    imports it only on a CPU that can run it.
 RUN set -eu \
  && git clone --filter=blob:none "${BNB_REPO}" /tmp/bnb \
  && git -C /tmp/bnb checkout --detach "${BNB_REF}" \
@@ -94,7 +97,7 @@ RUN set -eu \
  && cmake --build /tmp/bnb/build \
  && uv pip install /tmp/bnb \
  && ls "${VIRTUAL_ENV}"/lib/python*/site-packages/bitsandbytes/libbitsandbytes_rocm*.so \
- && python -c "import bitsandbytes as b; assert b.__version__.startswith('0.50.0'), b.__version__; print(b.__version__)" \
+ && python -c "from importlib.metadata import version; v = version('bitsandbytes'); assert v.startswith('0.50.0'), v; print(v)" \
  && rm -rf /tmp/bnb
 
 # 3. llama.cpp converter at the engine's tag, patched for LoRA on merged Qwen3.5/Qwen4 projections.
@@ -123,13 +126,16 @@ RUN set -eu \
 COPY python/dream-trainer/pyproject.toml python/dream-trainer/README.md /src/
 COPY python/dream-trainer/src /src/src
 RUN uv pip install "flash-linear-attention==${FLA_VERSION}" "/src[rocm]" \
- && python -c "import torch, triton, bitsandbytes, fla, transformers, peft, accelerate, gguf, ot_dream; \
+ && python -c "from importlib.metadata import version; \
+assert version('transformers') == '5.4.0', version('transformers'); \
+assert version('peft') == '0.18.1', version('peft'); \
+assert version('accelerate') == '1.16.0', version('accelerate')" \
+ && if grep -qw avx512_bf16 /proc/cpuinfo; then \
+      python -c "import torch, triton, bitsandbytes, fla, transformers, peft, accelerate, gguf, ot_dream; \
 assert torch.__version__.startswith('${TORCH_VERSION}+rocm'), torch.__version__; \
 assert triton.__version__.startswith('${TRITON_VERSION}'), triton.__version__; \
-assert transformers.__version__ == '5.4.0', transformers.__version__; \
-assert peft.__version__ == '0.18.1', peft.__version__; \
-assert accelerate.__version__ == '1.16.0', accelerate.__version__; \
-from ot_dream.quant import register; register(); print('ok')"
+from ot_dream.quant import register; register(); print('ok')"; \
+    else echo "import check skipped: this CPU has no AVX-512 BF16"; fi
 
 FROM docker.io/library/ubuntu:${UBUNTU_VERSION}
 
