@@ -32,7 +32,7 @@ targets.
 ## Initial reference systems (AMD Strix Halo 128 GB)
 
 Every system below uses the AMD Ryzen AI MAX+ 395 (`gfx1151`) with 128 GB unified memory and is
-expected to run the Ubuntu 26.04 LTS / Fedora 43–44 appliance installer once `v0.1.0` engine pins
+expected to run the Omarchy / Arch Linux / Ubuntu 26.04 LTS / Fedora 43–44 appliance installer once `v0.1.0` engine pins
 are resolved. None has a verified report yet.
 
 | Machine | Memory | Recommended BIOS settings | Install | `ot doctor` | Dream smoke | Reports |
@@ -48,7 +48,7 @@ are resolved. None has a verified report yet.
 For the full preflight checklist, kernel parameters (`amd_iommu=off`, `ttm.pages_limit`), and
 step-by-step installation guide, see [docs/install.md](install.md#requirements).
 
-- **OS:** Ubuntu 26.04 LTS (primary) or Fedora 43/44 (`systemd >= 256`, Podman Quadlet health support)
+- **OS:** Omarchy, Arch Linux, Ubuntu 26.04 LTS (primary), or Fedora 43/44 (`systemd >= 256`, Podman Quadlet health support). See [docs/omarchy.md](omarchy.md) for Omarchy-specific setup.
 - **Kernel:** 6.18.4+ (`CONFIG_HSA_AMD_SVM=y`), `linux-firmware` != `20251125`
 - **BIOS:** UMA frame buffer set to **512 MB** (so shared GTT memory stays flexible), Performance cTDP (~85 W sustained), TPM enabled for vault key sealing
 - **Storage:** 300 GB free under `/var/lib/opentruffle` (models, Dream checkpoint, adapters, backups) + 40 GB for container images

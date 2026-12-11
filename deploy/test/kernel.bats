@@ -24,11 +24,17 @@ setup() {
   [ "$(ot_kernel_conflicting_param 1)" = amd_iommu=off ]
 }
 
-@test "cmdline check needs every token and rejects the conflicting IOMMU mode" {
+@test "cmdline check needs every token, allows higher ttm.pages_limit (Omarchy), and rejects conflicts" {
   ot_cmdline_satisfied "BOOT_IMAGE=/vmlinuz ro quiet amd_iommu=off ttm.pages_limit=29360128" \
+    "amd_iommu=off ttm.pages_limit=29360128" iommu=pt
+  # Omarchy's amd-gpu-memory.conf raises ttm.pages_limit to RAM - 8 GiB (30524308 on 128 GB).
+  ot_cmdline_satisfied "ro quiet amd_iommu=off ttm.pages_limit=30524308" \
     "amd_iommu=off ttm.pages_limit=29360128" iommu=pt
   run ! ot_cmdline_satisfied "ro quiet ttm.pages_limit=29360128" "amd_iommu=off ttm.pages_limit=29360128" iommu=pt
   run ! ot_cmdline_satisfied "ro ttm.pages_limit=2936012 amd_iommu=off" "amd_iommu=off ttm.pages_limit=29360128" iommu=pt
+  # Kernel uses the last ttm.pages_limit occurrence on the command line.
+  run ! ot_cmdline_satisfied "ro amd_iommu=off ttm.pages_limit=30524308 ttm.pages_limit=1000" \
+    "amd_iommu=off ttm.pages_limit=29360128" iommu=pt
   run ! ot_cmdline_satisfied "ro amd_iommu=off iommu=pt ttm.pages_limit=29360128" "iommu=pt ttm.pages_limit=29360128" amd_iommu=off
 }
 
@@ -105,6 +111,54 @@ setup() {
   [[ "$output" == *"grubby is not installed"* ]]
   [ -z "$(stub_calls)" ]
   [ ! -e "$OT_GRUB_DROPIN" ]
+}
+
+@test "Omarchy: uses omarchy-boot-cmdline and omarchy-boot-rebuild, catching conflicts" {
+  OT_OS_ID=omarchy OT_PKG=pacman
+  ot_stub omarchy-boot-cmdline omarchy-boot-rebuild
+  echo "ro quiet ttm.pages_limit=30524308" >"$OT_SYSROOT/proc/cmdline"
+  run ot_kernel_configure 0
+  [ "$status" -eq "$OT_EXIT_REBOOT" ]
+  run stub_calls
+  [ "${lines[0]}" = "omarchy-boot-cmdline set opentruffle amd_iommu=off ttm.pages_limit=29360128" ]
+  [ "${lines[1]}" = "omarchy-boot-rebuild " ]
+
+  # A conflicting IOMMU arg in another Limine drop-in stops instead of looping.
+  mkdir -p "$OT_LIMINE_DROPIN_DIR"
+  echo 'KERNEL_CMDLINE[default]+=" iommu=pt"' >"$OT_LIMINE_DROPIN_DIR/custom.conf"
+  : >"$STUB_LOG"
+  run ot_kernel_configure 0
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"custom.conf"*"sets 'iommu=pt'"* ]]
+  [ -z "$(stub_calls)" ]
+}
+
+@test "Arch Limine: writes drop-in and runs limine-update" {
+  OT_OS_ID=arch OT_PKG=pacman
+  ot_stub limine-update
+  ot_have() { [[ "$1" != omarchy-boot-cmdline && "$1" != omarchy-boot-rebuild ]] && command -v "$1" >/dev/null 2>&1; }
+  echo "ro quiet" >"$OT_SYSROOT/proc/cmdline"
+  run ot_kernel_configure 0
+  [ "$status" -eq "$OT_EXIT_REBOOT" ]
+  grep -q 'KERNEL_CMDLINE\[default\]+=" amd_iommu=off ttm.pages_limit=29360128"' "$OT_LIMINE_DROPIN_DIR/opentruffle.conf"
+  [ "$(stub_calls)" = "limine-update " ]
+}
+
+@test "Arch systemd-boot: writes /etc/cmdline.d drop-in and runs mkinitcpio -P" {
+  OT_OS_ID=arch OT_PKG=pacman
+  ot_stub mkinitcpio
+  ot_have() {
+    case "$1" in
+      omarchy-boot-cmdline | omarchy-boot-rebuild | limine-update | limine-mkinitcpio) return 1 ;;
+      *) command -v "$1" >/dev/null 2>&1 ;;
+    esac
+  }
+  mkdir -p "$OT_CMDLINE_DROPIN_DIR"
+  echo "ro quiet" >"$OT_SYSROOT/proc/cmdline"
+  run ot_kernel_configure 1
+  [ "$status" -eq "$OT_EXIT_REBOOT" ]
+  grep -qx 'iommu=pt ttm.pages_limit=29360128' "$OT_CMDLINE_DROPIN_DIR/opentruffle.conf"
+  [ "$(stub_calls)" = "mkinitcpio -P" ]
 }
 
 @test "GTT size is read from the amdgpu sysfs files" {

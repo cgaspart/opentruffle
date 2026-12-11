@@ -229,6 +229,38 @@ ot_core_running() {
 # ot-searxng and ot-browser).
 ot_unit_has_quadlet() { [[ -f "$(ot_quadlet_dir)/$1.container" ]] || ot_is_dry_run; }
 
+# Configure UFW (enabled by default on Omarchy) so LAN clients on RFC 1918
+# private networks can reach the LAN TLS listener (:7443). No-op when UFW is
+# absent or disabled.
+ot_ufw_enabled() {
+  ot_have ufw || return 1
+  [[ -r "$OT_UFW_CONF" ]] && grep -Eq '^[[:space:]]*ENABLED=yes([[:space:]]|$)' "$OT_UFW_CONF"
+}
+
+ot_firewall_sync() {
+  local lan=$1 subnet
+  ot_ufw_enabled || return 0
+  local subnets=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
+  if [[ "$lan" == true ]]; then
+    for subnet in "${subnets[@]}"; do
+      if ot_is_dry_run; then
+        ot_run ufw allow in proto tcp from "$subnet" to any port "$OT_PORT_LAN" comment 'opentruffle-lan'
+      else
+        ot_run ufw allow in proto tcp from "$subnet" to any port "$OT_PORT_LAN" comment 'opentruffle-lan' >/dev/null ||
+          ot_warn "could not add UFW LAN rule for $subnet:$OT_PORT_LAN"
+      fi
+    done
+  else
+    for subnet in "${subnets[@]}"; do
+      if ot_is_dry_run; then
+        ot_run ufw --force delete allow in proto tcp from "$subnet" to any port "$OT_PORT_LAN"
+      else
+        ot_run ufw --force delete allow in proto tcp from "$subnet" to any port "$OT_PORT_LAN" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+}
+
 ot_units_start() {
   local profile=$1 lan=$2 u
   # Root side.
@@ -244,6 +276,7 @@ ot_units_start() {
   else
     ot_run systemctl disable --now opentruffle-lan-mdns.service || true
   fi
+  ot_firewall_sync "$lan"
   ot_tailscale_operator
 
   # User side (§6.1 step 11). Quadlet units are generated, so they are started,

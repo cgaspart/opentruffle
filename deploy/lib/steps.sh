@@ -14,10 +14,12 @@ OT_SKIP_WHEN_DONE=" packages models doctor "
 : "${OT_KEEP_IOMMU:=0}"
 : "${OT_NO_DREAM:=0}"
 : "${OT_NO_LAN:=0}"
+: "${OT_NO_DESKTOP:=0}"
 # Set to 1 when the option (or its negation) was given on this command line.
 : "${OT_KEEP_IOMMU_SET:=0}"
 : "${OT_NO_DREAM_SET:=0}"
 : "${OT_NO_LAN_SET:=0}"
+: "${OT_NO_DESKTOP_SET:=0}"
 : "${OT_VERSION_ARG:=}"
 : "${OT_RELEASE_TARBALL:=}"
 : "${OT_REDO:=}"
@@ -35,7 +37,7 @@ ot_dream_enabled() { [[ "$OT_NO_DREAM" != 1 ]]; }
 # With SAVE=1 (install) the options given now are recorded.
 ot_options_resolve() {
   local save=${1:-0} v name var
-  for name in keep_iommu no_dream no_lan; do
+  for name in keep_iommu no_dream no_lan from_source no_desktop; do
     var="OT_${name^^}"
     local set_var="${var}_SET"
     if [[ "${!set_var}" == 1 ]]; then
@@ -45,6 +47,12 @@ ot_options_resolve() {
       [[ "$v" == 0 || "$v" == 1 ]] && printf -v "$var" '%s' "$v"
     fi
   done
+  if [[ "$OT_FROM_SOURCE" == 1 && -n "${OT_SOURCE_DIR:-}" ]]; then
+    [[ "$save" == 1 ]] && ot_state_set opt_source_dir "$OT_SOURCE_DIR"
+  elif [[ "$OT_FROM_SOURCE" == 1 && -z "${OT_SOURCE_DIR:-}" ]]; then
+    v=$(ot_state_get opt_source_dir)
+    [[ -n "$v" && -d "$v" ]] && OT_SOURCE_DIR=$v
+  fi
   # The remembered profile only matters until opentruffle.toml exists; after
   # that the active profile (what the engines run; see ot_active_profile) is.
   if [[ "$OT_PROFILE_EXPLICIT" == 1 ]]; then
@@ -121,7 +129,7 @@ ot_step_kernel() {
     ot_err "the kernel parameters '$(ot_kernel_params "$OT_KEEP_IOMMU")' are still not active after the reboot"
     ot_info "  running kernel command line: $(ot_proc_cmdline)"
     ot_info "  Another boot loader setting overrides them, or the machine booted an entry this installer did not update."
-    ot_info "  Check $OT_GRUB_DEFAULT and /etc/default/grub.d/ (Ubuntu) or 'grubby --info=DEFAULT' (Fedora), then rerun install.sh."
+    ot_info "  Check $OT_GRUB_DEFAULT and /etc/default/grub.d/ (Ubuntu), 'grubby --info=DEFAULT' (Fedora), or 'omarchy-boot-cmdline get opentruffle' / $OT_LIMINE_DROPIN_DIR / $OT_CMDLINE_DROPIN_DIR (Omarchy/Arch), then rerun install.sh."
     exit 1
   fi
   ot_state_set kernel reboot-pending
@@ -141,6 +149,16 @@ ot_step_power() {
 }
 
 ot_step_runtime() {
+  if [[ "${OT_FROM_SOURCE:-0}" == 1 ]]; then
+    ot_source_install
+    local manifest node
+    manifest="$(ot_release_dir "$OT_INSTALL_VERSION")/release-manifest.json"
+    node=$(ot_manifest_query "$manifest" '.node.version' 2>/dev/null || printf '%s' "${OT_NODE_VERSION:?}")
+    ot_node_install "$node" "$manifest"
+    ot_release_activate "$OT_INSTALL_VERSION" >/dev/null
+    ot_ok "source release $OT_INSTALL_VERSION active ($OT_OPT/current)"
+    return 0
+  fi
   local version tarball=''
   version=$OT_VERSION_ARG
   # Running from an extracted, verified release (bootstrap or update): use it.
@@ -199,7 +217,17 @@ ot_step_config() {
 
 ot_step_images() {
   ot_podman_check
-  ot_images_ensure "$(ot_release_manifest)"
+  local manifest
+  manifest=$(ot_release_manifest)
+  if [[ "${OT_FROM_SOURCE:-0}" == 1 && ! -r "$manifest" ]]; then
+    if [[ "${OT_BUILD_IMAGES:-0}" == 1 ]]; then
+      ot_source_build_images "$(ot_source_dir_resolve)"
+    else
+      ot_warn "source install has no release-manifest.json; skipping container image pulls (rerun with --build-images to build local images with Podman)"
+    fi
+    return 0
+  fi
+  ot_images_ensure "$manifest"
 }
 
 ot_step_models() {
@@ -295,6 +323,9 @@ ot_step_finish() {
   ot_info "Remote access through Tailscale is set up from the onboarding flow."
   if [[ "$(ot_lan_enabled)" == true ]] && ot_have qrencode && ! ot_is_dry_run; then
     qrencode -t ANSIUTF8 "$lan_url" >&2 || true
+  fi
+  if [[ "${OT_NO_DESKTOP:-0}" != 1 ]] && { ot_is_omarchy || ot_have omarchy-webapp-install; }; then
+    ot_omarchy_desktop_install "$local_url"
   fi
 }
 

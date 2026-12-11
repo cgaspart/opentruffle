@@ -97,8 +97,15 @@ ot_bootstrap() {
       DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends curl ca-certificates minisign zstd jq
       ;;
     fedora) dnf install -y -q curl ca-certificates minisign zstd jq ;;
+    omarchy | arch)
+      if command -v omarchy-pkg-add >/dev/null 2>&1; then
+        omarchy-pkg-add curl ca-certificates minisign zstd jq
+      else
+        pacman -S --noconfirm --needed -- curl ca-certificates minisign zstd jq
+      fi
+      ;;
     *)
-      echo "error: unsupported distribution '$id'" >&2
+      echo "error: unsupported distribution '$id' (supported: ubuntu, fedora, omarchy, arch)" >&2
       exit 1
       ;;
   esac
@@ -114,7 +121,8 @@ ot_bootstrap() {
 
   local work asset="opentruffle-$version-linux-x64.tar.zst"
   work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
+  # shellcheck disable=SC2064 # expanded now on purpose: $work is a local
+  trap "rm -rf -- $(printf '%q' "$work")" EXIT
   if [[ -n "$tarball" ]]; then
     cp -- "$tarball" "$work/$asset"
     cp -- "$tarball.minisig" "$work/$asset.minisig"
@@ -196,6 +204,10 @@ source "$_ot_lib/backup.sh"
 source "$_ot_lib/update.sh"
 # shellcheck source=deploy/lib/reset.sh
 source "$_ot_lib/reset.sh"
+# shellcheck source=deploy/lib/omarchy.sh
+source "$_ot_lib/omarchy.sh"
+# shellcheck source=deploy/lib/source.sh
+source "$_ot_lib/source.sh"
 # shellcheck source=deploy/lib/steps.sh
 source "$_ot_lib/steps.sh"
 
@@ -224,6 +236,8 @@ Commands:
                           control socket; with core stopped (or unreachable, or
                           --force) the installer switches the engines itself
   lan-cert                Create or renew the LAN CA and server certificate
+  desktop-app [--url URL] [--remove]
+                          Install or remove the Omarchy web app launcher (Super + Space)
 
 Options:
   -n, --dry-run           Print every change instead of making it
@@ -238,6 +252,13 @@ Options:
       --dream             Undo a remembered --no-dream
       --no-lan            Disable the LAN fallback (opentruffle.local:7443)
       --lan               Undo a remembered --no-lan
+      --from-source       Build and install from this local git checkout instead
+                          of downloading a signed GitHub release
+      --no-from-source    Undo a remembered --from-source
+      --source-dir DIR    Local git checkout path (implies --from-source)
+      --build-images      Build container images locally with Podman (--from-source)
+      --no-desktop        Skip creating the Omarchy web app launcher on install
+      --desktop           Undo a remembered --no-desktop
       --public-url URL    The box's public https URL (https://host[:port]); OAuth
                           redirects use it, and when the internet can reach it,
                           sign-ins offer the OAuth client metadata document
@@ -271,6 +292,8 @@ OT_SUBARGS=()
 OT_UPDATE_MODE=apply
 OT_RESET_MODE=''
 OT_PUBKEY_ARG=''
+OT_DESKTOP_URL=''
+OT_DESKTOP_REMOVE=0
 
 ot_parse_args() {
   local arg command='' inline value
@@ -285,7 +308,7 @@ ot_parse_args() {
       inline=1
     fi
     case "$arg" in
-      --profile | --version | --release-tarball | --tarball | --pubkey | --redo | --mode | --public-url | --oauth-client-metadata)
+      --profile | --version | --release-tarball | --tarball | --pubkey | --redo | --mode | --public-url | --oauth-client-metadata | --source-dir | --url)
         if (($# == 0)) || [[ $inline == 0 && ("$1" == -* || -z "$1") ]]; then
           ot_usage_error "$arg needs a value"
         fi
@@ -314,6 +337,18 @@ ot_parse_args() {
       --dream) OT_NO_DREAM=0 OT_NO_DREAM_SET=1 ;;
       --no-lan) OT_NO_LAN=1 OT_NO_LAN_SET=1 ;;
       --lan) OT_NO_LAN=0 OT_NO_LAN_SET=1 ;;
+      --from-source) OT_FROM_SOURCE=1 OT_FROM_SOURCE_SET=1 ;;
+      --no-from-source) OT_FROM_SOURCE=0 OT_FROM_SOURCE_SET=1 ;;
+      --source-dir)
+        OT_SOURCE_DIR=$value
+        [[ -d "$OT_SOURCE_DIR" ]] || ot_usage_error "no such directory: $OT_SOURCE_DIR"
+        OT_FROM_SOURCE=1 OT_FROM_SOURCE_SET=1
+        ;;
+      --build-images) OT_BUILD_IMAGES=1 ;;
+      --no-desktop) OT_NO_DESKTOP=1 OT_NO_DESKTOP_SET=1 ;;
+      --desktop) OT_NO_DESKTOP=0 OT_NO_DESKTOP_SET=1 ;;
+      --url) OT_DESKTOP_URL=$value ;;
+      --remove) OT_DESKTOP_REMOVE=1 ;;
       --version)
         OT_VERSION_ARG=${value#v}
         ot_valid_release_version "$OT_VERSION_ARG" || ot_usage_error "invalid version '$OT_VERSION_ARG'"
@@ -347,7 +382,8 @@ ot_parse_args() {
   OT_COMMAND=${command:-install}
   export OT_DRY_RUN OT_ASSUME_YES OT_FORCE OT_VERBOSE OT_PUBKEY_ARG OT_PROFILE OT_PROFILE_EXPLICIT \
     OT_KEEP_IOMMU OT_NO_DREAM OT_NO_LAN OT_KEEP_IOMMU_SET OT_NO_DREAM_SET OT_NO_LAN_SET OT_PUBLIC_URL \
-    OT_OAUTH_CLIENT_METADATA
+    OT_OAUTH_CLIENT_METADATA OT_FROM_SOURCE OT_FROM_SOURCE_SET OT_SOURCE_DIR OT_BUILD_IMAGES \
+    OT_NO_DESKTOP OT_NO_DESKTOP_SET
 }
 
 ot_cmd_status() {
@@ -525,6 +561,13 @@ ot_main() {
       ot_lan_cert_ensure
       if ! ot_is_dry_run && declare -F ot_control_request >/dev/null; then
         ot_control_request POST /tls/reload '' 10 >/dev/null 2>&1 || true
+      fi
+      ;;
+    desktop-app)
+      if [[ "$OT_DESKTOP_REMOVE" == 1 ]]; then
+        ot_omarchy_desktop_remove "${OT_SUBARGS[0]:-}"
+      else
+        ot_omarchy_desktop_install "${OT_DESKTOP_URL:-http://127.0.0.1:$OT_PORT_CORE}" "${OT_SUBARGS[0]:-}"
       fi
       ;;
     # Internal: run by the update flow (see deploy/lib/update.sh).

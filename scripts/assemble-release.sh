@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Assemble an opentruffle release directory from a local git checkout.
+# Matches the exact layout produced by .github/workflows/release.yml:
+#   VERSION
+#   server/main.js, server/app/
+#   cli/ot.js, cli/
+#   web/
+#   templates/
+#   docs/ (agent-skills/, llms.txt, app-sdk.md)
+#   assets/icon.svg
+#   deploy/ (without test/ or node_modules)
+#
+# Usage:
+#   scripts/assemble-release.sh --repo DIR --out DIR [--version SEMVER] [--skip-build]
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF' >&2
+Usage: assemble-release.sh --repo DIR --out DIR [--version SEMVER] [--skip-build]
+
+Builds the workspace (unless --skip-build) and writes a self-contained release
+tree into --out matching the layout expected by /opt/opentruffle/releases/<v>.
+EOF
+  exit 2
+}
+
+REPO=''
+OUT=''
+VERSION=''
+SKIP_BUILD=0
+
+while (($#)); do
+  case "$1" in
+    --repo) REPO=${2:?--repo needs a value}; shift 2 ;;
+    --repo=*) REPO=${1#*=}; shift ;;
+    --out) OUT=${2:?--out needs a value}; shift 2 ;;
+    --out=*) OUT=${1#*=}; shift ;;
+    --version) VERSION=${2:?--version needs a value}; shift 2 ;;
+    --version=*) VERSION=${1#*=}; shift ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    -h | --help) usage ;;
+    *) echo "error: unknown argument '$1'" >&2; usage ;;
+  esac
+done
+
+[[ -n "$REPO" && -n "$OUT" ]] || usage
+REPO=$(cd "$REPO" && pwd -P)
+[[ -f "$REPO/package.json" && -d "$REPO/packages" ]] || {
+  echo "error: '$REPO' does not look like an opentruffle checkout" >&2
+  exit 1
+}
+
+# Resolve pnpm 10 without relying on corepack (removed in Node.js 25+).
+resolve_pnpm() {
+  local pinned=''
+  pinned=$(node -e '
+    const fs = require("node:fs");
+    const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const m = /^pnpm@([0-9]+\.[0-9]+\.[0-9]+)/.exec(pkg.packageManager || "");
+    if (m) process.stdout.write(m[1]);
+  ' "$REPO/package.json" 2>/dev/null || true)
+  local spec="pnpm@${pinned:-10.34.9}"
+
+  if command -v pnpm >/dev/null 2>&1; then
+    local major
+    major=$(pnpm --version 2>/dev/null | cut -d. -f1 || true)
+    if [[ "$major" == 10 ]]; then
+      PNPM_CMD=(pnpm)
+      return 0
+    fi
+  fi
+  if command -v mise >/dev/null 2>&1; then
+    local mise_pnpm=''
+    mise_pnpm=$(mise x "$spec" -- which pnpm 2>/dev/null || true)
+    if [[ -n "$mise_pnpm" && -x "$mise_pnpm" ]]; then
+      PATH="$(dirname "$mise_pnpm"):$PATH"
+      export PATH
+      PNPM_CMD=("$mise_pnpm")
+      return 0
+    fi
+    PNPM_CMD=(mise x "$spec" -- pnpm)
+    return 0
+  fi
+  if command -v npx >/dev/null 2>&1; then
+    PNPM_CMD=(npx --yes "$spec")
+    return 0
+  fi
+  if command -v pnpm >/dev/null 2>&1; then
+    PNPM_CMD=(pnpm)
+    return 0
+  fi
+  echo "error: pnpm 10 is required (install with 'mise use -g $spec' or 'npm install -g $spec')" >&2
+  exit 1
+}
+
+command -v node >/dev/null 2>&1 || {
+  echo "error: node >= 22.18 is required (on Omarchy: omarchy install dev-env node)" >&2
+  exit 1
+}
+command -v jq >/dev/null 2>&1 || {
+  echo "error: jq is required" >&2
+  exit 1
+}
+
+# Expose npm's bundled node-gyp to standalone pnpm (e.g. `mise x pnpm@10`) so
+# native addons like better-sqlite3 build cleanly on Omarchy / Node 26.
+_ot_node_gyp_bin="$(cd "$(dirname "$(command -v node)")/.." && pwd -P)/lib/node_modules/npm/bin/node-gyp-bin"
+if ! command -v node-gyp >/dev/null 2>&1 && [[ -x "$_ot_node_gyp_bin/node-gyp" ]]; then
+  PATH="$_ot_node_gyp_bin:$PATH"
+  export PATH
+fi
+
+PNPM_CMD=()
+resolve_pnpm
+
+if [[ -z "$VERSION" ]]; then
+  short=''
+  if command -v git >/dev/null 2>&1 && git -C "$REPO" rev-parse --short=12 HEAD >/dev/null 2>&1; then
+    short=$(git -C "$REPO" rev-parse --short=12 HEAD)
+    VERSION="0.0.0-local.$short"
+  else
+    VERSION="0.0.0-local"
+  fi
+fi
+
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || {
+  echo "error: invalid release version '$VERSION'" >&2
+  exit 1
+}
+
+if [[ "$SKIP_BUILD" != 1 ]]; then
+  echo "==> installing dependencies and building workspace (${PNPM_CMD[*]})" >&2
+  (cd "$REPO" && "${PNPM_CMD[@]}" install --frozen-lockfile && "${PNPM_CMD[@]}" build) >&2
+fi
+
+[[ -d "$REPO/packages/web/dist" ]] || {
+  echo "error: $REPO/packages/web/dist missing (run pnpm build first)" >&2
+  exit 1
+}
+
+mkdir -p "$(dirname "$OUT")"
+stage=$(mktemp -d "$(dirname "$OUT")/.assemble.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+printf '%s\n' "$VERSION" >"$stage/VERSION"
+
+entry() {
+  local filter=$1 appdir=$2 bin=$3 shim=$4 pkg rel prefix
+  (cd "$REPO" && "${PNPM_CMD[@]}" --filter "$filter" deploy --prod --legacy "$stage/$appdir") >&2
+  pkg="$stage/$appdir/package.json"
+  rel=$(jq -r --arg b "$bin" '(.bin | if type == "object" then .[$b] elif type == "string" then . else null end) // .main // empty' "$pkg")
+  rel=${rel#./}
+  if [[ -z "$rel" || ! -f "$stage/$appdir/$rel" ]]; then
+    echo "error: $filter has no runnable entry (package.json bin.$bin or main): '$rel'" >&2
+    exit 1
+  fi
+  [[ ! -e "$stage/$shim" ]] || {
+    echo "error: $filter ships its own $shim" >&2
+    exit 1
+  }
+  prefix=${appdir#"$(dirname "$shim")"}
+  printf '%s\n' \
+    "// Generated by scripts/assemble-release.sh: runs $filter $VERSION." \
+    "import \".$prefix/$rel\";" >"$stage/$shim"
+}
+
+entry @opentruffle/server server/app opentruffle-server server/main.js
+entry @opentruffle/cli cli ot cli/ot.js
+
+cp -R "$REPO/packages/web/dist" "$stage/web"
+
+tar -C "$REPO" --exclude=__pycache__ --exclude=.venv --exclude=.pytest_cache --exclude=.ruff_cache \
+  -cf - templates | tar -C "$stage" -xf -
+
+mkdir -p "$stage/docs"
+cp -R "$REPO/docs/agent-skills" "$stage/docs/agent-skills"
+cp "$REPO/docs/llms.txt" "$REPO/docs/app-sdk.md" "$stage/docs/"
+
+if [[ -f "$REPO/assets/icon.svg" ]]; then
+  mkdir -p "$stage/assets"
+  cp "$REPO/assets/icon.svg" "$stage/assets/icon.svg"
+fi
+
+mkdir -p "$stage/deploy"
+tar -C "$REPO/deploy" --exclude=./test --exclude=node_modules -cf - . | tar -C "$stage/deploy" -xf -
+chmod 0755 "$stage/deploy/install.sh" "$stage"/deploy/lib/*.sh "$stage"/deploy/engines/*.sh
+
+got=$(node "$stage/cli/ot.js" --version)
+[[ "$got" == "$VERSION" ]] || {
+  echo "error: assembled cli/ot.js reports version '$got', expected '$VERSION'" >&2
+  exit 1
+}
+
+rm -rf "$OUT"
+mv "$stage" "$OUT"
+trap - EXIT
+printf '%s\n' "$VERSION"

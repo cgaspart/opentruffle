@@ -146,6 +146,7 @@ ot_restore_db() {
   local backup=$1 db
   db=$(ot_db_path)
   [[ -f "$backup" ]] || ot_is_dry_run || ot_die "backup not found: $backup"
+  # shellcheck disable=SC2016 # expanded by the inner shell
   if ! ot_as_user sh -c 'zstd -q -dc "$1" >"$2.restore"' sh "$backup" "$db" ||
     ! ot_restore_keep_revocations "$db.restore" "$db" ||
     ! ot_as_user sh -c 'mv -f "$1.restore" "$1" && rm -f "$1-wal" "$1-shm"' sh "$db"; then

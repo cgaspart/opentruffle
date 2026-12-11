@@ -41,8 +41,16 @@ ot_check_distro() {
       OT_CHECK_MSG="Fedora $ver"
       return 0
       ;;
+    omarchy:*)
+      OT_CHECK_MSG="Omarchy${ver:+ $ver} (Arch-based)"
+      return 0
+      ;;
+    arch:*)
+      OT_CHECK_MSG="Arch Linux${ver:+ $ver}"
+      return 0
+      ;;
     *)
-      OT_CHECK_MSG="unsupported distribution '${id:-unknown} ${ver}'; supported: Ubuntu 26.04, Fedora 43/44"
+      OT_CHECK_MSG="unsupported distribution '${id:-unknown}${ver:+ $ver}'; supported: Ubuntu 26.04, Fedora 43/44, Omarchy, Arch Linux"
       return 1
       ;;
   esac
@@ -134,7 +142,9 @@ ot_check_kernel_config() {
     return 2
   fi
   [[ "$file" == *.gz ]] && reader=(gzip -dc)
-  if "${reader[@]}" "$file" | grep -qx 'CONFIG_HSA_AMD_SVM=y'; then
+  # Avoid `grep -q` with `set -o pipefail`: closing the pipe early sends SIGPIPE
+  # to `gzip -dc` on full-sized /proc/config.gz files and fails the pipeline.
+  if "${reader[@]}" "$file" | grep -x 'CONFIG_HSA_AMD_SVM=y' >/dev/null; then
     OT_CHECK_MSG="CONFIG_HSA_AMD_SVM=y"
     return 0
   fi
@@ -165,15 +175,18 @@ ot_pkg_version() {
     dpkg-query -W -f='${db:Status-Status} ${Version}\n' "$name" 2>/dev/null | awk '$1=="installed"{print $2}'
   elif ot_have rpm; then
     rpm -q --qf '%{VERSION}\n' "$name" 2>/dev/null | grep -v 'not installed' || true
+  elif ot_have pacman; then
+    pacman -Q "$name" 2>/dev/null | awk '{print $2}'
   fi
 }
 
 # Firmware packages that carry amdgpu blobs on our distros.
-OT_FIRMWARE_PACKAGES=(linux-firmware linux-firmware-amd-graphics amd-gpu-firmware)
+OT_FIRMWARE_PACKAGES=(linux-firmware linux-firmware-amdgpu linux-firmware-amd-graphics amd-gpu-firmware)
 
 # ot_check_firmware [VERSION...]; with no args, queries the package manager.
 ot_check_firmware() {
   local versions=("$@") name v d seen=()
+  local -A seen_map=()
   if ((${#versions[@]} == 0)); then
     for name in "${OT_FIRMWARE_PACKAGES[@]}"; do
       v=$(ot_pkg_version "$name")
@@ -186,7 +199,10 @@ ot_check_firmware() {
   fi
   for v in "${versions[@]}"; do
     d=$(ot_firmware_date "$v") || continue
-    seen+=("$d")
+    if [[ -z "${seen_map[$d]:-}" ]]; then
+      seen_map[$d]=1
+      seen+=("$d")
+    fi
     if [[ "$d" == "$OT_BAD_FIRMWARE" ]]; then
       OT_CHECK_MSG="linux-firmware $v is the $OT_BAD_FIRMWARE build that breaks the GPU runtime on Strix Halo; install 20251111 or a later fixed build"
       return 1

@@ -30,6 +30,12 @@
 : "${OT_AVAHI_SERVICES_DIR:=/etc/avahi/services}"
 : "${OT_BIN_DIR:=/usr/local/bin}"
 : "${OT_GRUB_DROPIN:=/etc/default/grub.d/opentruffle.cfg}"
+: "${OT_LIMINE_DROPIN_DIR:=/etc/limine-entry-tool.d}"
+: "${OT_LIMINE_DEFAULT:=/etc/default/limine}"
+: "${OT_CMDLINE_DROPIN_DIR:=/etc/cmdline.d}"
+: "${OT_KERNEL_CMDLINE_FILE:=/etc/kernel/cmdline}"
+: "${OT_GRUB_CFG:=/boot/grub/grub.cfg}"
+: "${OT_UFW_CONF:=/etc/ufw/ufw.conf}"
 # Prefix for files the preflight reads (/proc, /sys, /boot, /etc/os-release).
 : "${OT_SYSROOT:=}"
 : "${OT_DRY_RUN:=0}"
@@ -589,10 +595,12 @@ ot_confirm() {
 }
 
 # ---------------------------------------------------------------------------
-# OS detection (§6.1: Ubuntu 26.04 first, Fedora 44 second)
+# OS detection (§6.1: Ubuntu 26.04, Fedora 43/44, Omarchy, Arch Linux)
 # ---------------------------------------------------------------------------
 
-OT_OS_ID='' OT_OS_VERSION_ID='' OT_OS_CODENAME='' OT_OS_PRETTY='' OT_PKG=''
+OT_OS_ID='' OT_OS_ID_LIKE='' OT_OS_VERSION_ID='' OT_OS_CODENAME='' OT_OS_PRETTY='' OT_PKG=''
+
+ot_is_omarchy() { [[ "$OT_OS_ID" == omarchy ]]; }
 
 # Parse an os-release file into OT_OS_* without sourcing it.
 ot_parse_os_release() {
@@ -600,7 +608,7 @@ ot_parse_os_release() {
   [[ -r "$file" ]] || file=$OT_SYSROOT/usr/lib/os-release
   [[ -r "$file" ]] || return 1
   local line key value
-  OT_OS_ID='' OT_OS_VERSION_ID='' OT_OS_CODENAME='' OT_OS_PRETTY=''
+  OT_OS_ID='' OT_OS_ID_LIKE='' OT_OS_VERSION_ID='' OT_OS_CODENAME='' OT_OS_PRETTY=''
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || continue
     key=${BASH_REMATCH[1]}
@@ -611,6 +619,7 @@ ot_parse_os_release() {
     value=${value%\'}
     case "$key" in
       ID) OT_OS_ID=$value ;;
+      ID_LIKE) OT_OS_ID_LIKE=$value ;;
       VERSION_ID) OT_OS_VERSION_ID=$value ;;
       VERSION_CODENAME) OT_OS_CODENAME=$value ;;
       UBUNTU_CODENAME) [[ -n "$OT_OS_CODENAME" ]] || OT_OS_CODENAME=$value ;;
@@ -620,6 +629,7 @@ ot_parse_os_release() {
   case "$OT_OS_ID" in
     ubuntu | debian) OT_PKG=apt ;;
     fedora) OT_PKG=dnf ;;
+    omarchy | arch) OT_PKG=pacman ;;
     *) OT_PKG='' ;;
   esac
   [[ -n "$OT_OS_ID" ]]

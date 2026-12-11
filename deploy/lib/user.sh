@@ -44,7 +44,7 @@ ot_user_ensure() {
   local group
   for group in render video; do
     if getent group "$group" >/dev/null 2>&1; then
-      if ! id -nG "$OT_USER" 2>/dev/null | tr ' ' '\n' | grep -qx "$group"; then
+      if ! id -nG "$OT_USER" 2>/dev/null | tr ' ' '\n' | grep -x "$group" >/dev/null; then
         ot_run usermod -aG "$group" "$OT_USER"
       fi
     else
