@@ -29,10 +29,12 @@ WORKDIR /src/llama.cpp
 # so the image runs on CI runners and uses AVX-512 on Zen 5.
 # LLAMA_BUILD_NUMBER: a shallow clone has one commit, which llama.cpp would take for build 1.
 # No web UI: nothing here uses it, and its assets are downloaded during the build.
-# The Vulkan shaders are built first, one job at a time (each job runs a glslc per core): next to
-# the CPU backend they exhaust a CI runner's memory. Their generator reports a shader it could not
-# compile but still exits 0, hence the check of its output.
-RUN set -o pipefail; cmake -S . -B build -G Ninja \
+# The Vulkan shaders are built first, one job at a time: each job runs a glslc per core. Their
+# generator keeps the stack of every finished thread until it exits (fixed after b9658), and fork
+# fails once those stacks, 8 MB for each of 1,800 shaders, add up to the machine's memory, hence the
+# smaller stacks. It reports a shader it could not compile but still exits 0, hence the check of its
+# output.
+RUN set -o pipefail; ulimit -S -s 2048; cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/opt/llama \
       -DGGML_VULKAN=ON \

@@ -92,7 +92,8 @@ RUN set -eu \
  && cmake -S /tmp/bnb -B /tmp/bnb/build -G Ninja \
       -DCOMPUTE_BACKEND=hip -DBNB_ROCM_ARCH="${GPU_TARGET}" -DCMAKE_HIP_ARCHITECTURES="${GPU_TARGET}" \
  && cmake --build /tmp/bnb/build \
- && uv pip install --no-deps /tmp/bnb \
+ && uv pip install /tmp/bnb \
+ && ls "${VIRTUAL_ENV}"/lib/python*/site-packages/bitsandbytes/libbitsandbytes_rocm*.so \
  && python -c "import bitsandbytes as b; assert b.__version__.startswith('0.50.0'), b.__version__; print(b.__version__)" \
  && rm -rf /tmp/bnb
 
