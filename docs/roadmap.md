@@ -8,11 +8,12 @@ broader platform support. For exact test coverage and known limitations, see
 ```mermaid
 flowchart LR
   m1["v0.1 · Hardware Proof ✓<br/>Engine pins fixed<br/>Strix Halo on Omarchy<br/>First signed release"]
-  m2["v0.2 · Dream Proof & Reach<br/>7-Night Dream experiment<br/>Verified hardware matrix<br/>64 GB & CUDA profiles"]
-  m3["v1.0 · Daily Appliance<br/>Rebase Dreams (L22)<br/>Signed App Catalog<br/>iMessage, WA & tray app"]
-  m4["v2.0 · Next-Gen<br/>Attention-masked Dream<br/>Native iOS widgets<br/>Unified inbox"]
+  m2["v0.2 · Dream Works<br/>Trainer loads Qwen4<br/>Unattended nights<br/>7-Night Dream experiment"]
+  m3["v0.3 · Reach<br/>Appliance on Ubuntu & Fedora<br/>Verified hardware matrix<br/>64 GB & CUDA profiles"]
+  m4["v1.0 · Daily Appliance<br/>Rebase Dreams (L22)<br/>Signed App Catalog<br/>iMessage, WA & tray app"]
+  m5["v2.0 · Next-Gen<br/>Attention-masked Dream<br/>Native iOS widgets<br/>Unified inbox"]
 
-  m1 --> m2 --> m3 --> m4
+  m1 --> m2 --> m3 --> m4 --> m5
 ```
 
 ## Milestone 1 — `v0.1.0`: Hardware proof & first signed release (Released 11 December 2026)
@@ -31,22 +32,41 @@ Omarchy.
 - [x] **Publish [`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0)**: public GHCR container images, minisign-verified `install.sh`,
   release tarball, and the release signing public key in the repository.
 
-## Milestone 2 — `v0.2.0`: Dream proof & broader hardware (Current focus)
+## Milestone 2 — `v0.2.0`: Dream works (Current focus)
 
-Goal: prove nightly on-device learning publicly and expand beyond 128 GB Strix Halo.
+Goal: Dream trains on seven nights on a real Strix Halo desktop, chat is back every morning, and the
+results are published, good or bad. The steps are in order; each has a test that says it is done.
+
+- [ ] **1. Load Qwen4.** The trainer pins a `transformers` release without Qwen4, so no night can
+  train yet. Update it, fix the tokenizer and rebuild the trainer image. *Done when CI trains a tiny
+  Qwen4 model.*
+- [ ] **2. One real run.** Run the trainer's smoke test on the hardware. *Done when five training
+  steps and the GGUF export succeed, with time and peak memory recorded.* This is the go/no-go: if
+  training does not fit or fails on the GPU, the plan is revisited before step 3.
+- [ ] **3. Every night.** Let the desktop install start and stop its own engines, check free disk
+  space first ([#5](https://github.com/cgaspart/opentruffle/issues/5)), and run `ot dream doctor`
+  on a schedule. *Done when three unattended nights pass and chat is back each morning.*
+- [ ] **4. Real learning.** Run Dream on real conversations and publish the
+  [7-Night Dream Personalization Experiment](benchmarks.md#2-7-night-dream-personalization-experiment).
+  *Done when seven nights have trained and the results are in [benchmarks.md](benchmarks.md).*
+
+A night trains only with at least 40 lessons and 50,000 scored tokens, so seven training nights can
+take longer than a week. Dream serves what it learned through llama.cpp; the Gufo profiles cannot.
+
+## Milestone 3 — `v0.3.0`: Reach
+
+Goal: expand beyond one 128 GB Strix Halo desktop.
 
 - [ ] **Appliance verification**: complete a clean install on Ubuntu 26.04 LTS / Fedora 44, pass all
   of `pnpm test:hw`, LoRA hot-swap, air-gap firewall checks, and `ot dream doctor`.
-- [ ] **Publish the 7-Night Dream Personalization Experiment** ([docs/benchmarks.md](benchmarks.md)):
-  open code, eval scores with RAG off, power draw, and before/after demo video.
 - [ ] **Populate the public Hardware Compatibility Matrix** ([docs/hardware.md](hardware.md)) with
   verified community hardware reports and benchmarks.
 - [ ] **Media & iOS audio polish**: check/package `ffmpeg` in the installer for video captioning and
-  iOS Safari MP4 dictation; add disk-space pre-checks before Dream nights.
+  iOS Safari MP4 dictation.
 - [ ] **Broader hardware profiles**: add 64 GB Strix Halo profile, Linux NVIDIA CUDA profile
   (24–48+ GB VRAM), and improved Apple Silicon external-engine onboarding.
 
-## Milestone 3 — `v1.0.0`: Daily-driver appliance & app ecosystem
+## Milestone 4 — `v1.0.0`: Daily-driver appliance & app ecosystem
 
 Goal: polish daily reliability, backups, and third-party app distribution.
 
@@ -60,7 +80,7 @@ Goal: polish daily reliability, backups, and third-party app distribution.
 - [ ] **UX & operations upgrades**: inline draft editing on approval cards (`H15`), streaming
   partial dictation transcripts (`C7`), encrypted off-box backup targets, OpenRGB support (`O7`).
 
-## Milestone 4 — `v2.0.0`: Next-gen Dream & native clients
+## Milestone 5 — `v2.0.0`: Next-gen Dream & native clients
 
 - [ ] **Experimental attention-masked Dream training (`L17`)** so scored completion tokens cannot
   copy teacher hints verbatim.

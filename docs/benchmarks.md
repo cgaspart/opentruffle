@@ -68,10 +68,10 @@ real-hardware benchmark.
 
 ### Experimental design
 
-- **Hardware:** Single AMD Ryzen AI MAX+ 395 mini-PC (128 GB unified memory, Ubuntu 26.04 LTS,
+- **Hardware:** Single AMD Ryzen AI MAX+ 395 mini-PC (128 GB unified memory, Omarchy desktop,
   no cloud inference, offline trainer container).
-- **Duration:** 7 consecutive days of realistic daily assistant usage + 7 autonomous overnight Dream
-  windows (01:00–07:00 local time).
+- **Duration:** realistic daily assistant usage until 7 autonomous overnight Dream windows
+  (01:00–07:00 local time) have trained. Nights with too few lessons are skipped and do not count.
 - **Control vs. Treatment:**
   - **Night 0 (Base):** Unmodified `Qwen4-35B-A3B` base checkpoint.
   - **Nights 1–7 (Dream):** Cumulative NF4 QLoRA adapters trained nightly by `ot-dream`
