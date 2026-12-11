@@ -265,13 +265,15 @@ describe('Mercury', () => {
       auth_failure: true,
     });
 
-    // Timestamp ties exceeding MERCURY_CYCLE_MAX still complete cleanly without deadlocking.
+    // Timestamp ties exceeding MERCURY_CYCLE_MAX still complete cleanly without deadlocking. A bad
+    // cursor falls back to 24 hours ago on the real clock, so the batch is dated an hour ago.
+    const tiedAt = new Date(Date.now() - 3_600_000).toISOString();
     const tied: MercuryTransaction[] = Array.from({ length: MERCURY_CYCLE_MAX + 25 }, (_, i) => ({
       id: `tie_${String(i).padStart(4, '0')}`,
       amount: -10,
       status: 'sent',
       counterpartyName: 'Batch',
-      createdAt: '2026-12-08T12:00:00.000Z',
+      createdAt: tiedAt,
     }));
     const tieConn = conn('secret-token-ro', 'not-a-date', tied);
     const seen = new Set<string>();

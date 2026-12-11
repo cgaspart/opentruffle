@@ -227,11 +227,16 @@ export async function signedIn(url: string): Promise<Client> {
 }
 
 /** Wait until `pred` holds (real time). */
-export async function until(pred: () => boolean | Promise<boolean>, ms = 10_000, what = 'condition'): Promise<void> {
+export async function until(
+  pred: () => boolean | Promise<boolean>,
+  ms = 10_000,
+  what = 'condition',
+  everyMs = 10,
+): Promise<void> {
   const end = Date.now() + ms;
   while (!(await pred())) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, everyMs));
   }
 }
 

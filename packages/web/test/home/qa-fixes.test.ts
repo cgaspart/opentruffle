@@ -118,9 +118,15 @@ describe('times in the user’s zone, whatever the browser’s zone is', () => {
       title: 'Dinner',
       data: { title: 'Dinner with Sam at The Pergola', starts_at: DINNER, ends_at: DINNER_END },
     });
-    const html = render(c, EventCard, { timeZone: NYC });
-    expect(html).toContain('Friday 7:00 PM – 9:00 PM');
-    expect(html).not.toContain('Saturday');
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    try {
+      const html = render(c, EventCard, { timeZone: NYC });
+      expect(html).toContain('Friday 7:00 PM – 9:00 PM');
+      expect(html).not.toContain('Saturday');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
