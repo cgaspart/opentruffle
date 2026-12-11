@@ -153,18 +153,24 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     if (s.mode === 'insights_only') {
       return { mode: 'insights_only', reason: s.mode_reason ?? 'The Dream smoke test failed on this box.' };
     }
-    const pack = evalPackProblem();
-    if (pack) return { mode: 'insights_only', reason: pack };
+    const problem = trainerProblem();
+    if (problem) return { mode: 'insights_only', reason: problem };
     return { mode: 'weights', reason: null };
   }
 
   /**
+   * Why the real trainer cannot run on this box, or null.
+   *
    * The trainer refuses to train without the likelihood eval pack (§4.7.5): a night that started
    * anyway would stop the engines and fail hours later. A missing or damaged pack is insights-only
    * mode with the reason (L12), until the installer puts the pack back.
    */
-  function evalPackProblem(): string | null {
+  function trainerProblem(): string | null {
     if (!ctx.evalPack) return null;
+    // Training needs the GPU memory the engines hold, so a night that cannot stop them must not start.
+    if (ctx.config.engines.supervisor === 'none') {
+      return 'the engines run outside opentruffle here, and training would have to stop and restart them';
+    }
     let st: EvalPackStatus;
     try {
       st = ctx.evalPack();
@@ -182,8 +188,8 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     if (!WEIGHT_PROFILES.has(ctx.profile()))
       return { mode: 'disabled_profile', reason: 'Weight updates require the standard profile.' };
     if (s.mode === 'insights_only') return { mode: 'insights_only', reason: s.mode_reason };
-    const pack = evalPackProblem();
-    if (pack) return { mode: 'insights_only', reason: pack };
+    const problem = trainerProblem();
+    if (problem) return { mode: 'insights_only', reason: problem };
     return { mode: 'weights', reason: null };
   }
 

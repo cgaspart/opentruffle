@@ -171,6 +171,24 @@ describe('Dream without the eval pack (L12, L18)', () => {
     await h?.close();
   });
 
+  it('stays insights-only when opentruffle does not manage the engines, whatever the pack', async () => {
+    h = harness({ requireEvalPack: true });
+    seedHistory(h);
+    writePack(h.dream.ctx.paths.evals);
+    expect(h.dream.status().mode).toBe('weights');
+    h.dream.ctx.config.engines.supervisor = 'none';
+    const st = h.dream.status();
+    expect(st.mode).toBe('insights_only');
+    expect(st.mode_reason).toMatch(/engines run outside opentruffle/);
+    expect(st.mode_reason).not.toContain('install.sh');
+
+    await h.dream.runNow();
+    await h.dream.whenIdle();
+    expect(h.dream.store.dreams()[0]?.status).toBe('skipped');
+    expect(h.trainer.calls).toHaveLength(0);
+    expect(h.supervisor.calls).toHaveLength(0);
+  });
+
   it('runs insights-only with the reason instead of stopping the engines for a doomed night', async () => {
     h = harness({ requireEvalPack: true });
     seedHistory(h);
