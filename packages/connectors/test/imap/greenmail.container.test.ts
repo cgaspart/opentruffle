@@ -25,6 +25,33 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
   const connFor = (user: string, password = 'pw') =>
     fakeConn({ appId: IMAP_APP_ID, secrets: secretsFor(user, password) });
 
+  /** An IMAP session, retried while the server refuses the login. */
+  const signIn = async (user: string, timeoutMs = 30_000): Promise<ImapFlow> => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const client = new ImapFlow({
+        host: c.host,
+        port: imapPort,
+        secure: false,
+        doSTARTTLS: false,
+        auth: { user: `${user}@example.com`, pass: 'pw' },
+        logger: false,
+      });
+      try {
+        await client.connect();
+        return client;
+      } catch (err) {
+        client.close();
+        const { authenticationFailed, responseText } = err as { authenticationFailed?: boolean; responseText?: string };
+        if (!authenticationFailed) throw err;
+        if (Date.now() >= deadline) {
+          throw new Error(`GreenMail kept refusing ${user}: ${responseText ?? 'no reason given'}`, { cause: err });
+        }
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  };
+
   beforeAll(async () => {
     c = startContainer(IMAGE, [3025, 3143], {
       GREENMAIL_OPTS:
@@ -34,16 +61,10 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
     smtpPort = c.port(3025);
     await waitForBanner(c.host, imapPort, '* OK');
     await waitForBanner(c.host, smtpPort, '220');
+    // GreenMail greets before it has added its users, so log in until each one is known.
+    await (await signIn('ann')).logout();
     // A folder to move into (the app does not create folders).
-    const admin = new ImapFlow({
-      host: c.host,
-      port: imapPort,
-      secure: false,
-      doSTARTTLS: false,
-      auth: { user: 'me@example.com', pass: 'pw' },
-      logger: false,
-    });
-    await admin.connect();
+    const admin = await signIn('me');
     await admin.mailboxCreate('Projects');
     await admin.logout();
   }, 120_000);
