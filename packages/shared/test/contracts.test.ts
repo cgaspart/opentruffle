@@ -447,7 +447,7 @@ describe('domain schemas', () => {
     expect(c.server.port).toBe(7300);
     expect(defaultSettings().dream.window).toEqual(['01:00', '07:00']);
     // toml dream keys are first-boot seeds only; settings are authoritative.
-    expect(c.dream).toEqual({ trainer_image: 'ghcr.io/opentruffle/dream-trainer:latest' });
+    expect(c.dream).toEqual({ trainer_image: 'ghcr.io/cgaspart/dream-trainer:latest' });
     expect(settingsSeedFromConfig(c)).toEqual({});
     expect(settingsSeedFromConfig(OtConfig.parse({ dream: { window: ['02:00', '06:00'] } })).dream).toEqual({
       ...defaultSettings().dream,

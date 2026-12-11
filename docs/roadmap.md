@@ -7,7 +7,7 @@ broader platform support. For exact test coverage and known limitations, see
 
 ```mermaid
 flowchart LR
-  m1["v0.1 · Hardware Proof<br/>Fix engine pins<br/>First Strix Halo install<br/>First signed release"]
+  m1["v0.1 · Hardware Proof<br/>Fix engine pins<br/>Strix Halo on Omarchy<br/>First signed release"]
   m2["v0.2 · Dream Proof & Reach<br/>7-Night Dream experiment<br/>Verified hardware matrix<br/>64 GB & CUDA profiles"]
   m3["v1.0 · Daily Appliance<br/>Rebase Dreams (L22)<br/>Signed App Catalog<br/>iMessage, WA & tray app"]
   m4["v2.0 · Next-Gen<br/>Attention-masked Dream<br/>Native iOS widgets<br/>Unified inbox"]
@@ -17,16 +17,17 @@ flowchart LR
 
 ## Milestone 1 — `v0.1.0`: Hardware proof & first signed release (Current focus)
 
-Goal: get a verified, signed, one-script install running on real AMD Strix Halo 128 GB hardware.
+Goal: a signed release, and a verified install on real AMD Strix Halo 128 GB hardware running
+Omarchy.
 
-- [ ] **Fix `llama.cpp` engine pin** (`deploy/engines/versions.env`, `packages/inference`): move from
-  `b9658` to a Qwen4-capable tag (`>= b12969`) and migrate `--no-mmap` to `--load-mode`.
-- [ ] **Fix Gufo engine image pin** (`deploy/containers/gufo.Containerfile`,
+- [x] **Fix `llama.cpp` engine pin** (`deploy/engines/versions.env`, `packages/inference`): moved
+  from `b9658` to `b13146`, and from `--no-mmap` to `--load-mode`.
+- [x] **Fix Gufo engine image pin** (`deploy/containers/gufo.Containerfile`,
   `deploy/engines/gufo.env`): align release asset format and CLI flags with upstream Linux builds.
-- [ ] **Pin speech & reranker digests** so every downloaded model artifact is verified by recorded
+- [x] **Pin speech & reranker digests** so every downloaded model artifact is verified by recorded
   SHA-256 rather than floating tags.
-- [ ] **Real Strix Halo verification**: complete a clean install on Ubuntu 26.04 LTS / Fedora 44,
-  pass `ot doctor`, `pnpm test:hw`, LoRA hot-swap, air-gap firewall checks, and `ot dream doctor`.
+- [x] **Real Strix Halo verification on Omarchy**: desktop install, `ot doctor`, the engine contract
+  suite, voice, web search and the browser ([benchmarks.md](benchmarks.md#measured)).
 - [ ] **Publish `v0.1.0`**: publish public GHCR container images, minisign-verified `install.sh`,
   release tarball, and the release signing public key in the repository.
 
@@ -34,6 +35,8 @@ Goal: get a verified, signed, one-script install running on real AMD Strix Halo 
 
 Goal: prove nightly on-device learning publicly and expand beyond 128 GB Strix Halo.
 
+- [ ] **Appliance verification**: complete a clean install on Ubuntu 26.04 LTS / Fedora 44, pass all
+  of `pnpm test:hw`, LoRA hot-swap, air-gap firewall checks, and `ot dream doctor`.
 - [ ] **Publish the 7-Night Dream Personalization Experiment** ([docs/benchmarks.md](benchmarks.md)):
   open code, eval scores with RAG off, power draw, and before/after demo video.
 - [ ] **Populate the public Hardware Compatibility Matrix** ([docs/hardware.md](hardware.md)) with

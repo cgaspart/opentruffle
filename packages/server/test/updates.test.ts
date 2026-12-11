@@ -222,7 +222,7 @@ describe('Updates', () => {
   it('follows prereleases on non-stable channels and records "up to date"', async () => {
     const u = updates({ channel: 'beta', download: false });
     const info = await u.check();
-    expect(fetched[0]).toBe('https://api.example/repos/opentruffle/opentruffle/releases?per_page=10');
+    expect(fetched[0]).toBe('https://api.example/repos/cgaspart/opentruffle/releases?per_page=10');
     expect(info).toMatchObject({ latest: '1.1.0', available: true, downloaded: false });
     release = { tag_name: 'v0.9.0' };
     expect(await u.check()).toMatchObject({ latest: '0.9.0', available: false });

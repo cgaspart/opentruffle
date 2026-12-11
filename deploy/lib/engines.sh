@@ -353,7 +353,7 @@ ot_core_engine_args() {
     -m "$model" \
     --mmproj "$mmproj" \
     -ot per_layer_token_embd=CPU \
-    -ngl 999 -fa on --no-mmap --jinja \
+    -ngl 999 -fa on --load-mode none --jinja \
     -c "$ctx" -np "$parallel" \
     -b "$OT_CORE_BATCH" -ub "$OT_CORE_UBATCH" \
     --spec-type draft-mtp --spec-draft-n-max "$OT_CORE_SPEC_DRAFT_N_MAX" \

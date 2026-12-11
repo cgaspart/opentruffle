@@ -8,7 +8,7 @@
 
 [Unit]
 Description=opentruffle core
-Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
 After=network-online.target podman.socket
 Wants=podman.socket
 

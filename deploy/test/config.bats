@@ -62,9 +62,9 @@ setup() {
 @test "release repository: OT_GITHUB_REPO, else [updates] repo, else upstream; recorded in the toml" {
   ot_load release
   unset OT_GITHUB_REPO OT_RELEASE_BASE_URL OT_RELEASE_LATEST_URL
-  [ "$(ot_github_repo)" = opentruffle/opentruffle ]
+  [ "$(ot_github_repo)" = cgaspart/opentruffle ]
   run ot_render_toml standard true "" 991
-  [[ "$output" == *$'channel = "stable"\n# GitHub repository (owner/name) whose signed releases core and install.sh use.\nrepo = "opentruffle/opentruffle"'* ]]
+  [[ "$output" == *$'channel = "stable"\n# GitHub repository (owner/name) whose signed releases core and install.sh use.\nrepo = "cgaspart/opentruffle"'* ]]
 
   # A fork's install records its repository; later commands follow the config.
   OT_GITHUB_REPO=me/opentruffle-fork ot_config_write standard true "" 0

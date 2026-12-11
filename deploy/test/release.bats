@@ -163,7 +163,7 @@ fake_node_mirror() {
 }
 
 @test "image references: repo, pinned digest reference, local tag" {
-  [ "$(ot_image_repo ghcr.io/opentruffle/llama-vulkan:b9658)" = ghcr.io/opentruffle/llama-vulkan ]
+  [ "$(ot_image_repo ghcr.io/opentruffle/llama-vulkan:b13146)" = ghcr.io/opentruffle/llama-vulkan ]
   [ "$(ot_image_repo localhost:5000/team/img:1.0)" = localhost:5000/team/img ]
   [ "$(ot_image_repo localhost:5000/team/img)" = localhost:5000/team/img ]
   [ "$(ot_image_repo docker.io/searxng/searxng:2026.12.1@sha256:abc)" = docker.io/searxng/searxng ]
@@ -186,7 +186,7 @@ fake_node_mirror() {
   digest=$(jq -r '.images["llama-vulkan"].digest' "$BATS_TEST_TMPDIR/x/release-manifest.json")
   grep -qx "podman pull --quiet ghcr.io/opentruffle/llama-vulkan@$digest" "$STUB_LOG"
   grep -qx "podman tag ghcr.io/opentruffle/llama-vulkan@$digest localhost/opentruffle/llama-vulkan:current" "$STUB_LOG"
-  grep -qx "podman tag ghcr.io/opentruffle/llama-vulkan@$digest ghcr.io/opentruffle/llama-vulkan:b9658" "$STUB_LOG"
+  grep -qx "podman tag ghcr.io/opentruffle/llama-vulkan@$digest ghcr.io/opentruffle/llama-vulkan:b13146" "$STUB_LOG"
   gufo=$(jq -r '.images.gufo.digest' "$BATS_TEST_TMPDIR/x/release-manifest.json")
   grep -qx "podman tag ghcr.io/opentruffle/gufo@$gufo localhost/opentruffle/gufo:current" "$STUB_LOG"
   run grep -c '^podman pull' "$STUB_LOG"

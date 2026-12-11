@@ -245,7 +245,8 @@ describe('ot-llm-core quadlet and llama-core.env', () => {
     expect(core.flags.get('-ngl')).toBe('999');
     expect(core.flags.get('-fa')).toBe('on');
     expect(core.flags.get('--spec-type')).toBe('draft-mtp');
-    for (const f of ['--no-mmap', '--jinja', '--metrics', '--slots']) expect(core.flags.get(f)).toBe(true);
+    expect(core.flags.get('--load-mode')).toBe('none');
+    for (const f of ['--jinja', '--metrics', '--slots']) expect(core.flags.get(f)).toBe(true);
     expect(core.args).not.toContain('--embedding');
   });
 

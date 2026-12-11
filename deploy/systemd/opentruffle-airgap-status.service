@@ -6,7 +6,7 @@
 
 [Unit]
 Description=opentruffle air-gap status snapshot
-Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
 
 [Service]
 Type=oneshot

@@ -70,7 +70,7 @@ describe('system routes: updates and storage', () => {
       downloading_version: '9.9.0',
       enabled: false,
     });
-    expect(rf.calls[0]).toBe(`${API}/repos/opentruffle/opentruffle/releases/latest`);
+    expect(rf.calls[0]).toBe(`${API}/repos/cgaspart/opentruffle/releases/latest`);
     release();
     await until(async () => (await c.req('GET', '/api/system/updates')).body.downloaded === true);
     expect((await c.req('GET', '/api/system/updates')).body).toMatchObject({ downloading: false });

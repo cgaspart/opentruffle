@@ -322,7 +322,7 @@ llama-server \
   -m /models/core/Qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
   --mmproj /models/core/Qwen4-35B-A3B/mmproj-BF16.gguf \
   -ot per_layer_token_embd=CPU \
-  -ngl 999 -fa on --no-mmap --jinja \
+  -ngl 999 -fa on --load-mode none --jinja \
   -c 524288 -np 4 \
   -b 2048 -ub 2048 \
   --spec-type draft-mtp --spec-draft-n-max 2 \

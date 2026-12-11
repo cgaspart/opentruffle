@@ -10,7 +10,7 @@
 
 [Unit]
 Description=opentruffle air-gap mode (nftables per-UID egress drop)
-Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
 After=nftables.service firewalld.service ufw.service
 # nftables.service stops and reloads with `nft flush ruleset`, which removes this table with every
 # other one, while this unit (oneshot, RemainAfterExit) would go on saying "active". PartOf restarts

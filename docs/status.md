@@ -11,10 +11,10 @@ does; this page lists how far you can trust it.
 implemented and covered by automated tests against fakes. Two facts outweigh everything else on
 this page:
 
-- **Nothing has run on Strix Halo hardware.** The project was developed on machines without a
-  Strix Halo GPU. Everything that needs the GPU, Podman or systemd sits behind an interface and is
-  tested with a fake. The real model's answer quality, speed and memory use, a real install, a
-  real Dream night and the air-gap rules on a real box are all unverified.
+- **One Strix Halo box has run it, as an Omarchy desktop install.** Chat, memory, vision, voice,
+  web search and the browser work there ([benchmarks.md](benchmarks.md#measured)). The appliance
+  install (Ubuntu, Fedora), a real Dream night, LoRA hot-swap and the air-gap rules are all
+  unverified.
 - **Nothing is published.** There is no signed release, no published container image, no signing
   key and no app catalog index. To install on a box you would build a release from your own fork
   ([install.md](install.md#install)), and the release pipeline does not complete today (see
@@ -42,7 +42,8 @@ Notes on this table:
   and macOS with Node 22 and 26; the cross-view journeys (`pnpm test:e2e`); the container tier;
   and the Dream trainer's CPU tests. **The PWA's per-view Playwright suites are not in CI.** They
   are run by hand ([development.md](development.md#tests)).
-- **The hardware tier has never run.** `pnpm test:hw` (`deploy/test/hw.sh`) is written for an
+- **The hardware tier has never passed in full.** The engine contract suite and the speed benchmark
+  pass on an Omarchy desktop install; the LoRA and Dream steps have not run. `pnpm test:hw` (`deploy/test/hw.sh`) is written for an
   installed box: the engine contract suite, `ot doctor`, a speed comparison against the
   install-time baseline, a LoRA hot-swap and the Dream smoke test.
 - **`mock-llm` is a script, not a model.** Tests that pass against it show that the plumbing
@@ -84,24 +85,13 @@ was found on hardware.
 
 - **No release, image or app catalog is published.** The App Store in Settings → Apps is empty
   until a catalog index exists. Installing an app from a local folder, a git URL, an OCI image or
-  a remote MCP URL works. The built-in default names (`opentruffle/opentruffle` on GitHub,
-  `ghcr.io/opentruffle`) have nothing published under them, so always set
-  `OT_GITHUB_REPO=<owner>/opentruffle` when you install from a fork.
-- **The release pipeline has never produced a release, and cannot as the repository stands.**
-  `release.yml` first builds every container image, and two engine pins are not ready:
+  a remote MCP URL works. The built-in defaults are `cgaspart/opentruffle` on GitHub and
+  `ghcr.io/cgaspart`; set `OT_GITHUB_REPO=<owner>/opentruffle` when you install from a fork.
+- **The release pipeline has never produced a release.** `release.yml` first builds every
+  container image, and one engine is not ready:
   - **Gufo.** The image is based on upstream's own runtime image and passes the flags that
     version documents, but no model has been loaded with it yet. Gufo 0.40.0 documents only the Q4
     weights of Qwen4 35B-A3B, and the `turbo` profile loads Q6.
-  - **llama.cpp.** `deploy/engines/versions.env` pins tag `b9658`, which is older than upstream's
-    support for Qwen4 (tag `b12969`, the one the Dream trainer image already pins). The pinned
-    engine cannot load the default model. Moving the pin is not a one-line change: the newer tag
-    replaced `--no-mmap`, which the launch files and `packages/inference` pass, with
-    `--load-mode`.
-- **Speech models and the reranker are not pinned by digest.** The three speech models are
-  downloaded from rolling GitHub release tags of `k2-fsa/sherpa-onnx` with no recorded sha256, and
-  the reranker is fetched at revision `main`. The checksum the downloader compares against comes
-  from the same server at download time, so it proves the transfer, not the content. The chat and
-  embedding models are pinned to a commit.
 - **`install.sh` carries the key it verifies the release with.** A downloaded `install.sh` must
   itself be verified against a key you got somewhere else
   ([install.md](install.md#install)).

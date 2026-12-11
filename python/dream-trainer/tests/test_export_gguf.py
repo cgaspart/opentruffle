@@ -2,7 +2,7 @@
 
 Unit tests drive :func:`convert_adapter` through injected runners and the fake converter in
 ``tests/fixtures/fake_llama_cpp``. Tests marked ``llamacpp`` run llama.cpp's real
-``convert_lora_to_gguf.py`` at tag b12969 (the one the trainer image pins): from ``OT_LLAMA_CPP_DIR``
+``convert_lora_to_gguf.py`` at tag b13146 (the one the trainer image pins): from ``OT_LLAMA_CPP_DIR``
 when set, otherwise from a sparse checkout the ``real_llama_cpp`` fixture fetches into the user
 cache (see ``conftest.py``). In CI a missing converter fails the run instead of skipping.
 """

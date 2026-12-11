@@ -193,11 +193,11 @@ Once `v0.1.0` is published, installing from a signed release is a verified boots
 ```sh
 curl -fsSLO https://github.com/cgaspart/opentruffle/releases/latest/download/install.sh
 curl -fsSLO https://github.com/cgaspart/opentruffle/releases/latest/download/install.sh.minisig
-minisign -Vm install.sh -P <release-public-key>
+minisign -Vm install.sh -P RWQAXWOAwP1BmMHmbmhwnYgxJkhnBez2w9VmvHl4L75jYojK9i+bRM/O
 sudo bash install.sh
 ```
 
-> **Note:** No official release is published yet because two upstream engine pins (`llama.cpp` Qwen4 tag + Gufo archive/flags) and real Strix Halo validation are still in progress. Today you can install directly from source with `./install.sh` / `sudo bash deploy/install.sh --from-source`, or build a signed release from a fork — see [docs/omarchy.md](docs/omarchy.md) for Omarchy-specific setup and [docs/install.md](docs/install.md) for full appliance operations, profiles, Tailscale, air-gap mode, backups, and security notes (finish onboarding immediately after install, or pass `--no-lan`).
+> **Note:** No official release is published yet. Today you can install directly from source with `./install.sh` / `sudo bash deploy/install.sh --from-source`, or build a signed release from a fork — see [docs/omarchy.md](docs/omarchy.md) for Omarchy-specific setup and [docs/install.md](docs/install.md) for full appliance operations, profiles, Tailscale, air-gap mode, backups, and security notes (finish onboarding immediately after install, or pass `--no-lan`).
 
 ## Roadmap
 

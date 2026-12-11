@@ -1,11 +1,11 @@
-# ghcr.io/opentruffle/llama-vulkan:<llama.cpp tag> (spec §2.4)
+# ghcr.io/cgaspart/llama-vulkan:<llama.cpp tag> (spec §2.4)
 #
 # llama.cpp `llama-server` built with the Vulkan backend on Fedora 44 (Mesa 26
 # RADV). Used by ot-llm-core and ot-llm-embed. Build from the repository root:
 #
 #   podman build -f deploy/containers/llama-vulkan.Containerfile \
 #     --build-arg LLAMA_CPP_TAG=$(sed -n 's/^OT_LLAMA_CPP_TAG=//p' deploy/engines/versions.env) \
-#     -t ghcr.io/opentruffle/llama-vulkan:<tag> .
+#     -t ghcr.io/cgaspart/llama-vulkan:<tag> .
 #
 # The tag is pinned per release in deploy/engines/versions.env and its digest
 # is recorded in release-manifest.json. The build fails when the pinned
@@ -61,7 +61,7 @@ ARG LLAMA_CPP_TAG
 ARG MESA_MIN=26.0
 LABEL org.opencontainers.image.title="opentruffle llama-vulkan" \
       org.opencontainers.image.description="llama.cpp llama-server (Vulkan RADV) for opentruffle" \
-      org.opencontainers.image.source="https://github.com/opentruffle/opentruffle" \
+      org.opencontainers.image.source="https://github.com/cgaspart/opentruffle" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
       io.opentruffle.llama-cpp.tag="${LLAMA_CPP_TAG}"
 RUN dnf install -y --setopt=install_weak_deps=False \
@@ -80,7 +80,7 @@ ENV PATH=/opt/llama/bin:$PATH \
 # must exist.
 RUN help=$(llama-server --help 2>&1) \
     && for flag in --host --port --alias --model --mmproj --override-tensor --n-gpu-layers --flash-attn \
-         --no-mmap --jinja --ctx-size --parallel --batch-size --ubatch-size --spec-type --spec-draft-n-max \
+         --load-mode --jinja --ctx-size --parallel --batch-size --ubatch-size --spec-type --spec-draft-n-max \
          --cache-reuse --slot-save-path --reasoning-format --metrics --slots --lora --lora-init-without-apply \
          --embedding --pooling --reranking; do \
          printf '%s\n' "$help" | grep -q -- "$flag" || { echo "llama-server ${LLAMA_CPP_TAG} lacks $flag" >&2; exit 1; }; \

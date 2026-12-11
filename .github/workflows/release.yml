@@ -25,7 +25,7 @@ name: release
 #                           (deploy/lib/evals.sh). The box never downloads eval data.
 #
 # Secrets: MINISIGN_SECRET_KEY (the secret key file contents, created without a
-# password: minisign -G -W), HF_TOKEN (a Hugging Face read token from an account
+# password: minisign -G -W, with -E on minisign 2), HF_TOKEN (a Hugging Face read token from an account
 # that accepted the FLORES+ terms: the pack's gated multilingual metric) and the
 # repository variable MINISIGN_PUBLIC_KEY (the base64 key line of minisign.pub).
 

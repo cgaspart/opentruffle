@@ -63,7 +63,7 @@ ot_bootstrap() {
         v = $0; sub(/^[^=]*=[[:space:]]*"/, "", v); sub(/".*$/, "", v); print v; exit
       }' "$config")
   fi
-  repo=${repo:-opentruffle/opentruffle}
+  repo=${repo:-cgaspart/opentruffle}
   [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && "${repo#*/}" != . && "${repo#*/}" != .. ]] || {
     echo "error: invalid GitHub repository '$repo' (expected owner/name)" >&2
     exit 1
