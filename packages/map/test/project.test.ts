@@ -57,8 +57,9 @@ describe('layout (UMAP projection)', () => {
     expect(ok).toBeGreaterThanOrEqual(98);
   });
 
-  it('warm-starts from previous coordinates so the layout stays put', () => {
-    const data = blobs(4, 25, 9);
+  // Several data sets: UMAP's optimisation is chaotic, so one seed can stay put by luck.
+  it.each([4, 5, 9, 14])('warm-starts from previous coordinates so the layout stays put (seed %i)', (seed) => {
+    const data = blobs(4, 25, seed);
     const first = layout({ data, n: 100, dim: MAP_DIM, prev: null, mode: 'full' });
     const second = layout({ data, n: 100, dim: MAP_DIM, prev: first, mode: 'full' });
     const groups = [0, 1, 2, 3].map((g) => Array.from({ length: 25 }, (_, k) => k * 4 + g));
