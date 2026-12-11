@@ -3,9 +3,9 @@
 Thank you for looking at the project. Contributions of every size are welcome: bug reports, fixes,
 documentation, new connectors and apps, and above all results from real hardware.
 
-opentruffle is pre-release and **has not yet run on its initial target hardware (AMD Strix Halo)**. It was
-developed on machines without that GPU, with everything that needs the GPU, Podman or systemd
-behind a fake. If you own a Ryzen AI Max+ 395 machine (or another Linux GPU box you want to test),
+opentruffle is at its first release and **has run on only one machine with its target hardware (AMD
+Strix Halo), as a desktop install**. It was developed mostly on machines without that GPU, with
+everything that needs the GPU, Podman or systemd behind a fake. If you own a Ryzen AI Max+ 395 machine (or another Linux GPU box you want to test),
 running preflight or the installer and telling us what happened is the most valuable thing you can do. See
 [Reporting results from real hardware](#reporting-results-from-real-hardware) and
 [docs/hardware.md](docs/hardware.md).

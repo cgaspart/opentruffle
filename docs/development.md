@@ -330,8 +330,8 @@ The tier needs Linux with rootless Podman, and Docker for the GreenMail and Radi
 - `pnpm test:real` runs the inference contract suite (`packages/inference/test/contract.ts`)
   against the server at `OT_ENGINE_URL`, and embeddings against `OT_EMBED_URL` when set. It is
   the same suite `mock-llm` passes in `pnpm test`, which is what keeps the mock from drifting.
-- `pnpm test:hw` (`deploy/test/hw.sh`) is for an installed Strix Halo box. It has never been run
-  on one. [install.md](install.md#for-developers) describes what it does.
+- `pnpm test:hw` (`deploy/test/hw.sh`) is for an installed Strix Halo box. It has never
+  passed in full on one ([status.md](status.md#what-is-tested)). [install.md](install.md#for-developers) describes what it does.
 
 ### Dream trainer
 

@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-5546cc?style=flat-square" alt="License: AGPL-3.0"></a>
-  <a href="docs/status.md"><img src="https://img.shields.io/badge/status-pre--release-b8613f?style=flat-square" alt="Status: Pre-release"></a>
+  <a href="https://github.com/cgaspart/opentruffle/releases/latest"><img src="https://img.shields.io/github/v/release/cgaspart/opentruffle?style=flat-square&color=b8613f" alt="Latest release"></a>
   <a href="https://github.com/cgaspart/opentruffle/discussions"><img src="https://img.shields.io/badge/community-Discussions-8f7df2?style=flat-square" alt="GitHub Discussions"></a>
   <a href="https://codespaces.new/cgaspart/opentruffle?quickstart=1"><img src="https://img.shields.io/badge/sandbox-Open_in_Codespaces-1f6f5c?style=flat-square" alt="Open in GitHub Codespaces"></a>
 </p>
@@ -41,7 +41,7 @@
 - **Built for your homelab.** Turn a compact mini-PC into a personal AI server with a phone-first PWA, `ot` CLI, OpenAI-compatible `/v1` API, and an MCP server at `/mcp` for coding agents. AMD Strix Halo (128 GB unified memory) is our initial reference hardware, with broader hardware support on the roadmap.
 
 > [!WARNING]
-> **Pre-release — real hardware validation is next.** Every v1 feature is implemented and covered by ~2,800 automated tests, Playwright UI suites, container tests, and Dream trainer CPU tests — all against scripted mocks and fakes. Real Strix Halo hardware verification, real-model benchmarks, and the first signed `v0.1.0` release are our immediate next milestone. You can explore the full system today in the [synthetic sandbox](#try-the-sandbox) with no GPU. See [docs/status.md](docs/status.md) for what is verified and what is not, or submit a [hardware report](CONTRIBUTING.md#reporting-results-from-real-hardware) if you own target hardware.
+> **`v0.1.0` is an early release, tested on one machine.** Chat, memory, vision, voice, web search and the browser work on a real Strix Halo box running the Omarchy desktop install ([measured results](docs/benchmarks.md#measured)). **Not yet tested on hardware:** the appliance install, Ubuntu and Fedora, a real Dream night, and air-gap mode. You can explore the full system in the [synthetic sandbox](#try-the-sandbox) with no GPU. See [docs/status.md](docs/status.md) for the details, or send a [hardware report](CONTRIBUTING.md#reporting-results-from-real-hardware) from your machine.
 
 ## Why Dream is different
 
@@ -164,13 +164,13 @@ See [docs/features.md](docs/features.md) for the complete inventory with exact s
 
 **AMD Ryzen AI MAX+ 395 (Strix Halo, 128 GB unified memory)** is our initial reference hardware — it fits a 35B MoE model, embeddings, reranker, and nightly QLoRA training inside one quiet mini-PC (~85 W sustained). It is our starting point, not the limit of what opentruffle aims to support.
 
-| Platform                                                                                  | Memory            | Inference                     | Nightly Dream           | Status                                         |
-| ----------------------------------------------------------------------------------------- | ----------------- | ----------------------------- | ----------------------- | ---------------------------------------------- |
-| **AMD Strix Halo (`gfx1151`)** (GMKtec EVO-X2, Framework Desktop, Minisforum, Asus, etc.) | 128 GB unified    | `llama.cpp` Vulkan / Gufo     | ROCm QLoRA              | **Initial target — awaiting hardware reports** |
-| **AMD Strix Halo (`gfx1151`)**                                                            | 64 GB unified     | `lean` profile                | Planned (smaller base)  | **Planned**                                    |
-| **Linux + NVIDIA GPU(s)**                                                                 | 24–48+ GB VRAM    | OpenAI-compatible / CUDA      | Planned                 | **Community-tracked**                          |
-| **Apple Silicon (macOS)**                                                                 | 64–128 GB unified | Dev / external `llama-server` | Planned (MLX / PyTorch) | **Dev & sandbox today**                        |
-| **Any macOS / Linux laptop**                                                              | 8 GB+ RAM         | Scripted mock LLM             | Simulated               | **Works today (`pnpm demo`)**                  |
+| Platform                                                                                  | Memory            | Inference                     | Nightly Dream           | Status                                  |
+| ----------------------------------------------------------------------------------------- | ----------------- | ----------------------------- | ----------------------- | --------------------------------------- |
+| **AMD Strix Halo (`gfx1151`)** (GMKtec EVO-X2, Framework Desktop, Minisforum, Asus, etc.) | 128 GB unified    | `llama.cpp` Vulkan / Gufo     | ROCm QLoRA              | **Desktop install verified on Omarchy** |
+| **AMD Strix Halo (`gfx1151`)**                                                            | 64 GB unified     | `lean` profile                | Planned (smaller base)  | **Planned**                             |
+| **Linux + NVIDIA GPU(s)**                                                                 | 24–48+ GB VRAM    | OpenAI-compatible / CUDA      | Planned                 | **Community-tracked**                   |
+| **Apple Silicon (macOS)**                                                                 | 64–128 GB unified | Dev / external `llama-server` | Planned (MLX / PyTorch) | **Dev & sandbox today**                 |
+| **Any macOS / Linux laptop**                                                              | 8 GB+ RAM         | Scripted mock LLM             | Simulated               | **Works today (`pnpm demo`)**           |
 
 See the full **[Hardware Compatibility Matrix](docs/hardware.md)** (BIOS settings, OS/kernel requirements, tested devices table) and **[Benchmarks & 7-Night Dream Experiment](docs/benchmarks.md)** for target numbers, measurement protocols, and how to submit results from your machine.
 
@@ -188,7 +188,7 @@ cd opentruffle
 ./install.sh appliance                 # full Strix Halo appliance install (--from-source)
 ```
 
-Once `v0.1.0` is published, installing from a signed release is a verified bootstrap script:
+To install the full appliance from the [signed release](https://github.com/cgaspart/opentruffle/releases/latest), check the installer's signature, then run it. The appliance install changes your kernel command line and **has not been tested on real hardware yet**; `bash deploy/install.sh --dry-run` from a checkout shows every change first:
 
 ```sh
 curl -fsSLO https://github.com/cgaspart/opentruffle/releases/latest/download/install.sh
@@ -197,13 +197,13 @@ minisign -Vm install.sh -P RWQAXWOAwP1BmMHmbmhwnYgxJkhnBez2w9VmvHl4L75jYojK9i+bR
 sudo bash install.sh
 ```
 
-> **Note:** No official release is published yet. Today you can install directly from source with `./install.sh` / `sudo bash deploy/install.sh --from-source`, or build a signed release from a fork — see [docs/omarchy.md](docs/omarchy.md) for Omarchy-specific setup and [docs/install.md](docs/install.md) for full appliance operations, profiles, Tailscale, air-gap mode, backups, and security notes (finish onboarding immediately after install, or pass `--no-lan`).
+> **Note:** On a desktop, use `./install.sh` from a git checkout instead: it needs no root and no kernel change — see [docs/omarchy.md](docs/omarchy.md) for Omarchy-specific setup and [docs/install.md](docs/install.md) for full appliance operations, profiles, Tailscale, air-gap mode, backups, and security notes (finish onboarding immediately after install, or pass `--no-lan`).
 
 ## Roadmap
 
 ```mermaid
 flowchart LR
-  v01["v0.1 · Hardware Proof<br/>Fix engine pins<br/>Real Strix Halo install<br/>First signed release"]
+  v01["v0.1 · Hardware Proof ✓<br/>Engine pins fixed<br/>Strix Halo on Omarchy<br/>First signed release"]
   v02["v0.2 · Dream Proof & Reach<br/>7-night Dream benchmark<br/>Public hardware matrix<br/>64 GB & CUDA profiles"]
   v10["v1.0 · Daily Appliance<br/>Rebase Dreams (L22)<br/>App catalog & iMessage/WA<br/>Desktop tray app"]
   v20["v2.0 · Next-Gen<br/>Masked Dream training<br/>Native iOS widgets<br/>Unified inbox"]
@@ -211,8 +211,8 @@ flowchart LR
   v01 --> v02 --> v10 --> v20
 ```
 
-- **Now (`0.0.0` → `v0.1.0`):** Fix `llama.cpp` (`--load-mode`) and Gufo release pins, verify installer + `ot doctor` + `pnpm test:hw` on real Strix Halo hardware, publish the first signed release and container images.
-- **Next (`v0.2.0`):** Run and publish the open [7-Night Dream Personalization Experiment](docs/benchmarks.md#7-night-dream-personalization-experiment) (code, power draw, eval scores, before/after video), publish verified hardware reports, broaden hardware profiles beyond 128 GB Strix Halo.
+- **Released ([`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0)):** First signed release and public container images, with the desktop install verified on a Strix Halo machine running Omarchy.
+- **Now (`v0.2.0`):** Verify the appliance install on Ubuntu and Fedora, run and publish the open [7-Night Dream Personalization Experiment](docs/benchmarks.md#7-night-dream-personalization-experiment) (code, power draw, eval scores, before/after video), collect hardware reports, and broaden hardware profiles beyond 128 GB Strix Halo.
 - **Then (`v1.0` → `v2.0`):** Rebase Dreams onto newer base models, signed App Store catalog, iMessage/WhatsApp connectors, Tauri tray app, experimental attention-masked Dream training, native iOS widgets.
 
 See [docs/roadmap.md](docs/roadmap.md) and [docs/status.md](docs/status.md) for the complete milestone breakdown and known limits.

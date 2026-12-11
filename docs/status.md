@@ -7,7 +7,8 @@ does; this page lists how far you can trust it.
 
 ## Where the project stands
 
-**Pre-release (0.0.0).** Every feature the [design spec](design-spec.md) marks for v1 is
+**First release: [`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0), 11 December
+2026.** Every feature the [design spec](design-spec.md) marks for v1 is
 implemented and covered by automated tests against fakes. Two facts outweigh everything else on
 this page:
 
@@ -15,10 +16,10 @@ this page:
   web search and the browser work there ([benchmarks.md](benchmarks.md#measured)). The appliance
   install (Ubuntu, Fedora), a real Dream night, LoRA hot-swap and the air-gap rules are all
   unverified.
-- **Nothing is published.** There is no signed release, no published container image, no signing
-  key and no app catalog index. To install on a box you would build a release from your own fork
-  ([install.md](install.md#install)), and the release pipeline does not complete today (see
-  [Releases and installation](#releases-and-installation)).
+- **The release is signed, but its installer has not run on hardware.** The release tarball
+  is signed and pins every container image by digest. The release's `install.sh`
+  performs the appliance install, so it is part of what is unverified
+  ([install.md](install.md#install)).
 
 Reports from people with the hardware are the most useful contribution the project can get. See
 [CONTRIBUTING.md](../CONTRIBUTING.md#reporting-results-from-real-hardware).
@@ -83,15 +84,13 @@ was found on hardware.
 
 ### Releases and installation
 
-- **No release, image or app catalog is published.** The App Store in Settings → Apps is empty
-  until a catalog index exists. Installing an app from a local folder, a git URL, an OCI image or
-  a remote MCP URL works. The built-in defaults are `cgaspart/opentruffle` on GitHub and
-  `ghcr.io/cgaspart`; set `OT_GITHUB_REPO=<owner>/opentruffle` when you install from a fork.
-- **The release pipeline has never produced a release.** `release.yml` first builds every
-  container image, and one engine is not ready:
-  - **Gufo.** The image is based on upstream's own runtime image and passes the flags that
-    version documents, but no model has been loaded with it yet. Gufo 0.40.0 documents only the Q4
-    weights of Qwen4 35B-A3B, and the `turbo` profile loads Q6.
+- **No app catalog is published.** The App Store in Settings → Apps is empty until a catalog index
+  exists. Installing an app from a local folder, a git URL, an OCI image or a remote MCP URL works.
+- **The defaults point at this project**: `cgaspart/opentruffle` on GitHub and `ghcr.io/cgaspart`.
+  Set `OT_GITHUB_REPO=<owner>/opentruffle` when you install from a fork.
+- **Gufo is untested.** Its image is based on upstream's own runtime image and passes the flags that
+  version documents, but no model has been loaded with it yet. Gufo 0.40.0 documents only the Q4
+  weights of Qwen4 35B-A3B, and the `turbo` profile loads Q6.
 - **`install.sh` carries the key it verifies the release with.** A downloaded `install.sh` must
   itself be verified against a key you got somewhere else
   ([install.md](install.md#install)).
@@ -242,5 +241,6 @@ published for these engines and models, and from arithmetic on model sizes. They
 files under [`docs/research/`](research) are dated design notes that record those sources; they
 are not maintained.
 
-No figure in this repository was measured on a box running opentruffle. When someone runs
+The only figures measured on a box running opentruffle are the ones in
+[benchmarks.md](benchmarks.md#measured), from a single machine. When someone runs
 `ot doctor` and `pnpm test:hw` on real hardware, this page is where the results belong.

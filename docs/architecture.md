@@ -586,5 +586,5 @@ The same stack (`packages/devworld/e2e/stack.ts`) doubles as a demo:
 environment variables of every test tier are in [development.md](development.md#tests).
 
 Hardware verification (performance baselines, the Dream smoke test, the memory budget, LoRA
-hot-swap) has a script, `pnpm test:hw` (`deploy/test/hw.sh`), but it has not been run on a real
-box yet. See the [project status](status.md).
+hot-swap) has a script, `pnpm test:hw` (`deploy/test/hw.sh`), but it has not passed in full on
+a real box yet. See the [project status](status.md).

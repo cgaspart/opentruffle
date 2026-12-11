@@ -77,7 +77,7 @@ If you are running Omarchy on AMD Ryzen AI MAX+ 395 (Strix Halo, 128 GB unified 
    ./install.sh appliance --dry-run
    ```
 
-3. Run the appliance installer from this checkout (uses `--from-source` automatically until signed GitHub releases are published):
+3. Run the appliance installer from this checkout (builds the code locally with `--from-source`):
 
    ```sh
    ./install.sh appliance
@@ -85,11 +85,7 @@ If you are running Omarchy on AMD Ryzen AI MAX+ 395 (Strix Halo, 128 GB unified 
    sudo bash deploy/install.sh --from-source
    ```
 
-   If a signed GitHub release is available (for example from your fork):
-
-   ```sh
-   sudo OT_GITHUB_REPO=<owner>/opentruffle bash deploy/install.sh
-   ```
+   To install the signed release instead, see [install.md](install.md#install).
 
 ### How the appliance installer integrates with Omarchy
 

@@ -22,7 +22,7 @@ targets.
 
 | Platform | Memory | Inference backend | Nightly Dream | Status |
 | --- | --- | --- | --- | --- |
-| **AMD Strix Halo (`gfx1151`, Linux x86_64)** | 128 GB unified (≥120 GiB usable) | `llama.cpp` Vulkan / Gufo ROCm | ROCm PyTorch NF4 QLoRA | **Awaiting reports** |
+| **AMD Strix Halo (`gfx1151`, Linux x86_64)** | 128 GB unified (≥120 GiB usable) | `llama.cpp` Vulkan / Gufo ROCm | ROCm PyTorch NF4 QLoRA | **Awaiting reports** (desktop install verified on Omarchy) |
 | **AMD Strix Halo (`gfx1151`, Linux x86_64)** | 64 GB unified | `lean` profile (`llama.cpp` Vulkan) | Planned (smaller base checkpoint) | **Planned** |
 | **Linux + NVIDIA GPU(s) (x86_64)** | 24–48+ GB VRAM | `llama.cpp` CUDA / OpenAI-compatible | CUDA PyTorch QLoRA | **Planned** |
 | **Linux + AMD discrete RDNA3/4 GPU** | 24–32+ GB VRAM | `llama.cpp` Vulkan / ROCm | ROCm QLoRA | **Planned** |
@@ -32,8 +32,9 @@ targets.
 ## Initial reference systems (AMD Strix Halo 128 GB)
 
 Every system below uses the AMD Ryzen AI MAX+ 395 (`gfx1151`) with 128 GB unified memory and is
-expected to run the Omarchy / Arch Linux / Ubuntu 26.04 LTS / Fedora 43–44 appliance installer once `v0.1.0` engine pins
-are resolved. None has a verified report yet.
+expected to run the Omarchy / Arch Linux / Ubuntu 26.04 LTS / Fedora 43–44 appliance installer. None
+has a verified appliance report yet. One Strix Halo machine runs the Omarchy desktop install
+([measured results](benchmarks.md#measured)).
 
 | Machine | Memory | Recommended BIOS settings | Install | `ot doctor` | Dream smoke | Reports |
 | --- | --- | --- | --- | --- | --- | --- |
