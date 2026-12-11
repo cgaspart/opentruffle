@@ -55,13 +55,13 @@ describe.skipIf(!containerTests)('CalDAV against Radicale', () => {
 
   beforeAll(async () => {
     c = startContainer(IMAGE, [5232]);
-    base = `http://127.0.0.1:${c.port(5232)}`;
+    base = `http://${c.host}:${c.port(5232)}`;
     await waitForHttp(`${base}/.web/`);
     await provision('me');
     await provision('sam');
   }, 120_000);
 
-  afterAll(() => c?.stop());
+  afterAll(() => c?.stop(), 60_000);
 
   const setup = (user: string, now: () => number) => {
     const app = createCaldavApp({ now, timeZone: () => TZ });

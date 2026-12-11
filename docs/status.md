@@ -88,15 +88,10 @@ was found on hardware.
   `ghcr.io/opentruffle`) have nothing published under them, so always set
   `OT_GITHUB_REPO=<owner>/opentruffle` when you install from a fork.
 - **The release pipeline has never produced a release, and cannot as the repository stands.**
-  `release.yml` first builds every container image. Two pins do not match their upstream
-  projects. Both were checked against upstream during the pre-release review on 9 December 2026
-  and not checked again for this document:
-  - **Gufo.** `deploy/containers/gufo.Containerfile` downloads
-    `gufo-0.40.0-linux-x86_64.tar.zst`, and `images.yml` fetches a `SHA256SUMS` file for it. The
-    upstream v0.40.0 release has neither (it ships a Windows archive and a `.deb`), and the
-    `gufo serve` options in `deploy/engines/gufo.env` are not ones that version accepts. The
-    image build fails, so no release can be built, and the `turbo` and `max` profiles would not
-    start.
+  `release.yml` first builds every container image, and two engine pins are not ready:
+  - **Gufo.** The image is based on upstream's own runtime image and passes the flags that
+    version documents, but no model has been loaded with it yet. Gufo 0.40.0 documents only the Q4
+    weights of Qwen4 35B-A3B, and the `turbo` profile loads Q6.
   - **llama.cpp.** `deploy/engines/versions.env` pins tag `b9658`, which is older than upstream's
     support for Qwen4 (tag `b12969`, the one the Dream trainer image already pins). The pinned
     engine cannot load the default model. Moving the pin is not a one-line change: the newer tag

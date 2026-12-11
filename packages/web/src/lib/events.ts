@@ -4,6 +4,7 @@ import { useEffect, useRef } from 'react';
 import { api, notifyUnauthorized } from './api';
 import { findNode, type NodesData, replaceNodeIfPresent, upsertNode, upsertThread } from './convo-cache';
 import { clearCursor, createCursorWriter, loadCursor } from './event-cursor';
+import { noteLiveNode } from './live-nodes';
 import { qk } from './query';
 import { createEventStream, EventHub, type EventStream } from './sse';
 import { isTerminalRunStatus, useConnectionStore, useRunStore, useStreamStore, useUiStore } from './stores';
@@ -25,6 +26,7 @@ export function useEvent<T extends EventType>(type: T | '*', fn: (e: BusEvent<T>
 }
 
 function patchNode(qc: QueryClient, node: Node) {
+  noteLiveNode(qc, node);
   qc.setQueryData<NodesData>(qk.nodes(node.thread_id), (d) => {
     if (!d) return d;
     const existing = findNode(d, node.id);

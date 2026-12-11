@@ -2,7 +2,7 @@
 #
 # ghcr.io/opentruffle/dream-trainer:<ver>: the nightly Dream trainer (spec §4.7.3).
 #
-# Ubuntu 24.04 + Python 3.12 with the training stack proven on gfx1151 (Strix Halo):
+# Ubuntu 24.04 + Python 3.13 with the training stack proven on gfx1151 (Strix Halo):
 #   torch 2.11.0+rocm7.13 and Triton 3.6 from TheRock's gfx1151 nightly index,
 #   transformers 5.4.0, peft 0.18.1, flash-linear-attention 0.5.x (Gated DeltaNet),
 #   bitsandbytes 0.50.0.dev0 built from a pinned source commit for ROCm (BNB_ROCM_VERSION=71),
@@ -52,27 +52,31 @@ ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
 ARG LLAMA_CPP_TAG=b12969
 ARG LLAMA_CPP_COMMIT=74e7f44650e264c311e777cd894e24f9847dc050
 ARG UV_VERSION=0.13.5
+# The index keeps torch 2.11.0+rocm7.13 wheels for a few Python versions only. Ubuntu 24.04 has no
+# Python 3.13, so uv installs its own build under /opt/python.
+ARG PYTHON_VERSION=3.13
 
 ENV DEBIAN_FRONTEND=noninteractive \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1 \
-    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_PYTHON_PREFERENCE=only-managed \
     VIRTUAL_ENV=/opt/venv \
     PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl git patch build-essential cmake ninja-build \
-      python3.12 python3.12-dev python3.12-venv \
  && rm -rf /var/lib/apt/lists/*
 
 RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | env UV_INSTALL_DIR=/usr/local/bin sh \
- && uv venv --python /usr/bin/python3.12 /opt/venv
+ && uv python install "${PYTHON_VERSION}" \
+ && uv venv --python "${PYTHON_VERSION}" /opt/venv
 
 # 1. ROCm runtime + compiler, torch and its Triton from TheRock (the index serves nightlies as
-#    pre-releases). flash-linear-attention's Gated DeltaNet kernels need Triton 3.6.
+#    pre-releases, which ~=7.13.0 would exclude). flash-linear-attention's Gated DeltaNet kernels need Triton 3.6.
 RUN uv pip install --prerelease=allow --index-url "${THEROCK_INDEX}" \
-      "rocm[libraries,devel]~=${ROCM_VERSION}.0" "torch==${TORCH_VERSION}" \
+      "rocm[libraries,devel]>=${ROCM_VERSION}.0a0,<${ROCM_VERSION}.99" "torch==${TORCH_VERSION}" \
  && python -c "import torch, triton; \
 v = torch.__version__; assert v.startswith('${TORCH_VERSION}+rocm${ROCM_VERSION}'), v; \
 t = triton.__version__; assert t == '${TRITON_VERSION}' or t.startswith('${TRITON_VERSION}.'), t; \
@@ -88,7 +92,8 @@ RUN set -eu \
  && cmake -S /tmp/bnb -B /tmp/bnb/build -G Ninja \
       -DCOMPUTE_BACKEND=hip -DBNB_ROCM_ARCH="${GPU_TARGET}" -DCMAKE_HIP_ARCHITECTURES="${GPU_TARGET}" \
  && cmake --build /tmp/bnb/build \
- && uv pip install --no-deps /tmp/bnb \
+ && uv pip install /tmp/bnb \
+ && ls "${VIRTUAL_ENV}"/lib/python*/site-packages/bitsandbytes/libbitsandbytes_rocm*.so \
  && python -c "import bitsandbytes as b; assert b.__version__.startswith('0.50.0'), b.__version__; print(b.__version__)" \
  && rm -rf /tmp/bnb
 
@@ -151,9 +156,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MIOPEN_FIND_MODE=2
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates python3.12 libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1 libgomp1 \
+ && apt-get install -y --no-install-recommends ca-certificates libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1 libgomp1 \
  && rm -rf /var/lib/apt/lists/*
 
+COPY --from=build /opt/python /opt/python
 COPY --from=build /opt/venv /opt/venv
 COPY --from=build /opt/llama.cpp /opt/llama.cpp
 

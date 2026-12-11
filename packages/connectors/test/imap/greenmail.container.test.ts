@@ -15,15 +15,42 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
   const secretsFor = (user: string, password = 'pw') => ({
     email: `${user}@example.com`,
     password,
-    imap_host: '127.0.0.1',
+    imap_host: c.host,
     imap_port: String(imapPort),
-    smtp_host: '127.0.0.1',
+    smtp_host: c.host,
     smtp_port: String(smtpPort),
     security: 'none',
     name: user === 'me' ? 'Me Myself' : undefined,
   });
   const connFor = (user: string, password = 'pw') =>
     fakeConn({ appId: IMAP_APP_ID, secrets: secretsFor(user, password) });
+
+  /** An IMAP session, retried while the server refuses the login. */
+  const signIn = async (user: string, timeoutMs = 30_000): Promise<ImapFlow> => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const client = new ImapFlow({
+        host: c.host,
+        port: imapPort,
+        secure: false,
+        doSTARTTLS: false,
+        auth: { user: `${user}@example.com`, pass: 'pw' },
+        logger: false,
+      });
+      try {
+        await client.connect();
+        return client;
+      } catch (err) {
+        client.close();
+        const { authenticationFailed, responseText } = err as { authenticationFailed?: boolean; responseText?: string };
+        if (!authenticationFailed) throw err;
+        if (Date.now() >= deadline) {
+          throw new Error(`GreenMail kept refusing ${user}: ${responseText ?? 'no reason given'}`, { cause: err });
+        }
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  };
 
   beforeAll(async () => {
     c = startContainer(IMAGE, [3025, 3143], {
@@ -32,23 +59,18 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
     });
     imapPort = c.port(3143);
     smtpPort = c.port(3025);
-    await waitForBanner(imapPort, '* OK');
-    await waitForBanner(smtpPort, '220');
+    await waitForBanner(c.host, imapPort, '* OK');
+    await waitForBanner(c.host, smtpPort, '220');
+    // GreenMail greets before it has added its users, so log in until each one is known.
+    await (await signIn('ann')).logout();
     // A folder to move into (the app does not create folders).
-    const admin = new ImapFlow({
-      host: '127.0.0.1',
-      port: imapPort,
-      secure: false,
-      doSTARTTLS: false,
-      auth: { user: 'me@example.com', pass: 'pw' },
-      logger: false,
-    });
-    await admin.connect();
+    const admin = await signIn('me');
     await admin.mailboxCreate('Projects');
     await admin.logout();
   }, 120_000);
 
-  afterAll(() => c?.stop());
+  // Removing the container can take longer than the default 10 s on a busy CI runner.
+  afterAll(() => c?.stop(), 60_000);
 
   it('sends, searches, reads, flags and moves mail', async () => {
     const app = createImapApp({ idle: false });
@@ -132,7 +154,8 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
     const item = sink.items.at(-1)!;
     expect(item.content).toContain('Subject: Pushed');
     expect(item.app_id).toBe(IMAP_APP_ID);
-    expect(item.uris?.[0]).toMatch(/^imap:\/\/me%40example\.com@127\.0\.0\.1:\d+\/INBOX;UIDVALIDITY=\d+\/;UID=\d+$/);
+    expect(item.uris?.[0]).toContain(`imap://me%40example.com@${c.host}:${imapPort}/INBOX;`);
+    expect(item.uris?.[0]).toMatch(/;UIDVALIDITY=\d+\/;UID=\d+$/);
     expect(JSON.parse(r.cursor!).folders.INBOX.last).toBeGreaterThan(JSON.parse(again.cursor!).folders.INBOX.last);
   }, 60_000);
 

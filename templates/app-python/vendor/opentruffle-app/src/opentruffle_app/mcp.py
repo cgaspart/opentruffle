@@ -11,6 +11,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import socketserver
 import sys
 import threading
 from collections.abc import Callable
@@ -321,6 +322,12 @@ def make_handler(dispatcher: McpDispatcher, path: str, token: str | None) -> typ
 class McpHttpServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind also looks the address up in reverse DNS, before the socket listens:
+        # where DNS is slow, the app would not accept connections for that long.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def serve(

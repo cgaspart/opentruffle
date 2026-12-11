@@ -324,6 +324,8 @@ describe('integration: a ProcessRunner app pushes context over HTTP', { timeout:
       },
       60_000,
       'install to settle',
+      // Over HTTP: every 10 ms would exceed the server's own 1200 requests a minute on a slow install.
+      250,
     );
     expect(session.error).toBeNull();
     expect(session.status).toBe('done');

@@ -16,7 +16,7 @@
 # (packages/inference/src/gufo.ts gufoEnv) or the installer
 # (deploy/lib/engines.sh) writes. Gufo's flag names live here: the image build
 # runs `ot-gufo-serve --flags` and fails if `gufo serve --help` lacks any of
-# them, which keeps them checked against Gufo's docs/server.md at the pinned
+# them, which keeps them checked against Gufo's docs/cli.md at the pinned
 # release (OT_GUFO_VERSION in deploy/engines/versions.env).
 #
 #   ot-gufo-serve          exec gufo serve with the flags above
@@ -25,7 +25,7 @@
 set -eu
 
 if [ "${1:-}" = --flags ]; then
-  printf '%s\n' --model --alias --host --port --parallel --mmproj --dflash-model
+  printf '%s\n' --host --port --model --served-model-name --sessions --mmproj --dflash-model
   set -f
   # shellcheck disable=SC2086 # OT_GUFO_ARGS is a plain word list
   printf '%s\n' ${OT_GUFO_ARGS:-} | grep -- '^--' || true
@@ -41,11 +41,12 @@ fi
 : "${OT_GUFO_MODEL_PATH:?OT_GUFO_MODEL_PATH is not set (engine launch environment missing?)}"
 
 set -- serve \
-  --model "$OT_GUFO_MODEL_PATH" \
-  --alias "$OT_GUFO_MODEL" \
   --host "${OT_GUFO_HOST:-0.0.0.0}" \
   --port "${OT_GUFO_PORT:-7303}" \
-  --parallel "${OT_GUFO_SLOTS:-4}"
+  llm \
+  --model "$OT_GUFO_MODEL_PATH" \
+  --served-model-name "$OT_GUFO_MODEL" \
+  --sessions "${OT_GUFO_SLOTS:-4}"
 if [ -n "${OT_GUFO_MMPROJ:-}" ]; then
   set -- "$@" --mmproj "$OT_GUFO_MMPROJ"
 fi

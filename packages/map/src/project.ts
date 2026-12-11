@@ -41,7 +41,7 @@ export const DEFAULT_PROJECTION_PARAMS: ProjectionParams = {
   placeNeighbors: 5,
   seed: 0x6d6170,
   warmEpochs: 150,
-  warmLearningRate: 0.35,
+  warmLearningRate: 0.1,
 };
 
 /**

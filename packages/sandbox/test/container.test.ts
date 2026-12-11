@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -29,6 +29,9 @@ describe.skipIf(!enabled)('sandbox image (container tier)', () => {
     expect(build.status, build.stderr).toBe(0);
     runner = createContainerRunner({ engine: engine!, image });
     dir = mkdtempSync(join(tmpdir(), 'ot-sandbox-ct-'));
+    // As the store makes tool folders: mkdtemp's 0700 shuts out the container's uid 1000, which
+    // rootless podman maps to a subordinate uid of the host.
+    chmodSync(dir, 0o755);
   }, 900_000);
 
   afterAll(() => {

@@ -27,7 +27,14 @@ RUN git clone --depth 1 --branch "${LLAMA_CPP_TAG}" "${LLAMA_CPP_REPO}" /src/lla
 WORKDIR /src/llama.cpp
 # GGML_BACKEND_DL + GGML_CPU_ALL_VARIANTS: the CPU backend is chosen at runtime,
 # so the image runs on CI runners and uses AVX-512 on Zen 5.
-RUN cmake -S . -B build -G Ninja \
+# LLAMA_BUILD_NUMBER: a shallow clone has one commit, which llama.cpp would take for build 1.
+# No web UI: nothing here uses it, and its assets are downloaded during the build.
+# The Vulkan shaders are built first, one job at a time: each job runs a glslc per core. Their
+# generator keeps the stack of every finished thread until it exits (fixed after b9658), and fork
+# fails once those stacks, 8 MB for each of 1,800 shaders, add up to the machine's memory, hence the
+# smaller stacks. It reports a shader it could not compile but still exits 0, hence the check of its
+# output.
+RUN set -o pipefail; ulimit -S -s 2048; cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/opt/llama \
       -DGGML_VULKAN=ON \
@@ -38,7 +45,13 @@ RUN cmake -S . -B build -G Ninja \
       -DLLAMA_BUILD_TESTS=OFF \
       -DLLAMA_BUILD_EXAMPLES=OFF \
       -DLLAMA_BUILD_SERVER=ON \
-    && cmake --build build --parallel \
+      -DLLAMA_BUILD_UI=OFF \
+      -DLLAMA_USE_PREBUILT_UI=OFF \
+      -DLLAMA_BUILD_NUMBER="${LLAMA_CPP_TAG#b}" \
+    && cmake --build build --target ggml-vulkan --parallel 1 2>&1 | tee /tmp/shaders.log \
+    && { ! grep -E 'Error executing command for|cannot compile' /tmp/shaders.log \
+         || { echo "some Vulkan shaders were not built" >&2; exit 1; }; } \
+    && cmake --build build --parallel "$(nproc)" \
     && cmake --install build \
     && git rev-parse HEAD > /opt/llama/LLAMA_CPP_COMMIT \
     && echo "${LLAMA_CPP_TAG}" > /opt/llama/LLAMA_CPP_TAG

@@ -72,6 +72,9 @@ def test_checkpoint_param_quantized() -> None:
 @pytest.fixture(scope="module")
 def loaded(tiny_base: Path) -> dict[str, Any]:
     mp = pytest.MonkeyPatch()
+    # On CPUs with AVX512-BF16 (some CI runners), bitsandbytes repacks NF4 weights at the first forward
+    # and requires 32-row blocks, which the tiny model's layers are not. The trainer runs on the GPU.
+    mp.setattr("bitsandbytes.nn.modules.has_avx512bf16", lambda: False)
     mp.setenv("OT_DREAM_DTYPE", "bf16")
     try:
         ref = load_base_model(str(tiny_base), torch.device("cpu"), quantize=False)

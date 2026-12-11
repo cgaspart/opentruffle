@@ -173,7 +173,6 @@ jobs:
           MATRIX_NAME: ${{ matrix.name }}
           MATRIX_TAG: ${{ matrix.tag }}
           INPUT_VERSION: ${{ inputs.version }}
-          VAR_GUFO_SHA256: ${{ vars.GUFO_SHA256 }}
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -191,18 +190,8 @@ jobs:
                 echo "MESA_MIN=$OT_MESA_MIN"
                 ;;
               gufo)
-                echo "BASE_IMAGE=$OT_ENGINE_BASE_IMAGE"
-                asset="gufo-$OT_GUFO_VERSION-linux-x86_64.tar.zst"
-                sha="$VAR_GUFO_SHA256"
-                if [[ -z "$sha" ]]; then
-                  # The upstream checksum list for the pinned release; the
-                  # Containerfile re-verifies the asset against it.
-                  sha=$(curl -fsSL --retry 3 "https://github.com/gufo-org/gufo/releases/download/v$OT_GUFO_VERSION/SHA256SUMS" \
-                    | awk -v a="$asset" '$2 == a || $2 == "*" a {print $1}')
-                fi
-                [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no sha256 for $asset"; exit 1; }
                 echo "GUFO_VERSION=$OT_GUFO_VERSION"
-                echo "GUFO_SHA256=$sha"
+                echo "GUFO_DIGEST=$OT_GUFO_DIGEST"
                 ;;
             esac
             echo "EOF"
