@@ -138,6 +138,14 @@ def test_call_tool_client(server):
     assert call_tool("add", {"a": 40, "b": 2}, env=env)["content"][0]["text"] == "42"
 
 
+def test_server_start_does_not_use_reverse_dns(monkeypatch):
+    def lookup(*_):
+        raise AssertionError("reverse DNS lookup")
+
+    monkeypatch.setattr("socket.getfqdn", lookup)
+    McpHttpServer(("127.0.0.1", 0), make_handler(make_app().dispatcher(AppEnv({})), "/mcp", None)).server_close()
+
+
 def test_duplicate_tool_names_rejected():
     app = App("x")
 
