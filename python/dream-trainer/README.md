@@ -124,7 +124,7 @@ set (`memory.current` minus the reclaimable page cache) plus the GPU allocator's
 
 ## Container
 
-`deploy/containers/dream-trainer.Containerfile` builds the image on Ubuntu 24.04 / Python 3.12 with
+`deploy/containers/dream-trainer.Containerfile` builds the image on Ubuntu 24.04 / Python 3.13 with
 torch 2.11.0+rocm7.13 and Triton 3.6 from TheRock's gfx1151 index, bitsandbytes 0.50.0.dev0 compiled
 for ROCm from a pinned commit, flash-linear-attention 0.5.x, transformers 5.4.0, peft 0.18.1 and
 accelerate 1.16.0, and copies llama.cpp's converter from the engine's pinned tag (`b12969`, commit

@@ -570,24 +570,23 @@ describe('launch environment: supervisor, installer and Quadlets', () => {
     await sup.start('ot-gufo');
     expect(gufoServe(unitEnv('ot-gufo', 'gufo.env'))).toEqual([
       'serve',
-      '--model',
-      `/models/${MAX_MODEL_DIR}/${MAX_SHARDS[0]}`,
-      '--alias',
-      'qwen3.8-flash-next',
       '--host',
       '0.0.0.0',
       '--port',
       String(PORTS.gufo),
-      '--parallel',
+      'llm',
+      '--model',
+      `/models/${MAX_MODEL_DIR}/${MAX_SHARDS[0]}`,
+      '--served-model-name',
+      'qwen3.8-flash-next',
+      '--sessions',
       String(CORE_ENGINE_DEFAULTS.parallel),
       '--mmproj',
       `/models/${MAX_MODEL_DIR}/mmproj-BF16.gguf`,
       '--dflash-model',
       `/models/${MAX_MODEL_DIR}/draft/${DRAFT}`,
-      '--cache-dir',
+      '--cache-disk',
       '/cache',
-      '--api',
-      'openai,responses',
     ]);
   });
 
@@ -595,7 +594,13 @@ describe('launch environment: supervisor, installer and Quadlets', () => {
     const sup = supervisor({ profile: 'turbo' }, manifest());
     await sup.start('ot-gufo', { extra: ['--note', "a 'quoted' value"] });
     const argv = gufoServe(unitEnv('ot-gufo', 'gufo.env'));
-    expect(argv.slice(0, 5)).toEqual(['serve', '--model', `/models/${CORE_DIR}/${Q6[0]}`, '--alias', 'qwen4-35b-a3b']);
+    expect(argv[5]).toBe('llm');
+    expect(argv.slice(6, 10)).toEqual([
+      '--model',
+      `/models/${CORE_DIR}/${Q6[0]}`,
+      '--served-model-name',
+      'qwen4-35b-a3b',
+    ]);
     expect(argv).not.toContain('--dflash-model');
     expect(argv.slice(-2)).toEqual(['--note', "a 'quoted' value"]);
   });
