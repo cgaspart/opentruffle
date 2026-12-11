@@ -173,15 +173,23 @@ export async function runDoctor(ctx: Ctx, o: { benchmark: boolean; outDir?: stri
     const registry = await registryFor(ctx);
     modelsDir = registry.modelsDir;
     manifest = registry.manifest();
-    const missing = missingModelFiles(manifest, profile);
+    // Engines run outside opentruffle bring their own chat and embedding models; only the models
+    // core loads itself (voice) come from this manifest.
+    const external = config.engines.supervisor === 'none';
+    const missing = external ? [] : missingModelFiles(manifest, profile);
     const verify = manifest ? await registry.verify({ quick: true }) : { ok: false, problems: [] };
+    const pull = external ? 'ot models pull --only stt,vad,tts' : `ot models pull --profile ${profile}`;
     const problems = [...missing, ...verify.problems];
     add({
       name: 'models',
-      status: problems.length ? 'fail' : 'pass',
+      status: problems.length ? 'fail' : manifest ? 'pass' : 'warn',
       detail: problems.length
-        ? `${problems.slice(0, 3).join('; ')}${problems.length > 3 ? ` (+${problems.length - 3})` : ''} (run: ot models pull --profile ${profile})`
-        : `${manifest?.files.length ?? 0} files present for ${profile}`,
+        ? `${problems.slice(0, 3).join('; ')}${problems.length > 3 ? ` (+${problems.length - 3})` : ''} (run: ${pull})`
+        : !external
+          ? `${manifest?.files.length ?? 0} files present for ${profile}`
+          : manifest
+            ? `${manifest.files.length} files present; the engines bring their own chat and embedding models`
+            : `no voice models (run: ${pull}); the engines bring their own chat and embedding models`,
       ...(problems.length ? { data: { problems } } : {}),
     });
   } catch (err) {

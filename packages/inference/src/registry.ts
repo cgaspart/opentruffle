@@ -63,6 +63,8 @@ export interface RegistryOptions extends InferenceDeps {
 export interface PullOptions {
   profile: string;
   includeDreamBase?: boolean;
+  /** Only these roles of the profile's models (e.g. stt, vad and tts for voice alone). */
+  only?: readonly ModelRole[];
   signal?: AbortSignal;
   /**
    * Explicit model update (`ot models pull --update`): follow each repo's `main` instead of the
@@ -565,7 +567,7 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
           ...(o.assetDigests ? { assetDigests: o.assetDigests } : {}),
           // A plain pull uses the release-pinned commits; `update` follows each repo's main.
           ...(po.update ? { track: true } : {}),
-        });
+        }).filter((s) => !po.only || po.only.includes(s.role));
 
         const plan: PlannedFile[] = [];
         for (const src of sources) {
@@ -622,7 +624,8 @@ export function createModelRegistryControl(o: RegistryOptions): ModelRegistryCon
             rmSync(safeModelPath(modelsDir, lp), { recursive: true, force: true });
           }
         }
-        const manifest = save(o.clock.now(), profile);
+        // A partial pull does not make the profile's models complete, so it does not switch to it.
+        const manifest = save(o.clock.now(), po.only ? intermediateProfile : profile);
         rmSync(join(modelsDir, '.downloads'), { recursive: true, force: true });
         return manifest;
       }),

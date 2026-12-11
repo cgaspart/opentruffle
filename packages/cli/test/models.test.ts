@@ -19,7 +19,12 @@ function fakeRegistry(o: { fail?: Error; hang?: boolean } = {}) {
     modelsDir: '/var/lib/opentruffle/models',
     manifest: () => manifest,
     async pull(p, onProgress) {
-      pulls.push({ profile: p.profile, includeDreamBase: p.includeDreamBase, update: p.update });
+      pulls.push({
+        profile: p.profile,
+        includeDreamBase: p.includeDreamBase,
+        update: p.update,
+        ...(p.only ? { only: p.only } : {}),
+      });
       const file = 'core/Q4_K_M/model.gguf';
       const step = (x: Partial<PullProgress>) =>
         onProgress?.({ file, bytes_done: 0, bytes_total: 100, phase: 'resolving', ...x });
@@ -65,6 +70,15 @@ describe('ot models pull', () => {
     expect(r.code).toBe(EXIT.ok);
     expect(reg.pulls).toEqual([{ profile: 'lean', includeDreamBase: true, update: undefined }]);
     expect(r.json()).toMatchObject({ ok: true, profile: 'lean', files: 1, bytes: 100 });
+  });
+
+  it('pulls only some roles with --only, rejecting unknown ones', async () => {
+    const reg = fakeRegistry();
+    t = testEnv({ hooks: { modelRegistry: reg.factory } });
+    const r = await ot(t, 'models', 'pull', '--only', 'stt,vad, tts');
+    expect(r.code).toBe(EXIT.ok);
+    expect(reg.pulls[0]).toMatchObject({ only: ['stt', 'vad', 'tts'] });
+    expect((await ot(t, 'models', 'pull', '--only', 'voice')).code).toBe(EXIT.usage);
   });
 
   it('defaults to the active profile from engines/profile', async () => {

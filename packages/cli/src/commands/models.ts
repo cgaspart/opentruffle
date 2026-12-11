@@ -3,6 +3,8 @@ import {
   EngineProfile,
   type EngineProfile as EngineProfileT,
   type ModelManifest,
+  ModelRole,
+  type ModelRole as ModelRoleT,
   type OtConfig,
   type PullProgress,
 } from '@opentruffle/shared';
@@ -16,7 +18,13 @@ import { formatBytes, formatTime, table } from '../output.js';
 export interface RegistryLike {
   manifest(): ModelManifest | null;
   pull(
-    o: { profile: string; includeDreamBase?: boolean; update?: boolean; signal?: AbortSignal },
+    o: {
+      profile: string;
+      includeDreamBase?: boolean;
+      only?: readonly ModelRoleT[];
+      update?: boolean;
+      signal?: AbortSignal;
+    },
     onProgress?: (p: PullProgress) => void,
   ): Promise<ModelManifest>;
   verify(o?: { quick?: boolean }): Promise<{ ok: boolean; problems: string[] }>;
@@ -40,6 +48,15 @@ function parseProfile(ctx: Ctx, v: string | undefined): EngineProfileT {
   const p = EngineProfile.safeParse(v);
   if (!p.success) throw new UsageError(`--profile must be one of ${EngineProfile.options.join(', ')}`);
   return p.data;
+}
+
+function parseOnly(v: string | undefined): ModelRoleT[] | undefined {
+  if (v === undefined) return undefined;
+  return v.split(',').map((role) => {
+    const r = ModelRole.safeParse(role.trim());
+    if (!r.success) throw new UsageError(`--only takes a comma-separated list of ${ModelRole.options.join(', ')}`);
+    return r.data;
+  });
 }
 
 /** Progress lines: per-file phases, and download percentage at most every 2 s (or 10% steps off a TTY). */
@@ -119,23 +136,30 @@ Downloads resume where they stopped; every file is verified against the Hub's sh
           description: 'standard, lean, turbo or max (default: the active profile)',
         },
         'include-dream-base': { type: 'boolean', description: 'also the bf16 checkpoint Dream trains on (~114 GB)' },
+        only: {
+          type: 'string',
+          value: '<roles>',
+          description: 'only these models, e.g. stt,vad,tts for voice',
+        },
         update: { type: 'boolean', description: "follow each repo's main instead of the release-pinned commits" },
       },
       async run(ctx, a) {
         const config = ctx.config();
         const profile = parseProfile(ctx, str(a, 'profile'));
+        const only = parseOnly(str(a, 'only'));
         if (airgapOn(config)) {
           throw new CliError('air-gap mode is on: model downloads are disabled (turn it off with `ot airgap off`)');
         }
         const registry = await registryFor(ctx);
         const reporter = new PullReporter(ctx);
-        if (!ctx.json) ctx.err(`pulling the ${profile} models into ${registry.modelsDir}`);
+        if (!ctx.json) ctx.err(`pulling the ${only ? only.join(', ') : profile} models into ${registry.modelsDir}`);
         try {
           const manifest = await ctx.deps.interrupts.scope((signal) =>
             registry.pull(
               {
                 profile,
                 includeDreamBase: bool(a, 'include-dream-base'),
+                ...(only ? { only } : {}),
                 ...(bool(a, 'update') ? { update: true } : {}),
                 signal,
               },
@@ -145,7 +169,10 @@ Downloads resume where they stopped; every file is verified against the Hub's sh
           reporter.endLive();
           const sum = summarize(manifest);
           if (ctx.json) ctx.printJson({ ok: true, ...sum, manifest });
-          else ctx.out(`${sum.files} files, ${formatBytes(sum.bytes)}: models for ${profile} are ready`);
+          else
+            ctx.out(
+              `${sum.files} files, ${formatBytes(sum.bytes)}: ${only ? only.join(', ') : `models for ${profile}`} ready`,
+            );
           return EXIT.ok;
         } catch (err) {
           reporter.endLive();
