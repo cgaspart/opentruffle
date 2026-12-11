@@ -163,7 +163,7 @@ ot_test_release() {
     version: $v,
     node: { version: "26.14.0", sha256: ("0" * 64) },
     images: {
-      "llama-vulkan": { ref: "ghcr.io/opentruffle/llama-vulkan:b9658", digest: $d1 },
+      "llama-vulkan": { ref: "ghcr.io/opentruffle/llama-vulkan:b13146", digest: $d1 },
       "gufo": { ref: "ghcr.io/opentruffle/gufo:0.40.0", digest: $d5 },
       "searxng": { ref: "docker.io/searxng/searxng:2026.12.1", digest: $d2 },
       "browser": { ref: "ghcr.io/opentruffle/browser:1", digest: $d3 },

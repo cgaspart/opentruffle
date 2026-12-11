@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 #
-# ghcr.io/opentruffle/dream-trainer:<ver>: the nightly Dream trainer (spec §4.7.3).
+# ghcr.io/cgaspart/dream-trainer:<ver>: the nightly Dream trainer (spec §4.7.3).
 #
 # Ubuntu 24.04 + Python 3.13 with the training stack proven on gfx1151 (Strix Halo):
 #   torch 2.11.0+rocm7.13 and Triton 3.6 from TheRock's gfx1151 nightly index,
@@ -46,11 +46,11 @@ ARG BNB_REPO=https://github.com/bitsandbytes-foundation/bitsandbytes.git
 ARG BNB_REF=f54075e0bfe0054a1d18cf4fb3d1a9d0fdefe5e8
 ARG BNB_ROCM_VERSION=71
 ARG FLA_VERSION=0.5.0
-# Must equal the llama.cpp tag of the engine image (ghcr.io/opentruffle/llama-vulkan:<tag>);
+# Must equal the llama.cpp tag of the engine image (ghcr.io/cgaspart/llama-vulkan:<tag>);
 # the commit guards against a moved tag.
 ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
-ARG LLAMA_CPP_TAG=b12969
-ARG LLAMA_CPP_COMMIT=74e7f44650e264c311e777cd894e24f9847dc050
+ARG LLAMA_CPP_TAG=b13146
+ARG LLAMA_CPP_COMMIT=ade310008647ae40fd48287d0eab6563c061fc31
 ARG UV_VERSION=0.13.5
 # The index keeps torch 2.11.0+rocm7.13 wheels for a few Python versions only. Ubuntu 24.04 has no
 # Python 3.13, so uv installs its own build under /opt/python.
@@ -133,7 +133,7 @@ from ot_dream.quant import register; register(); print('ok')"
 
 FROM docker.io/library/ubuntu:${UBUNTU_VERSION}
 
-ARG LLAMA_CPP_TAG=b12969
+ARG LLAMA_CPP_TAG=b13146
 LABEL org.opencontainers.image.title="opentruffle dream-trainer" \
       org.opencontainers.image.description="Nightly on-device LoRA distillation for opentruffle (Dream)" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \

@@ -216,8 +216,8 @@ def eval_pack(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 #: The llama.cpp tag the trainer image pins (deploy/containers/dream-trainer.Containerfile) and its commit.
-LLAMA_CPP_TAG = "b12969"
-LLAMA_CPP_COMMIT = "74e7f44650e264c311e777cd894e24f9847dc050"
+LLAMA_CPP_TAG = "b13146"
+LLAMA_CPP_COMMIT = "ade310008647ae40fd48287d0eab6563c061fc31"
 LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp.git"
 #: Only what the converter needs (the same files the image copies to /opt/llama.cpp).
 LLAMA_CPP_PATHS = ("/convert_lora_to_gguf.py", "/convert_hf_to_gguf.py", "/conversion/", "/gguf-py/", "/LICENSE")
@@ -263,7 +263,7 @@ def fetch_llama_cpp(dest: Path) -> Path:
 def real_llama_cpp() -> Path:
     """llama.cpp's real converter for ``llamacpp`` tests.
 
-    ``OT_LLAMA_CPP_DIR`` wins (the image's ``/opt/llama.cpp`` or any b12969 checkout). Otherwise a
+    ``OT_LLAMA_CPP_DIR`` wins (the image's ``/opt/llama.cpp`` or any b13146 checkout). Otherwise a
     sparse checkout of the pinned tag is fetched once into ``$XDG_CACHE_HOME/ot-dream`` (set
     ``OT_LLAMA_CPP_FETCH=0`` to forbid the network). If no converter is available the tests skip
     locally and fail in CI, so they can never silently stop running there.

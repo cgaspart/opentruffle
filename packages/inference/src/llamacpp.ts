@@ -228,7 +228,7 @@ export function coreEngineArgs(i: CoreArgsInput): string[] {
     '-m', i.modelPath,
     '--mmproj', i.mmprojPath,
     '-ot', 'per_layer_token_embd=CPU',
-    '-ngl', '999', '-fa', 'on', '--no-mmap', '--jinja',
+    '-ngl', '999', '-fa', 'on', '--load-mode', 'none', '--jinja',
     '-c', String(i.ctxTotal ?? d.ctxTotal), '-np', String(i.parallel ?? d.parallel),
     '-b', String(d.batch), '-ub', String(d.ubatch),
     '--spec-type', 'draft-mtp', '--spec-draft-n-max', String(d.specDraftNMax),

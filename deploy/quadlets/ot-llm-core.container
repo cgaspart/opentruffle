@@ -16,7 +16,7 @@
 
 [Unit]
 Description=opentruffle core LLM (llama-server, Vulkan)
-Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
 
 [Container]
 ContainerName=ot-llm-core
@@ -48,6 +48,6 @@ EnvironmentFile=-/var/lib/opentruffle/engines/ot-llm-core.env
 ExecStartPost=-/opt/opentruffle/current/deploy/lib/engines.sh record ot-llm-core
 Restart=always
 RestartSec=5
-# Loading 52 GB with --no-mmap plus the health start period.
+# Loading 52 GB without mmap plus the health start period.
 TimeoutStartSec=20min
 TimeoutStopSec=60
