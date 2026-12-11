@@ -197,3 +197,16 @@ export function requestOrigin(c: Context): string {
   const host = forwarded(c, 'x-forwarded-host') || c.req.header('host') || url.host;
   return `${proto}://${host}`;
 }
+
+/**
+ * The Strict-Transport-Security value for a response (null over plain HTTP). Browsers apply HSTS
+ * to every port of a host name, and a tailnet name (`<machine>.<tailnet>.ts.net`) is shared with
+ * whatever else the machine serves, often plain HTTP on another port, which a pin would break for a
+ * year. Tailscale already encrypts that traffic, so there it is `max-age=0`, which also lifts a
+ * pin set earlier.
+ */
+export function hstsHeader(c: Context): string | null {
+  if (!isSecureRequest(c)) return null;
+  const host = parseRequestOrigin(c)?.hostname.replace(/\.$/, '');
+  return host?.endsWith('.ts.net') ? 'max-age=0' : 'max-age=31536000';
+}

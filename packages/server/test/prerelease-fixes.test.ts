@@ -630,6 +630,12 @@ describe('static CSP, HTTPS HSTS, symlink containment & /api security headers', 
     }
     expect(index.headers.get('strict-transport-security')).toContain('max-age=31536000');
 
+    // A tailnet name is shared with other ports, so no HSTS pin there (and an old one is lifted).
+    const tailnet = await app.request('http://127.0.0.1:7300/', {
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'box.tail1234.ts.net' },
+    });
+    expect(tailnet.headers.get('strict-transport-security')).toBe('max-age=0');
+
     const leak = await app.request('https://opentruffle.local:7443/leak.txt');
     expect(leak.status).toBe(404);
     expect(await leak.text()).not.toContain('TOP SECRET');

@@ -14,7 +14,7 @@ import {
   DEFAULT_JSON_MAX_BYTES,
   errorResponse,
   HttpError,
-  isSecureRequest,
+  hstsHeader,
   OPENAI_CHAT_MAX_BYTES,
   readBodyBytes,
 } from './http-util.js';
@@ -102,9 +102,8 @@ function apiSecurityHeaders(): MiddlewareHandler {
     if (!isApi) return;
     if (!c.res.headers.has('x-content-type-options')) c.res.headers.set('x-content-type-options', 'nosniff');
     if (!c.res.headers.has('cache-control')) c.res.headers.set('cache-control', 'no-store');
-    if (isSecureRequest(c) && !c.res.headers.has('strict-transport-security')) {
-      c.res.headers.set('strict-transport-security', 'max-age=31536000');
-    }
+    const hsts = hstsHeader(c);
+    if (hsts && !c.res.headers.has('strict-transport-security')) c.res.headers.set('strict-transport-security', hsts);
   };
 }
 

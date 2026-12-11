@@ -3,7 +3,7 @@ import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type { MiddlewareHandler } from 'hono';
-import { isSecureRequest } from './http-util.js';
+import { hstsHeader } from './http-util.js';
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -91,8 +91,6 @@ const SHELL_HEADERS: Record<string, string> = {
   'permissions-policy': 'camera=(), geolocation=(), microphone=(self)',
 };
 
-const HSTS_HEADER = 'max-age=31536000';
-
 /**
  * Static PWA serving with SPA fallback: hashed `/assets/*` are immutable, the shell and service
  * worker are always revalidated, unknown non-API paths get index.html.
@@ -128,7 +126,8 @@ export function serveStatic(root: string): MiddlewareHandler {
     } catch {
       st = undefined;
     }
-    const hsts: Record<string, string> = isSecureRequest(c) ? { 'strict-transport-security': HSTS_HEADER } : {};
+    const hstsValue = hstsHeader(c);
+    const hsts: Record<string, string> = hstsValue ? { 'strict-transport-security': hstsValue } : {};
     if (st?.isFile() && realFile && !rel.split('/').some((s) => s.startsWith('.') && s.length > 1)) {
       const ext = extname(file).toLowerCase();
       const immutable = rel.startsWith('/assets/');
