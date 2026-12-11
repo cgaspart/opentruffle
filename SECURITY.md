@@ -5,10 +5,10 @@ your behalf. Security reports are welcome and taken seriously.
 
 ## Status
 
-opentruffle is **pre-release**. No release has been published, and the software has not yet run on
-the Strix Halo hardware it targets: the installer, the systemd units, the firewall rules and the
-container setup are tested in containers and with fakes, not on a real box. Treat it accordingly.
-There are no supported versions yet; fixes land on `main`.
+opentruffle is at its **first release, `v0.1.0`**, and has run on one real machine as a desktop
+install. The appliance installer, its system services and the firewall rules are tested in
+containers and with fakes, not on a real box. Treat it accordingly. Fixes land on `main` and ship in
+the next release; older releases get no fixes.
 
 ## Reporting a vulnerability
 

@@ -1,13 +1,13 @@
 # Roadmap
 
-This roadmap tracks opentruffle from its current pre-release state (`0.0.0`, full v1 feature set
-implemented and tested against fakes) to verified hardware releases, real Dream benchmarks, and
+This roadmap tracks opentruffle from its first release (`v0.1.0`, full v1 feature set
+implemented, desktop install verified on one machine) to verified hardware releases, real Dream benchmarks, and
 broader platform support. For exact test coverage and known limitations, see
 [docs/status.md](status.md).
 
 ```mermaid
 flowchart LR
-  m1["v0.1 · Hardware Proof<br/>Fix engine pins<br/>Strix Halo on Omarchy<br/>First signed release"]
+  m1["v0.1 · Hardware Proof ✓<br/>Engine pins fixed<br/>Strix Halo on Omarchy<br/>First signed release"]
   m2["v0.2 · Dream Proof & Reach<br/>7-Night Dream experiment<br/>Verified hardware matrix<br/>64 GB & CUDA profiles"]
   m3["v1.0 · Daily Appliance<br/>Rebase Dreams (L22)<br/>Signed App Catalog<br/>iMessage, WA & tray app"]
   m4["v2.0 · Next-Gen<br/>Attention-masked Dream<br/>Native iOS widgets<br/>Unified inbox"]
@@ -15,7 +15,7 @@ flowchart LR
   m1 --> m2 --> m3 --> m4
 ```
 
-## Milestone 1 — `v0.1.0`: Hardware proof & first signed release (Current focus)
+## Milestone 1 — `v0.1.0`: Hardware proof & first signed release (Released 11 December 2026)
 
 Goal: a signed release, and a verified install on real AMD Strix Halo 128 GB hardware running
 Omarchy.
@@ -28,10 +28,10 @@ Omarchy.
   SHA-256 rather than floating tags.
 - [x] **Real Strix Halo verification on Omarchy**: desktop install, `ot doctor`, the engine contract
   suite, voice, web search and the browser ([benchmarks.md](benchmarks.md#measured)).
-- [ ] **Publish `v0.1.0`**: publish public GHCR container images, minisign-verified `install.sh`,
+- [x] **Publish [`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0)**: public GHCR container images, minisign-verified `install.sh`,
   release tarball, and the release signing public key in the repository.
 
-## Milestone 2 — `v0.2.0`: Dream proof & broader hardware
+## Milestone 2 — `v0.2.0`: Dream proof & broader hardware (Current focus)
 
 Goal: prove nightly on-device learning publicly and expand beyond 128 GB Strix Halo.
 

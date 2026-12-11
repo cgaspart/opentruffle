@@ -535,7 +535,7 @@ ot_cmd_appliance() {
     esac
   done
   if [[ $has_source == 0 && -z "${OT_GITHUB_REPO:-}" ]]; then
-    ot_info "no official GitHub release is published yet; defaulting to --from-source (pass --no-from-source or set OT_GITHUB_REPO to use a signed release)"
+    ot_info "building from this checkout with --from-source (pass --no-from-source or set OT_GITHUB_REPO to use a signed release)"
     args=(--from-source "${args[@]}")
   fi
   if ot_is_dry_run; then

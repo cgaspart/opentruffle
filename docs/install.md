@@ -43,48 +43,49 @@ sudo bash deploy/install.sh preflight
 
 ## Install
 
-> **No release has been published yet**, so there is nothing to download from
-> this project. Until the first official release, cut one from your own fork:
-> set the repository secrets `MINISIGN_SECRET_KEY` and `HF_TOKEN` (a Hugging
-> Face read token from an account that accepted the FLORES+ terms; the release
-> builds the Dream eval pack with it) and the variable `MINISIGN_PUBLIC_KEY`,
-> push a `v<semver>` tag, and let `.github/workflows/release.yml` build the
-> images and the signed tarball. GHCR creates the image packages as private and
-> the installer pulls them without credentials, so make each `ghcr.io/<you>/*`
-> package public (package settings → Change visibility) or the pulls fail with
-> "unauthorized".
+> **The appliance install has not been tested on real hardware yet.** It changes the kernel command
+> line and needs a reboot. On a desktop, use `./install.sh` from a git checkout instead
+> ([omarchy.md](omarchy.md)).
 >
 > Only run an `install.sh` that comes from a release you trust: it runs as
 > root, and the minisign key it checks the release against is the one stamped
 > into that same file.
 
 Download `install.sh` and its signature from the release, verify the file,
-and only then run it with `OT_GITHUB_REPO` set to the repository the release
-came from:
+and only then run it:
 
 ```sh
-curl -fsSLO https://github.com/<owner>/opentruffle/releases/latest/download/install.sh
-curl -fsSLO https://github.com/<owner>/opentruffle/releases/latest/download/install.sh.minisig
-minisign -Vm install.sh -P <public key>     # must print "Signature and comment signature verified"
-sudo OT_GITHUB_REPO=<owner>/opentruffle bash install.sh
+curl -fsSLO https://github.com/cgaspart/opentruffle/releases/latest/download/install.sh
+curl -fsSLO https://github.com/cgaspart/opentruffle/releases/latest/download/install.sh.minisig
+minisign -Vm install.sh -P RWQAXWOAwP1BmMHmbmhwnYgxJkhnBez2w9VmvHl4L75jYojK9i+bRM/O
+# must print "Signature and comment signature verified"
+sudo bash install.sh
 ```
 
 **Verify `install.sh` before you run it.** The release workflow signs
 `install.sh` with the same minisign key as the tarball and publishes
-`install.sh.minisig` next to it. `<public key>` is the base64 key line of the
+`install.sh.minisig` next to it. The `-P` value is the base64 key line of the
 release key, and you must get it from somewhere other than the file you are
 checking: the key embedded in `install.sh` cannot vouch for `install.sh`,
 because whoever could replace the file could replace the key inside it too.
-For a release you cut from your own fork, it is the second line of the
-`minisign.pub` you generated (the value you stored as `MINISIGN_PUBLIC_KEY`).
 This project's key is [`minisign.pub`](../minisign.pub) in the repository, and that
 copy is the one to use. Install
 `minisign` first if the machine does not have it (`omarchy pkg add minisign`,
 `sudo pacman -S minisign`, `sudo apt install minisign`, or
 `sudo dnf install minisign`). If the check fails, do not run the file.
 
-To install directly from a local git checkout without waiting for a signed
-release, pass `--from-source` (or run `./install.sh appliance` from the repo root):
+To release from your own fork, set the repository secrets
+`MINISIGN_SECRET_KEY` and `HF_TOKEN` (a Hugging Face read token from an account
+that accepted the FLORES+ terms; the release builds the Dream eval pack with
+it) and the variable `MINISIGN_PUBLIC_KEY`, then push a `v<semver>` tag:
+`.github/workflows/release.yml` builds the images and the signed tarball. GHCR
+creates the image packages as private and the installer pulls them without
+credentials, so make each `ghcr.io/<you>/*` package public (package settings →
+Change visibility) or the pulls fail with "unauthorized". Verify with the
+second line of the `minisign.pub` you generated, and install with
+`sudo OT_GITHUB_REPO=<you>/opentruffle bash install.sh`.
+
+To install directly from a local git checkout instead of a signed release, pass `--from-source` (or run `./install.sh appliance` from the repo root):
 
 ```sh
 sudo bash deploy/install.sh --from-source
@@ -629,7 +630,7 @@ baseline (`engines/benchmark.json`; it fails when they are more than `OT_HW_PERF
 percent slower, default 10); the LoRA hot-swap of every adapter llama-server loaded
 (`POST /lora-adapters`, each read back and served, scales restored); and the Dream smoke test,
 which loads an adapter into llama-server and restarts the engines (`OT_HW_DREAM=0` skips it). It
-has not been run on a real box yet ([status.md](status.md)).
+has not passed in full on a real box yet ([status.md](status.md#what-is-tested)).
 
 The other test tiers (`pnpm test`, `pnpm test:e2e`, `pnpm test:containers`, `pnpm test:real`),
 running the project on a laptop, and what `.github/workflows/ci.yml` runs are described in
