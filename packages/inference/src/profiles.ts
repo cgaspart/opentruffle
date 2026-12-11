@@ -189,25 +189,22 @@ export const DEFAULT_REVISIONS: Record<string, string> = {
  * A Hugging Face revision above is a commit, so the files behind it cannot change. A release tag
  * is only a name: its owner can replace an asset under it, and the digest the release API
  * publishes comes from the same place as the file. A digest listed here is what the download must
- * hash to; a mismatch refuses the file (`resolveGithub` and `installFile` in registry.ts).
- *
- * NOT PINNED YET: the three speech assets (keys below) are downloaded with only the digest GitHub
- * publishes for them, and where it publishes none the downloaded hash is just recorded. To pin
- * one, hash a copy you trust with `sha256sum` and fill its line in. A value that is not 64 hex
- * characters stops the pull instead of counting as "no pin".
+ * hash to; a mismatch refuses the file (`resolveGithub` and `installFile` in registry.ts). A value
+ * that is not 64 hex characters stops the pull instead of counting as "no pin".
  * `ot models pull --update` follows upstream and does not apply these pins, like the revisions.
  */
 export const DEFAULT_ASSET_DIGESTS: Record<string, string> = {
-  // 'asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2': '<64 hex characters>',
-  // 'asr-models/ten-vad.onnx': '<64 hex characters>',
-  // 'tts-models/kokoro-multi-lang-v1_0.tar.bz2': '<64 hex characters>',
+  'asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2':
+    '1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9',
+  'asr-models/ten-vad.onnx': '718cb7eef47e3cf5ddbe7e967a7503f46b8b469c0706872f494dfa921b486206',
+  'tts-models/kokoro-multi-lang-v1_0.tar.bz2': '60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4',
 };
 
 export interface ModelSourceOptions {
   includeDreamBase?: boolean;
   /** Per-repo revision overrides (branch, tag or commit). */
   revisions?: Record<string, string>;
-  /** Pinned sha256 per release asset, `<tag>/<asset>` (default DEFAULT_ASSET_DIGESTS). */
+  /** Pinned sha256 per release asset, `<tag>/<asset>`, instead of DEFAULT_ASSET_DIGESTS. */
   assetDigests?: Record<string, string>;
   /** Follow each repo's `main` instead of the release-pinned commits (explicit model update). */
   track?: boolean;
@@ -220,8 +217,7 @@ export function modelSourcesFor(profile: EngineProfile, o: ModelSourceOptions = 
   const spec = PROFILES[profile];
   const rev = (repo: string) => o.revisions?.[repo] ?? (o.track ? undefined : DEFAULT_REVISIONS[repo]) ?? 'main';
   const pin = (tag: string, asset: string) => {
-    const sha256 =
-      o.assetDigests?.[`${tag}/${asset}`] ?? (o.track ? undefined : DEFAULT_ASSET_DIGESTS[`${tag}/${asset}`]);
+    const sha256 = (o.assetDigests ?? (o.track ? {} : DEFAULT_ASSET_DIGESTS))[`${tag}/${asset}`];
     return sha256 !== undefined ? { sha256 } : {};
   };
   const out: ModelSource[] = [];

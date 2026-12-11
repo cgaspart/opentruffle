@@ -85,6 +85,7 @@ export {
   type LlamaCppEngine,
   type LlamaCppEngineOptions,
   llamaCppFlavor,
+  llamaCppSchema,
   loraArgs,
   parsePrometheus,
   type RerankArgsInput,

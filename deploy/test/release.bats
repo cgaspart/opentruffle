@@ -261,6 +261,21 @@ hub_mirror() {
   jq -n --arg f "$OT_RERANK_FILE" --arg oid "$lfs" \
     '[{type: "file", path: "README.md"}, {type: "file", path: $f, size: 7, lfs: {oid: $oid, size: 7}}]' >"$repo/tree/$commit"
   export OT_HF_ENDPOINT="file://$HUB"
+  OT_RERANK_HF_REVISION=main
+  OT_RERANK_SHA256=
+}
+
+@test "reranker model: pinned to a commit and a sha256; anything else is refused" {
+  [[ "$OT_RERANK_HF_REVISION" =~ ^[0-9a-f]{40}$ ]]
+  [[ "$OT_RERANK_SHA256" =~ ^[0-9a-f]{64}$ ]]
+  local pin=$OT_RERANK_SHA256
+  hub_mirror 'other weights'
+  OT_RERANK_SHA256=$pin
+  ot_dirs_ensure
+  run ot_rerank_model_pull
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"is not the pinned file"* ]]
+  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf" ]
 }
 
 @test "reranker model: resolved to a commit, verified against the Hub's sha256, then moved into place" {

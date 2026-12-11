@@ -33,6 +33,7 @@ source "$OT_SRC_DEPLOY/lib/omarchy.sh"
 : "${OT_LOCAL_DATA_DIR:=${XDG_DATA_HOME:-$HOME/.local/share}/opentruffle}"
 : "${OT_LOCAL_BIN_DIR:=$HOME/.local/bin}"
 : "${OT_LOCAL_UNIT_DIR:=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
+: "${OT_LOCAL_QUADLET_DIR:=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd}"
 
 OT_LOCAL_CMD=''
 OT_LOCAL_ENGINE_URL=''
@@ -40,6 +41,8 @@ OT_LOCAL_EMBED_URL=''
 OT_LOCAL_SKIP_BUILD=0
 OT_LOCAL_NO_SERVICE=0
 OT_LOCAL_NO_DESKTOP=0
+OT_LOCAL_NO_WEB=0
+OT_LOCAL_NO_VOICE=0
 OT_LOCAL_RECONFIGURE=0
 OT_LOCAL_PURGE=0
 OT_LOCAL_PASSTHROUGH=()
@@ -77,6 +80,10 @@ Options (desktop / uninstall):
       --skip-build          Skip `pnpm install` and `pnpm build`
       --no-service          Do not install or start systemd user services
       --no-desktop          Do not register the Omarchy/XDG desktop web app
+      --no-web              Do not set up web search and the browser (Podman
+                            containers ot-searxng and ot-browser)
+      --no-voice            Do not download the voice models (dictation,
+                            meeting transcription and speech)
       --reconfigure         Overwrite an existing ~/.config/opentruffle/opentruffle.toml
       --purge               With `uninstall`: also delete data and config directories
   -h, --help                Show this help
@@ -290,6 +297,7 @@ ot_local_render_core_unit() {
 # opentruffle local desktop server (installed by ./install.sh).
 [Unit]
 Description=opentruffle personal AI server (local desktop)
+Wants=${OT_LOCAL_WEB_UNITS[*]/%/.service}
 After=network-online.target$([[ "$use_mock" == 1 ]] && printf ' opentruffle-local-mock.service')
 $([[ "$use_mock" == 1 ]] && printf 'Requires=opentruffle-local-mock.service\n')
 [Service]
@@ -322,6 +330,74 @@ ot_local_wait_healthy() {
     sleep 1
   done
   return 1
+}
+
+# Web search (SearXNG) and the browser run as rootless Podman Quadlets, the same ones the appliance
+# installs (deploy/quadlets), pointed at this user's directories and tied to opentruffle-local.
+OT_LOCAL_WEB_UNITS=(ot-searxng ot-browser)
+
+ot_local_render_quadlet() {
+  local unit=$1
+  sed -e "s|/var/lib/opentruffle|$OT_LOCAL_DATA_DIR|g" \
+    -e "s|%h/.config/opentruffle|$OT_LOCAL_CONFIG_DIR|g" \
+    -e '/^\[Unit\]/a PartOf=opentruffle-local.service' \
+    -e '/^\[Install\]/,$d' \
+    "$OT_SRC_DEPLOY/quadlets/$unit.container"
+  # Quadlet makes every rootless container wait for the system's network-online.target, which a
+  # desktop may never reach: each start would then hang until that wait times out (90 seconds).
+  printf '\n[Quadlet]\nDefaultDependencies=false\n'
+}
+
+ot_local_install_web() {
+  if [[ "$OT_LOCAL_NO_WEB" == 1 ]]; then
+    ot_info "skipping web search and the browser (--no-web)"
+    return 0
+  fi
+  if [[ "$OT_LOCAL_NO_SERVICE" == 1 ]] || ! ot_have systemctl; then
+    ot_info "skipping web search and the browser (they run as systemd user services)"
+    return 0
+  fi
+  ot_heading "setting up web search and the browser"
+  if ! ot_have podman && ! ot_is_dry_run; then
+    ot_warn "podman is not installed; web search and the browser will not work (install podman and run this again)"
+    return 0
+  fi
+  local searxng='localhost/opentruffle/searxng:current' browser='localhost/opentruffle/browser:current'
+  if ot_is_dry_run || ! podman image exists "$searxng"; then
+    if ! ot_run podman pull --quiet docker.io/searxng/searxng:latest ||
+      ! ot_run podman tag docker.io/searxng/searxng:latest "$searxng"; then
+      ot_warn "could not pull the SearXNG image; web search will not work until you run this again"
+    fi
+  fi
+  if ot_is_dry_run || [[ "$OT_LOCAL_SKIP_BUILD" != 1 ]] || ! podman image exists "$browser"; then
+    ot_info "building the browser image (a few minutes the first time)"
+    ot_run podman build --quiet -f "$OT_SRC_DEPLOY/containers/browser.Containerfile" -t "$browser" "$OT_REPO_ROOT" ||
+      ot_warn "building the browser image failed; the browser will not work until you run this again"
+  fi
+  # Bind-mounted into ot-browser, so it must exist before the container starts.
+  ot_mkdir "$OT_LOCAL_DATA_DIR/browser-profiles" 0700 "$(id -un)" "$(id -gn)"
+  ot_mkdir "$OT_LOCAL_QUADLET_DIR" 0755 "$(id -un)" "$(id -gn)"
+  local unit
+  for unit in "${OT_LOCAL_WEB_UNITS[@]}"; do
+    # A unit without its image would only fail and restart forever.
+    ot_is_dry_run || podman image exists "localhost/opentruffle/${unit#ot-}:current" || continue
+    ot_local_render_quadlet "$unit" |
+      ot_write_file "$OT_LOCAL_QUADLET_DIR/$unit.container" 0644 "$(id -un)" "$(id -gn)"
+  done
+}
+
+# The voice models only (about 1 GB); the chat and embedding models are up to --engine-url.
+ot_local_install_voice() {
+  if [[ "$OT_LOCAL_NO_VOICE" == 1 ]]; then
+    ot_info "skipping the voice models (--no-voice)"
+    return 0
+  fi
+  ot_heading "downloading the voice models"
+  ot_run "$OT_LOCAL_BIN_DIR/ot" models pull --only stt,vad,tts ||
+    ot_warn "downloading the voice models failed; voice will not work until you run: ot models pull --only stt,vad,tts"
+  if ! ot_have ffmpeg; then
+    ot_warn "ffmpeg is not installed; dictation from some iPhones needs it (on Omarchy: omarchy pkg add ffmpeg)"
+  fi
 }
 
 ot_cmd_desktop() {
@@ -369,6 +445,9 @@ ot_cmd_desktop() {
     ot_write_file "$OT_LOCAL_BIN_DIR/ot" 0755 "$(id -un)" "$(id -gn)"
   ot_ok "installed CLI shim at $OT_LOCAL_BIN_DIR/ot"
 
+  ot_local_install_voice
+  ot_local_install_web
+
   if [[ "$OT_LOCAL_NO_SERVICE" != 1 ]] && ot_have systemctl; then
     ot_heading "installing systemd user service"
     ot_mkdir "$OT_LOCAL_UNIT_DIR" 0755 "$(id -un)" "$(id -gn)"
@@ -384,6 +463,12 @@ ot_cmd_desktop() {
     ot_run systemctl --user daemon-reload
     ot_run systemctl --user enable opentruffle-local.service
     ot_run systemctl --user restart opentruffle-local.service
+    local unit
+    for unit in "${OT_LOCAL_WEB_UNITS[@]}"; do
+      [[ -f "$OT_LOCAL_QUADLET_DIR/$unit.container" ]] || continue
+      ot_run systemctl --user start "$unit.service" ||
+        ot_warn "$unit did not start; check: journalctl --user -u $unit -n 50"
+    done
     if ot_local_wait_healthy 30; then
       ot_ok "opentruffle-local.service is healthy at http://127.0.0.1:$OT_LOCAL_PORT"
     else
@@ -495,6 +580,12 @@ ot_cmd_uninstall() {
   fi
   ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local.service"
   ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-mock.service"
+  local unit
+  for unit in "${OT_LOCAL_WEB_UNITS[@]}"; do
+    [[ -f "$OT_LOCAL_QUADLET_DIR/$unit.container" ]] || continue
+    ot_run systemctl --user stop "$unit.service" 2>/dev/null || true
+    ot_rm_file "$OT_LOCAL_QUADLET_DIR/$unit.container"
+  done
   if ot_have systemctl; then
     ot_run systemctl --user daemon-reload 2>/dev/null || true
   fi
@@ -573,6 +664,8 @@ ot_local_parse_args() {
       --skip-build) OT_LOCAL_SKIP_BUILD=1 ;;
       --no-service) OT_LOCAL_NO_SERVICE=1 ;;
       --no-desktop) OT_LOCAL_NO_DESKTOP=1 ;;
+      --no-web) OT_LOCAL_NO_WEB=1 ;;
+      --no-voice) OT_LOCAL_NO_VOICE=1 ;;
       --reconfigure) OT_LOCAL_RECONFIGURE=1 ;;
       --purge) OT_LOCAL_PURGE=1 ;;
       -*) ot_local_usage_error "unknown option '$arg'" ;;

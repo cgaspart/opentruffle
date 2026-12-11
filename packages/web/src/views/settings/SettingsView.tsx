@@ -1,12 +1,13 @@
-import { ArrowLeft, CaretRight, SignOut, Sparkle } from '@phosphor-icons/react';
+import { ArrowLeft, CaretRight, SignOut, Sparkle, X } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, useNavigate, useParams } from '@tanstack/react-router';
+import { Link, useNavigate, useParams, useRouter } from '@tanstack/react-router';
 import { Suspense, useEffect, useRef, useState } from 'react';
-import { Button, buttonClass } from '../../components/ui/Button';
+import { Button, buttonClass, IconButton } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { Spinner } from '../../components/ui/Spinner';
 import { api } from '../../lib/api';
 import { logout, useAssistantName, useSettings } from '../../lib/auth';
+import { lastView } from '../../lib/last-view';
 import { errorMessage, toast } from '../../lib/toast';
 import { sk } from './data';
 import { findSection, GROUPS, SECTIONS, type SectionDef } from './sections';
@@ -105,9 +106,12 @@ function Sidebar({ current }: { current?: string }) {
   return (
     <div className="sticky top-[calc(env(safe-area-inset-top)+2rem)] flex max-h-[calc(100dvh-env(safe-area-inset-top)-7.5rem)] flex-col self-start">
       {/* The line box matches the section title's (36px), so both titles share a baseline. */}
-      <Link to="/settings" className="mb-3 block shrink-0 px-3 font-serif text-[36px] leading-[1.08] text-ink">
-        <span className="text-[30px] tracking-[-0.02em]">Settings</span>
-      </Link>
+      <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
+        <Link to="/settings" className="block px-3 font-serif text-[36px] leading-[1.08] text-ink">
+          <span className="text-[30px] tracking-[-0.02em]">Settings</span>
+        </Link>
+        <CloseButton />
+      </div>
       <div
         ref={list}
         className="-mx-1 min-h-0 overflow-y-auto overscroll-contain px-1 pb-5 [mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)]"
@@ -115,6 +119,16 @@ function Sidebar({ current }: { current?: string }) {
         <SectionNav current={current} />
       </div>
     </div>
+  );
+}
+
+/** Leaves Settings for the view it was opened from. */
+function CloseButton() {
+  const router = useRouter();
+  return (
+    <IconButton label="Close settings" tone="glass" onClick={() => void router.navigate({ href: lastView() })}>
+      <X size={18} weight="bold" />
+    </IconButton>
   );
 }
 
@@ -249,7 +263,10 @@ export function SettingsIndex() {
     <Frame>
       <div className="mb-5 flex items-end justify-between gap-3">
         <h1 className="font-serif text-[38px] leading-none tracking-[-0.02em] text-ink">Settings</h1>
-        <SignOutButton />
+        <div className="flex items-center gap-2">
+          <SignOutButton />
+          <CloseButton />
+        </div>
       </div>
       {wide ? (
         <div className="grid grid-cols-[250px_1fr] gap-8">
@@ -277,9 +294,12 @@ export function SettingsSectionPage() {
     window.scrollTo(0, 0);
   }, [section]);
   const back = (
-    <Link to="/settings" className={buttonClass('ghost', 'sm', '-ml-2 mb-3')}>
-      <ArrowLeft size={15} /> Settings
-    </Link>
+    <div className="mb-3 flex items-center justify-between gap-3">
+      <Link to="/settings" className={buttonClass('ghost', 'sm', '-ml-2')}>
+        <ArrowLeft size={15} /> Settings
+      </Link>
+      <CloseButton />
+    </div>
   );
   const body = section ? (
     <SectionBody key={section.id} section={section} />

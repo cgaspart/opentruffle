@@ -108,9 +108,39 @@ setup() {
   [[ "$output" == *"opentruffle-local-mock.service"* ]]
   [[ "$output" == *"opentruffle-local.service"* ]]
   [[ "$output" == *"omarchy-webapp-install opentruffle http://127.0.0.1:7300 opentruffle"* ]]
+  # Voice models, web search and the browser are part of a desktop install.
+  [[ "$output" == *"ot models pull --only stt,vad,tts"* ]]
+  [[ "$output" == *"containers/browser.Containerfile"* ]]
+  [[ "$output" == *"write $fake_home/.config/containers/systemd/ot-searxng.container"* ]]
+  [[ "$output" == *"write $fake_home/.config/containers/systemd/ot-browser.container"* ]]
+  [[ "$output" == *"Wants=ot-searxng.service ot-browser.service"* ]]
+  # The quadlets point at this user's directories and follow opentruffle-local, not the boot.
+  [[ "$output" == *"Volume=$fake_home/.local/share/opentruffle/browser-profiles:/profiles:Z"* ]]
+  [[ "$output" == *"Volume=$fake_home/.config/opentruffle/searxng/settings.yml:"* ]]
+  [[ "$output" == *"PartOf=opentruffle-local.service"* ]]
+  [[ "$output" != *"/var/lib/opentruffle"* ]]
+  # They do not wait for network-online.target, which a desktop may never reach.
+  [[ "$output" == *"DefaultDependencies=false"* ]]
   # Dry-run must not create anything on disk.
   [ ! -e "$fake_home/.config/opentruffle" ]
+  [ ! -e "$fake_home/.config/containers" ]
   [ ! -e "$fake_home/.local/bin/ot" ]
+}
+
+@test "root ./install.sh desktop --no-web --no-voice leaves the containers and voice models out" {
+  local fake_home="$TEST_ROOT/bare-home"
+  mkdir -p "$fake_home"
+  ot_stub node pnpm systemctl
+  STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  STUB_BODY_pnpm='[ "$1" = "--version" ] && echo 10.34.9'
+  export STUB_BODY_node STUB_BODY_pnpm
+
+  run env HOME="$fake_home" XDG_CONFIG_HOME="$fake_home/.config" XDG_DATA_HOME="$fake_home/.local/share" \
+    bash "$REPO_ROOT/install.sh" --dry-run --no-desktop --no-web --no-voice
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" != *"models pull"* ]]
+  [[ "$output" != *"podman"* ]]
+  [[ "$output" != *".container"* ]]
 }
 
 @test "root ./install.sh desktop --engine-url skips mock-llm and points core at the external engine" {

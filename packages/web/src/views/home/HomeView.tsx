@@ -1,11 +1,16 @@
 import type { Card, Settings } from '@opentruffle/shared';
-import { ArrowClockwise, ArrowRight } from '@phosphor-icons/react';
+import { ArrowClockwise, ArrowRight, ChatsCircle } from '@phosphor-icons/react';
 import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router';
 import { AnimatePresence } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Button } from '../../components/ui/Button';
 import { useAssistantName, useSettings } from '../../lib/auth';
+import { useThreads } from '../../lib/convo';
+import { unreadTotal } from '../../lib/convo-cache';
 import { useEvent } from '../../lib/events';
+import { useUiStore } from '../../lib/stores';
 import { errorMessage, toast } from '../../lib/toast';
+import { ThreadDrawer } from '../convo/ThreadDrawer';
 import { CardCanvas } from './CardCanvas';
 import { CardFocus } from './CardFocus';
 import { engageCard, useDismissCard, useHomeCards, useHomeLiveUpdates } from './data';
@@ -18,18 +23,41 @@ import { removalPhrase, visibleCards } from './model';
 import { useUserTimeZone } from './zone';
 import './home.css';
 
+/** The way back to every conversation: opens the list Convo has in its own header. */
+function ChatsButton() {
+  const setDrawer = useUiStore((s) => s.setDrawer);
+  const { data: threads } = useThreads();
+  const unread = unreadTotal(threads);
+  return (
+    <div className="relative shrink-0">
+      <Button variant="quiet" icon={<ChatsCircle size={18} weight="duotone" />} onClick={() => setDrawer(true)}>
+        Chats
+      </Button>
+      {unread > 0 ? (
+        <span className="pointer-events-none absolute -top-1 -right-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent px-1 font-semibold text-[10.5px] text-accent-ink">
+          <span aria-hidden="true">{unread > 99 ? '99+' : unread}</span>
+          <span className="sr-only">{unread} unread</span>
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 function Greeting({ now }: { now: number }) {
   const { data } = useSettings();
   const user = (data as Settings | undefined)?.user_name?.trim();
   const timeZone = useUserTimeZone();
   const date = formatLongDate(now, undefined, timeZone);
   return (
-    <header className="mb-6 px-1 sm:mb-8">
-      <p className="text-[12.5px] font-medium tracking-[0.04em] text-ink-3 uppercase">{date}</p>
-      <h1 className="mt-1 font-serif text-[30px] leading-[1.1] tracking-[-0.015em] text-ink sm:text-[34px]">
-        {greeting(now, timeZone)}
-        {user ? `, ${user}` : ''}
-      </h1>
+    <header className="mb-6 flex items-start justify-between gap-3 px-1 sm:mb-8">
+      <div className="min-w-0">
+        <p className="text-[12.5px] font-medium tracking-[0.04em] text-ink-3 uppercase">{date}</p>
+        <h1 className="mt-1 font-serif text-[30px] leading-[1.1] tracking-[-0.015em] text-ink sm:text-[34px]">
+          {greeting(now, timeZone)}
+          {user ? `, ${user}` : ''}
+        </h1>
+      </div>
+      <ChatsButton />
     </header>
   );
 }
@@ -214,6 +242,8 @@ export function HomeView() {
           />
         ) : null}
       </AnimatePresence>
+      {/* No conversation is open on Home, so none in the list is the current one. */}
+      <ThreadDrawer currentId={Number.NaN} />
       <MeetingStartDialog request={meetingStart} onClose={closeMeetingStart} />
     </main>
   );

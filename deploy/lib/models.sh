@@ -12,12 +12,14 @@
 # no reranker role, so the optional reranker model (§2.5, ot-llm-rerank) is
 # downloaded here: the revision is resolved to a commit, the file comes from
 # that commit with HTTP range resume, as the service user, and is moved into
-# models/rerank/ only once its sha256 matches the Hub's LFS oid.
+# models/rerank/ only once its sha256 matches the pin below.
 
 : "${OT_DREAM_CHECKPOINT_GB:=114}"
 : "${OT_HF_ENDPOINT:=https://huggingface.co}"
 # A branch or tag is resolved to its commit at download time; a 40-hex commit pins it.
-: "${OT_RERANK_HF_REVISION:=main}"
+: "${OT_RERANK_HF_REVISION:=d9e60235acf5b1a316f903c7302186879a4246b2}"
+# sha256 of OT_RERANK_FILE at that commit. Empty (with another revision): the Hub's own checksum.
+: "${OT_RERANK_SHA256=672508aefe6cfd22e9240710ff219060faaa20fb243679c346ee70a3ddbaac0d}"
 
 ot_models_pull() {
   local profile=$1 dream=$2
@@ -49,7 +51,7 @@ ot_rerank_model_pull() {
   fi
   api="$OT_HF_ENDPOINT/api/models/$repo"
   if ot_is_dry_run; then
-    printf '+ download %s/%s@%s (sha256 from the Hub) -> %s\n' "$repo" "$file" "$OT_RERANK_HF_REVISION" "$dest"
+    printf '+ download %s/%s@%s (sha256 %s) -> %s\n' "$repo" "$file" "$OT_RERANK_HF_REVISION" "${OT_RERANK_SHA256:-from the Hub}" "$dest"
     return 0
   fi
   commit=$(curl -fsSL --retry 3 "$api/revision/$OT_RERANK_HF_REVISION" | jq -r '.sha // empty' 2>/dev/null) || commit=''
@@ -64,6 +66,10 @@ ot_rerank_model_pull() {
     ot_err "the Hub lists no sha256 for $repo/$file at $commit"
     return 1
   }
+  if [[ -n "$OT_RERANK_SHA256" && "$expected" != "$OT_RERANK_SHA256" ]]; then
+    ot_err "$repo/$file at $commit is not the pinned file (the Hub lists sha256 $expected, pinned $OT_RERANK_SHA256)"
+    return 1
+  fi
   url="$OT_HF_ENDPOINT/$repo/resolve/$commit/$file"
   ot_info "downloading the reranker model $repo/$file ($commit)"
   # As the service user, into its own models directory. A partial download is

@@ -38,10 +38,29 @@ export function chatTemplateKwargs(req: Pick<ChatRequest, 'reasoning'>): Record<
   return { enable_thinking: true, reasoning_effort: effort };
 }
 
+/**
+ * A JSON schema llama-server's grammar converter accepts. It rejects boolean `false` schemas, and
+ * Zod writes every fixed-length tuple as `prefixItems` + `items: false`, so one such tool schema
+ * fails the whole request. The converter already treats a bare `prefixItems` as an exact tuple, so
+ * dropping that `items: false` keeps the meaning.
+ */
+export function llamaCppSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(llamaCppSchema);
+  if (schema === null || typeof schema !== 'object') return schema;
+  const isTuple = Array.isArray((schema as { prefixItems?: unknown }).prefixItems);
+  return Object.fromEntries(
+    Object.entries(schema)
+      .filter(([k, v]) => !(isTuple && k === 'items' && v === false))
+      .map(([k, v]) => [k, llamaCppSchema(v)]),
+  );
+}
+
 export const llamaCppFlavor: EngineFlavor = {
   name: 'llamacpp',
   body(req, o) {
     const body = baseRequestBody(req, o);
+    if (body.tools !== undefined) body.tools = llamaCppSchema(body.tools);
+    if (body.response_format !== undefined) body.response_format = llamaCppSchema(body.response_format);
     if (o.slot !== undefined) body.id_slot = o.slot;
     body.cache_prompt = req.cache_prompt ?? true;
     if (req.lora) body.lora = req.lora;

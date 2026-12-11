@@ -246,6 +246,7 @@ describe('model registry', () => {
       retryDelayMs: 1,
       // These tests exercise branch resolution; the release-pinned defaults have their own test.
       revisions: TRACK_MAIN,
+      assetDigests: {},
       // Fake `tar -xjf`: an archive holds one top-level directory.
       extract: async (archive: string, dest: string) => {
         extracted.push(archive);
@@ -303,6 +304,19 @@ describe('model registry', () => {
     expect(last).toMatchObject({ bytes_done: 1500, bytes_total: 1500 });
 
     expect(await reg.verify()).toEqual({ ok: true, problems: [] });
+  });
+
+  it('pulls only the requested roles, keeping what is already there', async () => {
+    const reg = make();
+    const voice = await reg.pull({ profile: 'standard', only: ['stt', 'vad', 'tts'] });
+    expect(voice.files.map((f) => f.role).sort()).toEqual(['stt', 'tts', 'vad']);
+    expect(hub.log.some((l) => l.url.startsWith(HF))).toBe(false);
+
+    // A partial pull on top of another profile neither drops its files nor switches to it.
+    const lean = await reg.pull({ profile: 'lean' });
+    const again = await reg.pull({ profile: 'standard', only: ['vad'] });
+    expect(again.profile).toBe('lean');
+    expect(again.files).toEqual(lean.files);
   });
 
   it('resumes an interrupted download with a Range request', async () => {
@@ -414,6 +428,7 @@ describe('model registry', () => {
       hfEndpoint: HF,
       githubApi: GH,
       revisions: { ...TRACK_MAIN, 'unsloth/Qwen4-35B-A3B-GGUF': SHA_B },
+      assetDigests: {},
       extract: async (_a, d) => {
         mkdirSync(join(d, 'x'));
         writeFileSync(join(d, 'x', 'f'), '1');
@@ -489,6 +504,7 @@ describe('model registry', () => {
       githubApi: GH,
       retryDelayMs: 1,
       revisions: TRACK_MAIN,
+      assetDigests: {},
     });
     await expect(reg.pull({ profile: 'lean' })).rejects.toThrow(/failed \(404\): Entry not found/);
     // 404 is fatal: no retries.
@@ -601,9 +617,7 @@ describe('model registry', () => {
     );
   });
 
-  it('names every release asset that still has no pinned digest', () => {
-    // The owner's to-do: each key missing from DEFAULT_ASSET_DIGESTS is downloaded on the word of
-    // the release alone. This test only keeps the pins and the sources in step.
+  it('every release asset has a pinned digest', () => {
     const assets = modelSourcesFor('lean')
       .filter((s) => s.kind === 'github-release')
       .map((s) => `${s.tag}/${s.asset}`);
@@ -612,8 +626,8 @@ describe('model registry', () => {
       'asr-models/ten-vad.onnx',
       'tts-models/kokoro-multi-lang-v1_0.tar.bz2',
     ]);
-    for (const key of Object.keys(DEFAULT_ASSET_DIGESTS)) {
-      expect(assets).toContain(key);
+    expect(Object.keys(DEFAULT_ASSET_DIGESTS).sort()).toEqual([...assets].sort());
+    for (const key of assets) {
       expect(DEFAULT_ASSET_DIGESTS[key]).toMatch(/^[0-9a-f]{64}$/);
     }
     for (const s of modelSourcesFor('lean')) {

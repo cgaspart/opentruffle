@@ -73,7 +73,7 @@ expect "+ systemctl --user -M opentruffle@ restart --no-block ot-llm-core.servic
 expect "+ systemctl --user -M opentruffle@ restart --no-block ot-llm-embed.service"
 # Every release image whatever the profile, and the optional reranker model.
 expect "localhost/opentruffle/gufo:current"
-expect "+ download mradermacher/mxbai-rerank-large-v2-GGUF/mxbai-rerank-large-v2.Q8_0.gguf@main"
+expect "+ download mradermacher/mxbai-rerank-large-v2-GGUF/mxbai-rerank-large-v2.Q8_0.gguf@d9e60235acf5b1a316f903c7302186879a4246b2"
 expect "+ write /var/lib/opentruffle/engines/profile (mode 0644, opentruffle:opentruffle)"
 expect "+ tailscale set --operator=opentruffle"
 expect "ot.js models pull --profile standard"

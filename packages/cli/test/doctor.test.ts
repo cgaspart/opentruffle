@@ -66,7 +66,7 @@ afterEach(async () => {
   t = undefined;
 });
 
-async function setup(o: { canaryArgs?: unknown } = {}) {
+async function setup(o: { canaryArgs?: unknown; engines?: string; registry?: RegistryFactory } = {}) {
   llm = await createMockLlm({
     builtins: false,
     scenarios: [
@@ -88,8 +88,8 @@ async function setup(o: { canaryArgs?: unknown } = {}) {
   });
   const port = new URL(core.url).port;
   t = testEnv({
-    toml: `[server]\nhost = "127.0.0.1"\nport = ${port}\n\n[engines]\ncore_url = "${llm.url}"\nembed_url = "${llm.url}"\n`,
-    hooks: { modelRegistry: registry },
+    toml: `[server]\nhost = "127.0.0.1"\nport = ${port}\n\n[engines]\ncore_url = "${llm.url}"\nembed_url = "${llm.url}"\n${o.engines ?? ''}`,
+    hooks: { modelRegistry: o.registry ?? registry },
     run: (cmd) =>
       cmd === 'journalctl'
         ? { code: 0, stdout: LLAMA_LOG, stderr: '' }
@@ -147,6 +147,26 @@ describe('ot doctor', () => {
     expect(bench.decode_tok_s).toBeGreaterThan(0);
     expect(bench.speed_method).toBe('engine');
     expect(bench.engine_unit).toBe('ot-llm-core');
+  });
+
+  it('does not expect the default models when the engines run outside opentruffle', async () => {
+    const voice = { ...manifest, files: [{ ...manifest.files[0]!, role: 'stt' as const, local_path: 'speech/p' }] };
+    const only =
+      (m: ModelManifest | null): RegistryFactory =>
+      async (...a) => ({ ...(await registry(...a)), manifest: () => m });
+    const models = async (m: ModelManifest | null, engines?: string) => {
+      const t = await setup({ registry: only(m), ...(engines ? { engines } : {}) });
+      const r = await ot(t, 'doctor', '--no-benchmark', '--json');
+      const check = r.json<DoctorReport>().checks.find((c) => c.name === 'models');
+      await core?.close();
+      await llm?.close();
+      t.cleanup();
+      return check;
+    };
+    const external = 'supervisor = "none"\n';
+    expect(await models(voice)).toMatchObject({ status: 'fail' });
+    expect(await models(voice, external)).toMatchObject({ status: 'pass' });
+    expect(await models(null, external)).toMatchObject({ status: 'warn' });
   });
 
   it('fails the canary when the engine calls the tool with wrong arguments (exit 1)', async () => {
