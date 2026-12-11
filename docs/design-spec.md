@@ -840,7 +840,7 @@ Idle means no user message, PWA foreground ping or `/v1` request for 45 minutes.
 - **Image:** `ghcr.io/opentruffle/dream-trainer:<ver>`, Ubuntu 24.04 base, Python 3.13, pinned to the stack that published reports show working on gfx1151 (`docs/research/strix-engines.md`; not yet run here):
   - torch 2.11.0+rocm7.13 from TheRock's gfx1151 index
   - Triton 3.6 ROCm
-  - transformers 5.4, peft 0.18.1
+  - transformers 5.27, peft 0.18.1
   - flash-linear-attention 0.5.x (Gated DeltaNet)
   - bitsandbytes 0.50.0.dev0 built from source (`BNB_ROCM_VERSION=71`)
   - safetensors

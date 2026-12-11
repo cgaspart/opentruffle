@@ -103,13 +103,13 @@ switches Dream to insights-only mode. Without a llama-server the serve check is 
 
 ## Environment
 
-| Variable                     | Default                         | Meaning                                                                                                                                                                                                 |
-| ---------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OT_DREAM_DEVICE`            | `cuda` if available, else `cpu` | torch device (ROCm builds expose HIP as `cuda`)                                                                                                                                                         |
-| `OT_DREAM_DTYPE`             | `bf16` on GPU, `fp32` on CPU    | compute dtype (`bf16`/`bfloat16`, `fp32`/`float32`)                                                                                                                                                     |
-| `OT_DREAM_QUANTIZE`          | `auto`                          | `1` forces NF4 (bitsandbytes, CPU too), `0` disables it; `auto` quantises on GPU when bitsandbytes is installed                                                                                         |
-| `OT_DREAM_TRUST_REMOTE_CODE` | `auto`                          | `auto`: built-in architectures load without remote code, newer ones (Qwen4 on transformers 5.4) with the code shipped in the base directory (`config.json` `auto_map`); `1` always trusts it, `0` never |
-| `OT_LLAMA_CPP_DIR`           | `/opt/llama.cpp`                | llama.cpp checkout with `convert_lora_to_gguf.py` and `gguf-py`                                                                                                                                         |
+| Variable                     | Default                         | Meaning                                                                                                                                                                     |
+| ---------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OT_DREAM_DEVICE`            | `cuda` if available, else `cpu` | torch device (ROCm builds expose HIP as `cuda`)                                                                                                                             |
+| `OT_DREAM_DTYPE`             | `bf16` on GPU, `fp32` on CPU    | compute dtype (`bf16`/`bfloat16`, `fp32`/`float32`)                                                                                                                         |
+| `OT_DREAM_QUANTIZE`          | `auto`                          | `1` forces NF4 (bitsandbytes, CPU too), `0` disables it; `auto` quantises on GPU when bitsandbytes is installed                                                             |
+| `OT_DREAM_TRUST_REMOTE_CODE` | `auto`                          | `auto`: built-in architectures load without remote code, newer ones with the code shipped in the base directory (`config.json` `auto_map`); `1` always trusts it, `0` never |
+| `OT_LLAMA_CPP_DIR`           | `/opt/llama.cpp`                | llama.cpp checkout with `convert_lora_to_gguf.py` and `gguf-py`                                                                                                             |
 
 NF4 covers every linear layer _and_ the fused routed experts (`mlp.experts.gate_up_proj` /
 `down_proj`, most of the parameters), which transformers' bitsandbytes integration alone leaves in
@@ -126,7 +126,7 @@ set (`memory.current` minus the reclaimable page cache) plus the GPU allocator's
 
 `deploy/containers/dream-trainer.Containerfile` builds the image on Ubuntu 24.04 / Python 3.13 with
 torch 2.11.0+rocm7.13 and Triton 3.6 from TheRock's gfx1151 index, bitsandbytes 0.50.0.dev0 compiled
-for ROCm from a pinned commit, flash-linear-attention 0.5.x, transformers 5.4.0, peft 0.18.1 and
+for ROCm from a pinned commit, flash-linear-attention 0.5.x, transformers 5.27.0, peft 0.18.1 and
 accelerate 1.16.0, and copies llama.cpp's converter from the engine's pinned tag (`b13146`, commit
 checked) with `patches/` applied (a patch that does not apply fails the build).
 
@@ -166,11 +166,9 @@ set, otherwise from a sparse checkout (converter files only) fetched once into
 `$XDG_CACHE_HOME/ot-dream/llama.cpp-b13146`. `OT_LLAMA_CPP_FETCH=0` forbids the fetch; the tests
 then skip locally but fail under `CI=true`, so CI can never silently stop running them.
 
-The tests build a tiny random `Qwen3_5MoeForCausalLM` (hidden 64, 3 Gated DeltaNet layers + 1 gated
-full-attention layer, 8 routed experts + a shared expert) with a byte-level tokenizer and a Qwen-style
-chat template. Qwen4 is not in transformers 5.4; Qwen3.5-MoE is the closest available class: the same
-hybrid attention, module names and llama.cpp `qwen35moe` conversion path. It lacks Qwen4's n-gram
-embeddings and MTP head, which the trainer freezes and the adapter converter skips.
+The tests build a tiny random Qwen4 (hidden 64, 3 Gated DeltaNet layers + 1 full-attention layer, 8
+routed experts + a shared expert, an n-gram table and a vision tower) with a byte-level tokenizer and
+a Qwen-style chat template.
 
 The eval pack is built with `uv run scripts/build-evals-pack.py --out <dir>` from the pinned dataset
 revisions in `evals/manifest.json` (FLORES+ is gated: set `HF_TOKEN`). Besides the 15 metric files it

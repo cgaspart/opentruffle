@@ -114,7 +114,7 @@ def test_fake_converter_end_to_end(adapter: Path, tiny_base: Path, tmp_path: Pat
     assert res.gguf_path == tmp_path / "a.gguf" and res.gguf_path.is_file()
     assert not (tmp_path / "a.gguf.tmp").exists()
     assert res.summary is not None
-    assert res.summary.alpha == ALPHA and res.summary.architecture == "qwen35moe"
+    assert res.summary.alpha == ALPHA and res.summary.architecture == "qwen4exp"
     assert res.summary.lora_pairs == 31
     argv = json.loads(record.read_text())
     assert argv[argv.index("--outtype") + 1] == "f16"
@@ -204,7 +204,7 @@ def test_missing_base_config_is_reported(adapter: Path, tmp_path: Path) -> None:
 def _write_gguf(path: Path, tensors: dict[str, np.ndarray], *, alpha: float | None = 8.0, kind: str = "lora") -> None:
     import gguf
 
-    w = gguf.GGUFWriter(str(path), "qwen35moe")
+    w = gguf.GGUFWriter(str(path), "qwen4exp")
     w.add_type(gguf.GGUFType.ADAPTER)
     w.add_string(gguf.Keys.Adapter.TYPE, kind)
     if alpha is not None:
@@ -313,13 +313,13 @@ def _gguf_delta(t: dict[str, np.ndarray], name: str, alpha: float) -> np.ndarray
 
 
 @pytest.mark.llamacpp
-def test_real_converter_on_qwen35moe(adapter: Path, tiny_base: Path, tmp_path: Path, real_llama_cpp: Path) -> None:
+def test_real_converter_on_qwen4(adapter: Path, tiny_base: Path, tmp_path: Path, real_llama_cpp: Path) -> None:
     from safetensors.torch import load_file
 
     root = real_llama_cpp
     res = convert_adapter(adapter, tiny_base, tmp_path / "a.gguf", expected_alpha=ALPHA, llama_cpp=root, outtype="f32")
     assert res.summary is not None
-    assert res.summary.architecture == "qwen35moe"
+    assert res.summary.architecture == "qwen4exp"
     assert res.summary.lora_pairs > 0
     assert not any("exp" in n and "shexp" not in n for n in res.summary.tensor_names)
     weights = load_file(str(adapter / "adapter_model.safetensors"))

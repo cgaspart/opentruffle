@@ -18,6 +18,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from jinja2 import TemplateError
+
 from .config import (
     AnchorRecord,
     AssistantChatMessage,
@@ -139,13 +141,16 @@ def render(
     kwargs: dict[str, Any],
     add_generation_prompt: bool,
 ) -> str:
-    text = tokenizer.apply_chat_template(
-        messages,
-        tools=tools,
-        add_generation_prompt=add_generation_prompt,
-        tokenize=False,
-        **kwargs,
-    )
+    try:
+        text = tokenizer.apply_chat_template(
+            messages,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            tokenize=False,
+            **kwargs,
+        )
+    except TemplateError as e:  # e.g. Qwen4's refuses a tool call whose arguments are not an object
+        raise RenderError(f"the chat template refused the conversation: {e}") from e
     if not isinstance(text, str):
         raise RenderError("chat template did not return a string")
     return text

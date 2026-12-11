@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 # the CPU/MPS wheel from PyPI is used and NF4 runs only with OT_DREAM_QUANTIZE=1 (see ot_dream.modeling).
 dependencies = [
   "torch==2.11.0",
-  "transformers==5.4.0",
+  "transformers==5.27.0",
   "peft==0.18.1",
   "safetensors==0.8.0",
   "pydantic==2.14.4",

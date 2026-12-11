@@ -278,7 +278,7 @@ def test_pipeline_with_the_real_converter(tiny_base: Path, tmp_path: Path, real_
     cfg = write_night(tmp_path, tiny_base, pack=None)
     out, _ = _run(cfg, max_steps=1, run_evals=False, llama_cpp_dir=str(real_llama_cpp))
     summary = inspect_gguf(Path(out.metrics.gguf_path))
-    assert summary.architecture == "qwen35moe" and summary.alpha == 8 and summary.lora_pairs > 0
+    assert summary.architecture == "qwen4exp" and summary.alpha == 8 and summary.lora_pairs > 0
 
 
 def test_deadline_bounds_training(tiny_base: Path, tmp_path: Path) -> None:

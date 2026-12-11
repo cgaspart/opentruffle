@@ -414,17 +414,17 @@ def test_doctor_reports_a_failing_conversion(tiny_base: Path, tmp_path: Path, mo
 def test_doctor_explains_an_unsupported_architecture(tiny_base: Path, tmp_path: Path) -> None:
     import shutil
 
-    base = tmp_path / "qwen4"
+    base = tmp_path / "next"
     shutil.copytree(tiny_base, base)
     cfg = json.loads((base / "config.json").read_text())
-    cfg["model_type"] = "qwen4_moe"
+    cfg["model_type"] = "ot_next_moe"
     (base / "config.json").write_text(json.dumps(cfg))
     with pytest.raises(Exception, match="unsupported architecture"):
         _doctor(base, tmp_path / "work", steps=1)
     saved = json.loads((tmp_path / "work" / "doctor.json").read_text())
     assert saved["ok"] is False and saved["checks"][-1]["status"] == "failed"
     assert (
-        "UnsupportedArchitectureError: unsupported architecture: model_type 'qwen4_moe'"
+        "UnsupportedArchitectureError: unsupported architecture: model_type 'ot_next_moe'"
         in saved["checks"][-1]["detail"]
     )
 

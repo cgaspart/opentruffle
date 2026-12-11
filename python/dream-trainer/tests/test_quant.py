@@ -1,6 +1,6 @@
 """NF4 quantisation of the frozen base (spec §4.7.3 "Model load", §2.6), on CPU with bitsandbytes.
 
-The tiny Qwen3.5-MoE keeps its routed experts as fused 3D parameters, exactly like Qwen4, so these
+The tiny Qwen4 keeps its routed experts as fused 3D parameters, like the real one, so these
 tests exercise the real loader path: transformers' bitsandbytes quantizer plus the fused-experts hook.
 """
 

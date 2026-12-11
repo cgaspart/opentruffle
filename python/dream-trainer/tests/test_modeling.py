@@ -1,14 +1,14 @@
-"""Base model loading: architectures the pinned transformers lacks (Qwen4) and remote-code policy."""
+"""Base model loading: Qwen4, architectures the pinned transformers lacks, and remote-code policy."""
 
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 import pytest
 import torch
 
+from conftest import save_tiny_base
 from ot_dream.modeling import (
     UnsupportedArchitectureError,
     build_meta_model,
@@ -18,27 +18,27 @@ from ot_dream.modeling import (
 )
 
 CONFIG_PY = """
-from transformers import Qwen3_5MoeTextConfig
+from transformers import Qwen3_5TextConfig
 
 
-class OtNextConfig(Qwen3_5MoeTextConfig):
+class OtNextConfig(Qwen3_5TextConfig):
     model_type = "ot_next_moe"
 """
 
 MODELING_PY = """
-from transformers import Qwen3_5MoeForCausalLM
+from transformers import Qwen3_5ForCausalLM
 
 from .configuration_ot_next import OtNextConfig
 
 
-class OtNextForCausalLM(Qwen3_5MoeForCausalLM):
+class OtNextForCausalLM(Qwen3_5ForCausalLM):
     config_class = OtNextConfig
 """
 
 
-def _next_arch(tiny_base: Path, dest: Path, *, with_code: bool = True) -> Path:
-    """The tiny model relabelled as an architecture transformers does not know, like Qwen4 on 5.4."""
-    shutil.copytree(tiny_base, dest)
+def _next_arch(dest: Path, *, with_code: bool = True) -> Path:
+    """The tiny model relabelled as an architecture transformers does not know."""
+    save_tiny_base(dest, dense=True)
     cfg = json.loads((dest / "config.json").read_text())
     cfg["model_type"] = "ot_next_moe"
     cfg["architectures"] = ["OtNextForCausalLM"]
@@ -53,6 +53,12 @@ def _next_arch(tiny_base: Path, dest: Path, *, with_code: bool = True) -> Path:
     return dest
 
 
+def test_qwen4_tokenizer_comes_from_its_compat_directory(tiny_base: Path) -> None:
+    assert not (tiny_base / "tokenizer.json").exists()
+    tok = load_tokenizer(tiny_base)
+    assert tok.is_fast and tok.chat_template
+
+
 def test_known_architecture_never_needs_remote_code(tiny_base: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OT_DREAM_TRUST_REMOTE_CODE", raising=False)
     assert resolve_trust_remote_code(tiny_base) is False
@@ -62,9 +68,9 @@ def test_known_architecture_never_needs_remote_code(tiny_base: Path, monkeypatch
     assert resolve_trust_remote_code(tiny_base) is True
 
 
-def test_unknown_architecture_without_code_is_explained(tiny_base: Path, tmp_path: Path) -> None:
-    base = _next_arch(tiny_base, tmp_path / "base", with_code=False)
-    with pytest.raises(UnsupportedArchitectureError, match=r"model_type 'ot_next_moe' is not in transformers 5\.4"):
+def test_unknown_architecture_without_code_is_explained(tmp_path: Path) -> None:
+    base = _next_arch(tmp_path / "base", with_code=False)
+    with pytest.raises(UnsupportedArchitectureError, match=r"model_type 'ot_next_moe' is not in transformers 5\."):
         resolve_trust_remote_code(base)
     with pytest.raises(UnsupportedArchitectureError, match=r"modeling code \(configuration_ot_next\.py, modeling"):
         load_base_model(str(base), torch.device("cpu"), quantize=False)
@@ -78,10 +84,8 @@ def test_unknown_architecture_without_code_is_explained(tiny_base: Path, tmp_pat
         resolve_trust_remote_code(base)
 
 
-def test_unknown_architecture_loads_with_its_shipped_code(
-    tiny_base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    base = _next_arch(tiny_base, tmp_path / "base")
+def test_unknown_architecture_loads_with_its_shipped_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = _next_arch(tmp_path / "base")
     monkeypatch.delenv("OT_DREAM_TRUST_REMOTE_CODE", raising=False)
     assert resolve_trust_remote_code(base) is True
     model = load_base_model(str(base), torch.device("cpu"), quantize=False)
