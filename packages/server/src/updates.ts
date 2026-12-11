@@ -154,7 +154,7 @@ export function compareVersions(a: string, b: string): number {
 }
 
 /** The upstream repository (deploy/engines/versions.env OT_GITHUB_REPO_DEFAULT). */
-export const DEFAULT_GITHUB_REPO = 'opentruffle/opentruffle';
+export const DEFAULT_GITHUB_REPO = 'cgaspart/opentruffle';
 
 /** GitHub `owner/name`, with the installer's rules (deploy/lib/config.sh ot_valid_github_repo). */
 export const isGithubRepo = (v: string): boolean => /^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9._-]+$/.test(v);

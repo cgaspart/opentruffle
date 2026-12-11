@@ -28,7 +28,7 @@ ot_github_repo() {
     source="[updates] repo in $OT_CONFIG_FILE"
   fi
   if [[ -z "$repo" ]]; then
-    repo=${OT_GITHUB_REPO_DEFAULT:-opentruffle/opentruffle}
+    repo=${OT_GITHUB_REPO_DEFAULT:-cgaspart/opentruffle}
     source=default
   fi
   ot_valid_github_repo "$repo" || ot_die "invalid GitHub repository '$repo' ($source); expected owner/name"

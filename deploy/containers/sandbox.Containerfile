@@ -1,4 +1,4 @@
-# ghcr.io/opentruffle/sandbox (spec §4.10)
+# ghcr.io/cgaspart/sandbox (spec §4.10)
 #
 # Runs self-authored tools: core starts one container per tool run with
 #
@@ -12,7 +12,7 @@
 # reach other tools through ot.call_tool, which core runs through the
 # permission gate. Build from the repository root:
 #
-#   podman build -f deploy/containers/sandbox.Containerfile -t ghcr.io/opentruffle/sandbox:<version> .
+#   podman build -f deploy/containers/sandbox.Containerfile -t ghcr.io/cgaspart/sandbox:<version> .
 #
 # The release workflow pins the resulting digest in release-manifest.json and
 # the installer tags it localhost/opentruffle/sandbox:current.
@@ -22,7 +22,7 @@ ARG PYTHON_IMAGE=docker.io/library/python:3.14.5-slim
 FROM ${PYTHON_IMAGE}
 LABEL org.opencontainers.image.title="opentruffle sandbox" \
       org.opencontainers.image.description="Python sandbox for opentruffle self-authored tools" \
-      org.opencontainers.image.source="https://github.com/opentruffle/opentruffle" \
+      org.opencontainers.image.source="https://github.com/cgaspart/opentruffle" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
 # A few libraries tools commonly need (HTTP, HTML parsing, dates); pinned.

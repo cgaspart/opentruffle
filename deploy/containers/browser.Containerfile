@@ -1,11 +1,11 @@
-# ghcr.io/opentruffle/browser:<version> (spec §4.10, A16)
+# ghcr.io/cgaspart/browser:<version> (spec §4.10, A16)
 #
 # The local browser: agent-browser 0.45.0 driving Debian's Chromium, one persistent profile per
 # site or account on the browser-profiles volume, plus Xvfb + x11vnc + websockify/noVNC for the
 # sign-in handoff. Core talks to the control server (packages/browser/src/container) with the
 # token in <profiles>/.control-token. Build from the repository root:
 #
-#   podman build -f deploy/containers/browser.Containerfile -t ghcr.io/opentruffle/browser:<version> .
+#   podman build -f deploy/containers/browser.Containerfile -t ghcr.io/cgaspart/browser:<version> .
 #
 # The control server imports only node built-ins (checked by packages/browser/test/driver.test.ts),
 # so the build stage compiles just those files and the image carries no node_modules of ours.
@@ -31,7 +31,7 @@ RUN printf '%s\n' \
 FROM ${NODE_IMAGE}
 LABEL org.opencontainers.image.title="opentruffle browser" \
       org.opencontainers.image.description="agent-browser + Chromium with a noVNC sign-in view for opentruffle" \
-      org.opencontainers.image.source="https://github.com/opentruffle/opentruffle" \
+      org.opencontainers.image.source="https://github.com/cgaspart/opentruffle" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

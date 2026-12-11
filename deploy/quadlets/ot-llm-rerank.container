@@ -16,7 +16,7 @@
 
 [Unit]
 Description=opentruffle reranker (llama-server --reranking, Vulkan)
-Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
 ConditionPathExists=/var/lib/opentruffle/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf
 
 [Container]

@@ -18,7 +18,7 @@
 
 [Unit]
 Description=opentruffle Gufo engine (profiles turbo/max)
-Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
 
 [Container]
 ContainerName=ot-gufo

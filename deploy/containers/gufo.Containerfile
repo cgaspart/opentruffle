@@ -1,4 +1,4 @@
-# ghcr.io/opentruffle/gufo:<gufo version> (spec §2.4, profiles turbo/max)
+# ghcr.io/cgaspart/gufo:<gufo version> (spec §2.4, profiles turbo/max)
 #
 # Gufo (MIT, gufo-org/gufo) from its own runtime image, which carries the engine
 # and the ROCm it was built with. Upstream has no Linux archive: its Debian
@@ -7,7 +7,7 @@
 #   . deploy/engines/versions.env
 #   podman build -f deploy/containers/gufo.Containerfile \
 #     --build-arg GUFO_VERSION=$OT_GUFO_VERSION --build-arg GUFO_DIGEST=$OT_GUFO_DIGEST \
-#     -t ghcr.io/opentruffle/gufo:$OT_GUFO_VERSION .
+#     -t ghcr.io/cgaspart/gufo:$OT_GUFO_VERSION .
 #
 # GUFO_DIGEST is mandatory: the upstream image is pinned by it. The
 # entrypoint is deploy/engines/gufo-serve.sh (as /opt/gufo/bin/ot-gufo-serve),
@@ -22,7 +22,7 @@ FROM ghcr.io/gufo-org/toolboxes/gufo-runtime:${GUFO_VERSION}@${GUFO_DIGEST}
 ARG GUFO_VERSION
 LABEL org.opencontainers.image.title="opentruffle gufo" \
       org.opencontainers.image.description="Gufo inference engine for the opentruffle turbo/max profiles" \
-      org.opencontainers.image.source="https://github.com/opentruffle/opentruffle" \
+      org.opencontainers.image.source="https://github.com/cgaspart/opentruffle" \
       org.opencontainers.image.version="${GUFO_VERSION}" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
       io.opentruffle.gufo.version="${GUFO_VERSION}"

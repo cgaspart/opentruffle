@@ -14,7 +14,7 @@
 
 [Unit]
 Description=opentruffle web search (SearXNG)
-Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
 Wants=network-online.target
 After=network-online.target
 

@@ -283,7 +283,7 @@ the agent always returned); `POST /threads/:id/read` has its body `{node_id?}` i
 - `[updates] repo` is not part of the `OtConfig` schema, which strips unknown keys. The installer
   writes the key to `opentruffle.toml`, and both `install.sh` and core's update check
   (`packages/server/src/updates.ts`) read it straight from the file; `OT_GITHUB_REPO` overrides
-  it, and `opentruffle/opentruffle` is the built-in default.
+  it, and `cgaspart/opentruffle` is the built-in default.
 - There is no `setup`/`oauth` `NodeKind`: prompts are `action` nodes with `user_action`, so
   every client that renders action chips keeps working.
 - Feeds stay a built-in app with no setting of their own.

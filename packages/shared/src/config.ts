@@ -260,7 +260,7 @@ export const OtConfig = z.object({
       enabled: z.boolean().optional(),
       window: z.tuple([TimeOfDay, TimeOfDay]).optional(),
       duration: z.enum(['light', 'regular', 'deep']).optional(),
-      trainer_image: z.string().default('ghcr.io/opentruffle/dream-trainer:latest'),
+      trainer_image: z.string().default('ghcr.io/cgaspart/dream-trainer:latest'),
     })
     .prefault({}),
   podman: z

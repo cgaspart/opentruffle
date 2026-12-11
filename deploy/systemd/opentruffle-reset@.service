@@ -7,7 +7,7 @@
 
 [Unit]
 Description=opentruffle factory reset (%i)
-Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
 
 [Service]
 Type=oneshot

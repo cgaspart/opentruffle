@@ -10,7 +10,7 @@
 
 [Unit]
 Description=opentruffle embedding server (llama-server, Vulkan)
-Documentation=https://github.com/opentruffle/opentruffle/blob/main/docs/install.md
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
 
 [Container]
 ContainerName=ot-llm-embed
