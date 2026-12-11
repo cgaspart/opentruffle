@@ -24,12 +24,14 @@ export default defineView(({ shell }) => [
     getParentRoute: () => shell,
     path: '/settings',
     validateSearch: settingsSearch,
+    staticData: { leftIcon: 'home' },
     component: lazyRouteComponent(() => import('./SettingsView'), 'SettingsIndex'),
   }),
   createRoute({
     getParentRoute: () => shell,
     path: '/settings/$section',
     validateSearch: settingsSearch,
+    staticData: { leftIcon: 'home' },
     component: lazyRouteComponent(() => import('./SettingsView'), 'SettingsSectionPage'),
   }),
   createRoute({

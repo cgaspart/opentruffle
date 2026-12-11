@@ -41,6 +41,21 @@ test.describe('settings sections', () => {
     });
   }
 
+  test('Close leaves settings for the view they were opened from @mobile', async ({ page, settings }) => {
+    await settings('/convo');
+    await page.getByRole('link', { name: 'Settings' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
+    await page.locator('a[href="/settings/audio"]').first().click();
+    await expect(page.getByRole('heading', { level: 1, name: 'Audio' })).toBeVisible();
+    await page.getByRole('button', { name: 'Close settings' }).click();
+    await expect(page).toHaveURL(/\/convo$/);
+
+    // Opened directly, there is nothing to go back to: Close goes Home.
+    await settings('/settings');
+    await page.getByRole('button', { name: 'Close settings' }).click();
+    await expect(page).toHaveURL(/\/$/);
+  });
+
   test('factory reset erases the box and returns to setup', async ({ page, fake, settings }) => {
     await settings('/settings/system');
     await page.getByTestId('factory-reset').getByRole('button', { name: 'Factory reset' }).click();

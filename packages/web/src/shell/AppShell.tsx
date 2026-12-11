@@ -1,9 +1,10 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { Outlet, useMatches } from '@tanstack/react-router';
+import { Outlet, useLocation, useMatches } from '@tanstack/react-router';
 import { useEffect } from 'react';
 import { useThreads } from '../lib/convo';
 import { unreadTotal } from '../lib/convo-cache';
 import { startEvents } from '../lib/events';
+import { rememberView } from '../lib/last-view';
 import { startPresence } from '../lib/presence';
 import { setBadge } from '../lib/push';
 import { useMood, useUiStore } from '../lib/stores';
@@ -21,6 +22,9 @@ export function AppShell() {
   const ownBottomBar = matches.some((m) => m.staticData?.ownBottomBar);
   const setSearch = useUiStore((s) => s.setSearch);
   const { data: threads } = useThreads();
+
+  const href = useLocation({ select: (l) => l.href });
+  useEffect(() => rememberView(href), [href]);
 
   useEffect(() => startEvents(qc), [qc]);
   useEffect(() => startPresence(), []);

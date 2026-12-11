@@ -11,6 +11,16 @@ async function cardJson(page: Page, id: string): Promise<Record<string, unknown>
 }
 
 test.describe('home feed', () => {
+  test('Chats lists the conversations and opens one @mobile', async ({ page, home }) => {
+    await home({ cards: 'empty' });
+    await page.getByRole('button', { name: 'Chats' }).click();
+    const drawer = page.getByRole('dialog', { name: 'Conversations' });
+    await expect(drawer.getByTestId('thread-row').first()).toBeVisible();
+    await drawer.locator('[data-thread-id="0"] a').click();
+    await expect(page).toHaveURL(/\/convo\/0$/);
+    await expect(drawer).toBeHidden();
+  });
+
   test('empty Home says what will turn up and where to connect an app, until a card arrives @mobile', async ({
     page,
     home,
