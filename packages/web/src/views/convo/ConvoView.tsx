@@ -36,12 +36,18 @@ function EmptyThread({ kind }: { kind: string | undefined }) {
     <div className="mx-auto flex w-full max-w-[640px] flex-col items-start gap-4 px-6" data-testid="empty-thread">
       <OrbMark size={52} />
       <h2 className="font-serif text-[clamp(30px,6vw,44px)] leading-[1.08] tracking-[-0.02em] text-ink">
-        {kind === 'side' ? 'A quiet side chat.' : `${greeting()}${who ? `, ${who}` : ''}.`}
+        {kind === 'private'
+          ? 'A private chat.'
+          : kind === 'side'
+            ? 'A quiet side chat.'
+            : `${greeting()}${who ? `, ${who}` : ''}.`}
       </h2>
       <p className="max-w-[46ch] text-[16px] text-ink-2">
-        {kind === 'side'
-          ? 'Work through something here without cluttering Main. It still remembers everything.'
-          : `${name} is listening. Ask anything, paste a photo, or hold the mic to talk.`}
+        {kind === 'private'
+          ? `${name} can look things up in memory and your apps, but keeps nothing said here. It ends when you close it, or after an hour without a message.`
+          : kind === 'side'
+            ? 'Work through something here without cluttering Main. It still remembers everything.'
+            : `${name} is listening. Ask anything, paste a photo, or hold the mic to talk.`}
       </p>
     </div>
   );

@@ -25,7 +25,7 @@ export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined;
   const inputRef = useRef<HTMLInputElement>(null);
   const unreadElsewhere = unreadTotal(threads, threadId);
   const title = thread ? threadTitle(thread) : threadId === 0 ? 'Main' : '…';
-  const canRename = !!thread && thread.kind !== 'main';
+  const canRename = !!thread && thread.kind !== 'main' && thread.kind !== 'private';
   const { data: parent } = useNode(thread?.parent_node_id ?? null);
 
   useEffect(() => {

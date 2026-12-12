@@ -1,4 +1,4 @@
-import { BUILTIN_TOOL_ARGS, type Node, type Tool } from '@opentruffle/shared';
+import { BUILTIN_TOOL_ARGS, type Node, THREAD_IDS, type Tool } from '@opentruffle/shared';
 import { jsonSchemaOf } from '../../dynamic-tools.js';
 import { byRenderKey, type NodeStore, renderKey } from '../../nodes.js';
 import type { Search } from '../../search.js';
@@ -85,12 +85,13 @@ export function historyTools(d: HistoryToolDeps): Tool[] {
         'Read the original stored messages between two node anchors (inclusive) of one thread, oldest first. Use it to see the exact text behind a summary anchor or a search hit.',
       inputSchema: jsonSchemaOf(BUILTIN_TOOL_ARGS.history_read),
       annotations: { readOnlyHint: true },
-      execute: async (args) => {
+      execute: async (args, ctx) => {
         const a = BUILTIN_TOOL_ARGS.history_read.parse(args);
         const lo = Math.min(a.node_from, a.node_to);
         const hi = Math.max(a.node_from, a.node_to);
         const anchor = d.nodes.get(lo) ?? d.nodes.get(hi);
-        if (!anchor) return { content: `Node ${lo} does not exist.`, isError: true };
+        const hidden = anchor?.thread_id === THREAD_IDS.private && ctx.threadId !== THREAD_IDS.private;
+        if (!anchor || hidden) return { content: `Node ${lo} does not exist.`, isError: true };
         const rows = d.nodes
           .query(
             `SELECT * FROM nodes WHERE thread_id = ? AND id BETWEEN ? AND ? AND kind <> 'summary' AND status <> 'pending'

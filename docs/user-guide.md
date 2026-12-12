@@ -94,6 +94,10 @@ older turns are summarised, and the assistant can still open the originals when 
   page, continue the setup, reconnect or start again. The assistant carries on once it is done.
 - **Sources.** When an answer draws on memory or past conversations, a Sources chip lists them.
   Tap one to see the quoted source.
+- **Private chat.** Choose the hat-and-glasses button in the message box, or **Private chat** in the
+  + menu. The assistant can read memory, past conversations and your apps, but cannot save, send or
+  change anything. It takes no files. The chat is deleted when you close it, after an hour without
+  a message, or when opentruffle restarts.
 - **Attachments.** Paste or drop images, videos and files. Images are read with the model's
   vision. PDF, DOCX and text files are extracted so the assistant can read them. Videos are
   described from a few frames and their soundtrack, so you can find one later from a vague

@@ -43,7 +43,7 @@ describe('agent HTTP routes', () => {
     const body = (await res.json()) as { threads: Thread[] };
     expect(body.threads.map((t) => t.kind)).toEqual(['main']);
     const all = (await (await app.request('/threads?include_hidden=true')).json()) as { threads: Thread[] };
-    expect(all.threads.map((t) => t.kind).sort()).toEqual(['bulletin', 'main', 'system']);
+    expect(all.threads.map((t) => t.kind).sort()).toEqual(['bulletin', 'main', 'private', 'system']);
   });
 
   it('sends a message (202), pages nodes, reads a node, marks read', async () => {

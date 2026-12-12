@@ -1,4 +1,12 @@
-import type { JsonObject, LinkPreview, Logger, Node, SettingsRepo, ToolResult } from '@opentruffle/shared';
+import {
+  type JsonObject,
+  type LinkPreview,
+  type Logger,
+  type Node,
+  type SettingsRepo,
+  THREAD_IDS,
+  type ToolResult,
+} from '@opentruffle/shared';
 import type { NodeStore } from './nodes.js';
 import type { Registry } from './tools/registry.js';
 import { errorMessage, truncate } from './util.js';
@@ -249,6 +257,8 @@ export class LinkUnfurler {
 
   /** Start unfurling a node's links (no-op without URLs, without web_fetch, in air-gap, or stopped). */
   unfurl(node: Pick<Node, 'id' | 'thread_id' | 'content' | 'kind' | 'role' | 'status'>): void {
+    // A preview would store its picture as an attachment.
+    if (node.thread_id === THREAD_IDS.private) return;
     if (this.stopped || node.kind !== 'message' || node.status === 'streaming') return;
     if (node.role !== 'user' && node.role !== 'assistant') return;
     let urls = extractUrls(node.content);

@@ -421,7 +421,8 @@ export class Compactor {
       { role: 'user', content: `<transcript>\n${transcript}\n</transcript>` },
     ];
     const res = await this.d.chat.complete(
-      { messages, reasoning: { effort: 'off' }, temperature: 0.2, max_tokens: 4096 },
+      // The prompt is used once, and may be a private chat's: keep it off the engine's disk cache.
+      { messages, reasoning: { effort: 'off' }, temperature: 0.2, max_tokens: 4096, cache_persist: false },
       { slot: SLOTS.worker, ...(signal ? { signal } : {}) },
     );
     const text = res.text.trim();

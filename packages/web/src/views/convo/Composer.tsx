@@ -1,4 +1,4 @@
-import type { AttachmentMeta, SendMode } from '@opentruffle/shared';
+import { type AttachmentMeta, type SendMode, THREAD_IDS } from '@opentruffle/shared';
 import { ArrowUp, Camera, Paperclip, Plus, Stop, X } from '@phosphor-icons/react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -17,6 +17,7 @@ import { errorMessage, toast } from '../../lib/toast';
 import { AskCapsule } from '../../shell/BottomBar';
 import { QuickMenu } from '../../shell/QuickMenu';
 import { quoteText } from './format';
+import { PrivateChatButton, PrivateChatPill } from './PrivateChat';
 import { useConvoUi } from './store';
 import { VoiceInput } from './VoiceInput';
 
@@ -66,6 +67,7 @@ export function Composer({
   interrupting: boolean;
 }) {
   const name = useAssistantName();
+  const isPrivate = threadId === THREAD_IDS.private;
   const send = useSendMessage(threadId);
   const [text, setText] = useState('');
   const [viaVoice, setViaVoice] = useState(false);
@@ -124,7 +126,8 @@ export function Composer({
 
   // Persist (debounced).
   useEffect(() => {
-    if (loadedFor.current !== threadId) return;
+    // A draft is kept in the browser's storage.
+    if (loadedFor.current !== threadId || isPrivate) return;
     const draft = { threadId, text, ...(replyTo ? { replyTo } : {}) };
     dirtyDraft.current = draft;
     const t = setTimeout(() => {
@@ -132,7 +135,7 @@ export function Composer({
       if (dirtyDraft.current === draft) dirtyDraft.current = null;
     }, 250);
     return () => clearTimeout(t);
-  }, [threadId, text, replyTo]);
+  }, [threadId, isPrivate, text, replyTo]);
 
   const placeholder = runActive ? (runMode === 'steer' ? 'Steer the reply…' : 'Queue a message…') : `Ask ${name}`;
 
@@ -170,41 +173,52 @@ export function Composer({
     if (replyTo) areaRef.current?.focus();
   }, [replyTo]);
 
-  const addFiles = useCallback((files: File[]) => {
-    const accepted = files.filter((f) => {
-      if (f.size > MAX_FILE_BYTES) {
-        toast.error(`${f.name} is too large`, { body: `Files up to ${formatBytes(MAX_FILE_BYTES)} can be attached.` });
-        return false;
+  const addFiles = useCallback(
+    (files: File[]) => {
+      if (isPrivate) {
+        toast.info('A private chat takes no files', { body: 'Attached files are stored on the box.' });
+        return;
       }
-      return true;
-    });
-    for (const f of accepted) {
-      const key = `${f.name}-${f.size}-${Math.random().toString(36).slice(2)}`;
-      const previewUrl = f.type.startsWith('image/') ? URL.createObjectURL(f) : undefined;
-      if (previewUrl) previewUrls.current.add(previewUrl);
-      const ac = new AbortController();
-      uploadControllers.current.set(key, ac);
-      setUploads((u) => [
-        ...u,
-        { key, name: f.name || 'Pasted image', size: f.size, progress: 0, ...(previewUrl ? { previewUrl } : {}) },
-      ]);
-      api
-        .upload([f], {
-          signal: ac.signal,
-          onProgress: (p) =>
-            setUploads((u) => u.map((x) => (x.key === key ? { ...x, progress: p.total ? p.loaded / p.total : 0 } : x))),
-        })
-        .then(([meta]) => {
-          uploadControllers.current.delete(key);
-          setUploads((u) => u.map((x) => (x.key === key ? { ...x, progress: 1, ...(meta ? { meta } : {}) } : x)));
-        })
-        .catch((e) => {
-          uploadControllers.current.delete(key);
-          if ((e as Error)?.name === 'AbortError') return;
-          setUploads((u) => u.map((x) => (x.key === key ? { ...x, error: errorMessage(e) } : x)));
-        });
-    }
-  }, []);
+      const accepted = files.filter((f) => {
+        if (f.size > MAX_FILE_BYTES) {
+          toast.error(`${f.name} is too large`, {
+            body: `Files up to ${formatBytes(MAX_FILE_BYTES)} can be attached.`,
+          });
+          return false;
+        }
+        return true;
+      });
+      for (const f of accepted) {
+        const key = `${f.name}-${f.size}-${Math.random().toString(36).slice(2)}`;
+        const previewUrl = f.type.startsWith('image/') ? URL.createObjectURL(f) : undefined;
+        if (previewUrl) previewUrls.current.add(previewUrl);
+        const ac = new AbortController();
+        uploadControllers.current.set(key, ac);
+        setUploads((u) => [
+          ...u,
+          { key, name: f.name || 'Pasted image', size: f.size, progress: 0, ...(previewUrl ? { previewUrl } : {}) },
+        ]);
+        api
+          .upload([f], {
+            signal: ac.signal,
+            onProgress: (p) =>
+              setUploads((u) =>
+                u.map((x) => (x.key === key ? { ...x, progress: p.total ? p.loaded / p.total : 0 } : x)),
+              ),
+          })
+          .then(([meta]) => {
+            uploadControllers.current.delete(key);
+            setUploads((u) => u.map((x) => (x.key === key ? { ...x, progress: 1, ...(meta ? { meta } : {}) } : x)));
+          })
+          .catch((e) => {
+            uploadControllers.current.delete(key);
+            if ((e as Error)?.name === 'AbortError') return;
+            setUploads((u) => u.map((x) => (x.key === key ? { ...x, error: errorMessage(e) } : x)));
+          });
+      }
+    },
+    [isPrivate],
+  );
 
   const uploading = uploads.some((u) => !u.meta && !u.error);
   const ready = uploads.filter((u) => u.meta).map((u) => u.meta!.id);
@@ -316,6 +330,8 @@ export function Composer({
         ) : null}
       </AnimatePresence>
 
+      {isPrivate ? <PrivateChatPill /> : null}
+
       {replyTo ? <ReplyPreview nodeId={replyTo} onClear={() => setReplyTo(threadId, undefined)} /> : null}
 
       {uploads.length > 0 ? (
@@ -367,14 +383,19 @@ export function Composer({
           open={quickOpen}
           onClose={() => setQuick(false)}
           lead={[
-            { id: 'attach', label: 'Attach files', icon: Paperclip, run: () => fileRef.current?.click() },
-            { id: 'photo', label: 'Take a photo', icon: Camera, run: () => cameraRef.current?.click() },
+            ...(isPrivate
+              ? []
+              : [
+                  { id: 'attach', label: 'Attach files', icon: Paperclip, run: () => fileRef.current?.click() },
+                  { id: 'photo', label: 'Take a photo', icon: Camera, run: () => cameraRef.current?.click() },
+                ]),
           ]}
         />
         <AskCapsule className={cx(dragging && 'shadow-[0_0_0_2px_var(--accent),var(--shadow-float)]')}>
           <IconButton label="Quick actions" onClick={() => setQuick(!quickOpen)} pressed={quickOpen}>
             <Plus size={20} weight="bold" className={cx('transition-transform', quickOpen && 'rotate-45')} />
           </IconButton>
+          {isPrivate ? null : <PrivateChatButton />}
           <label htmlFor={`composer-${threadId}`} className="sr-only">
             Message {name}
           </label>

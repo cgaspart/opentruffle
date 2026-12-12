@@ -21,6 +21,7 @@ import {
   type Logger,
   routes,
   type SqlDb,
+  THREAD_IDS,
 } from '@opentruffle/shared';
 import { filesUnder, partialPath, writeTarZst } from './tar.js';
 
@@ -43,10 +44,18 @@ const stamp = (ms: number) =>
     .replace(/[-:]/g, '')
     .replace(/\.\d+Z$/, 'Z');
 
-/** `VACUUM INTO` a consistent copy of the live database (safe while core keeps writing). */
+/** `VACUUM INTO` a consistent copy of the live database (safe while core keeps writing), minus any private chat. */
 function snapshot(db: SqlDb, path: string) {
   rmSync(path, { force: true });
   db.exec(`VACUUM INTO '${path.replaceAll("'", "''")}'`);
+  // A private chat that is open now must not live on in the copy.
+  const copy = openDb(path);
+  try {
+    if (tableExists(copy, 'nodes')) copy.prepare('DELETE FROM nodes WHERE thread_id = ?').run(THREAD_IDS.private);
+    copy.pragma('journal_mode = DELETE');
+  } finally {
+    copy.close();
+  }
 }
 
 const tableExists = (db: SqlDb, name: string) =>

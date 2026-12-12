@@ -10,7 +10,7 @@ import type {
   NodeStatus,
   SqlDb,
 } from '@opentruffle/shared';
-import { parseJsonObject } from './util.js';
+import { keep, parseJsonObject } from './util.js';
 
 /** Raw `nodes` row. */
 export interface NodeRow {
@@ -135,7 +135,7 @@ export class NodeStore {
     }
     this.db.prepare('UPDATE threads SET latest_node_id = ?, updated_at = ? WHERE id = ?').run(id, now, threadId);
     const node = this.get(id)!;
-    if (o.emit !== false) this.bus.emit('node.created', { node });
+    if (o.emit !== false) this.bus.emit('node.created', { node }, keep(threadId));
     return node;
   }
 
@@ -217,7 +217,7 @@ export class NodeStore {
     }
     const node = this.get(id);
     if (!node) throw new Error(`node ${id} not found`);
-    if (event) this.bus.emit(event, { node });
+    if (event) this.bus.emit(event, { node }, keep(node.thread_id));
     return node;
   }
 

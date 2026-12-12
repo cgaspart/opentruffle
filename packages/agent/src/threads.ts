@@ -9,7 +9,7 @@ import {
   ThreadCreate,
   type ThreadKind,
 } from '@opentruffle/shared';
-import { parseJson } from './util.js';
+import { keep, parseJson } from './util.js';
 
 interface ThreadRow {
   id: number;
@@ -62,7 +62,7 @@ export const THREAD_KIND_NODE = SHARED_THREAD_KIND_NODE;
 export type ThreadJson = Thread & Required<Pick<Thread, 'has_unread' | 'thread_kind'>>;
 
 /** Threads that never appear in the Convo list unless `include_hidden` (C3). */
-const ALWAYS_HIDDEN: readonly ThreadKind[] = ['bulletin', 'system'];
+const ALWAYS_HIDDEN: readonly ThreadKind[] = ['bulletin', 'system', 'private'];
 
 /** The `threads` table plus the agent's per-thread state (§3.1: only the agent writes `threads`). */
 export class ThreadStore {
@@ -147,6 +147,9 @@ export class ThreadStore {
         .prepare<{ thread_id: number }>('SELECT thread_id FROM nodes WHERE id = ?')
         .get(t.parent_node_id);
       if (!parent) throw new ThreadError('invalid', `parent node ${t.parent_node_id} not found`);
+      if (parent.thread_id === THREAD_IDS.private) {
+        throw new ThreadError('invalid', 'a private chat cannot be branched');
+      }
       parentThreadId ??= parent.thread_id;
     }
     if (parentThreadId !== null && !this.get(parentThreadId)) {
@@ -220,7 +223,7 @@ export class ThreadStore {
 
   emitUpdated(id: number): ThreadJson {
     const thread = this.require(id);
-    this.bus.emit('thread.updated', { thread });
+    this.bus.emit('thread.updated', { thread }, keep(id));
     return thread;
   }
 
@@ -295,8 +298,11 @@ export class ThreadStore {
       this.setState(id, { reset_node_id: null, slot_restore: null });
     });
     tx();
+    if (id !== THREAD_IDS.private) return;
+    // A private chat leaves nothing: not which tools it used, nor its rows in the write-ahead log.
+    this.db.prepare("DELETE FROM audit_log WHERE json_extract(details, '$.thread_id') = ?").run(id);
+    this.db.pragma('wal_checkpoint(TRUNCATE)');
   }
 }
 
-export const isBuiltinThread = (id: number): boolean =>
-  id === THREAD_IDS.main || id === THREAD_IDS.bulletin || id === THREAD_IDS.system;
+export const isBuiltinThread = (id: number): boolean => (Object.values(THREAD_IDS) as number[]).includes(id);

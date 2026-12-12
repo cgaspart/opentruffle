@@ -21,7 +21,7 @@ export const PORTS = {
 } as const;
 
 /** Well-known thread ids (§1.2 C1/C3). */
-export const THREAD_IDS = { main: 0, bulletin: -1, system: -2 } as const;
+export const THREAD_IDS = { main: 0, bulletin: -1, system: -2, private: -3 } as const;
 
 /** Engine slot policy (§2.4). */
 export const SLOTS = { main: 0, bulletin: 1, side: 2, worker: 3 } as const;

@@ -1,8 +1,9 @@
-import type { MeetingMode } from '@opentruffle/shared';
+import { type MeetingMode, THREAD_IDS } from '@opentruffle/shared';
 import {
   Brain,
   CalendarPlus,
   ChatsCircle,
+  Detective,
   Globe,
   type Icon,
   LightbulbFilament,
@@ -114,6 +115,12 @@ export function QuickMenu({ open, onClose, lead }: { open: boolean; onClose: () 
         const { thread } = await createSide.mutateAsync({});
         void navigate({ to: '/convo/$threadId', params: { threadId: String(thread.id) } });
       },
+    },
+    {
+      id: 'private',
+      label: 'Private chat',
+      icon: Detective,
+      run: () => void navigate({ to: '/convo/$threadId', params: { threadId: String(THREAD_IDS.private) } }),
     },
     {
       id: 'remote',
