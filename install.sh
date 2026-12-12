@@ -395,8 +395,18 @@ ot_local_install_voice() {
   ot_heading "downloading the voice models"
   ot_run "$OT_LOCAL_BIN_DIR/ot" models pull --only stt,vad,tts ||
     ot_warn "downloading the voice models failed; voice will not work until you run: ot models pull --only stt,vad,tts"
-  if ! ot_have ffmpeg; then
-    ot_warn "ffmpeg is not installed; dictation from some iPhones needs it (on Omarchy: omarchy pkg add ffmpeg)"
+  if ot_have ffmpeg; then
+    ot_ok "ffmpeg available (video captioning and iOS Safari MP4 dictation)"
+  else
+    local hint="install ffmpeg"
+    case "${OT_OS_ID:-$(uname -s)}" in
+      omarchy) hint="omarchy pkg add ffmpeg" ;;
+      arch) hint="sudo pacman -S ffmpeg" ;;
+      ubuntu | debian) hint="sudo apt install ffmpeg" ;;
+      fedora) hint="sudo dnf install ffmpeg-free" ;;
+      Darwin) hint="brew install ffmpeg" ;;
+    esac
+    ot_warn "ffmpeg is not installed; video captioning and iOS Safari MP4 dictation need it ($hint)"
   fi
 }
 

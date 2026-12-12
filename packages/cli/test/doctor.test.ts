@@ -199,4 +199,22 @@ describe('ot doctor', () => {
       status: 'fail',
     });
   });
+
+  it('reports media (ffmpeg) as warn when missing and pass when available', async () => {
+    const t = await setup();
+    const missing = await ot(t, 'doctor', '--no-benchmark', '--json');
+    expect(missing.json<DoctorReport>().checks.find((c) => c.name === 'media (ffmpeg)')).toMatchObject({
+      status: 'warn',
+    });
+    const prevRun = t.deps.run;
+    t.deps.run = async (cmd, args, opts) =>
+      cmd === 'ffmpeg'
+        ? { code: 0, stdout: 'ffmpeg version 7.1 Copyright (c) 2000-2024\n', stderr: '' }
+        : prevRun(cmd, args, opts);
+    const present = await ot(t, 'doctor', '--no-benchmark', '--json');
+    expect(present.json<DoctorReport>().checks.find((c) => c.name === 'media (ffmpeg)')).toMatchObject({
+      status: 'pass',
+      detail: 'ffmpeg version 7.1 Copyright (c) 2000-2024',
+    });
+  });
 });

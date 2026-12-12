@@ -321,6 +321,19 @@ export async function runDoctor(ctx: Ctx, o: { benchmark: boolean; outDir?: stri
       });
     }
 
+    // --- media (ffmpeg) ------------------------------------------------------------------------
+    const ff = await ctx.deps.run('ffmpeg', ['-version'], { timeoutMs: 10_000 });
+    if (ff.code === 0) {
+      const first = ff.stdout.split('\n')[0]?.trim() || 'installed';
+      add({ name: 'media (ffmpeg)', status: 'pass', detail: first });
+    } else {
+      add({
+        name: 'media (ffmpeg)',
+        status: 'warn',
+        detail: 'ffmpeg not found on PATH; video captioning and iOS Safari MP4 dictation require it',
+      });
+    }
+
     // --- air-gap -------------------------------------------------------------------------------
     const marker = airgapOn(config);
     const statusFile = join(ctx.deps.sysRoot, 'run/opentruffle-airgap/status.json');

@@ -589,4 +589,25 @@ describe('scheduling', () => {
     expect(night(h)?.status).toBe('skipped');
     expect(h.agent.reconstructed).toHaveLength(0);
   });
+
+  it('skips a Dream night without stopping engines when free disk space is below the floor', async () => {
+    h = harness({ freeDiskBytes: () => 2 * 1024 ** 3 });
+    seedHistory(h);
+    await runNight(h);
+    const d = night(h);
+    expect(d?.status).toBe('skipped');
+    expect(d?.error).toContain('not enough free disk space');
+    expect(d?.summary).toContain('2.0 GiB');
+    expect(h.supervisor.calls).toEqual([]);
+    expect(h.trainer.calls).toHaveLength(0);
+  });
+
+  it('fails dream doctor cleanly without stopping engines when free disk space is below the floor', async () => {
+    h = harness({ freeDiskBytes: () => 1 * 1024 ** 3 });
+    const out = await h.dream.doctor();
+    expect(out.ok).toBe(false);
+    expect(out.mode).toBe('insights_only');
+    expect(out.reason).toContain('not enough free disk space');
+    expect(h.supervisor.calls).toEqual([]);
+  });
 });

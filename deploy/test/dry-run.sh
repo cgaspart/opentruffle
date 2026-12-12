@@ -85,17 +85,20 @@ reject "amdgpu.gttsize="
 case "$distro" in
   ubuntu)
     expect "apt-get install -y -q --no-install-recommends podman passt"
+    expect "ffmpeg"
     expect "tailscale=1.106.4"
     expect "+ write /etc/default/grub.d/opentruffle.cfg"
     expect "+ update-grub"
     ;;
   fedora)
     expect "+ dnf install -y -q podman passt"
+    expect "ffmpeg-free"
     expect "tailscale-1.106.4"
     expect "+ grubby --update-kernel=ALL --args=amd_iommu=off\\ ttm.pages_limit=29360128"
     ;;
   arch)
     expect "+ pacman -S --noconfirm --needed -- podman passt slirp4netns"
+    expect "ffmpeg"
     expect "+ pacman -S --noconfirm --needed -- tailscale"
     expect "would configure boot loader with 'amd_iommu=off ttm.pages_limit=29360128'"
     ;;

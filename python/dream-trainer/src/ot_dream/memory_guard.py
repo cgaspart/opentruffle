@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import resource
+import shutil
 import struct
 import sys
 import threading
@@ -34,6 +35,7 @@ from .quant import checkpoint_param_quantized
 log = logging.getLogger("ot_dream.memory")
 
 GIB = 1024**3
+MIB = 1024**2
 ALLOC_FRACTION = 0.8
 ALLOC_CONF = "expandable_segments:True,garbage_collection_threshold:0.8"
 #: Activations for 8K sequences with gradient checkpointing plus LoRA/optimizer state (§2.6).
@@ -42,10 +44,46 @@ TRAIN_OVERHEAD_BYTES = 12 * GIB
 NF4_RATIO = 0.27
 #: The watchdog also trips when the host has less than this much memory available.
 MIN_AVAILABLE_BYTES = 2 * GIB
+#: Minimum free disk space before a GPU training run writes caches, checkpoints and adapters.
+MIN_DISK_BYTES_GPU = 10 * GIB
+#: Lighter disk floor for small CPU synthetic/test runs.
+MIN_DISK_BYTES_CPU = 256 * MIB
 
 
 class MemoryBudgetError(RuntimeError):
     """The estimated peak does not fit the memory available to the trainer."""
+
+
+class DiskSpaceError(RuntimeError):
+    """The work or adapters filesystem does not have enough free space for a Dream night."""
+
+
+def check_disk_space(
+    paths: list[str | Path] | tuple[str | Path, ...],
+    min_free_bytes: int,
+    usage_reader: Callable[[Path], shutil._ntuple_diskusage] = shutil.disk_usage,
+) -> dict[str, int]:
+    """Verify every directory in ``paths`` has at least ``min_free_bytes`` free before training."""
+    if min_free_bytes <= 0:
+        return {}
+    checked: dict[str, int] = {}
+    for raw in paths:
+        target = Path(raw)
+        probe = target
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            free = int(usage_reader(probe).free)
+        except OSError as e:
+            log.warning("cannot determine free disk space for %s: %s", target, e)
+            continue
+        checked[str(target)] = free
+        if free < min_free_bytes:
+            raise DiskSpaceError(
+                f"insufficient free disk space on {target}: {free / GIB:.1f} GiB free, "
+                f"need at least {min_free_bytes / GIB:.1f} GiB"
+            )
+    return checked
 
 
 def configure_allocator(fraction: float = ALLOC_FRACTION) -> None:

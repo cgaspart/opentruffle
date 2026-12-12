@@ -7,6 +7,7 @@ import {
   CONTAINER,
   type DreamContext,
   ENGINES_STOPPED_KEY,
+  GIB,
   type StoppedEnginesMarker,
   shouldManageRerank,
   WEIGHT_PROFILES,
@@ -68,6 +69,18 @@ export async function runDoctor(
       const dream = ctx.settings.get('dream');
       ctx.settings.set('dream', { ...dream, mode: 'insights_only', mode_reason: reason });
       ctx.log.warn('dream doctor: the eval pack is not usable', { problems: pack.problems });
+      return { ok: false, mode: 'insights_only', reason, report: null, serveCheck: null };
+    }
+  }
+  if (ctx.tuning.minFreeDiskBytes > 0) {
+    const freeBytes = ctx.freeDiskBytes(ctx.paths.dataDir);
+    if (freeBytes !== null && freeBytes < ctx.tuning.minFreeDiskBytes) {
+      const freeGiB = freeBytes / GIB;
+      const needGiB = ctx.tuning.minFreeDiskBytes / GIB;
+      const reason = `not enough free disk space for Dream (${freeGiB.toFixed(1)} GiB free, need at least ${needGiB.toFixed(1)} GiB)`;
+      const dream = ctx.settings.get('dream');
+      ctx.settings.set('dream', { ...dream, mode: 'insights_only', mode_reason: reason });
+      ctx.log.warn('dream doctor: insufficient free disk space', { freeGiB, needGiB, dir: ctx.paths.dataDir });
       return { ok: false, mode: 'insights_only', reason, report: null, serveCheck: null };
     }
   }
