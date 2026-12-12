@@ -166,8 +166,9 @@ was found on hardware.
 - **Lesson lint is a filter, not a guarantee.** It rejects verbatim copying and new capitalised
   names and numbers. A paraphrase, a lowercase fact, or text in a script without letter case
   passes.
-- **Dream does not check free disk space before a night**, and every adapter is kept until you
-  remove it.
+- **Dream enforces a 10 GiB free-disk pre-check before starting a night or smoke test**, and skips
+  cleanly without stopping engines when space is below that floor; however, previously kept adapters
+  are still retained until you remove them.
 - **The `turbo` and `max` profiles cannot serve Dream's adapters** (Gufo has no LoRA support), so
   adapters are inactive there. Long-context jobs larger than one conversation slot also need the
   `standard` or `lean` profile.
@@ -220,8 +221,9 @@ was found on hardware.
 
 - **Video captions and MP4 dictation need `ffmpeg` on the box's `PATH`.** Core decodes MP4/AAC
   audio, which older iOS Safari records, only through `ffmpeg`, and extracts video keyframes and
-  soundtracks with it. The installer does not install it
-  ([install.md](install.md#troubleshooting)).
+  soundtracks with it. The appliance installer packages `ffmpeg` (`ffmpeg-free` on Fedora) and
+  `ot doctor` checks for it; on desktop installs, install `ffmpeg` via your package manager if
+  `ot doctor` warns ([install.md](install.md#troubleshooting)).
 - **Meeting notes need a browser that records WebM, Ogg or WAV audio.** Browsers that only record
   MP4 audio (older iOS Safari) cannot take meeting notes.
 - **The Map needs WebGL 2.** Without it the view shows a plain fallback.

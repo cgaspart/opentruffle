@@ -223,5 +223,19 @@ def test_configure_allocator_skips_cap_on_unified_memory_gtt(monkeypatch: pytest
     assert calls == []
 
 
+def test_check_disk_space(tmp_path: Path) -> None:
+    from collections import namedtuple
+
+    from ot_dream.memory_guard import DiskSpaceError, check_disk_space
+
+    Usage = namedtuple("usage", ["total", "used", "free"])
+    sub = tmp_path / "does-not-exist-yet" / "night"
+    res = check_disk_space((sub,), 10 * GIB, usage_reader=lambda _p: Usage(100 * GIB, 50 * GIB, 50 * GIB))
+    assert res[str(sub)] == 50 * GIB
+    assert check_disk_space((sub,), 0) == {}
+    with pytest.raises(DiskSpaceError, match=r"2\.0 GiB free, need at least 10\.0 GiB"):
+        check_disk_space((sub,), 10 * GIB, usage_reader=lambda _p: Usage(100 * GIB, 98 * GIB, 2 * GIB))
+
+
 def test_peak_mem_is_positive() -> None:
     assert peak_mem_gb() > 0

@@ -6,22 +6,23 @@
 : "${OT_TAILSCALE_REPO_BASE:=https://pkgs.tailscale.com/stable}"
 
 # Packages per package manager. passt provides pasta (rootless Podman 5 networking).
+# ffmpeg (ffmpeg-free on stock Fedora) enables video captioning and iOS Safari MP4 dictation.
 ot_packages_list() {
   case "$1" in
     apt)
       printf '%s\n' podman passt slirp4netns uidmap dbus-user-session systemd-container polkitd \
         avahi-daemon avahi-utils nftables curl jq zstd xz-utils bzip2 tar minisign mesa-vulkan-drivers \
-        openssl sqlite3 ca-certificates qrencode iproute2 gzip
+        openssl sqlite3 ca-certificates qrencode iproute2 gzip ffmpeg
       ;;
     dnf)
       printf '%s\n' podman passt shadow-utils systemd-container polkit \
         avahi avahi-tools nftables curl jq zstd xz bzip2 tar minisign mesa-vulkan-drivers \
-        openssl sqlite ca-certificates qrencode iproute gzip grubby util-linux
+        openssl sqlite ca-certificates qrencode iproute gzip grubby util-linux ffmpeg-free
       ;;
     pacman)
       printf '%s\n' podman passt slirp4netns shadow dbus systemd polkit \
         avahi nss-mdns nftables curl jq zstd xz bzip2 tar minisign vulkan-radeon \
-        openssl sqlite ca-certificates qrencode iproute2 gzip util-linux
+        openssl sqlite ca-certificates qrencode iproute2 gzip util-linux ffmpeg
       ;;
     *) return 1 ;;
   esac

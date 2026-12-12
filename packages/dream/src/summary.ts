@@ -47,6 +47,10 @@ export function rejectedSummary(lessons: number): string {
   return `I practised ${lessons} lessons last night, but the result didn't pass my checks, so I'm staying as I was.`;
 }
 
+export function lowDiskSummary(freeGiB: number, needGiB: number): string {
+  return `Skipped Dream: only ${freeGiB.toFixed(1)} GiB of disk space is free (need at least ${needGiB.toFixed(1)} GiB).`;
+}
+
 export async function writeSummary(
   ctx: DreamContext,
   lessons: readonly LessonRecord[],

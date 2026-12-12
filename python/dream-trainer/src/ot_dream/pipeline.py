@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import random
 import time
 from collections.abc import Callable
@@ -120,6 +121,8 @@ class RunOptions:
     #: Builds the memory watchdog from the stop callback it must call on a trip; None disables it.
     watchdog: WatchdogFactory | None = default_watchdog
     load_model: Callable[[str, torch.device, bool], Any] = load_base_model
+    #: Minimum free bytes on work/adapters filesystems (None = 10 GiB on GPU, 256 MiB on CPU; 0 disables).
+    min_disk_bytes: int | None = None
 
 
 @dataclass
@@ -291,6 +294,13 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
     records: list[Record] = load_dataset(work / "dataset.jsonl")
     device = select_device()
     quantize = quantization_wanted(device)
+    if opts.min_disk_bytes is not None:
+        min_disk = opts.min_disk_bytes
+    elif (env_disk := os.environ.get("OT_DREAM_MIN_DISK_GB")) is not None:
+        min_disk = int(float(env_disk) * memory_guard.GIB)
+    else:
+        min_disk = memory_guard.MIN_DISK_BYTES_GPU if device.type == "cuda" else memory_guard.MIN_DISK_BYTES_CPU
+    memory_guard.check_disk_space((work, out_dir), min_disk)
     memory_guard.check_budget(base_dir, quantize, dtype_bytes=torch.finfo(select_dtype(device)).bits // 8)
     tokenizer = load_tokenizer(base_dir)
     train_records = with_bundled_anchors(records, cfg.evals.pack_dir, emitter)

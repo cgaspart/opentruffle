@@ -23,6 +23,7 @@ import {
   DEFAULT_TUNING,
   type DreamContext,
   type DreamTuning,
+  defaultFreeDiskBytes,
   dreamPaths,
   loadPrompts,
   type Prompts,
@@ -100,6 +101,8 @@ export interface DreamOptions {
   autoStart?: boolean;
   /** Register the `dream.tick` job handler (default true). */
   registerJobs?: boolean;
+  /** Override free disk space check (default: `statfsSync` on `dataDir`). */
+  freeDiskBytes?: (dir: string) => number | null;
 }
 
 export type DreamModuleDeps = DreamDeps & DreamOptions;
@@ -165,6 +168,7 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
     profile: deps.profile ?? liveProfile(deps),
     baseModel: deps.baseModel ?? 'Qwen/Qwen4-35B-A3B',
     evalPack: (deps.requireEvalPack ?? !deps.trainer) ? () => checkEvalPack(paths.evals) : null,
+    freeDiskBytes: deps.freeDiskBytes ?? defaultFreeDiskBytes,
   };
   const container =
     deps.trainer && deps.doctorRunner

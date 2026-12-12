@@ -28,6 +28,7 @@ import {
 import {
   type DreamContext,
   ENGINES_STOPPED_KEY,
+  GIB,
   type StoppedEnginesMarker,
   shouldManageRerank,
   type TrainerRunner,
@@ -41,7 +42,7 @@ import { decide, expectedMetrics } from './gate.js';
 import { createIdleTracker, dreamWindow, type IdleTracker, localDate } from './idle.js';
 import { derivePalette } from './palette.js';
 import { type DreamRecord, type LessonRecord, publicDream } from './store.js';
-import { rejectedSummary, skippedSummary, unjudgeableSummary, writeSummary } from './summary.js';
+import { lowDiskSummary, rejectedSummary, skippedSummary, unjudgeableSummary, writeSummary } from './summary.js';
 import { buildTrainerConfig, parseTrainerLine, readTrainerOutputs, writeTrainerConfig } from './trainer-client.js';
 import { errorMessage, HOUR, MINUTE } from './util.js';
 
@@ -518,6 +519,19 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
           });
           return;
         }
+        const freeBytes = ctx.tuning.minFreeDiskBytes > 0 ? ctx.freeDiskBytes(ctx.paths.dataDir) : null;
+        if (freeBytes !== null && freeBytes < ctx.tuning.minFreeDiskBytes) {
+          const freeGiB = freeBytes / GIB;
+          const needGiB = ctx.tuning.minFreeDiskBytes / GIB;
+          log.warn('dream: skipping night due to low disk space', { freeGiB, needGiB, dir: ctx.paths.dataDir });
+          finish(trainRow, 'skipped', {
+            summary: lowDiskSummary(freeGiB, needGiB),
+            lessons_count: lx.exported.length,
+            scored_tokens: lx.scoredTokens,
+            error: `not enough free disk space for Dream (${freeGiB.toFixed(1)} GiB free, need at least ${needGiB.toFixed(1)} GiB)`,
+          });
+          return;
+        }
         writeDataset(join(nightDir, 'dataset.jsonl'), [...lx.records, ...extras.personalization, ...extras.anchors]);
         const active = registry.active();
         candidate = registry.createCandidate({ id: ctx.newId(), dreamId: trainRow.id, parentId: active?.id ?? null });
@@ -550,6 +564,21 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
         return;
       }
       if (o.resume) {
+        const freeBytes = ctx.tuning.minFreeDiskBytes > 0 ? ctx.freeDiskBytes(ctx.paths.dataDir) : null;
+        if (freeBytes !== null && freeBytes < ctx.tuning.minFreeDiskBytes) {
+          const freeGiB = freeBytes / GIB;
+          const needGiB = ctx.tuning.minFreeDiskBytes / GIB;
+          log.warn('dream: postponing resumed night due to low disk space', {
+            freeGiB,
+            needGiB,
+            dir: ctx.paths.dataDir,
+          });
+          finish(trainRow, 'aborted', {
+            summary: lowDiskSummary(freeGiB, needGiB),
+            error: `not enough free disk space to resume Dream (${freeGiB.toFixed(1)} GiB free, need at least ${needGiB.toFixed(1)} GiB)`,
+          });
+          return;
+        }
         const resumes = store.getState<number>(RESUME_KEY(trainRow.night), 0);
         store.setState(RESUME_KEY(trainRow.night), resumes + 1, now());
       }

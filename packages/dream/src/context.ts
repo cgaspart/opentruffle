@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, statfsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   type AgentApi,
@@ -127,8 +127,30 @@ export interface DreamTuning {
    * (`MIN_JUDGE_ITEMS`) on the trainer's results whatever this is set to.
    */
   minJudgeItems: number;
+  /** Minimum free bytes required on the data filesystem before a Dream night or smoke test runs. */
+  minFreeDiskBytes: number;
   /** Orchestrator tick period. */
   tickMs: number;
+}
+
+export const GIB = 1024 ** 3;
+/** Default free disk floor before Dream writes caches, checkpoints and adapters (10 GiB). */
+export const DEFAULT_MIN_FREE_DISK_BYTES = 10 * GIB;
+
+/** Available bytes on the filesystem containing `dir` (walking up to an existing ancestor), or null. */
+export function defaultFreeDiskBytes(dir: string): number | null {
+  try {
+    let cur = dir;
+    while (!existsSync(cur)) {
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    const st = statfsSync(cur);
+    return Number(st.bavail) * Number(st.bsize);
+  } catch {
+    return null;
+  }
 }
 
 export const DEFAULT_TUNING: DreamTuning = {
@@ -144,6 +166,7 @@ export const DEFAULT_TUNING: DreamTuning = {
   maxUserAnchors: 200,
   anchorLookbackDays: 30,
   minJudgeItems: MIN_JUDGE_ITEMS,
+  minFreeDiskBytes: DEFAULT_MIN_FREE_DISK_BYTES,
   tickMs: 60_000,
 };
 
@@ -175,4 +198,6 @@ export interface DreamContext {
    * use brings its own evals (FakeTrainer in tests and dev), so no pack is required.
    */
   evalPack: (() => EvalPackStatus) | null;
+  /** Free disk bytes reader for the pre-night disk-space check (default `statfsSync`). */
+  freeDiskBytes: (dir: string) => number | null;
 }
