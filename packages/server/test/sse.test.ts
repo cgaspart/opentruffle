@@ -221,4 +221,25 @@ describe('GET /events', () => {
     await reader.cancel();
     expect(parse(text).map((f) => f.id)).toEqual([2, 3]);
   });
+
+  it('signals cursor reset when Last-Event-ID is ahead of the bus seq', async () => {
+    const bus = createEventBus();
+    bus.emit('memory.changed', memory('m1'));
+    const app = new Hono<AuthEnv>().route('/', sseRoutes({ bus, heartbeatMs: 60_000 }));
+    const ctrl = new AbortController();
+    const res = await app.request('/events', { headers: { 'last-event-id': '500' }, signal: ctrl.signal });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-events-cursor-reset')).toBe('1');
+    const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+    bus.emit('memory.changed', memory('m2'));
+    let text = '';
+    while (parse(text).length < 1) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += value;
+    }
+    ctrl.abort();
+    await reader.cancel();
+    expect(parse(text).map((f) => f.id)).toEqual([2]);
+  });
 });

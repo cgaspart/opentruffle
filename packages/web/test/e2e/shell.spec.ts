@@ -298,5 +298,21 @@ test.describe('PWA', () => {
       await expect(page.locator('#root')).not.toBeEmpty();
       await context.setOffline(false);
     });
+
+    test('bypasses the service worker for SSE and streams replies after reload', async ({ page, context, convo }) => {
+      await convo();
+      await page.evaluate(() => navigator.serviceWorker.ready);
+      const swApiRequests: string[] = [];
+      context.on('request', (req) => {
+        if (req.serviceWorker() && req.url().includes('/api/')) swApiRequests.push(req.url());
+      });
+      await page.reload();
+      await expect(page.getByTestId('convo')).toBeVisible();
+      await send(page, 'hello after reload');
+      await expect(page.locator('[data-role="assistant"]').last()).toContainText(
+        'Here is what I found about “hello after reload”',
+      );
+      expect(swApiRequests).toEqual([]);
+    });
   });
 });
