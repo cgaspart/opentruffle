@@ -141,7 +141,7 @@ function liveProfile(deps: DreamModuleDeps): () => EngineProfile {
 function buildModule(deps: DreamModuleDeps): DreamModule {
   const log = deps.log.child({ pkg: 'dream' });
   const dataDir = deps.dataDir ?? deps.config.data_dir;
-  const paths = dreamPaths(dataDir, deps.baseModelDir);
+  const paths = dreamPaths(dataDir, deps.baseModelDir ?? deps.config.dream.base_model_dir);
   const store = createStore(deps.db);
   const ctx: DreamContext = {
     db: deps.db,

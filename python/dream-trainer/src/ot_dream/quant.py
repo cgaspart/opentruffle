@@ -196,10 +196,12 @@ class Nf4Experts(nn.Module):
     ) -> torch.Tensor:
         final = torch.zeros_like(hidden_states)
         with torch.no_grad():
-            expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts).permute(2, 1, 0)
+            expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
             expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
         for hit in expert_hit:
             e = int(hit[0])
+            if e == self.num_experts:
+                continue
             top_k_pos, token_idx = torch.where(expert_mask[e])
             x = hidden_states[token_idx].to(self.compute_dtype)
             gate, up = nn.functional.linear(x, self.expert_weight(FUSED_GATE_UP, e)).chunk(2, dim=-1)
@@ -307,7 +309,12 @@ def register() -> tuple[type, type]:
     return _classes
 
 
-def nf4_config(compute_dtype: torch.dtype = torch.bfloat16, skip: Iterable[str] = SKIP_PATTERNS) -> Any:
+def nf4_config(
+    compute_dtype: torch.dtype = torch.bfloat16,
+    skip: Iterable[str] = SKIP_PATTERNS,
+    *,
+    cpu_offload: bool = False,
+) -> Any:
     """The quantisation config for ``from_pretrained``: NF4, double quant, ``compute_dtype`` compute."""
     config_cls, _ = register()
     return config_cls(
@@ -316,6 +323,7 @@ def nf4_config(compute_dtype: torch.dtype = torch.bfloat16, skip: Iterable[str] 
         bnb_4bit_use_double_quant=True,
         bnb_4bit_compute_dtype=compute_dtype,
         llm_int8_skip_modules=list(skip),
+        llm_int8_enable_fp32_cpu_offload=cpu_offload,
     )
 
 

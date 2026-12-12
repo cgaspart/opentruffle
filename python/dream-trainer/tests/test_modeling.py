@@ -98,3 +98,36 @@ def test_unknown_architecture_loads_with_its_shipped_code(tmp_path: Path, monkey
     monkeypatch.setenv("OT_DREAM_TRUST_REMOTE_CODE", "0")
     with pytest.raises(UnsupportedArchitectureError, match="set OT_DREAM_TRUST_REMOTE_CODE=auto or 1"):
         resolve_trust_remote_code(base)
+
+
+def test_streaming_concatenate_streams_shards_in_order() -> None:
+    import transformers.core_model_loading as cml
+
+    from ot_dream.modeling import _streaming_load_guards
+
+    class DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ngram_embedding = torch.nn.Embedding(6, 4)
+
+    with torch.device("meta"):
+        meta = DummyModel()
+
+    s0 = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    s1 = torch.arange(8, 16, dtype=torch.float32).reshape(2, 4)
+    s2 = torch.arange(16, 24, dtype=torch.float32).reshape(2, 4)
+    conv = cml.WeightConverter(
+        source_patterns="ngram_embedding.shard_*.weight",
+        target_patterns="ngram_embedding.weight",
+        operations=[cml.Concatenate(dim=0)],
+    )
+    for i, shard in enumerate((s0, s1, s2)):
+        conv.add_tensor(
+            "ngram_embedding.weight",
+            f"ngram_embedding.shard_{i}.weight",
+            "ngram_embedding.shard_*.weight",
+            lambda t=shard: t.clone(),  # type: ignore[arg-type]
+        )
+    with _streaming_load_guards(quantize=True):
+        out = conv.convert("ngram_embedding.weight", model=meta)
+    assert torch.equal(out["ngram_embedding.weight"], torch.cat([s0, s1, s2], dim=0))

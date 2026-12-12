@@ -261,6 +261,8 @@ export const OtConfig = z.object({
       window: z.tuple([TimeOfDay, TimeOfDay]).optional(),
       duration: z.enum(['light', 'regular', 'deep']).optional(),
       trainer_image: z.string().default('ghcr.io/cgaspart/dream-trainer:latest'),
+      /** Optional override for the host HF bf16 base checkpoint directory mounted into the trainer. */
+      base_model_dir: z.string().optional(),
     })
     .prefault({}),
   podman: z

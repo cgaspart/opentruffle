@@ -12,10 +12,12 @@ does; this page lists how far you can trust it.
 implemented and covered by automated tests against fakes. Two facts outweigh everything else on
 this page:
 
-- **One Strix Halo box has run it, as an Omarchy desktop install.** Chat, memory, vision, voice,
-  web search and the browser work there ([benchmarks.md](benchmarks.md#measured)). The appliance
-  install (Ubuntu, Fedora), a real Dream night, LoRA hot-swap and the air-gap rules are all
-  unverified.
+- **One Strix Halo box (GMKtec EVO-X3, Omarchy Linux 7.3) has verified the full runtime and Dream smoke stack.**
+  Chat, memory, vision, voice, web search, browser, supervised `llama-vulkan:b13146` containers,
+  `ot doctor`, `pnpm test:hw`, real Qwen4 LoRA hot-swap (`POST /lora-adapters`), and `ot dream doctor`
+  (NF4 QLoRA on ROCm `gfx1151` + GGUF export + live serve check) all pass there
+  ([benchmarks.md](benchmarks.md#measured)). A clean Ubuntu 26.04 / Fedora 44 bare-metal appliance
+  install, a full 7-night Dream run, and live air-gap rules are still unverified on hardware.
 - **The release is signed, but its installer has not run on hardware.** The release tarball
   is signed and pins every container image by digest. The release's `install.sh`
   performs the appliance install, so it is part of what is unverified
@@ -29,9 +31,9 @@ Reports from people with the hardware are the most useful contribution the proje
 | Area | Tested with | Not yet verified on hardware |
 | --- | --- | --- |
 | Agent, memory, proactive, map, apps, connectors, notify, ambient, server, CLI | Vitest unit and integration tests against in-memory SQLite with sqlite-vec and [`mock-llm`](../packages/mock-llm) | Behaviour with the real Qwen4-35B-A3B: tool-calling quality, latency, and the quality of triage, reflection, Map labels and Dream lessons |
-| Inference clients and supervisor | A contract suite that runs against `mock-llm`; the same suite runs against any real OpenAI-compatible server with `pnpm test:real` | llama.cpp Vulkan and Gufo/ROCm launch flags, prefill and decode speed, the memory budget, LoRA hot-swap, the restart into 1M-token long-context mode |
-| Dream orchestrator | State-machine tests with `FakeSupervisor` and `FakeTrainer`; lint and gate maths | A full nightly run |
-| Dream trainer (Python) | `uv run pytest` on CPU with a tiny random Qwen4 model: loss golden values, a 3-step train, save and GGUF convert | QLoRA on gfx1151 with ROCm (bitsandbytes, flash-linear-attention), the 2–6 h time budget |
+| Inference clients and supervisor | A contract suite that runs against `mock-llm` and real servers (`pnpm test:real`); `llama.cpp` Vulkan `b13146`, prefill/decode benchmark, KV memory budget, and LoRA hot-swap verified on Strix Halo | Gufo/ROCm serving, restart into 1M-token long-context mode |
+| Dream orchestrator | State-machine tests with `FakeSupervisor` and `FakeTrainer`; lint and gate maths; real `ot dream doctor` end-to-end smoke test (engine stop → train → export → serve → restore) verified on Strix Halo | A full 7-night run with real conversations and 18-metric promotion gating |
+| Dream trainer (Python) | `uv run pytest` on CPU with a tiny random Qwen4 model plus real ROCm `gfx1151` NF4 QLoRA smoke test (`ot dream doctor`, 5 steps @ 8K tokens, Triton 3.6 `flash-linear-attention`, GGUF LoRA export) | Full 2–6 h nightly run and 15-metric likelihood eval pass on hardware |
 | Speech | sherpa-onnx on CPU (macOS and Linux) with small WAV fixtures | Nothing GPU-bound (it is CPU-only); speed on the box's CPU next to a loaded GPU is unmeasured |
 | App, sandbox and browser containers | `pnpm test:containers` under rootless Podman on Linux CI: an app image reached through the MCP relay, the sandbox and browser images, the app template, GreenMail and Radicale | The containers under the installed Quadlets and the air-gap rules |
 | Installer and operations | shellcheck, bats, and `install.sh --dry-run` in Ubuntu 26.04 and Fedora 44 containers with stubbed Podman and systemd | A real install: kernel parameters, Quadlets, `ot doctor`, air-gap rules, LAN mDNS and certificate reissue, updates and rollback |
@@ -43,10 +45,10 @@ Notes on this table:
   and macOS with Node 22 and 26; the cross-view journeys (`pnpm test:e2e`); the container tier;
   and the Dream trainer's CPU tests. **The PWA's per-view Playwright suites are not in CI.** They
   are run by hand ([development.md](development.md#tests)).
-- **The hardware tier has never passed in full.** The engine contract suite and the speed benchmark
-  pass on an Omarchy desktop install; the LoRA and Dream steps have not run. `pnpm test:hw` (`deploy/test/hw.sh`) is written for an
-  installed box: the engine contract suite, `ot doctor`, a speed comparison against the
-  install-time baseline, a LoRA hot-swap and the Dream smoke test.
+- **The hardware tier (`pnpm test:hw`) passes on Strix Halo (Omarchy).** The engine contract suite
+  (10/10), `ot doctor`, baseline perf comparison, LoRA hot-swap (`POST /lora-adapters` on a 51.7 MiB
+  `qwen4exp` adapter), and `ot dream doctor` (19m 38s) all passed on a GMKtec EVO-X3. Bare-metal
+  Ubuntu 26.04 and Fedora 44 appliance installs remain awaiting hardware reports.
 - **`mock-llm` is a script, not a model.** Tests that pass against it show that the plumbing
   works: the right tool is called with the right arguments when the model asks for it. They say
   nothing about whether a real model asks for the right thing.

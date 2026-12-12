@@ -22,7 +22,7 @@ targets.
 
 | Platform | Memory | Inference backend | Nightly Dream | Status |
 | --- | --- | --- | --- | --- |
-| **AMD Strix Halo (`gfx1151`, Linux x86_64)** | 128 GB unified (≥120 GiB usable) | `llama.cpp` Vulkan / Gufo ROCm | ROCm PyTorch NF4 QLoRA | **Awaiting reports** (desktop install verified on Omarchy) |
+| **AMD Strix Halo (`gfx1151`, Linux x86_64)** | 128 GB unified (≥120 GiB usable) | `llama.cpp` Vulkan / Gufo ROCm | ROCm PyTorch NF4 QLoRA | **Verified (Omarchy)** (`ot doctor`, `pnpm test:hw`, LoRA hot-swap, `ot dream doctor`); Ubuntu/Fedora appliance awaiting reports |
 | **AMD Strix Halo (`gfx1151`, Linux x86_64)** | 64 GB unified | `lean` profile (`llama.cpp` Vulkan) | Planned (smaller base checkpoint) | **Planned** |
 | **Linux + NVIDIA GPU(s) (x86_64)** | 24–48+ GB VRAM | `llama.cpp` CUDA / OpenAI-compatible | CUDA PyTorch QLoRA | **Planned** |
 | **Linux + AMD discrete RDNA3/4 GPU** | 24–32+ GB VRAM | `llama.cpp` Vulkan / ROCm | ROCm QLoRA | **Planned** |
@@ -38,6 +38,7 @@ has a verified appliance report yet. One Strix Halo machine runs the Omarchy des
 
 | Machine | Memory | Recommended BIOS settings | Install | `ot doctor` | Dream smoke | Reports |
 | --- | --- | --- | --- | --- | --- | --- |
+| **GMKtec EVO-X3** | 128 GB LPDDR5X | 116.4 GiB GTT (`ttm.pages_limit=30524308`) | Omarchy desktop + supervised engines | **Passed** (1,270 tok/s / 72.8 tok/s) | **Passed** (19m 38s, LoRA hot-swap verified) | [Measured](benchmarks.md#measured) |
 | **GMKtec EVO-X2** | 128 GB LPDDR5X | UMA 512 MB · Performance · TPM on | Awaiting | Awaiting | Awaiting | [Submit report](https://github.com/cgaspart/opentruffle/issues/new?template=hardware_report.yml) |
 | **Framework Desktop** | 128 GB LPDDR5X | UMA 512 MB · Performance · TPM on | Awaiting | Awaiting | Awaiting | [Submit report](https://github.com/cgaspart/opentruffle/issues/new?template=hardware_report.yml) |
 | **Minisforum MS-S1 MAX** | 128 GB LPDDR5X | UMA 512 MB · Performance · TPM on | Awaiting | Awaiting | Awaiting | [Submit report](https://github.com/cgaspart/opentruffle/issues/new?template=hardware_report.yml) |

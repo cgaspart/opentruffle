@@ -14,13 +14,13 @@ ROCm NF4 QLoRA via `ot-dream`.
 
 | Metric | Target (unverified upstream baseline) | Measured on opentruffle |
 | --- | --- | --- |
-| **Decode speed** (`Qwen4-35B-A3B`, base / with MTP) | ~41–65 tok/s (~56 tok/s with MTP) | *Awaiting report* |
-| **Prefill speed** (2K / 32K context) | ~920 tok/s (2K) · ~708 tok/s (32K) | *Awaiting report* |
+| **Decode speed** (`Qwen4-35B-A3B`, base / with MTP) | ~41–65 tok/s (~56 tok/s with MTP) | 62.3–74.5 tok/s (Q4_K_M + MTP; 65.1 tok/s with LoRA loaded) |
+| **Prefill speed** (2K / 32K context) | ~920 tok/s (2K) · ~708 tok/s (32K) | 1,015–1,294 tok/s (3,186-token prompt) |
 | **Time to first token (TTFT)** | *TBD on box* | *Awaiting report* |
 | **Idle power draw** (wall meter) | ~15–25 W | *Awaiting report* |
 | **Sustained inference power** (wall meter) | ~85 W reference cTDP | *Awaiting report* |
-| **Dream peak unified memory** (NF4 QLoRA, 8K seq) | ~70–85 GiB | *Awaiting report* |
-| **Dream night duration** (teacher pre-pass + train + 18 evals + GGUF) | 2–6 hours (time-boxed window) | *Awaiting report* |
+| **Dream peak unified memory** (NF4 QLoRA, 8K seq) | ~70–85 GiB | 41.2 GiB CPU RSS (`ngram_embedding` in bf16) + 15.8 GiB NF4 GPU weights (~57 GiB resident; fits `--memory 96g`) |
+| **Dream night duration** (teacher pre-pass + train + 18 evals + GGUF) | 2–6 hours (time-boxed window) | `ot dream doctor` (5 steps, 8K seq): 19m 38s (161.8 s/step, 101 tok/s); full night *in progress* |
 
 ### Measured
 
@@ -34,6 +34,21 @@ finetune of Qwen4-35B-A3B, with MTP drafting.
 | Decode speed | 74.5 tok/s |
 | Engine contract suite | 10 of 10 passed |
 | Tool-call canary | passed |
+
+Same machine (**GMKtec EVO-X3**, Ryzen AI MAX+ 395, 128 GB, 116.4 GiB GTT, Omarchy / Linux 7.3.6) on 12 December 2026 running supervised `llama-vulkan:b13146` containers (`ot-llm-core` + `ot-llm-embed`), `Qwen4-35B-A3B` Q4_K_M + MTP for serving, and the full 106 GB `Qwen4-35B-A3B` BF16 checkpoint for Dream (`dream-trainer` ROCm 7.13 + `transformers 5.27` + `bitsandbytes 0.50.0.dev0` + `flash-linear-attention 0.5.0`):
+
+| Metric | Measured (`pnpm test:hw` + `ot dream doctor`) |
+| --- | --- |
+| Prefill / decode (`ot doctor`, idle, no LoRA) | 1,270.1 tok/s prefill · 72.8 tok/s decode |
+| Prefill / decode (`ot doctor`, with 51.7 MiB LoRA loaded) | 1,283.6 tok/s prefill · 65.1 tok/s decode |
+| KV + compute memory (`c=524288`, `-np 4`) | 11.8–11.9 GiB (GTT estimate) |
+| Engine contract suite (`contract.real`) | 10 of 10 passed (5.8s) |
+| LoRA hot-swap (`POST /lora-adapters` on/off/restore) | passed (`qwen4exp`, 250 tensor pairs, 51.71 MiB) |
+| Dream model load (106 GB BF16 → NF4 + CPU `ngram_embedding`) | 60s (`15.83 GiB` NF4 + `40.08 GiB` 16-bit, 0 unquantized leaks) |
+| Dream LoRA targets resolved | 310 (`deltanet: 150`, `shared_expert: 120`, `attention: 40`) |
+| Dream training (`ot dream doctor`, 5 steps @ 8,192 tokens) | 161.8 s/step (`101 tok/s`), loss `0.3668`, RSS peak `41.23 GiB` |
+| GGUF LoRA export (`convert_lora_to_gguf.py` f16) | 3.4s (`51.71 MiB`) |
+| `ot dream doctor` total (incl. engine stop/serve/restore) | **19m 38s — passed** (`mode: weights`) |
 
 ### How to collect reproducible hardware benchmarks
 
@@ -109,8 +124,8 @@ Every run publishes the full artifact bundle so anyone can audit or reproduce th
 | Experiment stage | Status | Artifacts |
 | --- | --- | --- |
 | Trainer pipeline & paired-bootstrap gate (CPU synthetic test) | Passing in CI | `python/dream-trainer/tests/` |
-| Single-night Dream smoke test on Strix Halo (`ot dream doctor`) | *Pending hardware run* | `doctor.json` |
-| Full 7-Night Personalization Experiment | *Pending hardware run* | *Will be linked here* |
+| Single-night Dream smoke test on Strix Halo (`ot dream doctor`) | **Passed (12 Dec 2026, GMKtec EVO-X3, 19m 38s)** | `doctor.json` |
+| Full 7-Night Personalization Experiment | **Armed (starting 12 Dec 2026)** | *Will be linked after Night 7* |
 
 ---
 

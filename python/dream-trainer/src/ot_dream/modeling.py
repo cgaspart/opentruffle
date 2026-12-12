@@ -147,20 +147,190 @@ def load_tokenizer(base_dir: str | Path) -> Any:
     return tok
 
 
+def _large_ngram_modules(base_dir: str | Path, min_bytes: int = 1024**3) -> list[str]:
+    """Names of frozen n-gram embedding tables >= ``min_bytes`` (placed on CPU during quantized GPU load).
+
+    Qwen4's n-gram table is ~38 GiB in bf16 and its ``forward`` natively handles CPU placement (a pure
+    index lookup per step). Keeping it on CPU avoids GPU allocator pressure on unified memory and lets
+    the NF4 base (~19 GiB) fit on 24–48 GB discrete GPUs too.
+    """
+    meta = build_meta_model(base_dir)
+    out: list[str] = []
+    for name, module in meta.named_modules():
+        if isinstance(module, torch.nn.Embedding) and name.endswith("ngram_embedding"):
+            nbytes = module.weight.numel() * 2
+            if nbytes >= min_bytes:
+                out.append(name)
+    return out
+
+
+@contextmanager
+def _streaming_load_guards(
+    quantize: bool, cpu_modules: list[str] | None = None, gpu_device: torch.device | None = None
+) -> Iterator[None]:
+    """Avoid multi-tens-of-GB transient load spikes on unified memory.
+
+    1. Skip ``caching_allocator_warmup`` when quantising: ``Nf4Experts`` holds 16-bit meta placeholders
+       whose real NF4 footprint is ~4x smaller, so warmup pre-reserves ~3x too much GPU memory before
+       shards stream in.
+    2. Use ``safe_open(..., backend="pread")`` instead of ``mmap`` when quantising: on AMD ROCm/KFD,
+       ``tensor.to("cuda")`` on a ``MAP_PRIVATE`` mmap slice triggers Copy-on-Write page faults across
+       the shard, converting 60+ GiB of read-only shards into unreclaimable anon RAM until all files close.
+    3. Stream single-op ``Concatenate(dim=0)`` conversions over lazy callables (e.g. Qwen4's 128-shard
+       38 GiB ``ngram_embedding``) directly into one pre-allocated tensor instead of materialising all
+       shards and calling ``torch.cat`` (which doubles peak RAM from 38 GiB to 76 GiB).
+    4. When large frozen n-gram tables are kept on CPU, skip ``accelerate.dispatch_model`` (which would
+       either copy the 38 GiB table onto GPU or install CPU-offload hooks that stream 38 GiB per step)
+       and instead move only non-CPU buffers (e.g. RoPE ``inv_freq``) onto ``gpu_device``.
+    """
+    import transformers.core_model_loading as cml
+    import transformers.modeling_utils as mu
+
+    orig_warmup = getattr(mu, "caching_allocator_warmup", None)
+    orig_safe_open = getattr(mu, "safe_open", None)
+    orig_dispatch = getattr(mu, "accelerate_dispatch", None)
+    orig_convert = cml.WeightConverter.convert
+
+    if quantize and orig_warmup is not None:
+        mu.caching_allocator_warmup = lambda *_a, **_k: None
+
+    if quantize and orig_safe_open is not None:
+
+        def pread_safe_open(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("backend") == "mmap":
+                kwargs = {**kwargs, "backend": "pread"}
+            return orig_safe_open(*args, **kwargs)
+
+        mu.safe_open = pread_safe_open
+
+    cpu_prefixes = tuple(cpu_modules or ())
+    if cpu_prefixes and gpu_device is not None and orig_dispatch is not None:
+
+        def place_buffers_only(model: Any, *_args: Any, **_kwargs: Any) -> None:
+            for name, buf in model.named_buffers():
+                if any(name == p or name.startswith(p + ".") for p in cpu_prefixes):
+                    continue
+                if buf.device != gpu_device:
+                    mod_path, _, attr = name.rpartition(".")
+                    mod = model.get_submodule(mod_path) if mod_path else model
+                    mod.register_buffer(
+                        attr, buf.to(gpu_device), persistent=attr not in mod._non_persistent_buffers_set
+                    )
+
+        mu.accelerate_dispatch = place_buffers_only
+
+    def streaming_convert(
+        self: Any,
+        layer_name: str,
+        model: Any = None,
+        config: Any = None,
+        hf_quantizer: Any = None,
+        loading_info: Any = None,
+    ) -> dict[str, torch.Tensor]:
+        if (
+            len(self.operations) == 1
+            and isinstance(self.operations[0], cml.Concatenate)
+            and self.operations[0].dim == 0
+            and self.quantization_operation is None
+            and model is not None
+        ):
+            full_name = layer_name.replace("*.", "0.") if "*." in layer_name else layer_name
+            try:
+                param = model.get_parameter(full_name)
+            except AttributeError:
+                param = None
+            if param is not None:
+                callables: list[Any] = []
+                all_lazy = True
+                for pat in self.source_patterns:
+                    if pat not in self.collected_tensors:
+                        continue
+                    items = self.collected_tensors[pat]
+                    if not items or not all(callable(x) for x in items):
+                        all_lazy = False
+                        break
+                    callables.extend(items)
+                if all_lazy and len(callables) > 1:
+                    for pat in list(self.source_patterns):
+                        self.collected_tensors.pop(pat, None)
+                    first = callables[0]()
+                    if first is not None and param.dim() == first.dim() and param.shape[1:] == first.shape[1:]:
+                        out_dtype = param.dtype if param.is_floating_point() else first.dtype
+                        out = torch.empty(param.shape, dtype=out_dtype, device=first.device)
+                        log.info(
+                            "streaming %d shards into %s (%s, %s->%s, %.2f GiB) in place",
+                            len(callables),
+                            full_name,
+                            tuple(param.shape),
+                            first.dtype,
+                            out_dtype,
+                            out.nbytes / (1024**3),
+                        )
+                        offset = first.shape[0]
+                        out[:offset].copy_(first)
+                        del first
+                        for fn in callables[1:]:
+                            t = fn()
+                            if t is None:
+                                continue
+                            n = t.shape[0]
+                            out[offset : offset + n].copy_(t)
+                            offset += n
+                            del t
+                        if offset != param.shape[0]:
+                            out = out[:offset].clone()
+                        return {full_name: out}
+                    rest = [t for t in (fn() for fn in callables[1:]) if t is not None]
+                    tensors = ([first] if first is not None else []) + rest
+                    return {full_name: torch.cat(tensors, dim=0)}
+        return orig_convert(
+            self,
+            layer_name,
+            model=model,
+            config=config,
+            hf_quantizer=hf_quantizer,
+            loading_info=loading_info,
+        )
+
+    cml.WeightConverter.convert = streaming_convert  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        if quantize and orig_warmup is not None:
+            mu.caching_allocator_warmup = orig_warmup
+        if quantize and orig_safe_open is not None:
+            mu.safe_open = orig_safe_open
+        if cpu_prefixes and gpu_device is not None and orig_dispatch is not None:
+            mu.accelerate_dispatch = orig_dispatch
+        cml.WeightConverter.convert = orig_convert  # type: ignore[method-assign]
+
+
 def load_base_model(base_dir: str | Path, device: torch.device, quantize: bool) -> Any:
     """Load the frozen base; with ``quantize`` every linear layer and the fused routed experts are NF4."""
     from transformers import AutoModelForCausalLM
 
     dtype = select_dtype(device)
-    kwargs: dict[str, Any] = {"dtype": dtype, "attn_implementation": "eager"}
+    kwargs: dict[str, Any] = {"dtype": dtype, "attn_implementation": "eager", "use_kernels": False}
     if resolve_trust_remote_code(base_dir):
         kwargs["trust_remote_code"] = True
+    cpu_modules: list[str] = []
     if quantize:
         from .quant import nf4_config
 
-        kwargs["quantization_config"] = nf4_config(torch.bfloat16 if dtype == torch.float32 else dtype)
-        kwargs["device_map"] = {"": (device.index or 0) if device.type == "cuda" else str(device)}
-    model = AutoModelForCausalLM.from_pretrained(str(base_dir), **kwargs)
+        dmap: dict[str, int | str] = {"": (device.index or 0) if device.type == "cuda" else str(device)}
+        cpu_modules = _large_ngram_modules(base_dir) if device.type == "cuda" else []
+        for mod_name in cpu_modules:
+            dmap[mod_name] = "cpu"
+            log.info("placing large frozen n-gram table %s on CPU", mod_name)
+        kwargs["quantization_config"] = nf4_config(
+            torch.bfloat16 if dtype == torch.float32 else dtype,
+            cpu_offload=bool(cpu_modules),
+        )
+        kwargs["device_map"] = dmap
+    with _streaming_load_guards(
+        quantize, cpu_modules=cpu_modules, gpu_device=device if device.type == "cuda" else None
+    ):
+        model = AutoModelForCausalLM.from_pretrained(str(base_dir), **kwargs)
     if quantize:
         from .quant import assert_quantized
 

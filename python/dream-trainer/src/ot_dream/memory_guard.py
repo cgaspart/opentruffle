@@ -56,6 +56,27 @@ def configure_allocator(fraction: float = ALLOC_FRACTION) -> None:
 
     if torch.cuda.is_available():
         for dev in range(torch.cuda.device_count()):
+            try:
+                free, total = torch.cuda.mem_get_info(dev)
+            except Exception:
+                free, total = 0, 0
+            # On AMD unified-memory APUs (Strix Halo) with ttm.pages_limit expanded,
+            # ROCm reports totalGlobalMem as ~50% of system RAM (e.g. 62.2 GiB) while
+            # mem_get_info reports the full GTT pool as free (e.g. 116.4 GiB). Calling
+            # set_per_process_memory_fraction(0.8) would cap allocations at 0.8 * total
+            # (49.8 GiB), blocking 70-80 GiB loads that fit comfortably in GTT.
+            # Skip the fraction cap when free > total; the container cgroup limit and
+            # MemoryWatchdog guard unified memory instead.
+            if total > 0 and free > total:
+                log.info(
+                    "unified-memory GPU %d reports %.1f GiB free > %.1f GiB total; "
+                    "skipping %.0f%% per-process memory fraction cap",
+                    dev,
+                    free / GIB,
+                    total / GIB,
+                    fraction * 100,
+                )
+                continue
             torch.cuda.set_per_process_memory_fraction(fraction, dev)
 
 
@@ -333,7 +354,32 @@ class MemoryWatchdog:
     def _run(self) -> None:
         while not self._stop.wait(self.interval_s):
             if self.check_once():
-                log.warning("%s", self.reason)
+                ws = cgroup_working_set_bytes()
+                res = device_reserved_bytes()
+                stat = _read_stat(Path("/sys/fs/cgroup/memory.stat"))
+                try:
+                    import torch
+
+                    alloc = (
+                        sum(int(torch.cuda.memory_allocated(d)) for d in range(torch.cuda.device_count()))
+                        if torch.cuda.is_available()
+                        else 0
+                    )
+                except Exception:
+                    alloc = 0
+                log.warning(
+                    "%s (ws=%.1f GiB, gpu_res=%.1f GiB, gpu_alloc=%.1f GiB, anon=%.1f GiB, "
+                    "file=%.1f GiB, active_file=%.1f GiB, inactive_file=%.1f GiB, shmem=%.1f GiB)",
+                    self.reason,
+                    (ws or 0) / GIB,
+                    res / GIB,
+                    alloc / GIB,
+                    stat.get("anon", 0) / GIB,
+                    stat.get("file", 0) / GIB,
+                    stat.get("active_file", 0) / GIB,
+                    stat.get("inactive_file", 0) / GIB,
+                    stat.get("shmem", 0) / GIB,
+                )
                 if self.on_trip is not None and self.reason is not None:
                     self.on_trip(self.reason)
                 return

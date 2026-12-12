@@ -37,12 +37,13 @@ Omarchy.
 Goal: Dream trains on seven nights on a real Strix Halo desktop, chat is back every morning, and the
 results are published, good or bad. The steps are in order; each has a test that says it is done.
 
-- [ ] **1. Load Qwen4.** The trainer pins a `transformers` release without Qwen4, so no night can
+- [x] **1. Load Qwen4.** The trainer pins a `transformers` release without Qwen4, so no night can
   train yet. Update it, fix the tokenizer and rebuild the trainer image. *Done when CI trains a tiny
   Qwen4 model.*
-- [ ] **2. One real run.** Run the trainer's smoke test on the hardware. *Done when five training
-  steps and the GGUF export succeed, with time and peak memory recorded.* This is the go/no-go: if
-  training does not fit or fails on the GPU, the plan is revisited before step 3.
+- [x] **2. One real run.** Run the trainer's smoke test on the hardware. *Done when five training
+  steps and the GGUF export succeed, with time and peak memory recorded.* Passed on GMKtec EVO-X3
+  (19m 38s, 5 steps @ 8K tokens, 161.8 s/step, 15.83 GiB NF4 + 40.08 GiB 16-bit, 51.71 MiB GGUF
+  adapter served live with `POST /lora-adapters` hot-swap; [benchmarks.md](benchmarks.md#measured)).
 - [ ] **3. Every night.** Let the desktop install start and stop its own engines, check free disk
   space first ([#5](https://github.com/cgaspart/opentruffle/issues/5)), and run `ot dream doctor`
   on a schedule. *Done when three unattended nights pass and chat is back each morning.*
