@@ -16,9 +16,9 @@ ARG CUDA_DEVEL_IMAGE=docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04
 ARG CUDA_RUNTIME_IMAGE=docker.io/nvidia/cuda:12.8.1-runtime-ubuntu24.04
 
 FROM ${CUDA_DEVEL_IMAGE} AS build
-ARG LLAMA_CPP_TAG
+ARG LLAMA_CPP_TAG=b13146
 ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp
-ARG CUDA_ARCHITECTURES="80;86;89;90;120"
+ARG CUDA_ARCHITECTURES="80;86;89;90"
 RUN test -n "${LLAMA_CPP_TAG}" || { echo "LLAMA_CPP_TAG build arg is required" >&2; exit 1; }
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
@@ -27,9 +27,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "${LLAMA_CPP_TAG}" "${LLAMA_CPP_REPO}" /src/llama.cpp
 WORKDIR /src/llama.cpp
-RUN cmake -S . -B build -G Ninja \
+RUN ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 \
+ && cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/opt/llama \
+      -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+      -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
       -DGGML_CUDA=ON \
       -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
       -DGGML_NATIVE=OFF \
@@ -48,7 +51,7 @@ RUN cmake -S . -B build -G Ninja \
  && echo "${LLAMA_CPP_TAG}" > /opt/llama/LLAMA_CPP_TAG
 
 FROM ${CUDA_RUNTIME_IMAGE}
-ARG LLAMA_CPP_TAG
+ARG LLAMA_CPP_TAG=b13146
 LABEL org.opencontainers.image.title="opentruffle llama-cuda" \
       org.opencontainers.image.description="llama.cpp llama-server (NVIDIA CUDA) for opentruffle" \
       org.opencontainers.image.source="https://github.com/cgaspart/opentruffle" \
