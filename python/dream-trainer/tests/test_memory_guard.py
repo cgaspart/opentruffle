@@ -201,5 +201,27 @@ def test_watchdog_thread() -> None:
     assert not idle.tripped.is_set()
 
 
+def test_configure_allocator_skips_cap_on_unified_memory_gtt(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    from ot_dream.memory_guard import configure_allocator
+
+    calls: list[tuple[float, int]] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda f, d: calls.append((f, d)))
+
+    # Discrete GPU (free <= total): applies the 80% fraction cap.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (40 * GIB, 48 * GIB))
+    configure_allocator(0.8)
+    assert calls == [(0.8, 0)]
+
+    # Strix Halo unified-memory APU (expanded GTT free > reported total): skips the fraction cap.
+    calls.clear()
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (116 * GIB, 62 * GIB))
+    configure_allocator(0.8)
+    assert calls == []
+
+
 def test_peak_mem_is_positive() -> None:
     assert peak_mem_gb() > 0

@@ -162,7 +162,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MIOPEN_FIND_MODE=2
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1 libgomp1 \
+ && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev libatomic1 libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1 libgomp1 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /opt/python /opt/python
