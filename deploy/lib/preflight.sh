@@ -6,7 +6,7 @@
 # $OT_SYSROOT) so deploy/test/preflight.bats can exercise it with fixtures.
 # A check returns 0 (pass), 1 (fail) or 2 (warn) and sets OT_CHECK_MSG.
 
-# Minimums from the spec.
+# Minimums from the spec (strix-128 default; overridden per OT_HARDWARE below).
 OT_MIN_RAM_GIB=120
 OT_MIN_DISK_BYTES=$((300 * 1000 * 1000 * 1000))
 OT_MIN_HOME_DISK_BYTES=$((40 * 1000 * 1000 * 1000))
@@ -14,6 +14,23 @@ OT_MAX_UMA_BYTES=$((1024 * 1024 * 1024))
 OT_MIN_KERNEL=6.18.4
 OT_MIN_SYSTEMD=256
 OT_BAD_FIRMWARE=20251125
+OT_MIN_CUDA_VRAM_MIB=23000
+OT_RECOMMENDED_CUDA_VRAM_MIB=46000
+
+ot_hardware_min_ram_gib() {
+  case "${1:-strix-128}" in
+    strix-64) printf '58' ;;
+    cuda) printf '28' ;;
+    *) printf '%s' "$OT_MIN_RAM_GIB" ;;
+  esac
+}
+
+ot_hardware_min_disk_bytes() {
+  case "${1:-strix-128}" in
+    strix-64 | cuda) printf '%s' $((150 * 1000 * 1000 * 1000)) ;;
+    *) printf '%s' "$OT_MIN_DISK_BYTES" ;;
+  esac
+}
 
 OT_CHECK_MSG=''
 
@@ -244,7 +261,8 @@ ot_mem_total_kib() {
 }
 
 ot_check_ram() {
-  local kib=$1 min_kib=$((OT_MIN_RAM_GIB * 1024 * 1024))
+  local kib=$1 min_gib=${2:-$(ot_hardware_min_ram_gib "${OT_HARDWARE:-strix-128}")}
+  local min_kib=$((min_gib * 1024 * 1024))
   if [[ ! "$kib" =~ ^[0-9]+$ ]]; then
     OT_CHECK_MSG="cannot read MemTotal"
     return 1
@@ -254,8 +272,48 @@ ot_check_ram() {
     OT_CHECK_MSG="RAM ${gib} GiB"
     return 0
   fi
-  OT_CHECK_MSG="RAM ${gib} GiB is below the ${OT_MIN_RAM_GIB} GiB minimum (128 GB Strix Halo expected)"
+  local label="128 GB Strix Halo expected"
+  case "${OT_HARDWARE:-strix-128}" in
+    strix-64) label="64 GB Strix Halo expected" ;;
+    cuda) label=">= 32 GB system RAM recommended for Linux CUDA" ;;
+  esac
+  OT_CHECK_MSG="RAM ${gib} GiB is below the ${min_gib} GiB minimum ($label)"
   return 1
+}
+
+# Total NVIDIA VRAM across detected GPUs (MiB), or nothing. Overridable in tests.
+ot_nvidia_vram_mib() {
+  if [[ -n "${OT_TEST_NVIDIA_VRAM_MIB+x}" ]]; then
+    printf '%s' "$OT_TEST_NVIDIA_VRAM_MIB"
+    return 0
+  fi
+  if ot_have nvidia-smi; then
+    nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null |
+      awk '{ sum += int($1) } END { if (sum > 0) print sum }'
+  fi
+}
+
+ot_check_nvidia_gpu() {
+  local vram_mib=${1:-$(ot_nvidia_vram_mib)}
+  if [[ ! "$vram_mib" =~ ^[0-9]+$ || "$vram_mib" -eq 0 ]]; then
+    if [[ -e "$OT_SYSROOT/dev/nvidia0" ]]; then
+      OT_CHECK_MSG="NVIDIA device present (/dev/nvidia0) but nvidia-smi did not report VRAM"
+      return 2
+    fi
+    OT_CHECK_MSG="no NVIDIA GPU detected (nvidia-smi / /dev/nvidia0 missing); install the NVIDIA driver and nvidia-container-toolkit"
+    return 1
+  fi
+  local gib=$((vram_mib / 1024))
+  if ((vram_mib < OT_MIN_CUDA_VRAM_MIB)); then
+    OT_CHECK_MSG="NVIDIA VRAM ${gib} GiB is below the 24 GiB minimum for the CUDA profile"
+    return 1
+  fi
+  if ((vram_mib < OT_RECOMMENDED_CUDA_VRAM_MIB)); then
+    OT_CHECK_MSG="NVIDIA VRAM ${gib} GiB (inference works with partial offload; >= 48 GiB recommended for full GPU offload and Dream)"
+    return 2
+  fi
+  OT_CHECK_MSG="NVIDIA VRAM ${gib} GiB"
+  return 0
 }
 
 # Largest amdgpu VRAM carve-out (BIOS UMA) in bytes across DRM cards, or nothing.
@@ -368,20 +426,26 @@ ot_uname_m() { if [[ -n "${OT_TEST_UNAME_M:-}" ]]; then printf '%s' "$OT_TEST_UN
 ot_preflight() {
   OT_PREFLIGHT_FAILS=0
   OT_PREFLIGHT_WARNS=0
-  local rel sig=''
+  local rel sig='' hw=${OT_HARDWARE:-strix-128} min_disk
   rel=$(ot_uname_r)
   [[ -r "$OT_SYSROOT/proc/version_signature" ]] && sig=$(<"$OT_SYSROOT/proc/version_signature")
+  min_disk=$(ot_hardware_min_disk_bytes "$hw")
 
   ot_parse_os_release || true
   ot__report "distribution" ot_check_distro "$OT_OS_ID" "$OT_OS_VERSION_ID"
   ot__report "architecture" ot_check_arch "$(ot_uname_m)"
-  ot__report "cpu" ot_check_cpu "$(ot_cpu_model)"
-  ot__report "memory" ot_check_ram "$(ot_mem_total_kib)"
-  ot__report "kernel" ot_check_kernel "$rel" "$sig"
-  ot__report "kernel config" ot_check_kernel_config "$(ot_kernel_config_path "$rel" || true)"
-  ot__report "firmware" ot_check_firmware
-  ot__report "bios" ot_check_uma "$(ot_vram_carveout_bytes)"
-  ot__report "disk" ot_check_disk "$(ot_avail_bytes "$OT_DATA")" "$OT_MIN_DISK_BYTES" "$OT_DATA"
+  if [[ "$hw" == cuda ]]; then
+    ot__report "gpu (cuda)" ot_check_nvidia_gpu
+    ot__report "memory" ot_check_ram "$(ot_mem_total_kib)"
+  else
+    ot__report "cpu" ot_check_cpu "$(ot_cpu_model)"
+    ot__report "memory" ot_check_ram "$(ot_mem_total_kib)"
+    ot__report "kernel" ot_check_kernel "$rel" "$sig"
+    ot__report "kernel config" ot_check_kernel_config "$(ot_kernel_config_path "$rel" || true)"
+    ot__report "firmware" ot_check_firmware
+    ot__report "bios" ot_check_uma "$(ot_vram_carveout_bytes)"
+  fi
+  ot__report "disk" ot_check_disk "$(ot_avail_bytes "$OT_DATA")" "$min_disk" "$OT_DATA"
   ot__report "disk" ot_check_disk "$(ot_avail_bytes "$OT_HOME")" "$OT_MIN_HOME_DISK_BYTES" "$OT_HOME (container images)"
   ot__report "systemd" ot_check_systemd "$(ot_systemd_version || true)"
 

@@ -522,6 +522,8 @@ ot_version_ge() {
 
 # Engine profiles (§0, §2.4; EngineProfile in packages/shared/src/config.ts).
 ot_valid_profile() { [[ "$1" =~ ^(standard|lean|turbo|max)$ ]]; }
+# Hardware profiles (v0.2; HardwareProfile in packages/shared/src/config.ts).
+ot_valid_hardware() { [[ "$1" =~ ^(strix-128|strix-64|cuda)$ ]]; }
 
 # Release versions are semver without a leading v (validated before use as paths).
 ot_valid_release_version() {

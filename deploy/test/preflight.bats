@@ -371,3 +371,30 @@ strix_sysroot() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"Ubuntu HWE"* ]]
 }
+
+@test "preflight: strix-64 hardware profile accepts 64 GB Strix Halo" {
+  strix_sysroot
+  cp "$FIXTURES/meminfo-64g" "$OT_SYSROOT/proc/meminfo"
+  OT_HARDWARE=strix-64 run ot_preflight
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"RAM 62 GiB"* ]]
+  [[ "$output" == *"preflight passed (0 warning(s))"* ]]
+}
+
+@test "preflight: cuda hardware profile checks NVIDIA VRAM and skips AMD-only checks" {
+  strix_sysroot
+  cp "$FIXTURES/meminfo-64g" "$OT_SYSROOT/proc/meminfo"
+  rm -f "$OT_SYSROOT/boot/config-7.0.0-15-generic"
+  OT_HARDWARE=cuda OT_TEST_NVIDIA_VRAM_MIB=49152 run ot_preflight
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"gpu (cuda): NVIDIA VRAM 48 GiB"* ]]
+  [[ "$output" != *"CONFIG_HSA_AMD_SVM"* ]]
+
+  OT_HARDWARE=cuda OT_TEST_NVIDIA_VRAM_MIB=24576 run ot_preflight
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"partial offload"* ]]
+
+  OT_HARDWARE=cuda OT_TEST_NVIDIA_VRAM_MIB=12288 run ot_preflight
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"below the 24 GiB minimum"* ]]
+}

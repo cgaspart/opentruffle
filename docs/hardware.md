@@ -23,10 +23,10 @@ targets.
 | Platform | Memory | Inference backend | Nightly Dream | Status |
 | --- | --- | --- | --- | --- |
 | **AMD Strix Halo (`gfx1151`, Linux x86_64)** | 128 GB unified (≥120 GiB usable) | `llama.cpp` Vulkan / Gufo ROCm | ROCm PyTorch NF4 QLoRA | **Verified (Omarchy)** (`ot doctor`, `pnpm test:hw`, LoRA hot-swap, `ot dream doctor`); Ubuntu/Fedora appliance awaiting reports |
-| **AMD Strix Halo (`gfx1151`, Linux x86_64)** | 64 GB unified | `lean` profile (`llama.cpp` Vulkan) | Planned (smaller base checkpoint) | **Planned** |
-| **Linux + NVIDIA GPU(s) (x86_64)** | 24–48+ GB VRAM | `llama.cpp` CUDA / OpenAI-compatible | CUDA PyTorch QLoRA | **Planned** |
+| **AMD Strix Halo (`gfx1151`, Linux x86_64)** | 64 GB unified (≥58 GiB usable) | `lean` profile (`llama.cpp` Vulkan, 128K ctx, 56 GiB GTT) | Disabled by default (`--no-dream`) | **Awaiting reports** (`--hardware strix-64`) |
+| **Linux + NVIDIA GPU(s) (x86_64)** | 24–48+ GB VRAM | `llama.cpp` CUDA (`llama-cuda.Containerfile`) | CUDA PyTorch QLoRA (`dream-trainer-cuda.Containerfile`) | **Awaiting reports** (`--hardware cuda`) |
 | **Linux + AMD discrete RDNA3/4 GPU** | 24–32+ GB VRAM | `llama.cpp` Vulkan / ROCm | ROCm QLoRA | **Planned** |
-| **Apple Silicon (macOS)** | 64–128 GB unified | Dev mode + external `llama-server` | Planned (MLX / PyTorch MPS) | **Dev / Sandbox** |
+| **Apple Silicon (macOS)** | 64–128 GB unified | Local desktop + external `llama-server` / Ollama / LM Studio (LaunchAgent onboarding) | Planned (MLX / PyTorch MPS) | **Dev / Sandbox** |
 | **Any macOS or Linux laptop** | 8 GB+ RAM | `mock-llm` (`pnpm demo`) | Simulated | **Dev / Sandbox** |
 
 ## Initial reference systems (AMD Strix Halo 128 GB)

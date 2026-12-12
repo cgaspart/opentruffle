@@ -7,6 +7,7 @@ import {
   EMBED_ENGINE_DEFAULTS,
   type EngineProfile,
   type EngineUnit,
+  type HardwareProfile,
   type ModelManifest,
   type ModelRole,
   type OtConfig,
@@ -14,9 +15,86 @@ import {
 import { GUFO_MODELS } from './gufo.js';
 
 const GB = 1e9;
+const GIB = 1024 ** 3;
 
-/** Total GTT the supervisor admits engines into: `ttm.pages_limit=29360128` pages × 4 KiB = 112 GiB. */
+/** Total GTT the supervisor admits engines into on 128 GB Strix Halo: `ttm.pages_limit=29360128` × 4 KiB = 112 GiB. */
 export const GTT_BUDGET_BYTES = 29_360_128 * 4096;
+/** GTT budget on 64 GB Strix Halo: `ttm.pages_limit=14680064` × 4 KiB = 56 GiB. */
+export const STRIX_64_GTT_BUDGET_BYTES = 14_680_064 * 4096;
+
+export interface HardwareProfileSpec {
+  name: HardwareProfile;
+  label: string;
+  /** Default engine profile selected by the installer on this hardware. */
+  defaultProfile: EngineProfile;
+  /** Default total context across 4 slots (`[engines] ctx_total`). */
+  defaultCtxTotal: number;
+  /** Memory budget (bytes) the supervisor admits engines into. */
+  memoryBudgetBytes: number;
+  /** Linux `ttm.pages_limit` (4 KiB pages) for AMD unified memory, or null on non-AMD hardware. */
+  ttmPagesLimit: number | null;
+  /** Minimum host RAM (GiB) checked by the appliance preflight. */
+  minRamGiB: number;
+  /** Minimum free disk (GB) under data_dir checked by preflight. */
+  minDiskGB: number;
+  /** Whether nightly QLoRA Dream training is supported out of the box with the default base model. */
+  dreamDefaultEnabled: boolean;
+}
+
+export const HARDWARE_PROFILES: Record<HardwareProfile, HardwareProfileSpec> = {
+  'strix-128': {
+    name: 'strix-128',
+    label: 'AMD Strix Halo (128 GB unified)',
+    defaultProfile: 'standard',
+    defaultCtxTotal: CORE_ENGINE_DEFAULTS.ctxTotal,
+    memoryBudgetBytes: GTT_BUDGET_BYTES,
+    ttmPagesLimit: 29_360_128,
+    minRamGiB: 120,
+    minDiskGB: 300,
+    dreamDefaultEnabled: true,
+  },
+  'strix-64': {
+    name: 'strix-64',
+    label: 'AMD Strix Halo (64 GB unified)',
+    defaultProfile: 'lean',
+    defaultCtxTotal: 131_072,
+    memoryBudgetBytes: STRIX_64_GTT_BUDGET_BYTES,
+    ttmPagesLimit: 14_680_064,
+    minRamGiB: 58,
+    minDiskGB: 150,
+    dreamDefaultEnabled: false,
+  },
+  cuda: {
+    name: 'cuda',
+    label: 'Linux NVIDIA CUDA (24–48+ GB VRAM)',
+    defaultProfile: 'lean',
+    defaultCtxTotal: 131_072,
+    memoryBudgetBytes: 56 * GIB,
+    ttmPagesLimit: null,
+    minRamGiB: 28,
+    minDiskGB: 150,
+    dreamDefaultEnabled: true,
+  },
+  'apple-silicon': {
+    name: 'apple-silicon',
+    label: 'Apple Silicon macOS (64–128 GB unified, external engine)',
+    defaultProfile: 'lean',
+    defaultCtxTotal: 131_072,
+    memoryBudgetBytes: STRIX_64_GTT_BUDGET_BYTES,
+    ttmPagesLimit: null,
+    minRamGiB: 48,
+    minDiskGB: 100,
+    dreamDefaultEnabled: false,
+  },
+};
+
+export function hardwareProfileSpec(hw: HardwareProfile = 'strix-128'): HardwareProfileSpec {
+  return HARDWARE_PROFILES[hw];
+}
+
+export function hardwareMemoryBudgetBytes(hw: HardwareProfile = 'strix-128'): number {
+  return HARDWARE_PROFILES[hw].memoryBudgetBytes;
+}
 
 export const CORE_REPO = 'unsloth/Qwen4-35B-A3B-GGUF';
 export const CORE_MODEL_DIR = 'core/Qwen4-35B-A3B';

@@ -92,7 +92,7 @@ ot_core_env_sync() {
 
 # ot_render_toml PROFILE LAN_ENABLED(true|false) DREAM_ENABLED(true|false|'') UID [TRAINER_IMAGE]
 ot_render_toml() {
-  local profile=$1 lan=$2 dream=$3 uid=$4 trainer=${5:-} repo public_url=''
+  local profile=$1 lan=$2 dream=$3 uid=$4 trainer=${5:-} repo public_url='' hw=${OT_HARDWARE:-strix-128}
   repo=$(ot_github_repo) || return 1
   if [[ -n "${OT_PUBLIC_URL:-}" ]]; then
     public_url=$(ot_public_url) || return 1
@@ -101,6 +101,11 @@ ot_render_toml() {
 # opentruffle configuration (spec §2.3), written by deploy/install.sh.
 # Restart core after editing:
 #   systemctl --user -M opentruffle@ restart opentruffle-core
+EOF
+  if [[ "$hw" != strix-128 ]]; then
+    printf 'hardware = "%s"\n' "$hw"
+  fi
+  cat <<EOF
 profile = "$profile"
 data_dir = "$OT_DATA"
 log_level = "info"
@@ -124,6 +129,9 @@ key_file = "$OT_TLS_DIR/server.key"
 [engines]
 supervisor = "systemd"
 EOF
+  if [[ "$hw" == strix-64 || "$hw" == cuda ]]; then
+    printf 'ctx_total = 131072\n'
+  fi
   if [[ -n "$dream" || -n "$trainer" ]]; then
     printf '\n[dream]\n'
     if [[ -n "$dream" ]]; then
