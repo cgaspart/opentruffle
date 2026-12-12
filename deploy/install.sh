@@ -245,7 +245,10 @@ Options:
       --force             Continue despite failed preflight checks (unsupported);
                           with `profile`: do not ask core, stop it for the switch
   -v, --verbose           Debug output
-      --profile NAME      Engine profile for a new install (default: standard)
+      --hardware PRESET   Hardware profile: strix-128 (default), strix-64 (64 GB
+                          Strix Halo), or cuda (Linux NVIDIA 24-48+ GB VRAM)
+      --profile NAME      Engine profile for a new install (default: standard, or
+                          lean on strix-64/cuda)
       --keep-iommu        Keep the IOMMU (iommu=pt) instead of amd_iommu=off
       --no-keep-iommu     Undo a remembered --keep-iommu
       --no-dream          Skip the Dream checkpoint and smoke test
@@ -308,7 +311,7 @@ ot_parse_args() {
       inline=1
     fi
     case "$arg" in
-      --profile | --version | --release-tarball | --tarball | --pubkey | --redo | --mode | --public-url | --oauth-client-metadata | --source-dir | --url)
+      --hardware | --profile | --version | --release-tarball | --tarball | --pubkey | --redo | --mode | --public-url | --oauth-client-metadata | --source-dir | --url)
         if (($# == 0)) || [[ $inline == 0 && ("$1" == -* || -z "$1") ]]; then
           ot_usage_error "$arg needs a value"
         fi
@@ -325,6 +328,11 @@ ot_parse_args() {
       -h | --help)
         ot_usage
         exit 0
+        ;;
+      --hardware)
+        OT_HARDWARE=$value
+        ot_valid_hardware "$OT_HARDWARE" || ot_usage_error "invalid hardware profile '$OT_HARDWARE' (expected strix-128, strix-64 or cuda)"
+        OT_HARDWARE_EXPLICIT=1
         ;;
       --profile)
         OT_PROFILE=$value
@@ -380,7 +388,8 @@ ot_parse_args() {
     [[ $inline == 0 ]] || ot_usage_error "$arg does not take a value"
   done
   OT_COMMAND=${command:-install}
-  export OT_DRY_RUN OT_ASSUME_YES OT_FORCE OT_VERBOSE OT_PUBKEY_ARG OT_PROFILE OT_PROFILE_EXPLICIT \
+  export OT_DRY_RUN OT_ASSUME_YES OT_FORCE OT_VERBOSE OT_PUBKEY_ARG OT_HARDWARE OT_HARDWARE_EXPLICIT \
+    OT_PROFILE OT_PROFILE_EXPLICIT \
     OT_KEEP_IOMMU OT_NO_DREAM OT_NO_LAN OT_KEEP_IOMMU_SET OT_NO_DREAM_SET OT_NO_LAN_SET OT_PUBLIC_URL \
     OT_OAUTH_CLIENT_METADATA OT_FROM_SOURCE OT_FROM_SOURCE_SET OT_SOURCE_DIR OT_BUILD_IMAGES \
     OT_NO_DESKTOP OT_NO_DESKTOP_SET

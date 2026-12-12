@@ -31,6 +31,9 @@ export const SLOT_COUNT = 4;
 export const EngineProfile = z.enum(['standard', 'lean', 'turbo', 'max']);
 export type EngineProfile = z.infer<typeof EngineProfile>;
 
+export const HardwareProfile = z.enum(['strix-128', 'strix-64', 'cuda', 'apple-silicon']);
+export type HardwareProfile = z.infer<typeof HardwareProfile>;
+
 /** Systemd/Quadlet units the supervisor manages. */
 export const EngineUnit = z.enum([
   'ot-llm-core',
@@ -201,6 +204,7 @@ export const LogLevel = z.enum(['trace', 'debug', 'info', 'warn', 'error', 'sile
 export type LogLevel = z.infer<typeof LogLevel>;
 
 export const OtConfig = z.object({
+  hardware: HardwareProfile.default('strix-128'),
   profile: EngineProfile.default('standard'),
   data_dir: z.string().default(PATHS.dataDir),
   log_level: LogLevel.default('info'),

@@ -34,6 +34,85 @@ source "$OT_SRC_DEPLOY/lib/omarchy.sh"
 : "${OT_LOCAL_BIN_DIR:=$HOME/.local/bin}"
 : "${OT_LOCAL_UNIT_DIR:=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
 : "${OT_LOCAL_QUADLET_DIR:=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd}"
+: "${OT_LOCAL_LAUNCHD_DIR:=$HOME/Library/LaunchAgents}"
+: "${OT_LOCAL_LAUNCHD_LABEL:=ai.opentruffle.local}"
+
+ot_local_is_macos() { [[ "$(uname -s)" == Darwin ]]; }
+ot_local_is_apple_silicon() { [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; }
+
+# Probe common local OpenAI-compatible servers on Apple Silicon / desktop when
+# --engine-url was not supplied explicitly. Prints the first healthy base URL.
+ot_local_detect_external_engine() {
+  local url
+  for url in "http://127.0.0.1:7301" "http://127.0.0.1:8080" "http://127.0.0.1:11434/v1" "http://127.0.0.1:1234/v1"; do
+    if curl -fsS -o /dev/null --max-time 1 "${url%/v1}/health" 2>/dev/null ||
+      curl -fsS -o /dev/null --max-time 1 "${url%/v1}/v1/models" 2>/dev/null; then
+      printf '%s' "${url%/v1}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ot_local_apple_silicon_hint() {
+  local mem_bytes mem_gib ctx=131072 quant='UD-Q4_K_XL'
+  mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || printf '0')
+  mem_gib=$((mem_bytes / 1024 / 1024 / 1024))
+  if ((mem_gib >= 96)); then
+    ctx=524288
+    quant='UD-Q6_K_XL'
+  fi
+  ot_info ""
+  ot_info "  Apple Silicon external-engine quickstart (detected ${mem_gib:-?} GiB unified memory):"
+  ot_info "    brew install llama.cpp ffmpeg"
+  ot_info "    llama-server --host 127.0.0.1 --port 7301 --alias core -hf unsloth/Qwen4-35B-A3B-GGUF:${quant} \\"
+  ot_info "      -ngl 999 -fa on --jinja -c ${ctx} -np 4 --metrics --slots"
+  ot_info "    llama-server --host 127.0.0.1 --port 7302 --alias embed -hf mradermacher/harrier-oss-v1-0.6b-GGUF:Q8_0 \\"
+  ot_info "      --embedding --pooling last -ngl 999 -fa on -c 32768 -np 4"
+  ot_info "    ./install.sh --engine-url http://127.0.0.1:7301 --embed-url http://127.0.0.1:7302 --skip-build"
+}
+
+ot_local_render_launchd_plist() {
+  local config_file=$1 log_dir="$OT_LOCAL_DATA_DIR/logs"
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$OT_LOCAL_LAUNCHD_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$OT_NODE_BIN</string>
+    <string>--enable-source-maps</string>
+    <string>$OT_REPO_ROOT/packages/server/dist/main.js</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>$OT_LOCAL_DATA_DIR</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OT_CONFIG</key>
+    <string>$config_file</string>
+    <key>NODE_ENV</key>
+    <string>production</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>$log_dir/opentruffle.log</string>
+  <key>StandardErrorPath</key>
+  <string>$log_dir/opentruffle.err.log</string>
+</dict>
+</plist>
+EOF
+}
 
 OT_LOCAL_CMD=''
 OT_LOCAL_ENGINE_URL=''
@@ -239,11 +318,15 @@ ot_local_build() {
 }
 
 ot_local_render_toml() {
-  local core_url=$1 embed_url=$2 gufo_url=$3
+  local core_url=$1 embed_url=$2 gufo_url=$3 hw_line=''
+  if ot_local_is_apple_silicon; then
+    hw_line='hardware = "apple-silicon"
+'
+  fi
   cat <<EOF
 # opentruffle local desktop configuration, written by ./install.sh.
 # Edit freely and restart with: systemctl --user restart opentruffle-local
-data_dir = "$OT_LOCAL_DATA_DIR"
+${hw_line}data_dir = "$OT_LOCAL_DATA_DIR"
 dev = true
 log_level = "info"
 
@@ -415,6 +498,18 @@ ot_cmd_desktop() {
   ot_local_build
 
   local use_mock=1 core_url embed_url gufo_url
+  if [[ -z "$OT_LOCAL_ENGINE_URL" ]] && ot_local_is_apple_silicon && ! ot_is_dry_run; then
+    local detected=''
+    detected=$(ot_local_detect_external_engine || true)
+    if [[ -n "$detected" ]]; then
+      ot_ok "detected running local LLM server at $detected"
+      OT_LOCAL_ENGINE_URL=$detected
+      if [[ -z "$OT_LOCAL_EMBED_URL" ]] && curl -fsS -o /dev/null --max-time 1 "http://127.0.0.1:7302/health" 2>/dev/null; then
+        OT_LOCAL_EMBED_URL="http://127.0.0.1:7302"
+        ot_ok "detected running embedding server at $OT_LOCAL_EMBED_URL"
+      fi
+    fi
+  fi
   if [[ -n "$OT_LOCAL_ENGINE_URL" ]]; then
     use_mock=0
     core_url=${OT_LOCAL_ENGINE_URL%/}
@@ -474,6 +569,20 @@ ot_cmd_desktop() {
     else
       ot_warn "opentruffle-local.service did not respond on http://127.0.0.1:$OT_LOCAL_PORT within 30s; check: journalctl --user -u opentruffle-local -n 50"
     fi
+  elif [[ "$OT_LOCAL_NO_SERVICE" != 1 ]] && ot_local_is_macos && ot_have launchctl; then
+    ot_heading "installing macOS launchd service"
+    local plist="$OT_LOCAL_LAUNCHD_DIR/$OT_LOCAL_LAUNCHD_LABEL.plist"
+    ot_mkdir "$OT_LOCAL_LAUNCHD_DIR" 0755 "$(id -un)" "$(id -gn)"
+    ot_mkdir "$OT_LOCAL_DATA_DIR/logs" 0700 "$(id -un)" "$(id -gn)"
+    ot_local_render_launchd_plist "$config_file" |
+      ot_write_file "$plist" 0644 "$(id -un)" "$(id -gn)"
+    ot_run launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+    ot_run launchctl bootstrap "gui/$(id -u)" "$plist"
+    if ot_local_wait_healthy 30; then
+      ot_ok "$OT_LOCAL_LAUNCHD_LABEL is healthy at http://127.0.0.1:$OT_LOCAL_PORT"
+    else
+      ot_warn "$OT_LOCAL_LAUNCHD_LABEL did not respond within 30s; check $OT_LOCAL_DATA_DIR/logs/opentruffle.err.log"
+    fi
   elif [[ "$OT_LOCAL_NO_SERVICE" == 1 ]]; then
     ot_info "skipping systemd user service (--no-service)"
   else
@@ -500,6 +609,9 @@ ot_cmd_desktop() {
   if [[ "$use_mock" == 1 ]]; then
     ot_info "  Backend:   mock-llm (scripted replies; connect a real local model with:"
     ot_info "             ./install.sh --engine-url http://127.0.0.1:<port> --skip-build)"
+    if ot_local_is_apple_silicon; then
+      ot_local_apple_silicon_hint
+    fi
   else
     ot_info "  Backend:   $core_url (embeddings: $embed_url)"
   fi
@@ -560,6 +672,10 @@ ot_cmd_status() {
     local st
     st=$(systemctl --user is-active opentruffle-local.service 2>/dev/null || true)
     ot_info "  service:  ${st:-inactive}"
+  elif ot_local_is_macos && ot_have launchctl; then
+    local st='inactive'
+    launchctl print "gui/$(id -u)/$OT_LOCAL_LAUNCHD_LABEL" >/dev/null 2>&1 && st='active'
+    ot_info "  service:  $st ($OT_LOCAL_LAUNCHD_LABEL)"
   fi
   if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$OT_LOCAL_PORT/api/auth/status" 2>/dev/null; then
     ot_ok "  health:   responding on http://127.0.0.1:$OT_LOCAL_PORT"
@@ -577,6 +693,12 @@ ot_cmd_uninstall() {
   if ot_have systemctl; then
     ot_run systemctl --user disable --now opentruffle-local.service 2>/dev/null || true
     ot_run systemctl --user stop opentruffle-local-mock.service 2>/dev/null || true
+  elif ot_local_is_macos && ot_have launchctl; then
+    local plist="$OT_LOCAL_LAUNCHD_DIR/$OT_LOCAL_LAUNCHD_LABEL.plist"
+    if [[ -f "$plist" ]]; then
+      ot_run launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+      ot_rm_file "$plist"
+    fi
   fi
   ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local.service"
   ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-mock.service"

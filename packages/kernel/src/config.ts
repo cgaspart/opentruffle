@@ -39,6 +39,7 @@ export function envOverrides(env: Record<string, string | undefined>): Obj {
     }
     cur[path[path.length - 1]!] = value;
   };
+  if (env.OT_HARDWARE) set(['hardware'], env.OT_HARDWARE);
   if (env.OT_PROFILE) set(['profile'], env.OT_PROFILE);
   if (env.OT_DATA_DIR) set(['data_dir'], env.OT_DATA_DIR);
   if (env.OT_LOG_LEVEL) set(['log_level'], env.OT_LOG_LEVEL);
