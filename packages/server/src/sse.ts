@@ -283,7 +283,11 @@ export function sseRoutes(o: SseOptions): Hono<AuthEnv> {
       });
     }
     const q = readQuery(c, EventsQuery);
-    const cursor = replayCursor(c.req.header('last-event-id'), q.since);
+    const requestedCursor = replayCursor(c.req.header('last-event-id'), q.since);
+    const busWithHead = o.bus as EventBus & { lastSeq?: () => number };
+    const busHead = typeof busWithHead.lastSeq === 'function' ? busWithHead.lastSeq() : null;
+    const cursorReset = requestedCursor !== null && busHead !== null && requestedCursor > busHead;
+    const cursor = cursorReset ? null : requestedCursor;
     const { stillValid } = o;
     const principal = c.get('principal');
     activeStreams += 1;
@@ -312,6 +316,7 @@ export function sseRoutes(o: SseOptions): Hono<AuthEnv> {
         'cache-control': 'no-store, no-transform',
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
+        ...(cursorReset ? { 'x-events-cursor-reset': '1' } : {}),
       },
     });
   });

@@ -150,6 +150,8 @@ export interface EventStreamOptions {
   onReconnect?: () => void;
   /** The persisted-event cursor advanced (to save it for the next cold start). */
   onSeq?: (seq: number) => void;
+  /** The server signalled that our saved cursor is ahead of its event log (e.g. after a reset). */
+  onCursorReset?: () => void;
   /** Backoff schedule in ms; the last value repeats. Jitter of ±20% is applied. */
   backoff?: readonly number[];
   /**
@@ -310,22 +312,31 @@ export function createEventStream(o: EventStreamOptions): EventStream {
       schedule();
       return;
     }
+    const cursorReset = res.headers.get('x-events-cursor-reset') === '1';
+    if (cursorReset) {
+      lastSeq = -1;
+      o.onCursorReset?.();
+    }
     const wasOpened = opened;
     opened = true;
     attempt = 0;
     setStatus('open');
-    o.onOpen?.({ reconnect: wasOpened, resumed });
+    o.onOpen?.({ reconnect: wasOpened, resumed: resumed && !cursorReset });
     if (wasOpened) o.onReconnect?.();
     const parser = new SseParser(handle);
-    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
     arm();
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
         arm();
-        parser.push(value);
+        const text = decoder.decode(value, { stream: true });
+        if (text) parser.push(text);
       }
+      const tail = decoder.decode();
+      if (tail) parser.push(tail);
     } catch {
       // network drop: fall through to reconnect
     } finally {

@@ -2,33 +2,33 @@
 import { clientsClaim } from 'workbox-core';
 import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute } from 'workbox-precaching';
 import { NavigationRoute, registerRoute } from 'workbox-routing';
-import { NetworkOnly } from 'workbox-strategies';
 import { parsePushPayload, resolveNavigate } from './lib/push-payload';
 
 /**
- * Service worker (§5.4): precaches the app shell, never caches the API, shows Declarative Web
+ * Service worker (§5.4): precaches the app shell, never intercepts or caches the API (letting
+ * `GET /api/events` SSE streams and uploads bypass the worker natively), shows Declarative Web
  * Push notifications, opens their `navigate` URL on click and keeps the app badge current.
  */
 
 declare const self: ServiceWorkerGlobalScope & { __WB_MANIFEST: (string | { url: string; revision: string | null })[] };
 
-const API_PREFIXES = ['/api/', '/v1/', '/if2/', '/mcp'];
-const isApi = (url: URL) =>
-  API_PREFIXES.some((p) => url.pathname === p.replace(/\/$/, '') || url.pathname.startsWith(p));
-
 precacheAndRoute(self.__WB_MANIFEST);
 cleanupOutdatedCaches();
 
-// The API is live data behind a session: always the network, never a cache.
-registerRoute(({ url }) => url.origin === self.location.origin && isApi(url), new NetworkOnly(), 'GET');
-for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) {
-  registerRoute(({ url }) => url.origin === self.location.origin && isApi(url), new NetworkOnly(), method);
-}
-
 // Client-side routes are served from the precached shell, so the PWA opens offline.
+// API, v1, if2 and MCP paths are intentionally left unmatched (no route, no `respondWith`) so
+// live SSE streams (`GET /api/events`) and API calls go straight to the network without being
+// proxied or stalled by the service worker.
 registerRoute(
   new NavigationRoute(createHandlerBoundToURL('/index.html'), {
-    denylist: [/^\/api\//, /^\/v1\//, /^\/if2\//, /^\/mcp/, /^\/sw\.js$/, /^\/manifest\.webmanifest$/],
+    denylist: [
+      /^\/api(\/|$)/,
+      /^\/v1(\/|$)/,
+      /^\/if2(\/|$)/,
+      /^\/mcp(\/|$)/,
+      /^\/sw\.js$/,
+      /^\/manifest\.webmanifest$/,
+    ],
   }),
 );
 

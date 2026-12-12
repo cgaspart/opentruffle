@@ -220,6 +220,7 @@ export function startEvents(qc: QueryClient): () => void {
         hub.emit(e);
       },
       onSeq: (seq) => cursor.note(seq),
+      onCursorReset: () => cursor.reset(),
       onStatus: (s) => {
         useConnectionStore.getState().setStream(s);
         if (s === 'unauthorized') {

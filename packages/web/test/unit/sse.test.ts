@@ -346,4 +346,76 @@ describe('createEventStream', () => {
     expect(delays).toEqual([120, 240, 240]);
     s.stop();
   });
+
+  it('resets a stale cursor when the server signals x-events-cursor-reset', async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    const fakeFetch = vi.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream', 'x-events-cursor-reset': '1' },
+      });
+    }) as unknown as typeof globalThis.fetch;
+
+    const events: { type: string; seq: number }[] = [];
+    const opens: { reconnect: boolean; resumed: boolean }[] = [];
+    const onCursorReset = vi.fn();
+    const s = createEventStream({
+      fetch: fakeFetch,
+      since: 500,
+      onEvent: (e) => events.push({ type: e.type, seq: e.seq }),
+      onOpen: (info) => opens.push(info),
+      onCursorReset,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+    });
+    s.start();
+    await tick();
+    expect(onCursorReset).toHaveBeenCalledTimes(1);
+    expect(opens).toEqual([{ reconnect: false, resumed: false }]);
+    expect(s.lastSeq).toBe(-1);
+
+    controller.enqueue(enc.encode(frame(3, 'node.created', { node: node({ id: 3, content: 'hi' }) })));
+    await tick();
+    expect(events).toEqual([{ type: 'node.created', seq: 3 }]);
+    expect(s.lastSeq).toBe(3);
+    s.stop();
+  });
+
+  it('decodes multi-byte UTF-8 characters split across stream chunks', async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    const fakeFetch = vi.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }) as unknown as typeof globalThis.fetch;
+
+    const deltas: string[] = [];
+    const s = createEventStream({
+      fetch: fakeFetch,
+      onEvent: (e) => {
+        if (e.type === 'node.delta') deltas.push(e.payload.delta);
+      },
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+    });
+    s.start();
+    await tick();
+    const raw = enc.encode(frame(1, 'node.delta', { node_id: 1, run_id: 'r', channel: 'text', delta: '“hello” 🎉' }));
+    const split = raw.indexOf(0xe2) + 1;
+    controller.enqueue(raw.subarray(0, split));
+    controller.enqueue(raw.subarray(split));
+    await tick();
+    expect(deltas).toEqual(['“hello” 🎉']);
+    s.stop();
+  });
 });
