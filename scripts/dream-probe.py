@@ -73,7 +73,32 @@ def paired_delta(base: list[bool], adapted: list[bool]) -> dict:
     return {"points": mean(deltas), "ci95": [draws[24], draws[974]], "resamples": RESAMPLES}
 
 
-def measure(cases: list[dict], port: int, adapter: str | None) -> dict:
+def check_effect(port: int, base: dict, adapted: dict) -> dict:
+    """Compare adapter effects with repeat noise on shared first-token candidates."""
+
+    def scores(payload: dict) -> dict[str, float]:
+        body = dict(payload, max_tokens=1, logprobs=True, top_logprobs=5)
+        choice = request(port, "/v1/chat/completions", body)["choices"][0]
+        rows = choice["logprobs"]["content"][0]["top_logprobs"]
+        values = {row["token"]: row["logprob"] for row in rows}
+        if len(values) != len(rows) or not all(math.isfinite(v) for v in values.values()):
+            raise ValueError("invalid first-token log probabilities")
+        return values
+
+    before, enabled, after = scores(base), scores(adapted), scores(base)
+    shared = before.keys() & enabled.keys() & after.keys()
+    if not shared:
+        raise ValueError("no common first-token candidates")
+    return {
+        "shared_candidates": len(shared),
+        "max_abs_repeat_difference": max(abs(before[k] - after[k]) for k in shared),
+        "max_abs_adapter_difference": max(abs(before[k] - enabled[k]) for k in shared),
+    }
+
+
+def measure(cases: list[dict], port: int, adapter: str | None, *, verify_effect: bool = False) -> dict:
+    if verify_effect and not adapter:
+        raise ValueError("the effect check requires a loaded adapter ID")
     loaded = request(port, "/lora-adapters")
     if not isinstance(loaded, list) or not all(
         isinstance(row, dict)
@@ -97,26 +122,32 @@ def measure(cases: list[dict], port: int, adapter: str | None) -> dict:
         arms["adapted"] = matches[0]
 
     results = []
+    effects = []
     for case in cases:
         prompt = case["prompt"]
         trial: dict[str, Any] = {"prompt": prompt}
-        for name, selected in arms.items():
-            payload = {
-                "model": "core",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0,
-                "seed": SEED,
-                "max_tokens": 128,
-                "cache_prompt": False,
-                "chat_template_kwargs": {"enable_thinking": False},
-                "lora": [{"id": i, "scale": int(i == selected)} for i in ids],
-            }
+        message = {
+            "model": "core",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+            "seed": SEED,
+            "max_tokens": 128,
+            "cache_prompt": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        payloads = {
+            name: dict(message, lora=[{"id": i, "scale": int(i == selected)} for i in ids])
+            for name, selected in arms.items()
+        }
+        for name, payload in payloads.items():
             result = request(port, "/v1/chat/completions", payload)
             choice = result["choices"][0]
             text = choice["message"]["content"]
             if choice["finish_reason"] != "stop" or not isinstance(text, str) or not text.strip():
                 raise RuntimeError("incomplete response from the engine")
             trial[name] = {"reply": text, "correct": normalise(text) in map(normalise, case["answers"])}
+        if verify_effect:
+            effects.append(check_effect(port, payloads["base"], payloads["adapted"]))
         results.append(trial)
     if request(port, "/lora-adapters") != loaded:
         raise RuntimeError("the adapter set or scales changed during the experiment")
@@ -132,6 +163,8 @@ def measure(cases: list[dict], port: int, adapter: str | None) -> dict:
     }
     if "adapted" in scores:
         report["paired_delta"] = paired_delta(scores["base"], scores["adapted"])
+    if verify_effect:
+        report["first_token_logprob_differences"] = effects
     return report
 
 
@@ -141,12 +174,15 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path, help="new private transcript file")
     parser.add_argument("--port", default=7301, type=int, help="local llama.cpp port")
     parser.add_argument("--adapter", help="loaded adapter directory ID, omit for a base-only run")
+    parser.add_argument("--check-effect", action="store_true", help="also compare first-token scores off/on/off")
     args = parser.parse_args()
+    if args.check_effect and not args.adapter:
+        parser.error("--check-effect needs --adapter")
     if not 1 <= args.port <= 65535:
         parser.error("choose a port between 1 and 65535")
     if args.out.exists():
         parser.error("choose a new output file")
-    report = measure(read_cases(args.cases), args.port, args.adapter)
+    report = measure(read_cases(args.cases), args.port, args.adapter, verify_effect=args.check_effect)
     fd = os.open(args.out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as output:
         json.dump(report, output, indent=2, ensure_ascii=False)

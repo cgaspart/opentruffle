@@ -65,6 +65,46 @@ def test_paired_resampling_preserves_correlated_answers() -> None:
         probe.paired_delta(base, changed[:2])
 
 
+def logprobs(rows: list[tuple[str, float]]) -> dict:
+    top = [{"token": token, "logprob": score} for token, score in rows]
+    return {"choices": [{"logprobs": {"content": [{"top_logprobs": top}]}}]}
+
+
+def test_probability_check_distinguishes_identical_answers_from_identical_inference(monkeypatch) -> None:
+    sequence = []
+
+    def engine(_port, path, body=None):
+        if body is None:
+            assert path == "/lora-adapters"
+            return LOADED
+        if not body.get("logprobs"):
+            return reply("cm")
+        assert path == "/v1/chat/completions"
+        assert body["max_tokens"] == 1 and body["top_logprobs"] == 5
+        assert body["lora"][0]["scale"] == 0
+        scale = body["lora"][1]["scale"]
+        sequence.append(scale)
+        # Rankings and the last candidate can change. Compare only the shared tokens.
+        return logprobs([("cm", -0.75), ("other", -4.0)] if scale else [("new", -0.25), ("cm", -0.5)])
+
+    monkeypatch.setattr(probe, "request", engine)
+    report = probe.measure(CASES, 7301, "new", verify_effect=True)
+    assert report["paired_delta"]["points"] == 0
+    assert sequence == [0, 1, 0] * 5
+    assert (
+        report["first_token_logprob_differences"]
+        == [{"shared_candidates": 1, "max_abs_repeat_difference": 0, "max_abs_adapter_difference": 0.25}] * 5
+    )
+
+
+@pytest.mark.parametrize("bad", [[("x", float("nan"))], [("x", -2.0), ("x", -3.0)], [("y", -0.6)]])
+def test_effect_check_rejects_invalid_or_disjoint_token_data(monkeypatch, bad) -> None:
+    responses = iter([logprobs([("x", -0.1)]), logprobs(bad), logprobs([("x", -0.1)])])
+    monkeypatch.setattr(probe, "request", lambda *_args: next(responses))
+    with pytest.raises(ValueError):
+        probe.check_effect(7301, {}, {})
+
+
 @pytest.mark.parametrize("loaded", [[], [*LOADED, LOADED[1]], [*LOADED, dict(LOADED[1], id=6)]])
 def test_missing_or_ambiguous_adapter_cannot_score(monkeypatch, loaded) -> None:
     monkeypatch.setattr(probe, "request", lambda _port, _path: loaded)
