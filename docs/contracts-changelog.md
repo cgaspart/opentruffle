@@ -14,6 +14,12 @@ marked "Resolved" names the contract that replaced a private definition. "Docume
 workaround or a limit that was kept on purpose, with the reason. "Older cores" and "older clients"
 mean builds from before the change; no release was published in between.
 
+## Chat thinking depth
+
+The `reasoning_effort` setting accepts `off`, `low` and `high` and defaults to `low` on existing
+installs. A chat message can override that setting with an optional `reasoning` field. Omitting it
+keeps the user's usual depth. An unrelated settings patch preserves the current value.
+
 ## First round
 
 ### Events

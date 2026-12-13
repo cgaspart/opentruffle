@@ -233,10 +233,16 @@ describe('Gufo engine', () => {
     });
     await engine.complete({ messages: [{ role: 'user', content: 'x' }], reasoning: { effort: 'off' } }, { slot: 1 });
     expect(m.requests.at(-1)!.body).toMatchObject({
+      // Gufo answers 400 without the id of the model it serves.
+      model: 'qwen4-35b-a3b',
       reasoning_effort: 'none',
       chat_template_kwargs: { enable_thinking: false },
+      // Its preset without thinking penalises repeated tokens, which breaks JSON and ids.
+      presence_penalty: 0,
       id_slot: 1,
     });
+    await engine.complete({ messages: [{ role: 'user', content: 'x' }], reasoning: { effort: 'low' } });
+    expect(m.requests.at(-1)!.body).not.toHaveProperty('presence_penalty');
     await expect(engine.setAdapterScales([{ id: 0, scale: 0 }])).resolves.toBeUndefined();
     await expect(engine.setAdapterScales([{ id: 0, scale: 1 }])).rejects.toMatchObject({ code: 'unsupported' });
     // Build without slot routes: saves are no-ops and restores miss.
@@ -307,8 +313,11 @@ describe('profile-following chat engine', () => {
     profile = 'turbo';
     await ask();
     expect(urls.at(-1)).toBe('http://gufo');
-    expect(m.requests.at(-1)!.body.reasoning_effort).toBe('high');
+    expect(m.requests.at(-1)!.body).toMatchObject({ reasoning_effort: 'high', model: 'qwen4-35b-a3b' });
     await expect(engine.setAdapterScales([{ id: 0, scale: 1 }])).rejects.toMatchObject({ code: 'unsupported' });
+    profile = 'max';
+    await ask();
+    expect(m.requests.at(-1)!.body.model).toBe('qwen3.8-flash-next');
     profile = 'lean';
     expect((await engine.health()).status).toBe('ok');
     expect(urls.at(-1)).toBe('http://core');
