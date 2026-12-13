@@ -295,14 +295,15 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       ? Math.floor(engines.ctx_total / engines.parallel)
       : CORE_ENGINE_DEFAULTS.ctxPerSlot;
   const contextLimitTokens = deps.limits?.contextLimitTokens ?? Math.max(8192, slotCtx - ANSWER_RESERVE_TOKENS);
-  // The §4.5 budgets are sized for a 131K slot. On a smaller one (the installer lowers ctx_total
-  // on machines short of KV memory) they shrink with it: a trigger above the request limit would
-  // never fire, and every run on a thread between the two would fail as too long.
-  const ctxScale = Math.min(1, contextLimitTokens / DEFAULT_CONTEXT_LIMIT_TOKENS);
+  // The §4.5 budgets are sized for a 131K slot: scale the compaction trigger with the configured
+  // per-slot context (both down on smaller slots and up when ctx_total is raised), while capping
+  // chunk/recompact growth so each summarisation pass stays fast.
+  const triggerScale = contextLimitTokens / DEFAULT_CONTEXT_LIMIT_TOKENS;
+  const chunkScale = Math.min(1.5, triggerScale);
   const compactionLimits: Partial<CompactionLimits> = {
-    compactionTriggerTokens: Math.floor(AGENT_LIMITS.compactionTriggerTokens * ctxScale),
-    compactionChunkTokens: Math.floor(AGENT_LIMITS.compactionChunkTokens * ctxScale),
-    summaryRecompactTokens: Math.floor(AGENT_LIMITS.summaryRecompactTokens * ctxScale),
+    compactionTriggerTokens: Math.floor(AGENT_LIMITS.compactionTriggerTokens * triggerScale),
+    compactionChunkTokens: Math.floor(AGENT_LIMITS.compactionChunkTokens * chunkScale),
+    summaryRecompactTokens: Math.floor(AGENT_LIMITS.summaryRecompactTokens * chunkScale),
     ...(deps.limits ?? {}),
   };
   const compactor = new Compactor({

@@ -19,6 +19,12 @@ describe('estimateTokens (code/JSON density)', () => {
     const json = '{"name":"probe_attachments","args":{"path":"/home/user/repo/src/nodes.ts","lines":[1,2,3,4,5]}}';
     expect(estimateTokens(json)).toBeGreaterThan(Math.ceil(json.length / 4) * 1.25);
   });
+
+  it('scales compaction trigger up when ctx_total provides larger slots', async () => {
+    h = await harness({ config: { engines: { ctx_total: 1_048_576, parallel: 4 } } });
+    expect(h.agent.compactor.triggerTokens).toBeGreaterThan(190_000);
+    expect(h.agent.compactor.triggerTokens).toBeLessThan(262_144 - 8192);
+  });
 });
 
 describe('isContextOverflowError', () => {
