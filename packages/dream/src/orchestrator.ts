@@ -951,6 +951,9 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     async wake() {
       const f = flight;
       if (!f) return;
+      // A local wake bypasses HTTP activity tracking. Give the user a full idle
+      // interval before the scheduler can stop the restored engines again.
+      idle.note('api', now());
       f.abort.abort(new WakeSignal('wake'));
       await f.done;
     },

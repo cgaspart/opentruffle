@@ -409,8 +409,9 @@ describe('wake and resume', () => {
     expect(st.back_by).not.toBeNull();
     expect(h.supervisor.running.has('ot-llm-core')).toBe(false);
 
-    h.dream.noteActivity('user_message');
+    // A wake over the local socket has no preceding chat message or API-key middleware.
     await h.dream.wake();
+    expect(h.dream.status().idle_since).toBe(h.clock.now());
     const d = night(h);
     expect(d?.status).toBe('aborted');
     expect(d?.error).toBe('woken by the user');
