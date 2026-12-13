@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { ENGINES_STOPPED_KEY, type StoppedEnginesMarker } from '../src/index.js';
-import { type Harness, harness, seedHistory, T0 } from './helpers.js';
+import { type Harness, harness, MIN, seedHistory, T0 } from './helpers.js';
 
 let h: Harness;
 afterEach(async () => {
@@ -134,11 +134,56 @@ describe('Dream engine recovery', () => {
     h.supervisor.running.clear();
     h.supervisor.failNext('start', new Error('embedding model not ready'));
     await boot();
-    expect(marker()).toEqual(prior);
+    expect(marker()).toMatchObject(prior);
     expect(h.supervisor.running).toEqual(new Set(['ot-llm-core']));
     await h.dream.stop();
     await boot();
     expect(h.supervisor.running).toEqual(new Set(['ot-llm-core', 'ot-llm-embed']));
     expect(marker()).toBeNull();
+  });
+
+  it('retries a failed embedding restore without rebooting, interrupting chat or starting another night', async () => {
+    h = harness({ dream: { enabled: false } });
+    h.trainer.doctorResult = { ok: true, served: true };
+    h.supervisor.failNext('start', new Error('temporarily busy'));
+    expect((await h.dream.doctor()).ok).toBe(false);
+    const start = h.supervisor.calls.length;
+    h.supervisor.failNext('start', new Error('still busy'));
+    await h.dream.orchestrator.tick();
+    expect(marker()).not.toBeNull();
+    await h.dream.orchestrator.tick();
+    expect(h.supervisor.calls.length - start).toBe(1);
+    h.clock.advance(MIN);
+    await h.dream.orchestrator.tick();
+    expect(h.supervisor.calls.slice(start)).toEqual([
+      { op: 'start', unit: 'ot-llm-embed' },
+      { op: 'start', unit: 'ot-llm-embed' },
+    ]);
+    expect(h.supervisor.running).toEqual(new Set(['ot-llm-core', 'ot-llm-embed']));
+    expect(marker()).toBeNull();
+    expect(h.trainer.calls).toHaveLength(0);
+    expect(h.dream.store.dreams()).toHaveLength(0);
+  });
+
+  it('keeps GPU memory free after orphan cleanup fails and serialises recovery with manual operations', async () => {
+    h = harness();
+    h.dream.store.setState(ENGINES_STOPPED_KEY, { by: 'dream', rerank: false, at: T0 }, T0);
+    h.supervisor.running.clear();
+    h.trainer.stopOrphans = async () => {
+      throw new Error('cannot confirm the old trainer stopped');
+    };
+    await boot();
+    expect(h.supervisor.calls).toHaveLength(0);
+    expect(marker()).not.toBeNull();
+    await h.dream.stop();
+    const cleanup = Promise.withResolvers<void>();
+    h.trainer.stopOrphans = () => cleanup.promise;
+    h.dream.start();
+    await expect(h.dream.runNow()).rejects.toThrow(/busy/);
+    expect(h.supervisor.calls).toHaveLength(0);
+    cleanup.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(marker()).toBeNull();
+    expect(h.supervisor.running).toEqual(new Set(['ot-llm-core', 'ot-llm-embed']));
   });
 });

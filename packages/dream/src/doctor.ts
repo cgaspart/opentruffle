@@ -2,7 +2,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:
 import { join } from 'node:path';
 import { DreamDoctorCheck, DreamDoctorReport, SLOTS } from '@opentruffle/shared';
 import { z } from 'zod';
-import { type AdapterRegistry, adapterGguf, adapterIdOfPath, DreamConflictError, scalesFor } from './adapters.js';
+import { type AdapterRegistry, adapterBindingMatches, adapterGguf, DreamConflictError, scalesFor } from './adapters.js';
 import { CONTAINER, type DreamContext, GIB, UNMANAGED_ENGINES, WEIGHT_PROFILES } from './context.js';
 import { evalPackReason, verifyEvalPack } from './evalpack.js';
 import { restoreEngines, stopEngines } from './restore-engines.js';
@@ -40,6 +40,20 @@ export interface DoctorOutcome {
 /** Map a path inside the doctor container (`/work/...`) to the host work dir. */
 const hostPath = (workDir: string, p: string) =>
   p.startsWith(`${CONTAINER.work}/`) ? join(workDir, p.slice(CONTAINER.work.length + 1)) : p;
+
+function reportFailure(report: DoctorReport, code: number): string | null {
+  const failed = report.checks.filter((c) => c.status === 'failed' || (c.status === 'ok' && !c.ok));
+  if (failed.length) return `smoke test failed: ${failed.map((c) => `${c.name}: ${c.detail}`).join('; ')}`;
+  if (!report.ok || code !== 0) return `smoke test failed (exit ${code})`;
+  // A skipped llama_server check is expected on the container image. Only the live core can cover it.
+  if (report.served && report.checks.some((c) => c.name === 'llama_server' && c.status === 'skipped')) {
+    return 'smoke test claimed to serve the adapter but skipped the llama_server check';
+  }
+  const missing = ['train', 'convert'].filter(
+    (name) => !report.checks.some((c) => c.name === name && c.status === 'ok' && c.ok),
+  );
+  return missing.length ? `smoke test lacks successful checks: ${missing.join(', ')}` : null;
+}
 
 export async function runDoctor(
   ctx: DreamContext,
@@ -122,17 +136,10 @@ export async function runDoctor(
     if (existsSync(file)) {
       const parsed = DoctorReport.safeParse(JSON.parse(readFileSync(file, 'utf8')));
       report = parsed.success ? parsed.data : null;
-      if (!parsed.success) reason = 'doctor.json does not match the expected shape';
+      reason = report ? reportFailure(report, res.code) : 'doctor.json does not match the expected shape';
     } else {
       reason = `the smoke test wrote no report (exit ${res.code})`;
     }
-    if (report && (!report.ok || res.code !== 0)) {
-      const failed = report.checks.filter((c) => c.status === 'failed');
-      reason = failed.length
-        ? `smoke test failed: ${failed.map((c) => `${c.name}: ${c.detail}`).join('; ')}`
-        : `smoke test failed (exit ${res.code})`;
-    }
-
     if (report?.ok && !report.served && !reason) {
       // The trainer could not load the adapter in llama-server: do it with the real engine.
       const gguf = report.gguf_path ? hostPath(workDir, report.gguf_path) : null;
@@ -193,8 +200,9 @@ async function serve(
   try {
     await registry.restartCore({ ...set, candidate: pseudo });
     const core = (await ctx.supervisor.status()).find((s) => s.unit === 'ot-llm-core');
-    if (core?.adapters && !core.adapters.some((a) => adapterIdOfPath(a.path) === id)) {
-      return { ok: false, detail: 'llama-server did not list the adapter after the restart' };
+    const loaded = registry.loaded();
+    if (!adapterBindingMatches(core, loaded, id)) {
+      return { ok: false, detail: 'could not verify the adapter at the expected ID on the active core engine' };
     }
     const res = await ctx.chat.complete(
       {
@@ -202,7 +210,7 @@ async function serve(
         max_tokens: 32,
         temperature: 0,
         reasoning: { effort: 'off' },
-        lora: scalesFor(registry.loaded(), id),
+        lora: scalesFor(loaded, id),
       },
       { slot: SLOTS.worker, signal },
     );

@@ -471,21 +471,26 @@ export function createContainerTrainer(o: ContainerTrainerOptions): ContainerTra
     });
   }
 
-  async function stopOrphans(): Promise<void> {
+  async function listOrphans(): Promise<string[]> {
     const res = await quickCapture([...(o.binArgs ?? []), 'ps', '-a', '--format', '{{.Names}}'], 15_000);
-    if (res.code !== 0) {
-      log.warn('dream: could not list containers during orphan cleanup', { code: res.code });
-      return;
+    if (res.code !== 0 || Buffer.byteLength(res.stdout) >= MAX_ORPHAN_LIST_BYTES) {
+      throw new Error(`could not get a complete container list during orphan cleanup (exit ${res.code})`);
     }
-    const names = res.stdout
+    return res.stdout
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter((s) => ORPHAN_NAME_RE.test(s));
-    for (const name of names) {
+  }
+
+  async function stopOrphans(): Promise<void> {
+    let verify = false;
+    for (const name of await listOrphans()) {
       log.warn('dream: stopping orphaned trainer container', { name });
       await quick([...(o.binArgs ?? []), 'stop', '-t', '15', name], 30_000);
-      await quick([...(o.binArgs ?? []), 'rm', '-f', name], 15_000);
+      // The container may already have disappeared because the trainer uses --rm.
+      if ((await quick([...(o.binArgs ?? []), 'rm', '-f', name], 15_000)) !== 0) verify = true;
     }
+    if (verify && (await listOrphans()).length) throw new Error('could not remove orphaned Dream containers');
   }
 
   return {

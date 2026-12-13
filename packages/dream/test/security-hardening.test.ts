@@ -71,6 +71,26 @@ class FakeChild extends EventEmitter {
 }
 
 describe('container lifecycle, orphan recovery and mount safety', () => {
+  it.each(['ps', 'removal', 'auto-remove'])('checks orphan cleanup after %s', async (failure) => {
+    const { log } = createMemoryLogger('warn');
+    let lists = 0;
+    const spawn = (_cmd: string, args: string[]) => {
+      const child = new FakeChild();
+      setImmediate(() => {
+        if (args[0] === 'ps') {
+          if (++lists === 1 || failure === 'removal') child.stdout.write('ot-dream-doctor\n');
+          child.exit(failure === 'ps' ? 1 : 0);
+        } else {
+          child.exit(args[0] === 'rm' ? 1 : 0);
+        }
+      });
+      return child as never;
+    };
+    const trainer = createContainerTrainer({ image: 'img:1', paths: dreamPaths(mkTmp()), log, spawn });
+    if (failure === 'auto-remove') await expect(trainer.stopOrphans()).resolves.toBeUndefined();
+    else await expect(trainer.stopOrphans()).rejects.toThrow(/orphan/);
+  });
+
   it('stopOrphans stops and removes only ot-dream-trainer-* and ot-dream-doctor containers', async () => {
     const { log } = createMemoryLogger('warn');
     const calls: string[][] = [];

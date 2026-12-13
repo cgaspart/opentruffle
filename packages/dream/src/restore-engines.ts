@@ -2,11 +2,7 @@ import type { AdapterRegistry } from './adapters.js';
 import { type DreamContext, ENGINES_STOPPED_KEY, type StoppedEnginesMarker, shouldManageRerank } from './context.js';
 import { errorMessage } from './util.js';
 
-export interface EnginesToRestore {
-  core: boolean;
-  embed: boolean;
-  rerank: boolean;
-}
+export type EnginesToRestore = NonNullable<StoppedEnginesMarker['pending']>;
 
 const pendingRecovery = (ctx: DreamContext) =>
   ctx.store.getState<StoppedEnginesMarker | null>(ENGINES_STOPPED_KEY, null);
@@ -39,25 +35,30 @@ export async function stopEngines(ctx: DreamContext, by: StoppedEnginesMarker['b
 export async function restoreEngines(ctx: DreamContext, registry: AdapterRegistry, engines: EnginesToRestore) {
   if (!engines.core && !engines.embed && !engines.rerank) return;
   // Interrupted nights from older versions and a candidate left loaded after evals may lack a marker.
-  if (!pendingRecovery(ctx)) {
+  let marker = pendingRecovery(ctx);
+  if (!marker) {
     const at = ctx.clock.now();
-    ctx.store.setState(
-      ENGINES_STOPPED_KEY,
-      { by: 'dream', rerank: engines.rerank, at } satisfies StoppedEnginesMarker,
-      at,
-    );
+    marker = { by: 'dream', rerank: engines.rerank, at };
+    ctx.store.setState(ENGINES_STOPPED_KEY, marker, at);
   }
   const failures: string[] = [];
-  const attempt = async (name: string, start: () => Promise<void>) => {
+  const pending = { ...engines };
+  const attempt = async (key: keyof EnginesToRestore, start: () => Promise<void>) => {
+    if (!engines[key]) return;
     try {
       await start();
+      pending[key] = false;
     } catch (e) {
+      const name = key === 'embed' ? 'embedding' : key;
       failures.push(`the ${name} engine did not restart (${errorMessage(e)})`);
     }
   };
-  if (engines.core) await attempt('core', () => registry.restartCore(registry.coreSet()));
-  if (engines.embed) await attempt('embedding', () => ctx.supervisor.start('ot-llm-embed'));
-  if (engines.rerank) await attempt('rerank', () => ctx.supervisor.start('ot-llm-rerank'));
-  if (failures.length) throw new Error(failures.join('. '));
+  await attempt('core', () => registry.restartCore(registry.coreSet()));
+  await attempt('embed', () => ctx.supervisor.start('ot-llm-embed'));
+  await attempt('rerank', () => ctx.supervisor.start('ot-llm-rerank'));
+  if (failures.length) {
+    ctx.store.setState(ENGINES_STOPPED_KEY, { ...marker, pending }, ctx.clock.now());
+    throw new Error(failures.join('. '));
+  }
   ctx.store.setState(ENGINES_STOPPED_KEY, null, ctx.clock.now());
 }

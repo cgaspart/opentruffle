@@ -18,9 +18,9 @@ import {
 } from '@opentruffle/shared';
 import {
   type AdapterRegistry,
+  adapterBindingMatches,
   adapterDir,
   adapterGguf,
-  adapterIdOfPath,
   createAdapterRegistry,
   DreamConflictError,
   scalesFor,
@@ -133,6 +133,8 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
   let stopped = false;
   /** Last seen `state:since` of the core engine (a change means it (re)started). */
   let coreSeen: string | null = null;
+  let retryRecoveryAt = 0;
+  let recoveryBackoff = MINUTE;
 
   // -------------------------------------------------------------------------
   // helpers
@@ -759,8 +761,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
         });
         return false;
       }
-      if (!core.adapters) return true; // external supervisor without adapter listing (core confirmed active)
-      return core.adapters.some((a) => adapterIdOfPath(a.path) === candidateId);
+      return adapterBindingMatches(core, registry.loaded(), candidateId);
     } catch (e) {
       log.warn('dream: could not confirm the candidate is loaded; failing closed', { err: errorMessage(e) });
       return false;
@@ -785,8 +786,28 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
   // boot recovery
   // -------------------------------------------------------------------------
 
+  const recoveryMarker = () => store.getState<StoppedEnginesMarker | null>(ENGINES_STOPPED_KEY, null);
+
+  async function recoverEngines(marker: StoppedEnginesMarker, boot: boolean): Promise<void> {
+    try {
+      const full = { core: true, embed: true, rerank: Boolean(marker.rerank || ctx.config.engines.rerank_url) };
+      // A failed orphan check must leave every engine eligible for the next
+      // attempt, even if the previous process had already recovered some.
+      if (boot && marker.pending) store.setState(ENGINES_STOPPED_KEY, { ...marker, pending: full }, now());
+      // Never reload the model alongside a possibly orphaned 96 GiB trainer.
+      await trainer.stopOrphans?.();
+      await restoreEngines(ctx, registry, boot ? full : (marker.pending ?? full));
+      retryRecoveryAt = 0;
+      recoveryBackoff = MINUTE;
+    } catch (e) {
+      retryRecoveryAt = now() + recoveryBackoff;
+      recoveryBackoff = Math.min(15 * MINUTE, 2 * recoveryBackoff);
+      log.error('dream: engine recovery failed, will retry', { err: errorMessage(e), retryAt: retryRecoveryAt });
+    }
+  }
+
   async function recover(): Promise<void> {
-    const marker = store.getState<StoppedEnginesMarker | null>(ENGINES_STOPPED_KEY, null);
+    let marker = recoveryMarker();
     let enginesMayBeDown = marker !== null;
     for (const d of store.openDreams()) {
       if (d.status === 'awaiting_review') continue;
@@ -794,17 +815,11 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       finish(d, 'aborted', { error: 'interrupted by a restart' });
     }
     if (enginesMayBeDown) {
-      // Stop any orphaned 96 GiB trainer or doctor containers BEFORE restarting ot-llm-core.
-      if (trainer.stopOrphans) {
-        await trainer.stopOrphans().catch((e: unknown) => {
-          log.warn('dream: orphan trainer cleanup failed during recovery', { err: errorMessage(e) });
-        });
+      if (!marker) {
+        marker = { by: 'dream', rerank: Boolean(ctx.config.engines.rerank_url), at: now() };
+        store.setState(ENGINES_STOPPED_KEY, marker, marker.at);
       }
-      await restoreEngines(ctx, registry, {
-        core: true,
-        embed: true,
-        rerank: Boolean(marker?.rerank || ctx.config.engines.rerank_url),
-      });
+      await recoverEngines(marker, true);
     } else {
       await registry.reconcile().catch((e: unknown) => log.warn('dream: reconcile failed', { err: errorMessage(e) }));
     }
@@ -836,6 +851,13 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
 
   async function tick(): Promise<void> {
     if (flight || maintenance || stopped) return;
+    // A failed restart needs attention even outside the training window, while
+    // the app is in use, or after the user has turned nightly training off.
+    const marker = recoveryMarker();
+    if (marker) {
+      if (now() >= retryRecoveryAt) await exclusive('recovering the engines', () => recoverEngines(marker, false));
+      return;
+    }
     await watchCore();
     if (flight || maintenance || stopped) return;
     const s = ctx.settings.get('dream');
@@ -935,6 +957,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     async runNow() {
       if (flight) throw new DreamConflictError('a dream is already running');
       if (maintenance) throw new DreamConflictError(`the engines are busy (${maintenance}); try again later`);
+      if (recoveryMarker()) throw new DreamConflictError('the engines are recovering; try again later');
       const tm = trainingMode();
       if (tm.mode === 'disabled_profile') throw new DreamConflictError(tm.reason ?? 'Dream needs the standard profile');
       const win = dreamWindow(now(), ctx.settings.get('dream').window, tz());

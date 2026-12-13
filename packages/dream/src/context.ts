@@ -89,6 +89,8 @@ export interface StoppedEnginesMarker {
   by: 'dream' | 'doctor';
   rerank: boolean;
   at: number;
+  /** Only retry failed starts in the same process. A reboot must check the full set again. */
+  pending?: { core: boolean; embed: boolean; rerank: boolean };
 }
 
 /** Whether `ot-llm-rerank` is configured or currently running and should be stopped/restarted around training. */

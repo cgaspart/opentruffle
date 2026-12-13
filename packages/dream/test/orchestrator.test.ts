@@ -595,7 +595,7 @@ describe('scheduling', () => {
     await expect(h.dream.runNow()).rejects.toThrow(/already dreamed/);
   });
 
-  it('works with an engine that does not report adapters', async () => {
+  it('rejects a candidate when the managed engine cannot confirm its adapter list', async () => {
     h = harness();
     seedHistory(h);
     const status = h.supervisor.status.bind(h.supervisor);
@@ -605,7 +605,9 @@ describe('scheduling', () => {
         return rest;
       });
     await runNight(h);
-    expect(night(h)?.status).toBe('promoted');
+    expect(night(h)?.status).toBe('rejected');
+    expect(night(h)?.error).toBe('the engine did not load the candidate adapter');
+    expect(h.dream.registry.active()).toBeNull();
   });
 
   it('ignores moments of Dream runs and the System thread', async () => {
