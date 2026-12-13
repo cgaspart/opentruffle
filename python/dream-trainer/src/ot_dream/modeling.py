@@ -132,18 +132,21 @@ def tokenizer_dir(base_dir: str | Path) -> Path:
     remote code (tiktoken) next to the weights."""
     base = Path(base_dir)
     compat = base / "tokenizer-compat"
-    return compat if not (base / "tokenizer.json").is_file() and compat.is_dir() else base
+    return compat if not (base / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file() else base
 
 
 def load_tokenizer(base_dir: str | Path) -> Any:
     from transformers import AutoTokenizer
 
     trust = resolve_trust_remote_code(base_dir)
-    tok = AutoTokenizer.from_pretrained(str(tokenizer_dir(base_dir)), trust_remote_code=trust)
+    tok_dir = tokenizer_dir(base_dir)
+    if tok_dir != Path(base_dir):
+        log.info("loading fast tokenizer from %s (no tokenizer.json at %s)", tok_dir, base_dir)
+    tok = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=trust)
     if not getattr(tok, "is_fast", False):
-        raise RuntimeError(f"{base_dir}: a fast tokenizer (tokenizer.json) is required")
+        raise RuntimeError(f"{tok_dir}: a fast tokenizer (tokenizer.json) is required")
     if not getattr(tok, "chat_template", None):
-        raise RuntimeError(f"{base_dir}: the tokenizer has no chat template")
+        raise RuntimeError(f"{tok_dir}: the tokenizer has no chat template")
     return tok
 
 
@@ -279,6 +282,16 @@ def _streaming_load_guards(
                             del t
                         if offset != param.shape[0]:
                             out = out[:offset].clone()
+                        from .memory_guard import GIB, _read_stat
+
+                        stats = _read_stat(Path("/sys/fs/cgroup/memory.stat"))
+                        if stats:
+                            log.info(
+                                "finished streaming %s (anon=%.2f GiB, file=%.2f GiB)",
+                                full_name,
+                                stats.get("anon", 0) / GIB,
+                                stats.get("file", 0) / GIB,
+                            )
                         return {full_name: out}
                     rest = [t for t in (fn() for fn in callables[1:]) if t is not None]
                     tensors = ([first] if first is not None else []) + rest
