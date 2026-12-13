@@ -16,6 +16,7 @@ import {
   RestoreRequest,
   routes,
   SecretKey,
+  SendMessage,
   SettingsPatch,
   SettingsSchema,
   UpdateInfo,
@@ -89,6 +90,17 @@ describe('contract gaps closed after wave 4', () => {
     for (const k of CREDENTIAL_ROUTE_KEYS) expect(Object.keys(routes)).toContain(k);
     expect(CREDENTIAL_ROUTE_KEYS).toContain('POST /system/restore');
     expect(UpdateInfo.parse({ ...baseUpdate(), last_result: null }).last_result).toBeNull();
+  });
+
+  it('defaults chat thinking to low without forcing a per-message override', () => {
+    expect(SettingsSchema.parse({}).reasoning_effort).toBe('low');
+    expect(SendMessage.parse({ text: 'hello' })).not.toHaveProperty('reasoning');
+    for (const level of ['off', 'low', 'high']) {
+      expect(SettingsPatch.parse({ reasoning_effort: level })).toEqual({ reasoning_effort: level });
+      expect(SendMessage.parse({ text: 'hello', reasoning: level }).reasoning).toBe(level);
+    }
+    expect(SettingsPatch.safeParse({ reasoning_effort: 'unknown' }).success).toBe(false);
+    expect(SendMessage.safeParse({ text: 'hello', reasoning: 'unknown' }).success).toBe(false);
   });
 
   it('PUT /settings patches keep missing keys missing', () => {
