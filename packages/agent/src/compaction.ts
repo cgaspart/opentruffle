@@ -437,14 +437,21 @@ export class Compactor {
   private async warmMain(thread: Thread, signal: AbortSignal | undefined, o: CompactOptions): Promise<void> {
     try {
       const latestBefore = this.d.nodes.maxId(thread.id);
+      const prefix = this.d.assembler.runPrefix(thread);
       const win = this.d.assembler.window(thread.id);
-      const prefix = this.d.assembler.prefix(thread, win);
       const messages: ChatMessage[] = [{ role: 'system', content: prefix.system }];
       const sm = this.d.assembler.summariesMessage(win.summaries);
       if (sm) messages.push(sm);
       messages.push(...this.d.assembler.renderNodes(win.raw).messages);
       await this.d.chat.complete(
-        { messages, tools: this.d.assembler.tools(thread), max_tokens: 1, temperature: 0 },
+        {
+          messages,
+          tools: this.d.assembler.tools(thread),
+          // The next run's: the effort is written at the top of the prompt.
+          reasoning: { effort: this.d.assembler.effort(thread) },
+          max_tokens: 1,
+          temperature: 0,
+        },
         { slot: SLOTS.worker, ...(signal ? { signal } : {}) },
       );
       if (signal?.aborted) return;

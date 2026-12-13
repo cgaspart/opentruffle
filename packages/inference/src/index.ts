@@ -22,6 +22,7 @@ import { PROFILES } from './profiles.js';
 import { createModelRegistryControl, type RegistryOptions } from './registry.js';
 import { createSupervisorControl, type SupervisorOptions } from './supervisor.js';
 
+export { chatFirst } from './chat-first.js';
 export {
   createEmbedEngineClient,
   decodeBase64Embedding,

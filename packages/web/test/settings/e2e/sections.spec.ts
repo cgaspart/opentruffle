@@ -41,6 +41,17 @@ test.describe('settings sections', () => {
     });
   }
 
+  test('persists the default thinking depth for chats', async ({ page, settings }) => {
+    await settings('/settings/models');
+    const panel = page.getByTestId('reasoning-effort');
+    await expect(panel.getByRole('radio', { name: /^Low/ })).toHaveAttribute('aria-checked', 'true');
+    const saved = page.waitForResponse((r) => r.url().endsWith('/api/settings') && r.request().method() === 'PUT');
+    await panel.getByRole('radio', { name: /^High/ }).click();
+    expect((await saved).ok()).toBe(true);
+    await page.reload();
+    await expect(panel.getByRole('radio', { name: /^High/ })).toHaveAttribute('aria-checked', 'true');
+  });
+
   test('Close leaves settings for the view they were opened from @mobile', async ({ page, settings }) => {
     await settings('/convo');
     await page.getByRole('link', { name: 'Settings' }).click();

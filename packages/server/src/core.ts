@@ -259,16 +259,17 @@ export function createCore(o: CoreOptions): Core {
       ...(recorded ? { initialProfile: recorded } : {}),
       onProfileChange: (p) => writeProfileRecord(dataDir, p),
     });
-  const chat =
+  const { chat, background } = inference.chatFirst(
     o.chat ??
-    inference.createChatEngine({
-      clock,
-      log,
-      config,
-      fetch: fetchFn,
-      baseUrl: inference.chatEngineUrl(config),
-      profile: () => supervisor.profile(),
-    });
+      inference.createChatEngine({
+        clock,
+        log,
+        config,
+        fetch: fetchFn,
+        baseUrl: inference.chatEngineUrl(config),
+        profile: () => supervisor.profile(),
+      }),
+  );
   const embed =
     o.embed ?? inference.createEmbedEngine({ clock, log, config, fetch: fetchFn, baseUrl: config.engines.embed_url });
 
@@ -303,7 +304,7 @@ export function createCore(o: CoreOptions): Core {
   let agentRef: agentPkg.Agent | undefined;
   const memory = memoryPkg.createMemory({
     ...kernel,
-    chat,
+    chat: background,
     embed,
     cards: () => requireProactive().cards,
     video: {
@@ -388,7 +389,14 @@ export function createCore(o: CoreOptions): Core {
   };
   const agent = agentPkg.createAgent(agentDeps);
   agentRef = agent;
-  proactive = proactivePkg.createProactive({ ...kernel, agent, retriever: memory.retriever, memory, notifier, chat });
+  proactive = proactivePkg.createProactive({
+    ...kernel,
+    agent,
+    retriever: memory.retriever,
+    memory,
+    notifier,
+    chat: background,
+  });
   const requireProactive = () => {
     if (!proactive) throw new Error('proactive is not ready');
     return proactive;
@@ -461,7 +469,7 @@ export function createCore(o: CoreOptions): Core {
 
   const map = mapPkg.createMap({
     ...kernel,
-    chat,
+    chat: background,
     embed,
     retriever: memory.retriever,
     agent,
@@ -471,7 +479,7 @@ export function createCore(o: CoreOptions): Core {
 
   dream = dreamPkg.createDream({
     ...kernel,
-    chat,
+    chat: background,
     supervisor,
     agent,
     memory,

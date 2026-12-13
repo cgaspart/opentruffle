@@ -251,7 +251,7 @@ flowchart LR
   l3 --> f
   l4 --> f
   f --> r["cross-encoder rerank<br/>top 40 (optional, 1.5 s timeout)"]
-  r --> m["MMR (λ=0.7)<br/>pack into 2.5K tokens"]
+  r --> m["MMR (λ=0.7)<br/>pack into 750 tokens"]
 ```
 
 If the reranker is off or does not answer in time, retrieval keeps the fused ranking.
