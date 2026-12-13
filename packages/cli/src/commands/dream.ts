@@ -19,7 +19,7 @@ import { formatTime, table } from '../output.js';
  *
  * The smoke test runs in core through `POST /dreams/doctor` with an authenticated API client or
  * over the service user's control socket. Core owns the database, supervisor and trainer, and its
- * settings cache sees the new mode at once. Before core is up, or with an older core, the CLI
+ * settings cache sees the new mode at once. Before core is up, the CLI
  * composes the Dream module itself the way core does, with the agent/memory surfaces stubbed
  * (the smoke test does not use them). That path records the outcome in the `dream` setting
  * (`mode`, `mode_reason`); core caches settings, so when the mode changed the CLI restarts core.
@@ -38,6 +38,8 @@ export interface DreamDoctorDeps {
   doctorRunner?: unknown;
   trainer?: unknown;
 }
+
+const coreUnits = ['opentruffle-core.service', 'opentruffle-local.service'];
 
 function unavailable<T extends object>(name: string): T {
   return new Proxy({} as T, {
@@ -73,7 +75,28 @@ export async function runDreamDoctor(
   });
   const clock = kernel.systemClock;
   const db = openDb(dbPath);
+  let lock: ReturnType<typeof openDb> | undefined;
   try {
+    // Serialise independent installer processes. SQLite releases the write lock
+    // on exit, even after a crash. Never hold a transaction on the user's DB.
+    try {
+      lock = openDb(join(config.data_dir, 'run', 'dream-doctor.sqlite'), { vec: false, busyTimeoutMs: 0 });
+      lock.exec('BEGIN IMMEDIATE');
+    } catch (e) {
+      if (e instanceof Error && 'code' in e && e.code === 'SQLITE_BUSY') {
+        throw new CliError('a standalone Dream smoke test is already running', EXIT.tempfail);
+      }
+      throw e;
+    }
+    // The socket can be missing during startup or upgrades. Never bypass a
+    // running core's exclusive engine lock by creating a second orchestrator.
+    const service = await userSystemctl(ctx, ['is-active', '--quiet', ...coreUnits]);
+    if (existsSync(controlSocket(ctx)) || service.code === 0) {
+      throw new CliError('core is running but local control is unavailable. Retry when core is ready.', EXIT.tempfail);
+    }
+    if (service.code !== 3 && service.code !== 4) {
+      throw new CliError('could not confirm core is stopped. Check the systemd user service.', EXIT.tempfail);
+    }
     const settings = kernel.createSettings({ db, clock, log });
     const previous = settings.get('dream').mode;
     const profile = activeProfile(config);
@@ -126,6 +149,7 @@ export async function runDreamDoctor(
       serve_check: outcome.serveCheck,
     };
   } finally {
+    lock?.close();
     db.close();
   }
 }
@@ -265,7 +289,10 @@ failure Dream switches to insights-only mode (exit 1); on success weight updates
           } catch (err) {
             if (isAbortError(err)) throw new CliError('smoke test interrupted', EXIT.interrupted);
             if (!missingRoute(err)) throw err;
-            // An older core: run it here.
+            throw new CliError(
+              'the running core does not support Dream doctor here. Please update core.',
+              EXIT.tempfail,
+            );
           }
         }
         if (ctx.deps.uid === 0) {
@@ -298,7 +325,7 @@ failure Dream switches to insights-only mode (exit 1); on success weight updates
         }
         let restarted = false;
         if (result.mode !== result.previous_mode && !bool(a, 'no-restart-core')) {
-          for (const unit of ['opentruffle-core.service', 'opentruffle-local.service']) {
+          for (const unit of coreUnits) {
             if (!(await unitActive(ctx, unit))) continue;
             const r = await userSystemctl(ctx, ['try-restart', unit]);
             restarted = r.code === 0;
