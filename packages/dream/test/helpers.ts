@@ -373,7 +373,7 @@ export function harness(o: HarnessOptions = {}): Harness {
   const db = o.db ?? openDb();
   if (!o.db) migrate(db, { sources: [dbMigrationSource(), agentMigrationSource(), dreamMigrationSource()] });
   const clock = createFakeClock(o.start ?? T0);
-  const { log, records: logs } = createMemoryLogger('warn');
+  const { log, records: logs } = createMemoryLogger('info');
   const bus = createEventBus({ db, clock });
   const jobs = createJobQueue({ db, clock, log, backoff: () => 0 });
   const settings = createSettings({ db, clock });

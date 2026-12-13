@@ -79,6 +79,8 @@ export type TrainerRunner = NonNullable<DreamDeps['trainer']> & {
 
 /** Profiles that run llama.cpp (`ot-llm-core`) and support Dream LoRA weight updates. */
 export const WEIGHT_PROFILES: ReadonlySet<EngineProfile> = new Set<EngineProfile>(['standard', 'lean']);
+export const UNMANAGED_ENGINES =
+  'the engines run outside opentruffle here, and training would have to stop and restart them';
 
 /** `dream_state` key recording that Dream or `doctor` stopped inference engines (for crash recovery). */
 export const ENGINES_STOPPED_KEY = 'engines.stopped_by';

@@ -3,18 +3,11 @@ import { join } from 'node:path';
 import { DreamDoctorCheck, DreamDoctorReport, SLOTS } from '@opentruffle/shared';
 import { z } from 'zod';
 import { type AdapterRegistry, adapterGguf, adapterIdOfPath, DreamConflictError, scalesFor } from './adapters.js';
-import {
-  CONTAINER,
-  type DreamContext,
-  ENGINES_STOPPED_KEY,
-  GIB,
-  type StoppedEnginesMarker,
-  shouldManageRerank,
-  WEIGHT_PROFILES,
-} from './context.js';
+import { CONTAINER, type DreamContext, GIB, UNMANAGED_ENGINES, WEIGHT_PROFILES } from './context.js';
 import { evalPackReason, verifyEvalPack } from './evalpack.js';
+import { restoreEngines, stopEngines } from './restore-engines.js';
 import type { DoctorRunOptions } from './trainer-client.js';
-import { errorMessage } from './util.js';
+import { errorMessage, MINUTE } from './util.js';
 
 /**
  * `ot dream doctor` (§4.7.3 Smoke test), run at install and after updates. The trainer container
@@ -58,11 +51,17 @@ export async function runDoctor(
   if (!WEIGHT_PROFILES.has(profile)) {
     throw new DreamConflictError(`Dream smoke test needs the standard or lean profile (current: ${profile})`);
   }
-  const signal = o.signal ?? new AbortController().signal;
+  o.signal?.throwIfAborted();
   // The trainer cannot evaluate a candidate without the likelihood eval pack (§4.7.5): check it
   // (every file against its sha256) before stopping the engines for the smoke test. A missing pack
   // fails the smoke test, because every night would fail the same way.
   if (ctx.evalPack) {
+    // A no-op supervisor cannot free the GPU memory held by external engines.
+    if (ctx.config.engines.supervisor === 'none') {
+      const dream = ctx.settings.get('dream');
+      ctx.settings.set('dream', { ...dream, mode: 'insights_only', mode_reason: UNMANAGED_ENGINES });
+      return { ok: false, mode: 'insights_only', reason: UNMANAGED_ENGINES, report: null, serveCheck: null };
+    }
     const pack = await verifyEvalPack(ctx.paths.evals);
     if (!pack.ok) {
       const reason = evalPackReason(pack);
@@ -92,50 +91,33 @@ export async function runDoctor(
   let serveCheck: DoctorOutcome['serveCheck'] = null;
   let reason: string | null = null;
 
-  const manageRerank = await shouldManageRerank(ctx);
-  let stoppedCore = false;
-  let stoppedEmbed = false;
-  let stoppedRerank = false;
-
-  const restore = async () => {
-    try {
-      if (stoppedCore) await registry.restartCore(registry.coreSet());
-    } finally {
-      if (stoppedEmbed) {
-        await ctx.supervisor.start('ot-llm-embed').catch((e: unknown) => {
-          ctx.log.warn('dream doctor: embedding engine did not restart', { err: errorMessage(e) });
-        });
-      }
-      if (stoppedRerank) {
-        await ctx.supervisor.start('ot-llm-rerank').catch((e: unknown) => {
-          ctx.log.warn('dream doctor: rerank engine did not restart', { err: errorMessage(e) });
-        });
-      }
-    }
+  // A disconnected CLI cannot rescue a hung trainer. Abort through its normal stop path
+  // and wait for it to exit before loading the engines back into the same GPU memory.
+  const watchdog = new AbortController();
+  const signal = o.signal ? AbortSignal.any([watchdog.signal, o.signal]) : watchdog.signal;
+  let disarm: (() => void) | undefined;
+  const progress = () => {
+    disarm?.();
+    disarm = ctx.clock.setTimeout(
+      () => watchdog.abort(new Error('the Dream smoke test made no progress for 45 minutes')),
+      45 * MINUTE,
+    );
   };
 
-  let restored = false;
-  ctx.store.setState(
-    ENGINES_STOPPED_KEY,
-    { by: 'doctor', rerank: manageRerank, at: ctx.clock.now() } satisfies StoppedEnginesMarker,
-    ctx.clock.now(),
-  );
+  const stopped = { core: false, embed: false, rerank: false };
   try {
-    stoppedCore = true;
-    await ctx.supervisor.stop('ot-llm-core');
-    stoppedEmbed = true;
-    await ctx.supervisor.stop('ot-llm-embed');
-    if (manageRerank) {
-      stoppedRerank = true;
-      await ctx.supervisor.stop('ot-llm-rerank').catch((e: unknown) => {
-        ctx.log.warn('dream doctor: rerank engine stop skipped', { err: errorMessage(e) });
-      });
-    }
+    await stopEngines(ctx, 'doctor', stopped);
+    signal.throwIfAborted();
+    progress();
     const res = await runner.doctor(
       { workDir, ...(o.steps ? { steps: o.steps } : {}), ...(o.maxSeqLen ? { maxSeqLen: o.maxSeqLen } : {}) },
       signal,
-      o.onLine ?? (() => {}),
+      (line) => {
+        if (line && typeof line === 'object' && 'type' in line && line.type === 'progress') progress();
+        o.onLine?.(line);
+      },
     );
+    signal.throwIfAborted();
     const file = join(workDir, 'doctor.json');
     if (existsSync(file)) {
       const parsed = DoctorReport.safeParse(JSON.parse(readFileSync(file, 'utf8')));
@@ -162,7 +144,9 @@ export async function runDoctor(
         mkdirSync(join(ctx.paths.adapters, id), { recursive: true });
         copyFileSync(gguf, dest);
         try {
-          serveCheck = await serve(ctx, registry, id);
+          progress();
+          serveCheck = await serve(ctx, registry, id, signal);
+          signal.throwIfAborted();
         } finally {
           rmSync(join(ctx.paths.adapters, id), { recursive: true, force: true });
         }
@@ -170,18 +154,17 @@ export async function runDoctor(
       }
     }
   } catch (e) {
-    reason = `smoke test error: ${errorMessage(e)}`;
+    reason = `smoke test error: ${errorMessage(signal.aborted ? signal.reason : e)}`;
   } finally {
+    disarm?.();
     try {
-      await restore();
-      restored = true;
-      ctx.store.setState(ENGINES_STOPPED_KEY, null, ctx.clock.now());
+      await restoreEngines(ctx, registry, stopped);
     } catch (e) {
-      ctx.log.error('dream doctor: core engine did not come back', { err: errorMessage(e) });
-      reason ??= `the core engine did not restart: ${errorMessage(e)}`;
+      ctx.log.error('dream doctor: could not restore the engines', { err: errorMessage(e) });
+      reason = reason ? `${reason}. ${errorMessage(e)}` : errorMessage(e);
     }
   }
-  const ok = reason === null && restored;
+  const ok = reason === null;
   const dream = ctx.settings.get('dream');
   ctx.settings.set('dream', { ...dream, mode: ok ? 'weights' : 'insights_only', mode_reason: ok ? null : reason });
   ctx.log.info('dream doctor finished', { ok, reason });
@@ -192,6 +175,7 @@ async function serve(
   ctx: DreamContext,
   registry: AdapterRegistry,
   id: string,
+  signal: AbortSignal,
 ): Promise<{ ok: boolean; detail: string }> {
   const set = registry.coreSet();
   const pseudo = {
@@ -220,7 +204,7 @@ async function serve(
         reasoning: { effort: 'off' },
         lora: scalesFor(registry.loaded(), id),
       },
-      { slot: SLOTS.worker },
+      { slot: SLOTS.worker, signal },
     );
     if (!res.text.trim()) return { ok: false, detail: 'the chat with the adapter returned no text' };
     return { ok: true, detail: res.text.trim().slice(0, 200) };
