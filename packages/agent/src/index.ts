@@ -104,7 +104,15 @@ export { ACTIVE_RUN_STATUSES, type AgentStepManifest, RunStore } from './runs.js
 export { createPiRuntime, validateArgs } from './runtime/pi.js';
 export type * from './runtime/types.js';
 export { ftsQuery, highlight, Search } from './search.js';
-export { PREEMPTIBLE_TRIGGERS, SlotManager, slotForThread, TRIGGER_PRIORITY } from './slots.js';
+export {
+  BACKGROUND_WORKER_PRIORITY,
+  PREEMPTIBLE_TRIGGERS,
+  SlotAbortedError,
+  SlotManager,
+  serializeWorkerChat,
+  slotForThread,
+  TRIGGER_PRIORITY,
+} from './slots.js';
 export { isBuiltinThread, THREAD_KIND_NODE, ThreadError, type ThreadJson, ThreadStore } from './threads.js';
 export { type AgentGate, audit, bareToolName, evaluateGate, isWriteCall, paymentAmountUsd } from './tools/gate.js';
 export { Registry, toToolSpec } from './tools/registry.js';
@@ -123,7 +131,14 @@ export {
   userActionOf,
   waitingText,
 } from './user-actions.js';
-export { AgentError, type AgentLimitValues, canonicalJson, estimateTokens, isFenceLost } from './util.js';
+export {
+  AgentError,
+  type AgentLimitValues,
+  canonicalJson,
+  estimateTokens,
+  isContextOverflowError,
+  isFenceLost,
+} from './util.js';
 
 /** Directory of the agent's migrations (range 0100–0199). */
 export const AGENT_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
@@ -170,6 +185,7 @@ export interface Agent extends AgentModule {
   readonly search: Search;
   readonly assembler: ContextAssembler;
   readonly compactor: Compactor;
+  readonly slots: SlotManager;
   readonly manager: RunManager;
   readonly dynamic: DynamicTools;
   /**
@@ -400,14 +416,18 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
 
   deps.jobs.register(
     JOB_TYPES.compaction,
-    async (payload: { thread_id?: number }, ctx) => {
+    async (payload: { thread_id?: number; force?: boolean }, ctx) => {
       const threadId = Number(payload?.thread_id);
+      const force = payload?.force === true;
       if (!Number.isInteger(threadId) || !threads.get(threadId)) return { skipped: 'thread not found' };
       if (mgr.isRunning(threadId)) throw new RetryAfterError('a run is active on the thread', 15_000);
-      if (!compactor.needs(threads.require(threadId))) return { skipped: 'below the trigger' };
+      if (!force && !compactor.needs(threads.require(threadId))) return { skipped: 'below the trigger' };
       let rounds: Awaited<ReturnType<Compactor['compactWhileNeeded']>>;
       try {
-        rounds = await compactor.compactWhileNeeded(threadId, ctx.signal, { background: true });
+        rounds = await compactor.compactWhileNeeded(threadId, ctx.signal, {
+          background: true,
+          ...(force ? { minRounds: 1 } : {}),
+        });
       } catch (err) {
         if (err instanceof CompactionPreemptedError || (!ctx.signal.aborted && mgr.isRunning(threadId))) {
           throw new RetryAfterError('compaction preempted by higher-priority work', 15_000);
@@ -481,6 +501,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     search,
     assembler,
     compactor,
+    slots,
     manager: mgr,
     dynamic,
     userActions,

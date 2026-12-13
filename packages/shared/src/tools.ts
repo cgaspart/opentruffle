@@ -25,6 +25,13 @@ export const BUILTIN_TOOL_ARGS = {
   context_message: z.object({ thread: ThreadId, text: z.string().min(1) }),
   threads_list: z.object({ include_hidden: z.boolean().optional() }),
   attachment_read: z.object({ id: Sha256 }),
+  attachment_create: z.object({
+    filename: z.string().min(1).max(255),
+    content: z.string(),
+    encoding: z.enum(['utf8', 'base64']).default('utf8'),
+    mime: z.string().optional(),
+    caption: z.string().max(500).optional(),
+  }),
   doc_extract: z.object({ id: Sha256, pages: z.string().optional() }),
   // memory
   memory_search: z.object({

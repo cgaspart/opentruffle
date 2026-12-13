@@ -221,6 +221,18 @@ export class NodeStore {
     return node;
   }
 
+  /** Link attachments onto an existing node and emit `node.updated` with hydrated attachments. */
+  attach(nodeId: number, attachmentIds: readonly string[], event: 'node.updated' | null = 'node.updated'): Node {
+    if (attachmentIds.length > 0) {
+      const link = this.db.prepare('INSERT OR IGNORE INTO node_attachments(node_id, attachment_id) VALUES (?, ?)');
+      for (const a of attachmentIds) link.run(nodeId, a);
+    }
+    const node = this.get(nodeId);
+    if (!node) throw new Error(`node ${nodeId} not found`);
+    if (event && attachmentIds.length > 0) this.bus.emit(event, { node }, keep(node.thread_id));
+    return node;
+  }
+
   /** Merge `patch` into a node's data object. */
   patchData(id: number, patch: JsonObject, event: 'node.updated' | 'node.completed' | null = 'node.updated'): Node {
     const cur = this.get(id);

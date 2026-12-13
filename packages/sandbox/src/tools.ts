@@ -33,7 +33,7 @@ const TOOL_CREATE_DESCRIPTION = [
   'Inside, compose existing tools instead of using credentials: `ot.call_tool(name, args)` calls any tool or app tool',
   '(e.g. "gmail.work.search") through the permission gate and returns a result with `.content` and `.json()`;',
   'it raises ot.ToolError on failure and ot.ApprovalRequired when the user must approve.',
-  'Also: `ot.notify(title, body, urgency)`, `ot.submit_context(content, uris, priority)`, `ot.kv.get(key)` / `ot.kv.set(key, value)`,',
+  'Also: `ot.notify(title, body, urgency)`, `ot.submit_context(content, uris, priority)`, `ot.attach(data, filename, mime?)` / `ot.attach_file(path, filename?, mime?)` (saves a generated file as a chat attachment on your reply), `ot.kv.get(key)` / `ot.kv.set(key, value)`,',
   '`ot.progress(msg)`. Network access is available (not in air-gap mode); /scratch is writable; 60 s, 1 GB limit.',
   'To use it as a schedule gate return {"wake": bool, "context": "..."}.',
 ].join(' ');

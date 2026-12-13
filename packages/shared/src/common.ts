@@ -38,19 +38,22 @@ export type Weekday = z.infer<typeof Weekday>;
 /**
  * Token estimate used for budgets, chunking and the compaction trigger, the same in every package
  * (agent, memory, dream). The engine's tokenizer is not reachable from core, so this is a
- * heuristic: chars/4 for ASCII (Qwen averages ~3.8–4.2 characters per token on English prose), one
- * token per CJK character and one per two characters of any other script. Without the per-script
- * rates a Chinese, Japanese or Korean text is under-counted about fourfold: a conversation would
- * fill the engine's context long before it reached the compaction trigger, and a search chunk
- * would be four times the size the embedding model is given room for.
+ * heuristic: chars/4 for ASCII letters and spaces (Qwen averages ~3.8–4.2 characters per token on
+ * English prose), chars/2 for ASCII digits, punctuation and whitespace syntax (JSON, code, SQL and
+ * logs tokenize ~2× denser than prose), one token per CJK character and one per two characters of
+ * any other script.
  */
 export function estimateTokens(text: string): number {
   if (!text) return 0;
   let cjk = 0;
   let other = 0;
+  let dense = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
-    if (c < 0x80) continue;
+    if (c < 0x80) {
+      if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 32)) dense++;
+      continue;
+    }
     // Kana, CJK symbols and ideographs, Hangul syllables, compatibility ideographs, full-width forms.
     if (
       (c >= 0x2e80 && c <= 0x9fff) ||
@@ -63,7 +66,7 @@ export function estimateTokens(text: string): number {
       other++;
     }
   }
-  return Math.ceil((text.length - cjk - other) / 4 + other / 2 + cjk);
+  return Math.ceil((text.length - cjk - other - dense) / 4 + (dense + other) / 2 + cjk);
 }
 
 /** Any JSON value. */

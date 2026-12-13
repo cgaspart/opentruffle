@@ -241,3 +241,65 @@ export class SlotManager {
     if (this.resident === threadId) this.resident = null;
   }
 }
+
+/** Priority of background `ChatEngine` worker-slot callers (below compaction/reviewer/schedules). */
+export const BACKGROUND_WORKER_PRIORITY = TRIGGER_PRIORITY.worker - 5;
+
+/**
+ * Wrap a `ChatEngine` so calls targeting `SLOTS.worker` acquire a `SlotManager` lease instead of
+ * racing compaction (`warmMain` + `saveSlot`), reviewer, automation runs or long jobs on slot 3.
+ * Preempted `complete()` calls release the lease, wait for slot 3 and retry unless the caller's
+ * own signal aborted.
+ */
+export function serializeWorkerChat(
+  engine: ChatEngine,
+  slots: () => SlotManager | undefined,
+  o: { priority?: number } = {},
+): ChatEngine {
+  const priority = o.priority ?? BACKGROUND_WORKER_PRIORITY;
+  return {
+    async *chat(req, opts) {
+      const mgr = opts?.slot === SLOTS.worker ? slots() : undefined;
+      if (!mgr) return yield* engine.chat(req, opts);
+      const ac = new AbortController();
+      const lease = await mgr.acquire(SLOTS.worker, {
+        priority,
+        preemptible: true,
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+        preempt: () => ac.abort(new SlotAbortedError('preempted on worker slot')),
+      });
+      try {
+        const signal = opts?.signal ? AbortSignal.any([opts.signal, ac.signal]) : ac.signal;
+        yield* engine.chat(req, { ...opts, signal });
+      } finally {
+        lease.release();
+      }
+    },
+    async complete(req, opts) {
+      const mgr = opts?.slot === SLOTS.worker ? slots() : undefined;
+      if (!mgr) return engine.complete(req, opts);
+      for (;;) {
+        opts?.signal?.throwIfAborted();
+        const ac = new AbortController();
+        const lease = await mgr.acquire(SLOTS.worker, {
+          priority,
+          preemptible: true,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+          preempt: () => ac.abort(new SlotAbortedError('preempted on worker slot')),
+        });
+        try {
+          const signal = opts?.signal ? AbortSignal.any([opts.signal, ac.signal]) : ac.signal;
+          return await engine.complete(req, { ...opts, signal });
+        } catch (err) {
+          if (!ac.signal.aborted || opts?.signal?.aborted) throw err;
+        } finally {
+          lease.release();
+        }
+      }
+    },
+    saveSlot: (slot, name) => engine.saveSlot(slot, name),
+    restoreSlot: (slot, name) => engine.restoreSlot(slot, name),
+    setAdapterScales: (scales) => engine.setAdapterScales(scales),
+    health: () => engine.health(),
+  };
+}

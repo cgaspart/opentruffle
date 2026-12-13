@@ -35,6 +35,7 @@ const BUILTIN: [string, string][] = [
   ['context_message', 'ChatCircleText'],
   ['threads_list', 'ChatCircleText'],
   ['attachment_read', 'FileText'],
+  ['attachment_create', 'FileText'],
   ['doc_extract', 'FileText'],
   ['map_query', 'Graph'],
   ['project_create', 'Folder'],
