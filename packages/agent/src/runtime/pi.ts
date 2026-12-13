@@ -264,8 +264,14 @@ async function runWithPi(input: RuntimeRunInput): Promise<RuntimeOutcome> {
         if (ttftMs !== undefined) end.ttftMs = ttftMs;
         if (end.finish === 'error') end.error = new Error('the engine reported an error');
         if (end.finish === 'abort' && !signal.aborted) end.error = new Error('the engine aborted the response');
+        const emptyLengthTruncation = end.finish === 'length' && text < 0 && !hasCalls;
+        if (emptyLengthTruncation) {
+          end.error = new Error(
+            'the response was truncated at the context limit before producing a reply; the conversation is being compacted, send the message again in a moment',
+          );
+        }
         await input.onStepEnd(end);
-        if (end.finish === 'abort' || end.finish === 'error') {
+        if (end.finish === 'abort' || end.finish === 'error' || emptyLengthTruncation) {
           partial.stopReason = end.finish === 'abort' && signal.aborted ? 'aborted' : 'error';
           if (end.error) {
             engineError = end.error;

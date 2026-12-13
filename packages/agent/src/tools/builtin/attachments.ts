@@ -1,6 +1,6 @@
-import { BUILTIN_TOOL_ARGS, type Tool } from '@opentruffle/shared';
+import { API_PREFIX, BUILTIN_TOOL_ARGS, THREAD_IDS, type Tool } from '@opentruffle/shared';
 import type { AttachmentStore } from '../../attachments.js';
-import { isDocxMime, isPdfMime, isTextMime } from '../../attachments.js';
+import { isDocxMime, isPdfMime, isTextMime, MAX_ATTACHMENT_BYTES } from '../../attachments.js';
 import { jsonSchemaOf } from '../../dynamic-tools.js';
 import { errorMessage, truncate } from '../../util.js';
 
@@ -9,7 +9,15 @@ export const READ_CHARS = 20_000;
 /** Characters doc_extract returns. */
 export const EXTRACT_CHARS = 60_000;
 
-/** `attachment_read` and `doc_extract` (§4.2; PDF via pdf.js, DOCX via mammoth). */
+const BASE64_RE = /^[A-Za-z0-9+/=\s]*$/;
+
+function safeFilename(raw: string): string {
+  const leaf = raw.replace(/\\/g, '/').split('/').pop() ?? '';
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: strip ASCII control chars from filenames
+  return leaf.replace(/[\x00-\x1f\x7f]/g, '').trim();
+}
+
+/** `attachment_read`, `attachment_create` and `doc_extract` (§4.2; PDF via pdf.js, DOCX via mammoth). */
 export function attachmentTools(store: AttachmentStore): Tool[] {
   return [
     {
@@ -48,6 +56,47 @@ export function attachmentTools(store: AttachmentStore): Tool[] {
           content: `${head}. No text could be extracted from this file type.`,
           data: { id: meta.id, mime: meta.mime },
         };
+      },
+    },
+    {
+      name: 'attachment_create',
+      description:
+        'Save a file (text, Markdown, CSV, JSON, HTML, SVG, or base64-encoded binary such as PDF or PNG) as a chat attachment and attach it to your reply so the user can download or view it directly in chat. For binary files generated in a self-authored Python tool, use `ot.attach(data, filename, mime?)` inside the tool instead.',
+      inputSchema: jsonSchemaOf(BUILTIN_TOOL_ARGS.attachment_create),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+      execute: async (args, ctx) => {
+        if (ctx.threadId === THREAD_IDS.private) {
+          return { content: 'Private chats cannot store attachments.', isError: true };
+        }
+        const a = BUILTIN_TOOL_ARGS.attachment_create.parse(args);
+        const filename = safeFilename(a.filename);
+        if (!filename) return { content: 'filename must be a valid file name.', isError: true };
+        if (a.encoding === 'base64' && !BASE64_RE.test(a.content)) {
+          return { content: 'content is not valid base64.', isError: true };
+        }
+        const bytes = Buffer.from(a.content, a.encoding === 'base64' ? 'base64' : 'utf8');
+        if (bytes.byteLength === 0) return { content: 'content cannot be empty.', isError: true };
+        if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+          return {
+            content: `Attachment is too large (${bytes.byteLength} bytes, limit ${MAX_ATTACHMENT_BYTES} bytes).`,
+            isError: true,
+          };
+        }
+        try {
+          const meta = await store.put(bytes, {
+            filename,
+            ...(a.mime ? { mime: a.mime } : {}),
+            ...(a.caption ? { caption: a.caption } : {}),
+          });
+          const url = `${API_PREFIX}/attachments/${meta.id}`;
+          return {
+            content: `Saved attachment "${meta.filename ?? filename}" (${meta.mime}, ${meta.bytes} bytes, id: ${meta.id}). It will be attached to your reply (link: ${url}).`,
+            data: { id: meta.id, filename: meta.filename, mime: meta.mime, bytes: meta.bytes, url },
+            attachment_ids: [meta.id],
+          };
+        } catch (err) {
+          return { content: `Failed to save attachment: ${errorMessage(err)}`, isError: true };
+        }
       },
     },
     {

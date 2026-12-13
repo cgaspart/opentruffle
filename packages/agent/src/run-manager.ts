@@ -74,6 +74,7 @@ import {
   type AgentLimitValues,
   errorMessage,
   estimateTokens,
+  isContextOverflowError,
   isFenceLost,
   truncate,
   words,
@@ -179,11 +180,19 @@ interface RunState {
   callNodes: Map<string, number>;
   progress: Map<string, string>;
   citations: Citation[];
+  attachmentIds: string[];
   metrics: RunMetrics;
   contextNodeIds: number[];
   memoryIds: string[];
   adapterId: string | null;
   fenceLost: boolean;
+  contextOverflow: boolean;
+  /** Heuristic estimate of the current step's prompt, used to calibrate against engine usage. */
+  lastStepEstimatedTokens?: number;
+  /** Engine-reported prompt + completion tokens of the most recent step. */
+  lastStepActualTokens?: number;
+  /** Multiplicative safety factor learned when engine prompt_tokens exceeds our estimate. */
+  tokenScale: number;
   segmentStart: number;
   tools: ToolSpec[];
   inlinedTools: string[];
@@ -847,11 +856,14 @@ export class RunManager {
         callNodes: new Map(),
         progress: new Map(),
         citations: [],
+        attachmentIds: [],
         metrics: { ...(run.metrics ?? {}) },
         contextNodeIds,
         memoryIds,
         adapterId,
         fenceLost: false,
+        contextOverflow: false,
+        tokenScale: 1,
         segmentStart: now,
         tools,
         inlinedTools,
@@ -864,19 +876,12 @@ export class RunManager {
       );
       const reparked = resume ? (await this.resolveParked(state)) === 'parked' : false;
       const remaining = this.limits.maxSteps - state.nextStep;
-      let outcome: RuntimeOutcome;
-      if (exec.controller.signal.aborted) {
-        outcome = { kind: 'aborted', steps: 0 };
-      } else if (reparked) {
-        outcome = { kind: 'parked', steps: 0 };
-      } else if (remaining <= 0) {
-        outcome = { kind: 'max_steps', steps: 0 };
-      } else {
-        outcome = await this.d.runtime.run({
+      const runLoop = (maxSteps: number) =>
+        this.d.runtime.run({
           runId: state.run.id,
           chat: this.d.chat,
           signal: exec.controller.signal,
-          maxSteps: remaining,
+          maxSteps,
           tools: this.runtimeTools(state),
           prepareStep: async () => this.prepareStep(state),
           onChunk: (step, chunk) => this.onChunk(state, step, chunk),
@@ -891,6 +896,66 @@ export class RunManager {
           pollSteering: async () => !exec.controller.signal.aborted && this.deliverPending(threadId, 'steer') > 0,
           pollFollowUp: async () => !exec.controller.signal.aborted && this.deliverPending(threadId, 'steer') > 0,
         });
+      let outcome: RuntimeOutcome;
+      if (exec.controller.signal.aborted) {
+        outcome = { kind: 'aborted', steps: 0 };
+      } else if (reparked) {
+        outcome = { kind: 'parked', steps: 0 };
+      } else if (remaining <= 0) {
+        outcome = { kind: 'max_steps', steps: 0 };
+      } else {
+        outcome = await runLoop(remaining);
+        // Step 0 overflowed the engine's context (e.g. token heuristic undercounted code/JSON or
+        // recall/digest pushed it over): compact at least one chunk inline and retry once.
+        if (
+          !resume &&
+          outcome.kind === 'error' &&
+          isContextOverflowError(outcome.error) &&
+          state.nextStep <= 1 &&
+          (state.cur?.ids.length ?? 0) === 0 &&
+          !exec.controller.signal.aborted
+        ) {
+          this.d.log.info('step 0 exceeded context limit; compacting inline and retrying', {
+            run: runId,
+            thread: threadId,
+            err: errorMessage(outcome.error),
+          });
+          lease.release();
+          lease = undefined;
+          let progressed = false;
+          try {
+            const rounds = await this.d.compactor.compactWhileNeeded(threadId, exec.controller.signal, {
+              priority: TRIGGER_PRIORITY[run0.trigger],
+              minRounds: 1,
+            });
+            progressed = rounds.some((r) => r.summaryId !== null || r.recompactedId !== null);
+          } catch (err) {
+            if (exec.controller.signal.aborted) throw err;
+            this.d.log.warn('inline overflow compaction failed', { thread: threadId, err: errorMessage(err) });
+          }
+          if (progressed && !exec.controller.signal.aborted) {
+            lease = await this.d.slots.acquire(slot, {
+              priority: TRIGGER_PRIORITY[run0.trigger],
+              preemptible: PREEMPTIBLE_TRIGGERS.includes(run0.trigger),
+              signal: exec.controller.signal,
+              preempt: () => this.abortExec(exec, 'preempt'),
+              owner: runId,
+            });
+            await this.d.slots.prepareShared(slot, threadId);
+            const compactedThread = this.d.threads.require(threadId);
+            await this.restoreAfterCompaction(compactedThread, slot);
+            state.thread = compactedThread;
+            state.prefix = this.d.assembler.runPrefix(compactedThread);
+            state.inlinedTools = [...this.d.threads.state(compactedThread.id).inlined_tools];
+            state.tools = this.d.assembler.tools(compactedThread);
+            state.nextStep = 0;
+            state.cur = undefined;
+            state.contextOverflow = false;
+            state.tokenScale = 1;
+            state.metrics.steps = 0;
+            outcome = await runLoop(this.limits.maxSteps);
+          }
+        }
       }
       this.finish(state, outcome);
     } catch (err) {
@@ -972,11 +1037,14 @@ export class RunManager {
     }
   }
 
-  private enqueueCompaction(threadId: number): void {
+  private enqueueCompaction(threadId: number, force = false): void {
     this.d.jobs.enqueue(
       JOB_TYPES.compaction,
-      { thread_id: threadId },
-      { dedupeKey: `${JOB_TYPES.compaction}:${threadId}`, priority: COMPACTION_JOB_PRIORITY },
+      { thread_id: threadId, ...(force ? { force: true } : {}) },
+      {
+        dedupeKey: `${JOB_TYPES.compaction}:${threadId}${force ? ':force' : ''}`,
+        priority: force ? COMPACTION_JOB_PRIORITY + 1 : COMPACTION_JOB_PRIORITY,
+      },
     );
   }
 
@@ -1015,7 +1083,11 @@ export class RunManager {
       error: shutdown ? SHUTDOWN_ERROR : aborted ? (exec.reason ?? 'interrupted') : errorMessage(err),
       ...(st ? { metrics: this.metricsAtEnd(st) } : {}),
     });
-    this.afterTerminal(run.thread_id);
+    const forceCompact =
+      Boolean(st?.contextOverflow) ||
+      isContextOverflowError(err) ||
+      (st?.lastStepActualTokens ?? 0) > this.d.compactor.triggerTokens;
+    this.afterTerminal(run.thread_id, forceCompact);
   }
 
   private async restoreAfterCompaction(thread: Thread, slot: SlotId): Promise<void> {
@@ -1266,15 +1338,18 @@ export class RunManager {
       adapterId: st.adapterId,
       ...(st.reasoning ? { reasoning: st.reasoning } : {}),
     });
-    if (plan.tokens > this.limits.contextLimitTokens) {
+    const effectiveTokens = Math.ceil(plan.tokens * st.tokenScale);
+    if (effectiveTokens > this.limits.contextLimitTokens) {
       // The engine would reject it; fail with a clear message instead. The terminal-status hook
       // queues compaction, and the next run compacts before it starts.
       st.nextStep--;
+      st.contextOverflow = true;
       throw new AgentError(
         'invalid',
-        `the conversation is too long for the model (about ${plan.tokens} tokens, limit ${this.limits.contextLimitTokens}); it is being compacted, send the message again in a moment`,
+        `the conversation is too long for the model (about ${effectiveTokens} tokens, limit ${this.limits.contextLimitTokens}); it is being compacted, send the message again in a moment`,
       );
     }
+    st.lastStepEstimatedTokens = plan.tokens;
     this.d.runs.insertStep(st.run.id, step, plan.manifest);
     st.cur = { step, calls: new Map(), ids: [] };
     return { step, request: plan.request, slot: st.slot };
@@ -1370,6 +1445,11 @@ export class RunManager {
         const m = st.metrics;
         m.prompt_tokens = (m.prompt_tokens ?? 0) + chunk.usage.prompt_tokens;
         m.completion_tokens = (m.completion_tokens ?? 0) + chunk.usage.completion_tokens;
+        st.lastStepActualTokens = chunk.usage.prompt_tokens + chunk.usage.completion_tokens;
+        if (st.lastStepEstimatedTokens && st.lastStepEstimatedTokens > 0 && chunk.usage.prompt_tokens > 0) {
+          const ratio = chunk.usage.prompt_tokens / st.lastStepEstimatedTokens;
+          if (ratio > st.tokenScale) st.tokenScale = Math.min(2.5, ratio);
+        }
         if (chunk.usage.cached_tokens !== undefined)
           m.cached_tokens = (m.cached_tokens ?? 0) + chunk.usage.cached_tokens;
         if (chunk.usage.prefill_ms !== undefined) m.prefill_ms = (m.prefill_ms ?? 0) + chunk.usage.prefill_ms;
@@ -1399,11 +1479,17 @@ export class RunManager {
             ? 'fence_lost'
             : 'error'
           : 'ok';
+    if (end.finish === 'length') st.contextOverflow = true;
     for (const id of [cur.thinking, cur.text]) {
       if (id === undefined) continue;
       const n = this.d.nodes.get(id);
       if (!n) continue;
-      this.d.nodes.update(id, { content: n.content, status, tokens: estimateTokens(n.content) }, 'node.completed');
+      const data = end.finish === 'length' ? { ...(n.data ?? {}), truncated: true } : undefined;
+      this.d.nodes.update(
+        id,
+        { content: n.content, status, tokens: estimateTokens(n.content), ...(data ? { data } : {}) },
+        'node.completed',
+      );
     }
     for (const id of cur.calls.values()) {
       const n = this.d.nodes.get(id);
@@ -1604,6 +1690,7 @@ export class RunManager {
         ...(st.step !== undefined ? { step: st.step } : {}),
         ...(o.blocked ? { blocked: true } : {}),
         ...(o.qualified ? { qualified: o.qualified } : {}),
+        ...(result.attachment_ids?.length ? { attachment_ids: result.attachment_ids } : {}),
       },
       run_id: st.runId,
       status: result.isError ? 'error' : 'ok',
@@ -1646,6 +1733,7 @@ export class RunManager {
     });
     this.settleAction(st.thread.id, st.actions.get(call.id), result, st.progress.get(call.id));
     if (result.citations?.length) st.citations.push(...result.citations);
+    if (result.attachment_ids?.length) st.attachmentIds.push(...result.attachment_ids);
   }
 
   /**
@@ -1751,6 +1839,7 @@ export class RunManager {
       });
       this.settleAction(st.thread.id, action?.id, result, st.progress.get(callId));
       if (result.citations?.length) st.citations.push(...result.citations);
+      if (result.attachment_ids?.length) st.attachmentIds.push(...result.attachment_ids);
       if (st.exec.controller.signal.aborted) return 'done';
     }
     return 'done';
@@ -1865,6 +1954,7 @@ export class RunManager {
     );
     this.expireApprovals(runId);
     this.attachCitations(st);
+    this.attachFiles(st);
     if (status === 'fence_lost') {
       const retry = this.retryFor(st.run);
       if (retry) {
@@ -1888,7 +1978,11 @@ export class RunManager {
       const trigger = this.unansweredBefore(st.thread.id, first, firstRunNode ?? null);
       this.enqueueReflect(st.thread.id, trigger);
     }
-    this.afterTerminal(st.thread.id);
+    const forceCompact =
+      st.contextOverflow ||
+      (outcome.kind === 'error' && isContextOverflowError(outcome.error)) ||
+      (st.lastStepActualTokens ?? 0) > this.d.compactor.triggerTokens;
+    this.afterTerminal(st.thread.id, forceCompact);
   }
 
   private attachCitations(st: RunState): void {
@@ -1913,13 +2007,28 @@ export class RunManager {
     this.d.nodes.patchData(last.id, { citations: citations as unknown as JsonObject[] });
   }
 
+  private attachFiles(st: RunState): void {
+    if (st.thread.id === THREAD_IDS.private) return;
+    const fromResults = this.d.nodes
+      .query("SELECT * FROM nodes WHERE run_id = ? AND kind = 'tool_result' AND status = 'ok' ORDER BY id", st.run.id)
+      .flatMap((n) => (Array.isArray(n.data?.attachment_ids) ? (n.data.attachment_ids as string[]) : []));
+    const unique = [...new Set([...fromResults, ...st.attachmentIds])].filter((id) => typeof id === 'string' && id);
+    if (unique.length === 0) return;
+    const last = this.d.nodes.query(
+      "SELECT * FROM nodes WHERE run_id = ? AND role = 'assistant' AND kind = 'message' AND status = 'ok' ORDER BY id DESC LIMIT 1",
+      st.run.id,
+    )[0];
+    if (!last) return;
+    this.d.nodes.attach(last.id, unique);
+  }
+
   /** After a run reached a terminal status (any): leftover input, compaction check, thread event. */
-  private afterTerminal(threadId: number): void {
+  private afterTerminal(threadId: number, forceCompact = false): void {
     if (this.resetting.has(threadId)) {
       this.d.threads.emitUpdated(threadId);
       return;
     }
-    this.checkCompaction(threadId);
+    this.checkCompaction(threadId, forceCompact);
     const pend = this.d.nodes.pending(threadId);
     if (pend.some((n) => n.role === 'user')) {
       this.queuedRun(threadId, 'user');
@@ -1933,10 +2042,10 @@ export class RunManager {
    * §4.5 trigger, checked after every terminal status (an engine rejection of an oversized
    * context ends runs with 'error', and compaction is what fixes it).
    */
-  private checkCompaction(threadId: number): void {
+  private checkCompaction(threadId: number, force = false): void {
     try {
       const thread = this.d.threads.get(threadId);
-      if (thread && this.d.compactor.needs(thread)) this.enqueueCompaction(threadId);
+      if (thread && (force || this.d.compactor.needs(thread))) this.enqueueCompaction(threadId, force);
     } catch (err) {
       this.d.log.warn('compaction check failed', { thread: threadId, err: errorMessage(err) });
     }

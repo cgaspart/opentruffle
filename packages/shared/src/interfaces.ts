@@ -286,6 +286,8 @@ export interface ToolResult {
   isError?: boolean;
   /** Citations surfaced on the assistant answer. */
   citations?: Citation[];
+  /** Attachments created by the tool to link onto the assistant reply. */
+  attachment_ids?: string[];
 }
 
 export interface ToolCtx {
@@ -760,6 +762,8 @@ export interface SandboxDeps extends KernelDeps {
   apps: AppsApi;
   notifier: Notifier;
   sink: ContextSink;
+  /** Blob store for files self-authored tools attach via `ot.attach()` (the agent's). */
+  attachments?: AttachmentWriter;
 }
 export type CreateSandbox = (deps: SandboxDeps) => SandboxApi;
 

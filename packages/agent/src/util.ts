@@ -113,6 +113,20 @@ export function isFenceLost(err: unknown): boolean {
   return false;
 }
 
+const CONTEXT_OVERFLOW_RE =
+  /exceed(?:s|ed)?[_ ](?:the )?(?:available )?context|context[_ ](?:size|length|window)[^.]*exceed|maximum context length|prompt is too long|too large to process|too many tokens|n_ctx|conversation is too long for the model/i;
+
+/** Whether an error reports that the prompt exceeded the engine's context window. */
+export function isContextOverflowError(err: unknown): boolean {
+  let e: unknown = err;
+  for (let i = 0; i < 4 && e !== undefined && e !== null; i++) {
+    const msg = e instanceof Error ? e.message : typeof e === 'string' ? e : '';
+    if (msg && CONTEXT_OVERFLOW_RE.test(msg)) return true;
+    e = typeof e === 'object' ? (e as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+}
+
 /** A promise with its resolve/reject exposed. */
 export interface Deferred<T> {
   promise: Promise<T>;

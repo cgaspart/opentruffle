@@ -218,6 +218,7 @@ const PROACTIVE_GATED_BUILTINS = new Set([
   'insight_write',
   'insight_revise',
   'long_context_job',
+  'attachment_create',
   'tool_run',
   'tool_create',
   'app_install',

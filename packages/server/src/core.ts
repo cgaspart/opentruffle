@@ -302,9 +302,12 @@ export function createCore(o: CoreOptions): Core {
   // Video captions (memory) need speech-to-text and the agent's blob store, both built later.
   let speechRef: speechPkg.SpeechModule | undefined;
   let agentRef: agentPkg.Agent | undefined;
+  // Background callers (memory, proactive, map, dream) share slot 3 with agent compaction/reviewer:
+  // serialize them through agent.slots so nothing evicts slot 3 between warmMain() and saveSlot().
+  const workerChat = agentPkg.serializeWorkerChat(background, () => agentRef?.slots);
   const memory = memoryPkg.createMemory({
     ...kernel,
-    chat: background,
+    chat: workerChat,
     embed,
     cards: () => requireProactive().cards,
     video: {
@@ -395,7 +398,7 @@ export function createCore(o: CoreOptions): Core {
     retriever: memory.retriever,
     memory,
     notifier,
-    chat: background,
+    chat: workerChat,
   });
   const requireProactive = () => {
     if (!proactive) throw new Error('proactive is not ready');
@@ -449,6 +452,7 @@ export function createCore(o: CoreOptions): Core {
     apps,
     notifier,
     sink: proactive,
+    attachments: agent.attachments,
     ...(o.sandboxRunner
       ? { runner: o.sandboxRunner }
       : config.dev
@@ -469,7 +473,7 @@ export function createCore(o: CoreOptions): Core {
 
   const map = mapPkg.createMap({
     ...kernel,
-    chat: background,
+    chat: workerChat,
     embed,
     retriever: memory.retriever,
     agent,
@@ -479,7 +483,7 @@ export function createCore(o: CoreOptions): Core {
 
   dream = dreamPkg.createDream({
     ...kernel,
-    chat: background,
+    chat: workerChat,
     supervisor,
     agent,
     memory,
