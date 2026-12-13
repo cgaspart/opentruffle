@@ -620,6 +620,17 @@ describe('supervisor', () => {
       { id: 1, scale: 1 },
     ]);
   });
+
+  it('enforces the 56 GiB GTT budget on the strix-64 hardware profile', async () => {
+    const sd = fakeSystemd();
+    const ok = { health: async () => ({ status: 'ok' as const, checked_at: 0 }) };
+    const sup = make(sd, { 'ot-llm-core': ok, 'ot-llm-embed': ok }, { hardware: 'strix-64', profile: 'standard' });
+    // standard core needs 67.7 GB > 56 GiB strix-64 budget; lean (51.7 GB) fits.
+    await expect(sup.start('ot-llm-core')).rejects.toThrow(AdmissionError);
+    const leanSup = make(sd, { 'ot-llm-core': ok, 'ot-llm-embed': ok }, { hardware: 'strix-64', profile: 'lean' });
+    await leanSup.start('ot-llm-core');
+    expect(sd.state.get('ot-llm-core.service')).toBe('active');
+  });
 });
 
 describe('supervisor helpers', () => {

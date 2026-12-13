@@ -9,6 +9,8 @@ OT_STEPS=(preflight packages user kernel power runtime config images models eval
 OT_SKIP_WHEN_DONE=" packages models doctor "
 
 # Options (set by install.sh).
+: "${OT_HARDWARE:=strix-128}"
+: "${OT_HARDWARE_EXPLICIT:=0}"
 : "${OT_PROFILE:=}"
 : "${OT_PROFILE_EXPLICIT:=0}"
 : "${OT_KEEP_IOMMU:=0}"
@@ -53,13 +55,27 @@ ot_options_resolve() {
     v=$(ot_state_get opt_source_dir)
     [[ -n "$v" && -d "$v" ]] && OT_SOURCE_DIR=$v
   fi
+  if [[ "$OT_HARDWARE_EXPLICIT" == 1 ]]; then
+    [[ "$save" == 1 ]] && ot_state_set opt_hardware "$OT_HARDWARE"
+  else
+    v=$(ot_state_get opt_hardware)
+    if ot_valid_hardware "$v"; then OT_HARDWARE=$v; fi
+  fi
+  # Hardware-specific defaults when the user did not explicitly set --profile or --dream/--no-dream.
+  if [[ "$OT_HARDWARE" == strix-64 && "$OT_NO_DREAM_SET" != 1 && -z "$(ot_state_get opt_no_dream)" ]]; then
+    OT_NO_DREAM=1
+  fi
   # The remembered profile only matters until opentruffle.toml exists; after
   # that the active profile (what the engines run; see ot_active_profile) is.
   if [[ "$OT_PROFILE_EXPLICIT" == 1 ]]; then
     [[ "$save" == 1 ]] && ot_state_set opt_profile "$OT_PROFILE"
   elif [[ ! -f "$OT_CONFIG_FILE" ]]; then
     v=$(ot_state_get opt_profile)
-    if ot_valid_profile "$v"; then OT_PROFILE=$v; fi
+    if ot_valid_profile "$v"; then
+      OT_PROFILE=$v
+    elif [[ "$OT_HARDWARE" == strix-64 || "$OT_HARDWARE" == cuda ]]; then
+      OT_PROFILE=lean
+    fi
   fi
   return 0
 }
@@ -108,6 +124,10 @@ ot_step_user() {
 }
 
 ot_step_kernel() {
+  if [[ "${OT_HARDWARE:-strix-128}" == cuda ]]; then
+    ot_ok "kernel: NVIDIA CUDA hardware profile needs no AMD IOMMU/TTM parameters"
+    return 0
+  fi
   local rc=0 boot pending
   boot=$(ot_boot_id)
   pending=$(ot_state_get kernel_reboot_boot_id)

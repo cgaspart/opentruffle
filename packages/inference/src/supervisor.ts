@@ -47,10 +47,10 @@ import {
 import {
   coreModelFiles,
   extraKvBytes,
-  GTT_BUDGET_BYTES,
   GUFO_MAX_PACKAGE,
   type GufoPackage,
   gufoModelFiles,
+  hardwareMemoryBudgetBytes,
   missingModelFiles,
   PROFILES,
 } from './profiles.js';
@@ -331,7 +331,7 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
   const systemctl = o.systemctl ?? 'systemctl';
   const dataDir = o.dataDir ?? o.config.data_dir;
   const envDir = o.envDir ?? join(dataDir, 'engines');
-  const budget = o.memoryBudgetBytes ?? GTT_BUDGET_BYTES;
+  const budget = o.memoryBudgetBytes ?? hardwareMemoryBudgetBytes(o.config.hardware);
   const healthTimeout = o.healthTimeoutMs ?? 15 * 60_000;
   const pollMs = o.healthPollMs ?? 2000;
   const probes = { ...defaultProbes(o), ...o.probes };

@@ -166,3 +166,8 @@ setup() {
   echo 120259084288 >"$OT_SYSROOT/sys/class/drm/card1/device/mem_info_gtt_total"
   [ "$(ot_gtt_total_bytes)" = 120259084288 ]
 }
+
+@test "strix-64 hardware profile sets 56 GiB ttm.pages_limit" {
+  [ "$(ot_kernel_params 0 strix-64)" = "amd_iommu=off ttm.pages_limit=14680064" ]
+  [ "$(ot_kernel_params 1 strix-64)" = "iommu=pt ttm.pages_limit=14680064" ]
+}

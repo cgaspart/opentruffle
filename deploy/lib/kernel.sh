@@ -6,13 +6,23 @@
 # The deprecated amdgpu.gttsize is never set (and is removed on Fedora).
 
 OT_TTM_PAGES_LIMIT=29360128
+OT_TTM_PAGES_LIMIT_64=14680064
 
-# ot_kernel_params KEEP_IOMMU(0|1)
+ot_ttm_pages_limit_for_hardware() {
+  case "${1:-strix-128}" in
+    strix-64) printf '%s' "$OT_TTM_PAGES_LIMIT_64" ;;
+    *) printf '%s' "$OT_TTM_PAGES_LIMIT" ;;
+  esac
+}
+
+# ot_kernel_params KEEP_IOMMU(0|1) [HARDWARE]
 ot_kernel_params() {
+  local pages
+  pages=$(ot_ttm_pages_limit_for_hardware "${2:-${OT_HARDWARE:-strix-128}}")
   if [[ "${1:-0}" == 1 ]]; then
-    printf 'iommu=pt ttm.pages_limit=%s' "$OT_TTM_PAGES_LIMIT"
+    printf 'iommu=pt ttm.pages_limit=%s' "$pages"
   else
-    printf 'amd_iommu=off ttm.pages_limit=%s' "$OT_TTM_PAGES_LIMIT"
+    printf 'amd_iommu=off ttm.pages_limit=%s' "$pages"
   fi
 }
 

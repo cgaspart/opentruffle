@@ -142,7 +142,7 @@ jobs:
             name=$(basename "$f" .Containerfile)
             [[ "$name" =~ ^[a-z0-9-]+$ ]] || { echo "::error::invalid Containerfile name '$name'"; exit 1; }
             case "$name" in
-              llama-vulkan) tag=$OT_LLAMA_CPP_TAG ;;
+              llama-vulkan | llama-cuda) tag=$OT_LLAMA_CPP_TAG ;;
               gufo) tag=$OT_GUFO_VERSION ;;
               *) tag=${version:-sha-$short} ;;
             esac
@@ -188,6 +188,9 @@ jobs:
                 echo "BASE_IMAGE=$OT_ENGINE_BASE_IMAGE"
                 echo "LLAMA_CPP_TAG=$OT_LLAMA_CPP_TAG"
                 echo "MESA_MIN=$OT_MESA_MIN"
+                ;;
+              llama-cuda)
+                echo "LLAMA_CPP_TAG=$OT_LLAMA_CPP_TAG"
                 ;;
               gufo)
                 echo "GUFO_VERSION=$OT_GUFO_VERSION"
