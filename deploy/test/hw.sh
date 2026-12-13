@@ -18,8 +18,7 @@
 #      state read back and served once, and the original scales restored.
 #   5. `ot dream doctor`, the Dream smoke test: load, LoRA targets, 5 training
 #      steps, GGUF conversion, and the adapter loaded into llama-server and
-#      served once. It stops and restarts the engines, and a failure switches
-#      Dream to insights-only mode, as it does at install.
+#      served once. Both engines must answer real requests after recovery.
 #
 # Environment:
 #   OT_ENGINE              gufo for the turbo/max profiles (default: llama.cpp)
@@ -95,6 +94,24 @@ hw_perf_compare() {
   return "$rc"
 }
 
+# A skipped doctor exits successfully. Require evidence of training, conversion
+# and a live serve check, which core performs for trainer images without llama-server.
+hw_dream_verified() {
+  jq -es 'length == 1 and (.[0] |
+    .ok == true and .skipped != true and .mode == "weights" and .report.ok == true and
+    any(.report.checks[]; .name == "train" and .ok == true) and
+    any(.report.checks[]; .name == "convert" and .ok == true) and
+    (.report.served == true or .serve_check.ok == true))' >/dev/null
+}
+
+hw_embed_serve() {
+  local out
+  out=$(curl -fsS --max-time 60 -H 'content-type: application/json' \
+    -d '{"input":"OpenTruffle Dream recovery check","model":"embedding"}' "$1/v1/embeddings") || return 1
+  jq -es 'length == 1 and (.[0].data[0].embedding |
+    type == "array" and all(.[]; type == "number") and any(.[]; . != 0))' <<<"$out" >/dev/null
+}
+
 # _hw_lora_set URL JSON: POST /lora-adapters, then check GET reports the scales.
 _hw_lora_set() {
   local url=$1 want=$2 got
@@ -118,12 +135,12 @@ _hw_lora_set() {
 _hw_lora_serve() {
   local url=$1 out
   out=$(curl -fsS --max-time 120 -H 'content-type: application/json' \
-    -d '{"messages":[{"role":"user","content":"Reply with one short sentence."}],"max_tokens":16,"temperature":0}' \
+    -d '{"messages":[{"role":"user","content":"Reply with one short sentence."}],"max_tokens":32,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}' \
     "$url/v1/chat/completions") || {
     echo "the completion failed"
     return 1
   }
-  jq -e '.choices[0].message | ((.content // "") + (.reasoning_content // "")) | length > 0' <<<"$out" >/dev/null ||
+  jq -es 'length == 1 and (.[0].choices[0].message.content | type == "string" and test("\\S"))' <<<"$out" >/dev/null ||
     {
       echo "the completion returned no text"
       return 1
@@ -255,6 +272,7 @@ hw_main() {
   local dream_smoke=1
   [[ "${OT_HW_DREAM:-1}" == 0 ]] && dream_smoke=0
   if [[ "$OT_ENGINE" == gufo ]]; then
+    dream_smoke=0
     echo "skipped: Gufo (turbo/max) serves no LoRA; Dream adapters run on llama.cpp"
   else
     rc=0
@@ -273,9 +291,22 @@ hw_main() {
 
   if ((dream_smoke)); then
     echo "== ot dream doctor (Dream smoke test; restarts the engines)"
-    as_service "${ot[@]}" dream doctor
+    local result started=$SECONDS
+    result=$(as_service "${ot[@]}" dream doctor --local --json) || fail "Dream smoke test failed"
+    hw_dream_verified <<<"$result" || fail "Dream smoke test was skipped or lacks training, conversion or serving evidence"
     hw_wait_healthy "$OT_ENGINE_URL" || fail "the chat engine did not come back after the Dream smoke test"
-  else
+    hw_wait_healthy "$OT_EMBED_URL" || fail "the embedding engine did not come back after the Dream smoke test"
+    _hw_lora_serve "$OT_ENGINE_URL" || fail "the restored chat engine did not answer"
+    hw_embed_serve "$OT_EMBED_URL" || fail "the restored embedding engine did not return a vector"
+    # Keep the completion, prompts and local paths out of the shareable result.
+    jq --argjson elapsed "$((SECONDS - started))" '{
+      finished_at: (now | todate), elapsed_seconds: $elapsed, synthetic: true,
+      max_seq_len: .report.max_seq_len, peak_mem_gb: .report.peak_mem_gb,
+      adapter_served_by: (if .report.served then "trainer" else "core" end),
+      chat_restored: true, embeddings_restored: true
+    }' <<<"$result" | as_service tee "$out/dream-check.json"
+    echo "Dream training, conversion, adapter serving and both restored engines passed"
+  elif [[ "$OT_ENGINE" != gufo ]]; then
     echo "== Dream smoke test skipped (OT_HW_DREAM=0)"
   fi
   echo "test:hw: passed"

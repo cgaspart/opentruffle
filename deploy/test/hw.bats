@@ -9,6 +9,42 @@ setup() {
   source "$DEPLOY_DIR/test/hw.sh"
 }
 
+@test "Dream proof accepts a live adapter response from either the trainer or core" {
+  local doc='{"ok":true,"mode":"weights","report":{"ok":true,"served":false,"checks":[{"name":"train","ok":true},{"name":"convert","ok":true}]},"serve_check":{"ok":true}}'
+  run hw_dream_verified <<<"$doc"
+  [ "$status" -eq 0 ]
+  run hw_dream_verified <<<"$(jq '.report.served=true | .serve_check=null' <<<"$doc")"
+  [ "$status" -eq 0 ]
+}
+
+@test "Dream proof rejects a skipped or incomplete check even with a zero CLI exit" {
+  local doc='{"ok":true,"mode":"weights","report":{"ok":true,"served":true,"checks":[{"name":"train","ok":true},{"name":"convert","ok":true}]}}'
+  local change
+  for change in '.skipped=true' '.report=null' '.report.served=false' '.ok=false' '.report.ok=false' \
+      '.mode="insights_only"' '.report.checks[0].ok=false' '.report.checks=[]'; do
+    run hw_dream_verified <<<"$(jq "$change" <<<"$doc")"
+    [ "$status" -ne 0 ] || { echo "accepted $change"; false; }
+  done
+  run hw_dream_verified </dev/null
+  [ "$status" -ne 0 ]
+}
+
+@test "Dream recovery requires a visible answer and a nonzero embedding vector" {
+  ot_stub curl
+  export STUB_BODY_curl='echo "{\"choices\":[{\"message\":{\"reasoning_content\":\"thinking\"}}]}"'
+  run _hw_lora_serve http://127.0.0.1:7301
+  [ "$status" -ne 0 ]
+  export STUB_BODY_curl='echo "{\"data\":[{\"embedding\":[]}]}"'
+  run hw_embed_serve http://127.0.0.1:7302
+  [ "$status" -ne 0 ]
+  export STUB_BODY_curl='echo "{\"data\":[{\"embedding\":[0,0]}]}"'
+  run hw_embed_serve http://127.0.0.1:7302
+  [ "$status" -ne 0 ]
+  export STUB_BODY_curl='echo "{\"data\":[{\"embedding\":[0.2,0.3]}]}"'
+  run hw_embed_serve http://127.0.0.1:7302
+  [ "$status" -eq 0 ]
+}
+
 bench() {
   local file=$1 profile=$2 model=$3 prefill=$4 decode=$5
   jq -n --arg p "$profile" --arg m "$model" --argjson pf "$prefill" --argjson dc "$decode" \
