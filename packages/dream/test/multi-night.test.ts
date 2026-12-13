@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { adapterGguf, DEFAULT_TUNING, ENGINES_STOPPED_KEY } from '../src/index.js';
-import { addFeedbackChange, addMoment, DAY, type Harness, HOUR, harness, MIN } from './helpers.js';
+import { addFeedbackChange, addMoment, DAY, dayOf, type Harness, HOUR, harness, MIN, seedHistory } from './helpers.js';
 
 let h: Harness;
 afterEach(async () => {
@@ -93,4 +93,40 @@ it('accumulates lessons across idle windows at production thresholds and keeps t
   expect(h.logs.filter((l) => l.msg === 'dream: night started').map((l) => l.trigger)).toEqual(
     Array(5).fill('scheduled'),
   );
+});
+
+it('keeps the last good parent through seven simulated training nights and can restore the oldest adapter', async () => {
+  h = harness({ autoStart: true });
+  const { clock, dream, trainer, supervisor } = h;
+  const { registry, store } = dream;
+  const promoted: string[] = [];
+  const nights: string[] = [];
+  for (let i = 0; i < 7; i++) {
+    const parent = promoted.at(-1) ?? null;
+    seedHistory(h);
+    const reject = i === 3;
+    trainer.outcome = reject ? 'regress' : 'promote';
+    await clock.advanceAsync(DAY);
+    await dream.whenIdle();
+    const night = dayOf(clock.now());
+    nights.unshift(night);
+    const row = store.dreamByNight(night);
+    expect(row?.status).toBe(reject ? 'rejected' : 'promoted');
+    const candidate = trainer.calls[i]!.config.output_adapter_id;
+    expect(row?.adapter_id).toBe(candidate);
+    expect(store.adapter(candidate)?.parent_id).toBe(parent);
+    expect(trainer.calls[i]!.config.init_adapter_dir).toBe(parent ? `/adapters/${parent}` : null);
+    if (!reject) promoted.push(candidate);
+    expect(registry.active()?.id).toBe(promoted.at(-1));
+    expect(registry.loaded()).toEqual(promoted.slice(-2).reverse());
+    expect(supervisor.running).toEqual(new Set(['ot-llm-core', 'ot-llm-embed']));
+  }
+  expect(trainer.calls).toHaveLength(7);
+  expect(store.trainedDreams(7).map((row) => row.night)).toEqual(nights);
+  const oldest = promoted[0]!;
+  expect(store.adapter(oldest)?.status).toBe('retired');
+  await dream.activate(oldest);
+  expect(registry.active()?.id).toBe(oldest);
+  expect(registry.loaded()).toEqual([oldest, promoted.at(-1)]);
+  expect(supervisor.adapters().activePath).toBe(adapterGguf(dream.ctx, oldest));
 });
