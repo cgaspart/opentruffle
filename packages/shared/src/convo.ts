@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { Id, JsonObject, NodeId, Sha256, ThreadId, Timestamp } from './common.js';
+import { ChatReasoningEffort } from './config.js';
 import { SlotId } from './inference.js';
 
 // ---------------------------------------------------------------------------
@@ -488,6 +489,8 @@ export const SendMessage = z.object({
   reply_to: NodeId.optional(),
   mode: SendMode.default('send'),
   voice: z.boolean().optional(),
+  /** How long to think about this message (default: the `reasoning_effort` setting). */
+  reasoning: ChatReasoningEffort.optional(),
 });
 export type SendMessage = z.input<typeof SendMessage>;
 

@@ -295,6 +295,10 @@ export type GlobalPermission = z.infer<typeof GlobalPermission>;
 export const AmbientProvider = z.enum(['none', 'wled', 'homeassistant']);
 export type AmbientProvider = z.infer<typeof AmbientProvider>;
 
+/** How long the model thinks before it answers (Qwen4's levels). */
+export const ChatReasoningEffort = z.enum(['off', 'low', 'high']);
+export type ChatReasoningEffort = z.infer<typeof ChatReasoningEffort>;
+
 /**
  * Every settings key with its schema and default. The kernel Settings repo
  * stores one row per key (`settings.key`), value JSON-encoded.
@@ -397,6 +401,8 @@ export const SettingsSchema = z.object({
     .prefault({}),
   /** Map rebuild cadence (§4.8 system automations). */
   map_rebuild_every: z.string().default('6h'),
+  /** How long the model thinks in chats, unless a message asks for something else. */
+  reasoning_effort: ChatReasoningEffort.default('low'),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 export type SettingsKey = keyof Settings;

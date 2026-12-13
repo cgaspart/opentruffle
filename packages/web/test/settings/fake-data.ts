@@ -60,6 +60,7 @@ export function defaultSettings(): Settings {
       mode_reason: null,
     },
     map_rebuild_every: '6h',
+    reasoning_effort: 'low',
   };
 }
 
