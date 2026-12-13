@@ -125,6 +125,15 @@ The PWA runs on your phone or computer, which the box's firewall does not contro
   `$XDG_CONFIG_HOME/opentruffle/cli.json`, or the path in `OT_CLI_CONFIG`) with mode 0600.
   `ot login` to another machine over plain `http://` sends the passphrase unencrypted; use the
   `https://` LAN address on port 7443 or the Tailscale address.
+- **Local Dream controls.** With `--local`, Dream status, start, wake and doctor use the
+  service owner's Unix socket at `<data>/run/control.sock` (mode 0600). They need no API key.
+  The installer can also run doctor directly while the service is stopped. Keep the full
+  reports private because they can include lesson summaries, paths and model output.
+- **[Held-out Dream comparisons](benchmarks.md#run-the-held-out-comparison).**
+  `scripts/dream-probe.py` sends prompts directly to the llama.cpp process on
+  `127.0.0.1`. It does not follow redirects or send accepted answers or credentials.
+  The output file you choose contains the prompts and replies. Standard output includes
+  only measurements and a hash of the case file.
 
 Code: `packages/server/src/static.ts` (the policy), `packages/web/src/lib/markdown.ts`,
 `packages/web/src/views/home/CardImage.tsx`, `packages/web/src/views/convo/ToolIcon.tsx`,
