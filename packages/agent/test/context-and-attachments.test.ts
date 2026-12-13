@@ -152,7 +152,7 @@ describe('serializeWorkerChat (slot 3 race protection)', () => {
       },
       async setAdapterScales() {},
       async health() {
-        return { status: 'ok', slots_idle: 4, slots_busy: 0 };
+        return { status: 'ok', checked_at: 0 };
       },
     };
 
