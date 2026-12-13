@@ -49,9 +49,23 @@ test.describe('convo layout on a phone', () => {
 
     // Android (interactive-widget=resizes-content) and desktop windows: the layout viewport shrinks.
     await composer(page).focus();
+    // Measure the first resized frame, before a later row measurement could re-pin the list.
+    // WebKit can take several hundred milliseconds to deliver the resize on a busy machine.
+    const firstResize = await list.evaluateHandle((el) => {
+      const height = el.clientHeight;
+      const gap = new Promise<number>((resolve) => {
+        const observer = new ResizeObserver(() => {
+          if (el.clientHeight >= height) return;
+          observer.disconnect();
+          resolve(Math.round(el.scrollHeight - el.scrollTop - el.clientHeight));
+        });
+        observer.observe(el);
+      });
+      return { gap };
+    });
     await page.setViewportSize({ width: PHONE.width, height: 520 });
-    // Right away, from the resize itself: not whenever some row happens to be re-measured later.
-    await expect.poll(() => gapBelow(page), { timeout: 250 }).toBeLessThan(2);
+    expect(await firstResize.evaluate((frame) => frame.gap)).toBeLessThan(2);
+    await firstResize.dispose();
     const answer = await lastAnswer(page).boundingBox();
     const field = await composer(page).boundingBox();
     expect(answer!.y + answer!.height).toBeLessThanOrEqual(field!.y);

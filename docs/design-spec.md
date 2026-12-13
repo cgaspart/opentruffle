@@ -701,7 +701,7 @@ POST message ─► nodes(user) ─► RunManager.enqueue(thread, trigger)
      steering: messages sent with mode=steer are injected as user nodes before the next step;
                mode=queue messages start a new run after this one finishes
      stop when the assistant turn has no tool calls
-  after the run: jobs.enqueue('memory.reflect', {thread, since_node}) debounced 30 s;
+  after the run: jobs.enqueue('memory.reflect', {thread, since_node}) debounced 90 s;
                  ambient state → idle; unread++ if no client is viewing
 Interrupt: AbortController → the engine HTTP request is closed (llama-server stops generating) → status interrupted
 Engine restart mid-run → status fence_lost, then auto-retried once
@@ -755,9 +755,9 @@ Order, from most stable to most volatile:
 5. **Compaction summaries**, oldest first.
 6. **Recent raw nodes**.
 7. **Bulletin digest**: "Since your last turn: …" (up to 10 events from other contexts, such as runs finished, cards created and messages received). It is appended as a context node.
-8. **Retrieved recall** for the newest user message: memories (top 8) and history snippets (top 6), at most 2.5K tokens, appended as a context node *after* the user message. This keeps everything before it cacheable.
+8. **Retrieved recall** for the newest user message: memories (top 5) and history snippets (top 3), at most 750 tokens, appended as a context node *after* the user message. This keeps everything before it cacheable.
 
-Items 1–4 change rarely. When they change, the next request re-prefills, so insight and profile edits take effect on the next turn. The `run_steps.manifest` records exactly what was included, which lets Dream reconstruct the prompt.
+Items 1–4 change rarely. A chat keeps the ones it started with until compaction, a reset or a restart, because the engine would read the whole thread again; what changed is appended to the next message as a context node, so edits still take effect on the next turn. The `run_steps.manifest` records exactly what was included, which lets Dream reconstruct the prompt.
 
 ### 4.5 Layer 1: LCM compaction
 - **Trigger:** the active context of a thread exceeds **96K tokens** (slots are 131K).
@@ -783,7 +783,7 @@ Designed around late-2026 LongMemEval/LoCoMo evidence (`docs/research/structured
 4. **Leg 4 — Temporal filter (`temporal.ts`):** parse explicit/relative time expressions from the query (or honour explicit `as_of` / `from` / `to` / `include_historical` opts). By default prefer active truths (`valid_to IS NULL`); when a query asks about a past period, include superseded rows whose `[valid_from, valid_to]` interval overlaps that window and annotate them with their validity range.
 5. **Fusion & weighting:** fuse all legs with RRF (`k=60`) → boost by owner/memory kind (`profile` 1.3, `decision`/`preference` 1.35, `fact` 1.2, `episode` 1.05, `node` 1.0, `context_item` 0.9) → multiply by trust weight (`user` 1.1, `agent` 1.0, `external` 0.85) → apply recency decay (45-day half-life for raw nodes and `episode` memories; none for active `fact`/`decision`/`preference`).
 6. **Cross-encoder rerank (`rerank.ts`):** send top 40 fused candidates to `RerankEngine` (`mxbai-rerank-large-v2` via `/v1/rerank`, 1.5 s timeout). Blend normalised rerank score with temporal/trust validity. If the reranker is disabled or unreachable, skip cleanly and keep step 5's ranking.
-7. **Diversity & pack:** apply MMR (`λ=0.7`) and pack into the token budget (2.5K tokens). Results carry source metadata for citation chips plus `[valid_from..valid_to]` markers on historical facts.
+7. **Diversity & pack:** apply MMR (`λ=0.7`) and pack into the token budget (750 tokens). Results carry source metadata for citation chips plus `[valid_from..valid_to]` markers on historical facts.
 
 **Structured Write (`reflector.ts`, `entities.ts`):** a job on slot 3 with reasoning off and a JSON-schema response format. Its input is the nodes since the last reflection (with message timestamps and source provenance), the top 20 related active memories, current insights, canonical entity matches, and any tool errors or approval rejections in the window. Its output:
 ```json

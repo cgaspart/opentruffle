@@ -442,7 +442,11 @@ export class RunManager {
       role: 'user',
       kind: 'message',
       content: msg.text,
-      data: { mode: msg.mode, ...(msg.voice ? { voice: true } : {}) },
+      data: {
+        mode: msg.mode,
+        ...(msg.voice ? { voice: true } : {}),
+        ...(msg.reasoning ? { reasoning: msg.reasoning } : {}),
+      },
       ...(msg.reply_to !== undefined ? { reply_to: msg.reply_to } : {}),
       ...(msg.attachment_ids.length ? { attachment_ids: msg.attachment_ids } : {}),
     };
@@ -827,15 +831,16 @@ export class RunManager {
         ({ contextNodeIds, memoryIds } = await this.attachContext(thread, run));
       }
       const fresh = this.d.threads.require(threadId);
+      const asked = this.unansweredUser(threadId)?.data?.reasoning as ReasoningEffort | undefined;
       const inlinedTools = [...this.d.threads.state(fresh.id).inlined_tools];
       const tools = this.d.assembler.tools(fresh);
       st = {
         run,
         thread: fresh,
         exec,
-        prefix: this.d.assembler.prefix(fresh),
+        prefix: this.d.assembler.runPrefix(fresh),
         slot,
-        ...(fresh.kind === 'bulletin' || fresh.kind === 'system' ? { reasoning: 'low' as const } : {}),
+        reasoning: this.d.assembler.effort(fresh, asked),
         nextStep: this.d.runs.stepCount(runId),
         resolved: new Map(),
         actions: new Map(),
@@ -1049,7 +1054,7 @@ export class RunManager {
     if (!u) return { contextNodeIds: [], memoryIds: [] };
     const existing = this.d.nodes.query(
       `SELECT * FROM nodes WHERE thread_id = ? AND role = 'context' AND reply_to = ?
-         AND json_extract(data, '$.purpose') IN ('bulletin_digest', 'recall') ORDER BY id`,
+         AND json_extract(data, '$.purpose') IN ('bulletin_digest', 'recall', 'prompt_update') ORDER BY id`,
       thread.id,
       u.id,
     );
@@ -1061,6 +1066,19 @@ export class RunManager {
     }
     const ids: number[] = [];
     let memoryIds: string[] = [];
+    const changes = this.d.assembler.promptChanges(thread);
+    if (changes) {
+      ids.push(
+        this.d.nodes.insert(thread.id, {
+          role: 'context',
+          kind: 'context_item',
+          content: changes,
+          data: { purpose: 'prompt_update' },
+          reply_to: u.id,
+          run_id: run.id,
+        }).id,
+      );
+    }
     // Every context hears what the others did since its last turn (§4.4 item 7, L2): Main, side,
     // card, meeting, automation and Bulletin threads alike. System threads run fixed-format
     // maintenance tasks whose output a digest would only pollute.
@@ -2296,6 +2314,7 @@ export class RunManager {
         await this.whenThreadIdle(threadId);
       }
       await this.d.compactor.waitForThread(threadId);
+      this.d.assembler.forgetPrompt(threadId);
       this.clearDreamForThread(threadId);
       this.clearPendingCallsForThread(threadId);
       for (const r of this.d.runs.byThread(threadId, ['queued'])) {

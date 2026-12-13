@@ -1,11 +1,12 @@
-import type { EngineProfile, EngineStatus, SystemStatus } from '@opentruffle/shared';
+import type { ChatReasoningEffort, EngineProfile, EngineStatus, SystemStatus } from '@opentruffle/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { cx } from '../../../components/ui/cx';
 import { api } from '../../../lib/api';
+import { useSettings } from '../../../lib/auth';
 import { qk } from '../../../lib/query';
 import { errorMessage, toast } from '../../../lib/toast';
-import { sk } from '../data';
+import { sk, usePatchSettings } from '../data';
 import { formatGiB, formatRate, formatUptime, percent } from '../system/format';
 import { Badge, ConfirmDialog, Loaded, Panel, SectionHeader, type Tone } from '../ui';
 
@@ -223,7 +224,53 @@ function StatusPanels({ s }: { s: SystemStatus }) {
   );
 }
 
-/** Settings → Models (§2, §5.3): profile, engine health, speed, slots and memory. */
+const REASONING_OPTIONS: readonly { value: ChatReasoningEffort; label: string; hint: string }[] = [
+  { value: 'off', label: 'Off', hint: 'Instant replies without a thinking trace.' },
+  { value: 'low', label: 'Low', hint: 'Short reasoning trace before answering. Fast and accurate for daily chat.' },
+  { value: 'high', label: 'High', hint: 'Longer reasoning trace for complex problems. Slower time to first answer.' },
+];
+
+function ReasoningPanel() {
+  const settings = useSettings();
+  const save = usePatchSettings();
+  const current = settings.data?.reasoning_effort ?? 'low';
+  return (
+    <Panel
+      title="Thinking depth"
+      description="Default reasoning effort for chat messages. You can still boost a single message from the + menu."
+      testId="reasoning-effort"
+    >
+      <div role="radiogroup" aria-label="Default thinking depth" className="grid gap-2 sm:grid-cols-3">
+        {REASONING_OPTIONS.map((opt) => {
+          const on = opt.value === current;
+          return (
+            // biome-ignore lint/a11y/useSemanticElements: a card-style radio with a title and description
+            <button
+              key={opt.value}
+              type="button"
+              role="radio"
+              aria-checked={on}
+              disabled={save.isPending}
+              onClick={() => !on && save.mutate({ reasoning_effort: opt.value })}
+              className={cx(
+                'flex flex-col items-start gap-1 rounded-[18px] border px-3.5 py-3 text-left transition-colors',
+                on ? 'border-accent bg-accent-soft' : 'border-line hover:border-line-strong',
+              )}
+            >
+              <span className="flex items-center gap-2 text-[15px] font-medium text-ink">
+                {opt.label}
+                {opt.value === 'low' ? <Badge tone="accent">Default</Badge> : null}
+              </span>
+              <span className="text-[13px] text-ink-3">{opt.hint}</span>
+            </button>
+          );
+        })}
+      </div>
+    </Panel>
+  );
+}
+
+/** Settings → Models (§2, §5.3): profile, thinking depth, engine health, speed, slots and memory. */
 export function ModelsSection() {
   const profile = useQuery({
     queryKey: sk.systemProfile,
@@ -243,6 +290,7 @@ export function ModelsSection() {
       <Loaded query={profile} label="Loading profile">
         {(p) => <ProfilePanel current={p.profile} />}
       </Loaded>
+      <ReasoningPanel />
       <Loaded query={status} label="Loading engine status">
         {(s) => <StatusPanels s={s} />}
       </Loaded>

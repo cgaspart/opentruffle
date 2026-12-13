@@ -94,6 +94,9 @@ older turns are summarised, and the assistant can still open the originals when 
   page, continue the setup, reconnect or start again. The assistant carries on once it is done.
 - **Sources.** When an answer draws on memory or past conversations, a Sources chip lists them.
   Tap one to see the quoted source.
+- **Thinking.** The assistant thinks briefly before it answers. For a hard question, choose
+  **Think harder** in the + menu for the next message. The answer may take longer to start.
+  Settings → Models → **Thinking depth** sets the usual depth (Off, Low or High).
 - **Private chat.** Choose the hat-and-glasses button in the message box, or **Private chat** in the
   + menu. The assistant can read memory, past conversations and your apps, but cannot save, send or
   change anything. It takes no files. The chat is deleted when you close it, after an hour without

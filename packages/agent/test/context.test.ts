@@ -219,6 +219,89 @@ describe('prefix stability (§4.4)', () => {
       ),
     ).toHaveLength(0);
   });
+
+  const DAY = 24 * 3600 * 1000;
+  const ask = async (text: string, o: { reasoning?: 'high' } = {}) => {
+    const { runId } = await h!.agent.send(MAIN, { text, ...o });
+    await h!.agent.waitRun(runId, { timeoutMs: 5000 });
+    return { runId, ...(h!.mock.requests.filter((r) => r.slot === 0).at(-1)!.body as unknown as Body) };
+  };
+
+  it("keeps a chat's system prompt when its contents change, and says what changed at the end", async () => {
+    const insights = [insight('i1', 'Prefer metric units.', 'global')];
+    const memory = memoryStub({ insights });
+    const [city] = memory.profile();
+    memory.profile = () => [city!];
+    h = await harness({ memory });
+    const first = await ask('Hello');
+
+    city!.value = 'Porto';
+    insights.push(insight('i2', 'Prefer tables.', 'global'));
+    h.clock.advance(DAY);
+    const second = await ask('What next?');
+    expect(second.messages.slice(0, first.messages.length)).toEqual(first.messages);
+    const [message, update] = second.messages.at(-1)!.content as { text: string }[];
+    expect(message!.text).toBe('What next?');
+    expect(update!.text).toContain(
+      'New:\nToday is Wednesday, 2026-12-09 (UTC).\n- home city: Porto\n- Prefer tables.\n\n' +
+        'No longer applies:\nToday is Tuesday, 2026-12-08 (UTC).\n- home city: Lisbon',
+    );
+    expect((await h.agent.reconstructPrompt(second.runId, 0)).messages).toEqual(second.messages);
+    expect((await ask('And then?')).messages.at(-1)!.content).toBe('And then?');
+
+    await h.agent.manager.reset(MAIN, false);
+    const fresh = await ask('Hi again');
+    expect(fresh.messages).toHaveLength(2);
+    expect(fresh.messages[0]!.content).toContain('- home city: Porto');
+  });
+
+  it('drops the cached profile on a hard reset', async () => {
+    const memory = memoryStub();
+    const [city] = memory.profile();
+    memory.profile = () => [city!];
+    h = await harness({ memory });
+    await ask('Hello');
+    await h.agent.manager.reset(MAIN, true);
+    city!.value = 'Porto';
+    const fresh = await ask('New chat');
+    expect(fresh.messages[0]!.content).toContain('- home city: Porto');
+    expect(JSON.stringify(fresh.messages)).not.toContain('Lisbon');
+  });
+
+  it('warms the very context Main goes on with after compaction', async () => {
+    h = await harness({
+      limits: { compactionTriggerTokens: 900, compactionChunkTokens: 500, summaryRecompactTokens: 100_000 },
+      settings: { reasoning_effort: 'high' },
+      recover: false,
+    });
+    for (let i = 0; i < 12; i++) {
+      h.agent.appendNode(MAIN, { role: 'user', kind: 'message', content: `Turn ${i}: ${'lorem ipsum '.repeat(30)}` });
+      h.agent.appendNode(MAIN, { role: 'assistant', kind: 'message', content: `Echo ${i}` });
+    }
+    await ask('Hello');
+    h.clock.advance(DAY);
+    expect(JSON.stringify((await ask('Next day')).messages)).toContain('No longer applies');
+    await h.agent.compactor.compact(MAIN);
+    const warm = h.mock.requests.findLast((r) => r.body.max_tokens === 1)!.body as unknown as Body;
+    const next = await ask('And now?');
+    expect(next.messages.slice(0, warm.messages.length)).toEqual(warm.messages);
+    expect(next.chat_template_kwargs).toEqual(warm.chat_template_kwargs);
+    expect(next.messages[0]!.content).toContain('Today is Wednesday');
+    // The new prompt holds what the update said, so it is gone.
+    expect(next.messages).toContainEqual({ role: 'user', content: 'Next day' });
+  });
+
+  it('thinks as long as the setting says, or as a message asks', async () => {
+    h = await harness();
+    const low = { enable_thinking: true, reasoning_effort: 'low' };
+    expect((await ask('Hello')).chat_template_kwargs).toEqual(low);
+    expect((await ask('A hard one', { reasoning: 'high' })).chat_template_kwargs).toMatchObject({
+      reasoning_effort: 'high',
+    });
+    expect((await ask('Thanks')).chat_template_kwargs).toEqual(low);
+    h.settings.set('reasoning_effort', 'off');
+    expect((await ask('Quick')).chat_template_kwargs).toEqual({ enable_thinking: false });
+  });
 });
 
 describe('reconstructPrompt', () => {
@@ -247,7 +330,7 @@ describe('reconstructPrompt', () => {
       const sent = h.mock.requests[step]!.body as unknown as Body;
       expect(JSON.stringify(r.messages)).toBe(JSON.stringify(sent.messages));
       expect(JSON.stringify(r.tools)).toBe(JSON.stringify(sent.tools));
-      expect(r.chatTemplateKwargs).toEqual({});
+      expect(r.chatTemplateKwargs).toEqual({ enable_thinking: true, reasoning_effort: 'low' });
     }
     const s0 = await h.agent.reconstructPrompt(runId, 0);
     expect(s0.completion.tool_calls?.[0]?.function).toEqual({ name: 'test_lookup', arguments: '{"q":"keys"}' });

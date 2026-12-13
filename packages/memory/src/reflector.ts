@@ -250,7 +250,7 @@ export function createReflector(d: ReflectorDeps): Reflector {
       }
       case 'context_item': {
         const purpose = typeof data.purpose === 'string' ? data.purpose : '';
-        if (purpose === 'recall' || purpose === 'bulletin_digest') return null;
+        if (purpose === 'recall' || purpose === 'bulletin_digest' || purpose === 'prompt_update') return null;
         if (!body) return null;
         return { line: `[n:${n.id}] ${ts} context${via}${purpose ? ` (${purpose})` : ''}: ${formatBody(body)}` };
       }

@@ -72,6 +72,20 @@ test.describe('convo', () => {
     await expect(page.getByTestId('canvas')).toHaveAttribute('data-mood', 'idle');
   });
 
+  test('Think harder applies to only the next message', async ({ page, convo, mock }) => {
+    await convo();
+    await page.getByRole('button', { name: 'Quick actions' }).first().click();
+    await page.getByRole('menuitem', { name: 'Think harder' }).click();
+    await expect(page.getByTestId('deep-think-pill')).toBeVisible();
+    await send(page, 'Plan a route');
+    await expect(lastAnswer(page)).toHaveAttribute('data-status', 'ok');
+    await expect(page.getByTestId('deep-think-pill')).toBeHidden();
+    await send(page, 'Thanks');
+    await expect(lastAnswer(page)).toContainText('Thanks');
+    const sent = (await mock.requests()).filter((r) => r.path === '/api/threads/0/messages');
+    expect(sent.map((r) => (r.body as { reasoning?: string }).reasoning)).toEqual(['high', undefined]);
+  });
+
   test('steers a reply in progress', async ({ page, convo, mock }) => {
     await convo();
     await send(page, LONG);
