@@ -146,4 +146,7 @@ entry for its final outcome.
 `ot dream doctor` temporarily stops the core and embedding engines. It trains five synthetic
 steps, converts the result, serves it once and restores the engines. Inspect the JSON result
 for a successful serve check and verify chat afterward. A skipped smoke test is inconclusive.
-Only a standalone check that changes the mode needs to restart the running core.
+Standalone checks are for a stopped service. If a running core lacks the doctor route, update
+it before retrying. For scheduled acceptance checks, see
+[unattended verification](../../install.md#verify-an-unattended-window). Preserve skipped nights
+as skips when counting trained adapters.

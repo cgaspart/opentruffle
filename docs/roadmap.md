@@ -37,9 +37,8 @@ Omarchy.
 Goal: Dream trains on seven nights on a real Strix Halo desktop, chat is back every morning, and the
 results are published, good or bad. The steps are in order; each has a test that says it is done.
 
-- [x] **1. Load Qwen4.** The trainer pins a `transformers` release without Qwen4, so no night can
-  train yet. Update it, fix the tokenizer and rebuild the trainer image. *Done when CI trains a tiny
-  Qwen4 model.*
+- [x] **1. Load Qwen4.** The trainer pins `transformers` 5.27.1 and uses the fast tokenizer in
+  `tokenizer-compat/` when necessary. The CPU suite trains a tiny Qwen4 model.
 - [x] **2. One real run.** Run the trainer's smoke test on the hardware. *Done when five training
   steps and the GGUF export succeed, with time and peak memory recorded.* Passed on GMKtec EVO-X3
   (19m 38s, 5 steps @ 8K tokens, 161.8 s/step, 15.83 GiB NF4 + 40.08 GiB 16-bit, 51.71 MiB GGUF
@@ -47,6 +46,9 @@ results are published, good or bad. The steps are in order; each has a test that
 - [ ] **3. Every night.** Let the desktop install start and stop its own engines, check free disk
   space first ([#5](https://github.com/cgaspart/opentruffle/issues/5)), and run `ot dream doctor`
   on a schedule. *Done when three unattended nights pass and chat is back each morning.*
+  The desktop starts the selected profile after checking for interrupted training.
+  [Opt-in verification](install.md#verify-an-unattended-window) uses the existing window
+  when data is scarce. The recovery tests cover three simulated windows.
 - [ ] **4. Real learning.** Run Dream on real conversations and publish the
   [7-Night Dream Personalization Experiment](benchmarks.md#2-7-night-dream-personalization-experiment).
   *Done when seven nights have trained and the results are in [benchmarks.md](benchmarks.md).*

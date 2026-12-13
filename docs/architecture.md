@@ -444,8 +444,16 @@ The trainer's container interface (config, dataset and stdout protocol) is defin
 `packages/shared/src/dream.ts` and mirrored as pydantic models in `python/dream-trainer`.
 
 Dream runs only under the llama.cpp profiles (`standard` and `lean`), because Gufo cannot serve
-LoRA adapters. If the install-time smoke test fails, Dream switches to **insights-only** mode:
-nights still generate and lint lessons, but never train.
+LoRA adapters. Unmanaged engines and failed install-time checks restrict Dream to insights.
+The supervisor records which engines must come back before it stops them. Failed starts are
+retried under the same exclusive lock. A managed core must list the candidate at the numeric
+adapter ID that per-request scales will select. Missing or contradictory evidence prevents
+promotion. During evaluation the trainer checks the time before each model call and drops any
+unfinished metric pair so export can finish before morning.
+
+For [unattended hardware verification](install.md#verify-an-unattended-window), a scheduled
+window with insufficient data can use the normal doctor while keeping the real night skipped.
+Diagnostic data never enter the lesson pool or the adapter registry.
 
 ## 10. Inference and engine profiles
 
@@ -587,6 +595,6 @@ The same stack (`packages/devworld/e2e/stack.ts`) doubles as a demo:
 [development.md](development.md#the-devworld-demo-a-seeded-box)). The commands, ports and
 environment variables of every test tier are in [development.md](development.md#tests).
 
-Hardware verification (performance baselines, the Dream smoke test, the memory budget, LoRA
-hot-swap) has a script, `pnpm test:hw` (`deploy/test/hw.sh`), but it has not passed in full on
-a real box yet. See the [project status](status.md).
+Hardware verification runs with `pnpm test:hw` (`deploy/test/hw.sh`). It checks performance
+baselines, the memory budget, LoRA serving, Dream training and recovery. The
+[measurements](benchmarks.md#measured) cover one Strix Halo desktop.

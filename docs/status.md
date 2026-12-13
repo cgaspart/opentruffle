@@ -47,7 +47,11 @@ Notes on this table:
   are run by hand ([development.md](development.md#tests)).
 - **The hardware tier (`pnpm test:hw`) passes on Strix Halo (Omarchy).** The engine contract suite
   (10/10), `ot doctor`, baseline perf comparison, LoRA hot-swap (`POST /lora-adapters` on a 51.7 MiB
-  `qwen4exp` adapter), and `ot dream doctor` (19m 38s) all passed on a GMKtec EVO-X3. Bare-metal
+  `qwen4exp` adapter), and `ot dream doctor` (19m 38s) all passed on a GMKtec EVO-X3. The
+  [13 December follow-up](benchmarks.md#measured) also checked chat and embeddings after
+  restoration. A manual start with real conversations skipped below the training thresholds.
+  The simulator covers consecutive windows, recovery and the promotion gate. The hardware
+  experiment still requires three unattended mornings and seven training nights. Bare-metal
   Ubuntu 26.04 and Fedora 44 appliance installs remain awaiting hardware reports.
 - **`mock-llm` is a script, not a model.** Tests that pass against it show that the plumbing
   works: the right tool is called with the right arguments when the model asks for it. They say
