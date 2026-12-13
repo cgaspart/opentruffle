@@ -183,22 +183,25 @@ supervisor = "systemd"
 core_url = "http://127.0.0.1:7301"
 embed_url = "http://127.0.0.1:7302"
 TOML
-  [[ "$output" == *'Wants=ot-llm-core.service ot-llm-embed.service'* ]]
-  [[ "$output" != *'Requires=ot-llm-'* ]]
+  [[ "$output" != *'ot-llm-core.service'* ]]
+  [[ "$output" != *'ot-llm-embed.service'* ]]
   [[ "$output" != *'Requires=opentruffle-local-mock.service'* ]]
   [[ "$output" != *'Backend:   mock-llm'* ]]
 }
 
-@test "the managed desktop follows the profile selected in Settings over the original toml" {
-  mkdir -p "$TEST_ROOT/existing/data/engines"
-  echo turbo >"$TEST_ROOT/existing/data/engines/profile"
-  desktop_reinstall <<'TOML'
-profile = "standard"
+@test "a default or literal managed supervisor cannot be mistaken for an old bundled mock" {
+  mkdir -p "$TEST_ROOT/existing/units"
+  touch "$TEST_ROOT/existing/units/opentruffle-local-mock.service"
+  local supervisor
+  for supervisor in '' "supervisor = 'systemd'"; do
+    desktop_reinstall <<TOML
 [engines]
-supervisor = "systemd"
+$supervisor
+core_url = "http://127.0.0.1:7301"
+embed_url = "http://127.0.0.1:7301"
 TOML
-  [[ "$output" == *'Wants=ot-gufo.service ot-llm-embed.service'* ]]
-  [[ "$output" != *'ot-llm-core.service'* ]]
+    [[ "$output" != *'Requires=opentruffle-local-mock.service'* ]]
+  done
 }
 
 @test "an external desktop engine stays external, and --reconfigure can return to the bundled mock" {

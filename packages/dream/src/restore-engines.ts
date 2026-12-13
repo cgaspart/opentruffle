@@ -1,11 +1,33 @@
 import type { AdapterRegistry } from './adapters.js';
-import { type DreamContext, ENGINES_STOPPED_KEY, type StoppedEnginesMarker, shouldManageRerank } from './context.js';
+import {
+  type DreamContext,
+  ENGINES_STOPPED_KEY,
+  type StoppedEnginesMarker,
+  shouldManageRerank,
+  WEIGHT_PROFILES,
+} from './context.js';
 import { errorMessage } from './util.js';
 
 export type EnginesToRestore = NonNullable<StoppedEnginesMarker['pending']>;
 
 const pendingRecovery = (ctx: DreamContext) =>
   ctx.store.getState<StoppedEnginesMarker | null>(ENGINES_STOPPED_KEY, null);
+
+/** A supervised desktop has no appliance boot unit. Select the saved profile on each clean start,
+ * after checking for interrupted training, never from a stale dependency in the desktop service. */
+export async function startDesktopEngines(ctx: DreamContext) {
+  if (!ctx.config.dev || ctx.config.engines.supervisor !== 'systemd') return;
+  const chat = WEIGHT_PROFILES.has(ctx.profile()) ? 'ot-llm-core' : 'ot-gufo';
+  const states = await ctx.supervisor.status();
+  for (const unit of [chat, 'ot-llm-embed'] as const) {
+    if (states.some((s) => s.unit === unit && s.state === 'active')) continue;
+    try {
+      await ctx.supervisor.start(unit);
+    } catch (e) {
+      ctx.log.error('dream: desktop engine failed to start', { unit, err: errorMessage(e) });
+    }
+  }
+}
 
 /** Record intent before touching the engines. A stop that throws may already have taken its unit down. */
 export async function stopEngines(ctx: DreamContext, by: StoppedEnginesMarker['by'], stopped: EnginesToRestore) {

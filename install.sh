@@ -117,7 +117,6 @@ EOF
 }
 
 OT_LOCAL_CMD=''
-OT_LOCAL_ENGINE_UNITS=()
 OT_LOCAL_ENGINE_URL=''
 OT_LOCAL_EMBED_URL=''
 OT_LOCAL_SKIP_BUILD=0
@@ -382,12 +381,11 @@ EOF
 
 ot_local_render_core_unit() {
   local config_file=$1 use_mock=$2
-  local -a wants=("${OT_LOCAL_ENGINE_UNITS[@]}" "${OT_LOCAL_WEB_UNITS[@]}")
   cat <<EOF
 # opentruffle local desktop server (installed by ./install.sh).
 [Unit]
 Description=opentruffle personal AI server (local desktop)
-Wants=${wants[*]/%/.service}
+Wants=${OT_LOCAL_WEB_UNITS[*]/%/.service}
 After=network-online.target$([[ "$use_mock" == 1 ]] && printf ' opentruffle-local-mock.service')
 $([[ "$use_mock" == 1 ]] && printf 'Requires=opentruffle-local-mock.service\n')
 [Service]
@@ -500,23 +498,6 @@ ot_local_install_voice() {
   fi
 }
 
-# Keep the server up when Dream stops one of its engines. Wants= starts them on boot
-# but lets the supervisor release GPU memory and restart them independently.
-ot_local_managed_units() {
-  local config_file=$1 data_dir profile recorded=''
-  data_dir=$(ot_toml_get '' data_dir "$config_file" || printf '%s' "$OT_LOCAL_DATA_DIR")
-  profile=$(ot_toml_get '' profile "$config_file" || printf standard)
-  if [[ -f "$data_dir/engines/profile" ]]; then
-    read -r -n 32 recorded <"$data_dir/engines/profile" || true
-    if ot_valid_profile "$recorded"; then profile=$recorded; fi
-  fi
-  case "$profile" in
-    turbo | max) OT_LOCAL_ENGINE_UNITS=(ot-gufo ot-llm-embed) ;;
-    standard | lean) OT_LOCAL_ENGINE_UNITS=(ot-llm-core ot-llm-embed) ;;
-    *) ot_die "unknown profile in $config_file" ;;
-  esac
-}
-
 ot_cmd_desktop() {
   if [[ "$(id -u)" == 0 && "${OT_ALLOW_ROOT_DESKTOP:-0}" != 1 ]] && ! ot_is_dry_run; then
     ot_die "run './install.sh desktop' as your regular user (not root). For the full system appliance install, run './install.sh appliance'."
@@ -553,9 +534,8 @@ ot_cmd_desktop() {
     use_mock=0
     core_url=$(ot_toml_get engines core_url "$config_file" || true)
     embed_url=$(ot_toml_get engines embed_url "$config_file" || true)
-    if [[ "$(ot_toml_get engines supervisor "$config_file" || true)" == "systemd" ]]; then
-      ot_local_managed_units "$config_file"
-    elif [[ "$embed_url" == "$core_url" && "$core_url" =~ ^http://127\.0\.0\.1:([0-9]+)$ ]]; then
+    if [[ "$(ot_toml_get engines supervisor "$config_file" || true)" == none &&
+      "$embed_url" == "$core_url" && "$core_url" =~ ^http://127\.0\.0\.1:([0-9]+)$ ]]; then
       # An external llama-server can use the mock's port, too. Older installs
       # have only the mock unit. The comment also covers a first --no-service install.
       local saved_port=${BASH_REMATCH[1]}
@@ -667,8 +647,6 @@ ot_cmd_desktop() {
     if ot_local_is_apple_silicon; then
       ot_local_apple_silicon_hint
     fi
-  elif ((${#OT_LOCAL_ENGINE_UNITS[@]})); then
-    ot_info "  Backend:   systemd (${OT_LOCAL_ENGINE_UNITS[*]})"
   elif ((keep_config)); then
     ot_info "  Backend:   existing engine configuration in $config_file"
   else

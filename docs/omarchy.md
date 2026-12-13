@@ -45,9 +45,10 @@ the matching chat and embedding URLs, and the correct trainer image and BF16 che
 does not install the units, models, image or eval pack.
 
 Run `./install.sh --dry-run` to inspect a reinstall. With the existing configuration, the
-desktop service should want both engine units and have no dependency on the bundled mock.
-For standard and lean profiles it starts llama.cpp and the embedding server. A profile
-selected in Settings takes precedence over the original configuration. Dream can stop and
+desktop service should have no dependency on the bundled mock or a specific chat engine.
+During startup, core checks for interrupted training before it asks the supervisor to start
+the engines. For standard and lean profiles it starts llama.cpp and the embedding server.
+A profile selected in Settings takes precedence over the original configuration. Dream can stop and
 restart the engines independently while the desktop server stays up. Passing `--reconfigure`
 or a new `--engine-url` replaces the configuration.
 

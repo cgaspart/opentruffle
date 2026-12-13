@@ -41,7 +41,7 @@ import { exportExtras, exportLessons, writeDataset } from './export.js';
 import { decide, expectedMetrics } from './gate.js';
 import { createIdleTracker, dreamWindow, type IdleTracker, localDate } from './idle.js';
 import { derivePalette } from './palette.js';
-import { type EnginesToRestore, restoreEngines, stopEngines } from './restore-engines.js';
+import { type EnginesToRestore, restoreEngines, startDesktopEngines, stopEngines } from './restore-engines.js';
 import { type DreamRecord, type LessonRecord, publicDream } from './store.js';
 import { lowDiskSummary, rejectedSummary, skippedSummary, unjudgeableSummary, writeSummary } from './summary.js';
 import { buildTrainerConfig, parseTrainerLine, readTrainerOutputs, writeTrainerConfig } from './trainer-client.js';
@@ -821,6 +821,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       }
       await recoverEngines(marker, true);
     } else {
+      await startDesktopEngines(ctx);
       await registry.reconcile().catch((e: unknown) => log.warn('dream: reconcile failed', { err: errorMessage(e) }));
     }
   }

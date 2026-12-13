@@ -17,6 +17,39 @@ async function boot() {
 }
 
 describe('Dream engine recovery', () => {
+  it.each([
+    ['standard', 'ot-llm-core'],
+    ['lean', 'ot-llm-core'],
+    ['turbo', 'ot-gufo'],
+    ['max', 'ot-gufo'],
+  ] as const)('starts only the live %s profile and embeddings on a supervised desktop', async (profile, chat) => {
+    h = harness({ profile, dream: { enabled: false } });
+    h.dream.ctx.config.dev = true;
+    h.supervisor.running.clear();
+    await boot();
+    expect(h.supervisor.running).toEqual(new Set([chat, 'ot-llm-embed']));
+    expect(h.supervisor.calls).toEqual([
+      { op: 'start', unit: chat },
+      { op: 'start', unit: 'ot-llm-embed' },
+    ]);
+    expect(marker()).toBeNull();
+  });
+
+  it('does not restart healthy desktop engines or take ownership of external or appliance startup', async () => {
+    h = harness();
+    h.dream.ctx.config.dev = true;
+    await boot();
+    await h.dream.stop();
+    h.supervisor.running.clear();
+    h.dream.ctx.config.engines.supervisor = 'none';
+    await boot();
+    await h.dream.stop();
+    h.dream.ctx.config.dev = false;
+    h.dream.ctx.config.engines.supervisor = 'systemd';
+    await boot();
+    expect(h.supervisor.calls).toHaveLength(0);
+  });
+
   it('fails the doctor if embeddings stay down, attempts rerank and retries on reboot', async () => {
     h = harness();
     h.supervisor.running.add('ot-llm-rerank');
@@ -167,6 +200,7 @@ describe('Dream engine recovery', () => {
 
   it('keeps GPU memory free after orphan cleanup fails and serialises recovery with manual operations', async () => {
     h = harness();
+    h.dream.ctx.config.dev = true;
     h.dream.store.setState(ENGINES_STOPPED_KEY, { by: 'dream', rerank: false, at: T0 }, T0);
     h.supervisor.running.clear();
     h.trainer.stopOrphans = async () => {
