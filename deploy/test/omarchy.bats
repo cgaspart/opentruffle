@@ -161,3 +161,71 @@ setup() {
   [[ "$output" == *'embed_url = "http://127.0.0.1:8081"'* ]]
   [[ "$output" != *"write $fake_home/.config/systemd/user/opentruffle-local-mock.service"* ]]
 }
+
+desktop_reinstall() {
+  local home="$TEST_ROOT/existing"
+  mkdir -p "$home/config" "$home/data/engines"
+  cat >"$home/config/opentruffle.toml"
+  ot_stub node pnpm systemctl
+  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  export STUB_BODY_pnpm='[ "$1" = "--version" ] && echo 10.34.9'
+  run env HOME="$home" OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
+    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
+    bash "$REPO_ROOT/install.sh" --dry-run --skip-build --no-voice --no-web --no-desktop "$@"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+}
+
+@test "a desktop reinstall keeps the managed engines available to Dream without tying core to their lifetime" {
+  desktop_reinstall <<'TOML'
+profile = "standard"
+[engines]
+supervisor = "systemd"
+core_url = "http://127.0.0.1:7301"
+embed_url = "http://127.0.0.1:7302"
+TOML
+  [[ "$output" == *'Wants=ot-llm-core.service ot-llm-embed.service'* ]]
+  [[ "$output" != *'Requires=ot-llm-'* ]]
+  [[ "$output" != *'Requires=opentruffle-local-mock.service'* ]]
+  [[ "$output" != *'Backend:   mock-llm'* ]]
+}
+
+@test "the managed desktop follows the profile selected in Settings over the original toml" {
+  mkdir -p "$TEST_ROOT/existing/data/engines"
+  echo turbo >"$TEST_ROOT/existing/data/engines/profile"
+  desktop_reinstall <<'TOML'
+profile = "standard"
+[engines]
+supervisor = "systemd"
+TOML
+  [[ "$output" == *'Wants=ot-gufo.service ot-llm-embed.service'* ]]
+  [[ "$output" != *'ot-llm-core.service'* ]]
+}
+
+@test "an external desktop engine stays external, and --reconfigure can return to the bundled mock" {
+  local config='[engines]
+supervisor = "none"
+core_url = "http://127.0.0.1:7301"
+embed_url = "http://127.0.0.1:7301"'
+  desktop_reinstall <<<"$config"
+  [[ "$output" != *'Requires=opentruffle-local-mock.service'* ]]
+  [[ "$output" != *'ot-llm-core.service'* ]]
+  desktop_reinstall --reconfigure <<<"$config"
+  [[ "$output" == *'Requires=opentruffle-local-mock.service'* ]]
+  [[ "$output" == *'supervisor = "none"'* ]]
+  [[ "$output" == *'# Bundled mock-llm selected by ./install.sh'* ]]
+}
+
+@test "a reinstall preserves the bundled mock's original port, including before the first service install" {
+  local config='[engines]
+supervisor = "none"
+core_url = "http://127.0.0.1:7390"
+embed_url = "http://127.0.0.1:7390"'
+  desktop_reinstall <<<"# Bundled mock-llm selected by ./install.sh
+$config"
+  [[ "$output" == *'Requires=opentruffle-local-mock.service'* ]]
+  [[ "$output" == *'Environment=MOCK_PORT=7390'* ]]
+  mkdir -p "$TEST_ROOT/existing/units"
+  touch "$TEST_ROOT/existing/units/opentruffle-local-mock.service"
+  desktop_reinstall <<<"$config"
+  [[ "$output" == *'Environment=MOCK_PORT=7390'* ]]
+}

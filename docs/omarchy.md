@@ -31,6 +31,29 @@ By default, `./install.sh` bundles `mock-llm` so you can test the full server, m
 ./install.sh --engine-url http://127.0.0.1:8080 --embed-url http://127.0.0.1:8081 --skip-build
 ```
 
+### Keep a supervised desktop ready for Dream
+
+An external server manages its own GPU memory. The default desktop installer sets
+`engines.supervisor = "none"`, so Dream can collect insights but cannot stop that server to train.
+For training, use a provisioned Strix Halo desktop or the [appliance installer](install.md).
+
+On a desktop already equipped with the OpenTruffle user Quadlets, check that `ot-llm-core`
+and `ot-llm-embed` use the desktop's data directory, including its launch environment files
+and adapter mount. The server configuration needs `supervisor = "systemd"` under `[engines]`,
+the matching chat and embedding URLs, and the correct trainer image and BF16 checkpoint under
+`[dream]`. Keep the verified eval pack in the data directory. Setting the supervisor alone
+does not install the units, models, image or eval pack.
+
+Run `./install.sh --dry-run` to inspect a reinstall. With the existing configuration, the
+desktop service should want both engine units and have no dependency on the bundled mock.
+For standard and lean profiles it starts llama.cpp and the embedding server. A profile
+selected in Settings takes precedence over the original configuration. Dream can stop and
+restart the engines independently while the desktop server stays up. Passing `--reconfigure`
+or a new `--engine-url` replaces the configuration.
+
+Use [the local Dream checks](install.md#verify-dream-locally) to confirm the mode and test
+training, adapter serving and recovery.
+
 ### Use it from your phone
 
 Serve it on your tailnet over HTTPS (phones only allow the microphone on HTTPS pages):
