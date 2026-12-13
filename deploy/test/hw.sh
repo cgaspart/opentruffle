@@ -97,11 +97,19 @@ hw_perf_compare() {
 # A skipped doctor exits successfully. Require evidence of training, conversion
 # and a live serve check, which core performs for trainer images without llama-server.
 hw_dream_verified() {
-  jq -es 'length == 1 and (.[0] |
-    .ok == true and .skipped != true and .mode == "weights" and .report.ok == true and
-    any(.report.checks[]; .name == "train" and .ok == true) and
-    any(.report.checks[]; .name == "convert" and .ok == true) and
-    (.report.served == true or .serve_check.ok == true))' >/dev/null
+  jq -es '
+    def passed: .ok == true and .status == "ok";
+    length == 1 and (.[0] |
+      .ok == true and .skipped != true and .mode == "weights" and .report.ok == true and
+      .report.max_seq_len == 8192 and (.report.peak_mem_gb | type == "number" and . > 0) and
+      (.report.gguf_path | type == "string" and test("\\S")) and
+      (.report.served == true or .serve_check.ok == true) and
+      (.report as $r |
+        (["model_load", "targets", "train", "seq_len", "save", "convert"] +
+          (if $r.served then ["llama_server"] else [] end) -
+          [$r.checks[] | select(passed) | .name] | length == 0) and
+        all($r.checks[]; passed or
+          (.name == "llama_server" and .status == "skipped" and $r.served == false))))' >/dev/null
 }
 
 hw_embed_serve() {
@@ -292,7 +300,7 @@ hw_main() {
   if ((dream_smoke)); then
     echo "== ot dream doctor (Dream smoke test; restarts the engines)"
     local result started=$SECONDS
-    result=$(as_service "${ot[@]}" dream doctor --local --json) || fail "Dream smoke test failed"
+    result=$(as_service "${ot[@]}" dream doctor --local --steps 5 --max-seq-len 8192 --json) || fail "Dream smoke test failed"
     hw_dream_verified <<<"$result" || fail "Dream smoke test was skipped or lacks training, conversion or serving evidence"
     hw_wait_healthy "$OT_ENGINE_URL" || fail "the chat engine did not come back after the Dream smoke test"
     hw_wait_healthy "$OT_EMBED_URL" || fail "the embedding engine did not come back after the Dream smoke test"
@@ -301,7 +309,8 @@ hw_main() {
     # Keep the completion, prompts and local paths out of the shareable result.
     jq --argjson elapsed "$((SECONDS - started))" '{
       finished_at: (now | todate), elapsed_seconds: $elapsed, synthetic: true,
-      max_seq_len: .report.max_seq_len, peak_mem_gb: .report.peak_mem_gb,
+      training_steps: 5, max_seq_len: .report.max_seq_len, peak_mem_gb: .report.peak_mem_gb,
+      gguf_converted: true,
       adapter_served_by: (if .report.served then "trainer" else "core" end),
       chat_restored: true, embeddings_restored: true
     }' <<<"$result" | as_service tee "$out/dream-check.json"
