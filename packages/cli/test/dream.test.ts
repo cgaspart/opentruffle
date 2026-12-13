@@ -1,3 +1,4 @@
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { agentMigrationSource } from '@opentruffle/agent';
 import { dbMigrationSource, migrate, openDb } from '@opentruffle/db';
@@ -15,11 +16,19 @@ afterEach(() => {
   t = undefined;
 });
 
-function setup(o: { failCheck?: string; mode?: 'weights' | 'insights_only' } = {}) {
+function setup(
+  o: { failCheck?: string; mode?: 'weights' | 'insights_only'; activeUnits?: string[]; restartError?: string } = {},
+) {
   const systemctl: string[][] = [];
   t = testEnv({
     run: (cmd, args) => {
-      if (cmd === 'systemctl') systemctl.push(args);
+      if (cmd === 'systemctl') {
+        systemctl.push(args);
+        if (args.includes('is-active') && o.activeUnits && !o.activeUnits.some((unit) => args.includes(unit))) {
+          return { code: 3, stdout: 'inactive', stderr: '' };
+        }
+        if (args.includes('try-restart') && o.restartError) return { code: 1, stdout: '', stderr: o.restartError };
+      }
       return { code: 0, stdout: '', stderr: '' };
     },
   });
@@ -46,6 +55,76 @@ function dreamSetting(dbPath: string) {
   }
 }
 
+describe('owner-only Dream controls', () => {
+  it('uses the local socket even with remote credentials and shares the running doctor', async () => {
+    t = testEnv({ env: { OT_URL: 'http://127.0.0.1:1', OT_API_KEY: 'remote-credential' } });
+    const dir = join(t.dir, 'data', 'run');
+    mkdirSync(dir, { recursive: true });
+    const seen: unknown[] = [];
+    const status = {
+      mode: 'weights',
+      mode_reason: null,
+      phase: null,
+      pct: null,
+      current: null,
+      active_adapter_id: null,
+      previous_adapter_id: null,
+      pending_lessons: 7,
+      next_window_start: null,
+      idle_since: 100,
+      back_by: null,
+    };
+    const local = await startFakeCore({
+      socketPath: join(dir, 'control.sock'),
+      extra(req, res, body) {
+        seen.push([req.method, req.url, req.headers.authorization, req.headers.cookie, body.toString()]);
+        const result =
+          req.url === '/api/dreams'
+            ? { status, dreams: [], adapters: [] }
+            : req.url === '/api/dreams/doctor'
+              ? {
+                  ok: true,
+                  mode: 'weights',
+                  previous_mode: 'weights',
+                  reason: null,
+                  report: { served: true },
+                  serve_check: null,
+                }
+              : status;
+        res.end(JSON.stringify(result));
+        return true;
+      },
+    });
+    try {
+      for (const action of ['status', 'run-now', 'wake']) {
+        const r = await ot(t, 'dream', action, '--local', '--json');
+        expect(r.code).toBe(EXIT.ok);
+        expect(r.json()).toMatchObject({ status });
+      }
+      const doctor = await ot(t, 'dream', 'doctor', '--local', '--steps', '5', '--json');
+      expect(doctor.json()).toMatchObject({ ok: true, via: 'core', core_restarted: false });
+      expect(seen).toEqual([
+        ['GET', '/api/dreams', undefined, undefined, ''],
+        ['POST', '/api/dreams/run-now', undefined, undefined, ''],
+        ['POST', '/api/dreams/wake', undefined, undefined, ''],
+        ['POST', '/api/dreams/doctor', undefined, undefined, '{"steps":5}'],
+      ]);
+      expect(t.ran).toHaveLength(0);
+    } finally {
+      await local.close();
+    }
+  });
+
+  it('never redirects an explicit local start to the network or starts a second core', async () => {
+    t = testEnv();
+    expect((await ot(t, 'dream', 'run-now')).code).toBe(EXIT.auth);
+    const r = await ot(t, 'dream', 'run-now', '--local');
+    expect(r.code).toBe(EXIT.tempfail);
+    expect(r.err).toContain('control.sock');
+    expect(t.ran).toHaveLength(0);
+  });
+});
+
 describe('ot dream doctor', () => {
   it('passes, enables weight updates and restarts core to pick up the mode', async () => {
     const { t, dbPath, systemctl, supervisor } = setup();
@@ -54,9 +133,47 @@ describe('ot dream doctor', () => {
     const doc = r.json<DreamDoctorResult & { core_restarted: boolean }>();
     expect(doc).toMatchObject({ ok: true, mode: 'weights', previous_mode: 'insights_only', core_restarted: true });
     expect(dreamSetting(dbPath)).toMatchObject({ mode: 'weights', mode_reason: null });
-    expect(systemctl.some((a) => a.includes('try-restart') && a.includes('opentruffle-core.service'))).toBe(true);
+    expect(systemctl).toEqual([
+      ['--user', 'is-active', '--quiet', 'opentruffle-core.service'],
+      ['--user', 'try-restart', 'opentruffle-core.service'],
+    ]);
     // The engines are back afterwards.
     expect(supervisor.running.has('ot-llm-core')).toBe(true);
+  });
+
+  it('refreshes the desktop service when it is the only active core', async () => {
+    const { t, systemctl } = setup({ activeUnits: ['opentruffle-local.service'] });
+    const r = await ot(t, 'dream', 'doctor', '--local', '--json');
+    expect(r.code).toBe(EXIT.ok);
+    expect(r.json()).toMatchObject({ core_restarted: true });
+    expect(systemctl).toEqual([
+      ['--user', 'is-active', '--quiet', 'opentruffle-core.service'],
+      ['--user', 'is-active', '--quiet', 'opentruffle-local.service'],
+      ['--user', 'try-restart', 'opentruffle-local.service'],
+    ]);
+  });
+
+  it('does not start an inactive service after a mode change', async () => {
+    const { t, systemctl } = setup({ activeUnits: [] });
+    const r = await ot(t, 'dream', 'doctor', '--local', '--json');
+    expect(r.json()).toMatchObject({ mode: 'weights', core_restarted: false });
+    expect(systemctl.every((args) => args.includes('is-active'))).toBe(true);
+  });
+
+  it('honours --no-restart-core even when the mode changes', async () => {
+    const { t, systemctl } = setup();
+    const r = await ot(t, 'dream', 'doctor', '--local', '--no-restart-core', '--json');
+    expect(r.json()).toMatchObject({ mode: 'weights', core_restarted: false });
+    expect(systemctl).toHaveLength(0);
+  });
+
+  it('reports a failed restart without trying a different service', async () => {
+    const { t, systemctl } = setup({ restartError: 'unit failed' });
+    const r = await ot(t, 'dream', 'doctor', '--local', '--json');
+    expect(r.json()).toMatchObject({ ok: true, core_restarted: false });
+    expect(r.err).toContain('opentruffle-core.service');
+    expect(r.err).toContain('unit failed');
+    expect(systemctl).toHaveLength(2);
   });
 
   it('fails into insights-only mode (exit 1)', async () => {
@@ -72,7 +189,7 @@ describe('ot dream doctor', () => {
     const r = await ot(t, 'dream', 'doctor', '--json');
     expect(r.code).toBe(0);
     expect(r.json()).toMatchObject({ core_restarted: false });
-    expect(systemctl.some((a) => a.includes('try-restart'))).toBe(false);
+    expect(systemctl).toHaveLength(0);
   });
 
   it('runs in core through POST /dreams/doctor when core is reachable and logged in', async () => {

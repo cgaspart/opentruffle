@@ -17,9 +17,9 @@ import { formatTime, table } from '../output.js';
  * `ot dream …`: Dream status and controls over the API, and the install/post-update smoke test
  * (`ot dream doctor`, §4.7.3).
  *
- * The smoke test runs in core through `POST /dreams/doctor` when core is reachable and the CLI
- * is logged in (core owns the database, supervisor and trainer, and its settings cache sees the
- * new mode at once). Otherwise (the installer, before core is up or without a login) the CLI
+ * The smoke test runs in core through `POST /dreams/doctor` with an authenticated API client or
+ * over the service user's control socket. Core owns the database, supervisor and trainer, and its
+ * settings cache sees the new mode at once. Before core is up, or with an older core, the CLI
  * composes the Dream module itself the way core does, with the agent/memory surfaces stubbed
  * (the smoke test does not use them). That path records the outcome in the `dream` setting
  * (`mode`, `mode_reason`); core caches settings, so when the mode changed the CLI restarts core.
@@ -130,6 +130,17 @@ export async function runDreamDoctor(
   }
 }
 
+const localControl = {
+  local: { type: 'boolean', description: "use the service user's control socket on this box" },
+} as const;
+
+const controlSocket = (ctx: Ctx) => join(ctx.config().data_dir, 'run', 'control.sock');
+
+// An explicit socket URL keeps saved API keys, cookies and remote endpoints out of local requests.
+function dreamClient(ctx: Ctx, local: boolean) {
+  return local ? ctx.client({ baseUrl: `unix:${controlSocket(ctx)}`, auth: false, ca: '' }) : ctx.client();
+}
+
 function printStatus(ctx: Ctx, s: DreamStatus): void {
   ctx.out(`mode         ${s.mode}${s.mode_reason ? ` (${s.mode_reason})` : ''}`);
   ctx.out(
@@ -151,8 +162,9 @@ export const dreamCommand: Command = {
       name: 'status',
       summary: 'what Dream is doing, recent nights and adapters',
       maxPositionals: 0,
-      async run(ctx) {
-        const r = await ctx.client().call('GET /dreams');
+      options: localControl,
+      async run(ctx, a) {
+        const r = await dreamClient(ctx, bool(a, 'local')).call('GET /dreams');
         if (ctx.json) ctx.printJson(r);
         else {
           printStatus(ctx, r.status);
@@ -175,8 +187,9 @@ export const dreamCommand: Command = {
       name: 'run-now',
       summary: 'start a Dream now (outside the window)',
       maxPositionals: 0,
-      async run(ctx) {
-        const s = await ctx.client().call('POST /dreams/run-now');
+      options: localControl,
+      async run(ctx, a) {
+        const s = await dreamClient(ctx, bool(a, 'local')).call('POST /dreams/run-now');
         if (ctx.json) ctx.printJson({ status: s });
         else printStatus(ctx, s);
         return EXIT.ok;
@@ -186,8 +199,9 @@ export const dreamCommand: Command = {
       name: 'wake',
       summary: 'abort a Dream in progress and bring the engines back',
       maxPositionals: 0,
-      async run(ctx) {
-        const s = await ctx.client().call('POST /dreams/wake');
+      options: localControl,
+      async run(ctx, a) {
+        const s = await dreamClient(ctx, bool(a, 'local')).call('POST /dreams/wake');
         if (ctx.json) ctx.printJson({ status: s });
         else printStatus(ctx, s);
         return EXIT.ok;
@@ -214,8 +228,8 @@ export const dreamCommand: Command = {
       name: 'doctor',
       summary: 'the Dream smoke test: train 5 steps, convert, serve (in core, or on the box with --local)',
       maxPositionals: 0,
-      description: `Runs in core (POST /dreams/doctor) when core is reachable and the CLI is logged in; otherwise,
-or with --local, as the opentruffle user on the box (the installer and updates do). Stops the core and
+      description: `Runs through core via the logged-in API or the local control socket. With --local it uses
+only this box. Before core is up, the service user can run it directly. Stops the core and
 embedding engines, runs the trainer container's smoke test (load, LoRA targets, 5 steps, save,
 GGUF conversion), serves the adapter once with llama-server, and restarts the engines. On
 failure Dream switches to insights-only mode (exit 1); on success weight updates are enabled.`,
@@ -223,12 +237,13 @@ failure Dream switches to insights-only mode (exit 1); on success weight updates
         steps: { type: 'string', value: '<n>', description: 'training steps (default 5)' },
         'max-seq-len': { type: 'string', value: '<n>', description: 'sequence length for the memory check' },
         'no-restart-core': { type: 'boolean', description: 'do not restart core when the Dream mode changed' },
-        local: { type: 'boolean', description: 'run on the box even when core is reachable' },
+        local: { type: 'boolean', description: 'run on this box, using the control socket when available' },
       },
       async run(ctx, a) {
         const steps0 = intOption(a, 'steps', { min: 1 });
         const maxSeqLen0 = intOption(a, 'max-seq-len', { min: 128 });
-        const client = bool(a, 'local') ? null : await reachableCore(ctx);
+        const remote = bool(a, 'local') ? null : await reachableCore(ctx);
+        const client = remote ?? (ctx.deps.uid !== 0 && existsSync(controlSocket(ctx)) ? dreamClient(ctx, true) : null);
         if (client) {
           if (!ctx.json)
             ctx.err('running the Dream smoke test in core (this stops the core engine for a few minutes)…');
@@ -282,14 +297,14 @@ failure Dream switches to insights-only mode (exit 1); on success weight updates
           throw new CliError(`smoke test could not run: ${errorMessage(err)}`);
         }
         let restarted = false;
-        if (
-          result.mode !== result.previous_mode &&
-          !bool(a, 'no-restart-core') &&
-          (await unitActive(ctx, 'opentruffle-core.service'))
-        ) {
-          const r = await userSystemctl(ctx, ['try-restart', 'opentruffle-core.service']);
-          restarted = r.code === 0;
-          if (!restarted) ctx.err(`! could not restart core: ${r.stderr.trim()}`);
+        if (result.mode !== result.previous_mode && !bool(a, 'no-restart-core')) {
+          for (const unit of ['opentruffle-core.service', 'opentruffle-local.service']) {
+            if (!(await unitActive(ctx, unit))) continue;
+            const r = await userSystemctl(ctx, ['try-restart', unit]);
+            restarted = r.code === 0;
+            if (!restarted) ctx.err(`! could not restart ${unit} (${r.stderr.trim() || `exit ${r.code}`})`);
+            break;
+          }
         }
         if (ctx.json) ctx.printJson({ ...result, core_restarted: restarted });
         else {

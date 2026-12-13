@@ -5,10 +5,10 @@ description: Operate an opentruffle box with the `ot` CLI - status, `ot doctor` 
 
 # Operating an opentruffle box
 
-Most commands talk to core over its HTTP API (`http://127.0.0.1:7300` on the box; the separate
-`<data>/run/control.sock` Unix socket is only for `deploy/install.sh`). A few must run **on the
-box** because they touch files or units directly: `ot doctor`, `ot models` and `ot dream doctor
---local`. Run those as the service user, `sudo -u opentruffle ot …`. `ot restore` goes through
+Most commands talk to core over its HTTP API (`http://127.0.0.1:7300` on the box).
+The installer and local Dream controls also use the owner-only Unix socket at
+`<data>/run/control.sock`. Run `ot doctor`, `ot models` and local Dream commands **on the box**
+as the service user, `sudo -u opentruffle ot …` or the desktop owner. `ot restore` goes through
 core when core is reachable and the CLI is signed in with the `admin` scope; otherwise it runs on
 the box as root or as the service user.
 
@@ -139,6 +139,11 @@ ot dream activate base          # roll back to the base model (or an adapter id)
 sudo -u opentruffle ot dream doctor   # smoke test; exit 1 → insights-only mode
 ```
 
-`ot dream doctor` stops the core and embedding engines for a few minutes. It trains five steps,
-converts the result, serves it once and restarts everything. It records the outcome in the Dream
-setting and restarts core when the mode changed.
+On the box, add `--local` to `status`, `run-now`, `wake` or `doctor` to use the control socket.
+Local status reads preserve scheduler idleness. After a manual start, check the dated history
+entry for its final outcome.
+
+`ot dream doctor` temporarily stops the core and embedding engines. It trains five synthetic
+steps, converts the result, serves it once and restores the engines. Inspect the JSON result
+for a successful serve check and verify chat afterward. A skipped smoke test is inconclusive.
+Only a standalone check that changes the mode needs to restart the running core.

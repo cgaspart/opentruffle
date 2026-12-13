@@ -74,7 +74,9 @@ flowchart TB
   factory resets. A polkit rule lets the `opentruffle` user start exactly these units.
 - **A control socket** (`<data>/run/control.sock`, HTTP over a Unix socket that only the service
   user and root can open) lets `install.sh` and `ot` ask the running core to switch profiles,
-  toggle air-gap or reload the TLS certificate (`packages/server/src/control.ts`).
+  toggle air-gap, reload the TLS certificate and operate Dream (`packages/server/src/control.ts`).
+  The socket exposes just four Dream operations. Status reads leave the idle clock alone, and the
+  running core serialises manual starts, scheduled starts and smoke tests.
 
 Ports, paths and units are listed in [install.md](install.md#what-gets-installed-where) and in
 `PORTS`, `PATHS` and `DATA_SUBDIRS` in

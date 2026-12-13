@@ -271,7 +271,7 @@ it. After a switch in Settings it follows the new profile at the next boot.
 | `/etc/opentruffle/tls/` | LAN CA and server certificate |
 | `/var/lib/opentruffle/` | Data: database, models, adapters, backups and so on. Mode 0700, owned by `opentruffle`. |
 | `/var/lib/opentruffle/evals/` | The Dream eval pack from the active release (about 50 MB); the trainer mounts it read-only. Updates and rollbacks install the pack of the release they switch to. |
-| `/var/lib/opentruffle/run/control.sock` | Core's local control socket (mode 0600): `install.sh profile` and `install.sh airgap` talk to a running core through it |
+| `/var/lib/opentruffle/run/control.sock` | Core's local control socket (mode 0600) for profile, air-gap, TLS and Dream operations |
 | `~opentruffle/.config/containers/systemd/` | Quadlets: the engines `ot-llm-core`, `ot-llm-embed`, `ot-llm-rerank` and `ot-gufo`, the web search and browser containers `ot-searxng` and `ot-browser`, and the `ot-apps` network |
 | `~opentruffle/.config/systemd/user/opentruffle-core.service` | Core, as a systemd user unit |
 | `~opentruffle/.config/systemd/user/opentruffle-engines.service` | Starts the chat engine and the reranker at boot (see below) |
@@ -309,6 +309,38 @@ each time it comes up healthy, whoever started it, and
 `opentruffle-engines.service` starts the recorded one at boot, plus
 `ot-llm-rerank` when the active profile uses it. After a profile switch from
 Settings, the next boot therefore starts the right engines.
+
+## Verify Dream locally
+
+On a desktop install, run these commands as the account that owns the running server. On an
+appliance, prefix each with `sudo -u opentruffle`. The service account can use the Unix socket in
+`<data>/run/control.sock` without an API key. Network access still requires authentication.
+
+```sh
+ot dream status --local --json
+ot dream run-now --local
+ot dream status --local
+```
+
+A start acknowledges the request. Check the dated entry in history for the outcome. To stop a
+night early and restore the engines, run `ot dream wake --local`. A skipped entry means the
+scheduler or manual start worked and the model stayed unchanged. The summary
+shows how many lessons and scored tokens were available when the training minimum was missed.
+The service journal records `dream: night started` with `trigger` set to `manual` or `scheduled`.
+Use `ot dream status --local` for overnight monitoring. Polling with an API key resets the
+45-minute idle timer. A foreground web app also counts as activity.
+
+To exercise the hardware with synthetic data, run `ot dream doctor --local --json`. This test
+temporarily stops chat and embeddings. It uses the running core's exclusive engine lock when the
+control socket supports it. The installer can also run it directly before core starts. The
+trainer and the live adapter check have a 45-minute inactivity limit. If an engine fails to
+return, the check fails and core keeps a recovery marker for the next start.
+
+For a pass, check that `ok` is true, `skipped` is absent or false, and either `report.served` or
+`serve_check.ok` is true. A container without llama-server relies on the latter. Verify ordinary
+chat and embedding requests afterward. A smoke test creates no entry in Dream history and earns
+no credit toward the seven training nights. Keep the full JSON private as it can include
+summaries, paths and model output.
 
 ## Remote access
 
