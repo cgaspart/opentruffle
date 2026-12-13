@@ -59,8 +59,20 @@ export async function runDoctor(
   ctx: DreamContext,
   registry: AdapterRegistry,
   runner: DoctorRunner,
-  o: { signal?: AbortSignal; steps?: number; maxSeqLen?: number; onLine?: (line: unknown) => void } = {},
+  o: {
+    signal?: AbortSignal;
+    steps?: number;
+    maxSeqLen?: number;
+    onLine?: (line: unknown) => void;
+    /** An optional check of a skipped night must never change how the next night trains. */
+    applyMode?: boolean;
+  } = {},
 ): Promise<DoctorOutcome> {
+  function recordMode(reason: string | null) {
+    if (o.applyMode === false) return;
+    const dream = ctx.settings.get('dream');
+    ctx.settings.set('dream', { ...dream, mode: reason === null ? 'weights' : 'insights_only', mode_reason: reason });
+  }
   const profile = ctx.profile();
   if (!WEIGHT_PROFILES.has(profile)) {
     throw new DreamConflictError(`Dream smoke test needs the standard or lean profile (current: ${profile})`);
@@ -72,15 +84,14 @@ export async function runDoctor(
   if (ctx.evalPack) {
     // A no-op supervisor cannot free the GPU memory held by external engines.
     if (ctx.config.engines.supervisor === 'none') {
-      const dream = ctx.settings.get('dream');
-      ctx.settings.set('dream', { ...dream, mode: 'insights_only', mode_reason: UNMANAGED_ENGINES });
+      recordMode(UNMANAGED_ENGINES);
       return { ok: false, mode: 'insights_only', reason: UNMANAGED_ENGINES, report: null, serveCheck: null };
     }
     const pack = await verifyEvalPack(ctx.paths.evals);
+    o.signal?.throwIfAborted();
     if (!pack.ok) {
       const reason = evalPackReason(pack);
-      const dream = ctx.settings.get('dream');
-      ctx.settings.set('dream', { ...dream, mode: 'insights_only', mode_reason: reason });
+      recordMode(reason);
       ctx.log.warn('dream doctor: the eval pack is not usable', { problems: pack.problems });
       return { ok: false, mode: 'insights_only', reason, report: null, serveCheck: null };
     }
@@ -91,8 +102,7 @@ export async function runDoctor(
       const freeGiB = freeBytes / GIB;
       const needGiB = ctx.tuning.minFreeDiskBytes / GIB;
       const reason = `not enough free disk space for Dream (${freeGiB.toFixed(1)} GiB free, need at least ${needGiB.toFixed(1)} GiB)`;
-      const dream = ctx.settings.get('dream');
-      ctx.settings.set('dream', { ...dream, mode: 'insights_only', mode_reason: reason });
+      recordMode(reason);
       ctx.log.warn('dream doctor: insufficient free disk space', { freeGiB, needGiB, dir: ctx.paths.dataDir });
       return { ok: false, mode: 'insights_only', reason, report: null, serveCheck: null };
     }
@@ -172,8 +182,7 @@ export async function runDoctor(
     }
   }
   const ok = reason === null;
-  const dream = ctx.settings.get('dream');
-  ctx.settings.set('dream', { ...dream, mode: ok ? 'weights' : 'insights_only', mode_reason: ok ? null : reason });
+  recordMode(reason);
   ctx.log.info('dream doctor finished', { ok, reason });
   return { ok, mode: ok ? 'weights' : 'insights_only', reason, report, serveCheck };
 }

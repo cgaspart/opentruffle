@@ -89,6 +89,8 @@ export interface DreamOptions {
   profile?: () => EngineProfile;
   /** Smoke-test runner (default: the trainer when it has `doctor`, else the trainer container). */
   doctorRunner?: DoctorRunner;
+  /** Hardware acceptance only. Use the existing scheduled flight when there is too little personal data. */
+  verifySkippedNights?: boolean;
   /**
    * Whether nights and the smoke test require the likelihood eval pack in `<data>/evals`
    * (§4.7.5). Default: true with the container trainer (it mounts the pack and fails closed
@@ -186,7 +188,8 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
     (typeof (trainer as Partial<DoctorRunner>).doctor === 'function'
       ? (trainer as unknown as DoctorRunner)
       : (container as NonNullable<typeof container>));
-  const orchestrator = createOrchestrator(ctx, trainer);
+  const verifySkips = deps.verifySkippedNights ?? (!deps.trainer && process.env.OT_DREAM_VERIFY_SKIPS === '1');
+  const orchestrator = createOrchestrator(ctx, trainer, verifySkips ? doctorRunner : undefined);
   const toolProvider = dreamToolProvider({ store, orchestrator });
   const doctor = (o: { steps?: number; maxSeqLen?: number; signal?: AbortSignal } = {}) =>
     orchestrator.exclusive('the smoke test', () => runDoctor(ctx, orchestrator.registry, doctorRunner, o));

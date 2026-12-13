@@ -357,6 +357,7 @@ export interface HarnessOptions {
   dataDir?: string;
   /** Require the likelihood eval pack in `<data>/evals` as the container trainer does. */
   requireEvalPack?: boolean;
+  verifySkippedNights?: boolean;
   /** Override free disk bytes reader (defaults to 100 GiB in tests). */
   freeDiskBytes?: (dir: string) => number | null;
 }
@@ -411,6 +412,7 @@ export function harness(o: HarnessOptions = {}): Harness {
     ...(o.supervisorProfile ? {} : { profile: () => profile }),
     tuning: { ...TEST_TUNING, ...o.tuning },
     autoStart: o.autoStart ?? false,
+    verifySkippedNights: o.verifySkippedNights ?? false,
     ...(o.requireEvalPack !== undefined ? { requireEvalPack: o.requireEvalPack } : {}),
     freeDiskBytes: o.freeDiskBytes ?? (() => 100 * 1024 ** 3),
   });

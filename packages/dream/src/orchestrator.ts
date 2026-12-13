@@ -35,6 +35,7 @@ import {
   WEIGHT_PROFILES,
 } from './context.js';
 import { generateLessons } from './datagen.js';
+import { type DoctorRunner, runDoctor } from './doctor.js';
 import { loadGenerationSuite, runGenerationEvals } from './evalgen.js';
 import { type EvalPackStatus, evalPackReason } from './evalpack.js';
 import { exportExtras, exportLessons, writeDataset } from './export.js';
@@ -106,6 +107,8 @@ export interface Orchestrator {
 interface Flight {
   dreamId: string;
   night: string;
+  trigger: 'scheduled' | 'manual';
+  verifying: boolean;
   abort: AbortController;
   done: Promise<void>;
   phase: DreamPhase | null;
@@ -123,7 +126,11 @@ const RESTART_ESTIMATE_MS = 5 * MINUTE;
 const RESUME_KEY = (night: string) => `resume.${night}`;
 const PERSONAL_KEY = (dreamId: string) => `personalization.${dreamId}`;
 
-export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): Orchestrator {
+export function createOrchestrator(
+  ctx: DreamContext,
+  trainer: TrainerRunner,
+  verifySkips?: DoctorRunner,
+): Orchestrator {
   const { store, log } = ctx;
   const idle = createIdleTracker(ctx.clock);
   const registry = createAdapterRegistry(ctx);
@@ -338,6 +345,8 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     const f: Flight = {
       dreamId: row.id,
       night,
+      trigger,
+      verifying: false,
       abort,
       done: Promise.resolve(),
       phase: 'generating',
@@ -358,6 +367,59 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
         if (flight === f) flight = null;
       });
     return f;
+  }
+
+  /** Optional hardware acceptance in the same exclusive flight, only after real training is ruled out. */
+  async function verifySkippedNight(f: Flight, hardEnd: number) {
+    const started = now();
+    const limit = 45 * MINUTE;
+    if (
+      !verifySkips ||
+      f.trigger !== 'scheduled' ||
+      f.abort.signal.aborted ||
+      hardEnd - started < limit + 10 * MINUTE ||
+      !idle.isIdle(started) ||
+      ctx.settings.get('dream').review_before ||
+      mode().mode !== 'weights' ||
+      store.getState('verification.last_night', '') === f.night
+    )
+      return;
+    // A restart during verification must not launch it a second time.
+    store.setState('verification.last_night', f.night, started);
+    f.verifying = true;
+    f.backBy = started + limit;
+    const timeout = new AbortController();
+    const cancel = ctx.clock.setTimeout(() => timeout.abort(new Error('verification deadline reached')), limit);
+    const signal = AbortSignal.any([timeout.signal, f.abort.signal]);
+    const fields = { night: f.night, trigger: f.trigger, synthetic: true };
+    log.info('dream: scheduled smoke test started', fields);
+    let ok = false;
+    try {
+      progress('stopping_engines', 0, 'Checking the trainer with synthetic data');
+      const result = await runDoctor(ctx, registry, verifySkips, {
+        signal,
+        steps: 5,
+        maxSeqLen: 8192,
+        applyMode: false,
+        onLine(raw) {
+          const line = parseTrainerLine(raw);
+          if (line?.type === 'progress') progress(line.phase, line.pct, 'Synthetic hardware check', false);
+        },
+      });
+      ok = result.ok && !signal.aborted;
+    } catch (e) {
+      log.error('dream: scheduled smoke test failed', { err: errorMessage(e) });
+    } finally {
+      cancel();
+      f.verifying = false;
+      f.backBy = null;
+      log.info('dream: scheduled smoke test finished', {
+        ...fields,
+        ok,
+        interrupted: signal.aborted,
+        elapsed_ms: now() - started,
+      });
+    }
   }
 
   async function runNight(
@@ -445,6 +507,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
         });
         const needed = ctx.tuning.minLessons;
         if (lx.exported.length < needed || lx.scoredTokens < ctx.tuning.minScoredTokens) {
+          await verifySkippedNight(f, hardEnd);
           finish(trainRow, 'skipped', {
             summary: skippedSummary(lx.exported.length, needed, lx.scoredTokens, ctx.tuning.minScoredTokens),
             lessons_count: lx.exported.length,
@@ -465,6 +528,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
           (k) => (extras.personalizationItems[k] ?? 0) >= ctx.tuning.minJudgeItems,
         );
         if (judgeable.length === 0) {
+          await verifySkippedNight(f, hardEnd);
           const have = Object.entries(extras.personalizationItems)
             .map(([k, n]) => `${k} ${n}`)
             .join(', ');
@@ -913,7 +977,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
       pending_lessons: store.countPending(),
       next_window_start: win ? (win.current?.start ?? win.next.start) : null,
       idle_since: idle.idleSince(),
-      back_by: current?.status === 'training' ? (f?.backBy ?? null) : null,
+      back_by: current?.status === 'training' || f?.verifying ? (f?.backBy ?? null) : null,
     };
   }
 
@@ -990,6 +1054,7 @@ export function createOrchestrator(ctx: DreamContext, trainer: TrainerRunner): O
     exclusive,
     noteActivity(source, at) {
       idle.note(source, at);
+      if (flight?.verifying && !idle.isIdle(now())) flight.abort.abort(new WakeSignal('wake'));
     },
     status: statusNow,
     mode,
