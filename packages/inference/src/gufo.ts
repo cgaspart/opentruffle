@@ -14,10 +14,33 @@ import {
 } from './engine-openai.js';
 import { chatTemplateKwargs, slotFilename } from './llamacpp.js';
 
+/** Gufo's grammar has no tuples (`prefixItems`): an array whose every item is one of the tuple's types. */
+function withoutTuples(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(withoutTuples);
+  if (schema === null || typeof schema !== 'object') return schema;
+  const out = Object.fromEntries(Object.entries(schema).map(([k, v]) => [k, withoutTuples(v)]));
+  if (!Array.isArray(out.prefixItems)) return out;
+  const { prefixItems, items, ...rest } = out;
+  const types = new Map([...prefixItems, ...(items ? [items] : [])].map((t) => [JSON.stringify(t), t]));
+  return { ...rest, items: types.size === 1 ? [...types.values()][0] : { anyOf: [...types.values()] } };
+}
+
+/**
+ * A `response_format` Gufo accepts. With `strict` it wants every property listed in `required`,
+ * which Zod's schemas (optional and defaulted fields) do not do; without it the grammar still
+ * holds the model to the schema. It also refuses the whole request over a tuple.
+ */
+function gufoResponseFormat(rf: unknown): unknown {
+  const format = withoutTuples(rf) as { type?: string; json_schema?: Record<string, unknown> };
+  if (format?.type !== 'json_schema' || !format.json_schema) return format;
+  return { ...format, json_schema: { ...format.json_schema, strict: false } };
+}
+
 export const gufoFlavor: EngineFlavor = {
   name: 'gufo',
   body(req, o) {
     const body = baseRequestBody(req, o);
+    if (body.response_format !== undefined) body.response_format = gufoResponseFormat(body.response_format);
     if (o.slot !== undefined) body.id_slot = o.slot;
     if (req.cache_prompt !== undefined) body.cache_prompt = req.cache_prompt;
     if (req.cache_persist !== undefined) body.cache_persist = req.cache_persist;
@@ -25,6 +48,9 @@ export const gufoFlavor: EngineFlavor = {
       // OpenAI-style reasoning control plus the template kwargs llama-server-compatible routes read.
       body.reasoning_effort = req.reasoning.effort === 'off' ? 'none' : req.reasoning.effort;
       body.chat_template_kwargs = chatTemplateKwargs(req);
+      // Without thinking Gufo samples with Qwen's chat preset, whose presence penalty (1.5) spoils
+      // whatever has to repeat: JSON keys, ids, quotes.
+      if (req.reasoning.effort === 'off') body.presence_penalty = 0;
     }
     return body;
   },
@@ -69,7 +95,9 @@ export function gufoEnv(
 export type GufoEngineOptions = Omit<OpenAIEngineOptions, 'flavor'>;
 
 export function createGufoEngine(o: GufoEngineOptions): ChatEngine & { readonly baseUrl: string } {
-  const client = createOpenAICompatClient({ ...o, flavor: gufoFlavor });
+  // Gufo refuses a request without the model id it serves.
+  const model = o.model ?? GUFO_MODELS[o.config.profile];
+  const client = createOpenAICompatClient({ ...o, ...(model ? { model } : {}), flavor: gufoFlavor });
   const log = o.log.child({ engine: 'gufo' });
   /** Set once Gufo answers the slot routes with 404/405/501. */
   let slotsUnsupported = false;

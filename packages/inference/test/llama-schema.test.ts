@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { llamaCppFlavor, llamaCppSchema } from '../src/index.js';
+import { gufoFlavor, llamaCppFlavor, llamaCppSchema } from '../src/index.js';
 
 describe('llamaCppSchema', () => {
   const tuple = z.toJSONSchema(z.object({ window: z.tuple([z.string(), z.string()]).optional() }), { io: 'input' });
@@ -31,5 +31,35 @@ describe('llamaCppSchema', () => {
     );
     expect(JSON.stringify(body)).not.toContain('"items":false');
     expect(JSON.stringify(body)).toContain('prefixItems');
+  });
+
+  it('gives Gufo a schema it accepts: not strict, and no tuples', () => {
+    const schema = z.toJSONSchema(
+      z.object({
+        window: z.tuple([z.string(), z.string()]).optional(),
+        pair: z.tuple([z.string(), z.number()]),
+      }),
+      { io: 'input' },
+    );
+    const format = (response_format: unknown) =>
+      gufoFlavor.body({ messages: [], response_format } as unknown as Parameters<typeof gufoFlavor.body>[0], {
+        stream: false,
+      }).response_format;
+
+    const str = { type: 'string' };
+    expect(format({ type: 'json_schema', json_schema: { name: 'r', schema, strict: true } })).toMatchObject({
+      json_schema: {
+        name: 'r',
+        strict: false,
+        schema: {
+          properties: {
+            window: { type: 'array', items: str, minItems: 2, maxItems: 2 },
+            pair: { type: 'array', items: { anyOf: [str, { type: 'number' }] }, minItems: 2, maxItems: 2 },
+          },
+          required: ['pair'],
+        },
+      },
+    });
+    expect(format({ type: 'json_object' })).toEqual({ type: 'json_object' });
   });
 });
