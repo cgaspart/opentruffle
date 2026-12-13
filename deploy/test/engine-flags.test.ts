@@ -588,6 +588,8 @@ describe('launch environment: supervisor, installer and Quadlets', () => {
       `/models/${MAX_MODEL_DIR}/draft/${DRAFT}`,
       '--cache-disk',
       '/cache',
+      '--max-request-bytes',
+      '134217728',
     ]);
   });
 

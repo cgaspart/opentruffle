@@ -16,7 +16,7 @@ import type {
   InferenceDeps,
 } from '@opentruffle/shared';
 import { createEmbedEngineClient, type EmbedEngineOptions } from './embed.js';
-import { createGufoEngine, type GufoEngineOptions } from './gufo.js';
+import { createGufoEngine, GUFO_MODELS, type GufoEngineOptions } from './gufo.js';
 import { createLlamaCppEngine, type LlamaCppEngineOptions } from './llamacpp.js';
 import { PROFILES } from './profiles.js';
 import { createModelRegistryControl, type RegistryOptions } from './registry.js';
@@ -200,11 +200,14 @@ export const createChatEngine = ((deps: ChatEngineFactoryOptions): ChatEngine =>
   }
   const { profile: _profile, engineUrls, ...rest } = deps;
   let llama: ChatEngine | undefined;
-  let gufo: ChatEngine | undefined;
+  const gufo: Partial<Record<EngineProfile, ChatEngine>> = {};
   const current = (): ChatEngine => {
-    if (PROFILES[getProfile()].engine === 'gufo') {
-      gufo ??= createGufoEngine({ ...rest, baseUrl: engineUrls?.gufo ?? deps.config.engines.gufo_url });
-      return gufo;
+    const profile = getProfile();
+    if (PROFILES[profile].engine === 'gufo') {
+      const baseUrl = engineUrls?.gufo ?? deps.config.engines.gufo_url;
+      const model = deps.model ?? GUFO_MODELS[profile];
+      gufo[profile] ??= createGufoEngine({ ...rest, ...(model ? { model } : {}), baseUrl });
+      return gufo[profile];
     }
     llama ??= createLlamaCppEngine({ ...rest, baseUrl: engineUrls?.core ?? deps.config.engines.core_url });
     return llama;
