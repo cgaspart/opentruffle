@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { BuiltinApp, CycleResult } from '@opentruffle/shared';
 import { JOB_TYPES } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { type AppsModule, createProcessRunner, signInCardKey } from '../src/index.js';
+import { type AppsModule, createProcessRunner, executeCycle, signInCardKey } from '../src/index.js';
 import { apps, type Harness, harness, toolCtx } from './helpers.js';
 
 /** A built-in app whose cycle behaviour each test controls. */
@@ -182,6 +182,129 @@ describe('built-in app cycles', () => {
     expect(runs).toBe(2);
     expect(m.repo.state(a)!.last_cycle_status).toBe('ok');
     expect(m.repo.state(b)!.last_cycle_status).toBe('ok');
+  });
+
+  it('does not increment auth failures or flip needs_auth on repeated throttle errors, while real auth errors still trigger 3-strikes', async () => {
+    const id = await installBuiltin(m);
+    await m.runCycle(id);
+    behaviour = () => ({
+      items: 0,
+      error:
+        'connecting to imap.gmail.com: the IMAP server is throttling connections (Too many simultaneous connections. (Failure))',
+    });
+    for (let i = 0; i < 5; i++) {
+      const r = await m.runCycle(id);
+      expect(r.auth_failure).toBe(false);
+      expect(r.error).toContain('Too many simultaneous connections');
+    }
+    expect(m.repo.connection(id)).toMatchObject({ status: 'ok', consecutive_auth_failures: 0 });
+    expect(m.repo.state(id)!.last_cycle_status).toBe('error');
+    expect(h.cards.active()).toEqual([]);
+    expect(h.notifications).toHaveLength(0);
+
+    // Real credential rejections still count toward the 3-strikes rule.
+    behaviour = () => ({ items: 0, auth_failure: true, error: 'Invalid credentials' });
+    await m.runCycle(id);
+    await m.runCycle(id);
+    expect(m.repo.connection(id)).toMatchObject({ status: 'ok', consecutive_auth_failures: 2 });
+    await m.runCycle(id);
+    expect(m.repo.connection(id)).toMatchObject({ status: 'needs_auth', consecutive_auth_failures: 3 });
+    expect(h.cards.active()).toHaveLength(1);
+    expect(h.notifications).toHaveLength(1);
+  });
+});
+
+describe('built-in {kind: always} cycles', () => {
+  it('resets prior consecutive_auth_failures when a healthy always cycle commits cursor or submits context', async () => {
+    let mode: 'cursor' | 'context' | 'after_auth_fail' = 'cursor';
+    let onHealthy!: () => void;
+    const alwaysApp: BuiltinApp = {
+      manifest: {
+        manifest_version: 1,
+        bundle_id: 'dev.opentruffle.test.imap-always',
+        connections: 'multi',
+        name: 'AlwaysMail',
+        requires_internet: true,
+      },
+      background: {
+        defaultSchedule: { kind: 'always', restart_backoff: '30s' },
+        async cycle(conn, sink, signal) {
+          if (mode === 'cursor') {
+            conn.cursor.set(JSON.stringify({ v: 1, last: 0 }));
+            onHealthy();
+          } else if (mode === 'context') {
+            await sink.submit({ app_id: conn.appId, content: 'New mail', external_id: 'm-1', uris: [] });
+            onHealthy();
+          } else {
+            conn.authFailed('bad password');
+            conn.cursor.set(JSON.stringify({ v: 1, last: 1 }));
+            await sink.submit({ app_id: conn.appId, content: 'Ignored reset', external_id: 'm-2', uris: [] });
+            onHealthy();
+          }
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve();
+            signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return { items: 0, error: 'connection closed' };
+        },
+      },
+    };
+    const h = harness({ builtinApps: [alwaysApp] });
+    const m = apps(h);
+    try {
+      const s = await m.install({ source: 'dev.opentruffle.test.imap-always', label: 'Work' });
+      const id = (await m.installer.settled(s.id))!.connection_id!;
+
+      // 1. Healthy cursor commit (0 new items, like an empty IMAP IDLE catch-up) clears stale strikes while still running.
+      await m.runtime.authFailed(id, 'prior error 1');
+      await m.runtime.authFailed(id, 'prior error 2');
+      expect(m.repo.connection(id)).toMatchObject({ status: 'ok', consecutive_auth_failures: 2 });
+
+      mode = 'cursor';
+      const ac1 = new AbortController();
+      const healthy1 = new Promise<void>((resolve) => {
+        onHealthy = resolve;
+      });
+      const run1 = executeCycle(m.runtime, id, { signal: ac1.signal, timeoutMs: null });
+      await healthy1;
+      expect(m.repo.connection(id)).toMatchObject({ status: 'ok', consecutive_auth_failures: 0 });
+      ac1.abort();
+      await run1;
+      // Dropping later with a non-auth connection error keeps strikes at 0.
+      expect(m.repo.connection(id)).toMatchObject({ status: 'ok', consecutive_auth_failures: 0 });
+
+      // 2. Submitting context in an always cycle also clears stale strikes immediately.
+      await m.runtime.authFailed(id, 'prior error 1');
+      await m.runtime.authFailed(id, 'prior error 2');
+      expect(m.repo.connection(id)!.consecutive_auth_failures).toBe(2);
+
+      mode = 'context';
+      const ac2 = new AbortController();
+      const healthy2 = new Promise<void>((resolve) => {
+        onHealthy = resolve;
+      });
+      const run2 = executeCycle(m.runtime, id, { signal: ac2.signal, timeoutMs: null });
+      await healthy2;
+      expect(m.repo.connection(id)).toMatchObject({ status: 'ok', consecutive_auth_failures: 0 });
+      ac2.abort();
+      await run2;
+
+      // 3. If an auth failure occurred in the same run, neither cursor.set nor sink.submit clears it.
+      await m.runtime.authFailed(id, 'prior error 1');
+      mode = 'after_auth_fail';
+      const ac3 = new AbortController();
+      const healthy3 = new Promise<void>((resolve) => {
+        onHealthy = resolve;
+      });
+      const run3 = executeCycle(m.runtime, id, { signal: ac3.signal, timeoutMs: null });
+      await healthy3;
+      ac3.abort();
+      await run3;
+      expect(m.repo.connection(id)).toMatchObject({ status: 'ok', consecutive_auth_failures: 2 });
+    } finally {
+      await m.close();
+      h.cleanup();
+    }
   });
 });
 

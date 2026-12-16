@@ -10,14 +10,20 @@ export type InstallView =
   | { kind: 'working'; message: string; log: string[] }
   | { kind: 'form'; fields: Extract<NonNullable<InstallSession['prompt']>, { type: 'form' }>['fields'] }
   | { kind: 'oauth'; url: string }
-  | { kind: 'device_code'; uri: string; code: string; expiresAt: number }
+  | { kind: 'device_code'; uri: string; code: string; expiresAt: number; expired: boolean }
   | { kind: 'browser_login'; url: string; profile: string }
   | { kind: 'files'; id: string; label: string; accept?: string[] }
   | { kind: 'done'; welcome: string | null }
   | { kind: 'error'; message: string }
   | { kind: 'cancelled' };
 
-export function installView(s: InstallSession): InstallView {
+/** True when a device-code prompt has expired (reported by the box or past `expires_at`). */
+export function isDeviceCodeExpired(s: InstallSession, now = Date.now()): boolean {
+  if (s.prompt?.type !== 'device_code') return false;
+  return Boolean(s.error && /expir/i.test(s.error)) || now >= s.prompt.expires_at;
+}
+
+export function installView(s: InstallSession, now = Date.now()): InstallView {
   if (s.status === 'error') return { kind: 'error', message: s.error ?? 'The install failed.' };
   if (s.status === 'cancelled') return { kind: 'cancelled' };
   if (s.status === 'done') return { kind: 'done', welcome: s.prompt?.type === 'welcome' ? s.prompt.markdown : null };
@@ -35,7 +41,13 @@ export function installView(s: InstallSession): InstallView {
     case 'oauth':
       return { kind: 'oauth', url: p.authorize_url };
     case 'device_code':
-      return { kind: 'device_code', uri: p.verification_uri, code: p.user_code, expiresAt: p.expires_at };
+      return {
+        kind: 'device_code',
+        uri: p.verification_uri,
+        code: p.user_code,
+        expiresAt: p.expires_at,
+        expired: isDeviceCodeExpired(s, now),
+      };
     case 'browser_login':
       return { kind: 'browser_login', url: p.vnc_url, profile: p.profile };
     case 'files':
@@ -53,7 +65,8 @@ export function pollInterval(s: InstallSession | undefined): number | false {
   if (s.status === 'running') return 800;
   if (s.status !== 'awaiting_user') return false;
   const t = s.prompt?.type;
-  if (t === 'oauth' || t === 'device_code') return 2000;
+  if (t === 'oauth') return 2000;
+  if (t === 'device_code') return s.error && /expir/i.test(s.error) ? false : 2000;
   return false;
 }
 

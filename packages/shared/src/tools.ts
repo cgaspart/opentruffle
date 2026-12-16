@@ -33,6 +33,35 @@ export const BUILTIN_TOOL_ARGS = {
     caption: z.string().max(500).optional(),
   }),
   doc_extract: z.object({ id: Sha256, pages: z.string().optional() }),
+  // persistent shared workspace
+  workspace_list: z.object({
+    path: z.string().optional(),
+    recursive: z.boolean().optional(),
+  }),
+  workspace_read: z.object({
+    path: z.string().min(1),
+    offset: z.number().int().nonnegative().optional(),
+    limit: z.number().int().positive().optional(),
+  }),
+  workspace_write: z.object({
+    path: z.string().min(1),
+    content: z.string(),
+    encoding: z.enum(['utf8', 'base64']).default('utf8'),
+  }),
+  workspace_delete: z.object({
+    path: z.string().min(1),
+    recursive: z.boolean().optional(),
+  }),
+  workspace_import: z.object({
+    attachment_id: Sha256,
+    path: z.string().min(1).optional(),
+  }),
+  workspace_attach: z.object({
+    path: z.string().min(1),
+    filename: z.string().min(1).max(255).optional(),
+    mime: z.string().optional(),
+    caption: z.string().max(500).optional(),
+  }),
   // memory
   memory_search: z.object({
     query: z.string(),

@@ -169,6 +169,12 @@ export const ComposeArgs = z.object({
 });
 export type ComposeArgs = z.output<typeof ComposeArgs>;
 
+export interface ComposeAttachment {
+  filename: string;
+  content: Buffer;
+  contentType: string;
+}
+
 export interface ComposeInput {
   from?: string | undefined;
   to: string[];
@@ -177,6 +183,7 @@ export interface ComposeInput {
   subject: string;
   text: string;
   html?: string | undefined;
+  attachments?: ComposeAttachment[] | undefined;
   inReplyTo?: string | undefined;
   references?: string[] | undefined;
   messageId?: string | undefined;
@@ -195,10 +202,21 @@ export async function composeMime(c: ComposeInput): Promise<Buffer> {
     subject: c.subject,
     text: c.text,
     ...(c.html ? { html: c.html } : {}),
+    ...(c.attachments?.length
+      ? {
+          attachments: c.attachments.map((a) => ({
+            filename: a.filename,
+            content: a.content,
+            contentType: a.contentType,
+            contentDisposition: 'attachment' as const,
+          })),
+        }
+      : {}),
     ...(c.inReplyTo ? { inReplyTo: c.inReplyTo } : {}),
     ...(c.references?.length ? { references: c.references } : {}),
     ...(c.messageId ? { messageId: c.messageId } : {}),
     date: c.date ?? new Date(),
+    newline: 'windows',
     disableFileAccess: true,
     disableUrlAccess: true,
     xMailer: false,

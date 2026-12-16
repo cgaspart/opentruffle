@@ -27,6 +27,7 @@ import { BROWSER_PROFILE_RE, isContainedRelativePath, isSafeValidatorRegex } fro
 import {
   buildAuthorizeUrl,
   type ClientCredentials,
+  type DevicePollResult,
   exchangeCode,
   fetchAuthServerMetadata,
   OAuthError,
@@ -87,7 +88,11 @@ export interface SessionState {
     interval_ms: number;
     token_url: string;
     client_id: string;
+    expired?: boolean;
+    consecutiveErrors?: number;
   };
+  /** Public OAuth App Client ID supplied by the user for a device_code step without a built-in client_id. */
+  deviceClientId?: string;
   /** OAuth needs a client id the server will not issue us: ask the user for one. */
   needClient?: boolean;
   /** The authorization in flight: PKCE verifier and the client secret of its plan. */
@@ -423,12 +428,35 @@ const oauthHandler: StepHandler = {
 
 type DeviceStep = Extract<InstallStepParsed, { type: 'device_code' }>;
 
+export const DEVICE_EXPIRED_ERROR = 'This code has expired. Request a new code to continue.';
+export const MAX_DEVICE_POLL_ERRORS = 5;
+
+const DEVICE_CLIENT_FORM: InstallPrompt = {
+  type: 'form',
+  fields: [
+    {
+      id: 'client_id',
+      label: 'OAuth App Client ID',
+      secret: false,
+      help: 'Create an OAuth App with Device Flow enabled in the provider’s developer settings (no client secret or redirect URI needed), then paste its public Client ID here.',
+    },
+  ],
+};
+
 const devicePrompt = (d: NonNullable<SessionState['device']>): InstallPrompt => ({
   type: 'device_code',
   verification_uri: d.verification_uri,
   user_code: d.user_code,
   expires_at: d.expires_at,
 });
+
+function isTransientPollError(err: unknown): boolean {
+  if (err instanceof OAuthError) {
+    if (err.status !== undefined) return err.status >= 500 || err.status === 429;
+    return !err.code && err.message.startsWith('cannot reach ');
+  }
+  return err instanceof TypeError || (err instanceof Error && err.name === 'AbortError');
+}
 
 const deviceHandler: StepHandler = {
   async enter(env, unit) {
@@ -437,30 +465,79 @@ const deviceHandler: StepHandler = {
     }
     const step = unit.steps[0] as DeviceStep;
     validateExternalUrl(step.provider.token_url, { dev: env.rt.deps.config.dev, label: 'token_url' });
+    const clientId = step.provider.client_id?.trim() || env.state.deviceClientId?.trim();
+    if (!clientId) {
+      return prompt(DEVICE_CLIENT_FORM);
+    }
     const d = await startDeviceAuthorization(
-      { url: step.provider.device_authorization_url, clientId: step.provider.client_id, scopes: step.provider.scopes },
+      { url: step.provider.device_authorization_url, clientId, scopes: step.provider.scopes },
       env.rt.http,
     );
-    env.state.device = { ...d, token_url: step.provider.token_url, client_id: step.provider.client_id };
+    env.state.device = {
+      ...d,
+      token_url: step.provider.token_url,
+      client_id: clientId,
+      expired: false,
+      consecutiveErrors: 0,
+    };
     env.wakeLater(d.interval_ms, { poll: true });
     return prompt(devicePrompt(env.state.device));
   },
-  async answer(env, unit) {
+  async answer(env, unit, input) {
     if (env.rt.deps.settings.get('airgap')) {
       throw new OAuthError('device authorization is disabled in air-gap mode');
     }
-    const d = env.state.device;
-    if (!d) return this.enter(env, unit);
-    if (env.rt.deps.clock.now() > d.expires_at) {
+    const step = unit.steps[0] as DeviceStep;
+    if (input.restart === true) {
       env.state.device = undefined;
-      throw new StepInputError('the code expired; a new one was requested');
+      return this.enter(env, unit);
     }
-    const r = await pollDeviceToken(
-      { tokenUrl: d.token_url, clientId: d.client_id, deviceCode: d.device_code },
-      env.rt.http,
-    );
+    const d = env.state.device;
+    if (!d) {
+      const configured = step.provider.client_id?.trim() || env.state.deviceClientId?.trim();
+      if (!configured) {
+        const submitted = str(input.client_id).trim();
+        if (!submitted) throw new StepInputError('OAuth App Client ID is required', DEVICE_CLIENT_FORM);
+        env.state.deviceClientId = submitted;
+      }
+      return this.enter(env, unit);
+    }
+    if (d.expired || env.rt.deps.clock.now() > d.expires_at) {
+      d.expired = true;
+      d.consecutiveErrors = 0;
+      return { kind: 'prompt', prompt: devicePrompt(d), error: DEVICE_EXPIRED_ERROR };
+    }
+    let r: DevicePollResult;
+    try {
+      r = await pollDeviceToken(
+        { tokenUrl: d.token_url, clientId: d.client_id, deviceCode: d.device_code },
+        env.rt.http,
+      );
+    } catch (err) {
+      if (isTransientPollError(err)) {
+        const errors = (d.consecutiveErrors ?? 0) + 1;
+        d.consecutiveErrors = errors;
+        if (errors <= MAX_DEVICE_POLL_ERRORS) {
+          env.wakeLater(d.interval_ms, { poll: true });
+          return prompt(devicePrompt(d));
+        }
+      }
+      throw err;
+    }
+    if ('expired' in r) {
+      d.expired = true;
+      d.consecutiveErrors = 0;
+      return { kind: 'prompt', prompt: devicePrompt(d), error: DEVICE_EXPIRED_ERROR };
+    }
     if ('pending' in r) {
-      if (r.slowDown) d.interval_ms += 5000;
+      d.consecutiveErrors = 0;
+      if (r.slowDown) {
+        const next =
+          r.intervalSec !== undefined
+            ? Math.max(d.interval_ms + 5000, Math.min(60_000, r.intervalSec * 1000))
+            : d.interval_ms + 5000;
+        d.interval_ms = Math.min(Math.max(d.interval_ms, 60_000), next);
+      }
       env.wakeLater(d.interval_ms, { poll: true });
       return prompt(devicePrompt(d));
     }
@@ -470,7 +547,7 @@ const deviceHandler: StepHandler = {
       registration: {
         tokenUrl: d.token_url,
         tokenAuthMethod: 'none',
-        scopes: (unit.steps[0] as DeviceStep).provider.scopes,
+        scopes: step.provider.scopes,
       },
     };
     env.state.device = undefined;

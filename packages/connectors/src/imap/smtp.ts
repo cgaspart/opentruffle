@@ -28,17 +28,52 @@ export function smtpOptions(c: MailAccountConfig, timeoutMs = 30_000) {
   };
 }
 
+const SMTP_THROTTLE_RE =
+  /too many (?:login attempts|simultaneous connections|concurrent connections|connections|requests)|temporar(?:y|ily)\s+(?:unavailable|system error|error|failure|authentication failure|busy|overloaded)|try again later|rate[- ]?limit|throttl(?:ed|ing)|service (?:not available|unavailable)|\b421\b/i;
+
 export function smtpError(err: unknown): Error {
-  const e = err as { code?: string; responseCode?: number; response?: string };
-  if (e?.code === 'EAUTH' || e?.responseCode === 535 || e?.responseCode === 534) {
+  if (err instanceof ConnectorError) return err;
+  const e = (err && typeof err === 'object' ? err : {}) as {
+    code?: string;
+    responseCode?: number;
+    response?: string;
+    message?: string;
+  };
+  const combined = [e.response, e.message].filter((s): s is string => typeof s === 'string' && s.length > 0).join('\n');
+  if (e.responseCode === 552) {
+    return new ConnectorError(
+      `the SMTP server rejected the message as too large${e.response ? ` (${e.response})` : ''}`,
+      { code: 'message_too_large' },
+    );
+  }
+  const is4xx = typeof e.responseCode === 'number' && e.responseCode >= 400 && e.responseCode < 500;
+  if (e.code === 'EAUTH') {
+    if (is4xx || (e.responseCode !== 535 && e.responseCode !== 534 && SMTP_THROTTLE_RE.test(combined))) {
+      return new ConnectorError(
+        `the SMTP server temporarily rejected the connection${e.response ? ` (${e.response})` : ''}`,
+        { retryable: true, code: 'throttled' },
+      );
+    }
     return new AuthError(`the SMTP server rejected the login${e.response ? ` (${e.response})` : ''}`);
   }
-  if (e?.code === 'EENVELOPE')
-    return new ConnectorError(`the SMTP server refused a recipient: ${e.response ?? errorMessage(err)}`);
-  if (e?.code === 'ECONNECTION' || e?.code === 'ETIMEDOUT' || e?.code === 'ESOCKET' || e?.code === 'EDNS') {
-    return new ConnectorError(`cannot reach the SMTP server (${e.code}): ${errorMessage(err)}`, { code: e.code });
+  if (e.responseCode === 535 || e.responseCode === 534) {
+    return new AuthError(`the SMTP server rejected the login${e.response ? ` (${e.response})` : ''}`);
   }
-  return new ConnectorError(`sending failed: ${e?.response ?? errorMessage(err)}`);
+  if (e.responseCode === 421) {
+    return new ConnectorError(
+      `the SMTP server temporarily refused the connection${e.response ? ` (${e.response})` : ''}`,
+      { retryable: true, code: 'throttled' },
+    );
+  }
+  if (e.code === 'EENVELOPE')
+    return new ConnectorError(`the SMTP server refused a recipient: ${e.response ?? errorMessage(err)}`);
+  if (e.code === 'ECONNECTION' || e.code === 'ETIMEDOUT' || e.code === 'ESOCKET' || e.code === 'EDNS') {
+    return new ConnectorError(`cannot reach the SMTP server (${e.code}): ${errorMessage(err)}`, {
+      retryable: true,
+      code: e.code,
+    });
+  }
+  return new ConnectorError(`sending failed: ${e.response ?? errorMessage(err)}`);
 }
 
 export function createSmtpSender(c: MailAccountConfig): SmtpSender {

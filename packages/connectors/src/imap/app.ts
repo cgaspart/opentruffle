@@ -2,15 +2,20 @@ import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, ScheduleSpec,
 import type { SearchObject } from 'imapflow';
 import { z } from 'zod';
 import {
+  assertOutboundMimeSize,
   DOWNLOAD_ATTACHMENT_DESCRIPTION,
   downloadAttachmentArgs,
+  formatOutboundAttachments,
   MAX_EMAIL_ATTACHMENT_BYTES,
+  outboundAttachmentsArg,
   pickAttachment,
+  resolveOutboundAttachments,
   storeEmailAttachment,
 } from './attachments.js';
 import { type ImapSession, openImap, parseMessageId } from './client.js';
 import { fromHeader, loadMailConfig, MAIL_INSTALL_STEPS, type MailAccountConfig } from './config.js';
 import {
+  abortError,
   bareAddress,
   ConnectorError,
   defineTool,
@@ -19,6 +24,8 @@ import {
   parseCursor,
   result,
   UserInputError,
+  type WithRetryOptions,
+  withRetry,
 } from './kit.js';
 import {
   composeMime,
@@ -39,7 +46,7 @@ export const IMAP_APP_ID = 'dev.opentruffle.imap';
 
 export interface ImapAppOptions {
   /** Open an IMAP session (tests inject fakes). */
-  connect?: (cfg: MailAccountConfig, conn: ConnectionCtx) => Promise<ImapSession>;
+  connect?: (cfg: MailAccountConfig, conn: ConnectionCtx, signal?: AbortSignal) => Promise<ImapSession>;
   /** SMTP sender factory (tests inject fakes). */
   smtp?: (cfg: MailAccountConfig) => SmtpSender;
   /**
@@ -57,6 +64,20 @@ export interface ImapAppOptions {
   backfillMax?: number;
   /** Messages ingested per folder per pass at most (default 100). */
   maxPerCycle?: number;
+  /** Retries on transient/throttled IMAP connection failures (default 3). */
+  retries?: number;
+  /** First retry backoff delay in ms (default 1000). */
+  retryBaseMs?: number;
+  /** Cap on retry backoff delay in ms (default 15_000). */
+  retryMaxMs?: number;
+  /** Symmetric jitter fraction for retry delays (default 0.25). */
+  retryJitter?: number;
+  /** Injectable sleep for retry backoff tests. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Injectable PRNG for retry jitter tests. */
+  random?: () => number;
+  /** Maximum concurrent foreground IMAP sessions per connection (default 1). */
+  maxConcurrentSessions?: number;
   now?: () => number;
 }
 
@@ -80,18 +101,121 @@ export function imapUrl(cfg: MailAccountConfig, folder: string, uidValidity: str
 /** RFC 2392 `mid:` URL of a Message-ID. */
 export const midUrl = (messageId: string) => `mid:${encodeURIComponent(messageId.replace(/^<|>$/g, ''))}`;
 
+interface SemaphoreSlot {
+  active: number;
+  queue: {
+    resolve: () => void;
+    reject: (err: unknown) => void;
+    cleanup: () => void;
+  }[];
+}
+
+interface SessionLimiter {
+  run<T>(key: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T>;
+}
+
+/** Per-connection concurrency limiter for foreground IMAP sessions (aborts cleanly while queued). */
+function createSessionLimiter(maxConcurrent: number): SessionLimiter {
+  const limit = Number.isFinite(maxConcurrent) ? Math.max(1, Math.floor(maxConcurrent)) : 1;
+  const slots = new Map<string, SemaphoreSlot>();
+
+  const release = (key: string) => {
+    const slot = slots.get(key);
+    if (!slot) return;
+    const next = slot.queue.shift();
+    if (next) {
+      next.cleanup();
+      next.resolve();
+      return;
+    }
+    slot.active--;
+    if (slot.active <= 0 && slot.queue.length === 0) slots.delete(key);
+  };
+
+  const acquire = (key: string, signal?: AbortSignal): Promise<() => void> => {
+    if (signal?.aborted) return Promise.reject(signal.reason ?? abortError());
+    let slot = slots.get(key);
+    if (!slot) {
+      slot = { active: 0, queue: [] };
+      slots.set(key, slot);
+    }
+    let released = false;
+    const releaseOnce = () => {
+      if (released) return;
+      released = true;
+      release(key);
+    };
+    if (slot.active < limit) {
+      slot.active++;
+      return Promise.resolve(releaseOnce);
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = slot.queue.indexOf(waiter);
+        if (idx !== -1) slot.queue.splice(idx, 1);
+        if (slot.active <= 0 && slot.queue.length === 0) slots.delete(key);
+        reject(signal?.reason ?? abortError());
+      };
+      const waiter = {
+        resolve: () => resolve(releaseOnce),
+        reject,
+        cleanup: () => signal?.removeEventListener('abort', onAbort),
+      };
+      slot.queue.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
+  return {
+    async run<T>(key: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+      const done = await acquire(key, signal);
+      try {
+        return await fn();
+      } finally {
+        done();
+      }
+    },
+  };
+}
+
+function retryOptions(o: ImapAppOptions, signal?: AbortSignal): WithRetryOptions {
+  return {
+    retries: o.retries ?? 3,
+    baseMs: o.retryBaseMs ?? 1000,
+    maxMs: o.retryMaxMs ?? 15_000,
+    jitter: o.retryJitter ?? 0.25,
+    signal,
+    ...(o.sleep ? { sleep: o.sleep } : {}),
+    ...(o.random ? { random: o.random } : {}),
+  };
+}
+
+function connectWithRetry(
+  cfg: MailAccountConfig,
+  conn: ConnectionCtx,
+  o: ImapAppOptions,
+  signal?: AbortSignal,
+): Promise<ImapSession> {
+  const open = o.connect ?? ((c, cn, sig) => openImap(c, { log: cn.log, signal: sig }));
+  return withRetry(() => open(cfg, conn, signal), retryOptions(o, signal));
+}
+
 async function withSession<T>(
   conn: ConnectionCtx,
   o: ImapAppOptions,
+  limiter: SessionLimiter,
+  signal: AbortSignal | undefined,
   fn: (s: ImapSession, cfg: MailAccountConfig) => Promise<T>,
 ) {
-  const cfg = await loadMailConfig(conn);
-  const s = await (o.connect ?? ((c, cn) => openImap(c, { log: cn.log })))(cfg, conn);
-  try {
-    return await fn(s, cfg);
-  } finally {
-    await s.close();
-  }
+  return limiter.run(conn.connectionId, signal, async () => {
+    const cfg = await loadMailConfig(conn);
+    const s = await connectWithRetry(cfg, conn, o, signal);
+    try {
+      return await fn(s, cfg);
+    } finally {
+      await s.close();
+    }
+  });
 }
 
 const idArg = z.string().min(1).describe('Message id as returned by search, e.g. "INBOX:4211"');
@@ -122,13 +246,15 @@ const SendArgs = z.object({
   subject: z.string().max(998).optional().describe('Defaults to "Re: <original subject>" when replying'),
   body: z.string().min(1).describe('Plain-text body'),
   html: z.string().optional().describe('Optional HTML alternative of the body'),
+  attachments: outboundAttachmentsArg,
   reply_to_id: idArg.optional().describe('Message id to reply to (sets In-Reply-To/References)'),
   reply_all: z.boolean().default(false),
   quote_original: z.boolean().default(false),
 });
 type SendArgs = z.output<typeof SendArgs>;
 
-async function compose(s: ImapSession, cfg: MailAccountConfig, a: SendArgs) {
+async function compose(conn: ConnectionCtx, s: ImapSession, cfg: MailAccountConfig, a: SendArgs) {
+  const resolved = resolveOutboundAttachments(conn, a.attachments);
   const parent = a.reply_to_id ? await readOne(s, a.reply_to_id) : undefined;
   let to = a.to ?? [];
   let cc = a.cc ?? [];
@@ -149,22 +275,25 @@ async function compose(s: ImapSession, cfg: MailAccountConfig, a: SendArgs) {
     subject,
     text: parent && a.quote_original ? quoteParent(a.body, parent) : a.body,
     ...(a.html ? { html: a.html } : {}),
+    ...(resolved.attachments.length ? { attachments: resolved.attachments } : {}),
     ...(parent?.messageId ? { inReplyTo: parent.messageId, references: replyReferences(parent) } : {}),
     messageId: `<${crypto.randomUUID()}@${domain}>`,
   });
-  return { raw, to, cc, bcc, subject, parent };
+  assertOutboundMimeSize(raw);
+  return { raw, to, cc, bcc, subject, parent, attachments: resolved.summary };
 }
 
-function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
-  const session = <T>(fn: (s: ImapSession, cfg: MailAccountConfig) => Promise<T>) => withSession(conn, o, fn);
+function imapTools(conn: ConnectionCtx, o: ImapAppOptions, limiter: SessionLimiter): Tool[] {
+  const session = <T>(signal: AbortSignal | undefined, fn: (s: ImapSession, cfg: MailAccountConfig) => Promise<T>) =>
+    withSession(conn, o, limiter, signal, fn);
   return [
     defineTool(conn, {
       name: 'list_folders',
       description: 'List the mail folders with message and unread counts.',
       args: z.object({}),
       annotations: { readOnlyHint: true },
-      run: () =>
-        session(async (s) => {
+      run: (_a, ctx) =>
+        session(ctx.signal, async (s) => {
           const folders = await s.folders(true);
           const lines = folders.map(
             (f) =>
@@ -191,7 +320,7 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
       }),
       annotations: { readOnlyHint: true },
       run: (a, ctx) =>
-        session(async (s) => {
+        session(ctx.signal, async (s) => {
           const q: SearchObject = {};
           if (a.query) {
             if (s.gmail) q.gmraw = a.query;
@@ -228,8 +357,8 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
       description: 'Read one message (headers, plain-text body, attachment names) without marking it read.',
       args: z.object({ id: idArg }),
       annotations: { readOnlyHint: true },
-      run: (a) =>
-        session(async (s) => {
+      run: (a, ctx) =>
+        session(ctx.signal, async (s) => {
           const m = await readOne(s, a.id);
           return result(messageText(m), messageData(m));
         }),
@@ -239,8 +368,8 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
       description: DOWNLOAD_ATTACHMENT_DESCRIPTION,
       args: downloadAttachmentArgs(idArg),
       annotations: { readOnlyHint: true },
-      run: (a) =>
-        session(async (s) => {
+      run: (a, ctx) =>
+        session(ctx.signal, async (s) => {
           const m = await readOne(s, a.id);
           const { att } = pickAttachment(m, a);
           const p = parseMessageId(m.id)!;
@@ -256,12 +385,12 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
     defineTool(conn, {
       name: 'send_email',
       description:
-        'Send an email over SMTP from this account (a copy is saved to Sent). To reply, pass reply_to_id; recipients and subject default to the original.',
+        'Send an email over SMTP from this account (a copy is saved to Sent). To reply, pass reply_to_id; recipients and subject default to the original. Optionally attach files via attachments (pass attachment_ids from user uploads, download_attachment, workspace_attach, attachment_create, or ot.attach_file).',
       args: SendArgs,
       annotations: { readOnlyHint: false, destructiveHint: true },
       run: (a, ctx) =>
-        session(async (s, cfg) => {
-          const c = await compose(s, cfg, a);
+        session(ctx.signal, async (s, cfg) => {
+          const c = await compose(conn, s, cfg, a);
           ctx.progress('Sending');
           const sender = (o.smtp ?? createSmtpSender)(cfg);
           const recipients = [...c.to, ...c.cc, ...c.bcc].map(bareAddress);
@@ -284,28 +413,35 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
             const p = parseMessageId(a.reply_to_id!);
             if (p) await s.setFlags(p.folder, [p.uid], ['\\Answered'], []).catch(() => undefined);
           }
-          return result(`Sent "${c.subject}" to ${[...c.to, ...c.cc].join(', ') || '(bcc only)'}.${saved}`, {
+          const attText = formatOutboundAttachments(c.attachments);
+          return result(`Sent "${c.subject}" to ${[...c.to, ...c.cc].join(', ') || '(bcc only)'}${attText}.${saved}`, {
             to: c.to,
             cc: c.cc,
             subject: c.subject,
             accepted: info.accepted,
+            attachments: c.attachments,
+            attachment_count: c.attachments.length,
           });
         }),
     }),
     defineTool(conn, {
       name: 'save_draft',
-      description: 'Save an email to the Drafts folder (same arguments as send_email) for the user to review.',
+      description:
+        'Save an email to the Drafts folder (same arguments as send_email, including optional attachments via attachment_ids from user uploads, download_attachment, workspace_attach, attachment_create, or ot.attach_file) for the user to review.',
       args: SendArgs,
       annotations: { readOnlyHint: false, destructiveHint: false },
-      run: (a) =>
-        session(async (s, cfg) => {
-          const c = await compose(s, cfg, a);
+      run: (a, ctx) =>
+        session(ctx.signal, async (s, cfg) => {
+          const c = await compose(conn, s, cfg, a);
           const drafts = await s.specialFolder('\\Drafts');
           if (!drafts) throw new ConnectorError('this mailbox has no Drafts folder');
           const uid = await s.append(drafts, c.raw, ['\\Draft', '\\Seen']);
-          return result(`Draft "${c.subject}" saved to ${drafts}.`, {
+          const attText = formatOutboundAttachments(c.attachments);
+          return result(`Draft "${c.subject}" saved to ${drafts}${attText}.`, {
             folder: drafts,
             ...(uid ? { id: `${drafts}:${uid}` } : {}),
+            attachments: c.attachments,
+            attachment_count: c.attachments.length,
           });
         }),
     }),
@@ -314,8 +450,8 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
       description: 'Move messages to another folder. Use to_folder "archive" for the archive folder.',
       args: z.object({ ids: idsArg, to_folder: z.string().min(1) }),
       annotations: { readOnlyHint: false, destructiveHint: false },
-      run: (a) =>
-        session(async (s) => {
+      run: (a, ctx) =>
+        session(ctx.signal, async (s) => {
           let dest = a.to_folder;
           if (/^archive$/i.test(dest)) {
             dest = (await s.specialFolder(s.gmail ? '\\All' : '\\Archive')) ?? dest;
@@ -340,8 +476,8 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
       description: 'Mark messages read/unread and/or flagged/unflagged.',
       args: z.object({ ids: idsArg, read: z.boolean().optional(), flagged: z.boolean().optional() }),
       annotations: { readOnlyHint: false, destructiveHint: false },
-      run: (a) =>
-        session(async (s) => {
+      run: (a, ctx) =>
+        session(ctx.signal, async (s) => {
           if (a.read === undefined && a.flagged === undefined) throw new UserInputError('nothing to change');
           const add: string[] = [];
           const remove: string[] = [];
@@ -356,8 +492,8 @@ function imapTools(conn: ConnectionCtx, o: ImapAppOptions): Tool[] {
       description: 'Move messages to the Trash folder.',
       args: z.object({ ids: idsArg }),
       annotations: { readOnlyHint: false, destructiveHint: true },
-      run: (a) =>
-        session(async (s) => {
+      run: (a, ctx) =>
+        session(ctx.signal, async (s) => {
           const trash = await s.specialFolder('\\Trash');
           if (!trash) throw new ConnectorError('this mailbox has no Trash folder');
           let n = 0;
@@ -386,7 +522,7 @@ async function imapCycle(
   let state: ImapCursor = parseCursor(conn.cursor.get(), ImapCursor) ?? { v: 1, synced_at: 0, folders: {} };
   return guardCycle(conn, progress, signal, async () => {
     const cfg = await loadMailConfig(conn);
-    const s = await (o.connect ?? ((c, cn) => openImap(c, { log: cn.log })))(cfg, conn);
+    const s = await connectWithRetry(cfg, conn, o, signal);
     try {
       const catchUp = async () => {
         const next: ImapCursor = { v: 1, synced_at: now(), folders: { ...state.folders } };
@@ -487,6 +623,7 @@ async function catchUpFolder(
 
 export function createImapApp(o: ImapAppOptions = {}): BuiltinApp {
   const idle = o.idle ?? true;
+  const limiter = createSessionLimiter(o.maxConcurrentSessions ?? 1);
   return {
     manifest: {
       manifest_version: 1,
@@ -501,7 +638,7 @@ export function createImapApp(o: ImapAppOptions = {}): BuiltinApp {
       categories: ['email'],
       requires_internet: true,
     },
-    foreground: (conn) => imapTools(conn, o),
+    foreground: (conn) => imapTools(conn, o, limiter),
     background: {
       defaultSchedule: idle
         ? { kind: 'always', restart_backoff: '30s' }

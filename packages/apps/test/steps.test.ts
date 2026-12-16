@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import type { BuiltinApp } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { StoredSecrets } from '../src/connections.js';
-import { type AppsModule, createProcessRunner, planUnits } from '../src/index.js';
+import { type AppsModule, createProcessRunner, DEVICE_EXPIRED_ERROR, planUnits } from '../src/index.js';
 import { parseManifest } from '../src/manifest.js';
-import { startDeviceAuthorization } from '../src/oauth.js';
+import { pollDeviceToken, startDeviceAuthorization } from '../src/oauth.js';
 import { apps, type Harness, harness, json } from './helpers.js';
 
 describe('planUnits', () => {
@@ -213,6 +213,429 @@ describe('device authorization responses', () => {
       expect(d.expires_at, JSON.stringify(bad)).toBeGreaterThan(1000);
       expect(d.expires_at, JSON.stringify(bad)).toBeLessThanOrEqual(1000 + 86_400_000);
     }
+  });
+
+  it('parses form-encoded device responses and includes error_description in failures', async () => {
+    const formRes = await startDeviceAuthorization(
+      { url: 'https://github.com/login/device/code', clientId: 'Ov23liTest', scopes: ['repo'] },
+      {
+        fetch: (async () =>
+          new Response(
+            'device_code=gh-dev&user_code=GH12-3456&verification_uri=https%3A%2F%2Fgithub.com%2Flogin%2Fdevice&expires_in=900&interval=5',
+            { status: 200, headers: { 'content-type': 'application/x-www-form-urlencoded' } },
+          )) as typeof fetch,
+        now: () => 2000,
+        dev: false,
+      },
+    );
+    expect(formRes).toEqual({
+      device_code: 'gh-dev',
+      user_code: 'GH12-3456',
+      verification_uri: 'https://github.com/login/device',
+      expires_at: 2000 + 900_000,
+      interval_ms: 5000,
+    });
+
+    await expect(
+      startDeviceAuthorization(
+        { url: 'https://github.com/login/device/code', clientId: 'Ov23liBad', scopes: [] },
+        {
+          fetch: (async () =>
+            json(
+              { error: 'unauthorized_client', error_description: 'The device flow is not enabled for this app.' },
+              400,
+            )) as typeof fetch,
+          now: () => 0,
+          dev: false,
+        },
+      ),
+    ).rejects.toThrow(/unauthorized_client.*device flow is not enabled/);
+
+    // pollDeviceToken surfaces slow_down intervalSec and expired_token distinctly on HTTP 200 (GitHub).
+    const slow = await pollDeviceToken(
+      { tokenUrl: 'https://github.com/login/oauth/access_token', clientId: 'Ov23li', deviceCode: 'd' },
+      {
+        fetch: (async () => json({ error: 'slow_down', interval: 15 }, 200)) as typeof fetch,
+        now: () => 0,
+        dev: false,
+      },
+    );
+    expect(slow).toEqual({ pending: true, slowDown: true, intervalSec: 15 });
+
+    const exp = await pollDeviceToken(
+      { tokenUrl: 'https://github.com/login/oauth/access_token', clientId: 'Ov23li', deviceCode: 'd' },
+      {
+        fetch: (async () =>
+          json({ error: 'expired_token', error_description: 'This device_code has expired.' }, 200)) as typeof fetch,
+        now: () => 0,
+        dev: false,
+      },
+    );
+    expect(exp).toEqual({ expired: true });
+  });
+});
+
+describe('device_code optional client_id, GitHub HTTP 200, expiry/restart, transient errors & upgrade', () => {
+  let h: Harness;
+  let m: AppsModule;
+
+  afterEach(async () => {
+    await m?.close();
+    h?.cleanup();
+  });
+
+  const makeDeviceApp = (clientId?: string): BuiltinApp => ({
+    manifest: {
+      manifest_version: 1,
+      bundle_id: 'dev.opentruffle.test.gh',
+      name: 'GitHub Test',
+      connections: 'multi',
+      foreground: { mcp: { port: 0, path: '/' } },
+      requires_internet: true,
+      install_steps: [
+        {
+          type: 'device_code',
+          scope: 'connection',
+          provider: {
+            device_authorization_url: 'https://github.com/login/device/code',
+            token_url: 'https://github.com/login/oauth/access_token',
+            ...(clientId ? { client_id: clientId } : {}),
+            scopes: ['repo', 'notifications'],
+          },
+        },
+        { type: 'welcome', markdown: 'Connected.' },
+      ],
+    },
+    foreground: () => [],
+  });
+
+  it('prompts a 1-field client_id form when omitted, saves deviceClientId, and starts Device Flow', async () => {
+    const seenClientIds: string[] = [];
+    const pollResponses: Response[] = [
+      json({ error: 'authorization_pending' }, 200),
+      json({ access_token: 'gho_abc', token_type: 'bearer', scope: 'repo,notifications' }, 200),
+    ];
+    h = harness({ builtinApps: [makeDeviceApp()] });
+    m = apps(h, {
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const form = new URLSearchParams(String(init?.body ?? ''));
+        if (url === 'https://github.com/login/device/code') {
+          seenClientIds.push(form.get('client_id') ?? '');
+          return json({
+            device_code: 'gh-dev-1',
+            user_code: 'ABCD-1234',
+            verification_uri: 'https://github.com/login/device',
+            expires_in: 900,
+            interval: 5,
+          });
+        }
+        if (url === 'https://github.com/login/oauth/access_token') {
+          expect(form.get('client_id')).toBe('Ov23liUser123');
+          return pollResponses.shift() ?? json({ error: 'authorization_pending' }, 200);
+        }
+        throw new TypeError(`unexpected fetch ${url}`);
+      }) as typeof fetch,
+    });
+
+    const s = await m.install({ source: 'dev.opentruffle.test.gh' });
+    let cur = (await m.installer.settled(s.id))!;
+    expect(cur.status).toBe('awaiting_user');
+    expect(cur.prompt?.type).toBe('form');
+    if (cur.prompt?.type === 'form') {
+      expect(cur.prompt.fields).toHaveLength(1);
+      expect(cur.prompt.fields[0]).toMatchObject({ id: 'client_id', label: 'OAuth App Client ID', secret: false });
+      expect(cur.prompt.fields[0]!.help).toMatch(/Device Flow/i);
+    }
+
+    // Blank client_id is rejected and keeps the 1-field form.
+    await m.installer.answer(s.id, { client_id: '   ' });
+    cur = (await m.installer.settled(s.id))!;
+    expect(cur.status).toBe('awaiting_user');
+    expect(cur.error).toBe('OAuth App Client ID is required');
+    expect(cur.prompt?.type).toBe('form');
+
+    // Submitting a client_id starts Device Flow immediately.
+    await m.installer.answer(s.id, { client_id: '  Ov23liUser123  ' });
+    cur = (await m.installer.settled(s.id))!;
+    expect(seenClientIds).toEqual(['Ov23liUser123']);
+    expect(cur.error).toBeNull();
+    expect(cur.prompt).toMatchObject({
+      type: 'device_code',
+      verification_uri: 'https://github.com/login/device',
+      user_code: 'ABCD-1234',
+    });
+
+    await h.clock.advanceAsync(5_000);
+    await m.installer.settled(s.id);
+    await h.clock.advanceAsync(5_000);
+    cur = (await m.installer.settled(s.id))!;
+    expect(cur.status).toBe('done');
+    const conn = m.repo.connection(cur.connection_id!)!;
+    const secrets = (await m.vault.get(conn.vault_ref!)) as unknown as StoredSecrets;
+    expect(secrets.oauth).toMatchObject({ access_token: 'gho_abc' });
+    expect(secrets.client).toMatchObject({ client_id: 'Ov23liUser123' });
+  });
+
+  it('honours GitHub HTTP 200 authorization_pending, slow_down interval, and expired_token + restart', async () => {
+    let deviceSeq = 0;
+    let pollCount = 0;
+    const pollResponses: Response[] = [
+      json({ error: 'authorization_pending' }, 200),
+      json({ error: 'slow_down', interval: 15 }, 200),
+      json({ error: 'expired_token', error_description: 'This device_code has expired.' }, 200),
+      json({ access_token: 'gho_fresh', token_type: 'bearer', scope: 'repo,notifications' }, 200),
+    ];
+    h = harness({ builtinApps: [makeDeviceApp('Ov23liBuiltIn')] });
+    m = apps(h, {
+      fetch: (async (input: string | URL | Request) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url === 'https://github.com/login/device/code') {
+          deviceSeq++;
+          return json({
+            device_code: `dev-${deviceSeq}`,
+            user_code: `CODE-000${deviceSeq}`,
+            verification_uri: 'https://github.com/login/device',
+            expires_in: 600,
+            interval: 5,
+          });
+        }
+        if (url === 'https://github.com/login/oauth/access_token') {
+          pollCount++;
+          return pollResponses.shift() ?? json({ error: 'authorization_pending' }, 200);
+        }
+        throw new TypeError(`unexpected fetch ${url}`);
+      }) as typeof fetch,
+    });
+
+    const s = await m.install({ source: 'dev.opentruffle.test.gh' });
+    let cur = (await m.installer.settled(s.id))!;
+    expect(cur.prompt).toMatchObject({ type: 'device_code', user_code: 'CODE-0001' });
+
+    // Poll 1: authorization_pending (5s).
+    await h.clock.advanceAsync(5_000);
+    await m.installer.settled(s.id);
+    expect(pollCount).toBe(1);
+
+    // Poll 2: slow_down with server interval=15 (15s > 5s+5s).
+    await h.clock.advanceAsync(5_000);
+    await m.installer.settled(s.id);
+    expect(pollCount).toBe(2);
+
+    // Must not poll after 10s or 14.999s — respects server interval of 15s.
+    await h.clock.advanceAsync(14_999);
+    await m.installer.settled(s.id);
+    expect(pollCount).toBe(2);
+
+    // Poll 3 at 15s: expired_token -> stops polling, keeps device_code prompt, sets error.
+    await h.clock.advanceAsync(1);
+    cur = (await m.installer.settled(s.id))!;
+    expect(pollCount).toBe(3);
+    expect(cur.status).toBe('awaiting_user');
+    expect(cur.error).toBe(DEVICE_EXPIRED_ERROR);
+    expect(cur.prompt).toMatchObject({ type: 'device_code', user_code: 'CODE-0001' });
+
+    // Polling has stopped: advancing the clock makes no further token requests.
+    await h.clock.advanceAsync(60_000);
+    await m.installer.settled(s.id);
+    expect(pollCount).toBe(3);
+
+    // Restarting requests a fresh device code and resumes polling.
+    await m.installer.answer(s.id, { restart: true });
+    cur = (await m.installer.settled(s.id))!;
+    expect(cur.status).toBe('awaiting_user');
+    expect(cur.error).toBeNull();
+    expect(cur.prompt).toMatchObject({ type: 'device_code', user_code: 'CODE-0002' });
+
+    await h.clock.advanceAsync(5_000);
+    cur = (await m.installer.settled(s.id))!;
+    expect(pollCount).toBe(4);
+    expect(cur.status).toBe('done');
+  });
+
+  it('handles local expiry cleanly and preserves user-supplied deviceClientId on restart', async () => {
+    let deviceSeq = 0;
+    let pollCount = 0;
+    h = harness({ builtinApps: [makeDeviceApp()] });
+    m = apps(h, {
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const form = new URLSearchParams(String(init?.body ?? ''));
+        if (url === 'https://github.com/login/device/code') {
+          expect(form.get('client_id')).toBe('Ov23liSticky');
+          deviceSeq++;
+          return json({
+            device_code: `dev-${deviceSeq}`,
+            user_code: `LOC-000${deviceSeq}`,
+            verification_uri: 'https://github.com/login/device',
+            expires_in: 4,
+            interval: 5,
+          });
+        }
+        if (url === 'https://github.com/login/oauth/access_token') {
+          pollCount++;
+          return json({ access_token: 'gho_after_restart', token_type: 'bearer' }, 200);
+        }
+        throw new TypeError(`unexpected fetch ${url}`);
+      }) as typeof fetch,
+    });
+
+    const s = await m.install({ source: 'dev.opentruffle.test.gh' });
+    await m.installer.settled(s.id);
+    await m.installer.answer(s.id, { client_id: 'Ov23liSticky' });
+    let cur = (await m.installer.settled(s.id))!;
+    expect(cur.prompt).toMatchObject({ type: 'device_code', user_code: 'LOC-0001' });
+
+    // First poll fires at +5s, past expires_in=4s -> local expiry without calling token endpoint.
+    await h.clock.advanceAsync(5_000);
+    cur = (await m.installer.settled(s.id))!;
+    expect(pollCount).toBe(0);
+    expect(cur.status).toBe('awaiting_user');
+    expect(cur.error).toBe(DEVICE_EXPIRED_ERROR);
+    expect(cur.prompt).toMatchObject({ type: 'device_code', user_code: 'LOC-0001' });
+
+    // Restarting reuses saved deviceClientId without re-showing the client_id form.
+    await m.installer.answer(s.id, { restart: true });
+    cur = (await m.installer.settled(s.id))!;
+    expect(deviceSeq).toBe(2);
+    expect(cur.error).toBeNull();
+    expect(cur.prompt).toMatchObject({ type: 'device_code', user_code: 'LOC-0002' });
+  });
+
+  it('tolerates up to 5 consecutive transient 5xx/network errors and resets on pending', async () => {
+    const outcomes: Array<() => Response | Promise<Response>> = [
+      () => new Response('Bad Gateway', { status: 502 }),
+      () => Promise.reject(new TypeError('fetch failed')),
+      () => json({ error: 'server_error' }, 503),
+      () => new Response('Gateway Timeout', { status: 504 }),
+      () => new Response('Unavailable', { status: 503 }),
+      // 5 consecutive transient errors tolerated; next pending resets the counter to 0.
+      () => json({ error: 'authorization_pending' }, 200),
+      // 2 more transient errors still tolerated because counter reset!
+      () => new Response('Unavailable', { status: 503 }),
+      () => Promise.reject(new TypeError('network reset')),
+      () => json({ access_token: 'gho_resilient', token_type: 'bearer' }, 200),
+    ];
+    h = harness({ builtinApps: [makeDeviceApp('Ov23liBuiltIn')] });
+    m = apps(h, {
+      fetch: (async (input: string | URL | Request) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url === 'https://github.com/login/device/code') {
+          return json({
+            device_code: 'dev-1',
+            user_code: 'TRY-0001',
+            verification_uri: 'https://github.com/login/device',
+            expires_in: 600,
+            interval: 5,
+          });
+        }
+        if (url === 'https://github.com/login/oauth/access_token') {
+          return (outcomes.shift() ?? (() => new Response('Unavailable', { status: 503 })))();
+        }
+        throw new TypeError(`unexpected fetch ${url}`);
+      }) as typeof fetch,
+    });
+
+    const s = await m.install({ source: 'dev.opentruffle.test.gh' });
+    await m.installer.settled(s.id);
+    for (let i = 0; i < 8; i++) {
+      await h.clock.advanceAsync(5_000);
+      const mid = (await m.installer.settled(s.id))!;
+      expect(mid.status).toBe('awaiting_user');
+    }
+    await h.clock.advanceAsync(5_000);
+    const done = (await m.installer.settled(s.id))!;
+    expect(done.status).toBe('done');
+
+    // Now verify 6 consecutive transient errors surface an error.
+    const s2 = await m.install({ source: 'dev.opentruffle.test.gh' });
+    await m.installer.settled(s2.id);
+    for (let i = 0; i < 5; i++) {
+      await h.clock.advanceAsync(5_000);
+      expect((await m.installer.settled(s2.id))!.status).toBe('awaiting_user');
+    }
+    await h.clock.advanceAsync(5_000);
+    const failed = (await m.installer.settled(s2.id))!;
+    expect(failed.status).toBe('error');
+    expect(failed.error).toMatch(/503/);
+  });
+
+  it('fromInstalled prefers live built-in manifest steps over stale SQLite manifest on reconnect & addConnection', async () => {
+    const liveBuiltin = makeDeviceApp('Ov23liLive');
+    h = harness({ builtinApps: [liveBuiltin] });
+    m = apps(h, {
+      fetch: (async (input: string | URL | Request) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url === 'https://github.com/login/device/code') {
+          return json({
+            device_code: 'dev-live',
+            user_code: 'LIVE-9999',
+            verification_uri: 'https://github.com/login/device',
+            expires_in: 600,
+            interval: 5,
+          });
+        }
+        if (url === 'https://github.com/login/oauth/access_token') {
+          return json({ error: 'authorization_pending' }, 200);
+        }
+        throw new TypeError(`unexpected fetch ${url}`);
+      }) as typeof fetch,
+    });
+
+    // Seed an existing SQLite install whose persisted manifest still has the legacy `oauth` step.
+    const staleManifest = {
+      ...liveBuiltin.manifest,
+      install_steps: [
+        { type: 'oauth', scope: 'connection', provider: { discover: true, scopes: ['repo'] }, pkce: true },
+      ],
+    };
+    m.repo.insertApp({
+      id: liveBuiltin.manifest.bundle_id,
+      name: liveBuiltin.manifest.name,
+      version: '1.0.0',
+      source: 'builtin',
+      manifest: staleManifest as never,
+      image_digest: null,
+    });
+    m.repo.upsertRuntime({
+      app_id: liveBuiltin.manifest.bundle_id,
+      runner: 'builtin',
+      source_ref: liveBuiltin.manifest.bundle_id,
+      image_ref: null,
+      source_dir: null,
+      install_config: {},
+    });
+    const vaultRef = 'connection:conn-legacy-gh';
+    await m.vault.put(vaultRef, { values: {}, oauth: { access_token: 'old', token_type: 'Bearer' } });
+    m.repo.insertConnection({
+      id: 'conn-legacy-gh',
+      app_id: liveBuiltin.manifest.bundle_id,
+      label: 'default',
+      permission: 'default',
+      vault_ref: vaultRef,
+    });
+
+    // Reconnect upgrades to the live built-in's device_code step (not stale oauth!).
+    const reconn = await m.installer.reconnect('conn-legacy-gh');
+    const reconnSettled = (await m.installer.settled(reconn.id))!;
+    expect(reconnSettled.status).toBe('awaiting_user');
+    expect(reconnSettled.prompt).toMatchObject({
+      type: 'device_code',
+      verification_uri: 'https://github.com/login/device',
+      user_code: 'LIVE-9999',
+    });
+    await m.installer.cancel(reconn.id);
+
+    // Adding a second account also uses the live built-in's device_code step.
+    const added = await m.installer.addConnection(liveBuiltin.manifest.bundle_id, 'work');
+    const addedSettled = (await m.installer.settled(added.id))!;
+    expect(addedSettled.status).toBe('awaiting_user');
+    expect(addedSettled.prompt).toMatchObject({
+      type: 'device_code',
+      verification_uri: 'https://github.com/login/device',
+      user_code: 'LIVE-9999',
+    });
+    await m.installer.cancel(added.id);
   });
 });
 

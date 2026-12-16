@@ -209,14 +209,14 @@ describe('token estimate', () => {
 describe('compaction rescue', () => {
   const long = (i: number) => `Message number ${i}: ${'lorem ipsum dolor sit amet '.repeat(12)}`;
 
-  // The test system prompt and JSON toolset alone are ~2.4K tokens; 24 long nodes add ~2.2K.
+  // The test system prompt and JSON toolset alone are ~3.1K tokens; 24 long nodes add ~2.2K.
   it('compacts before the run when the context is over the request limit', async () => {
     h = await harness({
       limits: {
-        compactionTriggerTokens: 3200,
+        compactionTriggerTokens: 4000,
         compactionChunkTokens: 500,
         summaryRecompactTokens: 100_000,
-        contextLimitTokens: 3600,
+        contextLimitTokens: 4400,
       },
     });
     // Context grew between runs (e.g. ingest, appended nodes): far above the request limit.
@@ -224,13 +224,13 @@ describe('compaction rescue', () => {
       h.agent.appendNode(MAIN, { role: 'user', kind: 'message', content: long(i) });
       h.agent.appendNode(MAIN, { role: 'assistant', kind: 'message', content: `Echo: ${long(i)}` });
     }
-    expect(h.agent.assembler.activeTokens(h.agent.threads.require(MAIN))).toBeGreaterThan(3600);
+    expect(h.agent.assembler.activeTokens(h.agent.threads.require(MAIN))).toBeGreaterThan(4400);
     const { runId } = await h.agent.send(MAIN, { text: 'and now?' });
     const out = await h.agent.waitRun(runId, { timeoutMs: 10_000 });
     expect(out.run.status).toBe('ok');
     const summaries = h.agent.nodes.query("SELECT * FROM nodes WHERE thread_id = 0 AND kind = 'summary'");
     expect(summaries.length).toBeGreaterThanOrEqual(2);
-    expect(h.agent.assembler.activeTokens(h.agent.threads.require(MAIN))).toBeLessThan(3600);
+    expect(h.agent.assembler.activeTokens(h.agent.threads.require(MAIN))).toBeLessThan(4400);
   });
 
   it('fails an oversized step with a clear error and queues compaction after any terminal status', async () => {
@@ -272,7 +272,7 @@ describe('compaction rescue', () => {
   it('the compaction job keeps compacting until the thread is below the trigger', async () => {
     h = await harness({
       recover: false,
-      limits: { compactionTriggerTokens: 3500, compactionChunkTokens: 400, summaryRecompactTokens: 100_000 },
+      limits: { compactionTriggerTokens: 4300, compactionChunkTokens: 400, summaryRecompactTokens: 100_000 },
     });
     for (let i = 0; i < 12; i++) {
       h.agent.appendNode(MAIN, { role: 'user', kind: 'message', content: long(i) });

@@ -15,12 +15,17 @@ export class ConnectorError extends Error {
   readonly auth: boolean;
   readonly retryable: boolean;
   readonly code: string | undefined;
-  constructor(message: string, o: { status?: number; auth?: boolean; retryable?: boolean; code?: string } = {}) {
+  readonly retryAfterMs: number | undefined;
+  constructor(
+    message: string,
+    o: { status?: number; auth?: boolean; retryable?: boolean; code?: string; retryAfterMs?: number } = {},
+  ) {
     super(message);
     this.status = o.status;
     this.auth = o.auth ?? false;
     this.retryable = o.retryable ?? false;
     this.code = o.code;
+    this.retryAfterMs = o.retryAfterMs;
   }
 }
 
@@ -133,21 +138,38 @@ export function abortError(): Error {
   return e;
 }
 
+export interface WithRetryOptions {
+  retries?: number;
+  baseMs?: number;
+  maxMs?: number;
+  /** Symmetric jitter fraction in [0, 1] (default 0 for deterministic delays). */
+  jitter?: number;
+  signal?: AbortSignal | undefined;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  random?: () => number;
+}
+
 /** Run `fn`, retrying `retryable` ConnectorErrors with exponential backoff (or the server's hint). */
-export async function withRetry<T>(
-  fn: () => Promise<T>,
-  o: { retries?: number; baseMs?: number; signal?: AbortSignal | undefined } = {},
-): Promise<T> {
+export async function withRetry<T>(fn: () => Promise<T>, o: WithRetryOptions = {}): Promise<T> {
   const retries = o.retries ?? 3;
   const base = o.baseMs ?? 500;
+  const maxMs = o.maxMs ?? 30_000;
+  const jitter = Math.min(1, Math.max(0, o.jitter ?? 0));
+  const wait = o.sleep ?? sleep;
+  const random = o.random ?? Math.random;
   for (let attempt = 0; ; attempt++) {
+    if (o.signal?.aborted) throw o.signal.reason ?? abortError();
     try {
       return await fn();
     } catch (err) {
       if (!(err instanceof ConnectorError) || !err.retryable || attempt >= retries || o.signal?.aborted) throw err;
-      const hint = (err as ConnectorError & { retryAfterMs?: number }).retryAfterMs;
-      const delay = hint !== undefined ? Math.min(hint, 30_000) : base * 2 ** attempt;
-      await sleep(delay, o.signal);
+      const hint = err.retryAfterMs;
+      const baseDelay =
+        hint !== undefined && Number.isFinite(hint)
+          ? Math.min(maxMs, Math.max(0, hint))
+          : Math.min(maxMs, base * 2 ** attempt);
+      const delay = jitter > 0 ? Math.max(0, Math.round(baseDelay * (1 - jitter + random() * 2 * jitter))) : baseDelay;
+      await wait(delay, o.signal);
     }
   }
 }

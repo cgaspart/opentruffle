@@ -406,6 +406,50 @@ export interface AttachmentWriter {
    */
   putFile(path: string, o?: AttachmentPut & { move?: boolean }): Promise<AttachmentMeta>;
   get(id: string): AttachmentMeta | undefined;
+  /**
+   * Read the raw bytes of a stored attachment, or `null` if the blob file is missing on disk.
+   * Throws when `maxBytes` is supplied and the blob exceeds it.
+   */
+  read(id: string, o?: { maxBytes?: number }): Uint8Array | null;
+}
+
+/** One entry in the persistent shared workspace (`<dataDir>/workspace`). */
+export interface WorkspaceFileEntry {
+  /** Workspace-relative POSIX path (never leading `/`, never `..`). */
+  path: string;
+  kind: 'file' | 'dir';
+  bytes: number;
+  mtime: number;
+}
+
+/**
+ * Persistent shared file workspace (`<dataDir>/workspace`, mounted as `/workspace` inside sandbox
+ * executions). Bridges chat attachments, agent tools, and sandbox runs without exposing raw
+ * content-addressed blobs or host paths.
+ */
+export interface WorkspacePort {
+  /** Absolute host directory backing the persistent shared workspace. */
+  readonly rootDir: string;
+  /** Resolve a workspace-relative path safely (rejecting traversal, symlinks and escape). */
+  resolve(relPath: string): string;
+  /** List files and directories under `relDir` (default: workspace root). */
+  list(relDir?: string, o?: { recursive?: boolean; limit?: number }): WorkspaceFileEntry[];
+  /** Read raw file bytes safely (O_NOFOLLOW + containment + maxBytes cap). */
+  readBytes(relPath: string, o?: { maxBytes?: number }): Uint8Array;
+  /** Write raw file bytes atomically (enforcing per-file and workspace quotas). */
+  writeBytes(relPath: string, bytes: Uint8Array): WorkspaceFileEntry;
+  /** Remove a file or directory inside the workspace. Returns true if something was removed. */
+  remove(relPath: string, o?: { recursive?: boolean }): boolean;
+  /**
+   * Copy a stored attachment into the workspace (default: `uploads/<safe-name>` or `dest`) so
+   * sandbox code and workspace tools can read/process it directly on disk.
+   */
+  stageAttachment(attachmentId: string, dest?: string): { entry: WorkspaceFileEntry; meta: AttachmentMeta };
+  /**
+   * Promote a workspace file into AttachmentStore via `putFile()` (zero stdio base64 overhead,
+   * supporting files up to MAX_ATTACHMENT_BYTES).
+   */
+  exportAttachment(relPath: string, o?: AttachmentPut): Promise<AttachmentMeta>;
 }
 
 /** AgentApi.updateNode: the fields other packages may change on a stored node. */
@@ -691,11 +735,15 @@ export interface AgentDeps extends KernelDeps {
    */
   dream?: () => Pick<DreamApi, 'status' | 'wake' | 'noteActivity'>;
   blobsDir: string;
+  /** Persistent shared workspace root (`<dataDir>/workspace`). When set, registers `workspace_*` tools. */
+  workspaceDir?: string;
 }
 export type AgentModule = AgentApi & {
   tools: ToolRegistry;
   gate: PermissionGate;
   attachments: AttachmentWriter;
+  /** Persistent shared workspace (`<dataDir>/workspace`), handed to sandbox as `SandboxDeps.workspace`. */
+  workspace?: WorkspacePort;
   /** Convo's setup and sign-in prompts, handed to apps as AppsDeps.convo. */
   userActions: UserActionsPort;
 };
@@ -764,6 +812,8 @@ export interface SandboxDeps extends KernelDeps {
   sink: ContextSink;
   /** Blob store for files self-authored tools attach via `ot.attach()` (the agent's). */
   attachments?: AttachmentWriter;
+  /** Persistent shared workspace mounted at `/workspace` inside sandbox runs (the agent's). */
+  workspace?: WorkspacePort;
 }
 export type CreateSandbox = (deps: SandboxDeps) => SandboxApi;
 

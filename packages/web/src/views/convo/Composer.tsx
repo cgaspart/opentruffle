@@ -32,7 +32,7 @@ interface Upload {
 }
 
 const RUN_MODE_PREF = 'composer.run-mode';
-const MAX_FILE_BYTES = 200 * 1024 * 1024;
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 function ReplyPreview({ nodeId, onClear }: { nodeId: number; onClear: () => void }) {
   const { data: node } = useNode(nodeId);

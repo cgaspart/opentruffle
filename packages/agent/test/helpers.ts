@@ -45,6 +45,7 @@ export interface Harness {
   settings: SettingsRepo;
   chat: ChatEngine;
   blobsDir: string;
+  workspaceDir: string;
   events: BusEvent[];
   logs: ReturnType<typeof createMemoryLogger>['records'];
   close(): Promise<void>;
@@ -80,6 +81,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
   const engine = createLlamaCppEngine({ clock: systemClock, log, config, baseUrl: srv.url, retries: 0 });
   const chat = o.wrapChat ? o.wrapChat(engine) : engine;
   const blobsDir = mkdtempSync(join(tmpdir(), 'ot-agent-blobs-'));
+  const workspaceDir = mkdtempSync(join(tmpdir(), 'ot-agent-workspace-'));
   const events: BusEvent[] = [];
   bus.on('*', (e) => events.push(e));
   const ids = createIdGenerator(clock);
@@ -93,6 +95,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
     config,
     chat,
     blobsDir,
+    workspaceDir,
     newId: () => ids(),
     ...(o.memory ? { memory: o.memory } : {}),
     ...(o.retriever ? { retriever: o.retriever } : {}),
@@ -116,6 +119,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
     settings,
     chat,
     blobsDir,
+    workspaceDir,
     events,
     logs: records,
     async close() {
@@ -123,6 +127,7 @@ export async function harness(o: HarnessOptions = {}): Promise<Harness> {
       await srv.close();
       db.close();
       rmSync(blobsDir, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
     },
   };
 }

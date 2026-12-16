@@ -16,6 +16,7 @@ export function fakeImap(o: { gmail?: boolean } = {}) {
   const folders = new Map<string, Folder>();
   const events = new EventEmitter();
   const log: string[] = [];
+  const appended: { folder: string; raw: Buffer; flags: string[]; uid: number }[] = [];
   let closed = 0;
   const folder = (path: string) => {
     const f = folders.get(path);
@@ -95,8 +96,15 @@ export function fakeImap(o: { gmail?: boolean } = {}) {
     },
     async append(path, raw, flags) {
       log.push(`append ${path} ${flags.join(' ')} ${raw.length}`);
-      const text = raw.toString('utf8');
-      return deliver(path, { subject: /^Subject: (.*)$/m.exec(text)?.[1] ?? '', text, labels: [path, ...flags] });
+      const copy = Buffer.from(raw);
+      const text = copy.toString('utf8');
+      const uid = deliver(path, {
+        subject: /^Subject: ([^\r\n]*)/m.exec(text)?.[1]?.trim() ?? '',
+        text,
+        labels: [path, ...flags],
+      });
+      appended.push({ folder: path, raw: copy, flags: [...flags], uid });
+      return uid;
     },
     async move(path, uids, dest) {
       log.push(`move ${path} ${uids.join(',')} -> ${dest}`);
@@ -145,5 +153,5 @@ export function fakeImap(o: { gmail?: boolean } = {}) {
       closed++;
     },
   };
-  return { session, folders, addFolder, deliver, events, log, closed: () => closed };
+  return { session, folders, addFolder, deliver, events, log, appended, closed: () => closed };
 }

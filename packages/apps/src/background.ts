@@ -253,16 +253,47 @@ export async function executeCycle(
       if (!builtin.background) return skip('skipped', 'this app has no background cycle');
       const ctx = connectionCtx(rt, conn, builtin);
       const failed: Promise<void>[] = [];
+      const okOps: Promise<void>[] = [];
       ctx.authFailed = (detail) => {
         failed.push(onAuthFailure(detail));
       };
+      const baseSink = stampingSink(rt, conn, run);
+      let builtinSink: ContextSink = baseSink;
+      if (o.timeoutMs === null) {
+        // Supervised `{kind: always}` built-ins (e.g. IMAP IDLE) stay running while healthy, so
+        // reset stale prior auth failure counters once they ingest context or commit a cursor cleanly.
+        const markAlwaysOk = () => {
+          if (run.authFailures === 0) {
+            okOps.push(
+              rt.authOk(conn.id).catch((err: unknown) => {
+                log.warn('could not reset auth failure counter', { err: String(err) });
+              }),
+            );
+          }
+        };
+        const setCursor = ctx.cursor.set;
+        ctx.cursor = {
+          get: ctx.cursor.get,
+          set: (v) => {
+            setCursor(v);
+            markAlwaysOk();
+          },
+        };
+        builtinSink = {
+          async submit(item) {
+            await baseSink.submit(item);
+            if (run.authFailures === 0) await rt.authOk(conn.id);
+          },
+        };
+      }
       const cancelTimeout =
         o.timeoutMs === null
           ? () => undefined
           : rt.deps.clock.setTimeout(() => ac.abort(new Error('cycle timed out')), o.timeoutMs);
       try {
-        const res = CycleResult.parse(await builtin.background.cycle(ctx, stampingSink(rt, conn, run), ac.signal));
+        const res = CycleResult.parse(await builtin.background.cycle(ctx, builtinSink, ac.signal));
         await Promise.all(failed);
+        await Promise.all(okOps);
         if (res.auth_failure && run.authFailures === 0) await onAuthFailure(res.error);
         if (res.error) error = res.error;
         if (res.cursor !== undefined) {
@@ -272,6 +303,7 @@ export async function executeCycle(
       } finally {
         cancelTimeout();
         await Promise.all(failed);
+        await Promise.all(okOps);
       }
     } else {
       if (!app.manifest.background) return skip('skipped', 'this app has no background cycle');

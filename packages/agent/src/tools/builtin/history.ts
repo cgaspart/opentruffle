@@ -23,9 +23,15 @@ export function renderNodeLine(n: Node, max = 2000): string | null {
   const text = (s: string) => truncate(s.trim(), max);
   const head = `[n:${n.id}] ${date(n.created_at)}`;
   switch (n.kind) {
-    case 'message':
+    case 'message': {
       if (n.status === 'pending') return null;
-      return `${head} ${n.role}: ${text(n.content)}`;
+      const att = n.attachments?.length
+        ? ` [attachments: ${n.attachments
+            .map((a) => `${a.filename ?? '(unnamed)'} (id=${a.id}, ${a.mime}, ${a.bytes}B)`)
+            .join(', ')}]`
+        : '';
+      return `${head} ${n.role}: ${text(n.content)}${att}`;
+    }
     case 'tool_call':
       return `${head} assistant called ${String(n.data?.name ?? 'tool')}(${text(n.content)})`;
     case 'tool_result':

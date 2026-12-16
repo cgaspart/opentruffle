@@ -40,6 +40,8 @@ export interface SandboxSpec {
   mode: 'run' | 'check';
   /** run mode: host folder holding tool.py, mounted read-only at /tool. */
   toolDir?: string;
+  /** Persistent shared workspace host directory, mounted at /workspace (run mode only, never private chat). */
+  workspaceDir?: string;
   /** false in air-gap mode: the container gets `--network none`. */
   network: boolean;
 }
@@ -161,6 +163,7 @@ export interface ContainerRunnerOptions {
 export function containerArgs(spec: SandboxSpec, o: ContainerRunnerOptions = {}): string[] {
   const engine = o.engine ?? 'podman';
   const relabel = o.selinuxRelabel ?? engine === 'podman';
+  const hasWorkspace = spec.mode === 'run' && Boolean(spec.workspaceDir);
   const args: string[] = [];
   if (o.socket && engine === 'podman') args.push('--url', `unix://${o.socket}`);
   args.push(
@@ -190,7 +193,7 @@ export function containerArgs(spec: SandboxSpec, o: ContainerRunnerOptions = {})
     '--tmpfs',
     '/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
     '--workdir',
-    '/scratch',
+    hasWorkspace ? '/workspace' : '/scratch',
     '--log-driver',
     'none',
     '--label',
@@ -198,6 +201,23 @@ export function containerArgs(spec: SandboxSpec, o: ContainerRunnerOptions = {})
     '--env',
     'OT_SANDBOX=1',
   );
+  if (hasWorkspace) {
+    const uid = process.getuid?.();
+    const gid = process.getgid?.();
+    if (engine === 'podman') {
+      args.push('--userns', 'keep-id');
+      if (uid !== undefined && gid !== undefined) {
+        args.push('--user', `${uid}:${gid}`);
+      }
+      args.push('--volume', `${spec.workspaceDir}:/workspace:rw,noexec,nosuid,nodev${relabel ? ',z' : ''}`);
+    } else {
+      if (uid !== undefined && gid !== undefined) {
+        args.push('--user', `${uid}:${gid}`);
+      }
+      args.push('--volume', `${spec.workspaceDir}:/workspace:rw${relabel ? ',z' : ''}`);
+    }
+    args.push('--env', 'OT_WORKSPACE=/workspace', '--env', 'HOME=/tmp');
+  }
   if (!spec.network) args.push('--network', 'none');
   else if (engine === 'podman') args.push('--network=pasta:--no-map-gw');
   if (spec.mode === 'run') {
@@ -269,6 +289,7 @@ export function createProcessRunner(o: ProcessRunnerOptions = {}): SandboxRunner
     kind: 'process',
     start(spec) {
       const scratch = mkdtempSync(join(tmpdir(), 'ot-sandbox-'));
+      const workspaceDir = spec.mode === 'run' ? spec.workspaceDir : undefined;
       const args = ['-I', '-B', RUNNER_SCRIPT];
       if (spec.mode === 'run') {
         if (!spec.toolDir) throw new Error('run mode needs toolDir');
@@ -276,14 +297,16 @@ export function createProcessRunner(o: ProcessRunnerOptions = {}): SandboxRunner
       }
       const processGroup = process.platform !== 'win32';
       const child = spawn(python, args, {
-        cwd: scratch,
+        cwd: workspaceDir ?? scratch,
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: processGroup,
         env: {
           PATH: process.env.PATH ?? '/usr/bin:/bin',
           HOME: scratch,
+          TMPDIR: scratch,
           LANG: 'C.UTF-8',
           OT_SANDBOX: '1',
+          ...(workspaceDir ? { OT_WORKSPACE: workspaceDir } : {}),
         },
       });
       return wrap(

@@ -1,8 +1,16 @@
+import { createHash } from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createImapApp, IMAP_APP_ID } from '../../src/imap/index.js';
 import { type Container, startContainer, waitForBanner } from '../container.js';
-import { call, containerTests, fakeConn, memorySink } from '../mail-helpers.js';
+import {
+  call,
+  containerTests,
+  type FakeAttachmentStore,
+  fakeAttachments,
+  fakeConn,
+  memorySink,
+} from '../mail-helpers.js';
 
 const IMAGE = 'greenmail/standalone:2.1.16';
 
@@ -22,8 +30,8 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
     security: 'none',
     name: user === 'me' ? 'Me Myself' : undefined,
   });
-  const connFor = (user: string, password = 'pw') =>
-    fakeConn({ appId: IMAP_APP_ID, secrets: secretsFor(user, password) });
+  const connFor = (user: string, password = 'pw', attachments?: FakeAttachmentStore) =>
+    fakeConn({ appId: IMAP_APP_ID, secrets: secretsFor(user, password), ...(attachments ? { attachments } : {}) });
 
   /** An IMAP session, retried while the server refuses the login. */
   const signIn = async (user: string, timeoutMs = 30_000): Promise<ImapFlow> => {
@@ -157,6 +165,86 @@ describe.skipIf(!containerTests)('IMAP/SMTP against GreenMail', () => {
     expect(item.uris?.[0]).toContain(`imap://me%40example.com@${c.host}:${imapPort}/INBOX;`);
     expect(item.uris?.[0]).toMatch(/;UIDVALIDITY=\d+\/;UID=\d+$/);
     expect(JSON.parse(r.cursor!).folders.INBOX.last).toBeGreaterThan(JSON.parse(again.cursor!).folders.INBOX.last);
+  }, 60_000);
+
+  it('round-trips binary PDF and Thai-named PNG attachments over SMTP/IMAP send_email and save_draft', async () => {
+    const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+    const pdfBytes = Buffer.from([
+      0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a, 0x00, 0xff, 0x42,
+    ]);
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0xde, 0xad, 0xbe,
+      0xef,
+    ]);
+
+    const annAdmin = await signIn('ann');
+    await annAdmin.mailboxCreate('Drafts').catch(() => undefined);
+    await annAdmin.logout();
+
+    const annStore = fakeAttachments();
+    const pdfMeta = annStore.seed(pdfBytes, { mime: 'application/pdf', filename: 'contract.pdf' });
+    const pngMeta = annStore.seed(pngBytes, { mime: 'image/png', filename: 'หนังสือเดินทาง.png' });
+
+    const app = createImapApp({ idle: false });
+    const ann = app.foreground!(connFor('ann', 'pw', annStore));
+
+    const sent = await call(ann, 'send_email', {
+      to: ['me@example.com'],
+      subject: 'Signed docs round-trip',
+      body: 'Please verify both attachments.',
+      attachments: [pdfMeta.id, pngMeta.id],
+    });
+    expect(sent.isError).toBeFalsy();
+    expect(sent.data).toMatchObject({ attachment_count: 2 });
+
+    const meStore = fakeAttachments();
+    const me = app.foreground!(connFor('me', 'pw', meStore));
+    let found = await call(me, 'search', { subject: 'Signed docs round-trip' });
+    for (let i = 0; i < 20 && (found.data as { total: number }).total === 0; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      found = await call(me, 'search', { subject: 'Signed docs round-trip' });
+    }
+    const [msg] = (found.data as { messages: { id: string }[] }).messages;
+    expect(msg).toBeDefined();
+
+    const read = await call(me, 'read_message', { id: msg!.id });
+    expect(read.isError).toBeFalsy();
+    const readAtts = (read.data as { attachments: { filename: string; mimeType: string }[] }).attachments;
+    expect(readAtts).toHaveLength(2);
+    expect(readAtts[0]!.filename).toBe('contract.pdf');
+
+    const dl0 = await call(me, 'download_attachment', { id: msg!.id, index: 0 });
+    expect(dl0.isError).toBeFalsy();
+    const dl0Id = (dl0.data as { attachment_id: string }).attachment_id;
+    expect(dl0Id).toBe(sha256(pdfBytes));
+    expect(Buffer.from(meStore.read(dl0Id)!)).toEqual(pdfBytes);
+
+    const dl1 = await call(me, 'download_attachment', { id: msg!.id, index: 1 });
+    expect(dl1.isError).toBeFalsy();
+    const dl1Id = (dl1.data as { attachment_id: string }).attachment_id;
+    expect(dl1Id).toBe(sha256(pngBytes));
+    expect(Buffer.from(meStore.read(dl1Id)!)).toEqual(pngBytes);
+
+    // save_draft with attachment -> read back from Drafts -> download_attachment -> identical SHA-256
+    const draft = await call(ann, 'save_draft', {
+      to: ['me@example.com'],
+      subject: 'Draft attachment round-trip',
+      body: 'Draft body',
+      attachments: [pdfMeta.id],
+    });
+    expect(draft.isError).toBeFalsy();
+    const draftId = (draft.data as { id?: string }).id;
+    let resolvedDraftId = draftId;
+    if (!resolvedDraftId) {
+      const searchDraft = await call(ann, 'search', { folder: 'Drafts', subject: 'Draft attachment round-trip' });
+      resolvedDraftId = (searchDraft.data as { messages: { id: string }[] }).messages[0]!.id;
+    }
+    const readDraft = await call(ann, 'read_message', { id: resolvedDraftId });
+    expect(readDraft.isError).toBeFalsy();
+    expect((readDraft.data as { attachments: { filename: string }[] }).attachments[0]!.filename).toBe('contract.pdf');
+    const dlDraft = await call(ann, 'download_attachment', { id: resolvedDraftId, filename: 'contract.pdf' });
+    expect(dlDraft.isError).toBeFalsy();
+    expect((dlDraft.data as { attachment_id: string }).attachment_id).toBe(sha256(pdfBytes));
   }, 60_000);
 
   it('reports a rejected password as an auth failure', async () => {

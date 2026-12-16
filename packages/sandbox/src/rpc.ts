@@ -2,14 +2,17 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   type AgentApi,
   API_PREFIX,
+  type AttachmentMeta,
   type AttachmentWriter,
   ContextItemDraft,
   type ContextSink,
   type Logger,
   NotificationDraft,
   type Notifier,
+  Sha256,
   THREAD_IDS,
   type ToolCtx,
+  type WorkspacePort,
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { RpcFault, type RpcHandlers } from './bridge.js';
@@ -113,6 +116,8 @@ export interface RpcDeps {
   log: Logger;
   /** Optional blob store for `ot.attach()` / `ot.attach_file()`. */
   attachments?: AttachmentWriter;
+  /** Optional persistent shared workspace for `ot.get_attachment()` and zero-base64 `ot.attach_file()`. */
+  workspace?: WorkspacePort;
   /** Optional list populated with every attachment id created during this invocation. */
   createdAttachments?: string[];
   /** Optional map populated with every real approval returned by `agent.callTool`. */
@@ -143,6 +148,16 @@ const SetParams = z.object({ key: z.string(), value: z.unknown() });
 const AttachmentPutParams = z.object({
   filename: z.string().min(1).max(255),
   data_base64: z.string().min(1),
+  mime: z.string().max(200).optional(),
+  caption: z.string().max(500).optional(),
+});
+const AttachmentStageParams = z.object({
+  id: Sha256,
+  dest: z.string().min(1).max(500).optional(),
+});
+const AttachmentPutWorkspaceParams = z.object({
+  path: z.string().min(1).max(500),
+  filename: z.string().min(1).max(255).optional(),
   mime: z.string().max(200).optional(),
   caption: z.string().max(500).optional(),
 });
@@ -290,6 +305,60 @@ export function createRpcHandlers(
             ...(p.mime ? { mime: p.mime } : {}),
             ...(p.caption ? { caption: p.caption } : {}),
           });
+          deps.createdAttachments?.push(meta.id);
+          return {
+            id: meta.id,
+            filename: meta.filename,
+            mime: meta.mime,
+            bytes: meta.bytes,
+            url: `${API_PREFIX}/attachments/${meta.id}`,
+          };
+        }
+        case 'attachment.stage': {
+          const p = params(AttachmentStageParams, raw, method);
+          if (ctx.threadId === THREAD_IDS.private) {
+            throw new RpcFault('forbidden', 'private chats cannot access the persistent workspace');
+          }
+          if (!deps.workspace) {
+            throw new RpcFault('unavailable', 'workspace is not configured in this sandbox');
+          }
+          try {
+            const { entry, meta } = deps.workspace.stageAttachment(p.id, p.dest);
+            return {
+              rel_path: entry.path,
+              filename: meta.filename,
+              mime: meta.mime,
+              bytes: meta.bytes,
+            };
+          } catch (err) {
+            throw new RpcFault('workspace', err instanceof Error ? err.message : String(err));
+          }
+        }
+        case 'attachment.put_workspace': {
+          const p = params(AttachmentPutWorkspaceParams, raw, method);
+          if (ctx.threadId === THREAD_IDS.private) {
+            throw new RpcFault('forbidden', 'private chats cannot store attachments');
+          }
+          if (!deps.workspace) {
+            throw new RpcFault('unavailable', 'workspace is not configured in this sandbox');
+          }
+          if (++counts.attachments > limits.attachments) {
+            throw new RpcFault('limit', `too many attachments in one run (limit ${limits.attachments})`);
+          }
+          const filename = p.filename !== undefined ? safeAttachmentFilename(p.filename) : undefined;
+          if (p.filename !== undefined && !filename) {
+            throw new RpcFault('invalid_params', 'attachment.put_workspace: filename must be a valid file name');
+          }
+          let meta: AttachmentMeta;
+          try {
+            meta = await deps.workspace.exportAttachment(p.path, {
+              ...(filename ? { filename } : {}),
+              ...(p.mime ? { mime: p.mime } : {}),
+              ...(p.caption ? { caption: p.caption } : {}),
+            });
+          } catch (err) {
+            throw new RpcFault('workspace', err instanceof Error ? err.message : String(err));
+          }
           deps.createdAttachments?.push(meta.id);
           return {
             id: meta.id,

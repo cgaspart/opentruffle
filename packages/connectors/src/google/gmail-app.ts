@@ -1,9 +1,13 @@
 import type { BuiltinApp, ConnectionCtx, ContextSink, CycleResult, ScheduleSpec, Tool } from '@opentruffle/shared';
 import { z } from 'zod';
 import {
+  assertOutboundMimeSize,
   DOWNLOAD_ATTACHMENT_DESCRIPTION,
   downloadAttachmentArgs,
+  formatOutboundAttachments,
+  outboundAttachmentsArg,
   pickAttachment,
+  resolveOutboundAttachments,
   storeEmailAttachment,
 } from '../imap/attachments.js';
 import {
@@ -75,13 +79,15 @@ const SendArgs = z.object({
   subject: z.string().max(998).optional().describe('Defaults to "Re: <original subject>" when replying'),
   body: z.string().min(1).describe('Plain-text body'),
   html: z.string().optional().describe('Optional HTML alternative of the body'),
+  attachments: outboundAttachmentsArg,
   reply_to_message_id: z.string().optional().describe('Gmail message id to reply to (keeps the thread)'),
   reply_all: z.boolean().default(false).describe('When replying, also address the original recipients'),
   quote_original: z.boolean().default(false).describe('Append the original message as a quote'),
 });
 type SendArgs = z.output<typeof SendArgs>;
 
-async function composeFor(gmail: Gmail, a: SendArgs, signal: AbortSignal) {
+async function composeFor(conn: ConnectionCtx, gmail: Gmail, a: SendArgs, signal: AbortSignal) {
+  const resolved = resolveOutboundAttachments(conn, a.attachments);
   let parent: MailMessage | undefined;
   if (a.reply_to_message_id) {
     const [raw] = await toMessages(gmail, [await gmail.getMessage(a.reply_to_message_id, 'full', signal)], signal);
@@ -106,10 +112,12 @@ async function composeFor(gmail: Gmail, a: SendArgs, signal: AbortSignal) {
     subject,
     text,
     ...(a.html ? { html: a.html } : {}),
+    ...(resolved.attachments.length ? { attachments: resolved.attachments } : {}),
     ...(parent?.messageId ? { inReplyTo: parent.messageId, references: replyReferences(parent) } : {}),
     keepBcc: true,
   });
-  return { raw, threadId: parent?.threadId, to, cc, subject };
+  assertOutboundMimeSize(raw);
+  return { raw, threadId: parent?.threadId, to, cc, subject, attachments: resolved.summary };
 }
 
 function gmailTools(conn: ConnectionCtx, o: GmailAppOptions): Tool[] {
@@ -204,33 +212,43 @@ function gmailTools(conn: ConnectionCtx, o: GmailAppOptions): Tool[] {
     defineTool(conn, {
       name: 'send_email',
       description:
-        'Send an email from this Gmail account. To reply, pass reply_to_message_id (recipients and subject default to the original).',
+        'Send an email from this Gmail account. To reply, pass reply_to_message_id (recipients and subject default to the original). Optionally attach files via attachments (pass attachment_ids from user uploads, download_attachment, workspace_attach, attachment_create, or ot.attach_file).',
       args: SendArgs,
       annotations: { readOnlyHint: false, destructiveHint: true },
       async run(a, ctx) {
-        const c = await composeFor(gmail, a, ctx.signal);
+        const c = await composeFor(conn, gmail, a, ctx.signal);
         const sent = await gmail.send(c.raw, c.threadId, ctx.signal);
-        return result(`Sent "${c.subject}" to ${[...c.to, ...c.cc].join(', ') || '(bcc only)'} (message ${sent.id}).`, {
-          id: sent.id,
-          thread_id: sent.threadId,
-          to: c.to,
-          cc: c.cc,
-          subject: c.subject,
-        });
+        const attText = formatOutboundAttachments(c.attachments);
+        return result(
+          `Sent "${c.subject}" to ${[...c.to, ...c.cc].join(', ') || '(bcc only)'}${attText} (message ${sent.id}).`,
+          {
+            id: sent.id,
+            thread_id: sent.threadId,
+            to: c.to,
+            cc: c.cc,
+            subject: c.subject,
+            attachments: c.attachments,
+            attachment_count: c.attachments.length,
+          },
+        );
       },
     }),
     defineTool(conn, {
       name: 'create_draft',
-      description: 'Save an email as a Gmail draft (same arguments as send_email) for the user to review and send.',
+      description:
+        'Save an email as a Gmail draft (same arguments as send_email, including optional attachments via attachment_ids from user uploads, download_attachment, workspace_attach, attachment_create, or ot.attach_file) for the user to review and send.',
       args: SendArgs,
       annotations: { readOnlyHint: false, destructiveHint: false },
       async run(a, ctx) {
-        const c = await composeFor(gmail, a, ctx.signal);
+        const c = await composeFor(conn, gmail, a, ctx.signal);
         const d = await gmail.createDraft(c.raw, c.threadId, ctx.signal);
-        return result(`Draft "${c.subject}" saved (draft ${d.id}).`, {
+        const attText = formatOutboundAttachments(c.attachments);
+        return result(`Draft "${c.subject}" saved${attText} (draft ${d.id}).`, {
           draft_id: d.id,
           message_id: d.message.id,
           thread_id: d.message.threadId,
+          attachments: c.attachments,
+          attachment_count: c.attachments.length,
         });
       },
     }),
