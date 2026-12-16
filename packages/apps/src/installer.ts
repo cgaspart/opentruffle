@@ -1022,7 +1022,11 @@ export function createInstaller(rt: AppsRuntime, catalog: Catalog): Installer {
     if (!app) throw new InstallError(`app ${appId} is not installed`, 'not_found');
     const manifest = AppManifest.parse(app.manifest);
     const b = rt.builtins.get(appId);
-    const steps = b?.installSteps ? StepList.parse(b.installSteps) : manifest.install_steps;
+    const steps = b
+      ? b.installSteps
+        ? StepList.parse(b.installSteps)
+        : AppManifest.parse(b.manifest).install_steps
+      : manifest.install_steps;
     return { manifest, steps, runner: rt.repo.runtime(appId)?.runner ?? 'builtin', source: app.source };
   };
 

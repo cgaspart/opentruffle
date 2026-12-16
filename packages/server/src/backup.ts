@@ -3,13 +3,15 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress, constants as zc } from 'node:zlib';
 import { openDb } from '@opentruffle/db';
@@ -23,7 +25,7 @@ import {
   type SqlDb,
   THREAD_IDS,
 } from '@opentruffle/shared';
-import { filesUnder, partialPath, writeTarZst } from './tar.js';
+import { filesUnder, partialPath, type TarEntry, writeTarZst } from './tar.js';
 
 /** Backups kept per kind (§6.4: keep 7). */
 export const BACKUP_KEEP = 7;
@@ -170,11 +172,43 @@ export class ExportDownloads {
 /** `GET /system/exports/:token` without the token: `download_url` is relative to /api like every route path. */
 export const EXPORT_DOWNLOAD_PREFIX = routes['GET /system/exports/:token'].path.replace(':token', '');
 
+/** Regular files under the shared workspace, refusing symlinks and anything escaping the root. */
+function workspaceExportEntries(dir: string, under: string): TarEntry[] {
+  if (!existsSync(dir)) return [];
+  let rootSt: ReturnType<typeof lstatSync>;
+  try {
+    rootSt = lstatSync(dir);
+  } catch {
+    return [];
+  }
+  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return [];
+  const realRoot = realpathSync(dir);
+  const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+  return filesUnder(dir, under, {
+    skip: (rel) => {
+      try {
+        const full = join(dir, rel);
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) return true;
+        if (st.isDirectory()) {
+          const real = realpathSync(full);
+          return real !== realRoot && !real.startsWith(rootPrefix);
+        }
+        if (!st.isFile()) return true;
+        const real = realpathSync(full);
+        return !real.startsWith(rootPrefix);
+      } catch {
+        return true;
+      }
+    },
+  });
+}
+
 /**
  * `POST /system/export` (Settings → Privacy): the user's data as one tarball. It holds a database
- * snapshot, attachments, Dream lessons and adapters, self-authored tools and skills. Secrets (the
- * vault), models and app installs are left out, and the snapshot is scrubbed of credentials
- * (scrubExportDb).
+ * snapshot, attachments, workspace files, Dream lessons and adapters, self-authored tools and
+ * skills. Secrets (the vault), models and app installs are left out, and the snapshot is scrubbed
+ * of credentials (scrubExportDb).
  */
 export async function runExport(d: BackupDeps & { downloads: ExportDownloads }): Promise<ExportResult> {
   const dir = join(d.dataDir, 'exports');
@@ -189,6 +223,7 @@ export async function runExport(d: BackupDeps & { downloads: ExportDownloads }):
     await writeTarZst(out, [
       { name: 'opentruffle-export/db/opentruffle.sqlite', path: tmp, size: st.size, mtime: now },
       ...filesUnder(join(d.dataDir, DATA_SUBDIRS.blobs), 'opentruffle-export/blobs/sha256'),
+      ...workspaceExportEntries(join(d.dataDir, DATA_SUBDIRS.workspace), 'opentruffle-export/workspace'),
       ...filesUnder(join(d.dataDir, DATA_SUBDIRS.dream), 'opentruffle-export/dream'),
       ...filesUnder(join(d.dataDir, DATA_SUBDIRS.adapters), 'opentruffle-export/adapters'),
       ...filesUnder(join(d.dataDir, DATA_SUBDIRS.tools), 'opentruffle-export/tools'),
@@ -196,7 +231,7 @@ export async function runExport(d: BackupDeps & { downloads: ExportDownloads }):
       {
         name: 'opentruffle-export/README.txt',
         data: Buffer.from(
-          'opentruffle data export\n\ndb/opentruffle.sqlite  the SQLite database (conversations, memory, cards, settings)\nblobs/sha256/           attachments by content hash\ndream/, adapters/       Dream lessons, datasets and LoRA adapters\ntools/, skills/         self-authored tools and skills\n\nSecrets (the vault) and model weights are not included. The database copy has no sign-in\nmaterial: passphrase, API keys, recovery codes, passkeys, sessions, push subscriptions and app\ntokens are removed.\n',
+          'opentruffle data export\n\ndb/opentruffle.sqlite  the SQLite database (conversations, memory, cards, settings)\nblobs/sha256/           attachments by content hash\nworkspace/              persistent shared workspace files\ndream/, adapters/       Dream lessons, datasets and LoRA adapters\ntools/, skills/         self-authored tools and skills\n\nSecrets (the vault) and model weights are not included. The database copy has no sign-in\nmaterial: passphrase, API keys, recovery codes, passkeys, sessions, push subscriptions and app\ntokens are removed.\n',
         ),
         mtime: now,
       },

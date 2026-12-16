@@ -10,6 +10,7 @@ import { DEFAULT_MAX_JSON_BYTES, MAX_ERROR_BODY_BYTES, readLimited } from '../we
 
 export const GOOGLE_HOSTS = {
   gmail: 'https://gmail.googleapis.com/gmail/v1/users/me',
+  gmailUpload: 'https://gmail.googleapis.com/upload/gmail/v1/users/me',
   calendar: 'https://www.googleapis.com/calendar/v3',
   people: 'https://people.googleapis.com/v1',
 } as const;
@@ -30,6 +31,12 @@ type Query = Record<string, string | number | boolean | undefined | readonly str
 export interface GoogleRequest {
   query?: Query;
   body?: unknown;
+  /** Raw pre-encoded request body (used for multipart uploads instead of JSON.stringify(body)). */
+  rawBody?: Uint8Array | Buffer | string;
+  /** Content-Type header for `rawBody`. */
+  contentType?: string;
+  /** Per-request timeout in ms (used when client-level timeoutMs is unset; defaults to 30_000). */
+  timeoutMs?: number;
   signal?: AbortSignal | undefined;
   /** Safe to re-send after a 5xx (default: every method but POST). 429s are always retried. */
   idempotent?: boolean;
@@ -126,8 +133,8 @@ export class GoogleClient {
   }
 
   async request<T>(method: string, url: string, r: GoogleRequest = {}): Promise<T> {
-    const what = `${method} ${new URL(url).pathname.replace(/^\/(gmail|calendar)\/v\d\/(users\/me\/)?/, '')}`;
-    const timeoutMs = this.o.timeoutMs ?? DEFAULT_GOOGLE_TIMEOUT_MS;
+    const what = `${method} ${new URL(url).pathname.replace(/^\/(?:upload\/)?(gmail|calendar)\/v\d\/(users\/me\/)?/, '')}`;
+    const timeoutMs = this.o.timeoutMs ?? r.timeoutMs ?? DEFAULT_GOOGLE_TIMEOUT_MS;
     return withRetry(
       async () => {
         const token = await this.token();
@@ -142,15 +149,18 @@ export class GoogleClient {
         }, timeoutMs);
         timer.unref?.();
         try {
+          const hasRaw = r.rawBody !== undefined;
+          const payload = hasRaw ? r.rawBody : r.body !== undefined ? JSON.stringify(r.body) : undefined;
+          const contentType = hasRaw ? r.contentType : r.body !== undefined ? 'application/json' : undefined;
           const res = await this.conn.fetch(buildUrl(url, r.query), {
             method,
             redirect: 'error',
             headers: {
               authorization: `Bearer ${token}`,
               accept: 'application/json',
-              ...(r.body !== undefined ? { 'content-type': 'application/json' } : {}),
+              ...(contentType ? { 'content-type': contentType } : {}),
             },
-            ...(r.body !== undefined ? { body: JSON.stringify(r.body) } : {}),
+            ...(payload !== undefined ? { body: payload as RequestInit['body'] } : {}),
             signal: ac.signal,
           });
           if (!res.ok) {

@@ -10,8 +10,73 @@ import { api } from '../../../lib/api';
 import { isHttpUrl, renderMarkdown } from '../../../lib/markdown';
 import { errorMessage, toast } from '../../../lib/toast';
 import { sk } from '../data';
-import { COPY_LABEL, ErrorNote, SCROLL_DIALOG, useCopy } from '../ui';
-import { fileToAnswer, installView, pollInterval, progressLabel, safeVncUrl } from './install-model';
+import { COPY_LABEL, type CopyState, ErrorNote, SCROLL_DIALOG, useCopy } from '../ui';
+import { fileToAnswer, type InstallView, installView, pollInterval, progressLabel, safeVncUrl } from './install-model';
+
+export function DeviceCodeStep({
+  view,
+  sessionError,
+  queryError,
+  copyState,
+  onCopy,
+  restarting,
+  onAnswer,
+}: {
+  view: Extract<InstallView, { kind: 'device_code' }>;
+  sessionError: string | null;
+  queryError: boolean;
+  copyState: CopyState;
+  onCopy: (code: string) => void;
+  restarting: boolean;
+  onAnswer: (answers: Record<string, unknown>) => void;
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      {isHttpUrl(view.uri) ? (
+        <p className="text-[15px] text-ink-2">
+          Open{' '}
+          <a href={view.uri.trim()} target="_blank" rel="noopener noreferrer" className="text-accent underline">
+            {view.uri.trim()}
+          </a>{' '}
+          on any device and enter this code:
+        </p>
+      ) : (
+        <p role="alert" className="text-[13.5px] text-stop">
+          The verification link returned by this app is not a valid web address.
+        </p>
+      )}
+      <div className="flex items-center gap-3">
+        <code
+          data-testid="device-code"
+          className={`rounded-2xl bg-accent-soft px-4 py-3 font-mono text-[24px] tracking-[0.15em] ${
+            view.expired ? 'text-ink-3 line-through' : 'text-ink'
+          }`}
+        >
+          {view.code}
+        </code>
+        <Button size="sm" icon={<Copy size={14} />} disabled={view.expired} onClick={() => onCopy(view.code)}>
+          {COPY_LABEL[copyState]}
+        </Button>
+      </div>
+      {view.expired ? (
+        <div className="flex flex-wrap items-center justify-between gap-3" data-testid="device-code-expired">
+          {!sessionError ? (
+            <p role="alert" className="text-[13.5px] text-stop">
+              This code has expired. Request a new code to continue.
+            </p>
+          ) : null}
+          <Button variant="primary" loading={restarting} onClick={() => onAnswer({ restart: true })}>
+            Get a new code
+          </Button>
+        </div>
+      ) : !queryError ? (
+        <p className="flex items-center gap-2 text-[13px] text-ink-3" role="status">
+          <Spinner size={13} /> Waiting for the code to be approved…
+        </p>
+      ) : null}
+    </div>
+  );
+}
 
 /**
  * Drives one install session to the end: forms, OAuth in a new tab, device codes, the noVNC
@@ -39,7 +104,15 @@ export function InstallFlow({
     refetchInterval: (q) => (q.state.error ? false : pollInterval(q.state.data)),
   });
   const s = query.data ?? initial;
+  const [, bumpExpiry] = useState(0);
   const view = s ? installView(s) : null;
+  const deviceExpiresAt = view?.kind === 'device_code' && !view.expired ? view.expiresAt : null;
+  useEffect(() => {
+    if (deviceExpiresAt === null) return;
+    const wait = Math.min(2_147_483_647, Math.max(0, deviceExpiresAt - Date.now()));
+    const t = setTimeout(() => bumpExpiry((n) => n + 1), wait);
+    return () => clearTimeout(t);
+  }, [deviceExpiresAt]);
   const [values, setValues] = useState<Record<string, string>>({});
   const [files, setFiles] = useState<File[]>([]);
   const [copyState, copy] = useCopy();
@@ -161,37 +234,15 @@ export function InstallFlow({
             ) : null}
           </div>
         ) : view.kind === 'device_code' ? (
-          <div className="flex flex-col gap-3">
-            {isHttpUrl(view.uri) ? (
-              <p className="text-[15px] text-ink-2">
-                Open{' '}
-                <a href={view.uri.trim()} target="_blank" rel="noopener noreferrer" className="text-accent underline">
-                  {view.uri.trim()}
-                </a>{' '}
-                on any device and enter this code:
-              </p>
-            ) : (
-              <p role="alert" className="text-[13.5px] text-stop">
-                The verification link returned by this app is not a valid web address.
-              </p>
-            )}
-            <div className="flex items-center gap-3">
-              <code
-                data-testid="device-code"
-                className="rounded-2xl bg-accent-soft px-4 py-3 font-mono text-[24px] tracking-[0.15em] text-ink"
-              >
-                {view.code}
-              </code>
-              <Button size="sm" icon={<Copy size={14} />} onClick={() => copy(view.code)}>
-                {COPY_LABEL[copyState]}
-              </Button>
-            </div>
-            {!query.isError ? (
-              <p className="flex items-center gap-2 text-[13px] text-ink-3" role="status">
-                <Spinner size={13} /> Waiting for the code to be approved…
-              </p>
-            ) : null}
-          </div>
+          <DeviceCodeStep
+            view={view}
+            sessionError={s?.error ?? null}
+            queryError={query.isError}
+            copyState={copyState}
+            onCopy={copy}
+            restarting={answer.isPending}
+            onAnswer={answer.mutate}
+          />
         ) : view.kind === 'browser_login' ? (
           (() => {
             const safeVnc = safeVncUrl(view.url);

@@ -1,15 +1,33 @@
-import type { Card } from '@opentruffle/shared';
-import { ArrowClockwise, ArrowsOutSimple, Check, X } from '@phosphor-icons/react';
+import { API_PREFIX, type Card } from '@opentruffle/shared';
+import {
+  ArrowClockwise,
+  ArrowSquareOut,
+  ArrowsOutSimple,
+  Check,
+  Paperclip,
+  WarningCircle,
+  X,
+} from '@phosphor-icons/react';
 import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
 import { Button, buttonClass } from '../../../components/ui/Button';
 import { cx } from '../../../components/ui/cx';
 import { Spinner } from '../../../components/ui/Spinner';
+import { formatBytes } from '../../../lib/time';
 import { humanizeTool, toolApp } from '../../convo/format';
 import { useCardApproval, useDecideCardApproval } from '../data';
 import { alreadySays, approvalArgRows } from '../format';
 import { classifyHref } from '../links';
 import type { CardRendererProps } from './types';
+
+const ATTACHMENT_ARG_KEYS = new Set(['attachments', 'attachment_ids', 'attachment_id']);
+
+function stripAttachmentArgs(args: unknown): unknown {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  return Object.fromEntries(
+    Object.entries(args as Record<string, unknown>).filter(([k]) => !ATTACHMENT_ARG_KEYS.has(k)),
+  );
+}
 
 /**
  * Where to review a request whose details did not load: the card's own Convo button when it has
@@ -44,7 +62,10 @@ export function ApprovalCard({ card, data }: CardRendererProps<'approval'>) {
   const [rejecting, setRejecting] = useState(false);
   const [note, setNote] = useState('');
   const state = approval?.state ?? 'pending';
-  const pairs = approval ? approvalArgRows(approval.args, 6) : [];
+  const attachments = approval?.attachments ?? [];
+  const pairs = approval
+    ? approvalArgRows(attachments.length ? stripAttachmentArgs(approval.args) : approval.args, 6)
+    : [];
   const app = approval ? toolApp(approval.tool) : null;
   const toolName = approval ? humanizeTool(approval.tool) : '';
   // The card's own title and body usually name the tool and give the reason already (the
@@ -87,6 +108,73 @@ export function ApprovalCard({ card, data }: CardRendererProps<'approval'>) {
                 </div>
               ))}
             </dl>
+          ) : null}
+          {attachments.length > 0 ? (
+            <div
+              className={cx(
+                'rounded-[16px] bg-accent-soft/60 px-3 py-2.5 text-[12.5px]',
+                (showTool || showReason || pairs.length > 0) && 'mt-2',
+              )}
+              data-testid="approval-card-attachments"
+            >
+              <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-ink-3">
+                <Paperclip size={13} weight="bold" />
+                <span>Attachments ({attachments.length})</span>
+              </div>
+              <ul className="space-y-1.5">
+                {attachments.map((att) => {
+                  const name = att.filename || 'attachment';
+                  const renamed = Boolean(att.stored_filename && att.filename && att.stored_filename !== att.filename);
+                  const href = `${API_PREFIX}/attachments/${encodeURIComponent(att.id)}`;
+                  return (
+                    <li
+                      key={`${att.id}:${att.filename ?? ''}`}
+                      className="rounded-[12px] border border-line bg-glass-strong/70 px-2.5 py-1.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {att.missing ? (
+                          <span className="truncate font-medium text-ink">{name}</span>
+                        ) : (
+                          <a
+                            href={href}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="inline-flex min-w-0 items-center gap-1 truncate font-medium text-accent hover:underline"
+                          >
+                            <span className="truncate">{name}</span>
+                            <ArrowSquareOut size={12} className="shrink-0" />
+                          </a>
+                        )}
+                        {att.missing ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-stop-soft px-2 py-0.5 text-[11px] font-medium text-stop">
+                            <WarningCircle size={11} weight="fill" />
+                            Missing file
+                          </span>
+                        ) : null}
+                      </div>
+                      {!att.missing || renamed ? (
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-ink-3">
+                          {!att.missing ? (
+                            <>
+                              <span>{formatBytes(att.bytes)}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="break-all">{att.mime}</span>
+                            </>
+                          ) : null}
+                          {renamed ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-stop">
+                              <WarningCircle size={11} weight="fill" />
+                              stored as {att.stored_filename}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           ) : null}
           {approval.reviewer_verdict ? (
             <p className="mt-1.5 text-[12px] text-ink-3">Reviewer: {approval.reviewer_verdict.reason}</p>

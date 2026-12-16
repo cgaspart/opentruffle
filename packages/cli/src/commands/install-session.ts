@@ -66,6 +66,7 @@ export async function driveSession(
     const used = new Set<string>();
     let lastProgress = '';
     let lastError: string | null = null;
+    let lastDeviceKey: string | null = null;
     let waitingSince: number | null = null;
     const step = async (answers: Record<string, unknown>) => {
       s = await client.call('POST /apps/install/:session/step', {
@@ -162,7 +163,22 @@ export async function driveSession(
             break;
           }
           case 'device_code': {
-            if (waitingSince === null) {
+            const expired = Boolean(s.error && /expir/i.test(s.error));
+            if (expired) {
+              if (ctx.interactive) {
+                const retry = await ctx.io.prompt('Press Enter to request a new code, or Ctrl+C to cancel: ');
+                if (retry !== null) {
+                  lastDeviceKey = null;
+                  await step({ restart: true });
+                  break;
+                }
+              }
+              throw new CliError(s.error ?? 'device sign-in code expired', EXIT.timeout);
+            }
+            const deviceKey = `${p.verification_uri}\0${p.user_code}`;
+            if (deviceKey !== lastDeviceKey) {
+              lastDeviceKey = deviceKey;
+              waitingSince = null;
               ctx.err(`Sign in: go to ${p.verification_uri} and enter the code ${p.user_code}`);
             }
             await waitElsewhere('the device sign-in');

@@ -1,6 +1,15 @@
 import PostalMime from 'postal-mime';
 import { describe, expect, it } from 'vitest';
 import {
+  assertOutboundMimeSize,
+  MAX_OUTBOUND_ATTACHMENT_BYTES,
+  MAX_OUTBOUND_ATTACHMENTS,
+  MAX_OUTBOUND_MIME_BYTES,
+  MAX_OUTBOUND_TOTAL_BYTES,
+  resolveOutboundAttachments,
+  sanitizeAttachmentFilename,
+} from '../../src/imap/attachments.js';
+import {
   createImapApp,
   IMAP_APP_ID,
   imapOptions,
@@ -8,9 +17,9 @@ import {
   parseMessageId,
   smtpOptions,
 } from '../../src/imap/index.js';
-import { AuthError, htmlToText, stripQuoted } from '../../src/imap/kit.js';
-import { replyReferences } from '../../src/imap/mail.js';
-import { call, fakeConn, memorySink } from '../mail-helpers.js';
+import { AuthError, ConnectorError, htmlToText, stripQuoted } from '../../src/imap/kit.js';
+import { composeMime, replyReferences } from '../../src/imap/mail.js';
+import { attBuffer, call, type FakeAttachmentStore, fakeAttachments, fakeConn, memorySink } from '../mail-helpers.js';
 import { fakeImap } from './fake-session.js';
 
 const SECRETS = {
@@ -21,7 +30,15 @@ const SECRETS = {
   smtp_host: 'smtp.example.com',
 };
 
-function setup(o: { gmail?: boolean; idle?: boolean; cursor?: string; secrets?: Record<string, string> } = {}) {
+function setup(
+  o: {
+    gmail?: boolean;
+    idle?: boolean;
+    cursor?: string;
+    secrets?: Record<string, string>;
+    attachments?: FakeAttachmentStore;
+  } = {},
+) {
   const imap = fakeImap({ gmail: !!o.gmail });
   imap.addFolder('INBOX');
   imap.addFolder('Sent', '\\Sent');
@@ -44,6 +61,7 @@ function setup(o: { gmail?: boolean; idle?: boolean; cursor?: string; secrets?: 
     appId: IMAP_APP_ID,
     secrets: { ...SECRETS, ...(o.secrets ?? {}) },
     ...(o.cursor ? { cursor: o.cursor } : {}),
+    ...(o.attachments ? { attachments: o.attachments } : {}),
   });
   return { imap, app, conn, sent, tools: app.foreground!(conn) };
 }
@@ -422,5 +440,309 @@ describe('IMAP background cycle', () => {
     });
     const r = await app.background!.cycle(conn, memorySink(), new AbortController().signal);
     expect(r).toMatchObject({ items: 0, auth_failure: true });
+  });
+});
+
+describe('MIME composition & outbound attachments', () => {
+  const hasBareLf = (buf: Buffer) => {
+    for (let i = 0; i < buf.length; i++) {
+      if (buf[i] === 0x0a && (i === 0 || buf[i - 1] !== 0x0d)) return true;
+    }
+    return false;
+  };
+
+  it('composes text + binary attachment as multipart/mixed with CRLF line endings and bcc stripped', async () => {
+    const pdfBytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x00, 0xff, 0xfe, 0x80]);
+    const raw = await composeMime({
+      from: 'Me <me@example.com>',
+      to: ['bob@example.com'],
+      bcc: ['hidden@example.com'],
+      subject: 'Invoice',
+      text: 'Line 1\nLine 2',
+      attachments: [{ filename: 'invoice.pdf', content: pdfBytes, contentType: 'application/pdf' }],
+    });
+    const rawStr = raw.toString('utf8');
+    expect(hasBareLf(raw)).toBe(false);
+    expect(rawStr).toMatch(/^Content-Type: multipart\/mixed;/im);
+    expect(rawStr).not.toMatch(/^Bcc:/im);
+    const parsed = await PostalMime.parse(raw);
+    expect(parsed.text?.trim()).toBe('Line 1\nLine 2');
+    expect(parsed.bcc).toBeUndefined();
+    expect(parsed.attachments).toHaveLength(1);
+    expect(parsed.attachments[0]).toMatchObject({
+      filename: 'invoice.pdf',
+      mimeType: 'application/pdf',
+      disposition: 'attachment',
+    });
+    expect(attBuffer(parsed.attachments[0]!.content)).toEqual(pdfBytes);
+  });
+
+  it('composes text + html + attachments as multipart/mixed wrapping multipart/alternative', async () => {
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    const raw = await composeMime({
+      from: 'Me <me@example.com>',
+      to: ['bob@example.com'],
+      subject: 'Report',
+      text: 'Plain report',
+      html: '<p><strong>HTML</strong> report</p>',
+      attachments: [{ filename: 'chart.png', content: pngBytes, contentType: 'image/png' }],
+    });
+    const rawStr = raw.toString('utf8');
+    expect(hasBareLf(raw)).toBe(false);
+    expect(rawStr).toMatch(/^Content-Type: multipart\/mixed;/im);
+    expect(rawStr).toMatch(/Content-Type: multipart\/alternative;/i);
+    const parsed = await PostalMime.parse(raw);
+    expect(parsed.text?.trim()).toBe('Plain report');
+    expect(parsed.html).toContain('<strong>HTML</strong> report');
+    expect(parsed.attachments).toHaveLength(1);
+    expect(parsed.attachments[0]!.filename).toBe('chart.png');
+    expect(attBuffer(parsed.attachments[0]!.content)).toEqual(pngBytes);
+  });
+
+  it('round-trips Unicode/Thai filenames and forces attachment disposition for message/rfc822', async () => {
+    const pdfBytes = Buffer.from('%PDF-1.4\nthai-doc\n');
+    const emlBytes = Buffer.from('From: a@example.com\r\nTo: b@example.com\r\nSubject: Inner\r\n\r\nNested body\r\n');
+    const raw = await composeMime({
+      from: 'Me <me@example.com>',
+      to: ['bob@example.com'],
+      subject: 'Documents',
+      text: 'See attached.',
+      attachments: [
+        { filename: 'หนังสือเดินทาง.pdf', content: pdfBytes, contentType: 'application/pdf' },
+        { filename: 'forwarded.eml', content: emlBytes, contentType: 'message/rfc822' },
+      ],
+    });
+    expect(hasBareLf(raw)).toBe(false);
+    expect(raw.toString('utf8')).toMatch(/Content-Disposition:\s*attachment;\s*filename=forwarded\.eml/i);
+    const parsed = await PostalMime.parse(raw);
+    expect(parsed.attachments).toHaveLength(2);
+    expect(parsed.attachments[0]!.filename).toBe('หนังสือเดินทาง.pdf');
+    expect(attBuffer(parsed.attachments[0]!.content)).toEqual(pdfBytes);
+    expect(parsed.attachments[1]!.filename).toBe('forwarded.eml');
+    expect(parsed.attachments[1]!.disposition).toBe('attachment');
+    expect(attBuffer(parsed.attachments[1]!.content)).toEqual(emlBytes);
+  });
+
+  it('keeps empty attachments: [] as a plain non-multipart message with CRLF', async () => {
+    const raw = await composeMime({
+      from: 'Me <me@example.com>',
+      to: ['bob@example.com'],
+      subject: 'Plain',
+      text: 'Hello\nWorld',
+      attachments: [],
+    });
+    const rawStr = raw.toString('utf8');
+    expect(hasBareLf(raw)).toBe(false);
+    expect(rawStr).not.toMatch(/multipart\/mixed/i);
+    expect(rawStr).toMatch(/^Content-Type: text\/plain/im);
+    const parsed = await PostalMime.parse(raw);
+    expect(parsed.attachments).toHaveLength(0);
+    expect(parsed.text?.trim()).toBe('Hello\nWorld');
+  });
+
+  it('sanitizes attachment filenames cleanly', () => {
+    expect(sanitizeAttachmentFilename('../../etc/passwd', 0)).toBe('passwd');
+    expect(sanitizeAttachmentFilename('C:\\Users\\alice\\secret.pdf', 0, 'application/pdf')).toBe('secret.pdf');
+    expect(sanitizeAttachmentFilename('bad\r\nBcc: evil@x.com\x00\x7f.txt', 0)).toBe('badBcc: evil@x.com.txt');
+    expect(sanitizeAttachmentFilename('...', 0, 'application/pdf')).toBe('attachment-1.pdf');
+    expect(sanitizeAttachmentFilename('   ', 1, 'image/png')).toBe('attachment-2.png');
+    expect(sanitizeAttachmentFilename(null, 2, 'application/octet-stream')).toBe('attachment-3.bin');
+    expect(sanitizeAttachmentFilename('หนังสือเดินทาง.pdf', 0, 'application/pdf')).toBe('หนังสือเดินทาง.pdf');
+  });
+
+  it('sends and saves drafts with single, multiple, overridden, sanitized and reply attachments', async () => {
+    const store = fakeAttachments();
+    const pdfBytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x00, 0xaa, 0xbb]);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x10, 0x20]);
+    const pdf = store.seed(pdfBytes, { mime: 'application/pdf', filename: '../../etc/passwd' });
+    const png = store.seed(pngBytes, { mime: 'image/png', filename: 'photo.png' });
+
+    const { imap, tools, sent } = setup({ attachments: store });
+    imap.deliver('INBOX', { subject: 'Need files', text: 'Please send the docs.' });
+
+    // 1. Reply with quote_original + multiple attachments (string shorthand + { attachment_id, filename } override).
+    const r = await call(tools, 'send_email', {
+      reply_to_id: 'INBOX:1',
+      quote_original: true,
+      body: 'Here are the files.',
+      attachments: [pdf.id, { attachment_id: png.id, filename: 'หนังสือเดินทาง.png' }],
+    });
+    expect(r.isError).toBeFalsy();
+    expect(r.content).toContain('with 2 attachment(s): passwd, หนังสือเดินทาง.png');
+    expect(r.content).toContain('A copy was saved to Sent.');
+    expect(r.data).toMatchObject({
+      subject: 'Re: Need files',
+      attachment_count: 2,
+      attachments: [
+        { attachment_id: pdf.id, filename: 'passwd', mime: 'application/pdf', bytes: pdfBytes.length },
+        { attachment_id: png.id, filename: 'หนังสือเดินทาง.png', mime: 'image/png', bytes: pngBytes.length },
+      ],
+    });
+    expect(sent).toHaveLength(1);
+    expect(imap.appended).toHaveLength(1);
+    // Exact byte-for-byte identity between SMTP payload and Sent folder copy.
+    expect(imap.appended[0]!.folder).toBe('Sent');
+    expect(imap.appended[0]!.flags).toEqual(['\\Seen']);
+    expect(imap.appended[0]!.raw.equals(sent[0]!.raw)).toBe(true);
+
+    const parsedSent = await PostalMime.parse(sent[0]!.raw);
+    expect(parsedSent.inReplyTo).toBe('<INBOX-1@example.com>');
+    expect(parsedSent.text).toContain('Here are the files.');
+    expect(parsedSent.text).toContain('> Please send the docs.');
+    expect(parsedSent.attachments).toHaveLength(2);
+    expect(parsedSent.attachments[0]!.filename).toBe('passwd');
+    expect(attBuffer(parsedSent.attachments[0]!.content)).toEqual(pdfBytes);
+    expect(parsedSent.attachments[1]!.filename).toBe('หนังสือเดินทาง.png');
+    expect(attBuffer(parsedSent.attachments[1]!.content)).toEqual(pngBytes);
+
+    // 2. save_draft with duplicate filenames deduplicated cleanly as `name (2).ext`.
+    const dup = store.seed(Buffer.from('second copy'), { mime: 'application/pdf', filename: 'report.pdf' });
+    const draftRes = await call(tools, 'save_draft', {
+      to: 'bob@example.com',
+      subject: 'Draft with attachments',
+      body: 'Review before sending',
+      attachments: [
+        { attachment_id: pdf.id, filename: 'report.pdf' },
+        { attachment_id: dup.id, filename: 'report.pdf' },
+      ],
+    });
+    expect(draftRes.isError).toBeFalsy();
+    expect(draftRes.content).toBe(
+      'Draft "Draft with attachments" saved to Drafts with 2 attachment(s): report.pdf, report (2).pdf.',
+    );
+    expect(draftRes.data).toMatchObject({
+      folder: 'Drafts',
+      attachment_count: 2,
+      attachments: [
+        { attachment_id: pdf.id, filename: 'report.pdf' },
+        { attachment_id: dup.id, filename: 'report (2).pdf' },
+      ],
+    });
+    const draftAppended = imap.appended.at(-1)!;
+    expect(draftAppended.folder).toBe('Drafts');
+    expect(draftAppended.flags).toEqual(['\\Draft', '\\Seen']);
+    const parsedDraft = await PostalMime.parse(draftAppended.raw);
+    expect(parsedDraft.attachments.map((a) => a.filename)).toEqual(['report.pdf', 'report (2).pdf']);
+    expect(attBuffer(parsedDraft.attachments[0]!.content)).toEqual(pdfBytes);
+    expect(attBuffer(parsedDraft.attachments[1]!.content)).toEqual(Buffer.from('second copy'));
+  });
+
+  it('still reports send_email with attachments as sent if Sent append fails afterwards', async () => {
+    const store = fakeAttachments();
+    const att = store.seed(Buffer.from('hello'), { mime: 'text/plain', filename: 'note.txt' });
+    const { imap, tools, sent } = setup({ attachments: store });
+    imap.session.append = async () => {
+      throw new Error('IMAP APPEND failed');
+    };
+    const r = await call(tools, 'send_email', {
+      to: 'bob@example.com',
+      subject: 'Hi',
+      body: 'See note',
+      attachments: [att.id],
+    });
+    expect(sent).toHaveLength(1);
+    expect(r.isError).toBeFalsy();
+    expect(r.content).toBe('Sent "Hi" to bob@example.com with 1 attachment(s): note.txt.');
+    expect((await PostalMime.parse(sent[0]!.raw)).attachments).toHaveLength(1);
+  });
+
+  it('validates outbound attachments and rejects oversized files before calling read()', async () => {
+    // 1. conn.attachments absent -> 501 ConnectorError
+    const noStore = setup();
+    const fakeId = 'a'.repeat(64);
+    expect(() => resolveOutboundAttachments(noStore.conn, [fakeId])).toThrowError(ConnectorError);
+    try {
+      resolveOutboundAttachments(noStore.conn, [fakeId]);
+    } catch (err) {
+      expect((err as ConnectorError).status).toBe(501);
+    }
+    const r501 = await call(noStore.tools, 'send_email', {
+      to: 'bob@example.com',
+      subject: 'Hi',
+      body: 'b',
+      attachments: [fakeId],
+    });
+    expect(r501.isError).toBe(true);
+    expect(r501.content).toContain('attachment storage is not available');
+
+    // 2. Missing attachment_id
+    const store = fakeAttachments();
+    const { tools, sent } = setup({ attachments: store });
+    const missing = await call(tools, 'send_email', {
+      to: 'bob@example.com',
+      subject: 'Hi',
+      body: 'b',
+      attachments: ['b'.repeat(64)],
+    });
+    expect(missing.isError).toBe(true);
+    expect(missing.content).toContain('not found');
+    expect(sent).toHaveLength(0);
+
+    // 3. Missing blob on disk (read() returns null)
+    const ghost = store.seed(Buffer.from('ghost'), {
+      mime: 'application/pdf',
+      filename: 'ghost.pdf',
+      dropBlob: true,
+    });
+    const ghostRes = await call(tools, 'send_email', {
+      to: 'bob@example.com',
+      subject: 'Hi',
+      body: 'b',
+      attachments: [ghost.id],
+    });
+    expect(ghostRes.isError).toBe(true);
+    expect(ghostRes.content).toContain('missing from storage');
+
+    // 4. >20 attachments rejected by schema
+    const tiny = store.seed(Buffer.from('x'), { mime: 'text/plain', filename: 'x.txt' });
+    const tooMany = await call(tools, 'send_email', {
+      to: 'bob@example.com',
+      subject: 'Hi',
+      body: 'b',
+      attachments: Array.from({ length: MAX_OUTBOUND_ATTACHMENTS + 1 }, () => tiny.id),
+    });
+    expect(tooMany.isError).toBe(true);
+    expect(tooMany.content).toContain('invalid arguments');
+
+    // 5. >20 MiB single file rejected BEFORE read() is called (prevents OOM)
+    store.readCalls.length = 0;
+    const hugeSingle = store.seed(Buffer.from('placeholder-single'), {
+      mime: 'application/pdf',
+      filename: 'huge.pdf',
+      metaBytes: MAX_OUTBOUND_ATTACHMENT_BYTES + 1,
+    });
+    const hugeRes = await call(tools, 'send_email', {
+      to: 'bob@example.com',
+      subject: 'Hi',
+      body: 'b',
+      attachments: [hugeSingle.id],
+    });
+    expect(hugeRes.isError).toBe(true);
+    expect(hugeRes.content).toContain('too large');
+    expect(store.readCalls).toEqual([]);
+
+    // 6. >20 MiB aggregate total rejected BEFORE read() is called (even when each file is <= 20 MiB)
+    const halfPlus = store.seed(Buffer.from('placeholder-a'), {
+      mime: 'application/pdf',
+      filename: 'part1.pdf',
+      metaBytes: Math.floor(MAX_OUTBOUND_TOTAL_BYTES / 2) + 1024,
+    });
+    const halfPlus2 = store.seed(Buffer.from('placeholder-b'), {
+      mime: 'application/pdf',
+      filename: 'part2.pdf',
+      metaBytes: Math.floor(MAX_OUTBOUND_TOTAL_BYTES / 2) + 1024,
+    });
+    const aggRes = await call(tools, 'send_email', {
+      to: 'bob@example.com',
+      subject: 'Hi',
+      body: 'b',
+      attachments: [halfPlus.id, halfPlus2.id],
+    });
+    expect(aggRes.isError).toBe(true);
+    expect(aggRes.content).toContain('total attachment size exceeds');
+    expect(store.readCalls).toEqual([]);
+
+    // 7. Encoded MIME size guard (>28 MiB)
+    expect(() => assertOutboundMimeSize(Buffer.alloc(MAX_OUTBOUND_MIME_BYTES + 1))).toThrowError(ConnectorError);
   });
 });

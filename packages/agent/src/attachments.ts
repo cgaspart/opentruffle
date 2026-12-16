@@ -413,9 +413,16 @@ export class AttachmentStore implements AttachmentSource, AttachmentWriter {
     return r ? { ...r } : undefined;
   }
 
-  read(id: string): Buffer | null {
+  read(id: string, o?: { maxBytes?: number }): Buffer | null {
     const p = this.path(id);
-    return existsSync(p) ? readFileSync(p) : null;
+    if (!existsSync(p)) return null;
+    if (o?.maxBytes !== undefined) {
+      const st = statSync(p);
+      if (st.size > o.maxBytes) {
+        throw new Error(`attachment ${id} is ${st.size} bytes, exceeding the ${o.maxBytes}-byte limit`);
+      }
+    }
+    return readFileSync(p);
   }
 
   /** The `attachments` row for a stored blob (first writer wins; a generic mime is upgraded). */

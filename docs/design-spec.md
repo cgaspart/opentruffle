@@ -972,7 +972,7 @@ Idle means no user message, PWA foreground ping or `/v1` request for 45 minutes.
   - Telegram (grammY 1.48.0, also a notification channel)
   - Discord (discord.js 14.28.1 bot)
   - Spotify (Web API with PKCE; player card)
-  - Notion and GitHub (remote MCP presets)
+  - Notion (remote MCP preset with OAuth discovery) and GitHub (remote MCP preset; signs in with OAuth Device Flow against `github.com/login/device`, using the built-in classic OAuth App client ID or `OT_GITHUB_OAUTH_CLIENT_ID`, so the token works for both GitHub's hosted MCP server and REST `/notifications`)
   - Home Assistant (its MCP server)
   - Files/Obsidian (folder watch)
   - Web (SearXNG plus fetch)

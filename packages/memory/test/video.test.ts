@@ -43,6 +43,7 @@ function fakeWriter() {
       throw new Error('not used');
     },
     get: () => undefined,
+    read: () => null,
   };
 }
 

@@ -277,6 +277,12 @@ The Google apps need an OAuth client that you create in Google Cloud. Publish th
 Google expires sign-ins after 7 days for apps left in "Testing". Gmail can use an IMAP app
 password instead.
 
+GitHub signs in with OAuth Device Flow (`https://github.com/login/device`), so no callback URL or
+public address is needed. When a built-in OAuth App client ID is configured (or set via
+`OT_GITHUB_OAUTH_CLIENT_ID`), connecting GitHub goes straight to the one-time device code;
+otherwise the installer asks for the public Client ID of a classic GitHub OAuth App with Device
+Flow enabled (no client secret needed).
+
 **Permissions** decide what the assistant may do with each account:
 
 | Setting | Reading | Writing (send, post, buy, change) |

@@ -2,10 +2,21 @@ import type { ContextSink } from '@opentruffle/shared';
 import PostalMime from 'postal-mime';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createGmailApp, GMAIL_APP_ID } from '../../src/google/index.js';
-import { call, fakeConn, memorySink, mockHttp, toolCtx } from '../mail-helpers.js';
+import { MAX_OUTBOUND_ATTACHMENT_BYTES } from '../../src/imap/attachments.js';
+import {
+  attBuffer,
+  call,
+  type FakeAttachmentStore,
+  fakeAttachments,
+  fakeConn,
+  memorySink,
+  mockHttp,
+  toolCtx,
+} from '../mail-helpers.js';
 
 const ORIGIN = 'https://gmail.googleapis.com';
 const BASE = '/gmail/v1/users/me';
+const UPLOAD_BASE = '/upload/gmail/v1/users/me';
 const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64url');
 const JSON_HDR = { headers: { 'content-type': 'application/json' } };
 
@@ -67,7 +78,7 @@ afterEach(async () => {
   mocks = [];
 });
 
-function setup(o: { cursor?: string; token?: string | null } = {}) {
+function setup(o: { cursor?: string; token?: string | null; attachments?: FakeAttachmentStore } = {}) {
   const http = mockHttp();
   mocks.push(http);
   const conn = fakeConn({
@@ -75,6 +86,7 @@ function setup(o: { cursor?: string; token?: string | null } = {}) {
     secrets: { access_token: o.token === null ? undefined : (o.token ?? 'tok-1'), account_email: 'me@example.com' },
     fetch: http.fetch,
     ...(o.cursor ? { cursor: o.cursor } : {}),
+    ...(o.attachments ? { attachments: o.attachments } : {}),
   });
   const app = createGmailApp({ retryBaseMs: 1, now: () => Date.UTC(2026, 11, 8, 12) });
   const pool = http.agent.get(ORIGIN);
@@ -110,6 +122,7 @@ describe('Gmail tools', () => {
     expect(send.annotations).toEqual({ readOnlyHint: false, destructiveHint: true });
     expect(send.inputSchema.type).toBe('object');
     expect(Object.keys(send.inputSchema.properties as object)).toContain('reply_to_message_id');
+    expect(Object.keys(send.inputSchema.properties as object)).toContain('attachments');
     expect(tools.find((t) => t.name === 'search')!.annotations.readOnlyHint).toBe(true);
   });
 
@@ -135,6 +148,7 @@ describe('Gmail tools', () => {
           throw new Error('unused');
         },
         get: () => undefined,
+        read: () => null,
       },
     };
     const tools = createGmailApp({ retryBaseMs: 1 }).foreground!(withStore);
@@ -297,6 +311,189 @@ describe('Gmail tools', () => {
     const bad = await call(tools, 'send_email', { body: 'x' });
     expect(bad.isError).toBe(true);
     expect(bad.content).toContain('recipient');
+  });
+
+  it('sends and drafts small emails with attachments over the JSON endpoint', async () => {
+    const store = fakeAttachments();
+    const pdfBytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x00, 0xff]);
+    const pdf = store.seed(pdfBytes, { mime: 'application/pdf', filename: 'invoice.pdf' });
+    const { pool, tools } = setup({ attachments: store });
+
+    let sentBody: { raw: string; threadId?: string } | undefined;
+    pool.intercept({ path: `${BASE}/messages/send`, method: 'POST' }).reply((opts) => {
+      sentBody = JSON.parse(String(opts.body));
+      return { statusCode: 200, data: JSON.stringify({ id: 'm-att', threadId: 't-att' }), responseOptions: JSON_HDR };
+    });
+
+    const r = await call(tools, 'send_email', {
+      to: 'bob@example.com',
+      subject: 'Attached invoice',
+      body: 'Please find attached.',
+      attachments: [{ attachment_id: pdf.id, filename: 'หนังสือเดินทาง.pdf' }],
+    });
+    expect(r.isError).toBeFalsy();
+    expect(r.content).toContain('with 1 attachment(s): หนังสือเดินทาง.pdf');
+    expect(r.data).toMatchObject({
+      id: 'm-att',
+      attachment_count: 1,
+      attachments: [
+        { attachment_id: pdf.id, filename: 'หนังสือเดินทาง.pdf', mime: 'application/pdf', bytes: pdfBytes.length },
+      ],
+    });
+    const parsed = await PostalMime.parse(Buffer.from(sentBody!.raw, 'base64url'));
+    expect(parsed.attachments).toHaveLength(1);
+    expect(parsed.attachments[0]!.filename).toBe('หนังสือเดินทาง.pdf');
+    expect(attBuffer(parsed.attachments[0]!.content)).toEqual(pdfBytes);
+
+    let draftBody: { message: { raw: string } } | undefined;
+    pool.intercept({ path: `${BASE}/drafts`, method: 'POST' }).reply((opts) => {
+      draftBody = JSON.parse(String(opts.body));
+      return {
+        statusCode: 200,
+        data: JSON.stringify({ id: 'd-att', message: { id: 'm-d', threadId: 't-d' } }),
+        responseOptions: JSON_HDR,
+      };
+    });
+    const dr = await call(tools, 'create_draft', {
+      to: 'bob@example.com',
+      subject: 'Draft invoice',
+      body: 'Draft body',
+      attachments: [pdf.id],
+    });
+    expect(dr.isError).toBeFalsy();
+    expect(dr.content).toContain('with 1 attachment(s): invoice.pdf');
+    expect(dr.data).toMatchObject({ draft_id: 'd-att', attachment_count: 1 });
+    const parsedDraft = await PostalMime.parse(Buffer.from(draftBody!.message.raw, 'base64url'));
+    expect(parsedDraft.attachments).toHaveLength(1);
+    expect(parsedDraft.attachments[0]!.filename).toBe('invoice.pdf');
+    expect(attBuffer(parsedDraft.attachments[0]!.content)).toEqual(pdfBytes);
+  });
+
+  it('uses Gmail multipart upload endpoint for large attachments (> 3 MiB MIME) in send_email and create_draft', async () => {
+    const store = fakeAttachments();
+    // 2.5 MiB binary expands to ~3.4 MiB base64 in RFC 5322, crossing GMAIL_SIMPLE_SEND_MAX_BYTES (3 MiB).
+    const bigBytes = Buffer.alloc(2.5 * 1024 * 1024);
+    for (let i = 0; i < bigBytes.length; i += 4096) bigBytes[i] = (i >>> 12) & 0xff;
+    const big = store.seed(bigBytes, { mime: 'application/pdf', filename: 'large-report.pdf' });
+    const { pool, tools } = setup({ attachments: store });
+
+    const parseMultipart = (contentType: string, rawBody: unknown) => {
+      const m = /multipart\/related;\s*boundary=([^\s;]+)/i.exec(contentType);
+      expect(m).toBeTruthy();
+      const boundary = m![1]!;
+      const buf = Buffer.isBuffer(rawBody)
+        ? rawBody
+        : rawBody instanceof Uint8Array
+          ? Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength)
+          : Buffer.from(String(rawBody), 'utf8');
+      const delim = Buffer.from(`--${boundary}\r\n`, 'utf8');
+      const endDelim = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+      const first = buf.indexOf(delim);
+      const second = buf.indexOf(delim, first + delim.length);
+      const end = buf.indexOf(endDelim, second + delim.length);
+      expect(first).toBe(0);
+      expect(second).toBeGreaterThan(first);
+      expect(end).toBeGreaterThan(second);
+      const part1 = buf.subarray(first + delim.length, second - 2).toString('utf8'); // strip \r\n before second boundary
+      const part2 = buf.subarray(second + delim.length, end);
+      const sep = Buffer.from('\r\n\r\n', 'utf8');
+      const p1Split = part1.indexOf('\r\n\r\n');
+      const p2Split = part2.indexOf(sep);
+      return {
+        metaHeader: part1.slice(0, p1Split),
+        metaJson: JSON.parse(part1.slice(p1Split + 4)),
+        mimeHeader: part2.subarray(0, p2Split).toString('utf8'),
+        rawMime: part2.subarray(p2Split + 4),
+      };
+    };
+
+    // 1. Reply send_email over /upload/gmail/v1/users/me/messages/send?uploadType=multipart
+    pool
+      .intercept({ path: starts(`${BASE}/messages/orig`), method: 'GET' })
+      .reply(200, JSON.stringify(message('orig', { subject: 'Big file', text: 'Send it' })), JSON_HDR);
+    pool
+      .intercept({ path: starts(`${BASE}/profile`), method: 'GET' })
+      .reply(200, JSON.stringify({ emailAddress: 'me@example.com', historyId: '1' }), JSON_HDR);
+    let sendCapture: { contentType: string; body: unknown } | undefined;
+    pool.intercept({ path: `${UPLOAD_BASE}/messages/send?uploadType=multipart`, method: 'POST' }).reply((opts) => {
+      const headers = opts.headers as Record<string, string>;
+      sendCapture = { contentType: String(headers['content-type']), body: opts.body };
+      return { statusCode: 200, data: JSON.stringify({ id: 'm-big', threadId: 't-orig' }), responseOptions: JSON_HDR };
+    });
+
+    const sentRes = await call(tools, 'send_email', {
+      reply_to_message_id: 'orig',
+      body: 'Attached the large PDF.',
+      attachments: [big.id],
+    });
+    expect(sentRes.isError).toBeFalsy();
+    expect(sentRes.data).toMatchObject({ id: 'm-big', thread_id: 't-orig', attachment_count: 1 });
+    expect(sendCapture).toBeDefined();
+    const sentMp = parseMultipart(sendCapture!.contentType, sendCapture!.body);
+    expect(sentMp.metaHeader).toMatch(/content-type:\s*application\/json/i);
+    expect(sentMp.metaJson).toEqual({ threadId: 't-orig' });
+    expect(sentMp.mimeHeader).toMatch(/content-type:\s*message\/rfc822/i);
+    const parsedBig = await PostalMime.parse(sentMp.rawMime);
+    expect(parsedBig.attachments).toHaveLength(1);
+    expect(parsedBig.attachments[0]!.filename).toBe('large-report.pdf');
+    expect(attBuffer(parsedBig.attachments[0]!.content).equals(bigBytes)).toBe(true);
+
+    // 2. create_draft over /upload/gmail/v1/users/me/drafts?uploadType=multipart
+    let draftCapture: { contentType: string; body: unknown } | undefined;
+    pool.intercept({ path: `${UPLOAD_BASE}/drafts?uploadType=multipart`, method: 'POST' }).reply((opts) => {
+      const headers = opts.headers as Record<string, string>;
+      draftCapture = { contentType: String(headers['content-type']), body: opts.body };
+      return {
+        statusCode: 200,
+        data: JSON.stringify({ id: 'd-big', message: { id: 'm-dbig', threadId: 't-dbig' } }),
+        responseOptions: JSON_HDR,
+      };
+    });
+
+    const draftRes = await call(tools, 'create_draft', {
+      to: 'bob@example.com',
+      subject: 'Large draft',
+      body: 'Draft with large PDF',
+      attachments: [big.id],
+    });
+    expect(draftRes.isError).toBeFalsy();
+    expect(draftRes.data).toMatchObject({ draft_id: 'd-big', attachment_count: 1 });
+    expect(draftCapture).toBeDefined();
+    const draftMp = parseMultipart(draftCapture!.contentType, draftCapture!.body);
+    expect(draftMp.metaJson).toEqual({ message: {} });
+    expect(draftMp.mimeHeader).toMatch(/content-type:\s*message\/rfc822/i);
+    const parsedDraftBig = await PostalMime.parse(draftMp.rawMime);
+    expect(parsedDraftBig.attachments).toHaveLength(1);
+    expect(attBuffer(parsedDraftBig.attachments[0]!.content).equals(bigBytes)).toBe(true);
+  });
+
+  it('validates Gmail outbound attachments before calling Gmail API or read()', async () => {
+    const store = fakeAttachments();
+    const oversized = store.seed(Buffer.from('placeholder'), {
+      mime: 'application/pdf',
+      filename: 'too-big.pdf',
+      metaBytes: MAX_OUTBOUND_ATTACHMENT_BYTES + 1,
+    });
+    const { tools } = setup({ attachments: store });
+    const tooBig = await call(tools, 'send_email', {
+      to: 'bob@example.com',
+      subject: 'Hi',
+      body: 'b',
+      attachments: [oversized.id],
+    });
+    expect(tooBig.isError).toBe(true);
+    expect(tooBig.content).toContain('too large');
+    expect(store.readCalls).toEqual([]);
+
+    const noStore = setup();
+    const r501 = await call(noStore.tools, 'create_draft', {
+      to: 'bob@example.com',
+      subject: 'Hi',
+      body: 'b',
+      attachments: ['a'.repeat(64)],
+    });
+    expect(r501.isError).toBe(true);
+    expect(r501.content).toContain('attachment storage is not available');
   });
 
   it('modifies messages by label name and validates unknown labels', async () => {

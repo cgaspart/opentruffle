@@ -1,8 +1,31 @@
+import { randomBytes } from 'node:crypto';
 import { addressParser } from 'postal-mime';
 import { MAX_EMAIL_ATTACHMENT_BYTES } from '../imap/attachments.js';
 import { ConnectorError, htmlToText, mapLimit, type Person, UserInputError } from '../imap/kit.js';
 import type { MailAttachment, MailMessage } from '../imap/mail.js';
 import { base64UrlDecode, base64UrlEncode, GOOGLE_HOSTS, type GoogleClient } from './api.js';
+
+/** Raw MIME size above which Gmail sends/drafts switch from JSON `{ raw }` to `uploadType=multipart`. */
+export const GMAIL_SIMPLE_SEND_MAX_BYTES = 3 * 1024 * 1024;
+const GMAIL_UPLOAD_TIMEOUT_MS = 120_000;
+
+/** Build an RFC 2387 `multipart/related` upload body (JSON metadata part + `message/rfc822` part). */
+function buildMultipartRelated(metadata: unknown, rawMime: Buffer): { body: Buffer; contentType: string } {
+  let boundary = `ot_gmail_${randomBytes(16).toString('hex')}`;
+  while (rawMime.includes(boundary)) {
+    boundary = `ot_gmail_${randomBytes(16).toString('hex')}`;
+  }
+  const metaJson = JSON.stringify(metadata);
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metaJson}\r\n--${boundary}\r\nContent-Type: message/rfc822\r\n\r\n`,
+    'utf8',
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+  return {
+    body: Buffer.concat([head, rawMime, tail]),
+    contentType: `multipart/related; boundary=${boundary}`,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Gmail REST API (v1) calls and conversion of Gmail message resources into MailMessage.
@@ -72,6 +95,10 @@ export class Gmail {
 
   private url(path: string): string {
     return `${GOOGLE_HOSTS.gmail}/${path}`;
+  }
+
+  private uploadUrl(path: string): string {
+    return `${GOOGLE_HOSTS.gmailUpload}/${path}`;
   }
 
   async profile(signal?: AbortSignal, fresh = false): Promise<GmailProfile> {
@@ -171,6 +198,20 @@ export class Gmail {
   }
 
   send(raw: Buffer, threadId: string | undefined, signal?: AbortSignal) {
+    if (raw.byteLength > GMAIL_SIMPLE_SEND_MAX_BYTES) {
+      const { body, contentType } = buildMultipartRelated(threadId ? { threadId } : {}, raw);
+      return this.client.request<{ id: string; threadId: string; labelIds?: string[] }>(
+        'POST',
+        this.uploadUrl('messages/send'),
+        {
+          query: { uploadType: 'multipart' },
+          rawBody: body,
+          contentType,
+          timeoutMs: GMAIL_UPLOAD_TIMEOUT_MS,
+          signal,
+        },
+      );
+    }
     return this.client.request<{ id: string; threadId: string; labelIds?: string[] }>(
       'POST',
       this.url('messages/send'),
@@ -182,6 +223,20 @@ export class Gmail {
   }
 
   createDraft(raw: Buffer, threadId: string | undefined, signal?: AbortSignal) {
+    if (raw.byteLength > GMAIL_SIMPLE_SEND_MAX_BYTES) {
+      const { body, contentType } = buildMultipartRelated(threadId ? { message: { threadId } } : { message: {} }, raw);
+      return this.client.request<{ id: string; message: { id: string; threadId: string } }>(
+        'POST',
+        this.uploadUrl('drafts'),
+        {
+          query: { uploadType: 'multipart' },
+          rawBody: body,
+          contentType,
+          timeoutMs: GMAIL_UPLOAD_TIMEOUT_MS,
+          signal,
+        },
+      );
+    }
     return this.client.request<{ id: string; message: { id: string; threadId: string } }>('POST', this.url('drafts'), {
       body: { message: { raw: base64UrlEncode(raw), ...(threadId ? { threadId } : {}) } },
       signal,

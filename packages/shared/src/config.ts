@@ -66,6 +66,7 @@ export const DATA_SUBDIRS = {
   apps: 'apps',
   tools: 'tools',
   skills: 'skills',
+  workspace: 'workspace',
   browserProfiles: 'browser-profiles',
   vault: 'vault/vault.age',
   backups: 'backups',

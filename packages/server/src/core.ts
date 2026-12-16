@@ -242,7 +242,8 @@ export function createCore(o: CoreOptions): Core {
   });
   const state = createServerState(db, clock);
   const kernel: KernelDeps = { db, bus, jobs, clock, log, settings, config };
-  for (const sub of [DATA_SUBDIRS.blobs, DATA_SUBDIRS.models, 'run'])
+  const workspaceDir = join(dataDir, DATA_SUBDIRS.workspace);
+  for (const sub of [DATA_SUBDIRS.blobs, DATA_SUBDIRS.models, DATA_SUBDIRS.workspace, 'run'])
     mkdirSync(join(dataDir, sub), { recursive: true });
 
   // ---- installer state: engine profile record (the air-gap marker is synced below) -------------
@@ -386,6 +387,7 @@ export function createCore(o: CoreOptions): Core {
     notifier,
     dream: () => requireDream(),
     blobsDir: join(dataDir, DATA_SUBDIRS.blobs),
+    workspaceDir,
     ...(o.agentLimits ? { limits: o.agentLimits } : {}),
     longContext,
     deferRecover: true,
@@ -405,6 +407,14 @@ export function createCore(o: CoreOptions): Core {
     return proactive;
   };
   const podmanSocket = config.podman.socket ?? process.env.CONTAINER_HOST?.replace(/^unix:\/\//, '');
+  const builtinApps: BuiltinApp[] = [
+    ...connectorsPkg.builtinApps.map((app) =>
+      app.manifest.bundle_id === connectorsPkg.GITHUB_BUNDLE_ID
+        ? connectorsPkg.createGithubApp({ clientId: process.env.OT_GITHUB_OAUTH_CLIENT_ID })
+        : app,
+    ),
+    ...(o.builtinApps ?? []),
+  ];
   const appsDeps: appsPkg.AppsModuleDeps = {
     ...kernel,
     sink: proactive,
@@ -412,7 +422,7 @@ export function createCore(o: CoreOptions): Core {
     scheduler: proactive.scheduler,
     cards: proactive.cards,
     embed,
-    builtinApps: [...connectorsPkg.builtinApps, ...(o.builtinApps ?? [])],
+    builtinApps,
     vault,
     fetch: fetchFn,
     attachments: agent.attachments,
@@ -453,6 +463,7 @@ export function createCore(o: CoreOptions): Core {
     notifier,
     sink: proactive,
     attachments: agent.attachments,
+    ...(agent.workspace ? { workspace: agent.workspace } : {}),
     ...(o.sandboxRunner
       ? { runner: o.sandboxRunner }
       : config.dev

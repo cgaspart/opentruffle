@@ -472,6 +472,7 @@ export class ContextAssembler {
         const url = this.d.attachments.imageDataUrl(a.id, baseMime);
         if (url) {
           images.push({ type: 'image_url', image_url: { url } });
+          text.push(`<attachment${attrs({ id: a.id, name: a.filename, type: a.mime, bytes: a.bytes })}/>`);
           continue;
         }
       }
@@ -599,7 +600,15 @@ export class ContextAssembler {
       }
       i = j - 1;
       const thinking = group.filter((g) => g.kind === 'thinking').map((g) => g.content);
-      const text = group.filter((g) => g.kind === 'message').map((g) => g.content);
+      const text = group
+        .filter((g) => g.kind === 'message')
+        .map((g) => {
+          if (!g.attachments?.length) return g.content;
+          const tags = g.attachments
+            .map((a) => `<attachment${attrs({ id: a.id, name: a.filename, type: a.mime, bytes: a.bytes })}/>`)
+            .join('\n');
+          return g.content ? `${g.content}\n\n${tags}` : tags;
+        });
       const calls = group.filter((g) => g.kind === 'tool_call');
       const msg: AssistantChatMessage = {
         role: 'assistant',

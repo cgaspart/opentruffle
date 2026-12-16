@@ -41,13 +41,15 @@ import { ThreadStore } from './threads.js';
 import { attachmentTools } from './tools/builtin/attachments.js';
 import { historyTools } from './tools/builtin/history.js';
 import { threadTools } from './tools/builtin/threads.js';
+import { workspaceTools } from './tools/builtin/workspace.js';
 import { type AgentGate, createPermissionGate } from './tools/gate.js';
 import { Registry } from './tools/registry.js';
 import { createReviewer } from './tools/reviewer.js';
 import { UserActions } from './user-actions.js';
 import { AgentError, type AgentLimitValues, truncate } from './util.js';
+import { WorkspaceStore } from './workspace.js';
 
-export { ApprovalError, ApprovalStore } from './approvals.js';
+export { ApprovalError, ApprovalStore, extractApprovalAttachments } from './approvals.js';
 export {
   AttachmentStore,
   guessMime,
@@ -114,6 +116,7 @@ export {
   TRIGGER_PRIORITY,
 } from './slots.js';
 export { isBuiltinThread, THREAD_KIND_NODE, ThreadError, type ThreadJson, ThreadStore } from './threads.js';
+export { workspaceTools } from './tools/builtin/workspace.js';
 export { type AgentGate, audit, bareToolName, evaluateGate, isWriteCall, paymentAmountUsd } from './tools/gate.js';
 export { Registry, toToolSpec } from './tools/registry.js';
 export { createReviewer, threadExcerpt } from './tools/reviewer.js';
@@ -139,6 +142,15 @@ export {
   isContextOverflowError,
   isFenceLost,
 } from './util.js';
+export {
+  DEFAULT_LIST_LIMIT,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_FILES,
+  DEFAULT_MAX_TOTAL_BYTES,
+  WorkspaceError,
+  type WorkspaceOptions,
+  WorkspaceStore,
+} from './workspace.js';
 
 /** Directory of the agent's migrations (range 0100–0199). */
 export const AGENT_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
@@ -182,6 +194,7 @@ export interface Agent extends AgentModule {
   readonly runs: RunStore;
   readonly approvals: ApprovalStore;
   readonly attachments: AttachmentStore;
+  readonly workspace?: WorkspaceStore;
   readonly search: Search;
   readonly assembler: ContextAssembler;
   readonly compactor: Compactor;
@@ -254,12 +267,13 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   const nodes = new NodeStore(db, clock, bus);
   const threads = new ThreadStore(db, clock, bus, (id) => manager?.isRunning(id) ?? false);
   const runs = new RunStore(db, clock, bus);
-  const approvals = new ApprovalStore(db, clock, bus);
-  const registry = new Registry(settings, log);
   const attachments = new AttachmentStore(db, clock, deps.blobsDir, log, {
     ...(deps.retriever ? { retriever: deps.retriever } : {}),
     jobs: deps.jobs,
   });
+  const approvals = new ApprovalStore(db, clock, bus, attachments);
+  const registry = new Registry(settings, log);
+  const workspace = deps.workspaceDir ? new WorkspaceStore(deps.workspaceDir, attachments) : undefined;
   const dynamic = new DynamicTools(db, clock, log, registry, () => deps.apps, settings);
   const search = new Search(db);
   const assembler = new ContextAssembler({
@@ -284,6 +298,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     clock,
     log,
     slots,
+    attachments,
     ...(deps.memory ? { memory: deps.memory } : {}),
     prompt: prompt('reviewer.md'),
   });
@@ -380,6 +395,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       ...historyTools({ nodes, threads, search }),
       ...threadTools({ threads, appendNode: (t, n) => mgr.appendNode(t, n) }),
       ...attachmentTools(attachments),
+      ...(workspace ? workspaceTools(workspace) : []),
     ],
   };
   registry.registerProvider(provider);
@@ -499,6 +515,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     runs,
     approvals,
     attachments,
+    ...(workspace ? { workspace } : {}),
     search,
     assembler,
     compactor,

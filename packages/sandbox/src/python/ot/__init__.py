@@ -32,11 +32,13 @@ __all__ = [
     "attach_file",
     "call_tool",
     "context",
+    "get_attachment",
     "kv",
     "log",
     "notify",
     "progress",
     "submit_context",
+    "workspace",
 ]
 
 #: Information about the current invocation: tool name, trigger, run and thread ids.
@@ -219,6 +221,28 @@ def submit_context(
     return _rpc("submit_context", params) or {}
 
 
+def workspace() -> str:
+    """Return the path to the persistent shared workspace (``OT_WORKSPACE`` or ``/workspace``)."""
+    return os.environ.get("OT_WORKSPACE") or "/workspace"
+
+
+def get_attachment(attachment_id: str, dest: str | None = None) -> dict[str, Any]:
+    """Copy a stored attachment into the persistent workspace and return ``{path, rel_path, filename, mime, bytes}``."""
+    if not isinstance(attachment_id, str) or not attachment_id.strip():
+        raise RpcError("get_attachment needs an attachment_id", "invalid_params")
+    params: dict[str, Any] = {"id": attachment_id.strip()}
+    if dest is not None:
+        if not isinstance(dest, str) or not dest.strip():
+            raise RpcError("get_attachment dest must be a non-empty relative path", "invalid_params")
+        params["dest"] = dest
+    res = _rpc("attachment.stage", params) or {}
+    rel_path = str(res.get("rel_path", ""))
+    return {
+        **res,
+        "path": os.path.join(workspace(), rel_path) if rel_path else workspace(),
+    }
+
+
 def attach(
     data: bytes | bytearray | str,
     filename: str,
@@ -251,7 +275,34 @@ def attach_file(
     mime: str | None = None,
     caption: str | None = None,
 ) -> dict[str, Any]:
-    """Read a file inside the sandbox and save it as a chat attachment."""
+    """Save a file inside the sandbox as a chat attachment.
+
+    When ``path`` resolves inside the mounted workspace (``OT_WORKSPACE``), core reads it
+    directly from disk via ``attachment.put_workspace`` (zero base64 overhead, up to 64 MiB).
+    Otherwise it falls back to ``attachment.put`` over JSON-RPC.
+    """
+    if not isinstance(path, str) or not path.strip():
+        raise RpcError("attach_file needs a path", "invalid_params")
+    ws_env = os.environ.get("OT_WORKSPACE")
+    if ws_env:
+        abs_path = os.path.abspath(path)
+        real_ws = os.path.realpath(ws_env)
+        real_path = os.path.realpath(abs_path)
+        try:
+            common = os.path.commonpath([real_ws, real_path])
+        except ValueError:
+            common = ""
+        if common == real_ws and real_path != real_ws:
+            rel = os.path.relpath(real_path, real_ws).replace(os.sep, "/")
+            if not any(part.startswith(".") for part in rel.split("/")):
+                params: dict[str, Any] = {"path": rel}
+                if filename:
+                    params["filename"] = filename
+                if mime:
+                    params["mime"] = mime
+                if caption:
+                    params["caption"] = caption
+                return _rpc("attachment.put_workspace", params) or {}
     with open(path, "rb") as f:
         raw = f.read()
     return attach(raw, filename or os.path.basename(path), mime=mime, caption=caption)

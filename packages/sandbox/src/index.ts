@@ -7,6 +7,7 @@ import {
   type SandboxApi,
   type SandboxDeps,
   stripUntrustedUserAction,
+  THREAD_IDS,
   type ToolCtx,
   type ToolProvider,
   type ToolResult,
@@ -331,6 +332,8 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
       const deadline = now + budgetMs;
       // Share one mutable RPC budget across nested tool_run invocations.
       const counts = parent?.counts ?? createRpcBudget();
+      // Private chats never mount or reach the persistent shared workspace.
+      const workspace = ctx.threadId === THREAD_IDS.private ? undefined : deps.workspace;
       const handlers = createRpcHandlers(
         name,
         ctx,
@@ -344,6 +347,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
           }),
           log,
           ...(deps.attachments ? { attachments: deps.attachments } : {}),
+          ...(workspace ? { workspace } : {}),
           createdAttachments,
           issuedApprovals,
           ...(deps.rpcLimits ? { limits: deps.rpcLimits } : {}),
@@ -353,7 +357,13 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
       ctx.progress(`Running ${name}`);
       r = await invoke({
         runner,
-        spec: { id: newId(), mode: 'run', toolDir: store.dir(name), network: !deps.settings.get('airgap') },
+        spec: {
+          id: newId(),
+          mode: 'run',
+          toolDir: store.dir(name),
+          ...(workspace ? { workspaceDir: workspace.rootDir } : {}),
+          network: !deps.settings.get('airgap'),
+        },
         start: {
           type: 'start',
           mode: 'run',

@@ -501,6 +501,20 @@ export type SendMessage = z.input<typeof SendMessage>;
 export const ReviewerVerdict = z.object({ verdict: z.enum(['allow', 'escalate']), reason: z.string() });
 export type ReviewerVerdict = z.infer<typeof ReviewerVerdict>;
 
+/** Ground-truth attachment metadata hydrated for an approval (outbound email/message attachments). */
+export const ApprovalAttachment = z.object({
+  id: Sha256,
+  /** Filename requested by the tool call (or the stored filename if not overridden). */
+  filename: z.string().nullable(),
+  /** Original filename recorded in the attachment store, when present. */
+  stored_filename: z.string().nullable().optional(),
+  mime: z.string(),
+  bytes: z.number().int().nonnegative(),
+  /** True when the referenced attachment id was not found in AttachmentStore. */
+  missing: z.boolean().optional(),
+});
+export type ApprovalAttachment = z.infer<typeof ApprovalAttachment>;
+
 export const Approval = z.object({
   id: Id,
   run_id: Id.nullable(),
@@ -517,6 +531,8 @@ export const Approval = z.object({
   decided_at: Timestamp.nullable(),
   /** Decision note supplied by the user (returned to the model on reject). */
   note: z.string().nullable().optional(),
+  /** Derived metadata for any attachment IDs referenced in `args` (never truncated by UI arg slices). */
+  attachments: z.array(ApprovalAttachment).optional(),
 });
 export type Approval = z.infer<typeof Approval>;
 

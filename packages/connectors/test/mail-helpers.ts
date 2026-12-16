@@ -1,5 +1,16 @@
 import { spawnSync } from 'node:child_process';
-import type { ConnectionCtx, ContextItemDraft, ContextSink, Logger, ToolCtx, ToolResult } from '@opentruffle/shared';
+import { createHash } from 'node:crypto';
+import type {
+  AttachmentMeta,
+  AttachmentPut,
+  AttachmentWriter,
+  ConnectionCtx,
+  ContextItemDraft,
+  ContextSink,
+  Logger,
+  ToolCtx,
+  ToolResult,
+} from '@opentruffle/shared';
 import { MockAgent, fetch as undiciFetch } from 'undici';
 
 export const silentLog: Logger = {
@@ -14,6 +25,60 @@ export const silentLog: Logger = {
   },
 };
 
+export interface FakeAttachmentStore extends AttachmentWriter {
+  metas: Map<string, AttachmentMeta>;
+  blobs: Map<string, Uint8Array>;
+  readCalls: string[];
+  /** Seed an attachment with optional synthetic `metaBytes` or `dropBlob` for testing error paths without huge buffers. */
+  seed(bytes: Uint8Array, o?: AttachmentPut & { id?: string; metaBytes?: number; dropBlob?: boolean }): AttachmentMeta;
+}
+
+export function fakeAttachments(): FakeAttachmentStore {
+  const metas = new Map<string, AttachmentMeta>();
+  const blobs = new Map<string, Uint8Array>();
+  const readCalls: string[] = [];
+  const seed: FakeAttachmentStore['seed'] = (bytes, o = {}) => {
+    const id = o.id ?? createHash('sha256').update(bytes).digest('hex');
+    const copy = new Uint8Array(bytes);
+    const meta: AttachmentMeta = {
+      id,
+      mime: o.mime ?? 'application/octet-stream',
+      bytes: o.metaBytes ?? copy.byteLength,
+      filename: o.filename ?? null,
+      caption: o.caption ?? null,
+      thumb_id: null,
+      created_at: 1,
+    };
+    metas.set(id, meta);
+    if (!o.dropBlob) blobs.set(id, copy);
+    return meta;
+  };
+  return {
+    metas,
+    blobs,
+    readCalls,
+    seed,
+    async put(bytes, o) {
+      return seed(bytes, o);
+    },
+    async putFile() {
+      throw new Error('putFile not implemented in fakeAttachments');
+    },
+    get(id) {
+      return metas.get(id);
+    },
+    read(id, o) {
+      readCalls.push(id);
+      const b = blobs.get(id);
+      if (!b) return null;
+      if (o?.maxBytes !== undefined && b.byteLength > o.maxBytes) {
+        throw new Error(`attachment ${id} exceeds maxBytes (${b.byteLength} > ${o.maxBytes})`);
+      }
+      return b;
+    },
+  };
+}
+
 export interface FakeConn extends ConnectionCtx {
   secrets: Record<string, string | undefined>;
   authFailures: (string | undefined)[];
@@ -26,6 +91,7 @@ export function fakeConn(o: {
   cursor?: string;
   fetch?: typeof fetch;
   label?: string;
+  attachments?: AttachmentWriter;
 }): FakeConn {
   const secrets = { ...(o.secrets ?? {}) };
   const stored = { cursor: o.cursor };
@@ -52,6 +118,7 @@ export function fakeConn(o: {
     dataDir: '/tmp/ot-connectors-test',
     log: silentLog,
     fetch: o.fetch ?? (globalThis.fetch as typeof fetch),
+    ...(o.attachments ? { attachments: o.attachments } : {}),
   };
 }
 
@@ -103,6 +170,13 @@ export const json = (body: unknown) => ({
   data: JSON.stringify(body),
   responseOptions: { headers: { 'content-type': 'application/json' } },
 });
+
+/** Normalize a PostalMime attachment content payload into a Node Buffer. */
+export function attBuffer(content: string | ArrayBuffer | Uint8Array): Buffer {
+  if (typeof content === 'string') return Buffer.from(content, 'utf8');
+  if (content instanceof ArrayBuffer) return Buffer.from(content);
+  return Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+}
 
 /** Container tier (§7.1): only with OT_CONTAINER_TESTS=1 and a working docker. */
 export const containerTests =
