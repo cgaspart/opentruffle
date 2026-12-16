@@ -10,7 +10,7 @@ OT_SUBID_MIN=100000
 # plus engines/ (engine launch environment, boot chat engine and active profile)
 # and updates/.
 OT_DATA_SUBDIRS=(db blobs blobs/sha256 models adapters dream evals cache cache/slots cache/gufo
-  apps tools skills browser-profiles vault backups engines updates)
+  apps tools skills workspace browser-profiles vault backups engines updates)
 
 # Print "START COUNT" for a free subordinate id range in FILE (/etc/subuid format).
 ot_next_subid_range() {
