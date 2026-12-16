@@ -41,7 +41,7 @@
 - **Built for your homelab.** Turn a compact mini-PC into a personal AI server with a phone-first PWA, `ot` CLI, OpenAI-compatible `/v1` API, and an MCP server at `/mcp` for coding agents. AMD Strix Halo (128 GB unified memory) is our initial reference hardware, with broader hardware support on the roadmap.
 
 > [!WARNING]
-> **`v0.1.0` is an early release, tested on one machine.** Chat, memory, vision, voice, web search and the browser work on a real Strix Halo box running the Omarchy desktop install ([measured results](docs/benchmarks.md#measured)). **Not yet tested on hardware:** the appliance install, Ubuntu and Fedora, a real Dream night, and air-gap mode. You can explore the full system in the [synthetic sandbox](#try-the-sandbox) with no GPU. See [docs/status.md](docs/status.md) for the details, or send a [hardware report](CONTRIBUTING.md#reporting-results-from-real-hardware) from your machine.
+> **`v0.1.0` is an early release, tested on one machine.** Chat, memory, vision, voice, web search and the browser work on a real Strix Halo box running the Omarchy desktop install ([measured results](docs/benchmarks.md#measured)). **Not yet tested on hardware:** the appliance install, Ubuntu and Fedora, a full overnight update on real conversations, and air-gap mode. You can explore the full system in the [synthetic sandbox](#try-the-sandbox) with no GPU. See [docs/status.md](docs/status.md) for the details, or send a [hardware report](CONTRIBUTING.md#reporting-results-from-real-hardware) from your machine.
 
 ## Why Dream is different
 
@@ -52,7 +52,7 @@ Most local AI assistants stop at retrieval (RAG) or static system prompts. **Dre
 3. **Evaluate before promoting.** Every candidate adapter is tested against 15 general-capability likelihood metrics and 3 personalization metrics with paired bootstrap significance testing. If reasoning regresses, the adapter is rejected automatically.
 4. **Hot-swap & roll back.** Promoted adapters are converted to GGUF and hot-swapped into `llama-server`. Every night's orb stays inspectable and reversible back to the base model.
 
-Read the open [7-Night Dream Personalization Experiment protocol](docs/benchmarks.md#7-night-dream-personalization-experiment) we are using to validate Dream on real hardware without RAG.
+Read the open [7-Night Dream Personalization Experiment protocol](docs/benchmarks.md#2-7-night-dream-personalization-experiment) we are using to validate Dream on real hardware without RAG.
 
 ## A look around
 
@@ -213,7 +213,7 @@ flowchart LR
 ```
 
 - **Released ([`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0)):** First signed release and public container images, with the desktop install verified on a Strix Halo machine running Omarchy.
-- **Now (`v0.2.0`):** Make Dream work on real hardware: fix the trainer so it loads Qwen4, run unattended nights on a Strix Halo desktop, and publish the open [7-Night Dream Personalization Experiment](docs/benchmarks.md#2-7-night-dream-personalization-experiment), good or bad.
+- **Now (`v0.2.0`):** Verify unattended Dream runs on Strix Halo, confirm chat returns each morning, and publish the open [7-Night Dream Personalization Experiment](docs/benchmarks.md#2-7-night-dream-personalization-experiment), good or bad.
 - **Next (`v0.3.0`):** Verify the appliance install on Ubuntu and Fedora, collect hardware reports, and broaden hardware profiles beyond 128 GB Strix Halo.
 - **Then (`v1.0` → `v2.0`):** Rebase Dreams onto newer base models, signed App Store catalog, iMessage/WhatsApp connectors, Tauri tray app, experimental attention-masked Dream training, native iOS widgets.
 

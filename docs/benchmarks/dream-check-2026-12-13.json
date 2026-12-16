@@ -1,0 +1,12 @@
+{
+  "finished_at": "2026-12-13T07:59:20Z",
+  "elapsed_seconds": 1319,
+  "synthetic": true,
+  "training_steps": 5,
+  "max_seq_len": 8192,
+  "peak_mem_gb": 41.237,
+  "gguf_converted": true,
+  "adapter_served_by": "core",
+  "chat_restored": true,
+  "embeddings_restored": true
+}

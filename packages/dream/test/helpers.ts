@@ -357,6 +357,7 @@ export interface HarnessOptions {
   dataDir?: string;
   /** Require the likelihood eval pack in `<data>/evals` as the container trainer does. */
   requireEvalPack?: boolean;
+  verifySkippedNights?: boolean;
   /** Override free disk bytes reader (defaults to 100 GiB in tests). */
   freeDiskBytes?: (dir: string) => number | null;
 }
@@ -373,7 +374,7 @@ export function harness(o: HarnessOptions = {}): Harness {
   const db = o.db ?? openDb();
   if (!o.db) migrate(db, { sources: [dbMigrationSource(), agentMigrationSource(), dreamMigrationSource()] });
   const clock = createFakeClock(o.start ?? T0);
-  const { log, records: logs } = createMemoryLogger('warn');
+  const { log, records: logs } = createMemoryLogger('info');
   const bus = createEventBus({ db, clock });
   const jobs = createJobQueue({ db, clock, log, backoff: () => 0 });
   const settings = createSettings({ db, clock });
@@ -411,6 +412,7 @@ export function harness(o: HarnessOptions = {}): Harness {
     ...(o.supervisorProfile ? {} : { profile: () => profile }),
     tuning: { ...TEST_TUNING, ...o.tuning },
     autoStart: o.autoStart ?? false,
+    verifySkippedNights: o.verifySkippedNights ?? false,
     ...(o.requireEvalPack !== undefined ? { requireEvalPack: o.requireEvalPack } : {}),
     freeDiskBytes: o.freeDiskBytes ?? (() => 100 * 1024 ** 3),
   });

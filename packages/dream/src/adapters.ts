@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Adapter, AdapterMetrics, Palette } from '@opentruffle/shared';
+import type { Adapter, AdapterMetrics, EngineStatus, Palette } from '@opentruffle/shared';
 import { type DreamContext, WEIGHT_PROFILES } from './context.js';
 import { errorMessage } from './util.js';
 
@@ -54,6 +54,13 @@ export function loadOrder(set: CoreSet): string[] {
 /** Per-adapter scales that enable exactly `enabled` (null = base model) among `loaded`. */
 export function scalesFor(loaded: readonly string[], enabled: string | null): { id: number; scale: number }[] {
   return loaded.map((id, i) => ({ id: i, scale: id === enabled ? 1 : 0 }));
+}
+
+/** The registry records the requested load order. Verify the numeric ID used by scalesFor against llama-server. */
+export function adapterBindingMatches(core: EngineStatus | undefined, loaded: readonly string[], id: string): boolean {
+  if (core?.unit !== 'ot-llm-core' || core.state !== 'active' || !core.adapters) return false;
+  const index = loaded.indexOf(id);
+  return index >= 0 && core.adapters.some((a) => a.id === index && adapterIdOfPath(a.path) === id);
 }
 
 const LOADED_KEY = 'engine.loaded_adapters';

@@ -271,7 +271,7 @@ it. After a switch in Settings it follows the new profile at the next boot.
 | `/etc/opentruffle/tls/` | LAN CA and server certificate |
 | `/var/lib/opentruffle/` | Data: database, models, adapters, backups and so on. Mode 0700, owned by `opentruffle`. |
 | `/var/lib/opentruffle/evals/` | The Dream eval pack from the active release (about 50 MB); the trainer mounts it read-only. Updates and rollbacks install the pack of the release they switch to. |
-| `/var/lib/opentruffle/run/control.sock` | Core's local control socket (mode 0600): `install.sh profile` and `install.sh airgap` talk to a running core through it |
+| `/var/lib/opentruffle/run/control.sock` | Core's local control socket (mode 0600) for profile, air-gap, TLS and Dream operations |
 | `~opentruffle/.config/containers/systemd/` | Quadlets: the engines `ot-llm-core`, `ot-llm-embed`, `ot-llm-rerank` and `ot-gufo`, the web search and browser containers `ot-searxng` and `ot-browser`, and the `ot-apps` network |
 | `~opentruffle/.config/systemd/user/opentruffle-core.service` | Core, as a systemd user unit |
 | `~opentruffle/.config/systemd/user/opentruffle-engines.service` | Starts the chat engine and the reranker at boot (see below) |
@@ -309,6 +309,69 @@ each time it comes up healthy, whoever started it, and
 `opentruffle-engines.service` starts the recorded one at boot, plus
 `ot-llm-rerank` when the active profile uses it. After a profile switch from
 Settings, the next boot therefore starts the right engines.
+
+## Verify Dream locally
+
+On a desktop install, run these commands as the account that owns the running server. On an
+appliance, prefix each with `sudo -u opentruffle`. The service account can use the Unix socket in
+`<data>/run/control.sock` without an API key. Network access still requires authentication.
+
+```sh
+ot dream status --local --json
+ot dream run-now --local
+ot dream status --local
+```
+
+A start acknowledges the request. Check the dated entry in history for the outcome. To stop a
+night early and restore the engines, run `ot dream wake --local`. A skipped entry means the
+scheduler or manual start worked and the model stayed unchanged. The summary
+shows how many lessons and scored tokens were available when the training minimum was missed.
+The service journal records `dream: night started` with `trigger` set to `manual` or `scheduled`.
+Use `ot dream status --local` for overnight monitoring. Polling with an API key resets the
+45-minute idle timer. A foreground web app also counts as activity. After a wake, another
+full idle interval is required before training can resume.
+
+To exercise the hardware with synthetic data, run `ot dream doctor --local --json`. This test
+temporarily stops chat and embeddings. It uses the running core's exclusive engine lock when the
+control socket supports it. An older core that lacks the route needs to be updated. Before
+core starts, the installer can run a standalone check. Concurrent standalone checks share
+a lock in `<data>/run/dream-doctor.sqlite`, separate from the personal database. The
+trainer and the live adapter check have a 45-minute inactivity limit. If an engine fails to
+return, the check fails and core keeps a recovery marker. Core retries failed starts on its
+regular ticks with a delay that grows to at most 15 minutes. After a reboot it checks the
+whole set again. If an old trainer could still be using GPU memory, recovery waits for cleanup.
+
+For a pass, check that `ok` is true, `skipped` is absent or false, and either `report.served` or
+`serve_check.ok` is true. A container without llama-server relies on the latter. Verify ordinary
+chat and embedding requests afterward. A smoke test creates no entry in Dream history and earns
+no credit toward the seven training nights. Keep the full JSON private as it can include
+summaries, paths and model output.
+
+### Verify an unattended window
+
+For a hardware acceptance run, start core with `OT_DREAM_VERIFY_SKIPS=1` in its environment.
+The default is off. This option adds no timer and leaves the configured window, training
+minimums, review policy and promotion gate intact.
+
+If an idle, scheduled run has too few lessons, scored tokens or held-out items, core can
+use the same window to train and serve a **synthetic** adapter. It needs at least 55 minutes
+left, allows 45 minutes for the check and reserves ten minutes for recovery. A user returning
+or issuing `ot dream wake --local` interrupts the check. Hardware verification runs at most
+once per local night and stays off for manual starts, review mode and insights-only mode.
+Eligible personal training always takes priority.
+
+The personal history entry remains skipped. Check the service journal for
+`dream: scheduled smoke test finished` with `ok` true and `interrupted` false. The diagnostic
+leaves the current adapter and learning mode unchanged. Count a hardware night only after
+ordinary chat and embeddings work again in the morning. Turn the option off after testing.
+
+On the desktop, inspect the events without authenticating to the web API.
+
+```sh
+journalctl --user -u opentruffle-local.service -o cat --since yesterday \
+  --grep 'dream: (night started|night finished|scheduled smoke test)'
+ot dream status --local
+```
 
 ## Remote access
 
@@ -628,9 +691,13 @@ engine contract suite against the running engines; `ot doctor` (benchmark, memor
 canary) into a scratch directory; the new prefill and decode rates against the installer's
 baseline (`engines/benchmark.json`; it fails when they are more than `OT_HW_PERF_TOLERANCE`
 percent slower, default 10); the LoRA hot-swap of every adapter llama-server loaded
-(`POST /lora-adapters`, each read back and served, scales restored); and the Dream smoke test,
-which loads an adapter into llama-server and restarts the engines (`OT_HW_DREAM=0` skips it). It
-has not passed in full on a real box yet ([status.md](status.md#what-is-tested)).
+(`POST /lora-adapters`, each read back and served, scales restored), and the Dream smoke test.
+With no existing adapters the smoke test provides the live LoRA check. It trains five steps at
+8,192 tokens, verifies the GGUF conversion and a live answer under the adapter, then requires
+a text reply and a nonzero embedding from the restored engines. A skipped doctor cannot pass
+this check. The suite writes `dream-check.json` beside its scratch reports, without prompts,
+answers or local paths. `OT_HW_DREAM=0` explicitly omits this test. See the
+[measured results and desktop command](benchmarks.md#measured).
 
 The other test tiers (`pnpm test`, `pnpm test:e2e`, `pnpm test:containers`, `pnpm test:real`),
 running the project on a laptop, and what `.github/workflows/ci.yml` runs are described in

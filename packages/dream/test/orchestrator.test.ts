@@ -295,7 +295,7 @@ describe('nights that do not train', () => {
     await runNight(h);
     const d = night(h);
     expect(d?.status).toBe('skipped');
-    expect(d?.summary).toBe(skippedSummary(2, 4));
+    expect(d?.summary).toBe(skippedSummary(2, 4, d?.scored_tokens ?? 0, h.dream.ctx.tuning.minScoredTokens));
     expect(d?.error).toMatch(/still gathering: 2\/4 lessons/);
     expect(h.trainer.calls).toHaveLength(0);
     expect(h.supervisor.calls).toHaveLength(0);
@@ -409,8 +409,9 @@ describe('wake and resume', () => {
     expect(st.back_by).not.toBeNull();
     expect(h.supervisor.running.has('ot-llm-core')).toBe(false);
 
-    h.dream.noteActivity('user_message');
+    // A wake over the local socket has no preceding chat message or API-key middleware.
     await h.dream.wake();
+    expect(h.dream.status().idle_since).toBe(h.clock.now());
     const d = night(h);
     expect(d?.status).toBe('aborted');
     expect(d?.error).toBe('woken by the user');
@@ -520,6 +521,32 @@ describe('wake and resume', () => {
 });
 
 describe('scheduling', () => {
+  it('distinguishes a manual check from three subsequent idle windows and restores both engines each morning', async () => {
+    h = harness({
+      start: Date.UTC(2026, 11, 8, 19, 5),
+      dream: { window: ['03:00', '08:00'] },
+      autoStart: true,
+    });
+    h.settings.set('timezone', 'Asia/Manila');
+    await new Promise((resolve) => setImmediate(resolve));
+    await runNight(h); // 03:05 local, inside the window but explicitly started
+    expect(night(h)?.status).toBe('skipped');
+    for (const date of ['2026-12-10', '2026-12-11', '2026-12-12']) {
+      seedHistory(h);
+      await h.clock.advanceAsync(DAY);
+      await h.dream.whenIdle();
+      expect(night(h)).toMatchObject({ night: date, status: 'promoted' });
+      expect(h.supervisor.running).toEqual(new Set(['ot-llm-core', 'ot-llm-embed']));
+    }
+    expect(h.trainer.calls).toHaveLength(3);
+    expect(h.logs.filter((l) => l.msg === 'dream: night started').map((l) => l.trigger)).toEqual([
+      'manual',
+      'scheduled',
+      'scheduled',
+      'scheduled',
+    ]);
+  });
+
   it('starts only inside the window, when idle and enabled, once per night', async () => {
     h = harness({ start: Date.UTC(2026, 11, 8, 23, 0) });
     seedHistory(h, { before: T0 });
@@ -568,7 +595,7 @@ describe('scheduling', () => {
     await expect(h.dream.runNow()).rejects.toThrow(/already dreamed/);
   });
 
-  it('works with an engine that does not report adapters', async () => {
+  it('rejects a candidate when the managed engine cannot confirm its adapter list', async () => {
     h = harness();
     seedHistory(h);
     const status = h.supervisor.status.bind(h.supervisor);
@@ -578,7 +605,9 @@ describe('scheduling', () => {
         return rest;
       });
     await runNight(h);
-    expect(night(h)?.status).toBe('promoted');
+    expect(night(h)?.status).toBe('rejected');
+    expect(night(h)?.error).toBe('the engine did not load the candidate adapter');
+    expect(h.dream.registry.active()).toBeNull();
   });
 
   it('ignores moments of Dream runs and the System thread', async () => {

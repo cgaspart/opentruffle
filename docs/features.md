@@ -131,8 +131,10 @@ Code: `packages/map`, `packages/web/src/views/map`.
 Code: `packages/dream`, `python/dream-trainer`.
 
 - **Nightly learning.** When you have been idle inside the night window, the system writes
-  **lessons** from the day's insight changes, lints them, and trains a QLoRA adapter on the core
-  model by self-distillation in a ROCm PyTorch container.
+  **lessons** from the day's insight changes and lints them. Training requires at least 40 eligible
+  lessons and 50,000 scored tokens. If either minimum is missed, history shows a skipped night
+  with both counts and the lessons carry over. Once eligible, the system trains a QLoRA adapter
+  on the core model by self-distillation in a ROCm PyTorch container.
 - **The trainer runs without a network.** Its container is started with `--network none`, with
   the base model and the eval pack mounted read-only (`packages/dream/src/trainer-client.ts`).
 - **Lesson lint** rejects lessons that copy the original answer (6-gram overlap), lessons that
@@ -152,7 +154,8 @@ Code: `packages/dream`, `python/dream-trainer`.
   when the night ends. Each adapter directory keeps the text of the lessons it was trained on.
 - **Insights-only fallback**: if the install-time smoke test (`ot dream doctor`) fails or the eval
   pack is missing, Dream still curates insights but does not update weights, and the UI says why.
-  Weight updates also need the `standard` or `lean` profile.
+  Weight updates also need the `standard` or `lean` profile and engines the service can stop and
+  restart. The service owner can [check the mode and run Dream locally](install.md#verify-dream-locally).
 
 ## Apps and tools
 

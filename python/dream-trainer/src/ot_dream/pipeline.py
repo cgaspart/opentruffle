@@ -53,6 +53,7 @@ from .config import (
 from .data import PreparedData, lessons_manifest, prepare
 from .evals_likelihood import (
     MIN_JUDGE_ITEMS,
+    EvalDeadlineReached,
     EvalTask,
     PackError,
     build_pack_tasks,
@@ -227,16 +228,25 @@ def _run_evals(
 
         return prog
 
+    def deadline_reached() -> bool:
+        return clock() >= eval_deadline_s
+
     for i, task in enumerate(tasks):
-        if clock() >= eval_deadline_s:
+        # Only compare full passes over the same items. A cutoff on either side discards both.
+        try:
+            cand = score_tasks(
+                model, [task], CANDIDATE, reporter(done, task.metric), stop, deadline_reached=deadline_reached
+            )
+            done += len(task.units)
+            best = score_tasks(
+                model, [task], best_name, reporter(done, task.metric), stop, deadline_reached=deadline_reached
+            )
+            done += len(task.units)
+        except EvalDeadlineReached:
             for rest in tasks[i:]:
                 emitter.error(f"eval {rest.metric} skipped: out of time before the deadline", fatal=False)
             break
-        # Candidate and best back to back per metric, so a deadline cut leaves complete pairs.
-        cand = score_tasks(model, [task], CANDIDATE, reporter(done, task.metric), stop)
-        done += len(task.units)
-        best = score_tasks(model, [task], best_name, reporter(done, task.metric), stop)
-        done += len(task.units)
+        stop.check("during evals")  # A Wake during the final forward still interrupts the run.
         for r in compare([task], cand, best, cfg.evals.bootstrap, cfg.seed):
             if not result_is_finite(r):
                 if math.isfinite(r.best) and not math.isfinite(r.candidate):
@@ -268,6 +278,7 @@ def _run_evals(
                     )
             emitter.eval(r)
             results.append(r)
+    stop.check("during evals")
     emitter.progress("evals_likelihood", 100.0)
     return TrainerEvalsFile(
         schema_version=1,
@@ -365,14 +376,15 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
         # -- evals ---------------------------------------------------------------------------------
         evals: TrainerEvalsFile | None = None
         if opts.run_evals:
-            best_name: str | None = None
-            if cfg.best_adapter_dir:
-                load_frozen_adapter(model, cfg.best_adapter_dir, BEST)
-                best_name = BEST
             emitter.progress("evals_likelihood", 0.0, f"{len(tasks)} metrics")
+            stop.check("during evals", trained_note)
             export_reserve = (EXPORT_RESERVE_S if cfg.export.gguf else 0.0) + SAVE_RESERVE_S
+            eval_deadline_s = deadline_s - export_reserve
+            best_name = BEST if cfg.best_adapter_dir else None
+            if tasks and cfg.best_adapter_dir and clock() < eval_deadline_s:
+                load_frozen_adapter(model, cfg.best_adapter_dir, BEST)
             try:
-                evals = _run_evals(model, tasks, best_name, cfg, emitter, stop, clock, deadline_s - export_reserve)
+                evals = _run_evals(model, tasks, best_name, cfg, emitter, stop, clock, eval_deadline_s)
             except Interrupted as e:
                 raise Interrupted(e.reason, trained_note) from e
             write_json(work / "evals.json", evals.model_dump(mode="json"))

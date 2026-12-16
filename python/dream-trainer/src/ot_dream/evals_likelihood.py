@@ -529,14 +529,28 @@ class Scores:
     den: np.ndarray
 
 
+class EvalDeadlineReached(Exception):
+    """The evaluation budget expired. Discard the unfinished metric and proceed to export."""
+
+
 def score_tasks(
     model: Any,
     tasks: Sequence[EvalTask],
     adapter_name: str | None,
     progress: Callable[[int, int], None] | None = None,
     should_stop: Callable[[], bool] = lambda: False,
+    *,
+    deadline_reached: Callable[[], bool] = lambda: False,
 ) -> dict[str, Scores]:
     """Score every unit with ``adapter_name`` enabled (None = bare base model)."""
+
+    def check_budget() -> None:
+        if should_stop():
+            raise Interrupted(stop_reason(should_stop, "during evals"))
+        if deadline_reached():
+            raise EvalDeadlineReached
+
+    check_budget()  # Avoid switching adapters when there is no time left.
     total = sum(len(t.units) for t in tasks)
     done = 0
     out: dict[str, Scores] = {}
@@ -548,9 +562,11 @@ def score_tasks(
                 num = np.zeros(len(task.units), dtype=np.float64)
                 den = np.zeros(len(task.units), dtype=np.float64)
                 for i, unit in enumerate(task.units):
-                    if should_stop():
-                        raise Interrupted(stop_reason(should_stop, "during evals"))
-                    lps = [span_token_logprobs(model, s).double().numpy() for s in unit.seqs]
+                    # Each choice or preference alternative needs a separate model forward.
+                    lps = []
+                    for seq in unit.seqs:
+                        check_budget()
+                        lps.append(span_token_logprobs(model, seq).double().numpy())
                     num[i], den[i] = reduce_unit(task, unit, lps)
                     done += 1
                     if progress:

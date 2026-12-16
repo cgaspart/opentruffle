@@ -34,8 +34,10 @@ export function fallbackSummary(lessons: readonly Pick<LessonRecord, 'category'>
     : `I'll keep ${about} in mind: I thought through ${lessons.length} lessons last night and kept them as notes.`;
 }
 
-export function skippedSummary(lessons: number, needed: number): string {
-  return `Still gathering: I have ${lessons} of the ${needed} lessons I need before I dream.`;
+export function skippedSummary(lessons: number, minLessons: number, tokens: number, minTokens: number): string {
+  const count = (n: number, unit: string) => `${n.toLocaleString('en-US')} ${unit}${n === 1 ? '' : 's'}`;
+  const totals = (n: number, scored: number) => `${count(n, 'lesson')} and ${count(scored, 'scored token')}`;
+  return `I've gathered ${totals(lessons, tokens)}. Training needs at least ${totals(minLessons, minTokens)}.`;
 }
 
 /** A night with enough lessons but nothing held out to check a candidate against. */

@@ -85,6 +85,22 @@ describe('dream routes', () => {
     expect((await call(h, 'GET', '/dreams/missing')).status).toBe(404);
   });
 
+  it('shows both training thresholds when enough lessons still yield too few scored tokens', async () => {
+    h = harness({ tuning: { minLessons: 4, minScoredTokens: 50_000 } });
+    seedHistory(h);
+    await h.dream.runNow();
+    await h.dream.whenIdle();
+
+    const list = await call(h, 'GET', '/dreams');
+    const [night] = list.body.dreams as { scored_tokens: number; summary: string }[];
+    expect(night).toMatchObject({ status: 'skipped', lessons_count: 6 });
+    expect(night?.scored_tokens).toBeGreaterThan(0);
+    expect(night?.summary).toContain(`6 lessons and ${night?.scored_tokens} scored tokens`);
+    expect(night?.summary).toContain('at least 4 lessons and 50,000 scored tokens');
+    expect(night).not.toHaveProperty('error');
+    expect(h.trainer.calls).toHaveLength(0);
+  });
+
   it('activates and resets adapters in the background', async () => {
     h = harness();
     seedHistory(h);

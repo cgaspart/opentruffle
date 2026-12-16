@@ -134,8 +134,10 @@ Open a **Hardware report** issue. It asks for the following; attach what you hav
 4. **`pnpm test:hw`**, from a checkout on the box: the engine contract suite, a comparison against
    the install-time benchmark, a LoRA hot-swap and the Dream smoke test (`OT_HW_DREAM=0` skips the
    last one, which stops the engines for a few minutes).
-5. **Dream**: the result of `sudo -u opentruffle ot dream doctor`, and after a real night,
-   `ot dream status --json`.
+5. **Dream**: include the `dream-check.json` printed by the hardware suite. For a scheduled
+   run, follow the [unattended verification steps](docs/install.md#verify-an-unattended-window).
+   Report the trigger, status, timing and morning service health. Keep the full Dream history,
+   transcripts, datasets and adapters private.
 
 Read what you attach before you post it. `doctor.json` and install logs contain your host name
 and LAN addresses, and a log can contain a Tailscale name. Remove anything you would not publish.

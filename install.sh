@@ -23,6 +23,8 @@ OT_SRC_DEPLOY="$OT_REPO_ROOT/deploy"
 
 # shellcheck source=deploy/lib/common.sh
 source "$OT_SRC_DEPLOY/lib/common.sh"
+# shellcheck source=deploy/lib/config.sh
+source "$OT_SRC_DEPLOY/lib/config.sh"
 # shellcheck source=deploy/lib/omarchy.sh
 source "$OT_SRC_DEPLOY/lib/omarchy.sh"
 
@@ -318,7 +320,10 @@ ot_local_build() {
 }
 
 ot_local_render_toml() {
-  local core_url=$1 embed_url=$2 gufo_url=$3 hw_line=''
+  local core_url=$1 embed_url=$2 gufo_url=$3 use_mock=$4 hw_line=''
+  if [[ "$use_mock" == 1 ]]; then
+    printf '# Bundled mock-llm selected by ./install.sh\n'
+  fi
   if ot_local_is_apple_silicon; then
     hw_line='hardware = "apple-silicon"
 '
@@ -507,8 +512,11 @@ ot_cmd_desktop() {
   ot_local_ensure_pnpm
   ot_local_build
 
-  local use_mock=1 core_url embed_url gufo_url
-  if [[ -z "$OT_LOCAL_ENGINE_URL" ]] && ot_local_is_apple_silicon && ! ot_is_dry_run; then
+  local use_mock=1 core_url embed_url gufo_url keep_config=0
+  local config_file="$OT_LOCAL_CONFIG_DIR/opentruffle.toml"
+  if [[ -f "$config_file" && "$OT_LOCAL_RECONFIGURE" != 1 && -z "$OT_LOCAL_ENGINE_URL" ]]; then
+    keep_config=1
+  elif [[ -z "$OT_LOCAL_ENGINE_URL" ]] && ot_local_is_apple_silicon && ! ot_is_dry_run; then
     local detected=''
     detected=$(ot_local_detect_external_engine || true)
     if [[ -n "$detected" ]]; then
@@ -520,7 +528,25 @@ ot_cmd_desktop() {
       fi
     fi
   fi
-  if [[ -n "$OT_LOCAL_ENGINE_URL" ]]; then
+  if ((keep_config)); then
+    # A previously configured desktop can own the real engines on the very port
+    # the bundled mock would bind. Match the config we are about to keep.
+    use_mock=0
+    core_url=$(ot_toml_get engines core_url "$config_file" || true)
+    embed_url=$(ot_toml_get engines embed_url "$config_file" || true)
+    if [[ "$(ot_toml_get engines supervisor "$config_file" || true)" == none &&
+      "$embed_url" == "$core_url" && "$core_url" =~ ^http://127\.0\.0\.1:([0-9]+)$ ]]; then
+      # An external llama-server can use the mock's port, too. Older installs
+      # have only the mock unit. The comment also covers a first --no-service install.
+      local saved_port=${BASH_REMATCH[1]}
+      if [[ -f "$OT_LOCAL_UNIT_DIR/opentruffle-local-mock.service" ]] ||
+        grep -Fxq '# Bundled mock-llm selected by ./install.sh' "$config_file"; then
+        ot_local_valid_port "$saved_port" || ot_die "invalid mock port in $config_file"
+        OT_LOCAL_MOCK_PORT=$saved_port
+        use_mock=1
+      fi
+    fi
+  elif [[ -n "$OT_LOCAL_ENGINE_URL" ]]; then
     use_mock=0
     core_url=${OT_LOCAL_ENGINE_URL%/}
     embed_url=${OT_LOCAL_EMBED_URL:-$core_url}
@@ -532,16 +558,15 @@ ot_cmd_desktop() {
     gufo_url=$core_url
   fi
 
-  local config_file="$OT_LOCAL_CONFIG_DIR/opentruffle.toml"
   ot_heading "configuring directories, config and CLI"
   ot_mkdir "$OT_LOCAL_DATA_DIR" 0700 "$(id -un)" "$(id -gn)"
   ot_mkdir "$OT_LOCAL_CONFIG_DIR" 0700 "$(id -un)" "$(id -gn)"
   ot_mkdir "$OT_LOCAL_BIN_DIR" 0755 "$(id -un)" "$(id -gn)"
 
-  if [[ -f "$config_file" && "$OT_LOCAL_RECONFIGURE" != 1 && -z "$OT_LOCAL_ENGINE_URL" ]]; then
+  if ((keep_config)); then
     ot_ok "keeping existing $config_file (pass --reconfigure to overwrite)"
   else
-    ot_local_render_toml "$core_url" "$embed_url" "$gufo_url" |
+    ot_local_render_toml "$core_url" "$embed_url" "$gufo_url" "$use_mock" |
       ot_write_file "$config_file" 0600 "$(id -un)" "$(id -gn)"
     ot_ok "wrote $config_file"
   fi
@@ -622,6 +647,8 @@ ot_cmd_desktop() {
     if ot_local_is_apple_silicon; then
       ot_local_apple_silicon_hint
     fi
+  elif ((keep_config)); then
+    ot_info "  Backend:   existing engine configuration in $config_file"
   else
     ot_info "  Backend:   $core_url (embeddings: $embed_url)"
   fi

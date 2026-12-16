@@ -15,6 +15,7 @@ from ot_dream.modeling import (
     load_base_model,
     load_tokenizer,
     resolve_trust_remote_code,
+    tokenizer_dir,
 )
 
 CONFIG_PY = """
@@ -57,6 +58,16 @@ def test_qwen4_tokenizer_comes_from_its_compat_directory(tiny_base: Path) -> Non
     assert not (tiny_base / "tokenizer.json").exists()
     tok = load_tokenizer(tiny_base)
     assert tok.is_fast and tok.chat_template
+
+
+def test_tokenizer_dir_requires_a_tokenizer_and_prefers_the_base(tmp_path: Path) -> None:
+    compat = tmp_path / "tokenizer-compat"
+    compat.mkdir()
+    assert tokenizer_dir(tmp_path) == tmp_path
+    (compat / "tokenizer.json").touch()
+    assert tokenizer_dir(tmp_path) == compat
+    (tmp_path / "tokenizer.json").touch()
+    assert tokenizer_dir(tmp_path) == tmp_path
 
 
 def test_known_architecture_never_needs_remote_code(tiny_base: Path, monkeypatch: pytest.MonkeyPatch) -> None:

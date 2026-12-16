@@ -74,7 +74,9 @@ flowchart TB
   factory resets. A polkit rule lets the `opentruffle` user start exactly these units.
 - **A control socket** (`<data>/run/control.sock`, HTTP over a Unix socket that only the service
   user and root can open) lets `install.sh` and `ot` ask the running core to switch profiles,
-  toggle air-gap or reload the TLS certificate (`packages/server/src/control.ts`).
+  toggle air-gap, reload the TLS certificate and operate Dream (`packages/server/src/control.ts`).
+  The socket exposes just four Dream operations. Status reads leave the idle clock alone, and the
+  running core serialises manual starts, scheduled starts and smoke tests.
 
 Ports, paths and units are listed in [install.md](install.md#what-gets-installed-where) and in
 `PORTS`, `PATHS` and `DATA_SUBDIRS` in
@@ -442,8 +444,16 @@ The trainer's container interface (config, dataset and stdout protocol) is defin
 `packages/shared/src/dream.ts` and mirrored as pydantic models in `python/dream-trainer`.
 
 Dream runs only under the llama.cpp profiles (`standard` and `lean`), because Gufo cannot serve
-LoRA adapters. If the install-time smoke test fails, Dream switches to **insights-only** mode:
-nights still generate and lint lessons, but never train.
+LoRA adapters. Unmanaged engines and failed install-time checks restrict Dream to insights.
+The supervisor records which engines must come back before it stops them. Failed starts are
+retried under the same exclusive lock. A managed core must list the candidate at the numeric
+adapter ID that per-request scales will select. Missing or contradictory evidence prevents
+promotion. During evaluation the trainer checks the time before each model call and drops any
+unfinished metric pair so export can finish before morning.
+
+For [unattended hardware verification](install.md#verify-an-unattended-window), a scheduled
+window with insufficient data can use the normal doctor while keeping the real night skipped.
+Diagnostic data never enter the lesson pool or the adapter registry.
 
 ## 10. Inference and engine profiles
 
@@ -585,6 +595,6 @@ The same stack (`packages/devworld/e2e/stack.ts`) doubles as a demo:
 [development.md](development.md#the-devworld-demo-a-seeded-box)). The commands, ports and
 environment variables of every test tier are in [development.md](development.md#tests).
 
-Hardware verification (performance baselines, the Dream smoke test, the memory budget, LoRA
-hot-swap) has a script, `pnpm test:hw` (`deploy/test/hw.sh`), but it has not passed in full on
-a real box yet. See the [project status](status.md).
+Hardware verification runs with `pnpm test:hw` (`deploy/test/hw.sh`). It checks performance
+baselines, the memory budget, LoRA serving, Dream training and recovery. The
+[measurements](benchmarks.md#measured) cover one Strix Halo desktop.
