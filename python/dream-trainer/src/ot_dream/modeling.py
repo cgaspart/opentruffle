@@ -421,7 +421,9 @@ def span_token_logprobs_batch(model: Any, seqs: Sequence[TokenSeq]) -> list[torc
 
     Right-padding appends pad tokens strictly after each sequence's real tokens, so causal
     attention, causal conv1d, Gated DeltaNet recurrences and causal n-gram tables produce
-    identical hidden states at every real position ``0..len(seq)-1`` as batch size 1.
+    identical hidden states at every real position ``0..len(seq)-1`` as batch size 1 without
+    passing a 2D ``attention_mask`` (avoiding left-padding-only mask paths such as Qwen4's
+    ``create_compression_mask`` and slow masked recurrent fallbacks).
     """
     if not seqs:
         return []
@@ -433,12 +435,9 @@ def span_token_logprobs_batch(model: Any, seqs: Sequence[TokenSeq]) -> list[torc
     min_pred_pos = min(s.span_start - 1 for s in seqs)
     keep = max_len - min_pred_pos
     ids = torch.full((len(seqs), max_len), pad_id, dtype=torch.long, device=device)
-    mask = torch.zeros((len(seqs), max_len), dtype=torch.long, device=device)
     for i, seq in enumerate(seqs):
-        n = len(seq.input_ids)
-        ids[i, :n] = torch.tensor(seq.input_ids, dtype=torch.long, device=device)
-        mask[i, :n] = 1
-    out = model(input_ids=ids, attention_mask=mask, logits_to_keep=keep, use_cache=False)
+        ids[i, : len(seq.input_ids)] = torch.tensor(seq.input_ids, dtype=torch.long, device=device)
+    out = model(input_ids=ids, logits_to_keep=keep, use_cache=False)
     logits = out.logits
     if logits.shape[1] != keep:
         raise RuntimeError(f"model returned {logits.shape[1]} positions for logits_to_keep={keep}")
