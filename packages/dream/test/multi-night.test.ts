@@ -18,9 +18,9 @@ it('accumulates lessons across idle windows at production thresholds and keeps t
   const { dream, clock, supervisor, trainer } = h;
   const { store, registry } = dream;
 
-  // Feed the normal discovery, lint and export path. The preflight estimates one token per four ASCII characters.
+  // Feed the normal discovery, lint and export path. The preflight estimates one token per four ASCII letters/spaces.
   function feedback(count: number, tokens: number) {
-    const assistant = ''.padEnd(4 * tokens, 'Start by reviewing the calendar and setting aside time for each task. ');
+    const assistant = ''.padEnd(4 * tokens, 'Start by reviewing the calendar and setting aside time for each task ');
     for (let i = count; i > 0; i--) {
       addFeedbackChange(h, addMoment(h, { at: clock.now() - i * 5 * MIN, assistant }));
     }

@@ -101,4 +101,80 @@ describe('dataset export', () => {
     expect(anchorIds.length).toBeGreaterThanOrEqual(2);
     expect(fixed.nodeId).toBeGreaterThan(m.nodeId);
   });
+
+  it('builds authored items when the user turn carries attached recall/digest context parts', async () => {
+    h = harness();
+    const day = noonOf('heldout');
+    const prior = addMoment(h, {
+      at: day - 2 * HOUR,
+      user: 'Earlier question on a held-out day.',
+      assistant: 'Earlier answer.',
+    });
+    const m = addMoment(h, {
+      at: day - HOUR,
+      user: 'Tell me more about my important emails today',
+      assistant: 'Here are the highlights.',
+    });
+    const imgTurn = addMoment(h, {
+      at: day - 30 * MIN,
+      user: 'What is in this screenshot right here?',
+      assistant: 'It shows a receipt.',
+    });
+    const dup = addMoment(h, {
+      at: day - 10 * MIN,
+      user: 'Earlier question on a held-out day.',
+      assistant: 'Repeated answer.',
+    });
+
+    const orig = h.agent.reconstructPrompt.bind(h.agent);
+    h.agent.reconstructPrompt = async (runId, step, override) => {
+      const rp = await orig(runId, step, override);
+      const msgs = rp.messages.map((msg) => ({ ...msg }));
+      const last = msgs.at(-1);
+      if (last?.role === 'user' && typeof last.content === 'string') {
+        if (runId === m.runId) {
+          last.content = [
+            { type: 'text', text: last.content },
+            { type: 'text', text: '<bulletin_digest>\nSince your last turn: schedule ran\n</bulletin_digest>' },
+            { type: 'text', text: '<recall>\nRecalled memories: prefers concise replies\n</recall>' },
+          ];
+        } else if (runId === imgTurn.runId) {
+          last.content = [
+            { type: 'text', text: last.content },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } },
+          ];
+        } else if (runId === dup.runId) {
+          // Prior turn also carried attached context, and had identical text to `dup`: must still be rejected as a leak.
+          msgs.splice(1, 0, {
+            role: 'user',
+            content: [
+              { type: 'text', text: last.content },
+              { type: 'text', text: '<recall>\nEarlier recall\n</recall>' },
+            ],
+          });
+          last.content = [
+            { type: 'text', text: last.content },
+            { type: 'text', text: '<context purpose="note" id="n:99">\nExtra context\n</context>' },
+          ];
+        }
+      }
+      return { ...rp, messages: msgs };
+    };
+
+    const extras = await exportExtras(h.dream.ctx, [], { night: '2026-12-21', until: T0, lessonRecords: 0 });
+    const authored = extras.personalization.filter(
+      (p): p is Extract<typeof p, { type: 'personalization' }> => p.type === 'personalization' && p.kind === 'authored',
+    );
+    const targets = authored.map((a) => a.target);
+    expect(targets).toContain('Tell me more about my important emails today');
+    expect(targets).toContain('Earlier question on a held-out day.');
+    // Image-carrying multipart turns and duplicate user messages in prefix must still be skipped.
+    expect(targets).not.toContain('What is in this screenshot right here?');
+    expect(authored.filter((a) => a.target === 'Earlier question on a held-out day.')).toHaveLength(1);
+    const emailItem = authored.find((a) => a.target === 'Tell me more about my important emails today');
+    expect(emailItem).toBeDefined();
+    expect(JSON.stringify(emailItem?.prompt)).not.toContain('bulletin_digest');
+    expect(JSON.stringify(emailItem?.prompt)).not.toContain('Recalled memories');
+    expect(prior.nodeId).toBeLessThan(m.nodeId);
+  });
 });

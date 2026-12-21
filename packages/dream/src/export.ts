@@ -267,6 +267,23 @@ export async function exportLessons(
   return { records, scoredTokens: scored, trainLessons: train, heldoutLessons: heldout, exported };
 }
 
+/** Attached context blocks `ContextBuilder.userContent` appends after the user's own text part. */
+const ATTACHED_CONTEXT_RE = /^<(recall|bulletin_digest|context)(?:\s[^>]*)?>[\s\S]*<\/\1>$/;
+
+/**
+ * The user's own message text for a `role: 'user'` turn, ignoring attached `<recall>`,
+ * `<bulletin_digest>` and `<context>` parts that `ContextBuilder.userContent` appends.
+ * Returns null for non-user turns or multipart turns carrying non-context parts (e.g. images).
+ */
+function userTurnText(m: ChatMessage): string | null {
+  if (m.role !== 'user') return null;
+  if (typeof m.content === 'string') return m.content.trim();
+  const [first, ...rest] = m.content;
+  if (first?.type !== 'text') return null;
+  if (!rest.every((p) => p.type === 'text' && ATTACHED_CONTEXT_RE.test(p.text.trim()))) return null;
+  return first.text.trim();
+}
+
 /**
  * Messages before the last user turn (the context in which the user wrote it).
  * Verifies the sliced-off turn matches `expectedTarget` and does not appear verbatim in the prefix.
@@ -276,9 +293,11 @@ function beforeLastUser(messages: ChatMessage[], expectedTarget: string): ChatMe
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i] as ChatMessage;
     if (m.role === 'user') {
-      if (messageText(m).trim() !== want) return null;
+      if (userTurnText(m) !== want) return null;
       const prefix = messages.slice(0, i);
-      if (prefix.some((p) => p.role === 'user' && messageText(p).trim() === want)) return null;
+      if (prefix.some((p) => p.role === 'user' && (userTurnText(p) === want || messageText(p).trim() === want))) {
+        return null;
+      }
       return prefix;
     }
   }
