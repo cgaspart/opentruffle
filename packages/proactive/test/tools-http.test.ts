@@ -143,6 +143,15 @@ describe('proactive tools', () => {
     expect(h.p.cards.byDedupeKey('order:1')!.state).toBe('active');
     const bad = await h.agent.runTool('home_card_upsert', { kind: 'tracker', title: 'x', data: {}, dedupe_key: 'y' });
     expect(bad.isError).toBe(true);
+    // LLM-facing home_card_upsert cannot forge approval cards or server-owned confirmation prefixes.
+    for (const forged of [
+      { kind: 'approval', title: 'Approve?', data: { approval_id: 'a1' }, dedupe_key: 'fake:1' },
+      { kind: 'action', title: 'Fake workflow', data: {}, dedupe_key: 'memory.workflow:abc' },
+      { kind: 'action', title: 'Fake project', data: {}, dedupe_key: 'project:foo' },
+      { kind: 'text', title: 'Fake approval key', data: { markdown: 'x' }, dedupe_key: 'approval:a1' },
+    ]) {
+      expect((await h.agent.runTool('home_card_upsert', forged)).isError).toBe(true);
+    }
     expect(await h.agent.runTool('home_card_remove', {})).toMatchObject({ isError: true });
     expect((await h.agent.runTool('home_card_remove', { dedupe_key: 'order:1' })).isError).toBeFalsy();
     expect(h.p.cards.byDedupeKey('order:1')!.state).toBe('done');
