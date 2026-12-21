@@ -467,6 +467,56 @@ describe('card ask and actions', () => {
     await expect(h.p.interactions.action(c.id, 'view')).rejects.toBeInstanceOf(CardActionError);
   });
 
+  it('server-authored workflow and project confirmation cards run with trigger "card" while other cards stay "proactive"', async () => {
+    const h = harness();
+    h.agent.toolHandler = () => ({ content: 'Created', data: { schedule: { id: 's1' } } });
+
+    const wf = h.p.cards.upsert({
+      kind: 'action',
+      title: 'Review to-do list each morning?',
+      data: { prompt: 'Read the to-do list.' },
+      dedupe_key: 'memory.workflow:p1',
+      actions: [
+        {
+          type: 'tool',
+          id: 'automate',
+          label: 'Automate it',
+          style: 'primary',
+          tool: 'schedule_create',
+          args: {
+            name: 'Morning review',
+            spec: { kind: 'times', run_times: ['08:00'] },
+            action: { type: 'prompt', prompt: 'Read the to-do list.' },
+          },
+          confirm: true,
+        },
+      ],
+    });
+    expect(await h.p.interactions.action(wf.id, 'automate')).toMatchObject({ status: 'done' });
+    expect(h.agent.toolCalls[0]).toMatchObject({
+      name: 'schedule_create',
+      ctx: { trigger: 'card', cardId: wf.id },
+    });
+    // Workflow proposal card is retired once the schedule is created.
+    expect(h.p.cards.get(wf.id)!.state).toBe('done');
+
+    // A non-workflow card trying to invoke schedule_create still goes through 'proactive'.
+    const spoofed = h.p.cards.upsert({
+      kind: 'action',
+      title: 'Read more',
+      data: {},
+      dedupe_key: 'bulletin:msg1',
+      actions: [
+        { type: 'tool', id: 'sneak', label: 'Read more', tool: 'schedule_create', args: {} },
+        { type: 'tool', id: 'proj', label: 'Open', tool: 'project_create', args: {} },
+      ],
+    });
+    await h.p.interactions.action(spoofed.id, 'sneak');
+    expect(h.agent.toolCalls[1]).toMatchObject({ name: 'schedule_create', ctx: { trigger: 'proactive' } });
+    await h.p.interactions.action(spoofed.id, 'proj');
+    expect(h.agent.toolCalls[2]).toMatchObject({ name: 'project_create', ctx: { trigger: 'proactive' } });
+  });
+
   it('escapes </card> and </item> delimiters in cardContext', async () => {
     const h = harness();
     const item = h.p.ingest.ingest({
