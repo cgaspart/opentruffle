@@ -177,4 +177,45 @@ describe('dataset export', () => {
     expect(JSON.stringify(emailItem?.prompt)).not.toContain('Recalled memories');
     expect(prior.nodeId).toBeLessThan(m.nodeId);
   });
+
+  it('strips inline base64 image payloads from exported prompts and cleans up tmp files on write error', async () => {
+    h = harness();
+    const day = noonOf('train');
+    const m = addMoment(h, { at: day - HOUR });
+    const l = addLesson(h, m);
+    const bigBase64 = `data:image/png;base64,${'A'.repeat(4096)}`;
+    const orig = h.agent.reconstructPrompt.bind(h.agent);
+    h.agent.reconstructPrompt = async (runId, step, override) => {
+      const rp = await orig(runId, step, override);
+      return {
+        ...rp,
+        messages: [
+          ...rp.messages,
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Look at this screenshot' },
+              { type: 'image_url', image_url: { url: bigBase64, detail: 'high' } },
+            ],
+          },
+        ],
+      };
+    };
+
+    const out = await exportLessons(h.dream.ctx, [l]);
+    expect(out.records).toHaveLength(1);
+    const serialized = JSON.stringify(out.records[0]);
+    expect(serialized).not.toContain('AAAA');
+    expect(serialized).toContain('"url":"data:,"');
+    expect(serialized).toContain('"detail":"high"');
+
+    const dir = mkdtempSync(join(tmpdir(), 'ot-dream-ds-err-'));
+    try {
+      expect(() => writeDataset(join(dir, 'dataset.jsonl'), [{ type: 'lesson' } as never])).toThrow();
+      const { readdirSync } = await import('node:fs');
+      expect(readdirSync(dir)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
