@@ -214,12 +214,20 @@ def data_cap_steps(n_lessons: int, n_anchors: int, effective_batch: int, anchor_
     return max(1, math.ceil(lesson_steps / max(1e-6, 1.0 - frac)))
 
 
-def eval_reserve_seconds(eval_tokens: int, export_s: float) -> Callable[[float], float]:
+def eval_reserve_seconds(
+    eval_tokens: int,
+    export_s: float,
+    *,
+    eval_tok_per_s: float | None = None,
+    safety: float = EVAL_SAFETY,
+) -> Callable[[float], float]:
     def reserve(train_tok_per_s: float) -> float:
-        if train_tok_per_s <= 0:
+        est_tok_s = train_tok_per_s / EVAL_COST_RATIO if train_tok_per_s > 0 else 0.0
+        if eval_tok_per_s is not None and eval_tok_per_s > 0:
+            est_tok_s = max(est_tok_s, eval_tok_per_s)
+        if est_tok_s <= 0:
             return export_s
-        eval_tok_per_s = train_tok_per_s / EVAL_COST_RATIO
-        return eval_tokens / eval_tok_per_s * EVAL_SAFETY + export_s
+        return eval_tokens / est_tok_s * safety + export_s
 
     return reserve
 

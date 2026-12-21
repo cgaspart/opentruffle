@@ -501,3 +501,45 @@ def test_a_non_finite_candidate_is_a_regression(
     assert any("flores_ppl skipped" in m for m in errors)
     evals_lines = [line["result"]["metric"] for line in _lines(buf) if line["type"] == "eval"]
     assert evals_lines == ["needle_16k_ll", "wikitext_ppl"]
+
+
+def test_pipeline_reuses_best_eval_cache_on_subsequent_nights(
+    tiny_base: Path, eval_pack: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_adapters: list[str | None] = []
+    orig_score = pipeline.score_tasks
+
+    def tracking_score(*args: Any, **kwargs: Any) -> dict[str, Scores]:
+        seen_adapters.append(args[2])
+        return orig_score(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "score_tasks", tracking_score)
+    # Night 1 (cold base cache): scores both CANDIDATE and base (None), warming _base_eval_cache.json
+    # and writing adapters/a1/eval_cache.json.
+    cfg1 = write_night(
+        tmp_path / "n1",
+        tiny_base,
+        pack=eval_pack,
+        evals={"pack_dir": str(eval_pack), "metrics": ["wikitext_ppl"]},
+        export={"gguf": False},
+    )
+    out1, _ = _run(cfg1, max_steps=1)
+    assert seen_adapters == [pipeline.CANDIDATE, None]
+    assert (tmp_path / "n1" / "adapters" / ".eval-cache" / "base.json").is_file()
+    assert (tmp_path / "n1" / "adapters" / ".eval-cache" / "a1.json").is_file()
+
+    # Night 2 with Night 1's adapter as best_adapter_dir: candidate's cached scores become best's cache!
+    seen_adapters.clear()
+    cfg2 = write_night(
+        tmp_path / "n1",
+        tiny_base,
+        pack=eval_pack,
+        best=out1.metrics.adapter_dir,
+        output_adapter_id="a2",
+        evals={"pack_dir": str(eval_pack), "metrics": ["wikitext_ppl"]},
+        export={"gguf": False},
+    )
+    out2, _ = _run(cfg2, max_steps=1)
+    assert seen_adapters == [pipeline.CANDIDATE]
+    assert out2.evals is not None and len(out2.evals.likelihood) == 1
+    assert out2.evals.likelihood[0].best == pytest.approx(out1.evals.likelihood[0].candidate)

@@ -61,7 +61,11 @@ describe('opt-in hardware verification during an existing Dream window', () => {
   });
 
   it('leaves a recovery reserve in the window even when the normal minimum training time is shorter', async () => {
-    h = harness({ start: start + 4 * HOUR + MIN, verifySkippedNights: true, tuning: { minTrainingMs: MIN } });
+    h = harness({
+      start: start + 4 * HOUR + MIN,
+      verifySkippedNights: true,
+      tuning: { minTrainingMs: MIN, postTrainerReserveMs: 35 * MIN },
+    });
     h.clock.advance(74 * MIN); // 06:15 UTC, 45 minutes left.
     await h.dream.orchestrator.tick();
     await h.dream.whenIdle();

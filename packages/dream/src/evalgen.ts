@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { ChatEngine, ChatMessage, ChatResult, EvalResult, Logger, SlotId, ToolSpec } from '@opentruffle/shared';
 import { z } from 'zod';
 import { readPackGenerationSpec } from './evalpack.js';
@@ -529,6 +529,17 @@ export function loadGenerationSuite(
 // Runner
 // ---------------------------------------------------------------------------
 
+export interface GenerationEvalCacheOptions {
+  /** Cache file for the `best` model (e.g. `_base_gen_eval_cache.json` or `<active>/gen_eval_cache.json`). */
+  bestPath: string;
+  /** Identity key for `best` (base model + adapter GGUF signature); mismatches invalidate the cache. */
+  bestModelKey: string;
+  /** Cache file for the `candidate` adapter (persisted so promotion warms the next night's `best` cache). */
+  candidatePath: string;
+  /** Identity key for `candidate`. */
+  candidateModelKey: string;
+}
+
 export interface GenerationEvalOptions {
   chat: ChatEngine;
   log: Logger;
@@ -545,6 +556,47 @@ export interface GenerationEvalOptions {
   seed?: number;
   resamples?: number;
   onProgress?: (done: number, total: number) => void;
+  /** Optional persistent per-model cache for deterministic `best` / `candidate` pass/fail outcomes. */
+  cache?: GenerationEvalCacheOptions;
+}
+
+interface StoredGenCache {
+  schema_version: 1;
+  model_key: string;
+  suites: Record<string, { fingerprint: string; outcomes: Record<string, boolean> }>;
+}
+
+function suiteFingerprint(metric: 'ifeval' | 'hermes_fc', items: readonly GenerationItem[], seed: number): string {
+  const h = createHash('sha256');
+  h.update(`gen-eval-cache/1|${metric}|seed=${seed}`);
+  for (const item of items) h.update(`\n${JSON.stringify(item)}`);
+  return h.digest('hex');
+}
+
+function loadGenCache(path: string, modelKey: string, log: Logger): StoredGenCache['suites'] {
+  if (!existsSync(path)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as Partial<StoredGenCache>;
+    if (raw.schema_version !== 1 || raw.model_key !== modelKey || !raw.suites || typeof raw.suites !== 'object') {
+      return {};
+    }
+    return raw.suites;
+  } catch (e) {
+    log.warn('dream: ignoring unreadable generation eval cache', { path, err: errorMessage(e) });
+    return {};
+  }
+}
+
+function saveGenCache(path: string, modelKey: string, suites: StoredGenCache['suites'], log: Logger): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+    const payload: StoredGenCache = { schema_version: 1, model_key: modelKey, suites };
+    writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch (e) {
+    log.warn('dream: could not save generation eval cache', { path, err: errorMessage(e) });
+  }
 }
 
 async function runItem(
@@ -577,9 +629,29 @@ export const MIN_GENERATION_COMPLETION = 0.9;
 /** Run both suites for both configurations; incomplete suites are omitted so the gate fails closed. */
 export async function runGenerationEvals(o: GenerationEvalOptions): Promise<EvalResult[]> {
   const now = o.now ?? Date.now;
+  const seed = o.seed ?? 1234;
   // Keep Slot 0 (Main user chat) free so live conversations are not thrashed during generation evals.
   const slots = o.slots?.length ? o.slots : ([3, 2, 1] as SlotId[]);
   const items = [...o.suite.ifeval, ...o.suite.hermes_fc];
+
+  const fps = {
+    ifeval: suiteFingerprint('ifeval', o.suite.ifeval, seed),
+    hermes_fc: suiteFingerprint('hermes_fc', o.suite.hermes_fc, seed),
+  } as const;
+  const bestStored = o.cache ? loadGenCache(o.cache.bestPath, o.cache.bestModelKey, o.log) : {};
+  const candStored = o.cache ? loadGenCache(o.cache.candidatePath, o.cache.candidateModelKey, o.log) : {};
+  const bestKnown: Record<'ifeval' | 'hermes_fc', Record<string, boolean>> = {
+    ifeval: bestStored.ifeval?.fingerprint === fps.ifeval ? { ...bestStored.ifeval.outcomes } : {},
+    hermes_fc: bestStored.hermes_fc?.fingerprint === fps.hermes_fc ? { ...bestStored.hermes_fc.outcomes } : {},
+  };
+  const candKnown: Record<'ifeval' | 'hermes_fc', Record<string, boolean>> = {
+    ifeval: candStored.ifeval?.fingerprint === fps.ifeval ? { ...candStored.ifeval.outcomes } : {},
+    hermes_fc: candStored.hermes_fc?.fingerprint === fps.hermes_fc ? { ...candStored.hermes_fc.outcomes } : {},
+  };
+  let bestCacheHits = 0;
+  let bestCacheDirty = false;
+  let candCacheDirty = false;
+
   const outcome = new Map<string, { cand: boolean; best: boolean }>();
   let next = 0;
   let done = 0;
@@ -591,7 +663,18 @@ export async function runGenerationEvals(o: GenerationEvalOptions): Promise<Eval
       const item = items[next++] as GenerationItem;
       try {
         const cand = await runItem(o, item, o.candidateScales, slot);
-        const best = await runItem(o, item, o.bestScales, slot);
+        candKnown[item.kind][item.id] = cand;
+        candCacheDirty = true;
+        const cachedBest = bestKnown[item.kind][item.id];
+        let best: boolean;
+        if (typeof cachedBest === 'boolean') {
+          best = cachedBest;
+          bestCacheHits++;
+        } else {
+          best = await runItem(o, item, o.bestScales, slot);
+          bestKnown[item.kind][item.id] = best;
+          bestCacheDirty = true;
+        }
         outcome.set(item.id, { cand, best });
       } catch (e) {
         if (o.signal?.aborted) throw o.signal.reason;
@@ -603,6 +686,34 @@ export async function runGenerationEvals(o: GenerationEvalOptions): Promise<Eval
     }
   };
   await Promise.all(slots.map((s) => worker(s)));
+
+  if (o.cache) {
+    if (bestCacheHits > 0) {
+      o.log.info('dream: reused cached best generation eval items', { hits: bestCacheHits, total: items.length });
+    }
+    if (bestCacheDirty) {
+      saveGenCache(
+        o.cache.bestPath,
+        o.cache.bestModelKey,
+        {
+          ifeval: { fingerprint: fps.ifeval, outcomes: bestKnown.ifeval },
+          hermes_fc: { fingerprint: fps.hermes_fc, outcomes: bestKnown.hermes_fc },
+        },
+        o.log,
+      );
+    }
+    if (candCacheDirty) {
+      saveGenCache(
+        o.cache.candidatePath,
+        o.cache.candidateModelKey,
+        {
+          ifeval: { fingerprint: fps.ifeval, outcomes: candKnown.ifeval },
+          hermes_fc: { fingerprint: fps.hermes_fc, outcomes: candKnown.hermes_fc },
+        },
+        o.log,
+      );
+    }
+  }
 
   const results: EvalResult[] = [];
   for (const metric of ['ifeval', 'hermes_fc'] as const) {

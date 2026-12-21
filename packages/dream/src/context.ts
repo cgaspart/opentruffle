@@ -160,7 +160,7 @@ export function defaultFreeDiskBytes(dir: string): number | null {
 export const DEFAULT_TUNING: DreamTuning = {
   minLessons: 40,
   minScoredTokens: 50_000,
-  postTrainerReserveMs: 35 * 60_000,
+  postTrainerReserveMs: 55 * 60_000,
   minTrainingMs: 20 * 60_000,
   wakeStopTimeoutMs: 45_000,
   datagenBatch: 6,

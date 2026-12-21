@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -395,6 +395,17 @@ def span_logits(model: Any, seq: TokenSeq) -> torch.Tensor:
     return logits
 
 
+def _pad_token_id(model: Any) -> int:
+    cfg = getattr(model, "config", None)
+    for attr in ("pad_token_id", "eos_token_id", "bos_token_id"):
+        val = getattr(cfg, attr, None)
+        if isinstance(val, (list, tuple)) and val:
+            val = val[0]
+        if isinstance(val, int) and val >= 0:
+            return val
+    return 0
+
+
 @torch.no_grad()
 def span_token_logprobs(model: Any, seq: TokenSeq) -> torch.Tensor:
     """Log-probabilities of the scored tokens, ``[span_len]`` float32 on CPU."""
@@ -402,6 +413,43 @@ def span_token_logprobs(model: Any, seq: TokenSeq) -> torch.Tensor:
     targets = torch.tensor(seq.scored_ids, dtype=torch.long, device=logits.device)
     lp = torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
     return lp.cpu()
+
+
+@torch.no_grad()
+def span_token_logprobs_batch(model: Any, seqs: Sequence[TokenSeq]) -> list[torch.Tensor]:
+    """Right-padded batched :func:`span_token_logprobs` for causal models.
+
+    Right-padding appends pad tokens strictly after each sequence's real tokens, so causal
+    attention, causal conv1d, Gated DeltaNet recurrences and causal n-gram tables produce
+    identical hidden states at every real position ``0..len(seq)-1`` as batch size 1.
+    """
+    if not seqs:
+        return []
+    if len(seqs) == 1:
+        return [span_token_logprobs(model, seqs[0])]
+    device = model_device(model)
+    pad_id = _pad_token_id(model)
+    max_len = max(len(s.input_ids) for s in seqs)
+    min_pred_pos = min(s.span_start - 1 for s in seqs)
+    keep = max_len - min_pred_pos
+    ids = torch.full((len(seqs), max_len), pad_id, dtype=torch.long, device=device)
+    mask = torch.zeros((len(seqs), max_len), dtype=torch.long, device=device)
+    for i, seq in enumerate(seqs):
+        n = len(seq.input_ids)
+        ids[i, :n] = torch.tensor(seq.input_ids, dtype=torch.long, device=device)
+        mask[i, :n] = 1
+    out = model(input_ids=ids, attention_mask=mask, logits_to_keep=keep, use_cache=False)
+    logits = out.logits
+    if logits.shape[1] != keep:
+        raise RuntimeError(f"model returned {logits.shape[1]} positions for logits_to_keep={keep}")
+    results: list[torch.Tensor] = []
+    for i, seq in enumerate(seqs):
+        offset = (seq.span_start - 1) - min_pred_pos
+        row = logits[i, offset : offset + seq.span_len].float()
+        targets = torch.tensor(seq.scored_ids, dtype=torch.long, device=row.device)
+        lp = torch.log_softmax(row, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        results.append(lp.cpu())
+    return results
 
 
 @contextmanager

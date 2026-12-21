@@ -47,10 +47,20 @@ from .data import (
     messages_to_template,
     tools_to_template,
 )
-from .modeling import active_adapter, span_token_logprobs
+from .modeling import active_adapter, span_token_logprobs, span_token_logprobs_batch
 from .teacher import Interrupted, stop_reason
 
 log = logging.getLogger("ot_dream.evals")
+
+#: Kept to detect unit-test monkeypatching of ``span_token_logprobs``.
+_DEFAULT_SPAN_TOKEN_LOGPROBS = span_token_logprobs
+
+#: Maximum padded tokens and batch size per forward pass during likelihood evals.
+#: Keeping ``batch_size * max_len <= 8192`` bounds activation memory to that of a single 8K sequence
+#: while amortising NF4 weight reads across 10–64 short MC/completion sequences per forward.
+EVAL_MAX_BATCH_TOKENS = 8192
+EVAL_MAX_BATCH_SIZE = 64
+EVAL_BATCH_KEY = f"bt={EVAL_MAX_BATCH_TOKENS},bs={EVAL_MAX_BATCH_SIZE}"
 
 #: Regression tolerances δ of the gate (§4.7.5): ppl +1.5% relative, accuracy −1.0 pt, generation −2.0 pt.
 PPL_REL_DELTA = 0.015
@@ -533,6 +543,122 @@ class EvalDeadlineReached(Exception):
     """The evaluation budget expired. Discard the unfinished metric and proceed to export."""
 
 
+def plan_eval_batches(
+    task: EvalTask,
+    max_batch_tokens: int = EVAL_MAX_BATCH_TOKENS,
+    max_batch_size: int = EVAL_MAX_BATCH_SIZE,
+) -> list[list[tuple[int, int, TokenSeq]]]:
+    """Pack a task's sequences into length-sorted right-padded batches within ``max_batch_tokens``."""
+    entries: list[tuple[int, int, TokenSeq]] = [
+        (u_idx, s_idx, seq) for u_idx, unit in enumerate(task.units) for s_idx, seq in enumerate(unit.seqs)
+    ]
+    entries.sort(key=lambda e: (len(e[2].input_ids), e[0], e[1]))
+    batches: list[list[tuple[int, int, TokenSeq]]] = []
+    i = 0
+    n = len(entries)
+    while i < n:
+        batch = [entries[i]]
+        j = i + 1
+        while j < n and len(batch) < max_batch_size:
+            next_len = len(entries[j][2].input_ids)
+            if next_len * (len(batch) + 1) <= max_batch_tokens:
+                batch.append(entries[j])
+                j += 1
+            else:
+                break
+        batches.append(batch)
+        i = j
+    return batches
+
+
+def task_batch_tokens(
+    task: EvalTask,
+    max_batch_tokens: int = EVAL_MAX_BATCH_TOKENS,
+    max_batch_size: int = EVAL_MAX_BATCH_SIZE,
+) -> int:
+    """Total padded token count across all batches of ``task``."""
+    return sum(
+        len(batch) * max(len(seq.input_ids) for _, _, seq in batch)
+        for batch in plan_eval_batches(task, max_batch_tokens, max_batch_size)
+    )
+
+
+def task_fingerprint(task: EvalTask, batch_key: str = EVAL_BATCH_KEY) -> str:
+    """Content hash of every tokenized item and batching geometry in ``task``."""
+    h = hashlib.sha256()
+    h.update(f"eval-cache/1|{task.metric}|{task.task}|{task.measure}|{int(task.normalize)}|{batch_key}".encode())
+    for unit in task.units:
+        h.update(f"\n{unit.id}|{unit.answer}".encode())
+        for seq in unit.seqs:
+            h.update(f"|{seq.span_start}:".encode())
+            h.update(",".join(map(str, seq.input_ids)).encode())
+    return h.hexdigest()
+
+
+class EvalScoreCache:
+    """Persistent per-model cache of static likelihood eval ``(num, den)`` arrays.
+
+    Keyed by ``model_key`` (base weight signature + adapter signature) and per-metric
+    :func:`task_fingerprint`, so any change to base weights, adapter weights, eval pack items,
+    sequence lengths or batching geometry automatically misses.
+    """
+
+    def __init__(self, path: Path, model_key: str, entries: dict[str, dict[str, Any]] | None = None) -> None:
+        self.path = path
+        self.model_key = model_key
+        self._entries: dict[str, dict[str, Any]] = dict(entries or {})
+
+    @classmethod
+    def load(cls, path: Path, model_key: str) -> EvalScoreCache:
+        if not path.is_file():
+            return cls(path, model_key)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            log.warning("ignoring unreadable eval score cache %s: %s", path, e)
+            return cls(path, model_key)
+        if not isinstance(raw, dict) or raw.get("schema_version") != 1 or raw.get("model_key") != model_key:
+            log.info("eval score cache %s is stale for current weights; recomputing", path)
+            return cls(path, model_key)
+        metrics = raw.get("metrics")
+        return cls(path, model_key, metrics if isinstance(metrics, dict) else {})
+
+    def get(self, metric: str, fp: str, expected_n: int) -> Scores | None:
+        entry = self._entries.get(metric)
+        if not isinstance(entry, dict) or entry.get("fingerprint") != fp:
+            return None
+        num_raw, den_raw = entry.get("num"), entry.get("den")
+        if not isinstance(num_raw, list) or not isinstance(den_raw, list):
+            return None
+        if len(num_raw) != expected_n or len(den_raw) != expected_n:
+            return None
+        try:
+            num = np.asarray(num_raw, dtype=np.float64)
+            den = np.asarray(den_raw, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        if not (np.all(np.isfinite(num)) and np.all(np.isfinite(den))):
+            return None
+        return Scores(num, den)
+
+    def put(self, metric: str, fp: str, scores: Scores) -> None:
+        if not (np.all(np.isfinite(scores.num)) and np.all(np.isfinite(scores.den))):
+            return
+        self._entries[metric] = {
+            "fingerprint": fp,
+            "num": scores.num.tolist(),
+            "den": scores.den.tolist(),
+        }
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(
+                self.path,
+                {"schema_version": 1, "model_key": self.model_key, "metrics": self._entries},
+            )
+        except OSError as e:
+            log.warning("could not persist eval score cache %s: %s", self.path, e)
+
+
 def score_tasks(
     model: Any,
     tasks: Sequence[EvalTask],
@@ -541,6 +667,8 @@ def score_tasks(
     should_stop: Callable[[], bool] = lambda: False,
     *,
     deadline_reached: Callable[[], bool] = lambda: False,
+    max_batch_tokens: int = EVAL_MAX_BATCH_TOKENS,
+    max_batch_size: int = EVAL_MAX_BATCH_SIZE,
 ) -> dict[str, Scores]:
     """Score every unit with ``adapter_name`` enabled (None = bare base model)."""
 
@@ -554,6 +682,8 @@ def score_tasks(
     total = sum(len(t.units) for t in tasks)
     done = 0
     out: dict[str, Scores] = {}
+    # Preserve the single-sequence path when a caller monkeypatches ``span_token_logprobs``.
+    use_batch = span_token_logprobs is _DEFAULT_SPAN_TOKEN_LOGPROBS and max_batch_size > 1
     was_training = model.training
     model.eval()
     try:
@@ -561,16 +691,36 @@ def score_tasks(
             for task in tasks:
                 num = np.zeros(len(task.units), dtype=np.float64)
                 den = np.zeros(len(task.units), dtype=np.float64)
-                for i, unit in enumerate(task.units):
-                    # Each choice or preference alternative needs a separate model forward.
-                    lps = []
-                    for seq in unit.seqs:
+                if not use_batch:
+                    for i, unit in enumerate(task.units):
+                        lps = []
+                        for seq in unit.seqs:
+                            check_budget()
+                            lps.append(span_token_logprobs(model, seq).double().numpy())
+                        num[i], den[i] = reduce_unit(task, unit, lps)
+                        done += 1
+                        if progress:
+                            progress(done, total)
+                else:
+                    unit_lps: list[list[np.ndarray | None]] = [[None] * len(u.seqs) for u in task.units]
+                    unit_remaining = [len(u.seqs) for u in task.units]
+                    for batch in plan_eval_batches(task, max_batch_tokens, max_batch_size):
                         check_budget()
-                        lps.append(span_token_logprobs(model, seq).double().numpy())
-                    num[i], den[i] = reduce_unit(task, unit, lps)
-                    done += 1
-                    if progress:
-                        progress(done, total)
+                        batch_lps = span_token_logprobs_batch(model, [seq for _, _, seq in batch])
+                        completed_in_batch = 0
+                        for (u_idx, s_idx, _seq), lp_tensor in zip(batch, batch_lps, strict=True):
+                            unit_lps[u_idx][s_idx] = lp_tensor.double().numpy()
+                            unit_remaining[u_idx] -= 1
+                            if unit_remaining[u_idx] == 0:
+                                num[u_idx], den[u_idx] = reduce_unit(
+                                    task,
+                                    task.units[u_idx],
+                                    [arr for arr in unit_lps[u_idx] if arr is not None],
+                                )
+                                done += 1
+                                completed_in_batch += 1
+                        if progress and completed_in_batch:
+                            progress(done, total)
                 out[task.metric] = Scores(num, den)
     finally:
         model.train(was_training)

@@ -1,4 +1,5 @@
-import { existsSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   type ActivitySource,
@@ -291,6 +292,28 @@ export function createOrchestrator(
       if (older) return older;
     }
     return null;
+  }
+
+  function genEvalModelKey(adapterId: string | null): string {
+    const manifestPath = join(ctx.paths.dataDir, 'models', 'manifest.json');
+    let manifestHash = 'none';
+    if (existsSync(manifestPath)) {
+      try {
+        manifestHash = createHash('sha256').update(readFileSync(manifestPath)).digest('hex').slice(0, 16);
+      } catch {
+        manifestHash = 'unreadable';
+      }
+    }
+    if (!adapterId) return `${ctx.baseModel}|manifest=${manifestHash}|adapter=base`;
+    const gguf = adapterGguf(ctx, adapterId);
+    let sig = 'missing';
+    try {
+      const st = statSync(gguf);
+      sig = `${st.size}:${Math.trunc(st.mtimeMs)}`;
+    } catch {
+      sig = 'missing';
+    }
+    return `${ctx.baseModel}|manifest=${manifestHash}|adapter=${adapterId}:${sig}`;
   }
 
   function lastPalette(): Palette | null {
@@ -696,6 +719,9 @@ export function createOrchestrator(
             extraReasons.push(`generation eval pack invalid: ${errorMessage(e)}`);
           }
           if (suite) {
+            const cacheDir = join(ctx.paths.adapters, '.eval-cache');
+            const bestCachePath = active ? join(cacheDir, `${active.id}.gen.json`) : join(cacheDir, 'base.gen.json');
+            const candidateCachePath = join(cacheDir, `${candidate.id}.gen.json`);
             gen = await runGenerationEvals({
               chat: ctx.chat,
               log,
@@ -709,6 +735,12 @@ export function createOrchestrator(
               resamples: cfg.evals.bootstrap,
               onProgress: (done, total) =>
                 progress('evals_generation', (100 * done) / Math.max(1, total), undefined, false),
+              cache: {
+                bestPath: bestCachePath,
+                bestModelKey: genEvalModelKey(active?.id ?? null),
+                candidatePath: candidateCachePath,
+                candidateModelKey: genEvalModelKey(candidate.id),
+              },
             });
           }
         }

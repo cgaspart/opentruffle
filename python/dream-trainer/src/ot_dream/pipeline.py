@@ -38,6 +38,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from . import evals_likelihood as _evals_mod
 from . import memory_guard
 from .config import (
     AdapterMetrics,
@@ -52,8 +53,10 @@ from .config import (
 )
 from .data import PreparedData, lessons_manifest, prepare
 from .evals_likelihood import (
+    _DEFAULT_SPAN_TOKEN_LOGPROBS,
     MIN_JUDGE_ITEMS,
     EvalDeadlineReached,
+    EvalScoreCache,
     EvalTask,
     PackError,
     build_pack_tasks,
@@ -61,6 +64,8 @@ from .evals_likelihood import (
     load_pack_anchors,
     result_is_finite,
     score_tasks,
+    task_batch_tokens,
+    task_fingerprint,
     write_json,
 )
 from .export_gguf import Runner, convert_adapter, subprocess_runner
@@ -83,7 +88,14 @@ from .personalization import METRICS as PERSONALIZATION_METRICS
 from .personalization import build_personalization_tasks
 from .protocol import Emitter
 from .targets import resolve_for_model
-from .teacher import Interrupted, fingerprint, teacher_prepass
+from .teacher import (
+    Interrupted,
+    adapter_signature,
+    base_signature,
+    fingerprint,
+    order_lessons_round_robin,
+    teacher_prepass,
+)
 from .train import Checkpointer, StopFlags, Trainer, TrainPlan, TrainResult, eval_reserve_seconds
 
 log = logging.getLogger("ot_dream.pipeline")
@@ -95,6 +107,10 @@ NONFINITE_SENTINEL = 1e30
 #: Seconds kept free at the end of the run for the GGUF conversion and writing the outputs.
 EXPORT_RESERVE_S = 300.0
 SAVE_RESERVE_S = 60.0
+#: Safety multiplier on measured forward throughput when reserving time for batched likelihood evals.
+EVAL_RESERVE_SAFETY = 1.15
+#: Share of the pre-eval budget the teacher pre-pass may spend on extra ``applies_to`` expansions.
+TEACHER_BUDGET_FRAC = 0.25
 
 Record = LessonRecord | AnchorRecord | PersonalizationRecord
 
@@ -208,6 +224,13 @@ def nonfinite_regression(r: EvalResult) -> EvalResult:
     )
 
 
+def _eval_cache_path(adapters_dir: Path, adapter_dir: str | None) -> Path:
+    cache_dir = adapters_dir / ".eval-cache"
+    if adapter_dir:
+        return cache_dir / f"{Path(adapter_dir).name}.json"
+    return cache_dir / "base.json"
+
+
 def _run_evals(
     model: Any,
     tasks: list[EvalTask],
@@ -217,10 +240,17 @@ def _run_evals(
     stop: StopFlags,
     clock: Callable[[], float],
     eval_deadline_s: float,
+    *,
+    best_cache: EvalScoreCache | None = None,
+    cand_cache: EvalScoreCache | None = None,
+    task_fps: dict[str, str] | None = None,
+    load_best: Callable[[], None] | None = None,
 ) -> TrainerEvalsFile:
     results: list[EvalResult] = []
     total = max(1, sum(len(t.units) for t in tasks) * 2)
     done = 0
+    best_loaded = load_best is None
+    allow_cache = _evals_mod.span_token_logprobs is _DEFAULT_SPAN_TOKEN_LOGPROBS
 
     def reporter(base: int, metric: str) -> Callable[[int, int], None]:
         def prog(d: int, _t: int) -> None:
@@ -232,16 +262,37 @@ def _run_evals(
         return clock() >= eval_deadline_s
 
     for i, task in enumerate(tasks):
+        fp = task_fps.get(task.metric) if task_fps else None
+        cached_best = (
+            best_cache.get(task.metric, fp, len(task.units))
+            if (allow_cache and best_cache is not None and fp is not None)
+            else None
+        )
         # Only compare full passes over the same items. A cutoff on either side discards both.
         try:
             cand = score_tasks(
                 model, [task], CANDIDATE, reporter(done, task.metric), stop, deadline_reached=deadline_reached
             )
             done += len(task.units)
-            best = score_tasks(
-                model, [task], best_name, reporter(done, task.metric), stop, deadline_reached=deadline_reached
-            )
-            done += len(task.units)
+            if cand_cache is not None and fp is not None and task.metric in cand:
+                cand_cache.put(task.metric, fp, cand[task.metric])
+            if cached_best is not None:
+                log.info("eval %s: reusing cached best scores (%d items)", task.metric, len(task.units))
+                best = {task.metric: cached_best}
+                done += len(task.units)
+                emitter.progress("evals_likelihood", 100.0 * done / total, task.metric)
+            else:
+                if not best_loaded and load_best is not None:
+                    if deadline_reached():
+                        raise EvalDeadlineReached
+                    load_best()
+                    best_loaded = True
+                best = score_tasks(
+                    model, [task], best_name, reporter(done, task.metric), stop, deadline_reached=deadline_reached
+                )
+                done += len(task.units)
+                if best_cache is not None and fp is not None and task.metric in best:
+                    best_cache.put(task.metric, fp, best[task.metric])
         except EvalDeadlineReached:
             for rest in tasks[i:]:
                 emitter.error(f"eval {rest.metric} skipped: out of time before the deadline", fatal=False)
@@ -324,12 +375,23 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
         )
     if not data.train_lessons:
         raise RunError("the dataset has no trainable lessons")
+    data.train_lessons = order_lessons_round_robin(data.train_lessons)
     emitter.metric("train_lessons", len(data.train_lessons))
     emitter.metric("anchors", len(data.anchors))
     emitter.metric("scored_tokens", data.scored_tokens)
 
     tasks: list[EvalTask] = plan_eval_tasks(cfg, tokenizer, data, emitter) if opts.run_evals else []
-    eval_tokens = 2 * sum(t.tokens for t in tasks)
+    base_sig = base_signature(base_dir)
+    adapters_root = Path(cfg.adapters_dir)
+    best_model_key = f"{base_sig}|{adapter_signature(cfg.best_adapter_dir)}"
+    best_cache = EvalScoreCache.load(_eval_cache_path(adapters_root, cfg.best_adapter_dir), best_model_key)
+    task_fps = {t.metric: task_fingerprint(t) for t in tasks}
+    use_batched_cache = _evals_mod.span_token_logprobs is _DEFAULT_SPAN_TOKEN_LOGPROBS
+    eval_tokens = sum(
+        task_batch_tokens(t)
+        * (1 if (use_batched_cache and best_cache.get(t.metric, task_fps[t.metric], len(t.units)) is not None) else 2)
+        for t in tasks
+    )
 
     fp = fingerprint(data.train_lessons, cfg.loss.topk, cfg.teacher_adapter_dir, str(base_dir))
     run_key = f"{cfg.night}|{cfg.output_adapter_id}|{fp}"
@@ -381,10 +443,31 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
             export_reserve = (EXPORT_RESERVE_S if cfg.export.gguf else 0.0) + SAVE_RESERVE_S
             eval_deadline_s = deadline_s - export_reserve
             best_name = BEST if cfg.best_adapter_dir else None
-            if tasks and cfg.best_adapter_dir and clock() < eval_deadline_s:
-                load_frozen_adapter(model, cfg.best_adapter_dir, BEST)
+            cand_model_key = f"{base_sig}|{adapter_signature(str(out_dir))}"
+            cand_cache = EvalScoreCache.load(_eval_cache_path(adapters_root, str(out_dir)), cand_model_key)
+            load_best: Callable[[], None] | None = None
+            if tasks and cfg.best_adapter_dir:
+                best_dir = cfg.best_adapter_dir
+
+                def _load_best() -> None:
+                    load_frozen_adapter(model, best_dir, BEST)
+
+                load_best = _load_best
             try:
-                evals = _run_evals(model, tasks, best_name, cfg, emitter, stop, clock, eval_deadline_s)
+                evals = _run_evals(
+                    model,
+                    tasks,
+                    best_name,
+                    cfg,
+                    emitter,
+                    stop,
+                    clock,
+                    eval_deadline_s,
+                    best_cache=best_cache,
+                    cand_cache=cand_cache,
+                    task_fps=task_fps,
+                    load_best=load_best,
+                )
             except Interrupted as e:
                 raise Interrupted(e.reason, trained_note) from e
             write_json(work / "evals.json", evals.model_dump(mode="json"))
@@ -458,6 +541,19 @@ def _teacher_and_train(
     elif cfg.teacher_adapter_dir:
         load_frozen_adapter(model, cfg.teacher_adapter_dir, TEACHER)
         teacher_name = TEACHER
+    export_reserve = (EXPORT_RESERVE_S if cfg.export.gguf else 0.0) + SAVE_RESERVE_S
+    distinct_lessons = len({ex.lesson_id for ex in data.train_lessons})
+    min_teacher_examples = min(len(data.train_lessons), max(distinct_lessons, cfg.optim.effective_batch))
+    t_teacher_start = opts.clock()
+    teacher_budget: Callable[[float], float] | None = None
+    if opts.max_steps is None and len(data.train_lessons) > min_teacher_examples:
+
+        def _teacher_budget(tok_s: float) -> float:
+            est_eval = (eval_tokens / max(tok_s, 1.0)) * EVAL_RESERVE_SAFETY + export_reserve
+            work_s = max(0.0, deadline_s - t_teacher_start - est_eval)
+            return TEACHER_BUDGET_FRAC * work_s
+
+        teacher_budget = _teacher_budget
     teacher = teacher_prepass(
         model,
         data.train_lessons,
@@ -467,12 +563,16 @@ def _teacher_and_train(
         work / "teacher_topk.safetensors",
         progress=_progress_cb(emitter, "teacher", every=max(1, len(data.train_lessons) // 50)),
         should_stop=opts.stop,
+        budget_s=teacher_budget,
+        min_examples=min_teacher_examples,
+        clock=opts.clock,
     )
     if teacher_name == TEACHER:
         model.delete_adapter(TEACHER)
         model.set_adapter(CANDIDATE)
 
     # -- training ------------------------------------------------------------------------------
+    active_lessons = [ex for ex in data.train_lessons if ex.id in teacher]
     params = LossParams(
         gamma=cfg.loss.gamma,
         beta=cfg.loss.beta,
@@ -481,10 +581,9 @@ def _teacher_and_train(
         signal_top_frac=cfg.loss.signal_top_frac,
         random_frac=cfg.loss.random_frac,
     )
-    export_reserve = (EXPORT_RESERVE_S if cfg.export.gguf else 0.0) + SAVE_RESERVE_S
     trainer = Trainer(
         model,
-        data.train_lessons,
+        active_lessons,
         data.anchors,
         teacher,
         params=params,
@@ -500,12 +599,17 @@ def _teacher_and_train(
         on_progress=lambda d, t: emitter.progress("training", 100.0 * d / max(1, t), f"step {d}/{t}"),
         clock=opts.clock,
     )
-    emitter.progress("training", 0.0, f"{len(data.train_lessons)} lessons, {len(data.anchors)} anchors")
+    emitter.progress("training", 0.0, f"{len(active_lessons)} lessons, {len(data.anchors)} anchors")
     result = trainer.train(
         TrainPlan(
             max_steps=opts.max_steps,
             deadline_s=deadline_s,
-            reserve_fn=eval_reserve_seconds(eval_tokens, export_reserve),
+            reserve_fn=eval_reserve_seconds(
+                eval_tokens,
+                export_reserve,
+                eval_tok_per_s=teacher.forward_tok_per_s,
+                safety=EVAL_RESERVE_SAFETY,
+            ),
         )
     )
     emitter.progress("training", 100.0, f"{result.steps} steps ({result.stop_reason})")

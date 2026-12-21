@@ -152,14 +152,12 @@ describe('a night that promotes', () => {
       activePath: adapterGguf(h.dream.ctx, first?.id as string),
       candidatePath: adapterGguf(h.dream.ctx, second?.id as string),
     });
-    const evalCall = evalPair(h, h.chat.calls.length - 500);
+    // Night 2 reuses Night 1's cached `best` generation eval outcomes and runs only the 250 candidate calls.
+    const evalCall = evalPair(h, h.chat.calls.length - 250);
+    expect(evalCall).toHaveLength(1);
     expect(evalCall[0]?.req.lora).toEqual([
       { id: 0, scale: 0 },
       { id: 1, scale: 1 },
-    ]);
-    expect(evalCall[1]?.req.lora).toEqual([
-      { id: 0, scale: 1 },
-      { id: 1, scale: 0 },
     ]);
     // Second palette blends into the first.
     expect(d?.palette).not.toEqual(first?.palette);

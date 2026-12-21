@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,11 +62,19 @@ class TeacherEntry:
 
 
 class TeacherCache:
-    def __init__(self, entries: dict[str, TeacherEntry], fingerprint: str, k: int, complete: bool = True) -> None:
+    def __init__(
+        self,
+        entries: dict[str, TeacherEntry],
+        fingerprint: str,
+        k: int,
+        complete: bool = True,
+        forward_tok_per_s: float | None = None,
+    ) -> None:
         self.entries = entries
         self.fingerprint = fingerprint
         self.k = k
         self.complete = complete
+        self.forward_tok_per_s = forward_tok_per_s
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -118,7 +127,7 @@ def _file_signature(p: Path) -> str:
     return f"{p.name}:{st.st_size}:{st.st_mtime_ns}"
 
 
-def _adapter_signature(adapter_dir: str | None) -> str:
+def adapter_signature(adapter_dir: str | None) -> str:
     if not adapter_dir:
         return "base"
     d = Path(adapter_dir)
@@ -128,6 +137,33 @@ def _adapter_signature(adapter_dir: str | None) -> str:
         if p.exists():
             parts.append(_file_signature(p))
     return "|".join(parts)
+
+
+_adapter_signature = adapter_signature
+
+
+def order_lessons_round_robin(examples: Sequence[LessonExample]) -> list[LessonExample]:
+    """Order lesson records round-robin by ``lesson_id`` so every distinct lesson is covered first.
+
+    Preserves the first-seen order of distinct lessons and within-lesson moment order. When a night's
+    teacher budget caps the number of expanded ``applies_to`` records, every distinct lesson still
+    gets its primary moment before any lesson gets a second or third expansion.
+    """
+    buckets: dict[str, list[LessonExample]] = {}
+    for ex in examples:
+        buckets.setdefault(ex.lesson_id, []).append(ex)
+    ordered: list[LessonExample] = []
+    round_idx = 0
+    while True:
+        added = False
+        for group in buckets.values():
+            if round_idx < len(group):
+                ordered.append(group[round_idx])
+                added = True
+        if not added:
+            break
+        round_idx += 1
+    return ordered
 
 
 def base_signature(base_dir: str | Path) -> str:
@@ -179,11 +215,17 @@ def teacher_prepass(
     cache_path: Path | None = None,
     progress: Callable[[int, int], None] | None = None,
     should_stop: Callable[[], bool] = lambda: False,
+    *,
+    budget_s: float | Callable[[float], float] | None = None,
+    min_examples: int = 0,
+    clock: Callable[[], float] = time.time,
 ) -> TeacherCache:
     """Compute (or reuse) the teacher top-k cache for ``examples``.
 
     ``adapter_name`` is the PEFT adapter holding the active adapter, or None for the bare base model
-    (first night, when there is no active adapter yet).
+    (first night, when there is no active adapter yet). When ``budget_s`` is given, extra examples
+    beyond ``min_examples`` are capped once the teacher pass has spent its share of the night, so
+    large ``applies_to`` expansions do not starve LoRA training steps.
     """
     reused = _load_reusable(cache_path, fp) if cache_path is not None else {}
     entries: dict[str, TeacherEntry] = {ex.id: reused[ex.id] for ex in examples if ex.id in reused}
@@ -197,6 +239,10 @@ def teacher_prepass(
     if entries:
         log.info("resuming the teacher pre-pass: %d/%d examples cached", len(entries), total)
 
+    t0 = clock()
+    computed_tokens = 0
+    computed_s = 0.0
+    budget_stopped = False
     was_training = model.training
     model.eval()
     try:
@@ -204,20 +250,41 @@ def teacher_prepass(
             for ex in examples:
                 if ex.id in entries:
                     continue
+                if budget_s is not None and len(entries) >= min_examples and computed_s > 0.0:
+                    tok_s = computed_tokens / computed_s
+                    limit = budget_s(tok_s) if callable(budget_s) else budget_s
+                    if clock() - t0 >= limit:
+                        budget_stopped = True
+                        log.info(
+                            "teacher pre-pass budgeted at %d/%d examples (%.1fs, %.0f tok/s)",
+                            len(entries),
+                            total,
+                            clock() - t0,
+                            tok_s,
+                        )
+                        break
                 if should_stop():
                     saved = None
                     if cache_path is not None and entries:
                         TeacherCache(entries, fp, k, complete=False).save(cache_path)
                         saved = f"teacher cache with {len(entries)}/{total} examples saved"
                     raise Interrupted(stop_reason(should_stop, "during the teacher pre-pass"), saved)
+                ts = clock()
                 logits = span_logits(model, ex.teacher)
                 idx, logp, other = topk_with_other(logits, k)
                 entries[ex.id] = TeacherEntry(idx.cpu(), logp.cpu(), other.cpu())
+                dt = max(0.0, clock() - ts)
+                computed_s += dt
+                computed_tokens += len(ex.teacher.input_ids)
                 if progress:
                     progress(len(entries), total)
     finally:
         model.train(was_training)
-    cache = TeacherCache({ex.id: entries[ex.id] for ex in examples}, fp, k)
+    if budget_stopped and progress:
+        progress(total, total)
+    fwd_tok_s = (computed_tokens / computed_s) if computed_s > 0.0 and computed_tokens > 0 else None
+    ordered_entries = {ex.id: entries[ex.id] for ex in examples if ex.id in entries}
+    cache = TeacherCache(ordered_entries, fp, k, complete=len(ordered_entries) == total, forward_tok_per_s=fwd_tok_s)
     if cache_path is not None:
         cache.save(cache_path)
     return cache
