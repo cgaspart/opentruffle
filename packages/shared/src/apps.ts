@@ -50,7 +50,8 @@ export const InstallStep = z.discriminatedUnion('type', [
     provider: z.object({
       device_authorization_url: z.string(),
       token_url: z.string(),
-      client_id: z.string(),
+      /** Public OAuth client ID; when omitted, the install flow prompts for one before starting Device Flow. */
+      client_id: z.string().min(1).optional(),
       scopes: z.array(z.string()).default([]),
     }),
   }),

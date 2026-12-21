@@ -1,6 +1,7 @@
 import {
   type Approval,
   type ApprovalDecision,
+  type ChatReasoningEffort,
   type Node,
   type SendMode,
   THREAD_IDS,
@@ -105,6 +106,7 @@ export interface SendInput {
   replyTo?: number;
   mode?: SendMode;
   voice?: boolean;
+  reasoning?: ChatReasoningEffort;
 }
 
 export function useSendMessage(threadId: number) {
@@ -119,6 +121,7 @@ export function useSendMessage(threadId: number) {
           mode: input.mode ?? 'send',
           ...(input.replyTo ? { reply_to: input.replyTo } : {}),
           ...(input.voice ? { voice: true } : {}),
+          ...(input.reasoning ? { reasoning: input.reasoning } : {}),
         },
       });
       return res;

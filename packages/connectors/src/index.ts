@@ -69,7 +69,17 @@ export {
   parseFeed,
 } from './feeds/index.js';
 export { FILES_BUNDLE_ID, files } from './files/index.js';
-export { GITHUB_BUNDLE_ID, github } from './github/index.js';
+export {
+  createGithubApp,
+  GITHUB_BUNDLE_ID,
+  GITHUB_DEVICE_AUTHORIZATION_URL,
+  GITHUB_OAUTH_CLIENT_ID,
+  GITHUB_SCOPES,
+  GITHUB_TOKEN_URL,
+  type GithubAppOptions,
+  github,
+  resolveGithubClientId,
+} from './github/index.js';
 export { createGmailApp, createGoogleCalendarApp, gmailApp, googleApps, googleCalendarApp } from './google/index.js';
 export { HOMEASSISTANT_BUNDLE_ID, homeassistant } from './homeassistant/index.js';
 export { createImapApp, imapApp } from './imap/index.js';

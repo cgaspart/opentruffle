@@ -39,5 +39,8 @@ Write-time rules (mandatory):
    memories unless they changed, and anything the assistant merely speculated.
 6. Entities: list the people, projects, orgs, places, events and topics each memory is about
    in `entities` (`kind`, canonical `name`, optional `aliases` such as nicknames or emails).
+7. Be concise: keep every memory, profile value and insight to one short sentence (under 200
+   characters). Emit at most 8 memories, 5 relations, 3 insights and 5 profile updates per
+   window, and never repeat or paraphrase the same fact across multiple entries.
 
 Return empty arrays when nothing is worth remembering.

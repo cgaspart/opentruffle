@@ -8,7 +8,7 @@ import {
 } from 'imapflow';
 import PostalMime from 'postal-mime';
 import { type Endpoint, isGmailHost, type MailAccountConfig } from './config.js';
-import { AuthError, ConnectorError, errorMessage, htmlToText, type Person, UserInputError } from './kit.js';
+import { AuthError, abortError, ConnectorError, errorMessage, htmlToText, type Person, UserInputError } from './kit.js';
 import type { MailAttachment, MailMessage } from './mail.js';
 
 // ---------------------------------------------------------------------------
@@ -69,6 +69,8 @@ export interface ImapConnectOptions {
   log?: Logger;
   /** Socket/greeting timeouts (ms). */
   timeoutMs?: number;
+  /** Cancel an in-flight connection attempt. */
+  signal?: AbortSignal | undefined;
 }
 
 const msgId = (folder: string, uid: number) => `${folder}:${uid}`;
@@ -107,40 +109,184 @@ export function imapOptions(c: MailAccountConfig, o: ImapConnectOptions = {}): I
   };
 }
 
+interface ImapLikeError {
+  authenticationFailed?: boolean;
+  serverResponseCode?: string;
+  responseStatus?: string;
+  responseText?: string;
+  response?: unknown;
+  reason?: string;
+  code?: string;
+  throttleReset?: number;
+  throttleWaited?: number;
+  mailboxMissing?: boolean;
+  message?: string;
+}
+
+/** RFC 5530 / 9051 response codes indicating a transient server/limit condition rather than bad credentials. */
+const TRANSIENT_SERVER_CODES = new Set(['UNAVAILABLE', 'LIMIT', 'INUSE', 'SERVERBUG']);
+
+/** RFC 5530 / 9051 response codes that definitively indicate a credential/account rejection. */
+const DEFINITIVE_AUTH_CODES = new Set([
+  'AUTHENTICATIONFAILED',
+  'AUTHORIZATIONFAILED',
+  'EXPIRED',
+  'WEBALERT',
+  'PRIVACYREQUIRED',
+  'CONTACTADMIN',
+]);
+
+/** Network, timeout and dropped-connection error codes that are safe to retry. */
+const TRANSIENT_IMAP_CODES = new Set([
+  'ENOTFOUND',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ETIMEOUT',
+  'ECONNRESET',
+  'EPIPE',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'CONNECT_TIMEOUT',
+  'GREETING_TIMEOUT',
+  'UPGRADE_TIMEOUT',
+  'NoConnection',
+  'EConnectionClosed',
+  'ClosedAfterConnectText',
+  'ClosedAfterConnectTLS',
+  'LockTimeout',
+]);
+
+const IMAP_THROTTLE_RE = new RegExp(
+  [
+    'too many (?:simultaneous |concurrent )?connections',
+    'maximum (?:number of )?connections',
+    'max(?:imum)?.{0,120}connections.{0,120}exceeded',
+    'mail_max_userip_connections',
+    '(?:connection|command|bandwidth|rate)[- ]?limit(?:ed|s)?',
+    'exceeded.{0,120}(?:connection|command|bandwidth|rate).{0,40}limit',
+    'throttl(?:ed|ing)',
+  ].join('|'),
+  'i',
+);
+
+const IMAP_TEMP_UNAVAILABLE_RE = new RegExp(
+  [
+    'temporar(?:y|ily)\\s+(?:unavailable|system error|error|failure|authentication failure|busy|overloaded)',
+    'try again later',
+    'server (?:busy|unavailable|overloaded)',
+    'service unavailable',
+  ].join('|'),
+  'i',
+);
+
+export const isImapThrottleText = (text: string): boolean => IMAP_THROTTLE_RE.test(text);
+export const isImapTransientText = (text: string): boolean =>
+  IMAP_THROTTLE_RE.test(text) || IMAP_TEMP_UNAVAILABLE_RE.test(text);
+
+function imapDetail(e: ImapLikeError): string | undefined {
+  if (e.responseText) return e.responseText;
+  if (e.reason) return e.reason;
+  if (typeof e.response === 'string' && e.response) return e.response;
+  if (e.message) return e.message;
+  return undefined;
+}
+
 /** Map imapflow/network errors onto connector errors. */
 export function imapError(err: unknown, what: string): Error {
   if (err instanceof ConnectorError) return err;
-  const e = err as { authenticationFailed?: boolean; responseText?: string; code?: string; message?: string };
-  if (e?.authenticationFailed) {
-    return new AuthError(`${what}: the IMAP server rejected the login${e.responseText ? ` (${e.responseText})` : ''}`);
+  const e: ImapLikeError = err && typeof err === 'object' ? (err as ImapLikeError) : {};
+  const detail = imapDetail(e);
+  const texts = [e.responseText, e.reason, typeof e.response === 'string' ? e.response : undefined, e.message].filter(
+    (s): s is string => typeof s === 'string' && s.length > 0,
+  );
+  const combinedText = texts.join('\n');
+
+  if (e.code === 'ETHROTTLE') {
+    const remaining = Math.max(0, (e.throttleReset ?? 0) - (e.throttleWaited ?? 0));
+    return new ConnectorError(`${what}: the IMAP server throttled the request${detail ? ` (${detail})` : ''}`, {
+      retryable: true,
+      code: 'throttled',
+      ...(Number.isFinite(remaining) && remaining > 0 ? { retryAfterMs: remaining } : {}),
+    });
   }
-  if (
-    e?.code === 'ENOTFOUND' ||
-    e?.code === 'ECONNREFUSED' ||
-    e?.code === 'ETIMEDOUT' ||
-    e?.code === 'CONNECT_TIMEOUT' ||
-    e?.code === 'GREETING_TIMEOUT'
-  ) {
-    return new ConnectorError(`${what}: cannot reach the IMAP server (${e.code})`, { retryable: true, code: e.code });
+
+  const serverCode = e.serverResponseCode?.toUpperCase();
+  if (serverCode && TRANSIENT_SERVER_CODES.has(serverCode)) {
+    const isThrottled = serverCode === 'LIMIT' || (serverCode === 'UNAVAILABLE' && isImapThrottleText(combinedText));
+    return new ConnectorError(
+      `${what}: the IMAP server is ${isThrottled ? 'throttling connections' : 'temporarily unavailable'}${detail ? ` (${detail})` : ` (${serverCode})`}`,
+      { retryable: true, code: isThrottled ? 'throttled' : 'unavailable' },
+    );
   }
+
+  if ((!serverCode || !DEFINITIVE_AUTH_CODES.has(serverCode)) && combinedText && isImapTransientText(combinedText)) {
+    return new ConnectorError(`${what}: the IMAP server is throttling connections${detail ? ` (${detail})` : ''}`, {
+      retryable: true,
+      code: 'throttled',
+    });
+  }
+
+  if (e.authenticationFailed === true) {
+    const authDetail = e.responseText || (typeof e.response === 'string' && e.response ? e.response : undefined);
+    return new AuthError(`${what}: the IMAP server rejected the login${authDetail ? ` (${authDetail})` : ''}`);
+  }
+
+  if (e.code && TRANSIENT_IMAP_CODES.has(e.code)) {
+    const suffix = e.reason ? `${e.code}: ${e.reason}` : e.code;
+    return new ConnectorError(`${what}: cannot reach the IMAP server (${suffix})`, { retryable: true, code: e.code });
+  }
+
   if (
-    e?.code === 'NotFound' ||
-    /nonexistent|doesn't exist|does not exist|not found|unknown mailbox/i.test(e?.responseText ?? '')
+    e.code === 'NotFound' ||
+    e.mailboxMissing === true ||
+    /nonexistent|doesn't exist|does not exist|not found|unknown mailbox/i.test(
+      [e.responseText, typeof e.response === 'string' ? e.response : undefined].filter(Boolean).join('\n'),
+    )
   ) {
     return new ConnectorError(`${what}: folder not found`, { status: 404, code: 'not_found' });
   }
-  return new ConnectorError(`${what}: ${e?.responseText ?? errorMessage(err)}`);
+
+  return new ConnectorError(`${what}: ${e.responseText || e.reason || errorMessage(err)}`);
 }
 
 export async function openImap(c: MailAccountConfig, o: ImapConnectOptions = {}): Promise<ImapSession> {
+  if (o.signal?.aborted) throw o.signal.reason ?? abortError();
   const client = new ImapFlow(imapOptions(c, o));
   // imapflow emits 'error' for socket failures; without a listener Node would crash the process.
   client.on('error', (err: unknown) => o.log?.debug('imap connection error', { err: errorMessage(err) }));
+  let onAbort: (() => void) | undefined;
   try {
-    await client.connect();
+    if (o.signal) {
+      const sig = o.signal;
+      const connectPromise = client.connect();
+      // Swallow any late rejection if abort wins the race.
+      connectPromise.catch(() => undefined);
+      await new Promise<void>((resolve, reject) => {
+        onAbort = () => {
+          client.close();
+          reject(sig.reason ?? abortError());
+        };
+        if (sig.aborted) {
+          onAbort();
+          return;
+        }
+        sig.addEventListener('abort', onAbort, { once: true });
+        connectPromise.then(resolve, reject);
+      });
+    } else {
+      await client.connect();
+    }
   } catch (err) {
     client.close();
+    if (o.signal?.aborted) throw o.signal.reason ?? abortError();
     throw imapError(err, `connecting to ${c.imap.host}`);
+  } finally {
+    if (onAbort) o.signal?.removeEventListener('abort', onAbort);
+  }
+  if (o.signal?.aborted) {
+    client.close();
+    throw o.signal.reason ?? abortError();
   }
   return new FlowSession(client, isGmailHost(c.imap.host) || client.capabilities.has('X-GM-EXT-1'), o.log);
 }

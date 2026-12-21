@@ -1,5 +1,5 @@
 import { type AttachmentMeta, type SendMode, THREAD_IDS } from '@opentruffle/shared';
-import { ArrowUp, Camera, Paperclip, Plus, Stop, X } from '@phosphor-icons/react';
+import { ArrowUp, Camera, Paperclip, Plus, Sparkle, Stop, X } from '@phosphor-icons/react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { IconButton } from '../../components/ui/Button';
@@ -32,7 +32,7 @@ interface Upload {
 }
 
 const RUN_MODE_PREF = 'composer.run-mode';
-const MAX_FILE_BYTES = 200 * 1024 * 1024;
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 function ReplyPreview({ nodeId, onClear }: { nodeId: number; onClear: () => void }) {
   const { data: node } = useNode(nodeId);
@@ -71,6 +71,7 @@ export function Composer({
   const send = useSendMessage(threadId);
   const [text, setText] = useState('');
   const [viaVoice, setViaVoice] = useState(false);
+  const [deepThink, setDeepThink] = useState(false);
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [runMode, setRunMode] = useState<Exclude<SendMode, 'send'>>(() => readPref(RUN_MODE_PREF, 'steer'));
   const [dragging, setDragging] = useState(false);
@@ -106,6 +107,7 @@ export function Composer({
     dirtyDraft.current = null;
     setText(d?.text ?? '');
     setViaVoice(false);
+    setDeepThink(false);
     clearUploads();
     if (d?.replyTo !== undefined) setReplyTo(threadId, d.replyTo);
     return () => {
@@ -233,12 +235,20 @@ export function Composer({
     unlockAudio();
     const voice = override?.voice ?? viaVoice;
     send.mutate(
-      { text: body, attachmentIds: ready, mode, voice, ...(replyTo ? { replyTo } : {}) },
+      {
+        text: body,
+        attachmentIds: ready,
+        mode,
+        voice,
+        ...(replyTo ? { replyTo } : {}),
+        ...(deepThink ? { reasoning: 'high' as const } : {}),
+      },
       {
         onSuccess: () => {
           dirtyDraft.current = null;
           if (!override) setText('');
           setViaVoice(false);
+          setDeepThink(false);
           clearUploads();
           setReplyTo(threadId, undefined);
           clearDraft(threadId);
@@ -334,6 +344,19 @@ export function Composer({
 
       {replyTo ? <ReplyPreview nodeId={replyTo} onClear={() => setReplyTo(threadId, undefined)} /> : null}
 
+      {deepThink ? (
+        <div
+          className="glass flex items-center gap-2 rounded-[18px] py-1.5 pr-1.5 pl-3.5 text-[13.5px]"
+          data-testid="deep-think-pill"
+        >
+          <Sparkle size={14} weight="fill" className="shrink-0 text-accent" />
+          <span className="min-w-0 flex-1 truncate text-ink">Deep thinking for next message</span>
+          <IconButton label="Cancel deep thinking" size="sm" onClick={() => setDeepThink(false)}>
+            <X size={14} />
+          </IconButton>
+        </div>
+      ) : null}
+
       {uploads.length > 0 ? (
         <ul className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5" aria-label="Attachments">
           {uploads.map((u) => (
@@ -389,6 +412,12 @@ export function Composer({
                   { id: 'attach', label: 'Attach files', icon: Paperclip, run: () => fileRef.current?.click() },
                   { id: 'photo', label: 'Take a photo', icon: Camera, run: () => cameraRef.current?.click() },
                 ]),
+            {
+              id: 'deep-think',
+              label: deepThink ? 'Standard thinking' : 'Think harder',
+              icon: Sparkle,
+              run: () => setDeepThink((v) => !v),
+            },
           ]}
         />
         <AskCapsule className={cx(dragging && 'shadow-[0_0_0_2px_var(--accent),var(--shadow-float)]')}>

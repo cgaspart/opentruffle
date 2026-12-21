@@ -22,6 +22,8 @@ export class OAuthError extends Error {
     /** OAuth error code from the server (`invalid_grant`, `authorization_pending`, …). */
     readonly code?: string,
     readonly status?: number,
+    /** Server-supplied retry interval in seconds (e.g. GitHub `slow_down` returns `interval`). */
+    readonly intervalSec?: number,
   ) {
     super(message);
   }
@@ -791,6 +793,19 @@ function clientAuth(
   return {};
 }
 
+function parseOAuthResponseBody(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Some providers (GitHub) answer form-encoded unless asked otherwise.
+    if (text.includes('=')) return Object.fromEntries(new URLSearchParams(text));
+  }
+  return null;
+}
+
 async function tokenRequest(
   plan: Pick<OAuthPlan, 'tokenUrl' | 'client' | 'tokenAuthMethod' | 'issuer'>,
   form: URLSearchParams,
@@ -810,17 +825,19 @@ async function tokenRequest(
     body: form.toString(),
   });
   const text = await readBoundedText(res);
-  let body: Record<string, unknown> | null = null;
-  try {
-    body = JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    // Some providers (GitHub) answer form-encoded unless asked otherwise.
-    if (text.includes('=')) body = Object.fromEntries(new URLSearchParams(text));
-  }
+  const body = parseOAuthResponseBody(text);
   if (!res.ok || !body || typeof body.access_token !== 'string') {
     const code = typeof body?.error === 'string' ? body.error : undefined;
     const desc = typeof body?.error_description === 'string' ? `: ${body.error_description}` : '';
-    throw new OAuthError(`token request failed (${res.status}${code ? ` ${code}` : ''})${desc}`, code, res.status);
+    const rawInterval =
+      typeof body?.interval === 'number' || typeof body?.interval === 'string' ? Number(body.interval) : Number.NaN;
+    const intervalSec = Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : undefined;
+    throw new OAuthError(
+      `token request failed (${res.status}${code ? ` ${code}` : ''})${desc}`,
+      code,
+      res.status,
+      intervalSec,
+    );
   }
   const expiresIn = Number(body.expires_in);
   const tokens: OAuthTokens = {
@@ -893,16 +910,13 @@ export async function startDeviceAuthorization(
     body: form.toString(),
   });
   const text = await readBoundedText(res);
-  let body: Record<string, unknown> | null = null;
-  try {
-    body = JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    body = null;
-  }
+  const body = parseOAuthResponseBody(text);
   if (!res.ok || !body || typeof body.device_code !== 'string' || typeof body.user_code !== 'string') {
+    const code = typeof body?.error === 'string' ? body.error : undefined;
+    const desc = typeof body?.error_description === 'string' ? `: ${body.error_description}` : '';
     throw new OAuthError(
-      `device authorization failed (${res.status})`,
-      typeof body?.error === 'string' ? body.error : undefined,
+      `device authorization failed (${res.status}${code ? ` ${code}` : ''})${desc}`,
+      code,
       res.status,
     );
   }
@@ -932,14 +946,20 @@ function boundedSeconds(v: unknown, fallback: number, min: number, max: number):
   return Number.isFinite(n) && n > 0 ? Math.min(max, Math.max(min, n)) : fallback;
 }
 
+export type DevicePollResult =
+  | OAuthTokens
+  | { pending: true; slowDown: boolean; intervalSec?: number }
+  | { expired: true };
+
 /**
- * One poll of the token endpoint. Returns tokens, or `{pending:true}` (with a longer interval on
- * `slow_down`); throws on denial or expiry.
+ * One poll of the token endpoint. Returns tokens, `{pending:true}` (with a longer interval on
+ * `slow_down`, carrying any server-supplied `intervalSec`), or `{expired:true}` on `expired_token`;
+ * throws on denial or other errors.
  */
 export async function pollDeviceToken(
   o: { tokenUrl: string; clientId: string; deviceCode: string },
   http: OAuthHttp,
-): Promise<OAuthTokens | { pending: true; slowDown: boolean }> {
+): Promise<DevicePollResult> {
   const form = new URLSearchParams({
     grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
     device_code: o.deviceCode,
@@ -951,8 +971,17 @@ export async function pollDeviceToken(
       http,
     );
   } catch (err) {
-    if (err instanceof OAuthError && (err.code === 'authorization_pending' || err.code === 'slow_down')) {
-      return { pending: true, slowDown: err.code === 'slow_down' };
+    if (err instanceof OAuthError) {
+      if (err.code === 'authorization_pending' || err.code === 'slow_down') {
+        return {
+          pending: true,
+          slowDown: err.code === 'slow_down',
+          ...(err.code === 'slow_down' && err.intervalSec !== undefined ? { intervalSec: err.intervalSec } : {}),
+        };
+      }
+      if (err.code === 'expired_token') {
+        return { expired: true };
+      }
     }
     throw err;
   }

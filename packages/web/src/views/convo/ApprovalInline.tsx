@@ -1,11 +1,21 @@
-import type { Approval, ApprovalNodeData, Node } from '@opentruffle/shared';
-import { Check, ShieldCheck, X } from '@phosphor-icons/react';
+import { API_PREFIX, type Approval, type ApprovalNodeData, type Node } from '@opentruffle/shared';
+import { ArrowSquareOut, Check, Paperclip, ShieldCheck, WarningCircle, X } from '@phosphor-icons/react';
 import { useState } from 'react';
 import { Button } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { useApproval, useDecideApproval } from '../../lib/convo';
+import { formatBytes } from '../../lib/time';
 import { errorMessage, toast } from '../../lib/toast';
 import { argPairs, humanizeTool, toolApp } from './format';
+
+const ATTACHMENT_ARG_KEYS = new Set(['attachments', 'attachment_ids', 'attachment_id']);
+
+function stripAttachmentArgs(args: unknown): unknown {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  return Object.fromEntries(
+    Object.entries(args as Record<string, unknown>).filter(([k]) => !ATTACHMENT_ARG_KEYS.has(k)),
+  );
+}
 
 type Shown = 'pending' | 'approved' | 'rejected' | 'expired' | 'decided';
 
@@ -33,7 +43,8 @@ export function ApprovalInline({ node }: { node: Node }) {
   const [note, setNote] = useState('');
   const state = approvalState(node, approval);
   const tool = approval?.tool;
-  const pairs = approval ? argPairs(approval.args) : [];
+  const attachments = approval?.attachments ?? [];
+  const pairs = approval ? argPairs(attachments.length ? stripAttachmentArgs(approval.args) : approval.args) : [];
   const app = tool ? toolApp(tool) : null;
   const blind = !approval;
 
@@ -79,6 +90,70 @@ export function ApprovalInline({ node }: { node: Node }) {
             </div>
           ))}
         </dl>
+      ) : null}
+
+      {attachments.length > 0 ? (
+        <div
+          className="mt-2.5 rounded-[16px] bg-accent-soft/60 px-3.5 py-3 text-[13px]"
+          data-testid="approval-attachments"
+        >
+          <div className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink-3">
+            <Paperclip size={14} weight="bold" />
+            <span>Attachments ({attachments.length})</span>
+          </div>
+          <ul className="space-y-1.5">
+            {attachments.map((att) => {
+              const name = att.filename || 'attachment';
+              const renamed = Boolean(att.stored_filename && att.filename && att.stored_filename !== att.filename);
+              const href = `${API_PREFIX}/attachments/${encodeURIComponent(att.id)}`;
+              return (
+                <li
+                  key={`${att.id}:${att.filename ?? ''}`}
+                  className="rounded-[12px] border border-line bg-glass-strong/70 px-3 py-2"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {att.missing ? (
+                      <span className="truncate font-medium text-ink">{name}</span>
+                    ) : (
+                      <a
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-w-0 items-center gap-1 truncate font-medium text-accent hover:underline"
+                      >
+                        <span className="truncate">{name}</span>
+                        <ArrowSquareOut size={13} className="shrink-0" />
+                      </a>
+                    )}
+                    {att.missing ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-stop-soft px-2 py-0.5 text-[11.5px] font-medium text-stop">
+                        <WarningCircle size={12} weight="fill" />
+                        Missing file
+                      </span>
+                    ) : null}
+                  </div>
+                  {!att.missing || renamed ? (
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-3">
+                      {!att.missing ? (
+                        <>
+                          <span>{formatBytes(att.bytes)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="break-all">{att.mime}</span>
+                        </>
+                      ) : null}
+                      {renamed ? (
+                        <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-stop">
+                          <WarningCircle size={12} weight="fill" />
+                          stored as {att.stored_filename}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       ) : null}
 
       {blind && state === 'pending' ? (

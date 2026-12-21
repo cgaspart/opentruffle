@@ -31,7 +31,7 @@ setup() {
 
 @test "ot_dirs_ensure creates the §2.3 layout with private permissions" {
   ot_dirs_ensure
-  for d in db blobs/sha256 models adapters dream evals cache/slots apps tools skills browser-profiles vault backups engines updates; do
+  for d in db blobs/sha256 models adapters dream evals cache/slots apps tools skills workspace browser-profiles vault backups engines updates; do
     [ -d "$OT_DATA/$d" ]
   done
   [ "$(stat -c %a "$OT_DATA")" = 700 ]

@@ -1,15 +1,25 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { AppManifest } from '@opentruffle/shared';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
+  createGithubApp,
   GITHUB_DEFAULT_TOOLS,
+  GITHUB_DEVICE_AUTHORIZATION_URL,
+  GITHUB_MCP_URL,
+  GITHUB_OAUTH_CLIENT_ID,
+  GITHUB_SCOPES,
+  GITHUB_TOKEN_URL,
   type GithubNotification,
+  github,
   githubCycle,
   githubProxy,
   notificationPriority,
+  resolveGithubClientId,
   subjectHtmlUrl,
 } from '../src/github/index.js';
 import { HA_DEFAULT_TOOLS, haBaseUrl, homeAssistantProxy, homeassistant } from '../src/homeassistant/index.js';
+import * as connectorsIndex from '../src/index.js';
 import { NOTION_DEFAULT_TOOLS, notion, notionProxy } from '../src/notion/index.js';
 import { createRemoteMcpProxy, mergeToolSpecs } from '../src/web/mcp-proxy.js';
 import { fakeConn, fakeFetch, fakeSink, json, on, run } from './helpers.js';
@@ -368,6 +378,57 @@ describe('GitHub', () => {
   it('defaults include read-only search tools', () => {
     expect(GITHUB_DEFAULT_TOOLS.find((t) => t.name === 'search_pull_requests')?.annotations.readOnlyHint).toBe(true);
     expect(GITHUB_DEFAULT_TOOLS.find((t) => t.name === 'add_issue_comment')?.annotations.readOnlyHint).toBe(false);
+  });
+
+  it('uses OAuth Device Flow with GitHub endpoints and supports clientId / env override', () => {
+    expect(github.manifest.remote_mcp).toEqual({ url: GITHUB_MCP_URL, auth: 'oauth' });
+    expect(github.manifest.install_steps?.[0]).toMatchObject({
+      type: 'device_code',
+      scope: 'connection',
+      provider: {
+        device_authorization_url: GITHUB_DEVICE_AUTHORIZATION_URL,
+        token_url: GITHUB_TOKEN_URL,
+        scopes: GITHUB_SCOPES,
+      },
+    });
+    expect(GITHUB_SCOPES).toEqual(['repo', 'read:org', 'notifications']);
+    expect(GITHUB_OAUTH_CLIENT_ID).toBe('');
+
+    const withoutId = createGithubApp({ env: {} });
+    const parsedWithout = AppManifest.parse(withoutId.manifest);
+    expect(parsedWithout.install_steps[0]).toEqual({
+      type: 'device_code',
+      id: 'device_code',
+      scope: 'connection',
+      provider: {
+        device_authorization_url: GITHUB_DEVICE_AUTHORIZATION_URL,
+        token_url: GITHUB_TOKEN_URL,
+        scopes: ['repo', 'read:org', 'notifications'],
+      },
+    });
+
+    const withOverride = createGithubApp({ clientId: 'Ov23liTest', env: { OT_GITHUB_OAUTH_CLIENT_ID: 'Ov23liEnv' } });
+    const parsedOverride = AppManifest.parse(withOverride.manifest);
+    expect(parsedOverride.install_steps[0]).toMatchObject({
+      type: 'device_code',
+      provider: { client_id: 'Ov23liTest' },
+    });
+
+    const withEnv = createGithubApp({ env: { OT_GITHUB_OAUTH_CLIENT_ID: '  Ov23liEnv  ' } });
+    expect(AppManifest.parse(withEnv.manifest).install_steps[0]).toMatchObject({
+      type: 'device_code',
+      provider: { client_id: 'Ov23liEnv' },
+    });
+
+    expect(resolveGithubClientId({ OT_GITHUB_OAUTH_CLIENT_ID: '   ' })).toBeUndefined();
+    expect(resolveGithubClientId({ OT_GITHUB_OAUTH_CLIENT_ID: 'Ov23liEnv' }, '')).toBeUndefined();
+
+    // Package root re-exports the factory and constants.
+    expect(connectorsIndex.createGithubApp).toBe(createGithubApp);
+    expect(connectorsIndex.GITHUB_OAUTH_CLIENT_ID).toBe(GITHUB_OAUTH_CLIENT_ID);
+    expect(connectorsIndex.GITHUB_DEVICE_AUTHORIZATION_URL).toBe(GITHUB_DEVICE_AUTHORIZATION_URL);
+    expect(connectorsIndex.GITHUB_TOKEN_URL).toBe(GITHUB_TOKEN_URL);
+    expect(connectorsIndex.GITHUB_SCOPES).toBe(GITHUB_SCOPES);
   });
 });
 

@@ -7,6 +7,7 @@ import {
   type SandboxApi,
   type SandboxDeps,
   stripUntrustedUserAction,
+  THREAD_IDS,
   type ToolCtx,
   type ToolProvider,
   type ToolResult,
@@ -152,15 +153,21 @@ export function toolResultFor(
   r: InvocationResult,
   timeoutMs: number,
   issuedApprovals?: ReadonlyMap<string, IssuedApproval>,
+  createdAttachments?: readonly string[],
 ): ToolResult {
   const o = r.outcome;
   const stderrTail = r.stderr.trim() ? `\n\nOutput (stderr, last lines):\n${r.stderr.trim().slice(-1500)}` : '';
+  const attachments = createdAttachments?.length ? { attachment_ids: [...new Set(createdAttachments)] } : {};
   switch (o.kind) {
     case 'result': {
       // Strip any untrusted `user_action` key from sandbox return values.
       const safeValue = stripUntrustedUserAction(o.value);
       const data = boundedData(safeValue);
-      return { content: truncate(formatValue(safeValue), RESULT_CHARS), ...(data !== undefined ? { data } : {}) };
+      return {
+        content: truncate(formatValue(safeValue), RESULT_CHARS),
+        ...(data !== undefined ? { data } : {}),
+        ...attachments,
+      };
     }
     case 'error': {
       const e = o.error;
@@ -312,6 +319,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
     let r: InvocationResult;
     let budgetMs = timeoutMs;
     const issuedApprovals = new Map<string, IssuedApproval>();
+    const createdAttachments: string[] = [];
     try {
       // A nested run gets no more than what is left of its parent's deadline. The deadline is
       // fixed here, before the sandbox spawns, and the invocation is cut off at exactly this
@@ -324,6 +332,8 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
       const deadline = now + budgetMs;
       // Share one mutable RPC budget across nested tool_run invocations.
       const counts = parent?.counts ?? createRpcBudget();
+      // Private chats never mount or reach the persistent shared workspace.
+      const workspace = ctx.threadId === THREAD_IDS.private ? undefined : deps.workspace;
       const handlers = createRpcHandlers(
         name,
         ctx,
@@ -336,6 +346,9 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
             legacyPath: join(store.dir(name), 'kv.json'),
           }),
           log,
+          ...(deps.attachments ? { attachments: deps.attachments } : {}),
+          ...(workspace ? { workspace } : {}),
+          createdAttachments,
           issuedApprovals,
           ...(deps.rpcLimits ? { limits: deps.rpcLimits } : {}),
         },
@@ -344,7 +357,13 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
       ctx.progress(`Running ${name}`);
       r = await invoke({
         runner,
-        spec: { id: newId(), mode: 'run', toolDir: store.dir(name), network: !deps.settings.get('airgap') },
+        spec: {
+          id: newId(),
+          mode: 'run',
+          toolDir: store.dir(name),
+          ...(workspace ? { workspaceDir: workspace.rootDir } : {}),
+          network: !deps.settings.get('airgap'),
+        },
         start: {
           type: 'start',
           mode: 'run',
@@ -367,7 +386,7 @@ export const createSandbox = ((deps: SandboxModuleDeps): SandboxModule => {
       requests: r.requests,
       run_id: ctx.runId,
     });
-    return toolResultFor(name, r, budgetMs, issuedApprovals);
+    return toolResultFor(name, r, budgetMs, issuedApprovals, createdAttachments);
   };
 
   const module: SandboxModule = {

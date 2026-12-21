@@ -187,9 +187,14 @@ export function createCardInteractions(ctx: ProactiveContext, cards: CardRepo): 
       cards.engage(card.id);
       // Write tool buttons on cards are routed as proactive-originated through PermissionGate so a
       // disguised card button label cannot silently execute writes without a transparent approval
-      // card exposing the real tool and arguments. Read-only tools and local project filing
-      // confirmations (`project_create`, which owns its own confirmation card) run with 'card'.
-      const trigger = isAllowedReadOnlyTool(db, action.tool) || action.tool === 'project_create' ? 'card' : 'proactive';
+      // card exposing the real tool and arguments. Read-only tools and server-authored confirmation
+      // cards (`project_create` on `project:*`, `schedule_create` on `memory.workflow:*` — both
+      // reserved prefixes blocked from `home_card_upsert`) run with 'card'.
+      const isProjectFiling = action.tool === 'project_create' && !!card.dedupe_key?.startsWith('project:');
+      const isWorkflowAutomation =
+        action.tool === 'schedule_create' && !!card.dedupe_key?.startsWith('memory.workflow:');
+      const trigger =
+        isAllowedReadOnlyTool(db, action.tool) || isProjectFiling || isWorkflowAutomation ? 'card' : 'proactive';
       let res: Awaited<ReturnType<typeof agent.callTool>>;
       try {
         res = await agent.callTool(action.tool, action.args, {
@@ -207,6 +212,7 @@ export function createCardInteractions(ctx: ProactiveContext, cards: CardRepo): 
         return { status: 'approval_required', approval_id: res.approval.id };
       }
       if (res.isError) return { status: 'error', error: truncate(res.content, 1000) };
+      if (isWorkflowAutomation) cards.removeBy({ id: card.id }, 'done');
       return { status: 'done', result: res.data ?? res.content };
     },
 

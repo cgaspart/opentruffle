@@ -95,10 +95,13 @@ test.describe('settings review fixes', () => {
     await page.getByRole('button', { name: 'New memory' }).click();
     const editor = page.getByRole('dialog', { name: 'New memory' });
     const text = editor.getByLabel('What should it remember?');
+    // Let the dialog focus its first field before moving to Tags.
+    await expect(text).toBeFocused();
     await text.fill('Alix likes oolong tea.');
     const tags = editor.getByRole('combobox', { name: 'Tags' });
     await tags.fill('fam');
     await expect(tags).toHaveAttribute('aria-expanded', 'true');
+    await expect(tags).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(tags).toHaveAttribute('aria-expanded', 'false');
     // The dialog is still there with the draft; only now does Escape close it.

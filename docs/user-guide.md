@@ -94,6 +94,9 @@ older turns are summarised, and the assistant can still open the originals when 
   page, continue the setup, reconnect or start again. The assistant carries on once it is done.
 - **Sources.** When an answer draws on memory or past conversations, a Sources chip lists them.
   Tap one to see the quoted source.
+- **Thinking.** The assistant thinks briefly before it answers. For a hard question, choose
+  **Think harder** in the + menu for the next message. The answer may take longer to start.
+  Settings → Models → **Thinking depth** sets the usual depth (Off, Low or High).
 - **Private chat.** Choose the hat-and-glasses button in the message box, or **Private chat** in the
   + menu. The assistant can read memory, past conversations and your apps, but cannot save, send or
   change anything. It takes no files. The chat is deleted when you close it, after an hour without
@@ -273,6 +276,12 @@ change. Reinstall the evaluation pack with `sudo install.sh --redo evals`.
 The Google apps need an OAuth client that you create in Google Cloud. Publish the app there:
 Google expires sign-ins after 7 days for apps left in "Testing". Gmail can use an IMAP app
 password instead.
+
+GitHub signs in with OAuth Device Flow (`https://github.com/login/device`), so no callback URL or
+public address is needed. When a built-in OAuth App client ID is configured (or set via
+`OT_GITHUB_OAUTH_CLIENT_ID`), connecting GitHub goes straight to the one-time device code;
+otherwise the installer asks for the public Client ID of a classic GitHub OAuth App with Device
+Flow enabled (no client secret needed).
 
 **Permissions** decide what the assistant may do with each account:
 

@@ -228,10 +228,12 @@ export function proactiveTools(d: ProactiveToolDeps): Tool[] {
     },
   };
 
+  const RESERVED_CARD_PREFIXES = ['approval:', 'project:', 'memory.workflow:'];
+
   const cardUpsert: Tool = {
     name: 'home_card_upsert',
     description:
-      'Create or update a Home card. kind ∈ text|media|player|tracker|table|event|tiles|action|approval|link|moodboard with ' +
+      'Create or update a Home card. kind ∈ text|media|player|tracker|table|event|tiles|action|link|moodboard with ' +
       'the matching data shape (table percent/delta cells take fractions: 0.034 shows as 3.4%); ' +
       'dedupe_key identifies the card (same key = update); priority 0–100; ' +
       'expires_at (Unix ms) when it stops being useful; actions are buttons ({type:"tool", id, label, tool, args} or ' +
@@ -239,6 +241,18 @@ export function proactiveTools(d: ProactiveToolDeps): Tool[] {
     inputSchema: schema(A.home_card_upsert),
     annotations: { readOnlyHint: false, destructiveHint: false },
     async execute(args) {
+      if (args && typeof args === 'object') {
+        const draft = args as { kind?: unknown; dedupe_key?: unknown };
+        if (draft.kind === 'approval') {
+          return { content: 'Approval cards are created by the permission gate, not home_card_upsert.', isError: true };
+        }
+        if (
+          typeof draft.dedupe_key === 'string' &&
+          RESERVED_CARD_PREFIXES.some((prefix) => (draft.dedupe_key as string).startsWith(prefix))
+        ) {
+          return { content: `dedupe_key "${draft.dedupe_key}" uses a reserved system prefix.`, isError: true };
+        }
+      }
       try {
         const card = cards.upsert(args as Parameters<CardRepo['upsert']>[0]);
         const state = card.state === 'active' ? '' : ` (it stays ${card.state})`;

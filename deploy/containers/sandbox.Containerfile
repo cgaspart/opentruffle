@@ -31,11 +31,13 @@ RUN pip install --no-cache-dir --disable-pip-version-check \
       beautifulsoup4==4.13.4 \
       python-dateutil==2.9.0.post0 \
     && useradd --uid 1000 --user-group --no-create-home --home-dir /scratch --shell /usr/sbin/nologin sandbox \
-    && mkdir -p /scratch /tool \
-    && chown sandbox:sandbox /scratch
+    && mkdir -p /scratch /tool /workspace \
+    && chown sandbox:sandbox /scratch \
+    && chmod 0777 /workspace
 
 COPY packages/sandbox/src/python/ /opt/ot/
 RUN python3 -m compileall -q /opt/ot \
+    && chmod -R a+rX /opt/ot \
     && python3 -I -c "import sys; sys.path.insert(0, '/opt/ot'); import ot, ot_runner"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

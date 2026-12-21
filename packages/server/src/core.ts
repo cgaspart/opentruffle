@@ -242,7 +242,8 @@ export function createCore(o: CoreOptions): Core {
   });
   const state = createServerState(db, clock);
   const kernel: KernelDeps = { db, bus, jobs, clock, log, settings, config };
-  for (const sub of [DATA_SUBDIRS.blobs, DATA_SUBDIRS.models, 'run'])
+  const workspaceDir = join(dataDir, DATA_SUBDIRS.workspace);
+  for (const sub of [DATA_SUBDIRS.blobs, DATA_SUBDIRS.models, DATA_SUBDIRS.workspace, 'run'])
     mkdirSync(join(dataDir, sub), { recursive: true });
 
   // ---- installer state: engine profile record (the air-gap marker is synced below) -------------
@@ -259,16 +260,17 @@ export function createCore(o: CoreOptions): Core {
       ...(recorded ? { initialProfile: recorded } : {}),
       onProfileChange: (p) => writeProfileRecord(dataDir, p),
     });
-  const chat =
+  const { chat, background } = inference.chatFirst(
     o.chat ??
-    inference.createChatEngine({
-      clock,
-      log,
-      config,
-      fetch: fetchFn,
-      baseUrl: inference.chatEngineUrl(config),
-      profile: () => supervisor.profile(),
-    });
+      inference.createChatEngine({
+        clock,
+        log,
+        config,
+        fetch: fetchFn,
+        baseUrl: inference.chatEngineUrl(config),
+        profile: () => supervisor.profile(),
+      }),
+  );
   const embed =
     o.embed ?? inference.createEmbedEngine({ clock, log, config, fetch: fetchFn, baseUrl: config.engines.embed_url });
 
@@ -301,9 +303,12 @@ export function createCore(o: CoreOptions): Core {
   // Video captions (memory) need speech-to-text and the agent's blob store, both built later.
   let speechRef: speechPkg.SpeechModule | undefined;
   let agentRef: agentPkg.Agent | undefined;
+  // Background callers (memory, proactive, map, dream) share slot 3 with agent compaction/reviewer:
+  // serialize them through agent.slots so nothing evicts slot 3 between warmMain() and saveSlot().
+  const workerChat = agentPkg.serializeWorkerChat(background, () => agentRef?.slots);
   const memory = memoryPkg.createMemory({
     ...kernel,
-    chat,
+    chat: workerChat,
     embed,
     cards: () => requireProactive().cards,
     video: {
@@ -382,18 +387,34 @@ export function createCore(o: CoreOptions): Core {
     notifier,
     dream: () => requireDream(),
     blobsDir: join(dataDir, DATA_SUBDIRS.blobs),
+    workspaceDir,
     ...(o.agentLimits ? { limits: o.agentLimits } : {}),
     longContext,
     deferRecover: true,
   };
   const agent = agentPkg.createAgent(agentDeps);
   agentRef = agent;
-  proactive = proactivePkg.createProactive({ ...kernel, agent, retriever: memory.retriever, memory, notifier, chat });
+  proactive = proactivePkg.createProactive({
+    ...kernel,
+    agent,
+    retriever: memory.retriever,
+    memory,
+    notifier,
+    chat: workerChat,
+  });
   const requireProactive = () => {
     if (!proactive) throw new Error('proactive is not ready');
     return proactive;
   };
   const podmanSocket = config.podman.socket ?? process.env.CONTAINER_HOST?.replace(/^unix:\/\//, '');
+  const builtinApps: BuiltinApp[] = [
+    ...connectorsPkg.builtinApps.map((app) =>
+      app.manifest.bundle_id === connectorsPkg.GITHUB_BUNDLE_ID
+        ? connectorsPkg.createGithubApp({ clientId: process.env.OT_GITHUB_OAUTH_CLIENT_ID })
+        : app,
+    ),
+    ...(o.builtinApps ?? []),
+  ];
   const appsDeps: appsPkg.AppsModuleDeps = {
     ...kernel,
     sink: proactive,
@@ -401,7 +422,7 @@ export function createCore(o: CoreOptions): Core {
     scheduler: proactive.scheduler,
     cards: proactive.cards,
     embed,
-    builtinApps: [...connectorsPkg.builtinApps, ...(o.builtinApps ?? [])],
+    builtinApps,
     vault,
     fetch: fetchFn,
     attachments: agent.attachments,
@@ -441,6 +462,8 @@ export function createCore(o: CoreOptions): Core {
     apps,
     notifier,
     sink: proactive,
+    attachments: agent.attachments,
+    ...(agent.workspace ? { workspace: agent.workspace } : {}),
     ...(o.sandboxRunner
       ? { runner: o.sandboxRunner }
       : config.dev
@@ -461,7 +484,7 @@ export function createCore(o: CoreOptions): Core {
 
   const map = mapPkg.createMap({
     ...kernel,
-    chat,
+    chat: workerChat,
     embed,
     retriever: memory.retriever,
     agent,
@@ -471,7 +494,7 @@ export function createCore(o: CoreOptions): Core {
 
   dream = dreamPkg.createDream({
     ...kernel,
-    chat,
+    chat: workerChat,
     supervisor,
     agent,
     memory,

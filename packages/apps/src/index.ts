@@ -651,11 +651,11 @@ export function createApps(deps: AppsModuleDeps): AppsModule {
   instances.set(deps.jobs, mod);
   // Supervised `always` processes resume after a restart.
   supervisor.syncAll();
-  // Built-in remote MCP presets re-list their servers' tools once after start (the tool list
-  // may have changed with a server update while the box was down). Through the job queue, so
-  // nothing runs before core starts it and failures stay in the job log.
+  // Built-in apps re-index their tools once after start so upgraded boxes pick up updated tool
+  // schemas/descriptions (and remote MCP presets re-list their servers' tools). Through the job
+  // queue, so nothing runs before core starts it and failures stay in the job log.
   for (const [id, b] of rt.builtins) {
-    if (!b.discover || !repo.app(id)) continue;
+    if ((!b.discover && !b.foreground) || !repo.app(id)) continue;
     try {
       deps.jobs.enqueue(JOB_TYPES.toolIndexRefresh, { app_id: id }, { dedupeKey: `tool-index:${id}` });
     } catch (err) {

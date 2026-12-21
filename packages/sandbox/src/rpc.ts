@@ -1,12 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   type AgentApi,
+  API_PREFIX,
+  type AttachmentMeta,
+  type AttachmentWriter,
   ContextItemDraft,
   type ContextSink,
   type Logger,
   NotificationDraft,
   type Notifier,
+  Sha256,
+  THREAD_IDS,
   type ToolCtx,
+  type WorkspacePort,
 } from '@opentruffle/shared';
 import { z } from 'zod';
 import { RpcFault, type RpcHandlers } from './bridge.js';
@@ -25,10 +31,11 @@ export interface RpcBudget {
   tools: number;
   notifications: number;
   context: number;
+  attachments: number;
 }
 
 export function createRpcBudget(): RpcBudget {
-  return { tools: 0, notifications: 0, context: 0 };
+  return { tools: 0, notifications: 0, context: 0, attachments: 0 };
 }
 
 /** Server-verified approval issued by `agent.callTool` during this invocation. */
@@ -66,6 +73,9 @@ export const RPC_LIMITS = {
   toolCalls: 100,
   notifications: 5,
   contextItems: 50,
+  attachments: 10,
+  /** Largest single attachment accepted over the JSON-RPC bridge (fits under DEFAULT_MAX_LINE 8 MiB after base64). */
+  maxAttachmentBytes: 5 * 1024 * 1024,
   /** Structured data returned to the tool per call. */
   maxDataBytes: 4 * 1024 * 1024,
 } as const;
@@ -104,6 +114,12 @@ export interface RpcDeps {
   sink: ContextSink;
   kv: KvStore;
   log: Logger;
+  /** Optional blob store for `ot.attach()` / `ot.attach_file()`. */
+  attachments?: AttachmentWriter;
+  /** Optional persistent shared workspace for `ot.get_attachment()` and zero-base64 `ot.attach_file()`. */
+  workspace?: WorkspacePort;
+  /** Optional list populated with every attachment id created during this invocation. */
+  createdAttachments?: string[];
   /** Optional map populated with every real approval returned by `agent.callTool`. */
   issuedApprovals?: Map<string, IssuedApproval>;
   /** Optional overrides for per-run RPC limits (used in tests). */
@@ -129,6 +145,29 @@ const SubmitParams = z.object({
 });
 const KeyParams = z.object({ key: z.string() });
 const SetParams = z.object({ key: z.string(), value: z.unknown() });
+const AttachmentPutParams = z.object({
+  filename: z.string().min(1).max(255),
+  data_base64: z.string().min(1),
+  mime: z.string().max(200).optional(),
+  caption: z.string().max(500).optional(),
+});
+const AttachmentStageParams = z.object({
+  id: Sha256,
+  dest: z.string().min(1).max(500).optional(),
+});
+const AttachmentPutWorkspaceParams = z.object({
+  path: z.string().min(1).max(500),
+  filename: z.string().min(1).max(255).optional(),
+  mime: z.string().max(200).optional(),
+  caption: z.string().max(500).optional(),
+});
+const BASE64_RE = /^[A-Za-z0-9+/=\s]*$/;
+
+function safeAttachmentFilename(raw: string): string {
+  const leaf = raw.replace(/\\/g, '/').split('/').pop() ?? '';
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: strip ASCII control chars from filenames
+  return leaf.replace(/[\x00-\x1f\x7f]/g, '').trim();
+}
 
 function params<T extends z.ZodType>(schema: T, v: unknown, method: string): z.infer<T> {
   const r = schema.safeParse(v);
@@ -208,11 +247,13 @@ export function createRpcHandlers(
               data = null;
             }
           }
+          if (r.attachment_ids?.length) deps.createdAttachments?.push(...r.attachment_ids);
           return {
             content: r.content,
             data,
             is_error: r.isError === true,
             ...(r.citations?.length ? { citations: r.citations } : {}),
+            ...(r.attachment_ids?.length ? { attachment_ids: r.attachment_ids } : {}),
           };
         }
         case 'notify': {
@@ -232,6 +273,100 @@ export function createRpcHandlers(
           const item = ContextItemDraft.parse({ app_id: toolAppId(name), connection_id: null, ...p });
           await deps.sink.submit(item);
           return { submitted: true };
+        }
+        case 'attachment.put': {
+          const p = params(AttachmentPutParams, raw, method);
+          if (!deps.attachments) {
+            throw new RpcFault('unavailable', 'attachments are not configured in this sandbox');
+          }
+          if (ctx.threadId === THREAD_IDS.private) {
+            throw new RpcFault('forbidden', 'private chats cannot store attachments');
+          }
+          if (++counts.attachments > limits.attachments) {
+            throw new RpcFault('limit', `too many attachments in one run (limit ${limits.attachments})`);
+          }
+          const filename = safeAttachmentFilename(p.filename);
+          if (!filename) throw new RpcFault('invalid_params', 'attachment.put: filename must be a valid file name');
+          if (!BASE64_RE.test(p.data_base64)) {
+            throw new RpcFault('invalid_params', 'attachment.put: data_base64 is not valid base64');
+          }
+          const bytes = Buffer.from(p.data_base64, 'base64');
+          if (bytes.byteLength === 0) {
+            throw new RpcFault('invalid_params', 'attachment.put: attachment data cannot be empty');
+          }
+          if (bytes.byteLength > limits.maxAttachmentBytes) {
+            throw new RpcFault(
+              'limit',
+              `attachment is too large (${bytes.byteLength} bytes, limit ${limits.maxAttachmentBytes} bytes)`,
+            );
+          }
+          const meta = await deps.attachments.put(bytes, {
+            filename,
+            ...(p.mime ? { mime: p.mime } : {}),
+            ...(p.caption ? { caption: p.caption } : {}),
+          });
+          deps.createdAttachments?.push(meta.id);
+          return {
+            id: meta.id,
+            filename: meta.filename,
+            mime: meta.mime,
+            bytes: meta.bytes,
+            url: `${API_PREFIX}/attachments/${meta.id}`,
+          };
+        }
+        case 'attachment.stage': {
+          const p = params(AttachmentStageParams, raw, method);
+          if (ctx.threadId === THREAD_IDS.private) {
+            throw new RpcFault('forbidden', 'private chats cannot access the persistent workspace');
+          }
+          if (!deps.workspace) {
+            throw new RpcFault('unavailable', 'workspace is not configured in this sandbox');
+          }
+          try {
+            const { entry, meta } = deps.workspace.stageAttachment(p.id, p.dest);
+            return {
+              rel_path: entry.path,
+              filename: meta.filename,
+              mime: meta.mime,
+              bytes: meta.bytes,
+            };
+          } catch (err) {
+            throw new RpcFault('workspace', err instanceof Error ? err.message : String(err));
+          }
+        }
+        case 'attachment.put_workspace': {
+          const p = params(AttachmentPutWorkspaceParams, raw, method);
+          if (ctx.threadId === THREAD_IDS.private) {
+            throw new RpcFault('forbidden', 'private chats cannot store attachments');
+          }
+          if (!deps.workspace) {
+            throw new RpcFault('unavailable', 'workspace is not configured in this sandbox');
+          }
+          if (++counts.attachments > limits.attachments) {
+            throw new RpcFault('limit', `too many attachments in one run (limit ${limits.attachments})`);
+          }
+          const filename = p.filename !== undefined ? safeAttachmentFilename(p.filename) : undefined;
+          if (p.filename !== undefined && !filename) {
+            throw new RpcFault('invalid_params', 'attachment.put_workspace: filename must be a valid file name');
+          }
+          let meta: AttachmentMeta;
+          try {
+            meta = await deps.workspace.exportAttachment(p.path, {
+              ...(filename ? { filename } : {}),
+              ...(p.mime ? { mime: p.mime } : {}),
+              ...(p.caption ? { caption: p.caption } : {}),
+            });
+          } catch (err) {
+            throw new RpcFault('workspace', err instanceof Error ? err.message : String(err));
+          }
+          deps.createdAttachments?.push(meta.id);
+          return {
+            id: meta.id,
+            filename: meta.filename,
+            mime: meta.mime,
+            bytes: meta.bytes,
+            url: `${API_PREFIX}/attachments/${meta.id}`,
+          };
         }
         case 'kv.get':
           return kv(() => deps.kv.get(params(KeyParams, raw, method).key));

@@ -41,13 +41,15 @@ import { ThreadStore } from './threads.js';
 import { attachmentTools } from './tools/builtin/attachments.js';
 import { historyTools } from './tools/builtin/history.js';
 import { threadTools } from './tools/builtin/threads.js';
+import { workspaceTools } from './tools/builtin/workspace.js';
 import { type AgentGate, createPermissionGate } from './tools/gate.js';
 import { Registry } from './tools/registry.js';
 import { createReviewer } from './tools/reviewer.js';
 import { UserActions } from './user-actions.js';
 import { AgentError, type AgentLimitValues, truncate } from './util.js';
+import { WorkspaceStore } from './workspace.js';
 
-export { ApprovalError, ApprovalStore } from './approvals.js';
+export { ApprovalError, ApprovalStore, extractApprovalAttachments } from './approvals.js';
 export {
   AttachmentStore,
   guessMime,
@@ -104,8 +106,17 @@ export { ACTIVE_RUN_STATUSES, type AgentStepManifest, RunStore } from './runs.js
 export { createPiRuntime, validateArgs } from './runtime/pi.js';
 export type * from './runtime/types.js';
 export { ftsQuery, highlight, Search } from './search.js';
-export { PREEMPTIBLE_TRIGGERS, SlotManager, slotForThread, TRIGGER_PRIORITY } from './slots.js';
+export {
+  BACKGROUND_WORKER_PRIORITY,
+  PREEMPTIBLE_TRIGGERS,
+  SlotAbortedError,
+  SlotManager,
+  serializeWorkerChat,
+  slotForThread,
+  TRIGGER_PRIORITY,
+} from './slots.js';
 export { isBuiltinThread, THREAD_KIND_NODE, ThreadError, type ThreadJson, ThreadStore } from './threads.js';
+export { workspaceTools } from './tools/builtin/workspace.js';
 export { type AgentGate, audit, bareToolName, evaluateGate, isWriteCall, paymentAmountUsd } from './tools/gate.js';
 export { Registry, toToolSpec } from './tools/registry.js';
 export { createReviewer, threadExcerpt } from './tools/reviewer.js';
@@ -123,7 +134,23 @@ export {
   userActionOf,
   waitingText,
 } from './user-actions.js';
-export { AgentError, type AgentLimitValues, canonicalJson, estimateTokens, isFenceLost } from './util.js';
+export {
+  AgentError,
+  type AgentLimitValues,
+  canonicalJson,
+  estimateTokens,
+  isContextOverflowError,
+  isFenceLost,
+} from './util.js';
+export {
+  DEFAULT_LIST_LIMIT,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_FILES,
+  DEFAULT_MAX_TOTAL_BYTES,
+  WorkspaceError,
+  type WorkspaceOptions,
+  WorkspaceStore,
+} from './workspace.js';
 
 /** Directory of the agent's migrations (range 0100–0199). */
 export const AGENT_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
@@ -167,9 +194,11 @@ export interface Agent extends AgentModule {
   readonly runs: RunStore;
   readonly approvals: ApprovalStore;
   readonly attachments: AttachmentStore;
+  readonly workspace?: WorkspaceStore;
   readonly search: Search;
   readonly assembler: ContextAssembler;
   readonly compactor: Compactor;
+  readonly slots: SlotManager;
   readonly manager: RunManager;
   readonly dynamic: DynamicTools;
   /**
@@ -238,12 +267,13 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   const nodes = new NodeStore(db, clock, bus);
   const threads = new ThreadStore(db, clock, bus, (id) => manager?.isRunning(id) ?? false);
   const runs = new RunStore(db, clock, bus);
-  const approvals = new ApprovalStore(db, clock, bus);
-  const registry = new Registry(settings, log);
   const attachments = new AttachmentStore(db, clock, deps.blobsDir, log, {
     ...(deps.retriever ? { retriever: deps.retriever } : {}),
     jobs: deps.jobs,
   });
+  const approvals = new ApprovalStore(db, clock, bus, attachments);
+  const registry = new Registry(settings, log);
+  const workspace = deps.workspaceDir ? new WorkspaceStore(deps.workspaceDir, attachments) : undefined;
   const dynamic = new DynamicTools(db, clock, log, registry, () => deps.apps, settings);
   const search = new Search(db);
   const assembler = new ContextAssembler({
@@ -268,6 +298,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     clock,
     log,
     slots,
+    attachments,
     ...(deps.memory ? { memory: deps.memory } : {}),
     prompt: prompt('reviewer.md'),
   });
@@ -279,14 +310,15 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       ? Math.floor(engines.ctx_total / engines.parallel)
       : CORE_ENGINE_DEFAULTS.ctxPerSlot;
   const contextLimitTokens = deps.limits?.contextLimitTokens ?? Math.max(8192, slotCtx - ANSWER_RESERVE_TOKENS);
-  // The §4.5 budgets are sized for a 131K slot. On a smaller one (the installer lowers ctx_total
-  // on machines short of KV memory) they shrink with it: a trigger above the request limit would
-  // never fire, and every run on a thread between the two would fail as too long.
-  const ctxScale = Math.min(1, contextLimitTokens / DEFAULT_CONTEXT_LIMIT_TOKENS);
+  // The §4.5 budgets are sized for a 131K slot: scale the compaction trigger with the configured
+  // per-slot context (both down on smaller slots and up when ctx_total is raised), while capping
+  // chunk/recompact growth so each summarisation pass stays fast.
+  const triggerScale = contextLimitTokens / DEFAULT_CONTEXT_LIMIT_TOKENS;
+  const chunkScale = Math.min(1.5, triggerScale);
   const compactionLimits: Partial<CompactionLimits> = {
-    compactionTriggerTokens: Math.floor(AGENT_LIMITS.compactionTriggerTokens * ctxScale),
-    compactionChunkTokens: Math.floor(AGENT_LIMITS.compactionChunkTokens * ctxScale),
-    summaryRecompactTokens: Math.floor(AGENT_LIMITS.summaryRecompactTokens * ctxScale),
+    compactionTriggerTokens: Math.floor(AGENT_LIMITS.compactionTriggerTokens * triggerScale),
+    compactionChunkTokens: Math.floor(AGENT_LIMITS.compactionChunkTokens * chunkScale),
+    summaryRecompactTokens: Math.floor(AGENT_LIMITS.summaryRecompactTokens * chunkScale),
     ...(deps.limits ?? {}),
   };
   const compactor = new Compactor({
@@ -363,6 +395,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       ...historyTools({ nodes, threads, search }),
       ...threadTools({ threads, appendNode: (t, n) => mgr.appendNode(t, n) }),
       ...attachmentTools(attachments),
+      ...(workspace ? workspaceTools(workspace) : []),
     ],
   };
   registry.registerProvider(provider);
@@ -400,14 +433,18 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
 
   deps.jobs.register(
     JOB_TYPES.compaction,
-    async (payload: { thread_id?: number }, ctx) => {
+    async (payload: { thread_id?: number; force?: boolean }, ctx) => {
       const threadId = Number(payload?.thread_id);
+      const force = payload?.force === true;
       if (!Number.isInteger(threadId) || !threads.get(threadId)) return { skipped: 'thread not found' };
       if (mgr.isRunning(threadId)) throw new RetryAfterError('a run is active on the thread', 15_000);
-      if (!compactor.needs(threads.require(threadId))) return { skipped: 'below the trigger' };
+      if (!force && !compactor.needs(threads.require(threadId))) return { skipped: 'below the trigger' };
       let rounds: Awaited<ReturnType<Compactor['compactWhileNeeded']>>;
       try {
-        rounds = await compactor.compactWhileNeeded(threadId, ctx.signal, { background: true });
+        rounds = await compactor.compactWhileNeeded(threadId, ctx.signal, {
+          background: true,
+          ...(force ? { minRounds: 1 } : {}),
+        });
       } catch (err) {
         if (err instanceof CompactionPreemptedError || (!ctx.signal.aborted && mgr.isRunning(threadId))) {
           throw new RetryAfterError('compaction preempted by higher-priority work', 15_000);
@@ -478,9 +515,11 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     runs,
     approvals,
     attachments,
+    ...(workspace ? { workspace } : {}),
     search,
     assembler,
     compactor,
+    slots,
     manager: mgr,
     dynamic,
     userActions,

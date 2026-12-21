@@ -88,6 +88,26 @@ export interface ContextWindow {
   raw: Node[];
 }
 
+/** A chat's system prompt, kept as it was when its context last started afresh. */
+interface FrozenPrompt {
+  prefix: Prefix;
+  /** The thread's newest node then. */
+  at: number;
+  /** The system prompt as the model knows it: `prefix` and what `promptChanges` said since. */
+  told: string;
+}
+
+const CHAT_KINDS: readonly ThreadKind[] = ['main', 'side', 'card', 'meeting', 'private'];
+
+/** Lines of `a` that are not in `b`. */
+const newLines = (a: string, b: string): string => {
+  const known = new Set(b.split('\n'));
+  return a
+    .split('\n')
+    .filter((l) => l.trim() && !known.has(l))
+    .join('\n');
+};
+
 const THREAD_RULES: Record<ThreadKind, string> = {
   main: '\n# This conversation\nThis is the Main conversation: one continuous, never-ending thread with the user.',
   side: '\n# This conversation\nThis is a side chat the user branched off. Stay focused on its topic; the Main conversation continues separately.',
@@ -197,17 +217,19 @@ export function renderSystem(base: string, personal: string, insights: Insight[]
  * cache survives across turns:
  *
  * 1–4. one system message: system prompt (versioned), custom instructions + profile, global
- *      insights, thread/situational insights — computed once per run;
+ *      insights, thread/situational insights — the same for a whole chat (`runPrefix`);
  * 5.   compaction summaries, oldest first (one context message);
  * 6.   recent raw nodes, rendered deterministically from the store;
  * 7–8. the bulletin digest and recall are stored context nodes attached to the user message
  *      (`reply_to`), rendered after its text, so everything before them stays cacheable.
  *
  * Because every message is rendered only from stored rows, a turn's messages are a byte prefix of
- * the next turn's (until compaction or an insight/profile change), and `run_steps.manifest`
- * suffices to rebuild any step exactly (AgentApi.reconstructPrompt).
+ * the next turn's (until compaction), and `run_steps.manifest` suffices to rebuild any step
+ * exactly (AgentApi.reconstructPrompt).
  */
 export class ContextAssembler {
+  private readonly frozen = new Map<number, FrozenPrompt>();
+
   constructor(private readonly d: AssemblerDeps) {}
 
   // --- items 1–4 -------------------------------------------------------------------------
@@ -237,6 +259,57 @@ export class ContextAssembler {
       insightsAsof: now,
       system: renderSystem(base, personal, insights),
     };
+  }
+
+  forgetPrompt(threadId: number): void {
+    this.frozen.delete(threadId);
+  }
+
+  /** The frozen prompt of a chat; none for background threads, which nobody waits for. */
+  private freeze(thread: Thread): FrozenPrompt | undefined {
+    if (!CHAT_KINDS.includes(thread.kind)) return undefined;
+    const win = this.window(thread.id);
+    const start = Math.max(this.d.threads.state(thread.id).reset_node_id ?? 0, ...win.summaries.map((s) => s.id));
+    let f = this.frozen.get(thread.id);
+    if (!f || f.at < start) {
+      const prefix = this.prefix(thread, win);
+      f = { prefix, at: this.d.nodes.maxId(thread.id), told: prefix.system };
+      this.frozen.set(thread.id, f);
+    }
+    return f;
+  }
+
+  /**
+   * The prefix a run uses. In a chat it stays the same until compaction, a reset or a restart: the
+   * engine reads the whole thread again when its beginning changes, so `promptChanges` goes at the
+   * end instead.
+   */
+  runPrefix(thread: Thread): Prefix {
+    return this.freeze(thread)?.prefix ?? this.prefix(thread);
+  }
+
+  /** What changed in a chat's system prompt (the date, the profile, insights) since the model was last told. */
+  promptChanges(thread: Thread): string | null {
+    const f = this.freeze(thread);
+    if (!f) return null;
+    const { system } = this.prefix(thread);
+    const added = newLines(system, f.told);
+    const removed = newLines(f.told, system);
+    f.told = system;
+    if (!added && !removed) return null;
+    return [
+      'Your instructions changed since this conversation began.',
+      added && `New:\n${added}`,
+      removed && `No longer applies:\n${removed}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  /** How long a run thinks: what its message asked for, or the setting. Background threads think briefly. */
+  effort(thread: Thread, asked?: ReasoningEffort): ReasoningEffort {
+    if (thread.kind === 'bulletin' || thread.kind === 'system') return 'low';
+    return asked ?? this.d.settings.get('reasoning_effort');
   }
 
   private personalBlock(): { text: string; profileIds: string[] } {
@@ -334,6 +407,8 @@ export class ContextAssembler {
       }
     }
     const floor = Math.floor(boundaryKey);
+    // The frozen prompt holds what updates before it said.
+    const frozenAt = this.frozen.get(threadId)?.at ?? 0;
     const raw = this.d.nodes
       .query(
         `SELECT * FROM nodes WHERE thread_id = ? AND status <> 'pending' AND kind <> 'summary'
@@ -343,6 +418,7 @@ export class ContextAssembler {
         floor,
       )
       .filter((n) => {
+        if (n.id <= frozenAt && n.data?.purpose === 'prompt_update') return false;
         const k = renderKey(n);
         return k > boundaryKey || (k === boundaryKey && n.id > boundaryId);
       })
@@ -396,6 +472,7 @@ export class ContextAssembler {
         const url = this.d.attachments.imageDataUrl(a.id, baseMime);
         if (url) {
           images.push({ type: 'image_url', image_url: { url } });
+          text.push(`<attachment${attrs({ id: a.id, name: a.filename, type: a.mime, bytes: a.bytes })}/>`);
           continue;
         }
       }
@@ -523,7 +600,15 @@ export class ContextAssembler {
       }
       i = j - 1;
       const thinking = group.filter((g) => g.kind === 'thinking').map((g) => g.content);
-      const text = group.filter((g) => g.kind === 'message').map((g) => g.content);
+      const text = group
+        .filter((g) => g.kind === 'message')
+        .map((g) => {
+          if (!g.attachments?.length) return g.content;
+          const tags = g.attachments
+            .map((a) => `<attachment${attrs({ id: a.id, name: a.filename, type: a.mime, bytes: a.bytes })}/>`)
+            .join('\n');
+          return g.content ? `${g.content}\n\n${tags}` : tags;
+        });
       const calls = group.filter((g) => g.kind === 'tool_call');
       const msg: AssistantChatMessage = {
         role: 'assistant',

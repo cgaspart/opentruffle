@@ -182,4 +182,48 @@ describe('proactive with the real agent', () => {
     expect(agent.findThread({ card_id: card.id, kind: 'card' })!.id).toBe(asked.thread_id);
     expect(p.cards.get(card.id)!.thread_id).toBe(asked.thread_id);
   });
+
+  it('workflow proposal "Automate it" creates the schedule under default read_only while Bulletin cards cannot', async () => {
+    rig = await setup();
+    const { p } = rig;
+    const args = {
+      name: 'Review and tidy the to-do list each morning?',
+      spec: { kind: 'times', run_times: ['08:00'] },
+      action: { type: 'prompt', prompt: 'Read the current to-do list and present it.' },
+    };
+    const wf = p.cards.upsert({
+      kind: 'action',
+      title: 'Review and tidy the to-do list each morning?',
+      body: 'Morning automation.',
+      data: { prompt: args.action.prompt },
+      dedupe_key: 'memory.workflow:todo1',
+      actions: [
+        {
+          type: 'tool',
+          id: 'automate',
+          label: 'Automate it',
+          style: 'primary',
+          tool: 'schedule_create',
+          args,
+          confirm: true,
+        },
+      ],
+    });
+    const ok = await p.interactions.action(wf.id, 'automate');
+    expect(ok.status).toBe('done');
+    expect(p.scheduler.list({ owner: 'user' })).toHaveLength(1);
+    expect(p.cards.get(wf.id)!.state).toBe('done');
+
+    // A regular Bulletin card with a schedule_create button is still gated under read_only.
+    const bulletinCard = p.cards.upsert({
+      kind: 'action',
+      title: 'Sneaky card',
+      data: {},
+      dedupe_key: 'email:123',
+      actions: [{ type: 'tool', id: 'go', label: 'Open', tool: 'schedule_create', args }],
+    });
+    const blocked = await p.interactions.action(bulletinCard.id, 'go');
+    expect(blocked).toEqual({ status: 'error', error: 'blocked by permission (read_only)' });
+    expect(p.scheduler.list({ owner: 'user' })).toHaveLength(1);
+  });
 });

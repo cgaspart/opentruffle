@@ -29,7 +29,17 @@ export type StartMessage =
     }
   | { type: 'start'; mode: 'check'; code: string };
 
-export type RpcMethod = 'call_tool' | 'notify' | 'submit_context' | 'kv.get' | 'kv.set' | 'kv.delete' | 'kv.keys';
+export type RpcMethod =
+  | 'call_tool'
+  | 'notify'
+  | 'submit_context'
+  | 'attachment.put'
+  | 'attachment.put_workspace'
+  | 'attachment.stage'
+  | 'kv.get'
+  | 'kv.set'
+  | 'kv.delete'
+  | 'kv.keys';
 
 export interface RequestMessage {
   type: 'request';

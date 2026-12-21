@@ -209,6 +209,10 @@ was found on hardware.
   when a send may or may not have gone out, the connector says so and does not try again.
 - **The Python app SDK listens on all interfaces when you run an app by hand.** Set
   `OT_MCP_HOST=127.0.0.1`. Under opentruffle the runners set it for you.
+- **GitHub's built-in OAuth App client ID is not registered yet.** GitHub uses OAuth Device Flow
+  (`github.com/login/device`); until opentruffle ships its own classic GitHub OAuth App client ID,
+  set `OT_GITHUB_OAUTH_CLIENT_ID` or paste the public Client ID of a classic GitHub OAuth App (with
+  Device Flow enabled) when connecting GitHub.
 
 ### Conversation and background runs
 

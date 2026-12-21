@@ -251,21 +251,24 @@ export class Compactor {
   /**
    * Compact until the thread is below the trigger (each round summarises one ~40K chunk), at most
    * `maxRounds` rounds, stopping early when a round can make no progress (only the newest turn
-   * is left raw). Main is warmed once at the end.
+   * is left raw). When `minRounds` is set (e.g. after an engine context-overflow error where the
+   * heuristic undercounted), at least that many rounds are attempted even if `needs(thread)` is
+   * false. Main is warmed once at the end.
    */
   async compactWhileNeeded(
     threadId: number,
     signal?: AbortSignal,
-    o: CompactOptions & { maxRounds?: number } = {},
+    o: CompactOptions & { maxRounds?: number; minRounds?: number } = {},
   ): Promise<CompactionResult[]> {
     return this.withBackgroundScope(threadId, signal, o, (effSignal) =>
       this.locked(threadId, async () => {
         const out: CompactionResult[] = [];
         const max = o.maxRounds ?? 8;
+        const min = o.minRounds ?? 0;
         for (let i = 0; i < max; i++) {
           if (effSignal?.aborted) throw effSignal.reason ?? new CompactionPreemptedError('compaction aborted');
           const thread = this.d.threads.get(threadId);
-          if (!thread || !this.needs(thread)) break;
+          if (!thread || (i >= min && !this.needs(thread))) break;
           const r = await this.compactOnce(threadId, effSignal, o);
           out.push(r);
           if (r.summaryId === null && r.recompactedId === null) break;
@@ -437,14 +440,21 @@ export class Compactor {
   private async warmMain(thread: Thread, signal: AbortSignal | undefined, o: CompactOptions): Promise<void> {
     try {
       const latestBefore = this.d.nodes.maxId(thread.id);
+      const prefix = this.d.assembler.runPrefix(thread);
       const win = this.d.assembler.window(thread.id);
-      const prefix = this.d.assembler.prefix(thread, win);
       const messages: ChatMessage[] = [{ role: 'system', content: prefix.system }];
       const sm = this.d.assembler.summariesMessage(win.summaries);
       if (sm) messages.push(sm);
       messages.push(...this.d.assembler.renderNodes(win.raw).messages);
       await this.d.chat.complete(
-        { messages, tools: this.d.assembler.tools(thread), max_tokens: 1, temperature: 0 },
+        {
+          messages,
+          tools: this.d.assembler.tools(thread),
+          // The next run's: the effort is written at the top of the prompt.
+          reasoning: { effort: this.d.assembler.effort(thread) },
+          max_tokens: 1,
+          temperature: 0,
+        },
         { slot: SLOTS.worker, ...(signal ? { signal } : {}) },
       );
       if (signal?.aborted) return;

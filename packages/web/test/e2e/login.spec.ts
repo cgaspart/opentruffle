@@ -111,8 +111,13 @@ test.describe('login', () => {
 
   test('an expired session sends the person back to login', async ({ page, mock, convo }) => {
     await convo();
-    await mock.expireSessions();
     await page.getByRole('button', { name: 'Conversations' }).first().click();
+    // Expire on the action itself. A background request could otherwise redirect
+    // to login before Playwright gets to click the button.
+    await page.route('**/api/threads', async (route) => {
+      if (route.request().method() === 'POST') await mock.expireSessions();
+      await route.continue();
+    });
     await page.getByRole('button', { name: 'New side chat' }).click();
     await expect(page).toHaveURL(/\/login/);
   });

@@ -1,4 +1,5 @@
 import {
+  type AttachmentWriter,
   type ChatEngine,
   type Clock,
   type Insight,
@@ -11,6 +12,7 @@ import {
   type ToolCtx,
 } from '@opentruffle/shared';
 import { z } from 'zod';
+import { extractApprovalAttachments } from '../approvals.js';
 import { byRenderKey, type NodeStore, renderKey } from '../nodes.js';
 import { PREEMPTIBLE_TRIGGERS, type SlotLease, type SlotManager, TRIGGER_PRIORITY } from '../slots.js';
 import type { ThreadStore } from '../threads.js';
@@ -34,6 +36,8 @@ export interface ReviewerDeps {
    * rules as compaction and worker runs. Without it (unit tests) requests go out unleased.
    */
   slots?: SlotManager;
+  /** Resolves attachment IDs in tool call args into ground-truth metadata for exfiltration review. */
+  attachments?: Pick<AttachmentWriter, 'get'>;
   /** prompts/reviewer.md */
   prompt: string;
 }
@@ -119,12 +123,23 @@ export function createReviewer(deps: ReviewerDeps): Reviewer {
             .map((i: Insight) => i.text)
         : [];
       const resetNodeId = deps.threads?.state(ctx.threadId).reset_node_id ?? 0;
+      const resolved = extractApprovalAttachments(call.args, deps.attachments);
+      const resolvedAttachments = resolved?.map((a) => ({
+        id: a.id,
+        filename: a.filename,
+        stored_filename: a.stored_filename ?? null,
+        mime: a.mime,
+        bytes: a.bytes,
+        missing: a.missing === true,
+        filename_mismatch: Boolean(a.stored_filename && a.filename && a.filename !== a.stored_filename),
+      }));
       const payload = {
         review_notes: call.connection?.review_notes ?? '',
         tool: call.name,
         app_id: call.appId ?? null,
         annotations: call.annotations,
         args: cappedArgs(call.args),
+        ...(resolvedAttachments ? { resolved_attachments: resolvedAttachments } : {}),
         trigger: ctx.trigger,
         thread_excerpt: threadExcerptEntries(deps.nodes, ctx.threadId, 12, 6000, resetNodeId),
         insights,

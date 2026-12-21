@@ -4,15 +4,49 @@ import { READ, toMs, WRITE } from '../web/kit.js';
 import { createRemoteMcpProxy, type ProxyToolSpec } from '../web/mcp-proxy.js';
 
 // ---------------------------------------------------------------------------
-// GitHub (§4.9: remote MCP preset). Tools come from GitHub's hosted MCP server; sign-in is MCP
-// OAuth discovered from it (GitHub does not support DCR, so the installer asks for the user's
-// OAuth app client id). The same token reads the REST notifications API for the background
-// cycle that feeds Home (review requests, mentions, assignments, CI failures).
+// GitHub (§4.9: remote MCP preset). Tools come from GitHub's hosted MCP server; sign-in uses
+// RFC 8628 OAuth Device Flow (github.com/login/device) with a classic GitHub OAuth App so no
+// callback URL or client secret is required. The same token reads the REST notifications API for
+// the background cycle that feeds Home (review requests, mentions, assignments, CI failures).
 // ---------------------------------------------------------------------------
 
 export const GITHUB_BUNDLE_ID = 'dev.opentruffle.github';
 export const GITHUB_MCP_URL = 'https://api.githubcopilot.com/mcp/';
 export const GITHUB_API = 'https://api.github.com';
+export const GITHUB_DEVICE_AUTHORIZATION_URL = 'https://github.com/login/device/code';
+export const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token';
+export const GITHUB_SCOPES = ['repo', 'read:org', 'notifications'];
+
+/**
+ * Public Client ID of opentruffle's registered classic GitHub OAuth App (no secret is needed or
+ * shipped for Device Flow).
+ *
+ * To register one: GitHub → Settings → Developer settings → OAuth Apps → New OAuth App, enable
+ * "Enable Device Flow", and paste the public `Ov23li…` Client ID here.
+ *
+ * IMPORTANT: Register a classic **OAuth App**, NOT a GitHub App (`Iv23li…` / `ghu_` tokens):
+ * GitHub's REST `GET /notifications` endpoint rejects GitHub App user-to-server tokens and
+ * requires a classic OAuth App token with the `notifications` scope.
+ *
+ * Can be overridden at runtime with `OT_GITHUB_OAUTH_CLIENT_ID`.
+ */
+export const GITHUB_OAUTH_CLIENT_ID = '';
+
+/** Resolve the GitHub OAuth App client ID from an explicit override, env, or the built-in default. */
+export function resolveGithubClientId(
+  env: Record<string, string | undefined> = process.env,
+  override?: string,
+): string | undefined {
+  if (override !== undefined) return override.trim() || undefined;
+  return env.OT_GITHUB_OAUTH_CLIENT_ID?.trim() || GITHUB_OAUTH_CLIENT_ID.trim() || undefined;
+}
+
+export interface GithubAppOptions {
+  /** Public GitHub OAuth App Client ID (`Ov23li…`). Overrides `OT_GITHUB_OAUTH_CLIENT_ID`. */
+  clientId?: string;
+  /** Environment map to read `OT_GITHUB_OAUTH_CLIENT_ID` from (defaults to `process.env`). */
+  env?: Record<string, string | undefined>;
+}
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
   type: 'object',
@@ -239,37 +273,46 @@ export async function githubCycle(conn: ConnectionCtx, sink: ContextSink, signal
   return newest ? { items, cursor: newest } : { items };
 }
 
-export const github: BuiltinApp = {
-  manifest: {
-    manifest_version: 1,
-    bundle_id: GITHUB_BUNDLE_ID,
-    name: 'GitHub',
-    version: '1.0.0',
-    description:
-      'Repositories, issues, pull requests and code search through GitHub’s MCP server; review requests and mentions on Home.',
-    phosphor_icon: 'GithubLogo',
-    connections: 'multi',
-    remote_mcp: { url: GITHUB_MCP_URL, auth: 'oauth' },
-    install_steps: [
-      {
-        type: 'oauth',
-        scope: 'connection',
-        provider: { discover: true, scopes: ['repo', 'read:org', 'notifications'] },
-        pkce: true,
-      },
-      {
-        type: 'welcome',
-        markdown:
-          "GitHub is connected. I'll surface review requests, mentions and assignments on Home, and can look through your repositories, issues and pull requests.",
-      },
-    ],
-    permissions_default: 'read_only',
-    network: { egress: ['api.githubcopilot.com', 'api.github.com', 'github.com'] },
-    categories: ['developer'],
-    homepage: 'https://github.com/github/github-mcp-server',
-    requires_internet: true,
-  },
-  foreground: (conn) => githubProxy.tools(conn),
-  discover: (conn, signal) => githubProxy.discover(conn, signal),
-  background: { defaultSchedule: { kind: 'interval', every: '10m' }, cycle: githubCycle },
-};
+export function createGithubApp(opts?: GithubAppOptions): BuiltinApp {
+  const clientId = resolveGithubClientId(opts?.env, opts?.clientId);
+  return {
+    manifest: {
+      manifest_version: 1,
+      bundle_id: GITHUB_BUNDLE_ID,
+      name: 'GitHub',
+      version: '1.0.0',
+      description:
+        'Repositories, issues, pull requests and code search through GitHub’s MCP server; review requests and mentions on Home.',
+      phosphor_icon: 'GithubLogo',
+      connections: 'multi',
+      remote_mcp: { url: GITHUB_MCP_URL, auth: 'oauth' },
+      install_steps: [
+        {
+          type: 'device_code',
+          scope: 'connection',
+          provider: {
+            device_authorization_url: GITHUB_DEVICE_AUTHORIZATION_URL,
+            token_url: GITHUB_TOKEN_URL,
+            ...(clientId ? { client_id: clientId } : {}),
+            scopes: [...GITHUB_SCOPES],
+          },
+        },
+        {
+          type: 'welcome',
+          markdown:
+            "GitHub is connected. I'll surface review requests, mentions and assignments on Home, and can look through your repositories, issues and pull requests.",
+        },
+      ],
+      permissions_default: 'read_only',
+      network: { egress: ['api.githubcopilot.com', 'api.github.com', 'github.com'] },
+      categories: ['developer'],
+      homepage: 'https://github.com/github/github-mcp-server',
+      requires_internet: true,
+    },
+    foreground: (conn) => githubProxy.tools(conn),
+    discover: (conn, signal) => githubProxy.discover(conn, signal),
+    background: { defaultSchedule: { kind: 'interval', every: '10m' }, cycle: githubCycle },
+  };
+}
+
+export const github: BuiltinApp = createGithubApp();
