@@ -37,6 +37,7 @@ import torch
 
 from .data import AnchorExample, LessonExample
 from .loss import LossParams, TauState, anchor_loss, distill_loss, masked_disagreement
+from .memory_guard import GPU_CACHE_FLUSH_SLACK_BYTES, release_gpu_cache
 from .modeling import CANDIDATE, active_adapter, span_logits, trainable_parameters
 from .teacher import Interrupted, TeacherCache
 
@@ -506,6 +507,7 @@ class Trainer:
         self.schedule.set_total(planned)
         if not self.tau.frozen:
             self.calibrate_tau()
+            release_gpu_cache()
         self.on_metric("tau", float(self.tau.tau or 0.0), self.step)
         self.model.train()
 
@@ -578,6 +580,7 @@ class Trainer:
             nonfinite_streak = 0
             self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
+            release_gpu_cache(GPU_CACHE_FLUSH_SLACK_BYTES)
             self.step += 1
             dt = max(1e-6, self.clock() - ts)
             losses.append(step_loss)

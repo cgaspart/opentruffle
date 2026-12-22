@@ -47,6 +47,7 @@ from .data import (
     messages_to_template,
     tools_to_template,
 )
+from .memory_guard import GPU_CACHE_FLUSH_SLACK_BYTES, release_gpu_cache
 from .modeling import active_adapter, span_token_logprobs, span_token_logprobs_batch
 from .teacher import Interrupted, stop_reason
 
@@ -697,6 +698,7 @@ def score_tasks(
                         for seq in unit.seqs:
                             check_budget()
                             lps.append(span_token_logprobs(model, seq).double().numpy())
+                            release_gpu_cache(GPU_CACHE_FLUSH_SLACK_BYTES)
                         num[i], den[i] = reduce_unit(task, unit, lps)
                         done += 1
                         if progress:
@@ -707,6 +709,7 @@ def score_tasks(
                     for batch in plan_eval_batches(task, max_batch_tokens, max_batch_size):
                         check_budget()
                         batch_lps = span_token_logprobs_batch(model, [seq for _, _, seq in batch])
+                        release_gpu_cache(GPU_CACHE_FLUSH_SLACK_BYTES)
                         completed_in_batch = 0
                         for (u_idx, s_idx, _seq), lp_tensor in zip(batch, batch_lps, strict=True):
                             unit_lps[u_idx][s_idx] = lp_tensor.double().numpy()
@@ -722,6 +725,7 @@ def score_tasks(
                         if progress and completed_in_batch:
                             progress(done, total)
                 out[task.metric] = Scores(num, den)
+                release_gpu_cache()
     finally:
         model.train(was_training)
     return out

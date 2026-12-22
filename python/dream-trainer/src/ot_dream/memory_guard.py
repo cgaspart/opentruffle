@@ -48,6 +48,8 @@ MIN_AVAILABLE_BYTES = 2 * GIB
 MIN_DISK_BYTES_GPU = 10 * GIB
 #: Lighter disk floor for small CPU synthetic/test runs.
 MIN_DISK_BYTES_CPU = 256 * MIB
+#: Flush the GPU caching allocator when unused reserved blocks exceed this slack.
+GPU_CACHE_FLUSH_SLACK_BYTES = 4 * GIB
 
 
 class MemoryBudgetError(RuntimeError):
@@ -184,6 +186,35 @@ def device_reserved_bytes() -> int:
     if not torch.cuda.is_available():
         return 0
     return sum(int(torch.cuda.memory_reserved(d)) for d in range(torch.cuda.device_count()))
+
+
+def device_allocated_bytes() -> int:
+    """Live bytes allocated on the GPU (excludes unused caching-allocator reservations)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0
+    return sum(int(torch.cuda.memory_allocated(d)) for d in range(torch.cuda.device_count()))
+
+
+def release_gpu_cache(min_unused_bytes: int = 0) -> bool:
+    """Return unused PyTorch caching-allocator blocks to the OS/GTT pool.
+
+    On unified-memory APUs where per-process memory fractions are skipped, varied sequence lengths
+    (e.g. batched MC evals followed by 16K needle evals) can leave tens of GiB of dead blocks in
+    ``memory_reserved()`` and trip :class:`MemoryWatchdog` even while live allocations sit far
+    below the limit.
+    """
+    import torch
+
+    if not torch.cuda.is_available():
+        return False
+    if min_unused_bytes > 0:
+        unused = max(0, device_reserved_bytes() - device_allocated_bytes())
+        if unused < min_unused_bytes:
+            return False
+    torch.cuda.empty_cache()
+    return True
 
 
 def trainer_usage_bytes(root: Path = Path("/sys/fs/cgroup")) -> int | None:

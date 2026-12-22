@@ -24,6 +24,7 @@ resumes from whatever was saved.
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import math
@@ -434,6 +435,9 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
         with (out_dir / "lessons.jsonl").open("w", encoding="utf-8") as f:
             for entry in lessons_manifest(records):
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        # Release training optimizer/checkpointing fragments before running varied-shape evals.
+        gc.collect()
+        memory_guard.release_gpu_cache()
 
         # -- evals ---------------------------------------------------------------------------------
         evals: TrainerEvalsFile | None = None
@@ -471,6 +475,8 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
             except Interrupted as e:
                 raise Interrupted(e.reason, trained_note) from e
             write_json(work / "evals.json", evals.model_dump(mode="json"))
+            gc.collect()
+            memory_guard.release_gpu_cache()
 
         # -- export ----------------------------------------------------------------------------
         gguf_path: str | None = None
@@ -570,6 +576,7 @@ def _teacher_and_train(
     if teacher_name == TEACHER:
         model.delete_adapter(TEACHER)
         model.set_adapter(CANDIDATE)
+    memory_guard.release_gpu_cache()
 
     # -- training ------------------------------------------------------------------------------
     active_lessons = [ex for ex in data.train_lessons if ex.id in teacher]
