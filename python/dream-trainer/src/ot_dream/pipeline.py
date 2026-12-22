@@ -264,6 +264,11 @@ def _run_evals(
 
     for i, task in enumerate(tasks):
         fp = task_fps.get(task.metric) if task_fps else None
+        cached_cand = (
+            cand_cache.get(task.metric, fp, len(task.units))
+            if (allow_cache and cand_cache is not None and fp is not None)
+            else None
+        )
         cached_best = (
             best_cache.get(task.metric, fp, len(task.units))
             if (allow_cache and best_cache is not None and fp is not None)
@@ -271,12 +276,18 @@ def _run_evals(
         )
         # Only compare full passes over the same items. A cutoff on either side discards both.
         try:
-            cand = score_tasks(
-                model, [task], CANDIDATE, reporter(done, task.metric), stop, deadline_reached=deadline_reached
-            )
-            done += len(task.units)
-            if cand_cache is not None and fp is not None and task.metric in cand:
-                cand_cache.put(task.metric, fp, cand[task.metric])
+            if cached_cand is not None:
+                log.info("eval %s: reusing cached candidate scores (%d items)", task.metric, len(task.units))
+                cand = {task.metric: cached_cand}
+                done += len(task.units)
+                emitter.progress("evals_likelihood", 100.0 * done / total, task.metric)
+            else:
+                cand = score_tasks(
+                    model, [task], CANDIDATE, reporter(done, task.metric), stop, deadline_reached=deadline_reached
+                )
+                done += len(task.units)
+                if cand_cache is not None and fp is not None and task.metric in cand:
+                    cand_cache.put(task.metric, fp, cand[task.metric])
             if cached_best is not None:
                 log.info("eval %s: reusing cached best scores (%d items)", task.metric, len(task.units))
                 best = {task.metric: cached_best}
@@ -421,7 +432,8 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
         stop.check("after loading the base model")
 
         previous = checkpointer.peek()
-        if previous is not None and previous.get("trained"):
+        resumed_trained = previous is not None and bool(previous.get("trained"))
+        if resumed_trained:
             # -- training already finished in an interrupted run -----------------------------------
             checkpointer.load_weights(model)
             result = TrainResult.from_summary(previous.get("result") or {"steps": previous.get("step", 0)})
@@ -431,10 +443,16 @@ def run(cfg: TrainerConfig, emitter: Emitter, opts: RunOptions | None = None) ->
             result = _teacher_and_train(
                 cfg, model, data, emitter, opts, fp, checkpointer, deadline_s, eval_tokens, str(base_dir)
             )
-        save_candidate(model, out_dir, str(base_dir))
-        with (out_dir / "lessons.jsonl").open("w", encoding="utf-8") as f:
-            for entry in lessons_manifest(records):
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if not (
+            resumed_trained
+            and (out_dir / "adapter_model.safetensors").is_file()
+            and (out_dir / "adapter_config.json").is_file()
+        ):
+            save_candidate(model, out_dir, str(base_dir))
+        if not (resumed_trained and (out_dir / "lessons.jsonl").is_file()):
+            with (out_dir / "lessons.jsonl").open("w", encoding="utf-8") as f:
+                for entry in lessons_manifest(records):
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         # Release training optimizer/checkpointing fragments before running varied-shape evals.
         gc.collect()
         memory_guard.release_gpu_cache()

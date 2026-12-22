@@ -543,3 +543,43 @@ def test_pipeline_reuses_best_eval_cache_on_subsequent_nights(
     assert seen_adapters == [pipeline.CANDIDATE]
     assert out2.evals is not None and len(out2.evals.likelihood) == 1
     assert out2.evals.likelihood[0].best == pytest.approx(out1.evals.likelihood[0].candidate)
+
+
+def test_pipeline_resume_after_eval_interrupt_reuses_candidate_cache(
+    tiny_base: Path, eval_pack: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scored: list[tuple[str, str | None]] = []
+    orig_score = pipeline.score_tasks
+    stop = StopFlags()
+
+    def tracking_score(
+        model: Any, tasks: Any, adapter_name: str | None, *args: Any, **kwargs: Any
+    ) -> dict[str, Scores]:
+        metric = tasks[0].metric
+        if metric == "flores_ppl" and not stop():
+            stop.request("woken during evals")
+        scored.append((metric, adapter_name))
+        return orig_score(model, tasks, adapter_name, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "score_tasks", tracking_score)
+    cfg = write_night(
+        tmp_path / "resume",
+        tiny_base,
+        pack=eval_pack,
+        evals={"pack_dir": str(eval_pack), "metrics": ["wikitext_ppl", "flores_ppl"]},
+        export={"gguf": False},
+    )
+    with pytest.raises(Interrupted, match="woken during evals"):
+        _run(cfg, max_steps=1, stop=stop)
+    assert scored == [
+        ("wikitext_ppl", pipeline.CANDIDATE),
+        ("wikitext_ppl", None),
+        ("flores_ppl", pipeline.CANDIDATE),
+    ]
+
+    # Resuming skips wikitext_ppl completely (both candidate and base are cached) and only scores flores_ppl.
+    scored.clear()
+    out, _ = _run(cfg, max_steps=1)
+    assert scored == [("flores_ppl", pipeline.CANDIDATE), ("flores_ppl", None)]
+    assert out.evals is not None
+    assert [r.metric for r in out.evals.likelihood] == ["wikitext_ppl", "flores_ppl"]
