@@ -1,0 +1,45 @@
+{
+  "finished_at": "2026-12-13T08:04:32.354187+00:00",
+  "suite_sha256": "c8427e22326797231565edc929cb3020f70a6dc8498887e6a8e203695621a647",
+  "n": 5,
+  "seed": 42,
+  "accuracy_percent": {
+    "base": 100,
+    "adapted": 100
+  },
+  "paired_delta": {
+    "points": 0,
+    "ci95": [
+      0,
+      0
+    ],
+    "resamples": 1000
+  },
+  "first_token_logprob_differences": [
+    {
+      "shared_candidates": 5,
+      "max_abs_repeat_difference": 0.0,
+      "max_abs_adapter_difference": 1.6100187301635742
+    },
+    {
+      "shared_candidates": 4,
+      "max_abs_repeat_difference": 0.0,
+      "max_abs_adapter_difference": 0.6539726257324219
+    },
+    {
+      "shared_candidates": 5,
+      "max_abs_repeat_difference": 0.0,
+      "max_abs_adapter_difference": 1.8091464042663574
+    },
+    {
+      "shared_candidates": 5,
+      "max_abs_repeat_difference": 0.0,
+      "max_abs_adapter_difference": 2.667776107788086
+    },
+    {
+      "shared_candidates": 4,
+      "max_abs_repeat_difference": 0.0,
+      "max_abs_adapter_difference": 1.10003662109375
+    }
+  ]
+}

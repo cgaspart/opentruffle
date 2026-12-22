@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { dirname } from 'node:path';
 import { getRequestListener } from '@hono/node-server';
-import { EngineProfile } from '@opentruffle/shared';
+import { API_PREFIX, EngineProfile, routes } from '@opentruffle/shared';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Core } from './core.js';
@@ -20,6 +20,8 @@ import { SystemError } from './system.js';
  *                                     ran the unit; only reconcile settings); AirgapVerify
  *   POST /resync                      re-read the marker and the profile record
  *   POST /tls/reload                  reload the LAN certificate
+ *   GET  /api/dreams                  night history and current state, without an activity ping
+ *   POST /api/dreams/{run-now,wake,doctor}   use the running core's single orchestrator
  */
 export function controlApp(core: Core, o: { reloadTls: () => boolean }): Hono {
   const app = new Hono();
@@ -56,6 +58,13 @@ export function controlApp(core: Core, o: { reloadTls: () => boolean }): Hono {
   });
   app.post('/resync', (c) => c.json(core.resync()));
   app.post('/tls/reload', (c) => c.json({ reloaded: o.reloadTls() }));
+  // Only these four operations are available over the owner socket. Dispatch to fixed paths
+  // so neither a supplied URL nor new Dream routes can expand the local control surface.
+  const dream = core.dream.routes();
+  for (const key of ['GET /dreams', 'POST /dreams/run-now', 'POST /dreams/wake', 'POST /dreams/doctor'] as const) {
+    const { method, path } = routes[key];
+    app.on(method, API_PREFIX + path, (c) => dream.fetch(new Request(`http://localhost${path}`, c.req.raw)));
+  }
   app.notFound((c) => c.json(apiError('not_found', 'unknown control endpoint'), 404));
   return app;
 }

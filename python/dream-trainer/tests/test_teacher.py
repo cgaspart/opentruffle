@@ -180,3 +180,40 @@ def test_stop_request_interrupts_and_restores_mode(setup: dict[str, Any]) -> Non
     with pytest.raises(Interrupted, match="received SIGTERM during the teacher pre-pass"):
         teacher_prepass(model, setup["examples"], K, CANDIDATE, "fp", should_stop=stop)
     assert model.training
+
+
+def test_order_lessons_round_robin_and_budgeted_teacher_prepass(setup: dict[str, Any], tmp_path: Path) -> None:
+    from ot_dream.data import LessonExample, TokenSeq
+    from ot_dream.teacher import order_lessons_round_robin
+
+    seq = TokenSeq((1, 2, 3, 4), 2)
+    raw = [
+        LessonExample("a0", "L1", "voice", seq, seq),
+        LessonExample("a1", "L1", "voice", seq, seq),
+        LessonExample("a2", "L1", "voice", seq, seq),
+        LessonExample("b0", "L2", "intent", seq, seq),
+        LessonExample("b1", "L2", "intent", seq, seq),
+        LessonExample("c0", "L3", "tool_use", seq, seq),
+    ]
+    assert [ex.id for ex in order_lessons_round_robin(raw)] == ["a0", "b0", "c0", "a1", "b1", "a2"]
+
+    now = [0.0]
+
+    def fake_clock() -> float:
+        now[0] += 10.0
+        return now[0]
+
+    path = tmp_path / "budgeted.safetensors"
+    cache = teacher_prepass(
+        setup["model"],
+        setup["examples"],
+        K,
+        CANDIDATE,
+        "fp-budget",
+        path,
+        budget_s=15.0,
+        min_examples=2,
+        clock=fake_clock,
+    )
+    assert len(cache) == 2 and not cache.complete
+    assert cache.forward_tok_per_s is not None and cache.forward_tok_per_s > 0

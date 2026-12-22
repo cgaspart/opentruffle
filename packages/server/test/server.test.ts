@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { THREAD_IDS } from '@opentruffle/shared';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -205,6 +206,30 @@ describe('server over HTTP: auth flows, keys, shortcuts, MCP, control socket', {
       arguments: { thread_id: THREAD_IDS.main, limit: 10 },
     });
     expect(toolText(history.rpc)).toContain('mcp hello');
+  });
+
+  it('lets the service owner run and observe Dream without resetting idleness or exposing other routes', async () => {
+    const sock = b.ot.server.controlSocket!;
+    const { dream } = b.ot.core;
+    expect(statSync(sock).mode & 0o777).toBe(0o600);
+    const idle = dream.status().idle_since;
+    expect((await control(sock, 'GET', '/api/dreams')).body).toMatchObject({ status: { idle_since: idle } });
+    expect(dream.status().idle_since).toBe(idle);
+    for (const path of ['/api/dreams/settings', '/api/dreams/pending-lessons', '/api/threads']) {
+      expect((await control(sock, 'GET', path)).status).toBe(404);
+    }
+    expect((await control(sock, 'POST', '/api/adapters/reset')).status).toBe(404);
+    expect((await fetch(`${b.url}/api/dreams/run-now`, { method: 'POST' })).status).toBe(401);
+    expect((await control(sock, 'POST', '/api/dreams/doctor', { steps: 0 })).status).toBe(400);
+    await dream.orchestrator.exclusive('testing', async () => {
+      expect((await control(sock, 'POST', '/api/dreams/run-now')).status).toBe(409);
+      expect((await control(sock, 'POST', '/api/dreams/doctor', { steps: 5 })).status).toBe(409);
+    });
+    expect((await control(sock, 'POST', '/api/dreams/run-now')).status).toBe(202);
+    await dream.whenIdle();
+    const nights = (await control(sock, 'GET', '/api/dreams')).body.dreams;
+    expect(nights).toMatchObject([{ status: 'skipped' }]);
+    expect((await control(sock, 'POST', '/api/dreams/wake')).status).toBe(202);
   });
 
   it('answers the installer over the control socket', async () => {

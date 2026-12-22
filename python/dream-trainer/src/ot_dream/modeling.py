@@ -8,10 +8,11 @@ GPU only, and CPU runs (tests, dev machines) load unquantised.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from typing import Any
 import torch
 
 from .data import TokenSeq
+from .memory_guard import GPU_CACHE_FLUSH_SLACK_BYTES, release_gpu_cache
 from .quant import SKIP_PATTERNS
 
 log = logging.getLogger("ot_dream.model")
@@ -132,18 +134,21 @@ def tokenizer_dir(base_dir: str | Path) -> Path:
     remote code (tiktoken) next to the weights."""
     base = Path(base_dir)
     compat = base / "tokenizer-compat"
-    return compat if not (base / "tokenizer.json").is_file() and compat.is_dir() else base
+    return compat if not (base / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file() else base
 
 
 def load_tokenizer(base_dir: str | Path) -> Any:
     from transformers import AutoTokenizer
 
     trust = resolve_trust_remote_code(base_dir)
-    tok = AutoTokenizer.from_pretrained(str(tokenizer_dir(base_dir)), trust_remote_code=trust)
+    tok_dir = tokenizer_dir(base_dir)
+    if tok_dir != Path(base_dir):
+        log.info("loading fast tokenizer from %s (no tokenizer.json at %s)", tok_dir, base_dir)
+    tok = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=trust)
     if not getattr(tok, "is_fast", False):
-        raise RuntimeError(f"{base_dir}: a fast tokenizer (tokenizer.json) is required")
+        raise RuntimeError(f"{tok_dir}: a fast tokenizer (tokenizer.json) is required")
     if not getattr(tok, "chat_template", None):
-        raise RuntimeError(f"{base_dir}: the tokenizer has no chat template")
+        raise RuntimeError(f"{tok_dir}: the tokenizer has no chat template")
     return tok
 
 
@@ -279,6 +284,16 @@ def _streaming_load_guards(
                             del t
                         if offset != param.shape[0]:
                             out = out[:offset].clone()
+                        from .memory_guard import GIB, _read_stat
+
+                        stats = _read_stat(Path("/sys/fs/cgroup/memory.stat"))
+                        if stats:
+                            log.info(
+                                "finished streaming %s (anon=%.2f GiB, file=%.2f GiB)",
+                                full_name,
+                                stats.get("anon", 0) / GIB,
+                                stats.get("file", 0) / GIB,
+                            )
                         return {full_name: out}
                     rest = [t for t in (fn() for fn in callables[1:]) if t is not None]
                     tensors = ([first] if first is not None else []) + rest
@@ -382,13 +397,115 @@ def span_logits(model: Any, seq: TokenSeq) -> torch.Tensor:
     return logits
 
 
+def _pad_token_id(model: Any) -> int:
+    cfg = getattr(model, "config", None)
+    for attr in ("pad_token_id", "eos_token_id", "bos_token_id"):
+        val = getattr(cfg, attr, None)
+        if isinstance(val, (list, tuple)) and val:
+            val = val[0]
+        if isinstance(val, int) and val >= 0:
+            return val
+    return 0
+
+
+#: Sequences longer than this are scored via chunked KV-cached prefill during evals so
+#: O(H * Q * K) dense masked-SDPA buffers (e.g. Qwen4's indexed attention on 16K needle evals)
+#: stay well within unified-memory limits. Chunk size is a multiple of 64 to match GatedDeltaNet.
+EVAL_CHUNK_PREFILL_THRESHOLD = 8192
+EVAL_CHUNK_PREFILL_SIZE = 4096
+
+
+def _cache_kwarg_name(model: Any) -> str:
+    base_fn = getattr(model, "get_base_model", None)
+    target = base_fn() if callable(base_fn) else model
+    try:
+        params = inspect.signature(target.forward).parameters
+    except (TypeError, ValueError):
+        return "past_key_values"
+    return "cache" if "cache" in params else "past_key_values"
+
+
+@torch.no_grad()
+def _span_token_logprobs_chunked(model: Any, seq: TokenSeq, chunk_size: int = EVAL_CHUNK_PREFILL_SIZE) -> torch.Tensor:
+    """Chunked KV-cached prefill for sequences exceeding :data:`EVAL_CHUNK_PREFILL_THRESHOLD`."""
+    device = model_device(model)
+    cache_kwarg = _cache_kwarg_name(model)
+    pred_start = seq.span_start - 1
+    pred_end = seq.span_start + seq.span_len - 1
+    past: Any = None
+    lps: list[torch.Tensor] = []
+    for start in range(0, pred_end, chunk_size):
+        end = min(start + chunk_size, pred_end)
+        chunk_ids = torch.tensor([seq.input_ids[start:end]], dtype=torch.long, device=device)
+        ov_start = max(start, pred_start)
+        ov_end = min(end, pred_end)
+        keep = (end - ov_start) if ov_start < ov_end else 1
+        out = model(input_ids=chunk_ids, **{cache_kwarg: past, "use_cache": True, "logits_to_keep": keep})
+        past = getattr(out, "cache", None)
+        if past is None:
+            past = getattr(out, "past_key_values", None)
+        if past is None and end < pred_end:
+            raise RuntimeError("chunked prefill requires the model to return a KV cache when use_cache=True")
+        if ov_start < ov_end:
+            row = out.logits[0, : ov_end - ov_start].float()
+            targets = torch.tensor(
+                seq.scored_ids[ov_start - pred_start : ov_end - pred_start],
+                dtype=torch.long,
+                device=row.device,
+            )
+            lp = torch.log_softmax(row, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+            lps.append(lp.cpu())
+        del out
+        release_gpu_cache(GPU_CACHE_FLUSH_SLACK_BYTES)
+    del past
+    return torch.cat(lps, dim=0)
+
+
 @torch.no_grad()
 def span_token_logprobs(model: Any, seq: TokenSeq) -> torch.Tensor:
     """Log-probabilities of the scored tokens, ``[span_len]`` float32 on CPU."""
+    if len(seq.input_ids) > EVAL_CHUNK_PREFILL_THRESHOLD:
+        return _span_token_logprobs_chunked(model, seq)
     logits = span_logits(model, seq).float()
     targets = torch.tensor(seq.scored_ids, dtype=torch.long, device=logits.device)
     lp = torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
     return lp.cpu()
+
+
+@torch.no_grad()
+def span_token_logprobs_batch(model: Any, seqs: Sequence[TokenSeq]) -> list[torch.Tensor]:
+    """Right-padded batched :func:`span_token_logprobs` for causal models.
+
+    Right-padding appends pad tokens strictly after each sequence's real tokens, so causal
+    attention, causal conv1d, Gated DeltaNet recurrences and causal n-gram tables produce
+    identical hidden states at every real position ``0..len(seq)-1`` as batch size 1 without
+    passing a 2D ``attention_mask`` (avoiding left-padding-only mask paths such as Qwen4's
+    ``create_compression_mask`` and slow masked recurrent fallbacks).
+    """
+    if not seqs:
+        return []
+    if len(seqs) == 1:
+        return [span_token_logprobs(model, seqs[0])]
+    device = model_device(model)
+    pad_id = _pad_token_id(model)
+    max_len = max(len(s.input_ids) for s in seqs)
+    min_pred_pos = min(s.span_start - 1 for s in seqs)
+    keep = max_len - min_pred_pos
+    ids = torch.full((len(seqs), max_len), pad_id, dtype=torch.long, device=device)
+    for i, seq in enumerate(seqs):
+        ids[i, : len(seq.input_ids)] = torch.tensor(seq.input_ids, dtype=torch.long, device=device)
+    out = model(input_ids=ids, logits_to_keep=keep, use_cache=False)
+    logits = out.logits
+    if logits.shape[1] != keep:
+        raise RuntimeError(f"model returned {logits.shape[1]} positions for logits_to_keep={keep}")
+    results: list[torch.Tensor] = []
+    for i, seq in enumerate(seqs):
+        offset = (seq.span_start - 1) - min_pred_pos
+        row = logits[i, offset : offset + seq.span_len].float()
+        targets = torch.tensor(seq.scored_ids, dtype=torch.long, device=row.device)
+        lp = torch.log_softmax(row, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        results.append(lp.cpu())
+    return results
 
 
 @contextmanager

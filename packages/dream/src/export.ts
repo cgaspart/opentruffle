@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
   type ChatMessage,
@@ -47,6 +47,30 @@ export interface ExtrasExport {
 
 const isEmptyCompletion = (p: ReconstructedPrompt) =>
   !p.completion.content && !p.completion.tool_calls?.length && !p.completion.reasoning_content;
+
+/**
+ * Replace inline base64 `data:` image payloads with a minimal valid data URI (`data:,`).
+ * The Dream trainer is text-only and renders every `image_url` part as `[image]`, so keeping
+ * multi-megabyte base64 blobs in hundreds of prompt copies wastes gigabytes of RAM and disk.
+ */
+function stripImagePayloads(messages: readonly ChatMessage[]): ChatMessage[] {
+  let changed = false;
+  const out = messages.map((m) => {
+    if (m.role !== 'user' || !Array.isArray(m.content)) return m;
+    let partChanged = false;
+    const content = m.content.map((p) => {
+      if (p.type === 'image_url' && p.image_url.url.startsWith('data:') && p.image_url.url !== 'data:,') {
+        partChanged = true;
+        return { ...p, image_url: { ...p.image_url, url: 'data:,' } };
+      }
+      return p;
+    });
+    if (!partChanged) return m;
+    changed = true;
+    return { ...m, content };
+  });
+  return changed ? out : (messages as ChatMessage[]);
+}
 
 /** The insight changes the pool's lessons point at, fetched by explicit IDs once per export. */
 type ChangeLookup = (id: string | null) => InsightChange | undefined;
@@ -250,8 +274,8 @@ export async function exportLessons(
         category: l.category,
         split: l.split,
         moment_node_id: ref.nodeId,
-        student_prompt: p.student.messages,
-        teacher_prompt: p.teacher.messages,
+        student_prompt: stripImagePayloads(p.student.messages),
+        teacher_prompt: stripImagePayloads(p.teacher.messages),
         completion: p.student.completion,
         tools: p.student.tools,
         chat_template_kwargs: p.student.chatTemplateKwargs,
@@ -267,6 +291,23 @@ export async function exportLessons(
   return { records, scoredTokens: scored, trainLessons: train, heldoutLessons: heldout, exported };
 }
 
+/** Attached context blocks `ContextBuilder.userContent` appends after the user's own text part. */
+const ATTACHED_CONTEXT_RE = /^<(recall|bulletin_digest|context)(?:\s[^>]*)?>[\s\S]*<\/\1>$/;
+
+/**
+ * The user's own message text for a `role: 'user'` turn, ignoring attached `<recall>`,
+ * `<bulletin_digest>` and `<context>` parts that `ContextBuilder.userContent` appends.
+ * Returns null for non-user turns or multipart turns carrying non-context parts (e.g. images).
+ */
+function userTurnText(m: ChatMessage): string | null {
+  if (m.role !== 'user') return null;
+  if (typeof m.content === 'string') return m.content.trim();
+  const [first, ...rest] = m.content;
+  if (first?.type !== 'text') return null;
+  if (!rest.every((p) => p.type === 'text' && ATTACHED_CONTEXT_RE.test(p.text.trim()))) return null;
+  return first.text.trim();
+}
+
 /**
  * Messages before the last user turn (the context in which the user wrote it).
  * Verifies the sliced-off turn matches `expectedTarget` and does not appear verbatim in the prefix.
@@ -276,9 +317,11 @@ function beforeLastUser(messages: ChatMessage[], expectedTarget: string): ChatMe
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i] as ChatMessage;
     if (m.role === 'user') {
-      if (messageText(m).trim() !== want) return null;
+      if (userTurnText(m) !== want) return null;
       const prefix = messages.slice(0, i);
-      if (prefix.some((p) => p.role === 'user' && messageText(p).trim() === want)) return null;
+      if (prefix.some((p) => p.role === 'user' && (userTurnText(p) === want || messageText(p).trim() === want))) {
+        return null;
+      }
       return prefix;
     }
   }
@@ -366,7 +409,7 @@ export async function exportExtras(
         lesson_id: l.id,
         kind: 'gold',
         target_role: 'assistant',
-        prompt: p.messages,
+        prompt: stripImagePayloads(p.messages),
         target: g.target,
         contrast: original,
         tools: p.tools,
@@ -422,7 +465,7 @@ export async function exportExtras(
       lesson_id: null,
       kind: 'authored',
       target_role: 'user',
-      prompt,
+      prompt: stripImagePayloads(prompt),
       target: u.content,
       contrast,
       tools: rp.tools,
@@ -454,7 +497,7 @@ export async function exportExtras(
         type: 'anchor',
         id: `user:${m.runId}:${m.step}`,
         source: 'user_unchanged',
-        prompt: p.messages,
+        prompt: stripImagePayloads(p.messages),
         completion: p.completion,
         tools: p.tools,
         chat_template_kwargs: p.chatTemplateKwargs,
@@ -472,14 +515,38 @@ export async function exportExtras(
   return { anchors, personalization, personalizationMetrics: [...metrics], personalizationItems };
 }
 
-/** Write `dataset.jsonl` atomically with 0600 permissions; every line is validated against the shared contract. */
+/**
+ * Write `dataset.jsonl` atomically with 0600 permissions; every line is validated against the shared contract.
+ * Writes one record per syscall so large multi-hundred-MB datasets never hit V8's max string length.
+ */
 export function writeDataset(path: string, records: readonly DatasetRecordInput[]): number {
   mkdirSync(dirname(path), { recursive: true });
-  const lines = records.map((r) => JSON.stringify(DatasetRecord.parse(r)));
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-  writeFileSync(tmp, lines.length ? `${lines.join('\n')}\n` : '', { mode: 0o600 });
-  renameSync(tmp, path);
-  return lines.length;
+  const fd = openSync(tmp, 'w', 0o600);
+  let closed = false;
+  try {
+    for (const r of records) {
+      writeSync(fd, `${JSON.stringify(DatasetRecord.parse(r))}\n`);
+    }
+    closeSync(fd);
+    closed = true;
+    renameSync(tmp, path);
+    return records.length;
+  } catch (e) {
+    if (!closed) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error during cleanup
+      }
+    }
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // ignore unlink error during cleanup
+    }
+    throw e;
+  }
 }
 
 /** Plain text of the last user turn (exported for tests and the datagen prompt). */

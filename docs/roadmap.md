@@ -8,7 +8,7 @@ broader platform support. For exact test coverage and known limitations, see
 ```mermaid
 flowchart LR
   m1["v0.1 · Hardware Proof ✓<br/>Engine pins fixed<br/>Strix Halo on Omarchy<br/>First signed release"]
-  m2["v0.2 · Dream Works<br/>Trainer loads Qwen4<br/>Unattended nights<br/>7-Night Dream experiment"]
+  m2["v0.2 · Dream Works ✓<br/>Qwen4 NF4 + 18-metric gate<br/>Wake/resume & eval caches<br/>First real Night 1 verified"]
   m3["v0.3 · Reach<br/>Appliance on Ubuntu & Fedora<br/>Verified hardware matrix<br/>64 GB & CUDA profiles"]
   m4["v1.0 · Daily Appliance<br/>Rebase Dreams (L22)<br/>Signed App Catalog<br/>iMessage, WA & tray app"]
   m5["v2.0 · Next-Gen<br/>Attention-masked Dream<br/>Native iOS widgets<br/>Unified inbox"]
@@ -32,24 +32,27 @@ Omarchy.
 - [x] **Publish [`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0)**: public GHCR container images, minisign-verified `install.sh`,
   release tarball, and the release signing public key in the repository.
 
-## Milestone 2 — `v0.2.0`: Dream works (Current focus)
+## Milestone 2 — `v0.2.0`: Dream works (Released 22 December 2026)
 
-Goal: Dream trains on seven nights on a real Strix Halo desktop, chat is back every morning, and the
-results are published, good or bad. The steps are in order; each has a test that says it is done.
+Goal: Dream runs end-to-end on real conversations on a real Strix Halo desktop with full 18-metric
+gating and clean engine recovery, setting up the 7-night personalization experiment.
 
-- [x] **1. Load Qwen4.** The trainer pins a `transformers` release without Qwen4, so no night can
-  train yet. Update it, fix the tokenizer and rebuild the trainer image. *Done when CI trains a tiny
-  Qwen4 model.*
+- [x] **1. Load Qwen4.** The trainer pins `transformers` 5.27.1 and uses the fast tokenizer in
+  `tokenizer-compat/` when necessary. The CPU suite trains a tiny Qwen4 model.
 - [x] **2. One real run.** Run the trainer's smoke test on the hardware. *Done when five training
   steps and the GGUF export succeed, with time and peak memory recorded.* Passed on GMKtec EVO-X3
   (19m 38s, 5 steps @ 8K tokens, 161.8 s/step, 15.83 GiB NF4 + 40.08 GiB 16-bit, 51.71 MiB GGUF
   adapter served live with `POST /lora-adapters` hot-swap; [benchmarks.md](benchmarks.md#measured)).
-- [ ] **3. Every night.** Let the desktop install start and stop its own engines, check free disk
-  space first ([#5](https://github.com/cgaspart/opentruffle/issues/5)), and run `ot dream doctor`
-  on a schedule. *Done when three unattended nights pass and chat is back each morning.*
-- [ ] **4. Real learning.** Run Dream on real conversations and publish the
-  [7-Night Dream Personalization Experiment](benchmarks.md#2-7-night-dream-personalization-experiment).
-  *Done when seven nights have trained and the results are in [benchmarks.md](benchmarks.md).*
+- [x] **3. End-to-end real-data Dream night & recovery.** Supervised desktop engine stop/start,
+  10 GiB free-disk pre-check ([#5](https://github.com/cgaspart/opentruffle/issues/5)), wake-on-user-activity
+  with checkpoint + eval-cache resume, batched causal likelihood evals, 4K chunked prefill for
+  16K needle evals, persistent base/adapter eval caching, and a full 18-metric real-conversation
+  night verified on GMKtec EVO-X3 (22 December 2026: 51 real lessons, 7 steps, 5h 08m total, 0
+  regressions, 8 capability/generation metrics improved including `hermes_fc` +7.0 pt, fail-closed
+  gate verdict, chat & embeddings restored; [benchmarks.md](benchmarks.md#first-full-real-data-dream-night-22-december-2026)).
+- [ ] **4. Full 7-Night Dream Personalization Experiment (1 of 7 nights verified).** Continue
+  unattended nightly Dream runs on real conversations and publish the full 7-night curve in
+  [benchmarks.md](benchmarks.md#2-7-night-dream-personalization-experiment).
 
 A night trains only with at least 40 lessons and 50,000 scored tokens, so seven training nights can
 take longer than a week. Dream serves what it learned through llama.cpp; the Gufo profiles cannot.

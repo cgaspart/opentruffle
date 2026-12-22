@@ -1,0 +1,7 @@
+[
+  {"prompt":"What is 3 plus 6? Give only the integer.","answers":["9"]},
+  {"prompt":"How many sides does a triangle have? Reply with only a digit.","answers":["3"]},
+  {"prompt":"Convert 2 metres to centimetres. Reply with the number only.","answers":["200"]},
+  {"prompt":"What is 24 divided by 3? Respond with a single numeral.","answers":["8"]},
+  {"prompt":"How many months are in one year? Answer only with the number.","answers":["12"]}
+]

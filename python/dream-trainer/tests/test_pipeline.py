@@ -22,7 +22,7 @@ import torch
 from safetensors.torch import load_file
 
 from conftest import FAKE_LLAMA_CPP, FIXTURES, write_night
-from ot_dream import cli, pipeline
+from ot_dream import cli, evals_likelihood, pipeline
 from ot_dream.config import AnchorRecord, load_config, load_dataset
 from ot_dream.data import TokenSeq
 from ot_dream.evals_likelihood import EvalTask, Scores, Unit
@@ -297,6 +297,103 @@ def test_deadline_bounds_training(tiny_base: Path, tmp_path: Path) -> None:
     assert len(planned) <= 1
 
 
+@pytest.mark.parametrize(
+    ("pair_forwards", "gguf"),
+    [
+        (0, False),  # The last best forward finishes exactly at the cutoff.
+        (1, False),  # Halfway through a candidate preference pair.
+        (2 * SMALL_N, False),  # Candidate complete, no time to start the best.
+        (2 * SMALL_N + 1, True),  # Halfway through a best preference pair.
+    ],
+)
+def test_eval_cutoff_keeps_only_complete_metrics_and_finishes_export(
+    pair_forwards: int, gguf: bool, tiny_base: Path, eval_pack: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each evaluation forward costs one simulated second. Training and setup cost none.
+    forwards = 0
+    score = evals_likelihood.span_token_logprobs
+
+    def timed_score(model: Any, seq: TokenSeq) -> torch.Tensor:
+        nonlocal forwards
+        forwards += 1
+        return score(model, seq)
+
+    monkeypatch.setattr(evals_likelihood, "span_token_logprobs", timed_score)
+    metrics = ["wikitext_ppl", "refusal_pref_ll", "flores_ppl"]
+    cutoff = 2 * SMALL_N + pair_forwards
+    reserve = pipeline.SAVE_RESERVE_S + (pipeline.EXPORT_RESERVE_S if gguf else 0)
+    cfg = write_night(
+        tmp_path,
+        tiny_base,
+        pack=eval_pack,
+        evals={"pack_dir": str(eval_pack), "metrics": metrics},
+        export={"gguf": gguf},
+        deadline_ms=int(1000 * (cutoff + reserve)),
+    )
+    out, lines = _run(cfg, max_steps=1, clock=lambda: float(forwards))
+    assert forwards == cutoff
+    evals = json.loads((tmp_path / "work" / "evals.json").read_text())
+    assert [(r["metric"], r["n"]) for r in evals["likelihood"]] == [("wikitext_ppl", SMALL_N)]
+    assert [line["result"]["metric"] for line in lines if line["type"] == "eval"] == ["wikitext_ppl"]
+    skips = [line for line in lines if line["type"] == "error" and "deadline" in line["message"]]
+    assert len(skips) == 2
+    for metric, line in zip(metrics[1:], skips, strict=True):
+        assert metric in line["message"] and not line["fatal"]
+    assert lines[-1]["type"] == "done"
+    assert (Path(out.metrics.adapter_dir) / "metrics.json").exists()
+    assert (Path(out.metrics.adapter_dir) / "adapter.gguf").exists() == gguf
+    assert not (tmp_path / "work" / "checkpoint" / "state.json").exists()
+
+
+def test_eval_cutoff_before_best_load(tiny_base: Path, eval_pack: Path, tmp_path: Path) -> None:
+    cfg = write_night(
+        tmp_path,
+        tiny_base,
+        pack=eval_pack,
+        best=str(tmp_path / "must-not-load"),
+        evals={"pack_dir": str(eval_pack), "metrics": ["wikitext_ppl"]},
+        export={"gguf": False},
+        deadline_ms=int(1000 * pipeline.SAVE_RESERVE_S),
+    )
+    out, lines = _run(cfg, max_steps=1, clock=lambda: 0.0)
+    assert out.evals is not None and not out.evals.likelihood
+    assert any(line["type"] == "error" and "wikitext_ppl skipped" in line["message"] for line in lines)
+    assert lines[-1]["type"] == "done"
+
+
+@pytest.mark.parametrize(("metric", "wake_after"), [("mmlu_pro", 1), ("wikitext_ppl", 2 * SMALL_N)])
+def test_wake_wins_over_eval_cutoff(
+    metric: str, wake_after: int, tiny_base: Path, eval_pack: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Wake between choices or on the very last best forward, with no GGUF stop check to fall back on.
+    stop = StopFlags()
+    forwards = 0
+
+    def wake(_model: Any, seq: TokenSeq) -> torch.Tensor:
+        nonlocal forwards
+        forwards += 1
+        if forwards == wake_after:
+            stop.request("received SIGTERM")
+        return torch.zeros(seq.span_len)
+
+    monkeypatch.setattr(evals_likelihood, "span_token_logprobs", wake)
+    cfg = write_night(
+        tmp_path,
+        tiny_base,
+        pack=eval_pack,
+        evals={"pack_dir": str(eval_pack), "metrics": [metric]},
+        export={"gguf": False},
+        deadline_ms=int(1000 * (wake_after + pipeline.SAVE_RESERVE_S)),
+    )
+    with pytest.raises(Interrupted, match="SIGTERM during evals") as info:
+        _run(cfg, max_steps=1, clock=lambda: float(forwards), stop=stop)
+    assert forwards == wake_after
+    assert info.value.describe().endswith("a rerun resumes at the evals")
+    assert json.loads((tmp_path / "work" / "checkpoint" / "state.json").read_text())["trained"]
+    assert not (tmp_path / "work" / "evals.json").exists()
+    assert not (tmp_path / "adapters" / "a1" / "metrics.json").exists()
+
+
 def test_past_deadline_is_fatal(tiny_base: Path, tmp_path: Path) -> None:
     cfg = write_night(tmp_path, tiny_base, pack=None, deadline_ms=1)
     with pytest.raises(RunError, match="deadline"):
@@ -364,7 +461,9 @@ def _eval_task(metric: str, n: int) -> EvalTask:
 
 
 def _fake_scores(per_adapter: dict[str | None, dict[str, np.ndarray]]) -> Any:
-    def score(_model: Any, tasks: list[EvalTask], adapter: str | None, _progress: Any, _stop: Any) -> dict[str, Scores]:
+    def score(
+        _model: Any, tasks: list[EvalTask], adapter: str | None, _progress: Any, _stop: Any, *, deadline_reached: Any
+    ) -> dict[str, Scores]:
         return {t.metric: Scores(per_adapter[adapter][t.metric], np.ones(len(t.units))) for t in tasks}
 
     return score
@@ -402,3 +501,85 @@ def test_a_non_finite_candidate_is_a_regression(
     assert any("flores_ppl skipped" in m for m in errors)
     evals_lines = [line["result"]["metric"] for line in _lines(buf) if line["type"] == "eval"]
     assert evals_lines == ["needle_16k_ll", "wikitext_ppl"]
+
+
+def test_pipeline_reuses_best_eval_cache_on_subsequent_nights(
+    tiny_base: Path, eval_pack: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_adapters: list[str | None] = []
+    orig_score = pipeline.score_tasks
+
+    def tracking_score(*args: Any, **kwargs: Any) -> dict[str, Scores]:
+        seen_adapters.append(args[2])
+        return orig_score(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "score_tasks", tracking_score)
+    # Night 1 (cold base cache): scores both CANDIDATE and base (None), warming _base_eval_cache.json
+    # and writing adapters/a1/eval_cache.json.
+    cfg1 = write_night(
+        tmp_path / "n1",
+        tiny_base,
+        pack=eval_pack,
+        evals={"pack_dir": str(eval_pack), "metrics": ["wikitext_ppl"]},
+        export={"gguf": False},
+    )
+    out1, _ = _run(cfg1, max_steps=1)
+    assert seen_adapters == [pipeline.CANDIDATE, None]
+    assert (tmp_path / "n1" / "adapters" / ".eval-cache" / "base.json").is_file()
+    assert (tmp_path / "n1" / "adapters" / ".eval-cache" / "a1.json").is_file()
+
+    # Night 2 with Night 1's adapter as best_adapter_dir: candidate's cached scores become best's cache!
+    seen_adapters.clear()
+    cfg2 = write_night(
+        tmp_path / "n1",
+        tiny_base,
+        pack=eval_pack,
+        best=out1.metrics.adapter_dir,
+        output_adapter_id="a2",
+        evals={"pack_dir": str(eval_pack), "metrics": ["wikitext_ppl"]},
+        export={"gguf": False},
+    )
+    out2, _ = _run(cfg2, max_steps=1)
+    assert seen_adapters == [pipeline.CANDIDATE]
+    assert out2.evals is not None and len(out2.evals.likelihood) == 1
+    assert out2.evals.likelihood[0].best == pytest.approx(out1.evals.likelihood[0].candidate)
+
+
+def test_pipeline_resume_after_eval_interrupt_reuses_candidate_cache(
+    tiny_base: Path, eval_pack: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scored: list[tuple[str, str | None]] = []
+    orig_score = pipeline.score_tasks
+    stop = StopFlags()
+
+    def tracking_score(
+        model: Any, tasks: Any, adapter_name: str | None, *args: Any, **kwargs: Any
+    ) -> dict[str, Scores]:
+        metric = tasks[0].metric
+        if metric == "flores_ppl" and not stop():
+            stop.request("woken during evals")
+        scored.append((metric, adapter_name))
+        return orig_score(model, tasks, adapter_name, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "score_tasks", tracking_score)
+    cfg = write_night(
+        tmp_path / "resume",
+        tiny_base,
+        pack=eval_pack,
+        evals={"pack_dir": str(eval_pack), "metrics": ["wikitext_ppl", "flores_ppl"]},
+        export={"gguf": False},
+    )
+    with pytest.raises(Interrupted, match="woken during evals"):
+        _run(cfg, max_steps=1, stop=stop)
+    assert scored == [
+        ("wikitext_ppl", pipeline.CANDIDATE),
+        ("wikitext_ppl", None),
+        ("flores_ppl", pipeline.CANDIDATE),
+    ]
+
+    # Resuming skips wikitext_ppl completely (both candidate and base are cached) and only scores flores_ppl.
+    scored.clear()
+    out, _ = _run(cfg, max_steps=1)
+    assert scored == [("flores_ppl", pipeline.CANDIDATE), ("flores_ppl", None)]
+    assert out.evals is not None
+    assert [r.metric for r in out.evals.likelihood] == ["wikitext_ppl", "flores_ppl"]

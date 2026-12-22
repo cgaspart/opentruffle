@@ -71,6 +71,26 @@ class FakeChild extends EventEmitter {
 }
 
 describe('container lifecycle, orphan recovery and mount safety', () => {
+  it.each(['ps', 'removal', 'auto-remove'])('checks orphan cleanup after %s', async (failure) => {
+    const { log } = createMemoryLogger('warn');
+    let lists = 0;
+    const spawn = (_cmd: string, args: string[]) => {
+      const child = new FakeChild();
+      setImmediate(() => {
+        if (args[0] === 'ps') {
+          if (++lists === 1 || failure === 'removal') child.stdout.write('ot-dream-doctor\n');
+          child.exit(failure === 'ps' ? 1 : 0);
+        } else {
+          child.exit(args[0] === 'rm' ? 1 : 0);
+        }
+      });
+      return child as never;
+    };
+    const trainer = createContainerTrainer({ image: 'img:1', paths: dreamPaths(mkTmp()), log, spawn });
+    if (failure === 'auto-remove') await expect(trainer.stopOrphans()).resolves.toBeUndefined();
+    else await expect(trainer.stopOrphans()).rejects.toThrow(/orphan/);
+  });
+
   it('stopOrphans stops and removes only ot-dream-trainer-* and ot-dream-doctor containers', async () => {
     const { log } = createMemoryLogger('warn');
     const calls: string[][] = [];
@@ -329,6 +349,97 @@ describe('gate fail-closed, generation evals and eval-pack verification', () => 
     });
     expect(usedSlots.has(0)).toBe(false);
     expect(res.map((r) => r.metric)).toEqual(['hermes_fc']);
+  });
+
+  it('runGenerationEvals caches best outcomes per modelKey and reuses them on subsequent nights', async () => {
+    const dir = mkTmp('ot-gencache-');
+    const bestPath = join(dir, '_base_gen_eval_cache.json');
+    const candPath = join(dir, 'a1', 'gen_eval_cache.json');
+    const suite = {
+      ifeval: Array.from({ length: 6 }, (_, i) => ({
+        kind: 'ifeval' as const,
+        id: `if-${i}`,
+        prompt: `Say hello ${i}`,
+        checks: [{ type: 'lowercase' as const }],
+      })),
+      hermes_fc: Array.from({ length: 6 }, (_, i) => ({
+        kind: 'hermes_fc' as const,
+        id: `fc-${i}`,
+        messages: [{ role: 'user' as const, content: `Hi ${i}` }],
+        tools: [],
+        expect: { none: true as const },
+      })),
+    };
+    const { log } = createMemoryLogger('warn');
+    let bestCalls = 0;
+    let candCalls = 0;
+    const chat = {
+      async complete(req: { lora?: { id: number; scale: number }[] }) {
+        const isCand = req.lora?.[0]?.scale === 1;
+        if (isCand) candCalls++;
+        else bestCalls++;
+        return { text: 'ok', tool_calls: [], finish_reason: 'stop' as const };
+      },
+    } as never;
+
+    // First run (cold cache): runs both candidate and best (12 + 12 calls).
+    const r1 = await runGenerationEvals({
+      chat,
+      log,
+      candidateScales: [{ id: 0, scale: 1 }],
+      bestScales: [{ id: 0, scale: 0 }],
+      suite,
+      seed: 42,
+      cache: {
+        bestPath,
+        bestModelKey: 'qwen4|base',
+        candidatePath: candPath,
+        candidateModelKey: 'qwen4|a1',
+      },
+    });
+    expect(r1).toHaveLength(2);
+    expect(candCalls).toBe(12);
+    expect(bestCalls).toBe(12);
+
+    // Second run with same bestModelKey: reuses all 12 cached best outcomes (0 best calls!).
+    candCalls = 0;
+    bestCalls = 0;
+    const r2 = await runGenerationEvals({
+      chat,
+      log,
+      candidateScales: [{ id: 0, scale: 1 }],
+      bestScales: [{ id: 0, scale: 0 }],
+      suite,
+      seed: 42,
+      cache: {
+        bestPath,
+        bestModelKey: 'qwen4|base',
+        candidatePath: join(dir, 'a2', 'gen_eval_cache.json'),
+        candidateModelKey: 'qwen4|a2',
+      },
+    });
+    expect(r2).toHaveLength(2);
+    expect(candCalls).toBe(12);
+    expect(bestCalls).toBe(0);
+
+    // Changing bestModelKey or seed invalidates the cache and recomputes best.
+    candCalls = 0;
+    bestCalls = 0;
+    await runGenerationEvals({
+      chat,
+      log,
+      candidateScales: [{ id: 0, scale: 1 }],
+      bestScales: [{ id: 0, scale: 0 }],
+      suite,
+      seed: 99,
+      cache: {
+        bestPath,
+        bestModelKey: 'qwen4|base',
+        candidatePath: join(dir, 'a3', 'gen_eval_cache.json'),
+        candidateModelKey: 'qwen4|a3',
+      },
+    });
+    expect(bestCalls).toBe(12);
   });
 
   it('checkFunctionCall rejects prototype properties like toString and constructor', () => {

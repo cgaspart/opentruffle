@@ -237,5 +237,39 @@ def test_check_disk_space(tmp_path: Path) -> None:
         check_disk_space((sub,), 10 * GIB, usage_reader=lambda _p: Usage(100 * GIB, 98 * GIB, 2 * GIB))
 
 
+def test_release_gpu_cache_respects_slack_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    from ot_dream.memory_guard import release_gpu_cache
+
+    flushed = 0
+
+    def fake_empty_cache() -> None:
+        nonlocal flushed
+        flushed += 1
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", fake_empty_cache)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert release_gpu_cache() is False
+    assert flushed == 0
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 22 * GIB)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 20 * GIB)
+
+    # 2 GiB unused < 4 GiB slack: skip flush.
+    assert release_gpu_cache(4 * GIB) is False
+    assert flushed == 0
+
+    # 2 GiB unused >= 2 GiB slack: flush.
+    assert release_gpu_cache(2 * GIB) is True
+    assert flushed == 1
+
+    # Unconditional flush (min_unused_bytes=0): always flush.
+    assert release_gpu_cache() is True
+    assert flushed == 2
+
+
 def test_peak_mem_is_positive() -> None:
     assert peak_mem_gb() > 0

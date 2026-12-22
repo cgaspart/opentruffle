@@ -7,17 +7,21 @@ does; this page lists how far you can trust it.
 
 ## Where the project stands
 
-**First release: [`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0), 11 December
-2026.** Every feature the [design spec](design-spec.md) marks for v1 is
+**Latest release: [`v0.2.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.2.0), 22 December
+2026** (first release: [`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0), 11 December
+2026). Every feature the [design spec](design-spec.md) marks for v1 is
 implemented and covered by automated tests against fakes. Two facts outweigh everything else on
 this page:
 
-- **One Strix Halo box (GMKtec EVO-X3, Omarchy Linux 7.3) has verified the full runtime and Dream smoke stack.**
+- **One Strix Halo box (GMKtec EVO-X3, Omarchy Linux 7.3) has verified the full runtime, Dream smoke stack, and a complete real-data Dream night.**
   Chat, memory, vision, voice, web search, browser, supervised `llama-vulkan:b13146` containers,
-  `ot doctor`, `pnpm test:hw`, real Qwen4 LoRA hot-swap (`POST /lora-adapters`), and `ot dream doctor`
-  (NF4 QLoRA on ROCm `gfx1151` + GGUF export + live serve check) all pass there
+  `ot doctor`, `pnpm test:hw`, real Qwen4 LoRA hot-swap (`POST /lora-adapters`), `ot dream doctor`,
+  and a full 18-metric real-conversation Dream night (51 lessons, 7 NF4 QLoRA steps on ROCm
+  `gfx1151`, batched likelihood evals + 4K chunked `needle_16k_ll`, GGUF export, live `ifeval` &
+  `hermes_fc` generation evals, fail-closed promotion gate, and engine recovery) all passed there
   ([benchmarks.md](benchmarks.md#measured)). A clean Ubuntu 26.04 / Fedora 44 bare-metal appliance
-  install, a full 7-night Dream run, and live air-gap rules are still unverified on hardware.
+  install, nights 2–7 of the 7-night Dream personalization curve, and live air-gap rules are still
+  unverified on hardware.
 - **The release is signed, but its installer has not run on hardware.** The release tarball
   is signed and pins every container image by digest. The release's `install.sh`
   performs the appliance install, so it is part of what is unverified
@@ -32,8 +36,8 @@ Reports from people with the hardware are the most useful contribution the proje
 | --- | --- | --- |
 | Agent, memory, proactive, map, apps, connectors, notify, ambient, server, CLI | Vitest unit and integration tests against in-memory SQLite with sqlite-vec and [`mock-llm`](../packages/mock-llm) | Behaviour with the real Qwen4-35B-A3B: tool-calling quality, latency, and the quality of triage, reflection, Map labels and Dream lessons |
 | Inference clients and supervisor | A contract suite that runs against `mock-llm` and real servers (`pnpm test:real`); `llama.cpp` Vulkan `b13146`, prefill/decode benchmark, KV memory budget, and LoRA hot-swap verified on Strix Halo | Gufo/ROCm serving, restart into 1M-token long-context mode |
-| Dream orchestrator | State-machine tests with `FakeSupervisor` and `FakeTrainer`; lint and gate maths; real `ot dream doctor` end-to-end smoke test (engine stop → train → export → serve → restore) verified on Strix Halo | A full 7-night run with real conversations and 18-metric promotion gating |
-| Dream trainer (Python) | `uv run pytest` on CPU with a tiny random Qwen4 model plus real ROCm `gfx1151` NF4 QLoRA smoke test (`ot dream doctor`, 5 steps @ 8K tokens, Triton 3.6 `flash-linear-attention`, GGUF LoRA export) | Full 2–6 h nightly run and 15-metric likelihood eval pass on hardware |
+| Dream orchestrator | State-machine tests with `FakeSupervisor` and `FakeTrainer`; lint and gate maths; real `ot dream doctor` smoke test, user wake/checkpoint resume, and a full 18-metric real-conversation night (engine stop → train → GGUF export → live `ifeval`/`hermes_fc` → fail-closed gate → recovery) verified on Strix Halo | Completing nights 2–7 and observing a real promoted adapter across the 7-night experiment |
+| Dream trainer (Python) | `uv run pytest` on CPU with a tiny random Qwen4 model plus real ROCm `gfx1151` NF4 QLoRA smoke test and full Night 1 run (7 steps @ 8K tokens, budgeted round-robin teacher pass, all 15 batched likelihood suites + 4K chunked `needle_16k_ll` + personalization, persistent eval caching, GGUF LoRA export) | CUDA trainer image on NVIDIA hardware; multi-night cumulative consolidation runs |
 | Speech | sherpa-onnx on CPU (macOS and Linux) with small WAV fixtures | Nothing GPU-bound (it is CPU-only); speed on the box's CPU next to a loaded GPU is unmeasured |
 | App, sandbox and browser containers | `pnpm test:containers` under rootless Podman on Linux CI: an app image reached through the MCP relay, the sandbox and browser images, the app template, GreenMail and Radicale | The containers under the installed Quadlets and the air-gap rules |
 | Installer and operations | shellcheck, bats, and `install.sh --dry-run` in Ubuntu 26.04 and Fedora 44 containers with stubbed Podman and systemd | A real install: kernel parameters, Quadlets, `ot doctor`, air-gap rules, LAN mDNS and certificate reissue, updates and rollback |
@@ -47,7 +51,11 @@ Notes on this table:
   are run by hand ([development.md](development.md#tests)).
 - **The hardware tier (`pnpm test:hw`) passes on Strix Halo (Omarchy).** The engine contract suite
   (10/10), `ot doctor`, baseline perf comparison, LoRA hot-swap (`POST /lora-adapters` on a 51.7 MiB
-  `qwen4exp` adapter), and `ot dream doctor` (19m 38s) all passed on a GMKtec EVO-X3. Bare-metal
+  `qwen4exp` adapter), and `ot dream doctor` (19m 38s) all passed on a GMKtec EVO-X3. The
+  [13 December follow-up](benchmarks.md#measured) also checked chat and embeddings after
+  restoration. A manual start with real conversations skipped below the training thresholds.
+  The simulator covers consecutive windows, recovery and the promotion gate. The hardware
+  experiment still requires three unattended mornings and seven training nights. Bare-metal
   Ubuntu 26.04 and Fedora 44 appliance installs remain awaiting hardware reports.
 - **`mock-llm` is a script, not a model.** Tests that pass against it show that the plumbing
   works: the right tool is called with the right arguments when the model asks for it. They say

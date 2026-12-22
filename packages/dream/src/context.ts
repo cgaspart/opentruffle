@@ -79,6 +79,8 @@ export type TrainerRunner = NonNullable<DreamDeps['trainer']> & {
 
 /** Profiles that run llama.cpp (`ot-llm-core`) and support Dream LoRA weight updates. */
 export const WEIGHT_PROFILES: ReadonlySet<EngineProfile> = new Set<EngineProfile>(['standard', 'lean']);
+export const UNMANAGED_ENGINES =
+  'the engines run outside opentruffle here, and training would have to stop and restart them';
 
 /** `dream_state` key recording that Dream or `doctor` stopped inference engines (for crash recovery). */
 export const ENGINES_STOPPED_KEY = 'engines.stopped_by';
@@ -87,6 +89,8 @@ export interface StoppedEnginesMarker {
   by: 'dream' | 'doctor';
   rerank: boolean;
   at: number;
+  /** Only retry failed starts in the same process. A reboot must check the full set again. */
+  pending?: { core: boolean; embed: boolean; rerank: boolean };
 }
 
 /** Whether `ot-llm-rerank` is configured or currently running and should be stopped/restarted around training. */
@@ -156,7 +160,7 @@ export function defaultFreeDiskBytes(dir: string): number | null {
 export const DEFAULT_TUNING: DreamTuning = {
   minLessons: 40,
   minScoredTokens: 50_000,
-  postTrainerReserveMs: 35 * 60_000,
+  postTrainerReserveMs: 55 * 60_000,
   minTrainingMs: 20 * 60_000,
   wakeStopTimeoutMs: 45_000,
   datagenBatch: 6,

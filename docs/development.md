@@ -330,8 +330,10 @@ The tier needs Linux with rootless Podman, and Docker for the GreenMail and Radi
 - `pnpm test:real` runs the inference contract suite (`packages/inference/test/contract.ts`)
   against the server at `OT_ENGINE_URL`, and embeddings against `OT_EMBED_URL` when set. It is
   the same suite `mock-llm` passes in `pnpm test`, which is what keeps the mock from drifting.
-- `pnpm test:hw` (`deploy/test/hw.sh`) is for an installed Strix Halo box. It has never
-  passed in full on one ([status.md](status.md#what-is-tested)). [install.md](install.md#for-developers) describes what it does.
+- `pnpm test:hw` (`deploy/test/hw.sh`) runs on an installed Strix Halo box. The
+  [hardware checks](install.md#for-developers) stop the engines temporarily. See the
+  [measurements](benchmarks.md#measured) and [desktop command](benchmarks.md#how-to-collect-reproducible-hardware-benchmarks).
+  For a read-only check of the running service, use `ot dream status --local` as its owner.
 
 ### Dream trainer
 
@@ -393,4 +395,5 @@ The variables that matter during development, in one place. A box's own settings
 | `OT_SPEECH_OFFLINE`, `OT_SPEECH_DOWNLOAD`, `OT_SPEECH_MODELS_DIR` | the speech tests | See [Unit and integration tests](#unit-and-integration-tests) |
 | `OT_ENGINE_URL`, `OT_EMBED_URL` | `pnpm test:real` | The real model server to test against |
 | `OT_HW_DREAM`, `OT_HW_PERF_TOLERANCE` | `pnpm test:hw` | Skip the Dream smoke test (`0`), and the allowed slowdown in percent (default 10) |
+| `OT_DREAM_VERIFY_SKIPS` | core | Set to `1` during [unattended hardware verification](install.md#verify-an-unattended-window) to check the trainer on eligible scheduled skips. Off by default. |
 | `OT_MCP_HOST`, `OT_APP_TOKEN` | apps built with the Python SDK | The address the app's MCP server listens on, and the token it requires |

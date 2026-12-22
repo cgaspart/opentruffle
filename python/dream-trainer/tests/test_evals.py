@@ -329,3 +329,77 @@ def test_personalization_tasks() -> None:
     assert [t.metric for t in build_personalization_tasks(examples[1:])] == ["authorship_margin"]
     assert all(t.kind == "personalization" for t in tasks)
     assert margin(np.array([-1.0, -1.0]), np.array([-2.0])) == pytest.approx(1.0)
+
+
+def test_batched_span_token_logprobs_and_score_tasks_match_single(tiny_base: Path) -> None:
+    import torch
+
+    from ot_dream.evals_likelihood import plan_eval_batches, score_tasks
+    from ot_dream.modeling import (
+        CANDIDATE,
+        attach_candidate,
+        load_base_model,
+        span_token_logprobs,
+        span_token_logprobs_batch,
+    )
+    from ot_dream.targets import resolve_for_model
+
+    model = load_base_model(str(tiny_base), torch.device("cpu"), quantize=False)
+    targets = resolve_for_model(model)
+    peft_model = attach_candidate(model, list(targets.names), r=4, alpha=8, dropout=0.0, init_adapter_dir=None)
+    peft_model.eval()
+
+    seqs = [
+        TokenSeq((1, 5, 9, 12, 4), 1),
+        TokenSeq((1, 7, 3, 8, 11, 2, 6, 15, 19), 5),
+        TokenSeq((1, 2, 14, 18, 21, 9, 3), 6),
+        TokenSeq((1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20), 1),
+    ]
+    singles = [span_token_logprobs(peft_model, s) for s in seqs]
+    batched = span_token_logprobs_batch(peft_model, seqs)
+    assert len(batched) == len(singles)
+    for got, want in zip(batched, singles, strict=True):
+        assert got.shape == want.shape
+        assert torch.allclose(got, want, atol=1e-4)
+
+    task = _task("mc", "accuracy", normalize=True, higher=True)
+    task.units = [
+        Unit("u0", (seqs[0], seqs[1]), answer=1),
+        Unit("u1", (seqs[2], seqs[3]), answer=0),
+    ]
+    batches = plan_eval_batches(task, max_batch_tokens=20, max_batch_size=3)
+    assert sum(len(b) for b in batches) == 4
+    assert all(len(b) <= 3 for b in batches)
+    assert all(len(b) == 1 or len(b) * max(len(s.input_ids) for _, _, s in b) <= 20 for b in batches)
+
+    batched_scores = score_tasks(peft_model, [task], CANDIDATE, max_batch_tokens=64, max_batch_size=4)
+    single_scores = score_tasks(peft_model, [task], CANDIDATE, max_batch_tokens=64, max_batch_size=1)
+    assert np.allclose(batched_scores["m"].num, single_scores["m"].num)
+    assert np.allclose(batched_scores["m"].den, single_scores["m"].den)
+
+
+def test_eval_score_cache_hit_miss_and_invalidation(tmp_path: Path) -> None:
+    from ot_dream.evals_likelihood import EvalScoreCache, task_fingerprint
+
+    task = _task("text")
+    task.units = [Unit("u0", (TokenSeq((1, 2, 3, 4), 1),)), Unit("u1", (TokenSeq((1, 5, 6), 1),))]
+    fp = task_fingerprint(task)
+    path = tmp_path / "_base_eval_cache.json"
+
+    cache = EvalScoreCache.load(path, "model-v1")
+    assert cache.get("m", fp, 2) is None
+    scores = Scores(np.array([-2.5, -1.5]), np.array([3.0, 2.0]))
+    cache.put("m", fp, scores)
+
+    reloaded = EvalScoreCache.load(path, "model-v1")
+    hit = reloaded.get("m", fp, 2)
+    assert hit is not None
+    assert np.allclose(hit.num, scores.num) and np.allclose(hit.den, scores.den)
+    # Invalidates on model_key, fingerprint, unit length, or non-finite values.
+    assert EvalScoreCache.load(path, "model-v2").get("m", fp, 2) is None
+    assert reloaded.get("m", fp + "x", 2) is None
+    assert reloaded.get("m", fp, 3) is None
+    cache.put("bad", fp, Scores(np.array([math.nan, -1.0]), np.ones(2)))
+    assert reloaded.get("bad", fp, 2) is None
+    path.write_text("{corrupt")
+    assert EvalScoreCache.load(path, "model-v1").get("m", fp, 2) is None
