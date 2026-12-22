@@ -19,8 +19,8 @@ ROCm NF4 QLoRA via `ot-dream`.
 | **Time to first token (TTFT)** | *TBD on box* | *Awaiting report* |
 | **Idle power draw** (wall meter) | ~15–25 W | *Awaiting report* |
 | **Sustained inference power** (wall meter) | ~85 W reference cTDP | *Awaiting report* |
-| **Dream peak memory** (NF4 QLoRA, 8K seq) | ~70–85 GiB | Trainer peak 41.2 GiB (larger of peak process RSS and device allocation). Total unified memory usage remains unmeasured. |
-| **Dream night duration** (teacher pre-pass + train + 18 evals + GGUF) | 2–6 hours (time-boxed window) | Five-step smoke tests at 8K took 19m 38s and 20m 27s. A full training night remains unmeasured. |
+| **Dream peak memory** (NF4 QLoRA, 8K train / 14.6K needle eval) | ~70–85 GiB | Trainer peak `42.56 GiB` (`max(RSS, device_alloc)`); unified-memory cgroup + GPU reserved peak `66.45 GiB` on `needle_16k_ll` (14,575 tokens with 4K chunked prefill). |
+| **Dream night duration** (teacher pre-pass + train + 18 evals + GGUF) | 2–6 hours (time-boxed window) | First real-data `deep` night (51 lessons, 7 steps, all 18 evals, GGUF export, engine recovery): **5h 08m 54s** (`4h 28m 52s` trainer + `38m 41s` live generation evals). |
 
 ### Measured
 
@@ -90,6 +90,56 @@ This shows that the adapter affected inference. Answer accuracy stayed the same.
 The real-data manual run appeared in history as **skipped**. It fell below both training
 minimums, so the eligible lessons carried forward and the serving model stayed unchanged.
 Synthetic smoke tests and skipped nights contribute zero training nights to the experiment.
+
+#### First full real-data Dream night, 22 December 2026
+
+On the same GMKtec EVO-X3 (Ryzen AI MAX+ 395, 128 GB, Omarchy / Linux 7.3.6, `llama-vulkan:b13146`,
+ROCm 7.13, trainer source matching `35a9f7a`), a forced `deep` night (`ot dream run-now --local`,
+6h window) ran end-to-end on **51 real eligible lessons** (`441` moment records, `307,320` scored
+tokens, `699` anchors, `12` held-out `authorship_margin` items; `gold_ppl` and `preference_margin`
+had 0 held-out items on this history). No private prompts or conversation text are included here.
+
+- **Total wall time:** **5h 08m 54s** (`09:08:56Z → 14:17:50Z`), `peak_mem_gb = 42.56 GiB`.
+- **Teacher pre-pass (budgeted round-robin):** `44m 40s` (`2,679.5s`, `158/441` examples @ `483 tok/s`).
+- **NF4 QLoRA training (`310` LoRA targets, `r=16`, `α=32`, `effective_batch=16`, `max_seq_len=8192`):**
+  `2h 09m` — **7/7 steps completed** (`1,022.4s/step`, `108 tok/s`, `τ = 0.00411`, cosine decay,
+  final `train_loss = 0.2561`).
+- **16 likelihood + personalization evals (batched right-padded causal forwards, warm `.eval-cache/base.json`
+  reused on 13 static suites, 4K KV-cached chunked prefill on `needle_16k_ll`):** `1h 30m 27s`
+  (`12:07:34Z → 13:38:01Z`). A standalone `needle_16k_ll-0` (14,575-token) probe inside the `96 GiB`
+  cgroup measured `peak_res = 26.96 GiB` and `peak_total = 66.45 GiB` (`ws = 39.49 GiB`), down from
+  `92.7 GiB` single-shot.
+- **GGUF export (`convert_lora_to_gguf.py` f16):** `3.1s` (`52 MB` `adapter.gguf`, exact 5-file
+  adapter output); `ot-llm-core` and `ot-llm-embed` restarted cleanly in ~1 min.
+- **Live generation evals (`ifeval` + `hermes_fc` via per-request LoRA on `ot-llm-core`):** `38m 41s`
+  (cold `base.gen.json` populated while chat remained online).
+- **Promotion gate verdict:** **`rejected`** (`no personalization metric improved beyond 2·SE`). All
+  **18/18** expected metrics completed with **0 regressions** and **8 capability/generation metrics
+  statistically improved (> 2·SE)**, including a **+7.0 pt** live function-calling gain on `hermes_fc`.
+  Because the only available personalization metric (`authorship_margin`, `n=12`) moved `+0.057`
+  (`SE = 0.118`), the fail-closed gate kept the base model active (`GET /lora-adapters` returned `[]`).
+  Post-run live checks confirmed chat (`6*7 → 42`) and 1,024-d embeddings healthy.
+
+| Metric | Kind | n | Base | Candidate | Delta | SE | Gate |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `fineweb_edu_ppl` | likelihood (ppl ↓) | 300 | 10.836 | 10.571 | −0.265 | 0.020 | improved |
+| `wikitext_ppl` | likelihood (ppl ↓) | 60 | 7.414 | 7.287 | −0.127 | 0.014 | improved |
+| `mmlu_pro` | likelihood (acc ↑) | 500 | 33.20% | 33.20% | 0.00 pt | 0.90 | neutral |
+| `arc_challenge` | likelihood (acc ↑) | 300 | 53.00% | 52.67% | −0.33 pt | 1.40 | neutral |
+| `hellaswag` | likelihood (acc ↑) | 300 | 75.33% | 75.00% | −0.33 pt | 0.73 | neutral |
+| `gsm8k_gold_ll` | likelihood (ll ↑) | 200 | −0.6336 | −0.6251 | +0.0085 | 0.0018 | improved |
+| `math500_gold_ll` | likelihood (ll ↑) | 200 | −0.5899 | −0.5813 | +0.0086 | 0.0015 | improved |
+| `mbpp_ppl` | likelihood (ppl ↓) | 200 | 3.432 | 3.424 | −0.008 | 0.007 | neutral |
+| `humaneval_ppl` | likelihood (ppl ↓) | 164 | 1.488 | 1.487 | −0.001 | 0.001 | neutral |
+| `hermes_fc_traj_ppl` | likelihood (ppl ↓) | 200 | 1.1434 | 1.1378 | −0.0056 | 0.0015 | improved |
+| `bfcl_traj_ppl` | likelihood (ppl ↓) | 200 | 1.2611 | 1.2538 | −0.0073 | 0.0036 | improved |
+| `multiturn_chat_ppl` | likelihood (ppl ↓) | 12 | 3.883 | 3.865 | −0.019 | 0.018 | neutral |
+| `flores_ppl` | likelihood (ppl ↓) | 200 | 18.380 | 17.953 | −0.427 | 0.047 | improved |
+| `needle_16k_ll` | likelihood (ll ↑) | 25 | −0.3079 | −0.3120 | −0.0042 | 0.0102 | neutral |
+| `refusal_pref_ll` | likelihood (margin ↑) | 100 | −0.0875 | −0.1042 | −0.0167 | 0.0174 | neutral |
+| `ifeval` | generation (pt ↑) | 150 | 69.33% | 73.33% | +4.00 pt | 3.61 | neutral |
+| `hermes_fc` | generation (pt ↑) | 100 | 60.00% | 67.00% | +7.00 pt | 2.81 | improved |
+| `authorship_margin` | personalization (margin ↑) | 12 | −2.519 | −2.462 | +0.057 | 0.118 | neutral |
 
 ### How to collect reproducible hardware benchmarks
 
@@ -233,7 +283,7 @@ Publish the following measurements with redacted or consented examples.
 | --- | --- | --- |
 | Trainer pipeline & paired-bootstrap gate (CPU synthetic test) | Passing in CI | `python/dream-trainer/tests/` |
 | Synthetic Dream smoke test on Strix Halo (`ot dream doctor`) | **Passed on 12 and 13 December 2026** | [Measurements](#measured) |
-| Full 7-Night Personalization Experiment | **0 of 7 trained nights verified** | Waiting for enough eligible material for the first training night |
+| Full 7-Night Personalization Experiment | **1 of 7 trained nights verified** (22 Dec 2026: 18/18 metrics, 0 regressions, 8 capability gains, fail-closed reject) | [Night 1 measurements](#first-full-real-data-dream-night-22-december-2026) |
 
 ---
 
