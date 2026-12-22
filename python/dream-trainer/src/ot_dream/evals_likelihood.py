@@ -48,7 +48,13 @@ from .data import (
     tools_to_template,
 )
 from .memory_guard import GPU_CACHE_FLUSH_SLACK_BYTES, release_gpu_cache
-from .modeling import active_adapter, span_token_logprobs, span_token_logprobs_batch
+from .modeling import (
+    EVAL_CHUNK_PREFILL_SIZE,
+    EVAL_CHUNK_PREFILL_THRESHOLD,
+    active_adapter,
+    span_token_logprobs,
+    span_token_logprobs_batch,
+)
 from .teacher import Interrupted, stop_reason
 
 log = logging.getLogger("ot_dream.evals")
@@ -586,8 +592,10 @@ def task_batch_tokens(
 
 def task_fingerprint(task: EvalTask, batch_key: str = EVAL_BATCH_KEY) -> str:
     """Content hash of every tokenized item and batching geometry in ``task``."""
+    has_long = any(len(seq.input_ids) > EVAL_CHUNK_PREFILL_THRESHOLD for unit in task.units for seq in unit.seqs)
+    eff_key = f"{batch_key},chunk={EVAL_CHUNK_PREFILL_SIZE}" if has_long else batch_key
     h = hashlib.sha256()
-    h.update(f"eval-cache/1|{task.metric}|{task.task}|{task.measure}|{int(task.normalize)}|{batch_key}".encode())
+    h.update(f"eval-cache/1|{task.metric}|{task.task}|{task.measure}|{int(task.normalize)}|{eff_key}".encode())
     for unit in task.units:
         h.update(f"\n{unit.id}|{unit.answer}".encode())
         for seq in unit.seqs:

@@ -8,6 +8,7 @@ GPU only, and CPU runs (tests, dev machines) load unquantised.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ from typing import Any
 import torch
 
 from .data import TokenSeq
+from .memory_guard import GPU_CACHE_FLUSH_SLACK_BYTES, release_gpu_cache
 from .quant import SKIP_PATTERNS
 
 log = logging.getLogger("ot_dream.model")
@@ -406,9 +408,64 @@ def _pad_token_id(model: Any) -> int:
     return 0
 
 
+#: Sequences longer than this are scored via chunked KV-cached prefill during evals so
+#: O(H * Q * K) dense masked-SDPA buffers (e.g. Qwen4's indexed attention on 16K needle evals)
+#: stay well within unified-memory limits. Chunk size is a multiple of 64 to match GatedDeltaNet.
+EVAL_CHUNK_PREFILL_THRESHOLD = 8192
+EVAL_CHUNK_PREFILL_SIZE = 4096
+
+
+def _cache_kwarg_name(model: Any) -> str:
+    base_fn = getattr(model, "get_base_model", None)
+    target = base_fn() if callable(base_fn) else model
+    try:
+        params = inspect.signature(target.forward).parameters
+    except (TypeError, ValueError):
+        return "past_key_values"
+    return "cache" if "cache" in params else "past_key_values"
+
+
+@torch.no_grad()
+def _span_token_logprobs_chunked(model: Any, seq: TokenSeq, chunk_size: int = EVAL_CHUNK_PREFILL_SIZE) -> torch.Tensor:
+    """Chunked KV-cached prefill for sequences exceeding :data:`EVAL_CHUNK_PREFILL_THRESHOLD`."""
+    device = model_device(model)
+    cache_kwarg = _cache_kwarg_name(model)
+    pred_start = seq.span_start - 1
+    pred_end = seq.span_start + seq.span_len - 1
+    past: Any = None
+    lps: list[torch.Tensor] = []
+    for start in range(0, pred_end, chunk_size):
+        end = min(start + chunk_size, pred_end)
+        chunk_ids = torch.tensor([seq.input_ids[start:end]], dtype=torch.long, device=device)
+        ov_start = max(start, pred_start)
+        ov_end = min(end, pred_end)
+        keep = (end - ov_start) if ov_start < ov_end else 1
+        out = model(input_ids=chunk_ids, **{cache_kwarg: past, "use_cache": True, "logits_to_keep": keep})
+        past = getattr(out, "cache", None)
+        if past is None:
+            past = getattr(out, "past_key_values", None)
+        if past is None and end < pred_end:
+            raise RuntimeError("chunked prefill requires the model to return a KV cache when use_cache=True")
+        if ov_start < ov_end:
+            row = out.logits[0, : ov_end - ov_start].float()
+            targets = torch.tensor(
+                seq.scored_ids[ov_start - pred_start : ov_end - pred_start],
+                dtype=torch.long,
+                device=row.device,
+            )
+            lp = torch.log_softmax(row, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+            lps.append(lp.cpu())
+        del out
+        release_gpu_cache(GPU_CACHE_FLUSH_SLACK_BYTES)
+    del past
+    return torch.cat(lps, dim=0)
+
+
 @torch.no_grad()
 def span_token_logprobs(model: Any, seq: TokenSeq) -> torch.Tensor:
     """Log-probabilities of the scored tokens, ``[span_len]`` float32 on CPU."""
+    if len(seq.input_ids) > EVAL_CHUNK_PREFILL_THRESHOLD:
+        return _span_token_logprobs_chunked(model, seq)
     logits = span_logits(model, seq).float()
     targets = torch.tensor(seq.scored_ids, dtype=torch.long, device=logits.device)
     lp = torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)

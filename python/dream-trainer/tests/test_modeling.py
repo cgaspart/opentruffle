@@ -142,3 +142,22 @@ def test_streaming_concatenate_streams_shards_in_order() -> None:
     with _streaming_load_guards(quantize=True):
         out = conv.convert("ngram_embedding.weight", model=meta)
     assert torch.equal(out["ngram_embedding.weight"], torch.cat([s0, s1, s2], dim=0))
+
+
+def test_chunked_prefill_matches_single_shot_on_peft_qwen4(tiny_base: Path) -> None:
+    from ot_dream.data import TokenSeq
+    from ot_dream.modeling import _span_token_logprobs_chunked, attach_candidate, span_token_logprobs
+    from ot_dream.targets import resolve_for_model
+
+    model = load_base_model(str(tiny_base), torch.device("cpu"), quantize=False)
+    targets = resolve_for_model(model, None)
+    peft_model = attach_candidate(model, list(targets.names), 4, 8, 0.0, None).eval()
+
+    torch.manual_seed(0)
+    ids = tuple(torch.randint(3, 200, (160,)).tolist())
+    for span_start in (150, 90, 50):
+        seq = TokenSeq(input_ids=ids, span_start=span_start)
+        full = span_token_logprobs(peft_model, seq)
+        chunked = _span_token_logprobs_chunked(peft_model, seq, chunk_size=64)
+        assert chunked.shape == full.shape
+        assert torch.allclose(chunked, full, atol=1e-4, rtol=1e-4)
