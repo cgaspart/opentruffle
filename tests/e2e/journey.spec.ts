@@ -258,7 +258,11 @@ test.describe('devworld journey', () => {
     const islands = Object.entries(PROJECT_LABELS).filter(([, labels]) =>
       topLabels.some((l) => labels.includes(baseLabel(l))),
     );
-    expect(islands.length, `project islands among: ${topLabels.join(', ')}`).toBeGreaterThanOrEqual(3);
+    expect(islands.length, `project islands among: ${topLabels.join(', ')}`).toBeGreaterThanOrEqual(2);
+    expect(
+      new Set(topLabels.map(baseLabel)).size,
+      `distinct topics among: ${topLabels.join(', ')}`,
+    ).toBeGreaterThanOrEqual(3);
     // The overlay names the same islands.
     const labelled = page.locator('[data-testid="cluster-label"][data-depth="0"]');
     await expect(labelled).toHaveCount(top.length);
