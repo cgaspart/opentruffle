@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,10 +75,18 @@ export const migrationSources = () => [
   speechPkg.speechMigrationSource(),
 ];
 
-/** The release version: `<release>/VERSION`, else this package's version. */
-export function readVersion(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  for (const f of [join(here, '../../../VERSION'), join(here, '../../VERSION')]) {
+/** Parse `git describe --tags --match 'v[0-9]*'` into SemVer (`v0.2.0` → `0.2.0`, `v0.2.0-3-gabc` → `0.2.0+3.gabc`). */
+export function parseGitDescribe(raw: string): string | null {
+  const s = raw.trim().replace(/^v/, '');
+  const ahead = /^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)-(\d+)-g([0-9a-f]+)$/.exec(s);
+  if (ahead) return `${ahead[1]}+${ahead[2]}.g${ahead[3]}`;
+  if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/.test(s)) return s;
+  return null;
+}
+
+/** The release version: `<release>/VERSION`, else package version, else git tag in a checkout. */
+export function readVersion(dir: string = dirname(fileURLToPath(import.meta.url))): string {
+  for (const f of [join(dir, '../../../VERSION'), join(dir, '../../VERSION')]) {
     try {
       const v = readFileSync(f, 'utf8').trim();
       if (/^\d+\.\d+\.\d+/.test(v)) return v;
@@ -85,11 +94,26 @@ export function readVersion(): string {
       // not a release layout
     }
   }
+  let pkgVersion: string | null = null;
   try {
-    return (JSON.parse(readFileSync(join(here, '../package.json'), 'utf8')) as { version: string }).version;
+    const v = (JSON.parse(readFileSync(join(dir, '../package.json'), 'utf8')) as { version?: string }).version;
+    if (v && v !== '0.0.0') return v;
+    if (v) pkgVersion = v;
   } catch {
-    return '0.0.0';
+    // no package.json next to the build
   }
+  try {
+    const described = execFileSync('git', ['-C', dir, 'describe', '--tags', '--match', 'v[0-9]*'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    });
+    const parsed = parseGitDescribe(described);
+    if (parsed) return parsed;
+  } catch {
+    // not a git checkout or no version tags
+  }
+  return pkgVersion ?? '0.0.0';
 }
 
 /** Callers that arrive while `fn` runs share its promise; the next call after it settles starts anew. */
@@ -144,7 +168,7 @@ export interface CoreOptions {
    */
   restart?: (() => void) | null;
   system?: Partial<Pick<SystemDeps, 'connector' | 'statusFile' | 'testTarget' | 'sysfs' | 'systemd' | 'recentLogs'>>;
-  updates?: Partial<Pick<UpdatesDeps, 'apiBase' | 'download' | 'repo'>>;
+  updates?: Partial<Pick<UpdatesDeps, 'apiBase' | 'download' | 'repo' | 'updateTarget'>>;
   /**
    * More built-in apps, offered next to the first-party connectors (a dev world's demo apps,
    * tests). Their bundle ids must not clash with the connectors'.

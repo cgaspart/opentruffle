@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,9 +6,17 @@ import { migrate, openDb } from '@opentruffle/db';
 import { createFakeClock, createMemoryLogger, createSettings } from '@opentruffle/kernel';
 import { type CardStore, type Notifier, OtConfig, type SettingsRepo } from '@opentruffle/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { migrationSources } from '../src/core.js';
+import { migrationSources, parseGitDescribe, readVersion } from '../src/core.js';
 import { createServerState } from '../src/state.js';
-import { compareVersions, releaseAssetName, UpdateError, Updates, updateCheckSeed } from '../src/updates.js';
+import {
+  compareVersions,
+  releaseAssetName,
+  resolveUpdateTarget,
+  UpdateError,
+  Updates,
+  type UpdateTarget,
+  updateCheckSeed,
+} from '../src/updates.js';
 import { type FakeRunner, fakeRunner } from './helpers.js';
 
 type CardInput = Parameters<CardStore['upsert']>[0];
@@ -20,7 +29,121 @@ describe('compareVersions', () => {
     expect(compareVersions('1.0.0', '1.0.1')).toBe(-1);
     expect(compareVersions('2.0.0-rc.1', '2.0.0')).toBe(-1);
     expect(compareVersions('2.0.0-rc.10', '2.0.0-rc.9')).toBe(1);
+    expect(compareVersions('0.2.0', '0.2.0+3.gabcdef1')).toBe(0);
+    expect(compareVersions('0.2.1', '0.2.0+3.gabcdef1')).toBe(1);
+    expect(compareVersions('0.3.0', '0.3.0-rc.1+2.g1234567')).toBe(1);
+    expect(compareVersions('0.3.0-rc.1', '0.3.0-rc.1+2.g1234567')).toBe(0);
     expect(compareVersions('0.0.0', 'garbage')).toBe(0);
+  });
+});
+
+describe('parseGitDescribe and readVersion', () => {
+  it('parses exact and ahead-of-tag git describe strings into SemVer', () => {
+    expect(parseGitDescribe('v0.2.0\n')).toBe('0.2.0');
+    expect(parseGitDescribe('v0.2.0-3-g1234abcd')).toBe('0.2.0+3.g1234abcd');
+    expect(parseGitDescribe('v0.3.0-rc.1')).toBe('0.3.0-rc.1');
+    expect(parseGitDescribe('v0.3.0-rc.1-4-gdeadbeef')).toBe('0.3.0-rc.1+4.gdeadbeef');
+    expect(parseGitDescribe('not-a-version')).toBeNull();
+  });
+
+  it('prefers VERSION file over package.json and resolves workspace git tag instead of 0.0.0', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ot-ver-'));
+    try {
+      mkdirSync(join(tmp, 'server', 'dist'), { recursive: true });
+      writeFileSync(join(tmp, 'VERSION'), '1.4.2\n');
+      writeFileSync(join(tmp, 'server', 'package.json'), JSON.stringify({ version: '0.0.0' }));
+      expect(readVersion(join(tmp, 'server', 'dist'))).toBe('1.4.2');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // Self-contained git repo (works even in shallow/tagless CI checkouts).
+    const gitTmp = mkdtempSync(join(tmpdir(), 'ot-ver-git-'));
+    try {
+      const distDir = join(gitTmp, 'packages', 'server', 'dist');
+      mkdirSync(distDir, { recursive: true });
+      writeFileSync(join(gitTmp, 'packages', 'server', 'package.json'), JSON.stringify({ version: '0.0.0' }));
+      const git = (...args: string[]) => execFileSync('git', ['-C', gitTmp, ...args], { stdio: 'ignore' });
+      git('init');
+      git('config', 'user.email', 'test@example.com');
+      git('config', 'user.name', 'Test');
+      git('add', '.');
+      git('commit', '-m', 'init');
+      expect(readVersion(distDir)).toBe('0.0.0');
+      git('tag', 'v0.2.0');
+      expect(readVersion(distDir)).toBe('0.2.0');
+      git('commit', '--allow-empty', '-m', 'next');
+      expect(readVersion(distDir)).toMatch(/^0\.2\.0\+1\.g[0-9a-f]+$/);
+    } finally {
+      rmSync(gitTmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('resolveUpdateTarget', () => {
+  it('resolves user local desktop unit from OT_UPDATE_UNIT even when engines.supervisor is none', () => {
+    const unitPath = '/home/alice/.config/systemd/user/opentruffle-local-update.service';
+    expect(
+      resolveUpdateTarget({
+        platform: 'linux',
+        supervisor: 'none',
+        env: { OT_UPDATE_UNIT: 'user:opentruffle-local-update.service' },
+        homeDir: '/home/alice',
+        fileExists: (p) => p === unitPath,
+      }),
+    ).toEqual({ user: true, unit: 'opentruffle-local-update.service' });
+
+    // Missing unit file returns null instead of advertising broken in-app updates.
+    expect(
+      resolveUpdateTarget({
+        platform: 'linux',
+        supervisor: 'none',
+        env: { OT_UPDATE_UNIT: 'user:opentruffle-local-update.service' },
+        homeDir: '/home/alice',
+        fileExists: () => false,
+      }),
+    ).toBeNull();
+
+    // Malformed / path-traversal values are rejected.
+    expect(
+      resolveUpdateTarget({
+        platform: 'linux',
+        supervisor: 'none',
+        env: { OT_UPDATE_UNIT: 'user:../evil.service' },
+        homeDir: '/home/alice',
+        fileExists: () => true,
+      }),
+    ).toBeNull();
+  });
+
+  it('requires opentruffle-update.service on disk for appliance supervisor=systemd installs', () => {
+    expect(
+      resolveUpdateTarget({
+        platform: 'linux',
+        supervisor: 'systemd',
+        env: {},
+        fileExists: (p) => p === '/etc/systemd/system/opentruffle-update.service',
+      }),
+    ).toEqual({ user: false, unit: 'opentruffle-update.service' });
+
+    // Desktop box with supervisor=systemd but no opentruffle-update.service and no OT_UPDATE_UNIT.
+    expect(
+      resolveUpdateTarget({
+        platform: 'linux',
+        supervisor: 'systemd',
+        env: {},
+        fileExists: () => false,
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveUpdateTarget({
+        platform: 'darwin',
+        supervisor: 'systemd',
+        env: { OT_UPDATE_UNIT: 'user:opentruffle-local-update.service' },
+        fileExists: () => true,
+      }),
+    ).toBeNull();
   });
 });
 
@@ -51,12 +174,21 @@ describe('Updates', () => {
     return new Response('nope', { status: 500 });
   }) as typeof fetch;
 
-  const updates = (o: { channel?: 'stable' | 'beta'; check?: boolean; download?: boolean } = {}) => {
+  const updates = (
+    o: {
+      channel?: 'stable' | 'beta';
+      check?: boolean;
+      download?: boolean;
+      updateTarget?: UpdateTarget | null;
+      supervisor?: 'systemd' | 'none';
+    } = {},
+  ) => {
     const clock = createFakeClock();
     const db = openDb();
     migrate(db, { sources: migrationSources(), now: () => clock.now() });
     const config = OtConfig.parse({
       data_dir: dataDir,
+      engines: { supervisor: o.supervisor ?? 'systemd' },
       updates: { check: o.check ?? true, channel: o.channel ?? 'stable' },
     });
     // As core does: the toml seeds the setting at first boot.
@@ -71,7 +203,7 @@ describe('Updates', () => {
       log: createMemoryLogger('error').log,
       run,
       fetch: fakeFetch,
-      download: o.download ?? true,
+      ...(o.updateTarget !== undefined ? { updateTarget: o.updateTarget } : { download: o.download ?? true }),
       apiBase: 'https://api.example',
       cards: () => ({ upsert: (c: CardInput) => cards.push(c) }) as unknown as CardStore,
       notifier: {
@@ -206,6 +338,29 @@ describe('Updates', () => {
       cmd: 'systemctl',
       args: ['start', '--no-block', 'opentruffle-update.service'],
     });
+  });
+
+  it('applies through systemctl --user for a local desktop update unit', async () => {
+    const u = updates({
+      supervisor: 'none',
+      updateTarget: { user: true, unit: 'opentruffle-local-update.service' },
+    });
+    expect(u.status().can_download).toBe(true);
+    await u.check();
+    run.on((cmd) => cmd === 'systemctl', {});
+    await u.apply();
+    expect(run.calls.at(-1)).toEqual({
+      cmd: 'systemctl',
+      args: ['--user', 'start', '--no-block', 'opentruffle-local-update.service'],
+    });
+  });
+
+  it('disables downloads when no update target is available even under supervisor=systemd', async () => {
+    const u = updates({ supervisor: 'systemd', updateTarget: null });
+    expect(u.status().can_download).toBe(false);
+    await u.check();
+    expect(u.status()).toMatchObject({ available: true, downloaded: false, can_download: false });
+    await expect(u.startDownload()).rejects.toMatchObject({ code: 'download_unsupported' });
   });
 
   it('stays quiet when disabled or air-gapped, unless forced (and never in air-gap)', async () => {

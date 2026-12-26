@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +12,7 @@ import { run } from './main.js';
  * /usr/local/bin runs it with the bundled Node); in the repo it is packages/cli/dist/ot.js.
  */
 
-/** The release's VERSION file (current/cli/ot.js → current/VERSION), else the package version. */
+/** The release's VERSION file (current/cli/ot.js → current/VERSION), else package version, else git tag. */
 function detectVersion(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   for (const f of [join(here, '..', 'VERSION'), join(here, '..', '..', 'VERSION')]) {
@@ -20,13 +21,29 @@ function detectVersion(): string {
       if (v) return v;
     }
   }
+  let pkgVersion: string | null = null;
   try {
     const pkg = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8')) as { version?: string };
-    if (pkg.version) return pkg.version;
+    if (pkg.version && pkg.version !== '0.0.0') return pkg.version;
+    if (pkg.version) pkgVersion = pkg.version;
   } catch {
     // no package.json next to the build
   }
-  return '0.0.0';
+  try {
+    const s = execFileSync('git', ['-C', here, 'describe', '--tags', '--match', 'v[0-9]*'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    })
+      .trim()
+      .replace(/^v/, '');
+    const ahead = /^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)-(\d+)-g([0-9a-f]+)$/.exec(s);
+    if (ahead) return `${ahead[1]}+${ahead[2]}.g${ahead[3]}`;
+    if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/.test(s)) return s;
+  } catch {
+    // not a git checkout or no version tags
+  }
+  return pkgVersion ?? '0.0.0';
 }
 
 const interrupts = new InterruptHub();
