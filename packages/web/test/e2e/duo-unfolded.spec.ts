@@ -158,6 +158,12 @@ test.describe('iPhone Duo unfolded portrait (669x867)', () => {
     await convo();
     await expect(page.getByTestId('thread-header')).toBeVisible();
     await expect(page.getByTestId('bottom-bar')).toBeVisible();
+    // Header scrim must stay a soft frost across tall top safe areas (no opaque 88% top slab).
+    const scrimBg = await page
+      .getByTestId('thread-header')
+      .evaluate((el) => getComputedStyle(el, '::before').backgroundImage);
+    expect(scrimBg).toContain('linear-gradient');
+    expect(scrimBg).not.toContain('0.88');
     const convoOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(convoOverflow).toBeLessThanOrEqual(0);
 

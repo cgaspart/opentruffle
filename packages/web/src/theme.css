@@ -435,9 +435,9 @@
 
 /* A floating header's scrim: whatever scrolls under the header is frosted (blurred and lightly
  * tinted with the canvas), so no message shows crisp behind the title or the buttons, while the
- * light pools still read through. It runs a little past the header and fades out there, so the
- * fade happens below the controls instead of across them. It is a pseudo-element so the mask
- * that fades it does not fade the header's own controls. */
+ * light pools still read through seamlessly behind tall top safe areas (Dynamic Island, iPhone Duo
+ * portrait). It runs 24px past the header's `pb-6` (48px below the controls) and fades out there
+ * so the fade happens below the controls instead of creating a hard band at `safe-area-inset-top`. */
 .header-scrim::before {
   content: "";
   position: absolute;
@@ -446,16 +446,14 @@
   pointer-events: none;
   background: linear-gradient(
     to bottom,
-    color-mix(in oklab, var(--canvas) 88%, transparent) 0,
-    color-mix(in oklab, var(--canvas) 88%, transparent) env(safe-area-inset-top, 0px),
-    color-mix(in oklab, var(--canvas) 44%, transparent) calc(env(safe-area-inset-top, 0px) + 10px),
-    color-mix(in oklab, var(--canvas) 34%, transparent) 60%,
+    color-mix(in oklab, var(--canvas) 44%, transparent) 0,
+    color-mix(in oklab, var(--canvas) 34%, transparent) calc(100% - 48px),
     transparent 100%
   );
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 60%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0, #000 60%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 48px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 48px), transparent 100%);
 }
 
 /* The same frosting under a bottom bar that long text scrolls beneath (Convo). Only the blur: the
