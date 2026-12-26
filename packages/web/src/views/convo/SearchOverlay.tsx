@@ -98,7 +98,7 @@ export function SearchOverlay() {
   return createPortal(
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex justify-center px-3 pt-[max(12px,env(safe-area-inset-top))] sm:pt-[12vh]">
+        <div className="safe-x fixed inset-x-0 top-0 bottom-[var(--keyboard-inset,0px)] z-50 flex justify-center pt-[max(12px,env(safe-area-inset-top))] pb-[max(12px,env(safe-area-inset-bottom))] sm:pt-[min(12dvh,5rem)] [@media(max-height:680px)]:pt-[max(12px,env(safe-area-inset-top))]">
           <motion.div
             className="absolute inset-0 bg-[var(--veil)] backdrop-blur-[3px]"
             initial={{ opacity: 0 }}
@@ -115,7 +115,7 @@ export function SearchOverlay() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -8, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 460, damping: 36 }}
-            className="glass-strong relative flex max-h-[min(640px,80dvh)] w-full max-w-[640px] flex-col self-start overflow-hidden rounded-[28px]"
+            className="glass-strong relative flex max-h-[min(640px,100%)] w-full max-w-[640px] flex-col self-start overflow-hidden rounded-[28px]"
             // The search's own keys first (Escape included), then the modal's, which keeps the key
             // from the page beneath.
             onKeyDown={(e) => {

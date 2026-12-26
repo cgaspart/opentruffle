@@ -55,6 +55,37 @@ function useAccent(): string {
   return accent;
 }
 
+/** Height and horizontal safe-area overshoot of the top bar, tracked with a ResizeObserver. */
+function useTopBarMetrics<T extends HTMLElement>(): [
+  (el: T | null) => void,
+  { height: number; left: number; right: number },
+] {
+  const [m, setM] = useState({ height: 0, left: 0, right: 0 });
+  const obs = useRef<ResizeObserver | null>(null);
+  const ref = useCallback((el: T | null) => {
+    obs.current?.disconnect();
+    obs.current = null;
+    if (!el) {
+      setM({ height: 0, left: 0, right: 0 });
+      return;
+    }
+    const read = () => {
+      const cs = getComputedStyle(el);
+      const height = Math.round(el.getBoundingClientRect().height);
+      const left = Math.max(0, Math.round((Number.parseFloat(cs.paddingLeft) || 0) - 12));
+      const right = Math.max(0, Math.round((Number.parseFloat(cs.paddingRight) || 0) - 12));
+      setM((cur) =>
+        cur.height === height && cur.left === left && cur.right === right ? cur : { height, left, right },
+      );
+    };
+    read();
+    const ro = new ResizeObserver(read);
+    ro.observe(el);
+    obs.current = ro;
+  }, []);
+  return [ref, m];
+}
+
 /** Height of an element, tracked with a ResizeObserver. */
 function useHeight<T extends HTMLElement>(): [(el: T | null) => void, number] {
   const [h, setH] = useState(0);
@@ -253,12 +284,18 @@ export function MapView() {
     [index, focusId, constellationId, highlight, peek?.id, accent],
   );
 
+  const [topBarRef, topBar] = useTopBarMetrics<HTMLDivElement>();
   const [sheetRef, sheetHeight] = useHeight<HTMLDivElement>();
   // A notice above the bar (the install hint on an iPhone) takes room the same way a sheet does.
   const barNotice = useUiStore((s) => s.barNotice);
   const insets = useMemo<Insets>(
-    () => ({ top: TOP_INSET, bottom: BOTTOM_BAR + barNotice + (sheetHeight > 0 ? sheetHeight + 8 : 0) }),
-    [sheetHeight, barNotice],
+    () => ({
+      top: Math.max(TOP_INSET, topBar.height + 12),
+      bottom: BOTTOM_BAR + barNotice + (sheetHeight > 0 ? sheetHeight + 8 : 0),
+      left: topBar.left,
+      right: topBar.right,
+    }),
+    [topBar.height, topBar.left, topBar.right, sheetHeight, barNotice],
   );
 
   /** Zoom to an item: into its leaf cluster when it has one (the card shows up), else to the dot. */
@@ -386,7 +423,10 @@ export function MapView() {
       >
         {body}
 
-        <div className="safe-top pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-between gap-2 px-3">
+        <div
+          ref={topBarRef}
+          className="safe-top safe-x pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-between gap-2"
+        >
           <div className="pointer-events-auto min-w-0">
             <Breadcrumb path={path} onGo={(id) => go(id)} />
           </div>
@@ -418,8 +458,11 @@ export function MapView() {
         </div>
 
         <div
-          className="pointer-events-none absolute inset-x-3 z-20 flex flex-col items-end gap-2 sm:left-auto"
-          style={{ top: 'calc(max(10px, env(safe-area-inset-top)) + 52px)', bottom: insets.bottom + 8 }}
+          className="pointer-events-none absolute right-[max(12px,env(safe-area-inset-right))] left-[max(12px,env(safe-area-inset-left))] z-20 flex flex-col items-end gap-2 sm:left-auto"
+          style={{
+            top: 'calc(max(10px, env(safe-area-inset-top)) + 52px)',
+            bottom: `calc(${insets.bottom + 8}px + var(--keyboard-inset, 0px))`,
+          }}
         >
           <AnimatePresence>
             {searchOpen ? <SearchPanel key="search" view={view} onPick={onPick} /> : null}

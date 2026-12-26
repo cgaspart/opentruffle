@@ -17,9 +17,9 @@ export const CANVAS_MAX = 1180;
 /** Vertical stagger of each column, in px (index = column). */
 export const STAGGER = [0, 46, 18, 62] as const;
 
-/** Columns for a canvas width: one on phones, up to four on wide screens. */
+/** Columns for a canvas width: one on phones, two on unfolded foldables/tablets, up to four on wide screens. */
 export function columnCount(width: number): number {
-  if (width < 620) return 1;
+  if (width < 560) return 1;
   if (width < 960) return 2;
   if (width < 1500) return 3;
   return 4;

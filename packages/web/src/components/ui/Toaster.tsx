@@ -28,7 +28,7 @@ function ToastItem({ t }: { t: Toast }) {
       exit={{ opacity: 0, y: -10, transition: { duration: 0.15 } }}
       transition={{ type: 'spring', stiffness: 500, damping: 36 }}
       role={t.tone === 'error' ? 'alert' : 'status'}
-      className="glass-strong pointer-events-auto flex w-[min(420px,calc(100vw-24px))] items-start gap-3 rounded-[22px] py-3 pr-0.5 pl-4"
+      className="glass-strong pointer-events-auto flex w-[min(420px,calc(100vw-max(24px,env(safe-area-inset-left)+env(safe-area-inset-right))))] items-start gap-3 rounded-[22px] py-3 pr-0.5 pl-4"
     >
       <Icon
         size={20}
@@ -77,7 +77,7 @@ export function Toaster() {
   return (
     <div
       aria-live="polite"
-      className="safe-top pointer-events-none fixed inset-x-0 top-0 z-[60] flex flex-col items-center gap-2 px-3"
+      className="safe-top safe-x pointer-events-none fixed inset-x-0 top-0 z-[60] flex flex-col items-center gap-2"
     >
       <AnimatePresence initial={false}>
         {toasts.map((t) => (

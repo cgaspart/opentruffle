@@ -375,7 +375,7 @@ function LogsPanel() {
               tabIndex={0}
               aria-label={`Log of ${r.unit}`}
               data-testid="log-lines"
-              className="max-h-[50vh] overflow-auto rounded-[16px] bg-[color-mix(in_oklab,var(--ink)_92%,transparent)] p-3 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-all text-canvas"
+              className="max-h-[50dvh] overflow-auto rounded-[16px] bg-[color-mix(in_oklab,var(--ink)_92%,transparent)] p-3 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-all text-canvas"
             >
               {r.lines.length ? r.lines.join('\n') : 'No log lines yet.'}
             </pre>

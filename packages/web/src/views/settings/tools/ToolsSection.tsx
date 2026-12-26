@@ -43,7 +43,7 @@ function CodeDialog({ name, onClose }: { name: string | null; onClose: () => voi
         <div className="flex flex-col gap-3">
           <p className="text-[14px] text-ink-2">{q.data.tool.description}</p>
           <pre
-            className="max-h-[60vh] overflow-auto rounded-[14px] bg-accent-soft px-3 py-2 font-mono text-[12.5px] whitespace-pre text-ink"
+            className="max-h-[60dvh] overflow-auto rounded-[14px] bg-accent-soft px-3 py-2 font-mono text-[12.5px] whitespace-pre text-ink"
             data-testid="tool-code"
           >
             {q.data.code || '(no code saved)'}

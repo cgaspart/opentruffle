@@ -163,14 +163,14 @@ export function CardFocus({
       {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: clicking the veil closes; Escape and the Close button are the keyboard path */}
       <div
         ref={scroller}
-        className="no-scrollbar absolute inset-0 overflow-y-auto overscroll-contain"
+        className="no-scrollbar absolute inset-x-0 top-0 bottom-[var(--keyboard-inset,0px)] overflow-y-auto overscroll-contain"
         onClick={(e) => {
           if (e.target === e.currentTarget || e.target === column.current) onClose();
         }}
       >
         <div
           ref={column}
-          className="safe-top mx-auto flex min-h-full w-full max-w-[640px] flex-col gap-4 px-3 pb-[calc(env(safe-area-inset-bottom)+120px)] sm:px-4"
+          className="safe-top mx-auto flex min-h-full w-full max-w-[640px] flex-col gap-4 pr-[max(0.75rem,env(safe-area-inset-right))] pb-[calc(env(safe-area-inset-bottom)+120px)] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1rem,env(safe-area-inset-left))]"
         >
           <motion.div
             className="flex items-center justify-between gap-2 pt-1"
@@ -226,7 +226,8 @@ export function CardFocus({
       </div>
 
       <motion.div
-        className="safe-bottom pointer-events-none fixed inset-x-0 bottom-0 px-3"
+        className="safe-bottom safe-x pointer-events-none fixed inset-x-0 bottom-[var(--keyboard-inset,0px)]"
+        data-testid="card-focus-bar"
         initial={reduce ? { opacity: 0 } : { opacity: 0, y: 16 }}
         animate={{ opacity: 1, y: 0 }}
         exit={reduce ? { opacity: 0 } : { opacity: 0, y: 16 }}

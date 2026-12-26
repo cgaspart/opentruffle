@@ -137,7 +137,7 @@ export function Dialog({
   return createPortal(
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center p-3 sm:items-center sm:p-6">
+        <div className="fixed inset-x-0 top-0 bottom-[var(--keyboard-inset,0px)] z-50 flex items-end justify-center pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:items-center sm:pt-[max(1.5rem,env(safe-area-inset-top))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] [@media(max-height:680px)]:pt-[max(0.75rem,env(safe-area-inset-top))] [@media(max-height:680px)]:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
           <motion.div
             className="absolute inset-0 bg-[var(--veil)] backdrop-blur-[2px]"
             initial={{ opacity: 0 }}
@@ -152,7 +152,10 @@ export function Dialog({
             aria-labelledby={id}
             tabIndex={-1}
             onKeyDown={onKeyDown}
-            className={cx('glass-strong relative w-full max-w-md rounded-[28px] p-5 outline-none sm:p-6', className)}
+            className={cx(
+              'glass-strong relative max-h-full w-full max-w-md overflow-y-auto overscroll-contain rounded-[28px] p-5 outline-none sm:p-6',
+              className,
+            )}
             initial={reduce ? { opacity: 0 } : { opacity: 0, y: 24, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={reduce ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.98 }}
@@ -165,7 +168,7 @@ export function Dialog({
               <div
                 className={cx(
                   'pointer-events-none sticky -top-1.5 z-10 -mt-1.5 mb-1.5 flex h-0 justify-end',
-                  closeButton === 'phone' && 'sm:hidden',
+                  closeButton === 'phone' && 'dialog-close-compact',
                 )}
               >
                 <IconButton
@@ -187,7 +190,7 @@ export function Dialog({
                 'mb-4 font-serif text-[22px] leading-tight',
                 hideTitle && 'sr-only',
                 // Room for the Close button beside the title.
-                dismissible && (closeButton === 'always' ? 'pr-10' : 'max-sm:pr-10'),
+                dismissible && (closeButton === 'always' ? 'pr-10' : 'dialog-title-compact'),
               )}
             >
               {title}
@@ -236,8 +239,8 @@ export function Drawer({
             tabIndex={-1}
             onKeyDown={onKeyDown}
             className={cx(
-              'glass-strong safe-top safe-bottom absolute top-0 bottom-0 flex w-[min(380px,88vw)] flex-col outline-none',
-              side === 'left' ? 'left-0 rounded-r-[28px]' : 'right-0 rounded-l-[28px]',
+              'glass-strong safe-top safe-bottom absolute top-0 bottom-0 flex w-[min(380px,calc(100vw-max(48px,env(safe-area-inset-left)+env(safe-area-inset-right))))] flex-col outline-none',
+              side === 'left' ? 'safe-left left-0 rounded-r-[28px]' : 'safe-right right-0 rounded-l-[28px]',
               className,
             )}
             initial={reduce ? { opacity: 0 } : { x: offset }}

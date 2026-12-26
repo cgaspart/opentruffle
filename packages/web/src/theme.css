@@ -42,6 +42,23 @@
     0 1px 0 rgb(255 255 255 / 0.6) inset, 0 12px 32px -12px rgb(50 36 110 / 0.28), 0 2px 6px -2px rgb(50 36 110 / 0.12);
   --pool-opacity: 0.85;
   --voice-level: 0;
+  --bar-fade: 40px;
+  --viewport-h: 100dvh;
+}
+
+/* Installed standalone/fullscreen PWAs have no dynamic browser toolbar; in iOS WebKit, `100dvh`
+ * with `viewport-fit=cover` + `black-translucent` can miscompute by `safe-area-inset-top` on cold
+ * launch and after rotation (WebKit #237961 / #254868), whereas `100vh` fills the physical screen. */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  :root {
+    --viewport-h: 100vh;
+  }
+}
+
+@media (max-height: 680px) {
+  :root {
+    --bar-fade: 24px;
+  }
 }
 
 :root[data-theme="dark"] {
@@ -142,6 +159,7 @@
 
 @layer base {
   html {
+    min-height: 100%;
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
@@ -149,8 +167,8 @@
   }
   body {
     margin: 0;
-    min-height: 100dvh;
-    background: var(--canvas);
+    min-height: var(--viewport-h);
+    background: transparent;
     color: var(--ink);
     font-family: var(--font-sans);
     font-size: 15px;
@@ -192,11 +210,15 @@
  * The canvas: three light pools. Mood is set on [data-mood] by the shell.
  * ------------------------------------------------------------------------- */
 
+/* Full-bleed viewport backdrop: `overflow: clip` avoids creating a scroll container on the fixed
+ * layer, and multi-stop radial gradients give the same soft falloff as a 60px Gaussian blur
+ * without giant offscreen GPU filter textures that clip or desync on iOS WebKit rotation. */
 .ot-canvas {
   position: fixed;
   inset: 0;
+  min-height: var(--viewport-h);
   z-index: 0;
-  overflow: hidden;
+  overflow: clip;
   background: radial-gradient(120% 80% at 50% 120%, var(--canvas-deep), transparent 70%), var(--canvas);
   pointer-events: none;
 }
@@ -204,7 +226,6 @@
 .ot-pool {
   position: absolute;
   border-radius: 50%;
-  filter: blur(60px);
   opacity: var(--pool-opacity);
   transition:
     opacity 900ms var(--ease-out-quint),
@@ -213,28 +234,46 @@
   will-change: transform;
 }
 .ot-pool--peach {
-  width: 62vmax;
-  height: 52vmax;
-  left: -18vmax;
-  top: -20vmax;
-  background: radial-gradient(closest-side, var(--peach), transparent);
+  width: 84vmax;
+  height: 74vmax;
+  left: -29vmax;
+  top: -31vmax;
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklab, var(--peach) 82%, transparent) 0%,
+    color-mix(in oklab, var(--peach) 48%, transparent) 34%,
+    color-mix(in oklab, var(--peach) 14%, transparent) 68%,
+    transparent 100%
+  );
   animation: ot-drift-a 38s ease-in-out infinite alternate;
 }
 .ot-pool--rose {
-  width: 48vmax;
-  height: 42vmax;
-  left: 32vw;
-  top: 38vh;
-  background: radial-gradient(closest-side, var(--rose), transparent);
+  width: 68vmax;
+  height: 62vmax;
+  left: calc(32vw - 10vmax);
+  top: calc(38vh - 10vmax);
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklab, var(--rose) 82%, transparent) 0%,
+    color-mix(in oklab, var(--rose) 48%, transparent) 34%,
+    color-mix(in oklab, var(--rose) 14%, transparent) 68%,
+    transparent 100%
+  );
   opacity: calc(var(--pool-opacity) * 0.55);
   animation: ot-drift-b 46s ease-in-out infinite alternate;
 }
 .ot-pool--violet {
-  width: 66vmax;
-  height: 58vmax;
-  right: -26vmax;
-  bottom: -30vmax;
-  background: radial-gradient(closest-side, var(--violet), transparent);
+  width: 88vmax;
+  height: 80vmax;
+  right: -37vmax;
+  bottom: -41vmax;
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklab, var(--violet) 82%, transparent) 0%,
+    color-mix(in oklab, var(--violet) 48%, transparent) 34%,
+    color-mix(in oklab, var(--violet) 14%, transparent) 68%,
+    transparent 100%
+  );
   animation: ot-drift-c 52s ease-in-out infinite alternate;
 }
 
@@ -243,9 +282,14 @@
   position: absolute;
   inset: -20%;
   opacity: 0;
-  background: linear-gradient(115deg, var(--peach), var(--rose), var(--violet), var(--peach));
+  background: linear-gradient(
+    115deg,
+    color-mix(in oklab, var(--peach) 80%, transparent),
+    color-mix(in oklab, var(--rose) 80%, transparent),
+    color-mix(in oklab, var(--violet) 80%, transparent),
+    color-mix(in oklab, var(--peach) 80%, transparent)
+  );
   background-size: 300% 300%;
-  filter: blur(40px) saturate(1.1);
   transition: opacity 700ms var(--ease-out-quint);
   mix-blend-mode: soft-light;
 }
@@ -267,7 +311,13 @@
   transform: scale(calc(1.05 + var(--voice-level) * 0.25));
 }
 [data-mood="attention"] .ot-pool--peach {
-  background: radial-gradient(closest-side, var(--amber), transparent);
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklab, var(--amber) 82%, transparent) 0%,
+    color-mix(in oklab, var(--amber) 48%, transparent) 34%,
+    color-mix(in oklab, var(--amber) 14%, transparent) 68%,
+    transparent 100%
+  );
   transform: scale(1.1);
 }
 
@@ -288,7 +338,7 @@
 }
 @keyframes ot-breathe {
   50% {
-    filter: blur(70px) brightness(1.12);
+    opacity: min(1, calc(var(--pool-opacity) * 1.15));
   }
 }
 @keyframes ot-sweep {
@@ -325,22 +375,69 @@
   }
 }
 
-/* These two stay outside the layers on purpose. They own the element's top / bottom padding and
- * beat Tailwind's utilities, so a `pt-*` / `py-*` written next to one has no effect: in a layer, a
- * stray `pt-4` would replace the notch inset instead of adding to it. A view that wants more room
- * than the minimum writes it out instead (`pt-[max(2.5rem,env(safe-area-inset-top))]`). */
+/* These stay outside the layers on purpose. They own the element's safe-area padding and beat
+ * Tailwind's utilities, so a stray `pt-4` / `px-3` written next to one cannot replace a notch or
+ * landscape side inset instead of adding to it. A view that wants more room than the minimum
+ * writes it out instead (`pt-[max(2.5rem,env(safe-area-inset-top))]`). */
 .safe-bottom {
   padding-bottom: max(12px, env(safe-area-inset-bottom));
 }
 .safe-top {
   padding-top: max(10px, env(safe-area-inset-top));
 }
+.safe-x {
+  padding-left: max(12px, env(safe-area-inset-left));
+  padding-right: max(12px, env(safe-area-inset-right));
+}
+.safe-x-page {
+  padding-left: max(16px, env(safe-area-inset-left));
+  padding-right: max(16px, env(safe-area-inset-right));
+}
+@media (width >= 40rem) {
+  .safe-x-page {
+    padding-left: max(24px, env(safe-area-inset-left));
+    padding-right: max(24px, env(safe-area-inset-right));
+  }
+}
+.safe-left {
+  padding-left: env(safe-area-inset-left, 0px);
+}
+.safe-right {
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Dialog close button for `closeButton="phone"`: keep it visible on touch devices (including
+ * unfolded foldables like iPhone Duo, whose width crosses 640px) and on short landscape screens
+ * where a tall dialog leaves little backdrop to tap. Hide it only on roomy pointer:fine viewports. */
+@media (width >= 40rem) and (height > 680px) and (pointer: fine) {
+  .dialog-close-compact {
+    display: none;
+  }
+}
+@media (width < 40rem), (height <= 680px), (pointer: coarse) {
+  .dialog-title-compact {
+    padding-right: 2.5rem;
+  }
+}
+
+/* Progressive enhancement for dual-screen foldables exposing the Viewport Segments API (e.g.
+ * iPhone Duo unfolded in book posture): align the two-column Home card canvas cleanly on either
+ * side of the physical hinge so no card straddles the crease. */
+@media (horizontal-viewport-segments: 2) {
+  .ot-fold-cards[data-columns="2"] {
+    display: grid;
+    grid-template-columns:
+      minmax(0, calc(env(viewport-segment-width 0 0) - max(1.5rem, env(safe-area-inset-left, 0px)) - 9px))
+      minmax(0, calc(env(viewport-segment-width 1 0) - max(1.5rem, env(safe-area-inset-right, 0px)) - 9px));
+    column-gap: max(18px, calc(env(viewport-segment-left 1 0) - env(viewport-segment-right 0 0) + 18px));
+  }
+}
 
 /* A floating header's scrim: whatever scrolls under the header is frosted (blurred and lightly
  * tinted with the canvas), so no message shows crisp behind the title or the buttons, while the
- * light pools still read through. It runs a little past the header and fades out there, so the
- * fade happens below the controls instead of across them. It is a pseudo-element so the mask
- * that fades it does not fade the header's own controls. */
+ * light pools still read through seamlessly behind tall top safe areas (Dynamic Island, iPhone Duo
+ * portrait). It runs 24px past the header's `pb-6` (48px below the controls) and fades out there
+ * so the fade happens below the controls instead of creating a hard band at `safe-area-inset-top`. */
 .header-scrim::before {
   content: "";
   position: absolute;
@@ -349,20 +446,18 @@
   pointer-events: none;
   background: linear-gradient(
     to bottom,
-    color-mix(in oklab, var(--canvas) 88%, transparent) 0,
-    color-mix(in oklab, var(--canvas) 88%, transparent) env(safe-area-inset-top, 0px),
-    color-mix(in oklab, var(--canvas) 44%, transparent) calc(env(safe-area-inset-top, 0px) + 10px),
-    color-mix(in oklab, var(--canvas) 34%, transparent) 60%,
+    color-mix(in oklab, var(--canvas) 44%, transparent) 0,
+    color-mix(in oklab, var(--canvas) 34%, transparent) calc(100% - 48px),
     transparent 100%
   );
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 60%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0, #000 60%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 48px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 48px), transparent 100%);
 }
 
 /* The same frosting under a bottom bar that long text scrolls beneath (Convo). Only the blur: the
- * tint is the bar's own, and the blur fades in over the bar's 40px gradient strip. */
+ * tint is the bar's own, and the blur fades in over the bar's gradient strip. */
 .bar-frost::before {
   content: "";
   position: absolute;
@@ -371,8 +466,8 @@
   pointer-events: none;
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 40px);
-  mask-image: linear-gradient(to bottom, transparent 0, #000 40px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 var(--bar-fade, 40px));
+  mask-image: linear-gradient(to bottom, transparent 0, #000 var(--bar-fade, 40px));
 }
 
 /* The composer's placeholder stays on one line (ellipsis), however long the assistant's name. */

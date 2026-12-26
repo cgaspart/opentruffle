@@ -33,7 +33,10 @@ function EmptyThread({ kind }: { kind: string | undefined }) {
   const { data: settings } = useSettings();
   const who = settings?.user_name?.trim();
   return (
-    <div className="mx-auto flex w-full max-w-[640px] flex-col items-start gap-4 px-6" data-testid="empty-thread">
+    <div
+      className="safe-x-page mx-auto flex w-full max-w-[640px] flex-col items-start gap-4"
+      data-testid="empty-thread"
+    >
       <OrbMark size={52} />
       <h2 className="font-serif text-[clamp(30px,6vw,44px)] leading-[1.08] tracking-[-0.02em] text-ink">
         {kind === 'private'
@@ -69,6 +72,7 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
   const interrupt = useInterrupt(threadId);
   const markRead = useMarkRead();
   const [atBottom, setAtBottom] = useState(true);
+  const [topInset, setTopInset] = useState(96);
   const [bottomInset, setBottomInset] = useState(120);
 
   useEffect(() => {
@@ -195,10 +199,10 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
     (isApiError(nodesQ.error, 404) || (threadsQ.isSuccess && !thread && threadId !== 0)) && !nodesQ.isLoading;
 
   return (
-    <div className="min-h-dvh" data-testid="convo" data-thread-id={threadId}>
-      <ThreadHeader thread={thread} threadId={threadId} />
+    <div className="min-h-[var(--viewport-h)]" data-testid="convo" data-thread-id={threadId}>
+      <ThreadHeader thread={thread} threadId={threadId} onHeight={setTopInset} />
       {missing ? (
-        <div className="flex min-h-dvh items-center justify-center px-6 text-center">
+        <div className="flex min-h-[var(--viewport-h)] items-center justify-center px-6 text-center">
           <div>
             <h2 className="font-serif text-[28px] text-ink">This conversation is gone</h2>
             <p className="mt-2 text-ink-2">It may have been reset. Main is always here.</p>
@@ -212,7 +216,7 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
           </div>
         </div>
       ) : nodesQ.isError && !nodesQ.data ? (
-        <div className="flex min-h-dvh items-center justify-center px-6 text-center">
+        <div className="flex min-h-[var(--viewport-h)] items-center justify-center px-6 text-center">
           <div>
             <h2 className="font-serif text-[26px] text-ink">Messages did not load</h2>
             <p className="mt-2 text-ink-2">{errorMessage(nodesQ.error)}</p>
@@ -239,7 +243,7 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
           jump={target}
           onJumpDone={onJumpDone}
           onJump={onJump}
-          topInset={96}
+          topInset={topInset}
           bottomInset={bottomInset}
           onAtBottomChange={setAtBottom}
           onRetry={onRetry}
