@@ -199,13 +199,22 @@
  * The canvas: three light pools. Mood is set on [data-mood] by the shell.
  * ------------------------------------------------------------------------- */
 
+/* Extend past all four edges so the blurred pools bleed seamlessly behind iOS / iPhone Duo's
+ * top status-bar inset (even on already-installed Home Screen PWAs where iOS offsets
+ * `position: fixed; top: 0` below the status area) and into rubber-band overscroll without a
+ * sharp horizontal cutoff. The inner stage keeps pool coordinates aligned to the viewport. */
 .ot-canvas {
   position: fixed;
-  inset: 0;
+  inset: -160px;
   z-index: 0;
   overflow: hidden;
   background: radial-gradient(120% 80% at 50% 120%, var(--canvas-deep), transparent 70%), var(--canvas);
   pointer-events: none;
+}
+
+.ot-canvas-stage {
+  position: absolute;
+  inset: 160px;
 }
 
 .ot-pool {

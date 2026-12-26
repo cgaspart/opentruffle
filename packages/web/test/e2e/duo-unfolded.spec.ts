@@ -165,5 +165,9 @@ test.describe('iPhone Duo unfolded portrait (669x867)', () => {
     await expect(page.getByRole('heading', { level: 1, name: 'Models' })).toBeVisible();
     const settingsOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(settingsOverflow).toBeLessThanOrEqual(0);
+
+    // Canvas bleeds above top: 0 (covering iOS standalone top status-bar inset) without overflow.
+    const canvasTop = await page.getByTestId('canvas').evaluate((el) => el.getBoundingClientRect().top);
+    expect(canvasTop).toBeLessThanOrEqual(-120);
   });
 });
