@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,8 +56,27 @@ describe('parseGitDescribe and readVersion', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-    // In this repository checkout (which has v* tags), readVersion() must not fall back to 0.0.0.
-    expect(readVersion()).not.toBe('0.0.0');
+
+    // Self-contained git repo (works even in shallow/tagless CI checkouts).
+    const gitTmp = mkdtempSync(join(tmpdir(), 'ot-ver-git-'));
+    try {
+      const distDir = join(gitTmp, 'packages', 'server', 'dist');
+      mkdirSync(distDir, { recursive: true });
+      writeFileSync(join(gitTmp, 'packages', 'server', 'package.json'), JSON.stringify({ version: '0.0.0' }));
+      const git = (...args: string[]) => execFileSync('git', ['-C', gitTmp, ...args], { stdio: 'ignore' });
+      git('init');
+      git('config', 'user.email', 'test@example.com');
+      git('config', 'user.name', 'Test');
+      git('add', '.');
+      git('commit', '-m', 'init');
+      expect(readVersion(distDir)).toBe('0.0.0');
+      git('tag', 'v0.2.0');
+      expect(readVersion(distDir)).toBe('0.2.0');
+      git('commit', '--allow-empty', '-m', 'next');
+      expect(readVersion(distDir)).toMatch(/^0\.2\.0\+1\.g[0-9a-f]+$/);
+    } finally {
+      rmSync(gitTmp, { recursive: true, force: true });
+    }
   });
 });
 

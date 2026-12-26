@@ -940,7 +940,14 @@ ot_local_update_result() {
   fi
   mkdir -p "$updates_dir"
   local tmp="$updates_dir/.last-result.json.tmp.$$"
-  "$OT_NODE_BIN" -e '
+  if ot_have jq; then
+    jq -n --argjson ok "$ok" --arg from "$from" --arg to "$to" --arg error "$error" \
+      --argjson at "$(($(date +%s) * 1000))" \
+      '{ok: $ok, from: $from, to: $to, error: (if $error == "" then null else $error end),
+        dream_doctor: null, finished_at: $at}' >"$tmp"
+    chmod 0644 "$tmp"
+  else
+    "$OT_NODE_BIN" -e '
 const fs = require("node:fs");
 const [out, ok, from, to, err] = process.argv.slice(1);
 const payload = {
@@ -953,6 +960,7 @@ const payload = {
 };
 fs.writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", { mode: 0o644 });
 ' "$tmp" "$ok" "$from" "$to" "$error"
+  fi
   mv -f "$tmp" "$out"
 }
 
@@ -985,11 +993,11 @@ ot_local_backup_db() {
     printf '%s' "$out"
     return 0
   fi
-  # Fallback when sqlite3 CLI is absent: copy after service stops is unsafe here; use raw copy if no WAL.
-  cp -f -- "$db" "$tmp" && zstd -q -T0 --rm -o "$out_tmp" "$tmp" >&2 && mv -f -- "$out_tmp" "$out" || {
+  # Fallback when sqlite3 CLI is absent: raw copy compressed with zstd.
+  if ! cp -f -- "$db" "$tmp" || ! zstd -q -T0 --rm -o "$out_tmp" "$tmp" >&2 || ! mv -f -- "$out_tmp" "$out"; then
     rm -f -- "$tmp" "$out_tmp"
     return 1
-  }
+  fi
   printf '%s' "$out"
 }
 
@@ -1077,30 +1085,26 @@ ot_local_rewrite_core_unit() {
     return 0
   fi
   local tmp="$unit_file.tmp.$$"
-  "$OT_NODE_BIN" -e '
-const fs = require("node:fs");
-const [src, dst, nodeBin, entry] = process.argv.slice(1);
-const lines = fs.readFileSync(src, "utf8").split(/\r?\n/);
-const execLine = `ExecStart=${nodeBin} --enable-source-maps ${entry}`;
-const updateEnv = "Environment=OT_UPDATE_UNIT=user:opentruffle-local-update.service";
-const hasUpdateEnv = lines.some((l) => l.startsWith("Environment=OT_UPDATE_UNIT="));
-let replacedExec = false;
-const out = [];
-for (const line of lines) {
-  if (line.startsWith("ExecStart=")) {
-    if (!hasUpdateEnv) out.push(updateEnv);
-    out.push(execLine);
-    replacedExec = true;
-  } else {
-    out.push(line);
-  }
-}
-if (!replacedExec) {
-  if (!hasUpdateEnv) out.push(updateEnv);
-  out.push(execLine);
-}
-fs.writeFileSync(dst, out.join("\n").replace(/\n*$/, "\n"), { mode: 0o644 });
-' "$unit_file" "$tmp" "$OT_NODE_BIN" "$server_entry"
+  local exec_line="ExecStart=$OT_NODE_BIN --enable-source-maps $server_entry"
+  local update_env='Environment=OT_UPDATE_UNIT=user:opentruffle-local-update.service'
+  local has_update_env=0
+  grep -q '^Environment=OT_UPDATE_UNIT=' "$unit_file" && has_update_env=1
+  awk -v exec_line="$exec_line" -v update_env="$update_env" -v has_env="$has_update_env" '
+    /^ExecStart=/ {
+      if (!has_env) { print update_env; has_env = 1 }
+      print exec_line
+      replaced = 1
+      next
+    }
+    { print }
+    END {
+      if (!replaced) {
+        if (!has_env) print update_env
+        print exec_line
+      }
+    }
+  ' "$unit_file" >"$tmp"
+  chmod 0644 "$tmp"
   mv -f "$tmp" "$unit_file"
 }
 
@@ -1124,16 +1128,16 @@ ot_local_release_fetch() {
     return 0
   fi
   mkdir -p "$out_dir"
-  curl -fL --retry 3 --retry-delay 2 --proto '=https,file' -sS -o "$sig.part" "$base_url/v$version/$asset.minisig" &&
-    mv -f "$sig.part" "$sig" || {
-      rm -f "$sig.part"
-      return 1
-    }
-  curl -fL --retry 3 --retry-delay 2 --proto '=https,file' -sS -o "$tarball.part" "$base_url/v$version/$asset" &&
-    mv -f "$tarball.part" "$tarball" || {
-      rm -f "$tarball.part"
-      return 1
-    }
+  if ! curl -fL --retry 3 --retry-delay 2 --proto '=https,file' -sS -o "$sig.part" "$base_url/v$version/$asset.minisig" ||
+    ! mv -f "$sig.part" "$sig"; then
+    rm -f "$sig.part"
+    return 1
+  fi
+  if ! curl -fL --retry 3 --retry-delay 2 --proto '=https,file' -sS -o "$tarball.part" "$base_url/v$version/$asset" ||
+    ! mv -f "$tarball.part" "$tarball"; then
+    rm -f "$tarball.part"
+    return 1
+  fi
   printf '%s' "$tarball"
 }
 
@@ -1143,7 +1147,12 @@ ot_local_latest_version() {
   url="${OT_RELEASE_LATEST_URL:-https://api.github.com/repos/$repo/releases/latest}"
   json=$(curl -fsSL --retry 3 --proto '=https,file' -H 'Accept: application/vnd.github+json' "$url") ||
     ot_die "cannot query the latest release from $url"
-  tag=$("$OT_NODE_BIN" -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(String(d.tag_name || "").replace(/^v/, ""));' "$json")
+  if ot_have jq; then
+    tag=$(jq -r '.tag_name // empty' <<<"$json")
+    tag=${tag#v}
+  else
+    tag=$("$OT_NODE_BIN" -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(String(d.tag_name || "").replace(/^v/, ""));' "$json")
+  fi
   ot_valid_release_version "$tag" || ot_die "unexpected release tag '$tag'"
   printf '%s' "$tag"
 }

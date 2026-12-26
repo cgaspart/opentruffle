@@ -236,7 +236,7 @@ $config"
   [[ "$output" == *'Environment=MOCK_PORT=7390'* ]]
 }
 
-# Build a synthetic release tarball and sign it with an ephemeral Ed25519 minisign key (pure Node).
+# Build a synthetic release tarball and sign it with an ephemeral Ed25519 minisign key.
 make_signed_local_release() {
   local version=$1 out_dir=$2 pub_file=$3
   local stage="$TEST_ROOT/rel-stage-$version"
@@ -247,7 +247,12 @@ make_signed_local_release() {
   printf '<!doctype html><title>%s</title>\n' "$version" >"$stage/web/app/index.html"
   local tarball="$out_dir/opentruffle-$version-linux-x64.tar.zst"
   tar -C "$stage" -cf - . | zstd -q -o "$tarball"
-  node -e '
+  if command -v minisign >/dev/null 2>&1; then
+    ot_test_keys
+    cp "$KEY_DIR/pub" "$pub_file"
+    minisign -S -s "$KEY_DIR/sec" -m "$tarball" -x "$tarball.minisig" -t "opentruffle $version test" </dev/null >/dev/null 2>&1
+  else
+    node -e '
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const [tarball, pubOut, version] = process.argv.slice(1);
@@ -266,6 +271,7 @@ fs.writeFileSync(
   `untrusted comment: signature\n${sigPayload}\ntrusted comment: ${tc}\n${globalSig}\n`,
 );
 ' "$tarball" "$pub_file" "$version"
+  fi
 }
 
 @test "root ./install.sh update --apply-staged verifies signature, swaps release, preserves unit Wants, and records last-result" {
@@ -292,16 +298,16 @@ UNIT
   make_signed_local_release 0.3.0 "$home/data/updates/0.3.0" "$home/config/minisign.pub"
   printf '0.3.0\n' >"$home/data/updates/staged"
 
-  ot_stub systemctl curl
+  ot_stub node systemctl curl
+  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
   export STUB_BODY_systemctl='exit 0'
   export STUB_BODY_curl='exit 0'
-  local real_node
-  real_node=$(command -v node)
+  local fake_node="$STUB_DIR/node"
 
   run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
     OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
     OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
-    OT_NODE_BIN="$real_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=5 \
+    OT_NODE_BIN="$fake_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=5 \
     bash "$REPO_ROOT/install.sh" update --apply-staged --yes
   [ "$status" -eq 0 ] || { echo "$output"; false; }
 
@@ -311,7 +317,7 @@ UNIT
   [ ! -e "$home/data/updates/staged" ]
   grep -q 'Wants=ot-searxng.service ot-browser.service custom-extra.service' "$home/units/opentruffle-local.service"
   grep -q "Environment=OT_UPDATE_UNIT=user:opentruffle-local-update.service" "$home/units/opentruffle-local.service"
-  grep -q "ExecStart=$real_node --enable-source-maps $home/data/current/server/main.js" "$home/units/opentruffle-local.service"
+  grep -q "ExecStart=$fake_node --enable-source-maps $home/data/current/server/main.js" "$home/units/opentruffle-local.service"
   grep -q "$home/data/current/cli/ot.js" "$home/bin/ot"
   [ "$(find "$home/data/backups" -name 'pre-update-*.sqlite.zst' | wc -l)" -eq 1 ]
   [ "$(jq -r '.ok' "$home/data/updates/last-result.json")" = "true" ]
@@ -337,16 +343,16 @@ UNIT
   make_signed_local_release 0.3.0 "$home/data/updates/0.3.0" "$home/config/minisign.pub"
   printf '0.3.0\n' >"$home/data/updates/staged"
 
-  ot_stub systemctl curl
+  ot_stub node systemctl curl
+  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
   export STUB_BODY_systemctl='exit 0'
   export STUB_BODY_curl='exit 1'
-  local real_node
-  real_node=$(command -v node)
+  local fake_node="$STUB_DIR/node"
 
   run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
     OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
     OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
-    OT_NODE_BIN="$real_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
+    OT_NODE_BIN="$fake_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
     bash "$REPO_ROOT/install.sh" update --apply-staged --yes
   [ "$status" -ne 0 ]
   [ ! -e "$home/data/current" ]
@@ -361,7 +367,7 @@ UNIT
   run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
     OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
     OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
-    OT_NODE_BIN="$real_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
+    OT_NODE_BIN="$fake_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
     bash "$REPO_ROOT/install.sh" update --apply-staged --yes
   [ "$status" -ne 0 ]
   [[ "$output" == *"signature verification FAILED"* ]]
@@ -376,7 +382,7 @@ UNIT
   run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
     OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
     OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
-    OT_NODE_BIN="$real_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
+    OT_NODE_BIN="$fake_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
     bash "$REPO_ROOT/install.sh" update --apply-staged --yes
   [ "$status" -ne 0 ]
   [[ "$output" == *"not newer than the installed 0.4.0"* ]]
