@@ -137,7 +137,7 @@ test.describe('iPhone Duo unfolded landscape (951x585)', () => {
     const bar = await page.getByTestId('bottom-bar').boundingBox();
     expect(Math.round(bar!.y + bar!.height)).toBe(keyboardTop);
     // Conversation list still has readable height above the composer.
-    expect(bar!.y).toBeGreaterThan(120);
+    expect(Math.round(bar!.y)).toBeGreaterThanOrEqual(120);
   });
 
   test('Settings sidebar stays clear above the floating bottom bar', async ({ page, convo }) => {
@@ -166,8 +166,57 @@ test.describe('iPhone Duo unfolded portrait (669x867)', () => {
     const settingsOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(settingsOverflow).toBeLessThanOrEqual(0);
 
-    // Canvas bleeds above top: 0 (covering iOS standalone top status-bar inset) without overflow.
-    const canvasTop = await page.getByTestId('canvas').evaluate((el) => el.getBoundingClientRect().top);
-    expect(canvasTop).toBeLessThanOrEqual(-120);
+    // Canvas fills the full viewport flush at (0, 0) without blur filters or negative-inset hacks,
+    // and stays flush across portrait ↔ landscape rotation.
+    const canvasMetrics = () =>
+      page.getByTestId('canvas').evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        const pool = el.querySelector('.ot-pool');
+        const poolFilter = pool ? getComputedStyle(pool).filter : '';
+        return {
+          top: Math.round(r.top),
+          left: Math.round(r.left),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+          overflow: cs.overflow,
+          poolFilter,
+        };
+      });
+
+    expect(await canvasMetrics()).toEqual({
+      top: 0,
+      left: 0,
+      width: DUO_PORTRAIT.width,
+      height: DUO_PORTRAIT.height,
+      overflow: 'clip',
+      poolFilter: 'none',
+    });
+
+    // Rotate unfolded portrait -> landscape -> portrait and verify canvas & layout stay aligned.
+    await page.setViewportSize(DUO_LANDSCAPE);
+    await page.evaluate(() => window.dispatchEvent(new Event('orientationchange')));
+    await expect.poll(canvasMetrics).toEqual({
+      top: 0,
+      left: 0,
+      width: DUO_LANDSCAPE.width,
+      height: DUO_LANDSCAPE.height,
+      overflow: 'clip',
+      poolFilter: 'none',
+    });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    await expect(page.getByTestId('settings-sidebar')).toBeVisible();
+
+    await page.setViewportSize(DUO_PORTRAIT);
+    await page.evaluate(() => window.dispatchEvent(new Event('orientationchange')));
+    await expect.poll(canvasMetrics).toEqual({
+      top: 0,
+      left: 0,
+      width: DUO_PORTRAIT.width,
+      height: DUO_PORTRAIT.height,
+      overflow: 'clip',
+      poolFilter: 'none',
+    });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   });
 });

@@ -46,7 +46,7 @@ export function AppShell() {
   }, [setSearch]);
 
   return (
-    <div className="relative min-h-dvh">
+    <div className="relative min-h-[var(--viewport-h)]">
       <GradientCanvas mood={mood} />
       <div className="relative z-10">
         <Outlet />

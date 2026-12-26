@@ -43,6 +43,16 @@
   --pool-opacity: 0.85;
   --voice-level: 0;
   --bar-fade: 40px;
+  --viewport-h: 100dvh;
+}
+
+/* Installed standalone/fullscreen PWAs have no dynamic browser toolbar; in iOS WebKit, `100dvh`
+ * with `viewport-fit=cover` + `black-translucent` can miscompute by `safe-area-inset-top` on cold
+ * launch and after rotation (WebKit #237961 / #254868), whereas `100vh` fills the physical screen. */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  :root {
+    --viewport-h: 100vh;
+  }
 }
 
 @media (max-height: 680px) {
@@ -149,6 +159,7 @@
 
 @layer base {
   html {
+    min-height: 100%;
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
@@ -156,8 +167,8 @@
   }
   body {
     margin: 0;
-    min-height: 100dvh;
-    background: var(--canvas);
+    min-height: var(--viewport-h);
+    background: transparent;
     color: var(--ink);
     font-family: var(--font-sans);
     font-size: 15px;
@@ -199,28 +210,22 @@
  * The canvas: three light pools. Mood is set on [data-mood] by the shell.
  * ------------------------------------------------------------------------- */
 
-/* Extend past all four edges so the blurred pools bleed seamlessly behind iOS / iPhone Duo's
- * top status-bar inset (even on already-installed Home Screen PWAs where iOS offsets
- * `position: fixed; top: 0` below the status area) and into rubber-band overscroll without a
- * sharp horizontal cutoff. The inner stage keeps pool coordinates aligned to the viewport. */
+/* Full-bleed viewport backdrop: `overflow: clip` avoids creating a scroll container on the fixed
+ * layer, and multi-stop radial gradients give the same soft falloff as a 60px Gaussian blur
+ * without giant offscreen GPU filter textures that clip or desync on iOS WebKit rotation. */
 .ot-canvas {
   position: fixed;
-  inset: -160px;
+  inset: 0;
+  min-height: var(--viewport-h);
   z-index: 0;
-  overflow: hidden;
+  overflow: clip;
   background: radial-gradient(120% 80% at 50% 120%, var(--canvas-deep), transparent 70%), var(--canvas);
   pointer-events: none;
-}
-
-.ot-canvas-stage {
-  position: absolute;
-  inset: 160px;
 }
 
 .ot-pool {
   position: absolute;
   border-radius: 50%;
-  filter: blur(60px);
   opacity: var(--pool-opacity);
   transition:
     opacity 900ms var(--ease-out-quint),
@@ -229,28 +234,46 @@
   will-change: transform;
 }
 .ot-pool--peach {
-  width: 62vmax;
-  height: 52vmax;
-  left: -18vmax;
-  top: -20vmax;
-  background: radial-gradient(closest-side, var(--peach), transparent);
+  width: 84vmax;
+  height: 74vmax;
+  left: -29vmax;
+  top: -31vmax;
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklab, var(--peach) 82%, transparent) 0%,
+    color-mix(in oklab, var(--peach) 48%, transparent) 34%,
+    color-mix(in oklab, var(--peach) 14%, transparent) 68%,
+    transparent 100%
+  );
   animation: ot-drift-a 38s ease-in-out infinite alternate;
 }
 .ot-pool--rose {
-  width: 48vmax;
-  height: 42vmax;
-  left: 32vw;
-  top: 38vh;
-  background: radial-gradient(closest-side, var(--rose), transparent);
+  width: 68vmax;
+  height: 62vmax;
+  left: calc(32vw - 10vmax);
+  top: calc(38vh - 10vmax);
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklab, var(--rose) 82%, transparent) 0%,
+    color-mix(in oklab, var(--rose) 48%, transparent) 34%,
+    color-mix(in oklab, var(--rose) 14%, transparent) 68%,
+    transparent 100%
+  );
   opacity: calc(var(--pool-opacity) * 0.55);
   animation: ot-drift-b 46s ease-in-out infinite alternate;
 }
 .ot-pool--violet {
-  width: 66vmax;
-  height: 58vmax;
-  right: -26vmax;
-  bottom: -30vmax;
-  background: radial-gradient(closest-side, var(--violet), transparent);
+  width: 88vmax;
+  height: 80vmax;
+  right: -37vmax;
+  bottom: -41vmax;
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklab, var(--violet) 82%, transparent) 0%,
+    color-mix(in oklab, var(--violet) 48%, transparent) 34%,
+    color-mix(in oklab, var(--violet) 14%, transparent) 68%,
+    transparent 100%
+  );
   animation: ot-drift-c 52s ease-in-out infinite alternate;
 }
 
@@ -259,9 +282,14 @@
   position: absolute;
   inset: -20%;
   opacity: 0;
-  background: linear-gradient(115deg, var(--peach), var(--rose), var(--violet), var(--peach));
+  background: linear-gradient(
+    115deg,
+    color-mix(in oklab, var(--peach) 80%, transparent),
+    color-mix(in oklab, var(--rose) 80%, transparent),
+    color-mix(in oklab, var(--violet) 80%, transparent),
+    color-mix(in oklab, var(--peach) 80%, transparent)
+  );
   background-size: 300% 300%;
-  filter: blur(40px) saturate(1.1);
   transition: opacity 700ms var(--ease-out-quint);
   mix-blend-mode: soft-light;
 }
@@ -283,7 +311,13 @@
   transform: scale(calc(1.05 + var(--voice-level) * 0.25));
 }
 [data-mood="attention"] .ot-pool--peach {
-  background: radial-gradient(closest-side, var(--amber), transparent);
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklab, var(--amber) 82%, transparent) 0%,
+    color-mix(in oklab, var(--amber) 48%, transparent) 34%,
+    color-mix(in oklab, var(--amber) 14%, transparent) 68%,
+    transparent 100%
+  );
   transform: scale(1.1);
 }
 
@@ -304,7 +338,7 @@
 }
 @keyframes ot-breathe {
   50% {
-    filter: blur(70px) brightness(1.12);
+    opacity: min(1, calc(var(--pool-opacity) * 1.15));
   }
 }
 @keyframes ot-sweep {

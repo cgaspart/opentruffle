@@ -197,7 +197,7 @@ export function HomeView() {
 
   return (
     <main
-      className="mx-auto min-h-dvh w-full pt-[max(1.5rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[calc(10rem+var(--bar-notice,0px))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pt-[max(2.5rem,env(safe-area-inset-top))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] [@media(max-height:680px)]:pt-[max(1rem,env(safe-area-inset-top))]"
+      className="mx-auto min-h-[var(--viewport-h)] w-full pt-[max(1.5rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[calc(10rem+var(--bar-notice,0px))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pt-[max(2.5rem,env(safe-area-inset-top))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] [@media(max-height:680px)]:pt-[max(1rem,env(safe-area-inset-top))]"
       style={{ maxWidth: CANVAS_MAX + 48 }}
       data-testid="home"
       data-state={q.isLoading ? 'loading' : q.isError && !q.data ? 'error' : empty ? 'empty' : 'ready'}

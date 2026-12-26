@@ -33,7 +33,7 @@ function ConvoIndex() {
   }, [node, data, isError, navigate]);
   if (node !== undefined) {
     return (
-      <div className="flex min-h-dvh items-center justify-center text-ink-3">
+      <div className="flex min-h-[var(--viewport-h)] items-center justify-center text-ink-3">
         <Spinner size={20} />
       </div>
     );

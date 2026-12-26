@@ -78,7 +78,7 @@ function Frame({ children, flush }: { children: React.ReactNode; flush?: boolean
     <main
       data-testid="settings"
       className={cx(
-        'safe-x-page mx-auto w-full max-w-[1100px] pt-[calc(env(safe-area-inset-top)+1rem)] sm:pt-[calc(env(safe-area-inset-top)+2rem)] [@media(max-height:680px)]:pt-[calc(env(safe-area-inset-top)+1rem)]',
+        'safe-x-page mx-auto w-full max-w-[1100px] pt-[max(1rem,calc(env(safe-area-inset-top)+0.5rem))] sm:pt-[max(2rem,calc(env(safe-area-inset-top)+0.5rem))] [@media(max-height:680px)]:pt-[max(1rem,calc(env(safe-area-inset-top)+0.5rem))]',
         !flush && BAR_ROOM,
       )}
     >
@@ -106,7 +106,7 @@ function Sidebar({ current }: { current?: string }) {
   return (
     <div
       data-testid="settings-sidebar"
-      className="sticky top-[calc(env(safe-area-inset-top)+2rem)] flex max-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-var(--bar-notice,0px)-9rem)] flex-col self-start [@media(max-height:680px)]:top-[calc(env(safe-area-inset-top)+1rem)] [@media(max-height:680px)]:max-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-var(--bar-notice,0px)-8rem)]"
+      className="sticky top-[max(2rem,calc(env(safe-area-inset-top)+0.5rem))] flex max-h-[calc(var(--viewport-h)-env(safe-area-inset-top)-env(safe-area-inset-bottom)-var(--bar-notice,0px)-9rem)] flex-col self-start [@media(max-height:680px)]:top-[max(1rem,calc(env(safe-area-inset-top)+0.5rem))] [@media(max-height:680px)]:max-h-[calc(var(--viewport-h)-env(safe-area-inset-top)-env(safe-area-inset-bottom)-var(--bar-notice,0px)-8rem)]"
     >
       {/* The line box matches the section title's (36px), so both titles share a baseline. */}
       <div className="mb-3 flex shrink-0 items-center justify-between gap-2">

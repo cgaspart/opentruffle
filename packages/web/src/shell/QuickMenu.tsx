@@ -184,7 +184,7 @@ export function QuickMenu({ open, onClose, lead }: { open: boolean; onClose: () 
           exit={{ opacity: 0, y: 6, scale: 0.98, transition: { duration: 0.12 } }}
           transition={{ type: 'spring', stiffness: 520, damping: 36 }}
           style={{ transformOrigin: 'bottom left' }}
-          className="glass-strong absolute bottom-[calc(100%+10px)] left-0 z-40 max-h-[calc(100dvh-env(safe-area-inset-top)-var(--keyboard-inset,0px)-6.5rem)] w-[min(300px,calc(100vw-max(24px,env(safe-area-inset-left)+env(safe-area-inset-right))))] overflow-y-auto overscroll-contain rounded-[24px] p-1.5 [@media(min-width:640px)_and_(max-height:680px)]:grid [@media(min-width:640px)_and_(max-height:680px)]:w-[min(520px,calc(100vw-max(24px,env(safe-area-inset-left)+env(safe-area-inset-right))))] [@media(min-width:640px)_and_(max-height:680px)]:grid-cols-2 [@media(min-width:640px)_and_(max-height:680px)]:gap-x-1"
+          className="glass-strong absolute bottom-[calc(100%+10px)] left-0 z-40 max-h-[calc(var(--viewport-h)-env(safe-area-inset-top)-var(--keyboard-inset,0px)-6.5rem)] w-[min(300px,calc(100vw-max(24px,env(safe-area-inset-left)+env(safe-area-inset-right))))] overflow-y-auto overscroll-contain rounded-[24px] p-1.5 [@media(min-width:640px)_and_(max-height:680px)]:grid [@media(min-width:640px)_and_(max-height:680px)]:w-[min(520px,calc(100vw-max(24px,env(safe-area-inset-left)+env(safe-area-inset-right))))] [@media(min-width:640px)_and_(max-height:680px)]:grid-cols-2 [@media(min-width:640px)_and_(max-height:680px)]:gap-x-1"
         >
           {items.map((item, i) => (
             <MenuRow

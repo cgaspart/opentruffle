@@ -207,9 +207,9 @@ export function LoginView() {
   const notSetUp = status.data && !status.data.setup_complete;
 
   return (
-    <div className="relative min-h-dvh">
+    <div className="relative min-h-[var(--viewport-h)]">
       <GradientCanvas mood={busy ? 'thinking' : 'idle'} />
-      <main className="safe-x-page relative z-10 mx-auto flex min-h-dvh w-full max-w-[440px] flex-col justify-center pt-[max(2.5rem,env(safe-area-inset-top))] pb-[max(2.5rem,env(safe-area-inset-bottom))] [@media(max-height:680px)]:pt-[max(1.25rem,env(safe-area-inset-top))] [@media(max-height:680px)]:pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+      <main className="safe-x-page relative z-10 mx-auto flex min-h-[var(--viewport-h)] w-full max-w-[440px] flex-col justify-center pt-[max(2.5rem,env(safe-area-inset-top))] pb-[max(2.5rem,env(safe-area-inset-bottom))] [@media(max-height:680px)]:pt-[max(1.25rem,env(safe-area-inset-top))] [@media(max-height:680px)]:pb-[max(1.25rem,env(safe-area-inset-bottom))]">
         {status.isLoading ? (
           <div className="flex justify-center text-ink-3">
             <Spinner size={22} />
