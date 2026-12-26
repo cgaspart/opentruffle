@@ -126,16 +126,18 @@ export function CardCanvas({
   return (
     <div
       ref={ref}
-      className="flex w-full items-start"
+      className="ot-fold-cards flex w-full items-start"
       style={{ gap: COLUMN_GAP }}
       data-testid="card-canvas"
       data-columns={columns}
     >
       {dealt.map((col, i) => (
         <div
-          // Columns are positional; placeStable keeps each card in the same column index.
-          // biome-ignore lint/suspicious/noArrayIndexKey: see above
-          key={i}
+          // Keyed by column count + position: within one column count, placeStable keeps each card
+          // in its column; when the count changes (e.g. folding/unfolding), swapping containers
+          // avoids duplicate exiting/entering cards across columns.
+          // biome-ignore lint/suspicious/noArrayIndexKey: positional columns
+          key={`${columns}-${i}`}
           className="flex min-w-0 flex-1 flex-col"
           style={{ gap: COLUMN_GAP, paddingTop: staggerFor(i, columns) }}
           data-testid="canvas-column"

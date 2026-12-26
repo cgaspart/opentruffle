@@ -1,7 +1,7 @@
 import type { Thread } from '@opentruffle/shared';
 import { CornersIn, GitBranch, ListBullets, MagnifyingGlass } from '@phosphor-icons/react';
 import { useNavigate } from '@tanstack/react-router';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { IconButton } from '../../components/ui/Button';
 import { useNode, useRenameThread, useThreads } from '../../lib/convo';
 import { threadTitle, unreadTotal } from '../../lib/convo-cache';
@@ -14,7 +14,15 @@ import { minimizeTarget } from './user-action';
  * Title (tap to rename), side-chat drawer, search and, top-right, minimize (§5.3 ThreadHeader):
  * the collapse icon folds the conversation back to Home, or into its card.
  */
-export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined; threadId: number }) {
+export function ThreadHeader({
+  thread,
+  threadId,
+  onHeight,
+}: {
+  thread: Thread | undefined;
+  threadId: number;
+  onHeight?: (height: number) => void;
+}) {
   const navigate = useNavigate();
   const setDrawer = useUiStore((s) => s.setDrawer);
   const setSearch = useUiStore((s) => s.setSearch);
@@ -23,10 +31,26 @@ export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
+  const onHeightRef = useRef(onHeight);
+  onHeightRef.current = onHeight;
   const unreadElsewhere = unreadTotal(threads, threadId);
   const title = thread ? threadTitle(thread) : threadId === 0 ? 'Main' : '…';
   const canRename = !!thread && thread.kind !== 'main' && thread.kind !== 'private';
   const { data: parent } = useNode(thread?.parent_node_id ?? null);
+
+  useLayoutEffect(() => {
+    const el = headerRef.current;
+    if (!el || !onHeightRef.current || typeof ResizeObserver === 'undefined') return;
+    const report = () => {
+      const h = Math.round(el.getBoundingClientRect().height);
+      if (h > 0) onHeightRef.current?.(Math.max(80, h + 8));
+    };
+    report();
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     if (editing) inputRef.current?.select();
@@ -43,8 +67,12 @@ export function ThreadHeader({ thread, threadId }: { thread: Thread | undefined;
   };
 
   return (
-    <header className="header-scrim pointer-events-none fixed inset-x-0 top-0 z-20" data-testid="thread-header">
-      <div className="safe-top px-3 pb-6">
+    <header
+      ref={headerRef}
+      className="header-scrim pointer-events-none fixed inset-x-0 top-0 z-20"
+      data-testid="thread-header"
+    >
+      <div className="safe-top safe-x pb-6">
         {/* The side groups share the leftover width equally, so the title sits on the screen's
             centre line (one button on the left, two on the right) until it needs the room. */}
         <div className="pointer-events-auto mx-auto flex max-w-[820px] items-start gap-2">

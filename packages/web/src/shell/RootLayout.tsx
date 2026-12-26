@@ -5,6 +5,7 @@ import { useEffect } from 'react';
 import { Toaster } from '../components/ui/Toaster';
 import { onUnauthorized } from '../lib/api';
 import { forgetEventCursor } from '../lib/events';
+import { useKeyboardInset } from '../lib/keyboard';
 import { useMeetingStore } from '../lib/meeting';
 import { qk } from '../lib/query';
 import { useRunStore, useStreamStore } from '../lib/stores';
@@ -14,6 +15,8 @@ import { useConvoUi } from '../views/convo/store';
 export function RootLayout() {
   const qc = useQueryClient();
   const router = useRouter();
+  // Keep `--keyboard-inset` live across every view and overlay (Convo, CardFocus, Search, Dialogs).
+  useKeyboardInset();
   useEffect(
     () =>
       onUnauthorized(() => {

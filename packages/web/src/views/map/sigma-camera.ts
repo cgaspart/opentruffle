@@ -7,10 +7,12 @@ import { fitRatio, HOME_LABEL_ROOM, HOME_MARGIN, homeRatio, MAX_CAMERA_RATIO, MI
  * normalisation sigma applied to the graph.
  */
 
-/** Screen space kept clear of the map's content: breadcrumb above, Ask bar below. */
+/** Screen space kept clear of the map's content: breadcrumb above, Ask bar below, side safe areas. */
 export interface Insets {
   top: number;
   bottom: number;
+  left?: number;
+  right?: number;
 }
 
 export interface Circle {

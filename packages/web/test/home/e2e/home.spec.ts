@@ -570,4 +570,55 @@ test.describe('talking to a card', () => {
     await expect(focusLayer(page)).toHaveCount(0);
     await expect(canvasCard(page, 'card_money')).toHaveCount(0);
   });
+
+  test('uses two columns on iPhone Duo unfolded portrait and landscape, and lifts CardFocus above the keyboard', async ({
+    page,
+    home,
+  }) => {
+    await page.addInitScript(() => {
+      const vv = Object.assign(new EventTarget(), {
+        width: window.innerWidth,
+        height: window.innerHeight,
+        offsetTop: 0,
+        offsetLeft: 0,
+        pageTop: 0,
+        pageLeft: 0,
+        scale: 1,
+      });
+      Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => vv });
+      (window as unknown as { keyboard(px: number): void }).keyboard = (px) => {
+        vv.width = window.innerWidth;
+        vv.height = window.innerHeight - px;
+        vv.dispatchEvent(new Event('resize'));
+      };
+    });
+
+    // Unfolded portrait (both Safari 669x867 and native 626x890) renders 2 balanced columns.
+    await page.setViewportSize({ width: 626, height: 890 });
+    await home({ only: ['card_money', 'card_briefing', 'card_event', 'card_action'] });
+    await expect(page.getByTestId('card-canvas')).toHaveAttribute('data-columns', '2');
+
+    await page.setViewportSize({ width: 669, height: 867 });
+    await expect(page.getByTestId('card-canvas')).toHaveAttribute('data-columns', '2');
+
+    // Folded outer display (382x580) collapses cleanly to 1 column.
+    await page.setViewportSize({ width: 382, height: 580 });
+    await expect(page.getByTestId('card-canvas')).toHaveAttribute('data-columns', '1');
+
+    // Unfolded landscape (951x585) expands back to 2 columns.
+    await page.setViewportSize({ width: 951, height: 585 });
+    await expect(page.getByTestId('card-canvas')).toHaveAttribute('data-columns', '2');
+
+    // Opening a card in unfolded landscape keeps CardAskBar above an iOS-style keyboard.
+    await canvasCard(page, 'card_money').getByTestId('card-open').click();
+    await expect(focusLayer(page)).toBeVisible();
+    await page.evaluate(() => (window as unknown as { keyboard(px: number): void }).keyboard(260));
+    const keyboardTop = 585 - 260;
+    await expect
+      .poll(async () => {
+        const box = await focusLayer(page).getByTestId('card-focus-bar').boundingBox();
+        return box ? Math.round(box.y + box.height) : 999;
+      })
+      .toBeLessThanOrEqual(keyboardTop);
+  });
 });

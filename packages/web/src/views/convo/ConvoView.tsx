@@ -33,7 +33,10 @@ function EmptyThread({ kind }: { kind: string | undefined }) {
   const { data: settings } = useSettings();
   const who = settings?.user_name?.trim();
   return (
-    <div className="mx-auto flex w-full max-w-[640px] flex-col items-start gap-4 px-6" data-testid="empty-thread">
+    <div
+      className="safe-x-page mx-auto flex w-full max-w-[640px] flex-col items-start gap-4"
+      data-testid="empty-thread"
+    >
       <OrbMark size={52} />
       <h2 className="font-serif text-[clamp(30px,6vw,44px)] leading-[1.08] tracking-[-0.02em] text-ink">
         {kind === 'private'
@@ -69,6 +72,7 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
   const interrupt = useInterrupt(threadId);
   const markRead = useMarkRead();
   const [atBottom, setAtBottom] = useState(true);
+  const [topInset, setTopInset] = useState(96);
   const [bottomInset, setBottomInset] = useState(120);
 
   useEffect(() => {
@@ -196,7 +200,7 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
 
   return (
     <div className="min-h-dvh" data-testid="convo" data-thread-id={threadId}>
-      <ThreadHeader thread={thread} threadId={threadId} />
+      <ThreadHeader thread={thread} threadId={threadId} onHeight={setTopInset} />
       {missing ? (
         <div className="flex min-h-dvh items-center justify-center px-6 text-center">
           <div>
@@ -239,7 +243,7 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
           jump={target}
           onJumpDone={onJumpDone}
           onJump={onJump}
-          topInset={96}
+          topInset={topInset}
           bottomInset={bottomInset}
           onAtBottomChange={setAtBottom}
           onRetry={onRetry}

@@ -161,7 +161,10 @@ describe('links', () => {
 describe('masonry', () => {
   it('picks columns by width', () => {
     expect(columnCount(390)).toBe(1);
+    // Unfolded iPhone Duo portrait inner canvas (~578–621px) and landscape (~842–903px) both get 2 columns.
+    expect(columnCount(578)).toBe(2);
     expect(columnCount(700)).toBe(2);
+    expect(columnCount(903)).toBe(2);
     expect(columnCount(1180)).toBe(3);
     expect(columnCount(1600)).toBe(4);
     expect(staggerFor(1, 1)).toBe(0);

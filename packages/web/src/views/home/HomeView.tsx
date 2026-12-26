@@ -49,7 +49,7 @@ function Greeting({ now }: { now: number }) {
   const timeZone = useUserTimeZone();
   const date = formatLongDate(now, undefined, timeZone);
   return (
-    <header className="mb-6 flex items-start justify-between gap-3 px-1 sm:mb-8">
+    <header className="mb-6 flex items-start justify-between gap-3 px-1 sm:mb-8 [@media(max-height:680px)]:mb-4">
       <div className="min-w-0">
         <p className="text-[12.5px] font-medium tracking-[0.04em] text-ink-3 uppercase">{date}</p>
         <h1 className="mt-1 font-serif text-[30px] leading-[1.1] tracking-[-0.015em] text-ink sm:text-[34px]">
@@ -105,7 +105,7 @@ function Skeleton() {
       {[0, 1, 2].map((col) => (
         <div
           key={col}
-          className="flex min-w-0 flex-1 flex-col gap-[18px] max-[619px]:[&:nth-child(n+2)]:hidden max-[959px]:[&:nth-child(3)]:hidden"
+          className="flex min-w-0 flex-1 flex-col gap-[18px] max-[559px]:[&:nth-child(n+2)]:hidden max-[959px]:[&:nth-child(3)]:hidden"
           style={{ paddingTop: [0, 46, 18][col] }}
         >
           {heights.slice(col * 2, col * 2 + 2).map((h) => (
@@ -197,7 +197,7 @@ export function HomeView() {
 
   return (
     <main
-      className="mx-auto min-h-dvh w-full px-3 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[calc(10rem+var(--bar-notice,0px))] sm:px-6 sm:pt-[max(2.5rem,env(safe-area-inset-top))]"
+      className="mx-auto min-h-dvh w-full pt-[max(1.5rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[calc(10rem+var(--bar-notice,0px))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pt-[max(2.5rem,env(safe-area-inset-top))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] [@media(max-height:680px)]:pt-[max(1rem,env(safe-area-inset-top))]"
       style={{ maxWidth: CANVAS_MAX + 48 }}
       data-testid="home"
       data-state={q.isLoading ? 'loading' : q.isError && !q.data ? 'error' : empty ? 'empty' : 'ready'}

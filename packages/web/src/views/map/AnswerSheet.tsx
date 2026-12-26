@@ -52,7 +52,7 @@ export function AnswerSheet({
       animate={{ opacity: 1, y: 0 }}
       exit={reduce ? { opacity: 0 } : { opacity: 0, y: 12 }}
       transition={{ type: 'spring', stiffness: 420, damping: 36 }}
-      className="glass-strong flex max-h-[min(46dvh,420px)] flex-col overflow-hidden rounded-[26px]"
+      className="glass-strong flex max-h-[min(46dvh,calc(100dvh-var(--keyboard-inset,0px)-11rem),420px)] flex-col overflow-hidden rounded-[26px] [@media(max-height:680px)]:max-h-[min(38dvh,calc(100dvh-var(--keyboard-inset,0px)-10rem),260px)]"
       aria-label="Map answer"
       data-testid="map-answer"
       data-phase={answer.phase}

@@ -57,7 +57,7 @@ export function SourcesChip({ citations }: { citations: Citation[] }) {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 4 }}
             transition={{ duration: 0.16 }}
-            className="glass-strong absolute bottom-[calc(100%+8px)] left-0 z-20 max-h-[50vh] w-[min(380px,calc(100vw-32px))] overflow-y-auto rounded-[22px] p-1.5"
+            className="glass-strong absolute bottom-[calc(100%+8px)] left-0 z-20 max-h-[min(50dvh,calc(100dvh-var(--keyboard-inset,0px)-10rem))] w-[min(380px,calc(100vw-max(32px,env(safe-area-inset-left)+env(safe-area-inset-right)+16px)))] overflow-y-auto rounded-[22px] p-1.5"
           >
             {citations.map((c, i) => {
               const canJump = c.node_id !== undefined && c.thread_id !== undefined;

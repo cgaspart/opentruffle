@@ -19,14 +19,18 @@ export function keyboardInset(
   return inset >= MIN_KEYBOARD_PX ? inset : 0;
 }
 
+let activeKeyboardWatchers = 0;
+
 /**
  * Keeps `--keyboard-inset` on <html> at the keyboard's height (0 without one), so fixed bottom UI
- * (the bottom bar, Convo's message list) can stay above it.
+ * (the bottom bar, Convo's message list, dialogs, CardFocus) can stay above it. Safe to call in
+ * multiple mounted components; only the last unmount removes the CSS variable.
  */
 export function useKeyboardInset(): void {
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
+    activeKeyboardWatchers += 1;
     const root = document.documentElement;
     let last = -1;
     const update = () => {
@@ -43,7 +47,11 @@ export function useKeyboardInset(): void {
       vv.removeEventListener('resize', update);
       vv.removeEventListener('scroll', update);
       window.removeEventListener('resize', update);
-      root.style.removeProperty('--keyboard-inset');
+      activeKeyboardWatchers -= 1;
+      if (activeKeyboardWatchers <= 0) {
+        activeKeyboardWatchers = 0;
+        root.style.removeProperty('--keyboard-inset');
+      }
     };
   }, []);
 }

@@ -34,6 +34,17 @@ interface Upload {
 const RUN_MODE_PREF = 'composer.run-mode';
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
+/**
+ * Maximum height of the auto-growing composer textarea for the visible viewport height. On short
+ * viewports (e.g. an unfolded foldable in landscape with the iOS keyboard open), keep enough room
+ * above the composer for the conversation to stay readable.
+ */
+export function composerMaxHeight(viewportHeight: number): number {
+  if (viewportHeight <= 0) return 160;
+  if (viewportHeight > 480) return Math.round(viewportHeight * 0.38);
+  return Math.max(64, Math.min(Math.round(viewportHeight * 0.32), Math.round(viewportHeight - 160)));
+}
+
 function ReplyPreview({ nodeId, onClear }: { nodeId: number; onClear: () => void }) {
   const { data: node } = useNode(nodeId);
   return (
@@ -152,23 +163,35 @@ export function Composer({
       return;
     }
     el.style.height = '0px';
-    el.style.height = `${Math.min(el.scrollHeight, Math.round(window.innerHeight * 0.38))}px`;
+    const vh = window.visualViewport?.height ?? window.innerHeight;
+    el.style.height = `${Math.min(el.scrollHeight, composerMaxHeight(vh))}px`;
   }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure whenever the text or placeholder changes
   useLayoutEffect(fit, [text, placeholder, fit]);
-  // The same text wraps differently at another width (rotation, a resized window, the composer
-  // growing a Stop button while a reply runs).
+  // The same text wraps differently at another width (rotation, fold/unfold, a resized window,
+  // the composer growing a Stop button while a reply runs), and the visible height shrinks when
+  // the iOS on-screen keyboard opens.
   useEffect(() => {
     const el = areaRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
+    if (!el) return;
     let width = el.clientWidth;
-    const ro = new ResizeObserver(() => {
-      if (el.clientWidth === width) return;
-      width = el.clientWidth;
-      fit();
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
+    const ro =
+      typeof ResizeObserver === 'undefined'
+        ? null
+        : new ResizeObserver(() => {
+            if (el.clientWidth === width) return;
+            width = el.clientWidth;
+            fit();
+          });
+    ro?.observe(el);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', fit);
+    window.addEventListener('resize', fit);
+    return () => {
+      ro?.disconnect();
+      vv?.removeEventListener('resize', fit);
+      window.removeEventListener('resize', fit);
+    };
   }, [fit]);
 
   useEffect(() => {
@@ -442,7 +465,7 @@ export function Composer({
             onPaste={onPaste}
             placeholder={placeholder}
             enterKeyHint={isTouchPrimary() ? 'enter' : 'send'}
-            className="composer-field no-scrollbar max-h-[38vh] min-h-10 min-w-0 flex-1 resize-none bg-transparent px-1 py-[9px] text-[16px] leading-[22px] text-ink outline-none placeholder:text-ink-3"
+            className="composer-field no-scrollbar max-h-[38dvh] min-h-10 min-w-0 flex-1 resize-none bg-transparent px-1 py-[9px] text-[16px] leading-[22px] text-ink outline-none placeholder:text-ink-3"
           />
           {/* On a phone, Stop and Send together leave no room for the text: the mic steps aside
               until the draft is sent or cleared. */}

@@ -131,20 +131,23 @@ export function Constellation({
       laidOutFor.current = ins;
       const at = { cameraState: ref.camera };
       const center = sigma.graphToViewport({ x: cluster.x, y: cluster.y }, at);
-      const card = width < 640 ? CARD_SMALL : CARD;
+      const card = width < 640 || height < 640 ? CARD_SMALL : CARD;
       const seeds = cards.map((it) => {
         if (it.x === null || it.y === null) return { id: it.id, x: 0, y: 0 };
         const p = sigma.graphToViewport({ x: it.x, y: it.y }, at);
         return { id: it.id, x: p.x - center.x, y: p.y - center.y };
       });
       // The cards fill the free band (below the breadcrumb and any people strip, above the Ask
-      // bar and any paging pill), centred in it whatever the camera's framing.
+      // bar and any paging pill, and inside any horizontal safe areas), centred in it whatever
+      // the camera's framing.
+      const left = SIDE_MARGIN + (ins.left ?? 0);
+      const right = width - SIDE_MARGIN - (ins.right ?? 0);
       const top = ins.top + reserve.current.top + BAND_MARGIN;
       const bottom = height - ins.bottom - reserve.current.bottom - BAND_MARGIN;
-      const band = { x: width / 2, y: top + Math.max(0, bottom - top) / 2 };
+      const band = { x: left + Math.max(0, right - left) / 2, y: top + Math.max(0, bottom - top) / 2 };
       const room = { w: card.w * DEPTH_GROWTH, h: card.h * DEPTH_GROWTH };
       const fitted = fitConstellation(seeds, room, {
-        halfW: Math.max(room.w / 2, (width / 2 - SIDE_MARGIN) / DEPTH_SPREAD),
+        halfW: Math.max(room.w / 2, Math.max(0, right - left) / 2 / DEPTH_SPREAD),
         halfH: Math.max(room.h / 2, Math.max(0, bottom - top) / 2 / DEPTH_SPREAD),
       });
       const pos = new Map<string, Coordinates>();
@@ -176,10 +179,18 @@ export function Constellation({
   // squeezed into the strip that used to be above it.
   useEffect(() => {
     const used = laidOutFor.current;
-    if (!used || (used.top === insets.top && used.bottom === insets.bottom)) return;
+    if (
+      !used ||
+      (used.top === insets.top &&
+        used.bottom === insets.bottom &&
+        (used.left ?? 0) === (insets.left ?? 0) &&
+        (used.right ?? 0) === (insets.right ?? 0))
+    ) {
+      return;
+    }
     const t = setTimeout(() => relay.current?.(), INSETS_SETTLE_MS);
     return () => clearTimeout(t);
-  }, [insets.top, insets.bottom]);
+  }, [insets.top, insets.bottom, insets.left, insets.right]);
 
   // Follow the camera on every frame (placed before paint so new cards never flash at 0,0).
   useLayoutEffect(() => {

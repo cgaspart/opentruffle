@@ -85,8 +85,8 @@ export function BottomBarFrame({
       )}
       data-testid="bottom-bar"
     >
-      <div className="h-10 bg-gradient-to-b from-transparent to-[color-mix(in_oklab,var(--canvas)_70%,transparent)]" />
-      <div className="safe-bottom bg-[color-mix(in_oklab,var(--canvas)_70%,transparent)] px-3">
+      <div className="h-[var(--bar-fade,40px)] bg-gradient-to-b from-transparent to-[color-mix(in_oklab,var(--canvas)_70%,transparent)]" />
+      <div className="safe-bottom safe-x bg-[color-mix(in_oklab,var(--canvas)_70%,transparent)]">
         <div className="pointer-events-auto mx-auto flex max-w-[820px] flex-col gap-2">
           <InstallHint />
           <ConnectionPill />

@@ -40,6 +40,8 @@ export function ClusterLabels({
   const reduce = useReducedMotion() ?? false;
   const insetTop = insets.top;
   const insetBottom = insets.bottom;
+  const insetLeft = insets.left ?? 0;
+  const insetRight = insets.right ?? 0;
 
   useEffect(() => {
     const update = () => {
@@ -83,9 +85,9 @@ export function ClusterLabels({
       const placed = placeLabels(
         order.map((s) => ({ id: s.c.id, x: s.p.x, y: s.p.y, ...sizes.get(s.c.id)! })),
         {
-          left: 6,
+          left: 6 + insetLeft,
           top: Math.min(insetTop, height / 3),
-          right: width - 6,
+          right: width - 6 - insetRight,
           bottom: height - Math.min(insetBottom, height / 3),
         },
       );
@@ -109,7 +111,7 @@ export function ClusterLabels({
       sigma.off('afterRender', update);
       sigma.off('resize', update);
     };
-  }, [sigma, candidates, index, focusDepth, insetTop, insetBottom, accentCluster]);
+  }, [sigma, candidates, index, focusDepth, insetTop, insetBottom, insetLeft, insetRight, accentCluster]);
 
   return (
     <motion.div

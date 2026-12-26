@@ -78,7 +78,7 @@ function Frame({ children, flush }: { children: React.ReactNode; flush?: boolean
     <main
       data-testid="settings"
       className={cx(
-        'mx-auto w-full max-w-[1100px] px-4 pt-[calc(env(safe-area-inset-top)+1rem)] sm:px-6 sm:pt-[calc(env(safe-area-inset-top)+2rem)]',
+        'safe-x-page mx-auto w-full max-w-[1100px] pt-[calc(env(safe-area-inset-top)+1rem)] sm:pt-[calc(env(safe-area-inset-top)+2rem)] [@media(max-height:680px)]:pt-[calc(env(safe-area-inset-top)+1rem)]',
         !flush && BAR_ROOM,
       )}
     >
@@ -104,7 +104,10 @@ function Sidebar({ current }: { current?: string }) {
     else if (a.bottom > b.bottom - 24) box.scrollTop += a.bottom - b.bottom + 32;
   }, [current]);
   return (
-    <div className="sticky top-[calc(env(safe-area-inset-top)+2rem)] flex max-h-[calc(100dvh-env(safe-area-inset-top)-7.5rem)] flex-col self-start">
+    <div
+      data-testid="settings-sidebar"
+      className="sticky top-[calc(env(safe-area-inset-top)+2rem)] flex max-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-var(--bar-notice,0px)-9rem)] flex-col self-start [@media(max-height:680px)]:top-[calc(env(safe-area-inset-top)+1rem)] [@media(max-height:680px)]:max-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-var(--bar-notice,0px)-8rem)]"
+    >
       {/* The line box matches the section title's (36px), so both titles share a baseline. */}
       <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
         <Link to="/settings" className="block px-3 font-serif text-[36px] leading-[1.08] text-ink">
@@ -269,7 +272,7 @@ export function SettingsIndex() {
         </div>
       </div>
       {wide ? (
-        <div className="grid grid-cols-[250px_1fr] gap-8">
+        <div className="grid grid-cols-[220px_1fr] gap-5 lg:grid-cols-[250px_1fr] lg:gap-8">
           <SectionNav />
           <Overview />
         </div>
@@ -313,7 +316,7 @@ export function SettingsSectionPage() {
     // height of the page to stay in.
     <Frame flush={wide}>
       {wide ? (
-        <div className="grid grid-cols-[250px_1fr] gap-8">
+        <div className="grid grid-cols-[220px_1fr] gap-5 lg:grid-cols-[250px_1fr] lg:gap-8">
           <Sidebar current={section?.id} />
           <div className={cx('min-w-0', BAR_ROOM)}>{body}</div>
         </div>

@@ -252,7 +252,7 @@ export function MessageList({
           </div>
         ) : (
           <div
-            className="relative mx-auto w-full max-w-[760px] px-4 sm:px-6"
+            className="safe-x-page relative mx-auto w-full max-w-[760px]"
             style={{ height: virtualizer.getTotalSize() }}
           >
             {hasMore || loadingOlder ? (
@@ -271,7 +271,7 @@ export function MessageList({
                   key={vi.key}
                   data-index={vi.index}
                   ref={virtualizer.measureElement}
-                  className="absolute inset-x-4 sm:inset-x-6"
+                  className="absolute right-[max(1rem,env(safe-area-inset-right))] left-[max(1rem,env(safe-area-inset-left))] sm:right-[max(1.5rem,env(safe-area-inset-right))] sm:left-[max(1.5rem,env(safe-area-inset-left))]"
                   style={{ transform: `translateY(${vi.start}px)` }}
                 >
                   {renderRow(row, row.kind === 'assistant' && runActive && row.runId === activeRunId, onJump, onRetry)}

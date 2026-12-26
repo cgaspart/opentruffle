@@ -321,11 +321,11 @@ export function Loaded<T>({
 }
 
 /**
- * Settings dialogs can be taller than a phone screen (the schedule builder, install prompts). The
- * shared Dialog does not cap its height, so these keep it inside the viewport and scroll within.
+ * Settings dialogs can be taller than a phone or unfolded-landscape screen (the schedule builder,
+ * install prompts). Keep them bounded to the dialog container (which already subtracts safe areas
+ * and the on-screen keyboard) and scroll within.
  */
-export const SCROLL_DIALOG =
-  'max-h-[calc(100dvh-1.5rem)] overflow-y-auto overscroll-contain sm:max-h-[calc(100dvh-3rem)]';
+export const SCROLL_DIALOG = 'max-h-full overflow-y-auto overscroll-contain';
 
 /** A confirmation dialog for destructive or consequential actions. */
 export function ConfirmDialog({

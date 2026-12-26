@@ -47,7 +47,7 @@ export function DreamDetailSheet({ selected, overview, items, onClose }: DreamDe
       title={title}
       // Nothing in a night's sheet closes it, so it keeps the dialog's Close button at every width.
       closeButton="always"
-      className="max-h-[88dvh] overflow-y-auto overscroll-contain sm:max-w-xl"
+      className="max-h-[min(88dvh,100%)] overflow-y-auto overscroll-contain sm:max-w-xl"
     >
       {selected === BASE_SELECTION ? (
         <BaseDetail overview={overview} onDone={onClose} />
