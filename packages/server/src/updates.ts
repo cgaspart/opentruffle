@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
+import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -135,10 +136,11 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
   return buf.toString('utf8');
 }
 
-/** Compare `a` and `b` as semver (prerelease < release); NaN-safe. */
+/** Compare `a` and `b` as semver (prerelease < release, +build ignored); NaN-safe. */
 export function compareVersions(a: string, b: string): number {
   const parse = (v: string) => {
-    const [core = '', pre] = v.replace(/^v/, '').split('-', 2) as [string, string | undefined];
+    const noBuild = v.replace(/^v/, '').split('+', 1)[0] ?? '';
+    const [core = '', pre] = noBuild.split('-', 2) as [string, string | undefined];
     return { nums: core.split('.').map((n) => Number.parseInt(n, 10) || 0), pre };
   };
   const x = parse(a);
@@ -221,6 +223,55 @@ export type UpdateStatus = UpdateInfo &
 /** The asset name of a release tarball (deploy/lib/release.sh ot_release_asset_name). */
 export const releaseAssetName = (v: string) => `opentruffle-${v}-linux-x64.tar.zst`;
 
+/** Systemd unit that applies a staged release (system appliance or user local desktop). */
+export interface UpdateTarget {
+  /** Whether to pass `--user` to `systemctl`. */
+  user: boolean;
+  /** Unit name (e.g. `opentruffle-update.service` or `opentruffle-local-update.service`). */
+  unit: string;
+}
+
+export interface UpdateTargetOptions {
+  platform?: NodeJS.Platform;
+  supervisor?: OtConfig['engines']['supervisor'];
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+  fileExists?: (path: string) => boolean;
+}
+
+const UPDATE_UNIT_RE = /^(?:(user|system):)?([A-Za-z0-9@._-]+\.service)$/;
+
+/**
+ * Resolve which systemd update unit (if any) can apply a staged release on this box:
+ * - `OT_UPDATE_UNIT=user:<unit>` (set by `opentruffle-local.service`) → user unit when present.
+ * - `OT_UPDATE_UNIT=[system:]<unit>` → system unit when present.
+ * - Otherwise, on Linux with `engines.supervisor = "systemd"`, the appliance's
+ *   `opentruffle-update.service` when installed.
+ */
+export function resolveUpdateTarget(o: UpdateTargetOptions = {}): UpdateTarget | null {
+  if ((o.platform ?? process.platform) !== 'linux') return null;
+  const env = o.env ?? process.env;
+  const exists = o.fileExists ?? existsSync;
+  const userUnitDir = join(env.XDG_CONFIG_HOME || join(o.homeDir ?? homedir(), '.config'), 'systemd', 'user');
+  const hasSystemUnit = (unit: string) =>
+    exists(join('/etc/systemd/system', unit)) || exists(join('/usr/lib/systemd/system', unit));
+
+  const raw = env.OT_UPDATE_UNIT?.trim();
+  if (raw) {
+    const m = UPDATE_UNIT_RE.exec(raw);
+    if (!m) return null;
+    const user = m[1] === 'user';
+    const unit = m[2]!;
+    if (user) return exists(join(userUnitDir, unit)) ? { user: true, unit } : null;
+    return hasSystemUnit(unit) ? { user: false, unit } : null;
+  }
+
+  if (o.supervisor === 'systemd' && hasSystemUnit('opentruffle-update.service')) {
+    return { user: false, unit: 'opentruffle-update.service' };
+  }
+  return null;
+}
+
 interface Stored {
   latest: string | null;
   notes: string | null;
@@ -252,8 +303,10 @@ export interface UpdatesDeps {
   /** Where resolveUpdateRepo looks (tests); default the process environment and opentruffle.toml. */
   repoSource?: Omit<UpdateRepoOptions, 'log'>;
   apiBase?: string;
-  /** Download and stage new releases (default: on Linux under systemd). */
+  /** Download and stage new releases (default: when a systemd update unit is installed). */
   download?: boolean;
+  /** Override the systemd update unit (tests); default resolved via `resolveUpdateTarget`. */
+  updateTarget?: UpdateTarget | null;
   /** `systemctl` binary (default 'systemctl'). */
   systemctl?: string;
 }
@@ -327,9 +380,16 @@ export class Updates {
     };
   }
 
-  /** Core downloads and stages releases itself (default: on Linux under systemd). */
+  private updateTarget(): UpdateTarget | null {
+    if (this.d.updateTarget !== undefined) return this.d.updateTarget;
+    if (this.d.download === true) return { user: false, unit: 'opentruffle-update.service' };
+    if (this.d.download === false) return null;
+    return resolveUpdateTarget({ supervisor: this.d.config.engines.supervisor });
+  }
+
+  /** Core downloads and stages releases itself when a systemd update unit is installed. */
   canDownload(): boolean {
-    return this.d.download ?? (process.platform === 'linux' && this.d.config.engines.supervisor === 'systemd');
+    return this.d.download ?? this.updateTarget() !== null;
   }
 
   /** info() plus the download state (UpdateStatus). */
@@ -762,11 +822,14 @@ export class Updates {
           ? `no downloaded update to apply; this box does not download releases itself, update it with: ${MANUAL_UPDATE_HINT}`
           : 'no downloaded update to apply',
       );
+    const target = this.updateTarget();
+    if (!target)
+      throw new UpdateError('apply_failed', `no update service is installed; update it with: ${MANUAL_UPDATE_HINT}`);
     const cmd = this.d.systemctl ?? 'systemctl';
-    const args = ['start', '--no-block', 'opentruffle-update.service'];
+    const args = target.user ? ['--user', 'start', '--no-block', target.unit] : ['start', '--no-block', target.unit];
     const r = await this.d.run(cmd, args, { timeoutMs: 30_000 });
     if (r.code !== 0) throw new UpdateError('apply_failed', commandError(cmd, args, r));
-    this.d.log.info('update apply started', { version: info.latest });
+    this.d.log.info('update apply started', { version: info.latest, unit: target.unit, user: target.user });
     return info;
   }
 }

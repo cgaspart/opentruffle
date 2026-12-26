@@ -13,6 +13,7 @@ export {
   type CoreOptions,
   createCore,
   migrationSources,
+  parseGitDescribe,
   readVersion,
   SERVER_MIGRATIONS_DIR,
   serverMigrationSource,
@@ -39,4 +40,11 @@ export {
   SystemService,
   writeProfileRecord,
 } from './system.js';
-export { compareVersions, UpdateError, Updates } from './updates.js';
+export {
+  compareVersions,
+  resolveUpdateTarget,
+  UpdateError,
+  Updates,
+  type UpdateTarget,
+  type UpdateTargetOptions,
+} from './updates.js';

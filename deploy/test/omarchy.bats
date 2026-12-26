@@ -105,8 +105,11 @@ setup() {
     bash "$REPO_ROOT/install.sh" --dry-run
   [ "$status" -eq 0 ] || { echo "$output"; false; }
   [[ "$output" == *"opentruffle.toml"* ]]
+  [[ "$output" == *"minisign.pub"* ]]
   [[ "$output" == *"opentruffle-local-mock.service"* ]]
   [[ "$output" == *"opentruffle-local.service"* ]]
+  [[ "$output" == *"OT_UPDATE_UNIT=user:opentruffle-local-update.service"* ]]
+  [[ "$output" == *"opentruffle-local-update.service"* ]]
   [[ "$output" == *"omarchy-webapp-install opentruffle http://127.0.0.1:7300 opentruffle"* ]]
   # Voice models, web search and the browser are part of a desktop install.
   [[ "$output" == *"ot models pull --only stt,vad,tts"* ]]
@@ -231,4 +234,150 @@ $config"
   touch "$TEST_ROOT/existing/units/opentruffle-local-mock.service"
   desktop_reinstall <<<"$config"
   [[ "$output" == *'Environment=MOCK_PORT=7390'* ]]
+}
+
+# Build a synthetic release tarball and sign it with an ephemeral Ed25519 minisign key (pure Node).
+make_signed_local_release() {
+  local version=$1 out_dir=$2 pub_file=$3
+  local stage="$TEST_ROOT/rel-stage-$version"
+  mkdir -p "$stage/server" "$stage/cli" "$stage/web/app" "$out_dir"
+  printf '%s\n' "$version" >"$stage/VERSION"
+  printf '// server %s\n' "$version" >"$stage/server/main.js"
+  printf '// cli %s\n' "$version" >"$stage/cli/ot.js"
+  printf '<!doctype html><title>%s</title>\n' "$version" >"$stage/web/app/index.html"
+  local tarball="$out_dir/opentruffle-$version-linux-x64.tar.zst"
+  tar -C "$stage" -cf - . | zstd -q -o "$tarball"
+  node -e '
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const [tarball, pubOut, version] = process.argv.slice(1);
+const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+const rawPub = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+const keyId = crypto.randomBytes(8);
+const pubPayload = Buffer.concat([Buffer.from("Ed", "latin1"), keyId, rawPub]).toString("base64");
+fs.writeFileSync(pubOut, `untrusted comment: test release key\n${pubPayload}\n`);
+const hash = crypto.createHash("blake2b512").update(fs.readFileSync(tarball)).digest();
+const sig = crypto.sign(null, hash, privateKey);
+const sigPayload = Buffer.concat([Buffer.from("ED", "latin1"), keyId, sig]).toString("base64");
+const tc = `opentruffle ${version} test`;
+const globalSig = crypto.sign(null, Buffer.concat([sig, Buffer.from(tc, "utf8")]), privateKey).toString("base64");
+fs.writeFileSync(
+  tarball + ".minisig",
+  `untrusted comment: signature\n${sigPayload}\ntrusted comment: ${tc}\n${globalSig}\n`,
+);
+' "$tarball" "$pub_file" "$version"
+}
+
+@test "root ./install.sh update --apply-staged verifies signature, swaps release, preserves unit Wants, and records last-result" {
+  local home="$TEST_ROOT/update-ok"
+  mkdir -p "$home/config" "$home/data/updates/0.3.0" "$home/data/db" "$home/bin" "$home/units"
+  cat >"$home/config/opentruffle.toml" <<'TOML'
+[server]
+host = "127.0.0.1"
+port = 7355
+TOML
+  cat >"$home/units/opentruffle-local.service" <<'UNIT'
+[Unit]
+Description=opentruffle personal AI server (local desktop)
+Wants=ot-searxng.service ot-browser.service custom-extra.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node --enable-source-maps /old/repo/packages/server/dist/main.js
+UNIT
+  printf '#!/bin/sh\nexec /usr/bin/node /old/repo/packages/cli/dist/ot.js "$@"\n' >"$home/bin/ot"
+  chmod 0755 "$home/bin/ot"
+  sqlite3 "$home/data/db/opentruffle.sqlite" "CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('ok');"
+
+  make_signed_local_release 0.3.0 "$home/data/updates/0.3.0" "$home/config/minisign.pub"
+  printf '0.3.0\n' >"$home/data/updates/staged"
+
+  ot_stub systemctl curl
+  export STUB_BODY_systemctl='exit 0'
+  export STUB_BODY_curl='exit 0'
+  local real_node
+  real_node=$(command -v node)
+
+  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
+    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
+    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
+    OT_NODE_BIN="$real_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=5 \
+    bash "$REPO_ROOT/install.sh" update --apply-staged --yes
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+
+  # Release activated, staged file cleared, DB backed up, custom Wants preserved.
+  [ "$(readlink "$home/data/current")" = "releases/0.3.0" ]
+  [ "$(cat "$home/data/current/VERSION")" = "0.3.0" ]
+  [ ! -e "$home/data/updates/staged" ]
+  grep -q 'Wants=ot-searxng.service ot-browser.service custom-extra.service' "$home/units/opentruffle-local.service"
+  grep -q "Environment=OT_UPDATE_UNIT=user:opentruffle-local-update.service" "$home/units/opentruffle-local.service"
+  grep -q "ExecStart=$real_node --enable-source-maps $home/data/current/server/main.js" "$home/units/opentruffle-local.service"
+  grep -q "$home/data/current/cli/ot.js" "$home/bin/ot"
+  [ "$(find "$home/data/backups" -name 'pre-update-*.sqlite.zst' | wc -l)" -eq 1 ]
+  [ "$(jq -r '.ok' "$home/data/updates/last-result.json")" = "true" ]
+  [ "$(jq -r '.to' "$home/data/updates/last-result.json")" = "0.3.0" ]
+  grep -q 'curl .*http://127.0.0.1:7355/api/auth/status' "$STUB_LOG"
+}
+
+@test "root ./install.sh update --apply-staged rolls back on failed health check and refuses bad signatures or downgrades" {
+  local home="$TEST_ROOT/update-rb"
+  mkdir -p "$home/config" "$home/data/updates/0.3.0" "$home/data/db" "$home/bin" "$home/units"
+  printf '[server]\nport = 7356\n' >"$home/config/opentruffle.toml"
+  cat >"$home/units/opentruffle-local.service" <<'UNIT'
+[Unit]
+Description=opentruffle local
+
+[Service]
+ExecStart=/usr/bin/node --enable-source-maps /old/repo/packages/server/dist/main.js
+UNIT
+  printf '#!/bin/sh\nexec /usr/bin/node /old/repo/packages/cli/dist/ot.js "$@"\n' >"$home/bin/ot"
+  chmod 0755 "$home/bin/ot"
+  sqlite3 "$home/data/db/opentruffle.sqlite" "CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('before');"
+
+  make_signed_local_release 0.3.0 "$home/data/updates/0.3.0" "$home/config/minisign.pub"
+  printf '0.3.0\n' >"$home/data/updates/staged"
+
+  ot_stub systemctl curl
+  export STUB_BODY_systemctl='exit 0'
+  export STUB_BODY_curl='exit 1'
+  local real_node
+  real_node=$(command -v node)
+
+  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
+    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
+    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
+    OT_NODE_BIN="$real_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
+    bash "$REPO_ROOT/install.sh" update --apply-staged --yes
+  [ "$status" -ne 0 ]
+  [ ! -e "$home/data/current" ]
+  grep -q '/old/repo/packages/server/dist/main.js' "$home/units/opentruffle-local.service"
+  grep -q '/old/repo/packages/cli/dist/ot.js' "$home/bin/ot"
+  [ "$(jq -r '.ok' "$home/data/updates/last-result.json")" = "false" ]
+  [ ! -e "$home/data/updates/staged" ]
+
+  # Tampered tarball must be rejected before touching anything.
+  printf 'tampered' >>"$home/data/updates/0.3.0/opentruffle-0.3.0-linux-x64.tar.zst"
+  printf '0.3.0\n' >"$home/data/updates/staged"
+  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
+    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
+    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
+    OT_NODE_BIN="$real_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
+    bash "$REPO_ROOT/install.sh" update --apply-staged --yes
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"signature verification FAILED"* ]]
+  [ "$(jq -r '.ok' "$home/data/updates/last-result.json")" = "false" ]
+
+  # Staged downgrade must be refused when already running a newer release.
+  mkdir -p "$home/data/releases/0.4.0"
+  printf '0.4.0\n' >"$home/data/releases/0.4.0/VERSION"
+  ln -sfn releases/0.4.0 "$home/data/current"
+  sed -i "s|/old/repo/packages/server/dist/main.js|$home/data/current/server/main.js|" "$home/units/opentruffle-local.service"
+  printf '0.3.0\n' >"$home/data/updates/staged"
+  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
+    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
+    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
+    OT_NODE_BIN="$real_node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
+    bash "$REPO_ROOT/install.sh" update --apply-staged --yes
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not newer than the installed 0.4.0"* ]]
 }

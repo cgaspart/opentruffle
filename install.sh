@@ -126,6 +126,10 @@ OT_LOCAL_NO_WEB=0
 OT_LOCAL_NO_VOICE=0
 OT_LOCAL_RECONFIGURE=0
 OT_LOCAL_PURGE=0
+OT_LOCAL_UPDATE_APPLY_STAGED=0
+OT_LOCAL_UPDATE_VERSION=''
+OT_LOCAL_UPDATE_TARBALL=''
+OT_LOCAL_PUBKEY_ARG=''
 OT_LOCAL_PASSTHROUGH=()
 
 ot_local_usage() {
@@ -143,6 +147,9 @@ Commands:
                       --from-source unless a release or OT_GITHUB_REPO is given.
   preflight           Run hardware, OS, kernel, firmware and disk checks.
   status              Show local desktop and/or appliance installation status.
+  update              Apply a staged release (--apply-staged) or install a
+                      signed GitHub release (--version V) for local desktop,
+                      with automatic rollback on failure.
   uninstall           Stop and remove the user systemd service, ~/.local/bin/ot
                       and desktop web app launcher. Pass --purge to also remove
                       data (~/.local/share/opentruffle) and config.
@@ -193,7 +200,7 @@ ot_local_valid_url() {
 }
 
 # Ensure Node.js >= 22.18 is available; sets OT_NODE_BIN.
-OT_NODE_BIN=''
+: "${OT_NODE_BIN:=}"
 ot_local_ensure_node() {
   # Pick up mise shims on Omarchy even from minimal shells.
   if ! ot_have node && [[ -d "$HOME/.local/share/mise/shims" ]]; then
@@ -351,13 +358,13 @@ EOF
 }
 
 ot_local_render_cli_wrapper() {
-  local config_file=$1
+  local config_file=$1 cli_entry=${2:-$OT_REPO_ROOT/packages/cli/dist/ot.js}
   cat <<EOF
 #!/bin/sh
 # opentruffle CLI shim installed by ./install.sh (local desktop mode).
 : "\${OT_CONFIG:=$config_file}"
 export OT_CONFIG
-exec "$OT_NODE_BIN" --enable-source-maps "$OT_REPO_ROOT/packages/cli/dist/ot.js" "\$@"
+exec "$OT_NODE_BIN" --enable-source-maps "$cli_entry" "\$@"
 EOF
 }
 
@@ -380,7 +387,7 @@ EOF
 }
 
 ot_local_render_core_unit() {
-  local config_file=$1 use_mock=$2
+  local config_file=$1 use_mock=$2 server_entry=${3:-$OT_REPO_ROOT/packages/server/dist/main.js}
   cat <<EOF
 # opentruffle local desktop server (installed by ./install.sh).
 [Unit]
@@ -393,7 +400,8 @@ Type=simple
 WorkingDirectory=$OT_LOCAL_DATA_DIR
 Environment=OT_CONFIG=$config_file
 Environment=NODE_ENV=production
-ExecStart=$OT_NODE_BIN --enable-source-maps $OT_REPO_ROOT/packages/server/dist/main.js
+Environment=OT_UPDATE_UNIT=user:opentruffle-local-update.service
+ExecStart=$OT_NODE_BIN --enable-source-maps $server_entry
 UMask=0077
 Restart=on-failure
 RestartSec=3
@@ -401,6 +409,28 @@ TimeoutStopSec=25
 
 [Install]
 WantedBy=default.target
+EOF
+}
+
+ot_local_render_update_unit() {
+  local config_file=$1
+  cat <<EOF
+# opentruffle local desktop staged updater (installed by ./install.sh).
+[Unit]
+Description=opentruffle apply staged update (local desktop)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=OT_CONFIG=$config_file
+Environment=OT_LOCAL_CONFIG_DIR=$OT_LOCAL_CONFIG_DIR
+Environment=OT_LOCAL_DATA_DIR=$OT_LOCAL_DATA_DIR
+Environment=OT_LOCAL_BIN_DIR=$OT_LOCAL_BIN_DIR
+Environment=OT_LOCAL_UNIT_DIR=$OT_LOCAL_UNIT_DIR
+Environment=OT_LOCAL_PORT=$OT_LOCAL_PORT
+Environment=OT_NODE_BIN=$OT_NODE_BIN
+ExecStart=/usr/bin/env bash $OT_REPO_ROOT/install.sh update --apply-staged --yes
+TimeoutStartSec=15m
 EOF
 }
 
@@ -571,6 +601,10 @@ ot_cmd_desktop() {
     ot_ok "wrote $config_file"
   fi
 
+  if [[ -f "$OT_REPO_ROOT/minisign.pub" ]]; then
+    ot_write_file "$OT_LOCAL_CONFIG_DIR/minisign.pub" 0644 "$(id -un)" "$(id -gn)" <"$OT_REPO_ROOT/minisign.pub"
+  fi
+
   ot_local_render_cli_wrapper "$config_file" |
     ot_write_file "$OT_LOCAL_BIN_DIR/ot" 0755 "$(id -un)" "$(id -gn)"
   ot_ok "installed CLI shim at $OT_LOCAL_BIN_DIR/ot"
@@ -590,6 +624,8 @@ ot_cmd_desktop() {
     fi
     ot_local_render_core_unit "$config_file" "$use_mock" |
       ot_write_file "$OT_LOCAL_UNIT_DIR/opentruffle-local.service" 0644 "$(id -un)" "$(id -gn)"
+    ot_local_render_update_unit "$config_file" |
+      ot_write_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-update.service" 0644 "$(id -un)" "$(id -gn)"
     ot_run systemctl --user daemon-reload
     ot_run systemctl --user enable opentruffle-local.service
     ot_run systemctl --user restart opentruffle-local.service
@@ -730,6 +766,7 @@ ot_cmd_uninstall() {
   if ot_have systemctl; then
     ot_run systemctl --user disable --now opentruffle-local.service 2>/dev/null || true
     ot_run systemctl --user stop opentruffle-local-mock.service 2>/dev/null || true
+    ot_run systemctl --user stop opentruffle-local-update.service 2>/dev/null || true
   elif ot_local_is_macos && ot_have launchctl; then
     local plist="$OT_LOCAL_LAUNCHD_DIR/$OT_LOCAL_LAUNCHD_LABEL.plist"
     if [[ -f "$plist" ]]; then
@@ -739,6 +776,7 @@ ot_cmd_uninstall() {
   fi
   ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local.service"
   ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-mock.service"
+  ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-update.service"
   local unit
   for unit in "${OT_LOCAL_WEB_UNITS[@]}"; do
     [[ -f "$OT_LOCAL_QUADLET_DIR/$unit.container" ]] || continue
@@ -764,6 +802,503 @@ ot_cmd_uninstall() {
   ot_ok "local opentruffle install removed"
 }
 
+ot_local_effective_port() {
+  local config_file=$1 port=''
+  if [[ -f "$config_file" ]]; then
+    port=$(ot_toml_get server port "$config_file" || true)
+    if [[ -n "$port" ]] && ot_local_valid_port "$port"; then
+      printf '%s' "$port"
+      return 0
+    fi
+  fi
+  printf '%s' "$OT_LOCAL_PORT"
+}
+
+ot_local_current_version() {
+  local unit_file="$OT_LOCAL_UNIT_DIR/opentruffle-local.service"
+  local current_ver_file="$OT_LOCAL_DATA_DIR/current/VERSION"
+  local use_release=0
+  if [[ -r "$current_ver_file" ]]; then
+    if [[ ! -f "$unit_file" ]] || grep -q "ExecStart=.*$OT_LOCAL_DATA_DIR/current/" "$unit_file" 2>/dev/null; then
+      use_release=1
+    fi
+  fi
+  if ((use_release)); then
+    tr -d '[:space:]' <"$current_ver_file"
+    return 0
+  fi
+  if ot_have git; then
+    local desc=''
+    desc=$(git -C "$OT_REPO_ROOT" describe --tags --match 'v[0-9]*' 2>/dev/null || true)
+    desc=${desc#v}
+    if [[ "$desc" =~ ^([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)-([0-9]+)-g([0-9a-f]+)$ ]]; then
+      printf '%s+%s.g%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
+      return 0
+    elif ot_valid_release_version "$desc"; then
+      printf '%s' "$desc"
+      return 0
+    fi
+  fi
+  printf '0.0.0'
+}
+
+ot_local_pubkey_parse() {
+  local input=$1
+  if [[ -f "$input" ]]; then
+    grep -v '^untrusted comment:' "$input" | grep -m1 -E '^[A-Za-z0-9+/=]{40,}$'
+  elif [[ "$input" =~ ^[A-Za-z0-9+/=]{40,}$ ]]; then
+    printf '%s\n' "$input"
+  else
+    return 1
+  fi
+}
+
+ot_local_pubkey_resolve() {
+  local candidate key
+  for candidate in "$OT_LOCAL_PUBKEY_ARG" "${OT_MINISIGN_PUBKEY:-}" "$OT_LOCAL_CONFIG_DIR/minisign.pub" "$OT_REPO_ROOT/minisign.pub"; do
+    [[ -n "$candidate" && "$candidate" != @* ]] || continue
+    if key=$(ot_local_pubkey_parse "$candidate"); then
+      printf '%s' "$key"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ot_local_minisign_verify() {
+  local file=$1 sig=$2 pubkey=$3
+  if ot_is_dry_run; then
+    printf '+ verify minisign signature: %s (%s)\n' "$file" "$sig"
+    return 0
+  fi
+  [[ -f "$file" && ! -L "$file" ]] || {
+    ot_err "release tarball missing: $file"
+    return 1
+  }
+  [[ -f "$sig" && ! -L "$sig" ]] || {
+    ot_err "release signature missing: $sig"
+    return 1
+  }
+  if ot_have minisign; then
+    minisign -V -q -P "$pubkey" -m "$file" -x "$sig" >/dev/null && return 0
+    ot_err "signature verification FAILED for $file"
+    return 1
+  fi
+  "$OT_NODE_BIN" -e '
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+(async () => {
+  const [file, sigPath, pubLine] = process.argv.slice(1);
+  const pubRaw = Buffer.from(pubLine.trim(), "base64");
+  if (pubRaw.length !== 42 || pubRaw.subarray(0, 2).toString("latin1") !== "Ed") {
+    throw new Error("not a minisign Ed25519 public key");
+  }
+  const keyId = pubRaw.subarray(2, 10);
+  const pubKey = crypto.createPublicKey({
+    key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), pubRaw.subarray(10, 42)]),
+    format: "der",
+    type: "spki",
+  });
+  const sigLines = fs.readFileSync(sigPath, "utf8").split(/\r?\n/);
+  if (!sigLines[0]?.startsWith("untrusted comment:")) throw new Error("malformed signature file");
+  const sigRaw = Buffer.from(sigLines[1] ?? "", "base64");
+  const tcLine = sigLines[2] ?? "";
+  if (!tcLine.startsWith("trusted comment: ")) throw new Error("signature missing trusted comment");
+  const tc = tcLine.slice("trusted comment: ".length);
+  const globalSig = Buffer.from(sigLines[3] ?? "", "base64");
+  if (sigRaw.length !== 74 || globalSig.length !== 64) throw new Error("malformed signature file");
+  const alg = sigRaw.subarray(0, 2).toString("latin1");
+  if (alg !== "Ed" && alg !== "ED") throw new Error("unsupported minisign algorithm " + alg);
+  if (!sigRaw.subarray(2, 10).equals(keyId)) throw new Error("signing key ID mismatch");
+  const sig = sigRaw.subarray(10);
+  let msg;
+  if (alg === "ED") {
+    const h = crypto.createHash("blake2b512");
+    for await (const chunk of fs.createReadStream(file)) h.update(chunk);
+    msg = h.digest();
+  } else {
+    msg = fs.readFileSync(file);
+  }
+  if (!crypto.verify(null, msg, pubKey, sig)) throw new Error("signature verification failed");
+  if (!crypto.verify(null, Buffer.concat([sig, Buffer.from(tc, "utf8")]), pubKey, globalSig)) {
+    throw new Error("trusted comment verification failed");
+  }
+})().catch((e) => { process.stderr.write((e && e.message ? e.message : String(e)) + "\n"); process.exit(1); });
+' "$file" "$sig" "$pubkey" || {
+    ot_err "signature verification FAILED for $file"
+    return 1
+  }
+}
+
+ot_local_update_result() {
+  local ok=$1 from=$2 to=$3 error=${4:-}
+  local updates_dir="$OT_LOCAL_DATA_DIR/updates"
+  local out="$updates_dir/last-result.json"
+  if ot_is_dry_run; then
+    printf '+ write %s (ok=%s from=%s to=%s)\n' "$out" "$ok" "$from" "$to"
+    return 0
+  fi
+  mkdir -p "$updates_dir"
+  local tmp="$updates_dir/.last-result.json.tmp.$$"
+  "$OT_NODE_BIN" -e '
+const fs = require("node:fs");
+const [out, ok, from, to, err] = process.argv.slice(1);
+const payload = {
+  ok: ok === "true",
+  from,
+  to,
+  error: err === "" ? null : err,
+  dream_doctor: null,
+  finished_at: Date.now(),
+};
+fs.writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", { mode: 0o644 });
+' "$tmp" "$ok" "$from" "$to" "$error"
+  mv -f "$tmp" "$out"
+}
+
+ot_local_backup_db() {
+  local name=$1
+  local db="$OT_LOCAL_DATA_DIR/db/opentruffle.sqlite"
+  local backup_dir="$OT_LOCAL_DATA_DIR/backups"
+  [[ -f "$db" ]] || return 0
+  if ot_is_dry_run; then
+    printf '+ backup %s -> %s/%s.sqlite.zst\n' "$db" "$backup_dir" "$name" >&2
+    printf '%s/%s.sqlite.zst' "$backup_dir" "$name"
+    return 0
+  fi
+  mkdir -p "$backup_dir"
+  chmod 0700 "$backup_dir"
+  local out="$backup_dir/$name.sqlite.zst"
+  local out_tmp="$backup_dir/.$name.sqlite.zst.tmp"
+  local tmp="$backup_dir/.$name.sqlite"
+  rm -f -- "$tmp" "$out_tmp"
+  if ot_have sqlite3 && ot_have zstd; then
+    sqlite3 -cmd '.timeout 30000' "$db" "VACUUM INTO '$tmp'" >&2 || {
+      rm -f -- "$tmp"
+      return 1
+    }
+    zstd -q -T0 --rm -o "$out_tmp" "$tmp" >&2 || {
+      rm -f -- "$tmp" "$out_tmp"
+      return 1
+    }
+    mv -f -- "$out_tmp" "$out"
+    printf '%s' "$out"
+    return 0
+  fi
+  # Fallback when sqlite3 CLI is absent: copy after service stops is unsafe here; use raw copy if no WAL.
+  cp -f -- "$db" "$tmp" && zstd -q -T0 --rm -o "$out_tmp" "$tmp" >&2 && mv -f -- "$out_tmp" "$out" || {
+    rm -f -- "$tmp" "$out_tmp"
+    return 1
+  }
+  printf '%s' "$out"
+}
+
+ot_local_restore_db() {
+  local backup=$1
+  local db="$OT_LOCAL_DATA_DIR/db/opentruffle.sqlite"
+  [[ -n "$backup" && -f "$backup" ]] || return 0
+  if ot_is_dry_run; then
+    printf '+ restore %s -> %s\n' "$backup" "$db"
+    return 0
+  fi
+  if zstd -q -dc "$backup" >"$db.restore" && mv -f "$db.restore" "$db"; then
+    rm -f -- "$db-wal" "$db-shm"
+    ot_ok "database restored from $backup"
+    return 0
+  fi
+  rm -f -- "$db.restore"
+  ot_err "could not restore database from $backup (backup kept at $backup)"
+  return 1
+}
+
+ot_local_extract_release() {
+  local version=$1 tarball=$2
+  local releases_dir="$OT_LOCAL_DATA_DIR/releases"
+  local dest="$releases_dir/$version"
+  ot_valid_release_version "$version" || {
+    ot_err "invalid release version '$version'"
+    return 1
+  }
+  if [[ -f "$dest/VERSION" && -f "$dest/server/main.js" && "$(tr -d '[:space:]' <"$dest/VERSION")" == "$version" ]]; then
+    ot_ok "release $version already extracted"
+    return 0
+  fi
+  if ot_is_dry_run; then
+    printf '+ extract %s -> %s\n' "$tarball" "$dest"
+    return 0
+  fi
+  mkdir -p "$releases_dir"
+  local tmp
+  tmp=$(mktemp -d "$releases_dir/.extract.XXXXXX")
+  if ! zstd -dc --quiet "$tarball" | tar -x --no-same-owner --no-same-permissions -C "$tmp"; then
+    rm -rf "$tmp"
+    ot_err "cannot extract $tarball"
+    return 1
+  fi
+  local got
+  got=$(tr -d '[:space:]' <"$tmp/VERSION" 2>/dev/null || true)
+  if [[ "$got" != "$version" ]]; then
+    rm -rf "$tmp"
+    ot_err "release tarball contains version '$got', expected '$version'"
+    return 1
+  fi
+  if [[ ! -f "$tmp/server/main.js" || ! -f "$tmp/cli/ot.js" ]]; then
+    rm -rf "$tmp"
+    ot_err "release $version is missing server/main.js or cli/ot.js"
+    return 1
+  fi
+  chmod -R go-w "$tmp"
+  chmod 0755 "$tmp"
+  rm -rf "$dest"
+  mv "$tmp" "$dest"
+  ot_ok "release $version extracted to $dest"
+}
+
+ot_local_prune_releases() {
+  local keep_a=$1 keep_b=${2:-} d name
+  for d in "$OT_LOCAL_DATA_DIR"/releases/*/; do
+    [[ -d "$d" ]] || continue
+    name=$(basename "$d")
+    [[ "$name" == "$keep_a" || "$name" == "$keep_b" ]] && continue
+    ot_run rm -rf -- "$d"
+  done
+}
+
+ot_local_rewrite_core_unit() {
+  local unit_file=$1 config_file=$2 server_entry=$3
+  if ot_is_dry_run; then
+    printf '+ update ExecStart in %s -> %s --enable-source-maps %s\n' "$unit_file" "$OT_NODE_BIN" "$server_entry"
+    return 0
+  fi
+  if [[ ! -f "$unit_file" ]]; then
+    mkdir -p "$(dirname "$unit_file")"
+    ot_local_render_core_unit "$config_file" 0 "$server_entry" |
+      ot_write_file "$unit_file" 0644 "$(id -un)" "$(id -gn)"
+    return 0
+  fi
+  local tmp="$unit_file.tmp.$$"
+  "$OT_NODE_BIN" -e '
+const fs = require("node:fs");
+const [src, dst, nodeBin, entry] = process.argv.slice(1);
+const lines = fs.readFileSync(src, "utf8").split(/\r?\n/);
+const execLine = `ExecStart=${nodeBin} --enable-source-maps ${entry}`;
+const updateEnv = "Environment=OT_UPDATE_UNIT=user:opentruffle-local-update.service";
+const hasUpdateEnv = lines.some((l) => l.startsWith("Environment=OT_UPDATE_UNIT="));
+let replacedExec = false;
+const out = [];
+for (const line of lines) {
+  if (line.startsWith("ExecStart=")) {
+    if (!hasUpdateEnv) out.push(updateEnv);
+    out.push(execLine);
+    replacedExec = true;
+  } else {
+    out.push(line);
+  }
+}
+if (!replacedExec) {
+  if (!hasUpdateEnv) out.push(updateEnv);
+  out.push(execLine);
+}
+fs.writeFileSync(dst, out.join("\n").replace(/\n*$/, "\n"), { mode: 0o644 });
+' "$unit_file" "$tmp" "$OT_NODE_BIN" "$server_entry"
+  mv -f "$tmp" "$unit_file"
+}
+
+ot_local_release_fetch() {
+  local version=$1 config_file=$2
+  local asset="opentruffle-$version-linux-x64.tar.zst"
+  local out_dir="$OT_LOCAL_DATA_DIR/updates/$version"
+  local tarball="$out_dir/$asset"
+  local sig="$tarball.minisig"
+  if [[ -f "$tarball" && -f "$sig" ]]; then
+    printf '%s' "$tarball"
+    return 0
+  fi
+  local repo base_url
+  OT_CONFIG_FILE=$config_file repo=$(ot_github_repo)
+  base_url="${OT_RELEASE_BASE_URL:-https://github.com/$repo/releases/download}"
+  if ot_is_dry_run; then
+    printf '+ fetch %s/v%s/%s -> %s\n' "$base_url" "$version" "$asset" "$tarball" >&2
+    printf '+ fetch %s/v%s/%s.minisig -> %s\n' "$base_url" "$version" "$asset" "$sig" >&2
+    printf '%s' "$tarball"
+    return 0
+  fi
+  mkdir -p "$out_dir"
+  curl -fL --retry 3 --retry-delay 2 --proto '=https,file' -sS -o "$sig.part" "$base_url/v$version/$asset.minisig" &&
+    mv -f "$sig.part" "$sig" || {
+      rm -f "$sig.part"
+      return 1
+    }
+  curl -fL --retry 3 --retry-delay 2 --proto '=https,file' -sS -o "$tarball.part" "$base_url/v$version/$asset" &&
+    mv -f "$tarball.part" "$tarball" || {
+      rm -f "$tarball.part"
+      return 1
+    }
+  printf '%s' "$tarball"
+}
+
+ot_local_latest_version() {
+  local config_file=$1 repo url json tag
+  OT_CONFIG_FILE=$config_file repo=$(ot_github_repo)
+  url="${OT_RELEASE_LATEST_URL:-https://api.github.com/repos/$repo/releases/latest}"
+  json=$(curl -fsSL --retry 3 --proto '=https,file' -H 'Accept: application/vnd.github+json' "$url") ||
+    ot_die "cannot query the latest release from $url"
+  tag=$("$OT_NODE_BIN" -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(String(d.tag_name || "").replace(/^v/, ""));' "$json")
+  ot_valid_release_version "$tag" || ot_die "unexpected release tag '$tag'"
+  printf '%s' "$tag"
+}
+
+ot_cmd_local_update() {
+  local config_file="${OT_CONFIG:-$OT_LOCAL_CONFIG_DIR/opentruffle.toml}"
+  if [[ -z "${OT_NODE_BIN:-}" || ! -x "${OT_NODE_BIN:-}" ]]; then
+    ot_local_ensure_node
+  fi
+  OT_LOCAL_PORT=$(ot_local_effective_port "$config_file")
+
+  local staged_file="$OT_LOCAL_DATA_DIR/updates/staged"
+  local current current_base version tarball=''
+  current=$(ot_local_current_version)
+  current_base=${current%%+*}
+
+  if [[ "$OT_LOCAL_UPDATE_APPLY_STAGED" == 1 ]]; then
+    [[ -f "$staged_file" && ! -L "$staged_file" ]] || ot_die "no staged update ($staged_file)"
+    version=$(head -c 64 "$staged_file" | head -n 1 | tr -d '[:space:]')
+    ot_valid_release_version "$version" || ot_die "staged update names an invalid version '$version'"
+    if [[ -n "$current_base" && "$current_base" != "0.0.0" && "$current_base" != "$version" ]] &&
+      ! ot_version_newer "$version" "$current_base"; then
+      ot_local_update_result false "$current" "$version" "refused: $version is not newer than the installed $current"
+      ot_rm_file "$staged_file"
+      ot_die "refusing the staged update: $version is not newer than the installed $current"
+    fi
+    tarball="$OT_LOCAL_DATA_DIR/updates/$version/opentruffle-$version-linux-x64.tar.zst"
+  else
+    version=${OT_LOCAL_UPDATE_VERSION:-$(ot_local_latest_version "$config_file")}
+    ot_valid_release_version "$version" || ot_die "invalid release version '$version'"
+    if [[ -n "$OT_LOCAL_UPDATE_TARBALL" ]]; then
+      tarball=$OT_LOCAL_UPDATE_TARBALL
+    else
+      tarball=$(ot_local_release_fetch "$version" "$config_file") ||
+        ot_die "failed to download release $version"
+    fi
+  fi
+
+  if [[ "$current_base" == "$version" && -f "$OT_LOCAL_DATA_DIR/current/VERSION" ]] &&
+    [[ "$(tr -d '[:space:]' <"$OT_LOCAL_DATA_DIR/current/VERSION")" == "$version" ]]; then
+    ot_ok "already running $version"
+    [[ "$OT_LOCAL_UPDATE_APPLY_STAGED" == 1 ]] && ot_rm_file "$staged_file"
+    return 0
+  fi
+
+  local pubkey=''
+  if ! pubkey=$(ot_local_pubkey_resolve); then
+    local msg="no release signing key configured ($OT_LOCAL_CONFIG_DIR/minisign.pub missing)"
+    ot_local_update_result false "$current" "$version" "$msg"
+    [[ "$OT_LOCAL_UPDATE_APPLY_STAGED" == 1 ]] && ot_rm_file "$staged_file"
+    ot_die "$msg"
+  fi
+
+  ot_heading "updating local desktop install ($current -> $version)"
+
+  if ! ot_local_minisign_verify "$tarball" "$tarball.minisig" "$pubkey"; then
+    ot_local_update_result false "$current" "$version" "signature verification failed for release $version"
+    [[ "$OT_LOCAL_UPDATE_APPLY_STAGED" == 1 ]] && ot_rm_file "$staged_file"
+    return 1
+  fi
+  ot_ok "verified release $version signature"
+
+  if ! ot_local_extract_release "$version" "$tarball"; then
+    ot_local_update_result false "$current" "$version" "failed to extract release $version"
+    [[ "$OT_LOCAL_UPDATE_APPLY_STAGED" == 1 ]] && ot_rm_file "$staged_file"
+    return 1
+  fi
+
+  local backup=''
+  if [[ -f "$OT_LOCAL_DATA_DIR/db/opentruffle.sqlite" ]]; then
+    if ! backup=$(ot_local_backup_db "pre-update-${current_base:-none}-to-$version-$(ot_timestamp)"); then
+      ot_local_update_result false "$current" "$version" "pre-update database backup failed"
+      ot_die "pre-update database backup failed; nothing was changed"
+    fi
+    ot_ok "database backed up to $backup"
+  fi
+
+  local unit_file="$OT_LOCAL_UNIT_DIR/opentruffle-local.service"
+  local cli_file="$OT_LOCAL_BIN_DIR/ot"
+  local prev_link='' prev_rel='' rollback_dir=''
+  if [[ -L "$OT_LOCAL_DATA_DIR/current" ]]; then
+    prev_link=$(readlink "$OT_LOCAL_DATA_DIR/current" 2>/dev/null || true)
+    prev_rel=${prev_link#releases/}
+  fi
+
+  if ! ot_is_dry_run; then
+    rollback_dir=$(mktemp -d "${TMPDIR:-/tmp}/opentruffle-local-update.XXXXXX")
+    # shellcheck disable=SC2064
+    trap "rm -rf -- $(printf '%q' "$rollback_dir")" RETURN
+    [[ -f "$unit_file" ]] && cp -p "$unit_file" "$rollback_dir/opentruffle-local.service"
+    [[ -f "$cli_file" ]] && cp -p "$cli_file" "$rollback_dir/ot"
+  fi
+
+  local failure=''
+  if ot_have systemctl; then
+    ot_run systemctl --user stop opentruffle-local.service || true
+  fi
+
+  ot_symlink_swap "releases/$version" "$OT_LOCAL_DATA_DIR/current" || failure="activating release $version failed"
+  if [[ -z "$failure" ]]; then
+    ot_local_rewrite_core_unit "$unit_file" "$config_file" "$OT_LOCAL_DATA_DIR/current/server/main.js" ||
+      failure="updating opentruffle-local.service failed"
+  fi
+  if [[ -z "$failure" ]]; then
+    ot_local_render_cli_wrapper "$config_file" "$OT_LOCAL_DATA_DIR/current/cli/ot.js" |
+      ot_write_file "$cli_file" 0755 "$(id -un)" "$(id -gn)" ||
+      failure="updating $cli_file failed"
+  fi
+  if [[ -z "$failure" ]] && ot_have systemctl; then
+    if ! ot_run systemctl --user daemon-reload || ! ot_run systemctl --user start opentruffle-local.service; then
+      failure="starting opentruffle-local.service failed"
+    fi
+  fi
+
+  local health_timeout=${OT_LOCAL_UPDATE_HEALTH_TIMEOUT:-120}
+  if [[ -z "$failure" ]]; then
+    if ! ot_local_wait_healthy "$health_timeout"; then
+      failure="core did not become healthy within ${health_timeout}s"
+    elif ! ot_is_dry_run && ot_have systemctl && ! systemctl --user is-active --quiet opentruffle-local.service; then
+      failure="opentruffle-local.service is not active after restart"
+    fi
+  fi
+
+  if [[ -z "$failure" ]]; then
+    ot_local_update_result true "$current" "$version" ''
+    [[ "$OT_LOCAL_UPDATE_APPLY_STAGED" == 1 ]] && ot_rm_file "$staged_file"
+    ot_local_prune_releases "$version" "$prev_rel"
+    ot_ok "updated local desktop install to $version"
+    return 0
+  fi
+
+  ot_err "$failure; rolling back to ${current:-the previous state}"
+  if ot_have systemctl; then
+    ot_run systemctl --user stop opentruffle-local.service || true
+  fi
+  if [[ -n "$prev_link" ]]; then
+    ot_symlink_swap "$prev_link" "$OT_LOCAL_DATA_DIR/current" || true
+  else
+    ot_rm_file "$OT_LOCAL_DATA_DIR/current"
+  fi
+  if [[ -n "$rollback_dir" ]]; then
+    [[ -f "$rollback_dir/opentruffle-local.service" ]] && cp -f "$rollback_dir/opentruffle-local.service" "$unit_file"
+    [[ -f "$rollback_dir/ot" ]] && cp -f "$rollback_dir/ot" "$cli_file"
+  fi
+  [[ -n "$backup" ]] && ot_local_restore_db "$backup" || true
+  if ot_have systemctl; then
+    ot_run systemctl --user daemon-reload || true
+    ot_run systemctl --user start opentruffle-local.service || true
+  fi
+  ot_local_wait_healthy "$health_timeout" || ot_warn "core did not become healthy after rollback"
+  ot_local_update_result false "$current" "$version" "$failure"
+  [[ "$OT_LOCAL_UPDATE_APPLY_STAGED" == 1 ]] && ot_rm_file "$staged_file"
+  return 1
+}
+
 ot_local_parse_args() {
   local arg inline value
   # Detect `appliance` first so every remaining flag passes straight through.
@@ -784,7 +1319,7 @@ ot_local_parse_args() {
       inline=1
     fi
     case "$arg" in
-      --port | --mock-port | --engine-url | --embed-url | --data-dir | --config-dir | --bin-dir)
+      --port | --mock-port | --engine-url | --embed-url | --data-dir | --config-dir | --bin-dir | --version | --release-tarball | --tarball | --pubkey)
         if (($# == 0)) || [[ $inline == 0 && ("$1" == -* || -z "$1") ]]; then
           ot_local_usage_error "$arg needs a value"
         fi
@@ -827,6 +1362,10 @@ ot_local_parse_args() {
       --no-voice) OT_LOCAL_NO_VOICE=1 ;;
       --reconfigure) OT_LOCAL_RECONFIGURE=1 ;;
       --purge) OT_LOCAL_PURGE=1 ;;
+      --apply-staged) OT_LOCAL_UPDATE_APPLY_STAGED=1 ;;
+      --version) OT_LOCAL_UPDATE_VERSION=$value ;;
+      --release-tarball | --tarball) OT_LOCAL_UPDATE_TARBALL=$value ;;
+      --pubkey) OT_LOCAL_PUBKEY_ARG=$value ;;
       -*) ot_local_usage_error "unknown option '$arg'" ;;
       *)
         if [[ -z "$OT_LOCAL_CMD" ]]; then
@@ -854,6 +1393,7 @@ ot_local_main() {
     appliance) ot_cmd_appliance ;;
     preflight) exec bash "$OT_SRC_DEPLOY/install.sh" preflight ;;
     status) ot_cmd_status ;;
+    update) ot_cmd_local_update ;;
     uninstall) ot_cmd_uninstall ;;
     help) ot_local_usage ;;
     *) ot_local_usage_error "unknown command '$OT_LOCAL_CMD'" ;;
