@@ -1,11 +1,12 @@
 import type { Card } from '@opentruffle/shared';
-import { ArrowsOutSimple, X } from '@phosphor-icons/react';
+import { ArrowsOutSimple, ChatsCircle, X } from '@phosphor-icons/react';
 import { Link } from '@tanstack/react-router';
 import { motion, useReducedMotion } from 'motion/react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { buttonClass, IconButton } from '../../components/ui/Button';
 import { useAssistantName } from '../../lib/auth';
+import { isTouchPrimary } from '../../lib/platform';
 import { CardView } from './Card';
 import { CardAskBar, type CardAskBarHandle } from './CardAskBar';
 import { MiniThread } from './MiniThread';
@@ -53,7 +54,7 @@ function restoreFocus(cardId: string, prev: HTMLElement | null, dialogEl: HTMLEl
 
 /**
  * A focused card (§5.3): lifted out of the canvas (a shared-layout animation from its spot),
- * enlarged, with its Ask bar at the bottom and the card's mini-thread streaming below it.
+ * enlarged, with an Ask bar and a conversation beside or below the card.
  * Escape, the close button or a click on the veil put it back.
  */
 export function CardFocus({
@@ -68,11 +69,13 @@ export function CardFocus({
   onClose: () => void;
   onDismiss: (card: Card) => void;
 }) {
-  const reduce = useReducedMotion();
+  const reduce = useReducedMotion() || isTouchPrimary();
   const name = useAssistantName();
   const [threadId, setThreadId] = useState<number | null>(card.thread_id);
   const scroller = useRef<HTMLDivElement>(null);
-  const column = useRef<HTMLDivElement>(null);
+  const replies = useRef<HTMLDivElement>(null);
+  const messages = useRef<HTMLDivElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const askRef = useRef<CardAskBarHandle>(null);
   const stick = useRef(false);
@@ -83,12 +86,13 @@ export function CardFocus({
     if (card.thread_id !== null) setThreadId((cur) => cur ?? card.thread_id);
   }, [card.thread_id]);
 
-  // Focus the Ask bar on open, trap Tab inside, Escape closes, focus returns on close.
+  // A tap is often just to read the card. Leave the keyboard closed until the person taps Ask.
   const cardId = card.id;
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null;
     const dialogEl = dialog.current;
-    const t = setTimeout(() => askRef.current?.focus(), 60);
+    if (isTouchPrimary()) closeButton.current?.focus({ preventScroll: true });
+    else askRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
@@ -114,38 +118,48 @@ export function CardFocus({
     const { overflow } = document.body.style;
     document.body.style.overflow = 'hidden';
     return () => {
-      clearTimeout(t);
       document.removeEventListener('keydown', onKey);
       document.body.style.overflow = overflow;
       restoreFocus(cardId, prev, dialogEl);
     };
   }, [cardId]);
 
-  // Keep the newest streamed text in view while the person has not scrolled away from it.
+  // At narrow widths the card and conversation scroll together. On wide screens each has its
+  // own pane. The outer scroller becomes display:contents, without moving or remounting inputs.
+  const scrollToReply = useCallback(() => {
+    const el = scroller.current?.clientHeight ? scroller.current : replies.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
   useLayoutEffect(() => {
-    const el = scroller.current;
-    const col = column.current;
-    if (!el || !col) return;
-    const onScroll = () => {
-      stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < STICK_PX;
+    const outer = scroller.current;
+    const inner = replies.current;
+    const content = messages.current;
+    if (!outer || !inner || !content) return;
+    const onScroll = (e: Event) => {
+      const el = e.currentTarget as HTMLElement;
+      if (el.clientHeight) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < STICK_PX;
     };
-    el.addEventListener('scroll', onScroll, { passive: true });
     const ro = new ResizeObserver(() => {
-      if (stick.current) el.scrollTo({ top: el.scrollHeight });
+      if (stick.current) scrollToReply();
     });
-    ro.observe(col);
+    for (const el of [inner, outer]) {
+      el.addEventListener('scroll', onScroll, { passive: true });
+      ro.observe(el);
+    }
+    ro.observe(content);
     return () => {
-      el.removeEventListener('scroll', onScroll);
+      outer.removeEventListener('scroll', onScroll);
+      inner.removeEventListener('scroll', onScroll);
       ro.disconnect();
     };
-  }, []);
+  }, [scrollToReply]);
 
   const titleId = `focus-title-${card.id}`;
 
   return createPortal(
     <div
       ref={dialog}
-      className="fixed inset-0 z-40"
+      className="fixed inset-x-0 top-0 bottom-[var(--keyboard-inset,0px)] z-40"
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
@@ -153,7 +167,7 @@ export function CardFocus({
       data-card-id={card.id}
     >
       <motion.div
-        className="absolute inset-0 bg-[color-mix(in_oklab,var(--canvas)_45%,transparent)] backdrop-blur-[14px]"
+        className="card-focus-backdrop absolute inset-0"
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
@@ -162,24 +176,14 @@ export function CardFocus({
       />
       {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: clicking the veil closes; Escape and the Close button are the keyboard path */}
       <div
-        ref={scroller}
-        className="no-scrollbar absolute inset-x-0 top-0 bottom-[var(--keyboard-inset,0px)] overflow-y-auto overscroll-contain"
+        className="safe-top safe-bottom safe-x relative h-full"
         onClick={(e) => {
-          if (e.target === e.currentTarget || e.target === column.current) onClose();
+          if (e.target === e.currentTarget || e.target === scroller.current) onClose();
         }}
       >
-        <div
-          ref={column}
-          className="safe-top mx-auto flex min-h-full w-full max-w-[640px] flex-col gap-4 pr-[max(0.75rem,env(safe-area-inset-right))] pb-[calc(env(safe-area-inset-bottom)+120px)] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1rem,env(safe-area-inset-left))]"
-        >
-          <motion.div
-            className="flex items-center justify-between gap-2 pt-1"
-            initial={{ opacity: 0, y: -6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: reduce ? 0 : 0.2 }}
-          >
-            <IconButton label="Close" tone="glass" onClick={onClose} data-testid="card-focus-close">
+        <div className="card-focus-layout mx-auto grid h-full grid-rows-[auto_minmax(0,1fr)_auto] gap-y-2">
+          <div className="col-span-full flex items-center justify-between gap-2">
+            <IconButton ref={closeButton} label="Close" tone="glass" onClick={onClose} data-testid="card-focus-close">
               <X size={18} weight="bold" />
             </IconButton>
             <h2 id={titleId} className="sr-only">
@@ -195,63 +199,49 @@ export function CardFocus({
                 <ArrowsOutSimple size={14} weight="bold" /> Open in Convo
               </Link>
             ) : null}
-          </motion.div>
-
-          <motion.div
-            layoutId={reduce ? undefined : `card-${card.id}`}
-            transition={{ type: 'spring', stiffness: 380, damping: 36 }}
-          >
-            <CardView card={card} focused onDismiss={onDismiss} />
-          </motion.div>
-
-          {removedNote ? (
-            <p className="text-center text-[13px] text-ink-3" role="status" data-testid="card-removed-note">
-              {removedNote}
-            </p>
-          ) : null}
-
-          {threadId !== null ? (
-            <MiniThread threadId={threadId} />
-          ) : (
-            <motion.p
-              className="px-1 text-center text-[13.5px] text-ink-3"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-            >
-              Ask {name} anything about this card. The conversation stays with it.
-            </motion.p>
-          )}
+          </div>
+          <div ref={scroller} className="card-focus-scroll overflow-y-auto overscroll-contain">
+            <div className="card-focus-detail min-w-0">
+              <motion.div
+                layoutId={reduce ? undefined : `card-${card.id}`}
+                transition={{ type: 'spring', stiffness: 380, damping: 36 }}
+              >
+                <CardView card={card} focused onDismiss={onDismiss} />
+              </motion.div>
+              {removedNote ? (
+                <p className="mt-3 text-center text-[13px] text-ink-2" role="status" data-testid="card-removed-note">
+                  {removedNote}
+                </p>
+              ) : null}
+            </div>
+            <div ref={replies} className="card-focus-replies min-w-0">
+              <div ref={messages}>
+                {threadId !== null ? (
+                  <MiniThread threadId={threadId} />
+                ) : (
+                  <div className="card-focus-hint mx-auto max-w-[34ch] px-1 text-center text-[14px] text-ink-2">
+                    <ChatsCircle size={30} weight="duotone" className="mx-auto mb-2 hidden text-accent" />
+                    Ask {name} about this card. Your conversation stays with it.
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+          <div className="card-focus-ask min-w-0" data-testid="card-focus-bar">
+            <CardAskBar
+              ref={askRef}
+              cardId={card.id}
+              cardTitle={card.title}
+              disabled={removedNote !== null}
+              onAsked={(id) => {
+                setThreadId(id);
+                stick.current = true;
+                requestAnimationFrame(scrollToReply);
+              }}
+            />
+          </div>
         </div>
       </div>
-
-      <motion.div
-        className="safe-bottom safe-x pointer-events-none fixed inset-x-0 bottom-[var(--keyboard-inset,0px)]"
-        data-testid="card-focus-bar"
-        initial={reduce ? { opacity: 0 } : { opacity: 0, y: 16 }}
-        animate={{ opacity: 1, y: 0 }}
-        exit={reduce ? { opacity: 0 } : { opacity: 0, y: 16 }}
-        transition={{ duration: reduce ? 0 : 0.22 }}
-      >
-        <div className="pointer-events-auto mx-auto max-w-[640px]">
-          <CardAskBar
-            ref={askRef}
-            cardId={card.id}
-            cardTitle={card.title}
-            disabled={removedNote !== null}
-            onAsked={(id) => {
-              setThreadId(id);
-              stick.current = true;
-              requestAnimationFrame(() =>
-                scroller.current?.scrollTo({
-                  top: scroller.current.scrollHeight,
-                  behavior: reduce ? 'auto' : 'smooth',
-                }),
-              );
-            }}
-          />
-        </div>
-      </motion.div>
     </div>,
     document.body,
   );

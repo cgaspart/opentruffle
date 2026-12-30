@@ -29,6 +29,7 @@ export function DreamView() {
   );
 
   const data = q.data;
+  const awaitingReview = data?.status.current?.status === 'awaiting_review';
   const items = useMemo(
     () => (data ? galleryItems(data.dreams, data.adapters, data.status.active_adapter_id) : []),
     [data],
@@ -40,13 +41,13 @@ export function DreamView() {
 
   return (
     <main
-      className="safe-x-page mx-auto flex w-full max-w-[820px] flex-col gap-4 pt-[max(20px,env(safe-area-inset-top))] pb-[calc(11rem+var(--bar-notice,0px))]"
+      className="ot-dream-view safe-x-page mx-auto flex w-full max-w-[820px] flex-col gap-4 pt-[max(20px,env(safe-area-inset-top))] pb-[calc(11rem+var(--bar-notice,0px))]"
       data-testid="dream-view"
     >
       <header className="flex items-start justify-between gap-3 px-1">
         <div>
           <h1 className="font-serif text-[34px] leading-[1.1] tracking-[-0.015em] text-ink">Dream</h1>
-          <p className="mt-1 text-[14.5px] text-ink-2">How I turn what I learn during the day into who I am.</p>
+          <p className="mt-1 text-[14.5px] text-ink-2">Review what I learned each night and choose a version.</p>
         </div>
         <Link
           to="/settings/dream"
@@ -73,32 +74,32 @@ export function DreamView() {
       ) : data ? (
         <>
           <ModeNotice status={data.status} />
-          <section aria-labelledby="dream-gallery" className="glass rounded-[28px] px-4 pt-4 pb-2 sm:px-5">
-            <div className="flex items-baseline justify-between gap-3">
-              <h2 id="dream-gallery" className="font-serif text-[22px] leading-tight text-ink">
-                Dreams
-              </h2>
-              <span className="text-[13px] text-ink-3">
-                {items.length === 0 ? 'None yet' : `${items.length} ${items.length === 1 ? 'night' : 'nights'}`}
-              </span>
-            </div>
-            <OrbGallery
-              items={items}
-              baseActive={data.status.active_adapter_id === null}
-              activeLabel={selectedLabel(data.status.mode)}
-              selected={selected}
-              onSelect={select}
-            />
-            {items.length === 0 ? (
-              <p className="px-1 pb-3 text-[14px] text-ink-2">
-                Each night I dream, a new orb appears here. It gains colour as I learn what matters to you.
-              </p>
+          <div className="ot-dream-overview grid grid-cols-1 items-start gap-4">
+            <NowCard status={data.status} settings={settings.data} latest={latest} />
+            {awaitingReview ? (
+              <div className="col-span-full">
+                <TonightLessons awaitingReview />
+              </div>
             ) : null}
-          </section>
-          <NowCard status={data.status} settings={settings.data} latest={latest} />
-          {settings.data?.review_before || data.status.current?.status === 'awaiting_review' ? (
-            <TonightLessons awaitingReview={data.status.current?.status === 'awaiting_review'} />
-          ) : null}
+            <section
+              aria-labelledby="dream-gallery"
+              className="ot-dream-history glass min-w-0 rounded-[28px] px-4 pt-4 pb-2 sm:px-5"
+            >
+              <OrbGallery
+                items={items}
+                baseActive={data.status.active_adapter_id === null}
+                activeLabel={selectedLabel(data.status.mode)}
+                selected={selected}
+                onSelect={select}
+              />
+              {items.length === 0 ? (
+                <p className="px-1 pb-3 text-[14px] text-ink-2">
+                  Each night I dream, a new orb appears here. It gains colour as I learn what matters to you.
+                </p>
+              ) : null}
+            </section>
+          </div>
+          {settings.data?.review_before && !awaitingReview ? <TonightLessons awaitingReview={false} /> : null}
           <DreamDetailSheet selected={selected} overview={data} items={items} onClose={() => select(null)} />
         </>
       ) : null}

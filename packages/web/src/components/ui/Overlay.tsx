@@ -42,6 +42,9 @@ export function useModalFocus(
     const el = ref.current;
     openModals.push(id);
     const t = setTimeout(() => {
+      // A quick tap can already have focused a field as the panel opens. Moving focus to
+      // the first button at that point would send the next Enter to the wrong action.
+      if (!isTopModal(id) || el?.contains(document.activeElement)) return;
       // The first field or button of the content, not the dialog's own close button.
       const target =
         el?.querySelector<HTMLElement>('[data-autofocus]') ??

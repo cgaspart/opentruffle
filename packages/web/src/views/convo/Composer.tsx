@@ -71,11 +71,13 @@ export function Composer({
   runActive,
   onInterrupt,
   interrupting,
+  onSent,
 }: {
   threadId: number;
   runActive: boolean;
   onInterrupt: () => void;
   interrupting: boolean;
+  onSent: () => void;
 }) {
   const name = useAssistantName();
   const isPrivate = threadId === THREAD_IDS.private;
@@ -91,6 +93,7 @@ export function Composer({
   const quickOpen = useUiStore((s) => s.quickMenuOpen);
   const setQuick = useUiStore((s) => s.setQuickMenu);
   const areaRef = useRef<HTMLTextAreaElement>(null);
+  const extrasRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
   const loadedFor = useRef<number | null>(null);
@@ -141,6 +144,8 @@ export function Composer({
   useEffect(() => {
     // A draft is kept in the browser's storage.
     if (loadedFor.current !== threadId || isPrivate) return;
+    // Keep the outgoing draft available until acknowledged, unless a new draft replaces it.
+    if (send.isPending && !text && !replyTo) return;
     const draft = { threadId, text, ...(replyTo ? { replyTo } : {}) };
     dirtyDraft.current = draft;
     const t = setTimeout(() => {
@@ -148,7 +153,7 @@ export function Composer({
       if (dirtyDraft.current === draft) dirtyDraft.current = null;
     }, 250);
     return () => clearTimeout(t);
-  }, [threadId, isPrivate, text, replyTo]);
+  }, [threadId, isPrivate, text, replyTo, send.isPending]);
 
   const placeholder = runActive ? (runMode === 'steer' ? 'Steer the reply…' : 'Queue a message…') : `Ask ${name}`;
 
@@ -164,7 +169,9 @@ export function Composer({
     }
     el.style.height = '0px';
     const vh = window.visualViewport?.height ?? window.innerHeight;
-    el.style.height = `${Math.min(el.scrollHeight, composerMaxHeight(vh))}px`;
+    const extras = extrasRef.current?.offsetHeight ?? 0;
+    const available = Math.max(40, vh - extras - 166);
+    el.style.height = `${Math.min(el.scrollHeight, composerMaxHeight(vh), available)}px`;
   }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure whenever the text or placeholder changes
   useLayoutEffect(fit, [text, placeholder, fit]);
@@ -174,16 +181,20 @@ export function Composer({
   useEffect(() => {
     const el = areaRef.current;
     if (!el) return;
+    const extras = extrasRef.current;
     let width = el.clientWidth;
+    let height = extras?.offsetHeight ?? 0;
     const ro =
       typeof ResizeObserver === 'undefined'
         ? null
         : new ResizeObserver(() => {
-            if (el.clientWidth === width) return;
+            if (el.clientWidth === width && (extras?.offsetHeight ?? 0) === height) return;
             width = el.clientWidth;
+            height = extras?.offsetHeight ?? 0;
             fit();
           });
     ro?.observe(el);
+    if (extras) ro?.observe(extras);
     const vv = window.visualViewport;
     vv?.addEventListener('resize', fit);
     window.addEventListener('resize', fit);
@@ -257,6 +268,17 @@ export function Composer({
     // A tap on send is the gesture iOS needs before an auto-spoken reply can play.
     unlockAudio();
     const voice = override?.voice ?? viaVoice;
+    // Release just this message's fields now. A slow acknowledgement must not erase the next
+    // draft, reply or file. Hold-to-talk sends its transcript alongside any existing typed draft.
+    if (!override) {
+      setText('');
+      setViaVoice(false);
+      if (!isTouchPrimary()) areaRef.current?.focus({ preventScroll: true });
+    }
+    const attached = uploads.filter((u) => u.meta);
+    setUploads((current) => current.filter((u) => !attached.includes(u)));
+    setDeepThink(false);
+    setReplyTo(threadId, undefined);
     send.mutate(
       {
         text: body,
@@ -268,15 +290,23 @@ export function Composer({
       },
       {
         onSuccess: () => {
-          dirtyDraft.current = null;
-          if (!override) setText('');
-          setViaVoice(false);
-          setDeepThink(false);
-          clearUploads();
-          setReplyTo(threadId, undefined);
-          clearDraft(threadId);
+          for (const u of attached) revokePreview(u.previewUrl);
+          if (!areaRef.current?.value && !useConvoUi.getState().replyTo[threadId]) {
+            dirtyDraft.current = null;
+            clearDraft(threadId);
+          }
+          onSent();
         },
-        onError: (e) => toast.error('Message not sent', { body: errorMessage(e) }),
+        onError: (e) => {
+          // Return unsent content for editing, including any follow-up already typed.
+          const unsent = override?.text ?? text;
+          if (unsent) setText((current) => (current ? `${unsent}\n\n${current}` : unsent));
+          if (voice) setViaVoice(true);
+          if (deepThink) setDeepThink(true);
+          if (replyTo && !useConvoUi.getState().replyTo[threadId]) setReplyTo(threadId, replyTo);
+          setUploads((current) => [...attached, ...current]);
+          toast.error('Message not sent', { body: errorMessage(e) });
+        },
       },
     );
   };
@@ -325,105 +355,106 @@ export function Composer({
         addFiles([...e.dataTransfer.files]);
       }}
     >
-      <AnimatePresence initial={false}>
-        {runActive ? (
-          <motion.div
-            key="modes"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 6 }}
-            className="flex items-center gap-2 pl-1"
-          >
-            <div
-              role="radiogroup"
-              aria-label="While it is answering"
-              className="glass flex rounded-full p-0.5 text-[13px]"
+      <div ref={extrasRef} className="composer-extras">
+        <AnimatePresence initial={false}>
+          {runActive ? (
+            <motion.div
+              key="modes"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 6 }}
+              className="flex items-center gap-2 pl-1"
             >
-              {(['steer', 'queue'] as const).map((m) => (
-                // biome-ignore lint/a11y/useSemanticElements: a segmented control styled as pills
-                <button
-                  key={m}
-                  type="button"
-                  role="radio"
-                  aria-checked={runMode === m}
-                  onClick={() => setMode(m)}
-                  className={cx(
-                    "relative rounded-full px-3 py-1 font-medium transition-colors [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:-inset-y-2 [@media(pointer:coarse)]:after:content-['']",
-                    runMode === m ? 'bg-ink text-canvas' : 'text-ink-2 hover:text-ink',
-                  )}
-                >
-                  {m === 'steer' ? 'Steer' : 'Queue'}
-                </button>
-              ))}
-            </div>
-            <span className="text-[12.5px] text-ink-3">
-              {runMode === 'steer' ? 'Adjusts the reply in progress' : 'Sends after this reply'}
-            </span>
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
-
-      {isPrivate ? <PrivateChatPill /> : null}
-
-      {replyTo ? <ReplyPreview nodeId={replyTo} onClear={() => setReplyTo(threadId, undefined)} /> : null}
-
-      {deepThink ? (
-        <div
-          className="glass flex items-center gap-2 rounded-[18px] py-1.5 pr-1.5 pl-3.5 text-[13.5px]"
-          data-testid="deep-think-pill"
-        >
-          <Sparkle size={14} weight="fill" className="shrink-0 text-accent" />
-          <span className="min-w-0 flex-1 truncate text-ink">Deep thinking for next message</span>
-          <IconButton label="Cancel deep thinking" size="sm" onClick={() => setDeepThink(false)}>
-            <X size={14} />
-          </IconButton>
-        </div>
-      ) : null}
-
-      {uploads.length > 0 ? (
-        <ul className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5" aria-label="Attachments">
-          {uploads.map((u) => (
-            <li
-              key={u.key}
-              className={cx(
-                'glass relative flex h-14 shrink-0 items-center gap-2 overflow-hidden rounded-[16px] pr-2',
-                u.previewUrl ? 'pl-0' : 'pl-3',
-                u.error && 'border-stop/40',
-              )}
-              data-testid="upload"
-              data-state={u.error ? 'error' : u.meta ? 'done' : 'uploading'}
-            >
-              {u.previewUrl ? <img src={u.previewUrl} alt="" className="h-full w-14 object-cover" /> : null}
-              <span className="max-w-36 min-w-0">
-                <span className="block truncate text-[13px] font-medium text-ink">{u.name}</span>
-                <span className={cx('block text-[11.5px]', u.error ? 'text-stop' : 'text-ink-3')}>
-                  {u.error ?? (u.meta ? formatBytes(u.size) : `${Math.round(u.progress * 100)}%`)}
-                </span>
-              </span>
-              {!u.meta && !u.error ? <Spinner size={14} className="text-accent" /> : null}
-              <IconButton
-                label={`Remove ${u.name}`}
-                size="sm"
-                onClick={() => {
-                  uploadControllers.current.get(u.key)?.abort();
-                  uploadControllers.current.delete(u.key);
-                  revokePreview(u.previewUrl);
-                  setUploads((list) => list.filter((x) => x.key !== u.key));
-                }}
+              <div
+                role="radiogroup"
+                aria-label="While it is answering"
+                className="glass flex rounded-full p-0.5 text-[13px]"
               >
-                <X size={13} />
-              </IconButton>
-              {!u.meta && !u.error ? (
-                <span
-                  className="absolute bottom-0 left-0 h-0.5 bg-accent transition-[width]"
-                  style={{ width: `${Math.round(u.progress * 100)}%` }}
-                />
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : null}
+                {(['steer', 'queue'] as const).map((m) => (
+                  // biome-ignore lint/a11y/useSemanticElements: a segmented control styled as pills
+                  <button
+                    key={m}
+                    type="button"
+                    role="radio"
+                    aria-checked={runMode === m}
+                    onClick={() => setMode(m)}
+                    className={cx(
+                      "relative rounded-full px-3 py-1 font-medium transition-colors [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:-inset-y-2 [@media(pointer:coarse)]:after:content-['']",
+                      runMode === m ? 'bg-ink text-canvas' : 'text-ink-2 hover:text-ink',
+                    )}
+                  >
+                    {m === 'steer' ? 'Steer' : 'Queue'}
+                  </button>
+                ))}
+              </div>
+              <span className="composer-mode-help text-[12.5px] text-ink-2">
+                {runMode === 'steer' ? 'Adjusts the reply in progress' : 'Sends after this reply'}
+              </span>
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
 
+        {isPrivate ? <PrivateChatPill /> : null}
+
+        {replyTo ? <ReplyPreview nodeId={replyTo} onClear={() => setReplyTo(threadId, undefined)} /> : null}
+
+        {deepThink ? (
+          <div
+            className="glass flex items-center gap-2 rounded-[18px] py-1.5 pr-1.5 pl-3.5 text-[13.5px]"
+            data-testid="deep-think-pill"
+          >
+            <Sparkle size={14} weight="fill" className="shrink-0 text-accent" />
+            <span className="min-w-0 flex-1 truncate text-ink">Deep thinking for next message</span>
+            <IconButton label="Cancel deep thinking" size="sm" onClick={() => setDeepThink(false)}>
+              <X size={14} />
+            </IconButton>
+          </div>
+        ) : null}
+
+        {uploads.length > 0 ? (
+          <ul className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5" aria-label="Attachments">
+            {uploads.map((u) => (
+              <li
+                key={u.key}
+                className={cx(
+                  'glass relative flex h-14 shrink-0 items-center gap-2 overflow-hidden rounded-[16px] pr-2',
+                  u.previewUrl ? 'pl-0' : 'pl-3',
+                  u.error && 'border-stop/40',
+                )}
+                data-testid="upload"
+                data-state={u.error ? 'error' : u.meta ? 'done' : 'uploading'}
+              >
+                {u.previewUrl ? <img src={u.previewUrl} alt="" className="h-full w-14 object-cover" /> : null}
+                <span className="max-w-36 min-w-0">
+                  <span className="block truncate text-[13px] font-medium text-ink">{u.name}</span>
+                  <span className={cx('block text-[11.5px]', u.error ? 'text-stop' : 'text-ink-3')}>
+                    {u.error ?? (u.meta ? formatBytes(u.size) : `${Math.round(u.progress * 100)}%`)}
+                  </span>
+                </span>
+                {!u.meta && !u.error ? <Spinner size={14} className="text-accent" /> : null}
+                <IconButton
+                  label={`Remove ${u.name}`}
+                  size="sm"
+                  onClick={() => {
+                    uploadControllers.current.get(u.key)?.abort();
+                    uploadControllers.current.delete(u.key);
+                    revokePreview(u.previewUrl);
+                    setUploads((list) => list.filter((x) => x.key !== u.key));
+                  }}
+                >
+                  <X size={13} />
+                </IconButton>
+                {!u.meta && !u.error ? (
+                  <span
+                    className="absolute bottom-0 left-0 h-0.5 bg-accent transition-[width]"
+                    style={{ width: `${Math.round(u.progress * 100)}%` }}
+                  />
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
       <div className="relative">
         <QuickMenu
           open={quickOpen}
@@ -444,7 +475,12 @@ export function Composer({
           ]}
         />
         <AskCapsule className={cx(dragging && 'shadow-[0_0_0_2px_var(--accent),var(--shadow-float)]')}>
-          <IconButton label="Quick actions" onClick={() => setQuick(!quickOpen)} pressed={quickOpen}>
+          <IconButton
+            label="Quick actions"
+            onClick={() => setQuick(!quickOpen)}
+            aria-haspopup="menu"
+            aria-expanded={quickOpen}
+          >
             <Plus size={20} weight="bold" className={cx('transition-transform', quickOpen && 'rotate-45')} />
           </IconButton>
           {isPrivate ? null : <PrivateChatButton />}
@@ -471,9 +507,9 @@ export function Composer({
               until the draft is sent or cleared. */}
           <VoiceInput
             key={threadId}
-            stepAside={runActive && canSend}
+            stepAside={runActive && (canSend || send.isPending)}
             onTranscript={(t, how) => {
-              if (how === 'hold') {
+              if (how === 'hold' && !send.isPending && !uploading) {
                 submit({ text: t, voice: true });
                 return;
               }
@@ -494,7 +530,7 @@ export function Composer({
               {interrupting ? <Spinner size={14} /> : <Stop size={15} weight="fill" />}
             </IconButton>
           ) : null}
-          {!runActive || canSend ? (
+          {!runActive || canSend || send.isPending ? (
             <IconButton
               label={runActive ? (runMode === 'steer' ? 'Steer' : 'Queue') : 'Send'}
               tone="accent"

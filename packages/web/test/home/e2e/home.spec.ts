@@ -464,13 +464,13 @@ test.describe('meeting prep: join to take notes (§4.8)', () => {
 });
 
 test.describe('talking to a card', () => {
-  test('asks about a card and streams the answer inline @mobile', async ({ page, home, mock }) => {
+  test('asks about a card and streams the answer inline @mobile', async ({ page, home, mock, isMobile }) => {
     await home({ only: ['card_watchlist', 'card_money'] });
     await canvasCard(page, 'card_watchlist').getByTestId('card-open').click();
     await expect(page).toHaveURL(/\?card=card_watchlist/);
     const focus = focusLayer(page);
     await expect(focus).toBeVisible();
-    await expect(focus.getByTestId('card-ask-input')).toBeFocused();
+    await expect(focus.getByTestId(isMobile ? 'card-focus-close' : 'card-ask-input')).toBeFocused();
     await expect
       .poll(async () => (await mock.state()).cards.find((c) => c.id === 'card_watchlist')?.engaged_at)
       .toBe(NOW);
@@ -620,5 +620,82 @@ test.describe('talking to a card', () => {
         return box ? Math.round(box.y + box.height) : 999;
       })
       .toBeLessThanOrEqual(keyboardTop);
+  });
+});
+
+test.describe('Home on a folding phone', () => {
+  test.use({ viewport: { width: 382, height: 580 }, hasTouch: true });
+
+  test('Home shortcuts stay labelled and reach Dream and back @mobile', async ({ page, home }) => {
+    await home({ cards: 'empty' });
+    const links = page.getByRole('navigation', { name: 'Shortcuts' });
+    await expect(links.getByRole('button', { name: /Chats/ })).toBeInViewport();
+    await links.getByRole('link', { name: 'Dream' }).tap();
+    await expect(page).toHaveURL(/\/dream$/);
+    await page.getByRole('link', { name: 'Home', exact: true }).tap();
+    await expect(page.getByTestId('home-empty')).toBeVisible();
+  });
+
+  test('the feed keeps a rejection note and a confirmation across folds @mobile', async ({ page, home, mock }) => {
+    await home({ only: ['card_invoice', 'card_coffee', 'card_delivery'] });
+    await mock.announceApprovals();
+    const coffee = canvasCard(page, 'card_coffee');
+    await coffee.getByRole('button', { name: 'Order it' }).click();
+    const approval = canvasCard(page, 'card_invoice');
+    await approval.getByRole('button', { name: 'Reject' }).click();
+    const note = approval.getByRole('textbox');
+    await note.fill('Wait until Friday');
+    for (const [width, height, count] of [
+      [669, 867, 2],
+      [951, 585, 2],
+      [385, 571, 1],
+      [626, 890, 2],
+      [382, 580, 1],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(page.getByTestId('card-canvas')).toHaveAttribute('data-columns', String(count));
+      await expect(note).toHaveValue('Wait until Friday');
+      await expect(note).toBeFocused();
+      await expect(coffee.getByTestId('action-confirm')).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    }
+    const tops = await Promise.all(
+      ['card_delivery', 'card_invoice', 'card_coffee'].map(async (id) => (await canvasCard(page, id).boundingBox())!.y),
+    );
+    expect(tops).toEqual([...tops].sort((a, b) => a - b));
+  });
+
+  test('a card and its replies share the landscape screen without losing a follow-up @mobile', async ({
+    page,
+    home,
+  }) => {
+    await home({ only: ['card_watchlist'] });
+    await canvasCard(page, 'card_watchlist').getByTestId('card-open').tap();
+    const focus = focusLayer(page);
+    const field = focus.getByTestId('card-ask-input');
+    await expect(focus.getByTestId('card-focus-close')).toBeFocused();
+    await field.fill('What changed?');
+    await page.setViewportSize({ width: 951, height: 585 });
+    await expect(field).toHaveValue('What changed?');
+    const card = focus.getByTestId('home-card');
+    const delayed = Promise.withResolvers<void>();
+    await page.route('**/api/home/cards/card_watchlist/ask', async (route) => {
+      await delayed.promise;
+      await route.continue();
+    });
+    await focus.getByTestId('card-ask-send').tap();
+    await expect(field).toHaveValue('');
+    await field.fill('And tomorrow?');
+    delayed.resolve();
+    const reply = focus.getByTestId('mini-thread');
+    await expect(reply.locator('[data-role="assistant"]').last()).toHaveAttribute('data-status', 'ok');
+    const [left, right] = await Promise.all([card.boundingBox(), reply.boundingBox()]);
+    expect(left!.x + left!.width).toBeLessThanOrEqual(right!.x);
+    expect(await field.inputValue()).toBe('And tomorrow?');
+    await page.setViewportSize({ width: 382, height: 580 });
+    await expect(field).toHaveValue('And tomorrow?');
+    await expect(field).toBeInViewport();
+    await expect(focus.getByTestId('card-focus-close')).toBeInViewport();
+    await expect(reply.locator('[data-role="assistant"]').last()).toBeInViewport();
   });
 });

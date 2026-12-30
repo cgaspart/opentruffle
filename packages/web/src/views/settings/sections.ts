@@ -24,8 +24,9 @@ import { type ComponentType, type LazyExoticComponent, lazy } from 'react';
 export interface SectionDef {
   id: string;
   title: string;
-  /** One line under the title in the section list. */
   blurb: string;
+  /** Other control names and common terms that don't fit in the summary. */
+  keywords?: string;
   group: 'You' | 'Assistant' | 'Box';
   icon: Icon;
   component: LazyExoticComponent<ComponentType>;
@@ -38,7 +39,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'account',
     title: 'Account',
-    blurb: 'Passphrase, passkeys, recovery codes, devices, API keys',
+    blurb: 'Names, time zone and sign-in',
+    keywords: 'timezone passphrase password passkeys recovery codes devices API keys sessions',
     group: 'You',
     icon: UserCircle,
     component: load(() => import('./account/AccountSection'), 'AccountSection'),
@@ -46,7 +48,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'memory',
     title: 'Memory',
-    blurb: 'Profile, memories, insights and the people and projects it knows',
+    blurb: 'Memories, insights and profiles',
+    keywords: 'people projects entities places history tags',
     group: 'You',
     icon: Brain,
     component: load(() => import('./memory/MemorySection'), 'MemorySection'),
@@ -54,7 +57,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'instructions',
     title: 'Custom instructions',
-    blurb: 'How you want it to work and talk',
+    blurb: 'How your assistant responds',
+    keywords: 'style tone preferences',
     group: 'You',
     icon: NotePencil,
     component: load(() => import('./instructions/InstructionsSection'), 'InstructionsSection'),
@@ -62,7 +66,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'notifications',
     title: 'Notifications',
-    blurb: 'Devices, quiet hours, Telegram and ntfy',
+    blurb: 'Push notifications and quiet hours',
+    keywords: 'devices alerts channels Telegram ntfy',
     group: 'You',
     icon: BellRinging,
     component: load(() => import('./notifications/NotificationsSection'), 'NotificationsSection'),
@@ -70,7 +75,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'apps',
     title: 'Apps',
-    blurb: 'Connected accounts, the app catalog and MCP servers',
+    blurb: 'App catalog and connected accounts',
+    keywords: 'install MCP servers connections',
     group: 'Assistant',
     icon: PlugsConnected,
     component: load(() => import('./apps/AppsSection'), 'AppsSection'),
@@ -78,7 +84,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'permissions',
     title: 'Permissions',
-    blurb: 'What it may do in each account without asking',
+    blurb: 'Account access and payments',
+    keywords: 'approvals read write auto review',
     group: 'Assistant',
     icon: ShieldCheck,
     component: load(() => import('./apps/PermissionsSection'), 'PermissionsSection'),
@@ -86,7 +93,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'schedules',
     title: 'Schedules',
-    blurb: 'Scheduled tasks and automations',
+    blurb: 'Automations and morning briefing',
+    keywords: 'scheduled tasks RSS feeds',
     group: 'Assistant',
     icon: CalendarDots,
     component: load(() => import('./schedules/SchedulesSection'), 'SchedulesSection'),
@@ -94,7 +102,7 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'tools',
     title: 'Tools',
-    blurb: 'Tools it wrote for itself and the skills it reads',
+    blurb: 'Custom tools and skills',
     group: 'Assistant',
     icon: Wrench,
     component: load(() => import('./tools/ToolsSection'), 'ToolsSection'),
@@ -102,7 +110,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'browser',
     title: 'Browser',
-    blurb: 'Site sign-ins and which sites it may browse',
+    blurb: 'Site sign-ins and browsing access',
+    keywords: 'profiles',
     group: 'Assistant',
     icon: Browser,
     component: load(() => import('./browser/BrowserSection'), 'BrowserSection'),
@@ -110,7 +119,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'dream',
     title: 'Dreaming',
-    blurb: 'Nightly learning window, how deep it goes and saved versions',
+    blurb: 'Nightly learning and saved versions',
+    keywords: 'training window duration depth adapters lessons',
     group: 'Assistant',
     icon: MoonStars,
     component: load(() => import('./dream/DreamSection'), 'DreamSection'),
@@ -118,7 +128,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'audio',
     title: 'Audio',
-    blurb: 'Microphone, voice and spoken replies',
+    blurb: 'Microphone and spoken replies',
+    keywords: 'voice dictation speech sound read aloud',
     group: 'Assistant',
     icon: SpeakerHigh,
     component: load(() => import('./audio/AudioSection'), 'AudioSection'),
@@ -126,7 +137,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'models',
     title: 'Models',
-    blurb: 'Engine profile, status, speed and slots',
+    blurb: 'Engine profile and thinking depth',
+    keywords: 'reasoning speed slots status graphics memory',
     group: 'Box',
     icon: Cpu,
     component: load(() => import('./models/ModelsSection'), 'ModelsSection'),
@@ -134,7 +146,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'remote',
     title: 'Remote access',
-    blurb: 'Tailscale and the local network address',
+    blurb: 'Tailscale and local network access',
+    keywords: 'address LAN certificate login server Headscale',
     group: 'Box',
     icon: GlobeHemisphereWest,
     component: load(() => import('./remote/RemoteSection'), 'RemoteSection'),
@@ -142,7 +155,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'privacy',
     title: 'Privacy',
-    blurb: 'Air-gap mode, cloud features and data export',
+    blurb: 'Air-gap, web search and data export',
+    keywords: 'airgap mode offline internet cloud frontier models',
     group: 'Box',
     icon: LockKey,
     component: load(() => import('./privacy/PrivacySection'), 'PrivacySection'),
@@ -150,7 +164,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'ambient',
     title: 'Ambient light',
-    blurb: 'LED state, themes and scheduled dimming',
+    blurb: 'LED themes and scheduled dimming',
+    keywords: 'WLED Home Assistant',
     group: 'Box',
     icon: LightbulbFilament,
     component: load(() => import('./ambient/AmbientSection'), 'AmbientSection'),
@@ -158,7 +173,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'developers',
     title: 'Coding agents',
-    blurb: 'Skills and MCP for Claude Code and Codex, and building apps',
+    blurb: 'Claude Code, Codex and MCP',
+    keywords: 'developer skills build apps',
     group: 'Box',
     icon: Code,
     component: load(() => import('./developers/DevelopersSection'), 'DevelopersSection'),
@@ -166,7 +182,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'system',
     title: 'System',
-    blurb: 'Updates, backups, logs and factory reset',
+    blurb: 'Updates, storage, backups and logs',
+    keywords: 'version factory reset erase disk long-context jobs latency',
     group: 'Box',
     icon: Desktop,
     component: load(() => import('./system/SystemSection'), 'SystemSection'),
@@ -177,4 +194,17 @@ export const GROUPS = ['You', 'Assistant', 'Box'] as const;
 
 export function findSection(id: string | undefined): SectionDef | undefined {
   return SECTIONS.find((s) => s.id === id);
+}
+
+/** Search locally without fetching any section data or loading the lazy routes. */
+export function searchSections(query: string): readonly SectionDef[] {
+  const terms = query
+    .toLowerCase()
+    .split(/[\s-]+/)
+    .filter(Boolean);
+  if (!terms.length) return SECTIONS;
+  return SECTIONS.filter((section) => {
+    const text = `${section.title} ${section.blurb} ${section.keywords ?? ''}`.toLowerCase();
+    return terms.every((term) => text.includes(term));
+  });
 }

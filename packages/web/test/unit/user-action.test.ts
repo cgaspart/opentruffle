@@ -227,7 +227,7 @@ describe('minimize', () => {
     const minimize = html.indexOf('data-testid="convo-minimize"');
     expect(search).toBeGreaterThan(-1);
     expect(minimize).toBeGreaterThan(search);
-    expect(html).toContain('aria-label="Minimize"');
+    expect(html).toContain('aria-label="Minimize to Home"');
     const card = await render(h(ThreadHeader, { thread: thread({ kind: 'card', card_id: 'c1' }), threadId: 5 }));
     expect(card).toContain('aria-label="Minimize to its card"');
   });

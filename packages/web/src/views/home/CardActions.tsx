@@ -165,7 +165,11 @@ export function summarizeToolArgs(args: Record<string, unknown> | undefined): st
 /** The confirm strip that replaces the buttons while a `confirm: true` action waits. */
 function ConfirmStrip({ action, runner }: { action: CardAction; runner: ActionRunner }) {
   const ref = useRef<HTMLButtonElement>(null);
-  useEffect(() => ref.current?.focus({ preventScroll: true }), []);
+  useEffect(() => {
+    // The old action fades out before this strip mounts. Never steal focus if the user
+    // has already moved on to another card or started typing a note.
+    if (document.activeElement === document.body) ref.current?.focus({ preventScroll: true });
+  }, []);
   const argSummary = action.type === 'tool' ? summarizeToolArgs(action.args) : null;
   return (
     <div
@@ -182,18 +186,18 @@ function ConfirmStrip({ action, runner }: { action: CardAction; runner: ActionRu
       }}
     >
       <ShieldCheck size={17} weight="duotone" className="shrink-0 text-ink-2" />
-      <div className="min-w-0 flex-1 text-[13.5px] text-ink">
+      <div className="min-w-0 flex-[1_1_10rem] text-[13.5px] text-ink">
         <p>
           <span className="font-medium">{action.label}?</span> <span className="text-ink-2">This acts for you.</span>
         </p>
         {action.type === 'tool' ? (
-          <p className="mt-0.5 truncate text-[12px] text-ink-3" data-testid="action-confirm-tool">
+          <p className="mt-0.5 text-[12px] text-ink-3 [overflow-wrap:anywhere]" data-testid="action-confirm-tool">
             <code className="font-mono text-ink-2">{action.tool}</code>
             {argSummary ? ` (${argSummary})` : ''}
           </p>
         ) : null}
       </div>
-      <div className="flex gap-1.5">
+      <div className="ml-auto flex flex-wrap justify-end gap-1.5">
         <Button
           size="sm"
           variant="ghost"
@@ -243,7 +247,7 @@ export function CardActions({
             initial={reduce ? false : { opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
             exit={reduce ? { opacity: 0 } : { opacity: 0, y: -4 }}
-            transition={{ duration: 0.16 }}
+            transition={{ duration: reduce ? 0 : 0.16 }}
           >
             <ConfirmStrip action={runner.confirming} runner={runner} />
           </motion.div>
@@ -254,7 +258,7 @@ export function CardActions({
             initial={reduce ? false : { opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.12 }}
+            transition={{ duration: reduce ? 0 : 0.12 }}
           >
             {actions.map((a) => (
               <ActionButton key={a.id} action={a} runner={runner} size={single ? 'lg' : 'sm'} block={single} />

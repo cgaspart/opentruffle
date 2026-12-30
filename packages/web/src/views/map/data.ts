@@ -158,7 +158,6 @@ export function useMapSearch(q: string, view: MapView) {
     queryFn: ({ signal }) => api.call('GET /map/search', { query: { q: term, view, limit: SEARCH_LIMIT }, signal }),
     enabled: term.length >= 2,
     staleTime: 30_000,
-    placeholderData: keepPreviousData,
     select: (d) => d.items,
   });
 }

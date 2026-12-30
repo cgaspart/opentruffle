@@ -35,6 +35,55 @@ async function answered(page: Page, text: string) {
   await expect.poll(() => gapBelow(page)).toBeLessThan(2);
 }
 
+async function installKeyboardMock(page: Page) {
+  // iOS keeps the layout viewport and shrinks only the visual viewport: stand one in for it.
+  await page.addInitScript(() => {
+    const vv = Object.assign(new EventTarget(), {
+      width: window.innerWidth,
+      height: window.innerHeight,
+      offsetTop: 0,
+      offsetLeft: 0,
+      pageTop: 0,
+      pageLeft: 0,
+      scale: 1,
+    });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => vv });
+    (window as unknown as { keyboard(px: number): void }).keyboard = (px) => {
+      vv.height = window.innerHeight - px;
+      vv.dispatchEvent(new Event('resize'));
+    };
+  });
+}
+
+test.describe('unfolded phone with the keyboard open', () => {
+  test.use({ viewport: { width: 951, height: 585 }, hasTouch: true });
+
+  test('reply, attachment and long draft leave room to read the conversation @mobile', async ({ page, convo }) => {
+    await installKeyboardMock(page);
+    await convo();
+    await lastAnswer(page).getByRole('button', { name: 'Reply' }).click();
+    await page.getByTestId('file-input').setInputFiles({
+      name: 'notes.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('follow-up notes'),
+    });
+    await expect(page.getByTestId('upload')).toHaveAttribute('data-state', 'done');
+    await composer(page).fill('Notes for tomorrow.\n'.repeat(12));
+    await page.evaluate(() => (window as unknown as { keyboard(px: number): void }).keyboard(280));
+    const bar = page.getByTestId('bottom-bar');
+    await expect.poll(async () => Math.round((await bar.boundingBox())!.y)).toBeGreaterThanOrEqual(110);
+    const [barBox, reply, file] = await Promise.all([
+      bar.boundingBox(),
+      page.getByTestId('reply-preview').boundingBox(),
+      page.getByTestId('upload').boundingBox(),
+    ]);
+    expect(Math.round(barBox!.y + barBox!.height)).toBe(305);
+    expect(reply!.x + reply!.width).toBeLessThanOrEqual(file!.x);
+    expect(file!.x + file!.width).toBeLessThanOrEqual(951);
+    expect(reply!.y).toBeLessThan(file!.y + file!.height);
+  });
+});
+
 test.describe('convo layout on a phone', () => {
   test.use({ viewport: PHONE });
 
@@ -76,23 +125,7 @@ test.describe('convo layout on a phone', () => {
   });
 
   test('lifts the composer and the list above an iOS-style keyboard @mobile', async ({ page, convo }) => {
-    // iOS keeps the layout viewport and shrinks only the visual viewport: stand one in for it.
-    await page.addInitScript(() => {
-      const vv = Object.assign(new EventTarget(), {
-        width: window.innerWidth,
-        height: window.innerHeight,
-        offsetTop: 0,
-        offsetLeft: 0,
-        pageTop: 0,
-        pageLeft: 0,
-        scale: 1,
-      });
-      Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => vv });
-      (window as unknown as { keyboard(px: number): void }).keyboard = (px) => {
-        vv.height = window.innerHeight - px;
-        vv.dispatchEvent(new Event('resize'));
-      };
-    });
+    await installKeyboardMock(page);
     await convo();
     await answered(page, 'hello there');
     await composer(page).focus();

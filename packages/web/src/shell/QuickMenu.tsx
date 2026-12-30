@@ -13,7 +13,7 @@ import {
 } from '@phosphor-icons/react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { Spinner } from '../components/ui/Spinner';
 import { api } from '../lib/api';
@@ -31,6 +31,14 @@ export interface QuickItem {
   run: () => void | Promise<void>;
 }
 
+// Only scroll the menu. WebKit's scrollIntoView can move the page instead during a fold.
+function revealItem(menu: HTMLElement, item: HTMLElement) {
+  const top = item.offsetTop;
+  const bottom = top + item.offsetHeight;
+  if (top < menu.scrollTop) menu.scrollTop = top;
+  else if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+}
+
 /**
  * The `+` quick menu (§5.2), standing in for the desktop tray: Create memory, Create schedule,
  * Search, Start meeting notes, New side chat, Toggle remote access, LEDs off. Bars can prepend
@@ -44,30 +52,47 @@ export function QuickMenu({ open, onClose, lead }: { open: boolean; onClose: () 
   const setMemory = useUiStore((s) => s.setMemoryDialog);
   const [busy, setBusy] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const reduce = useReducedMotion();
+  // The composer re-renders as it streams. Keep the current row focused across those renders.
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
       const el = ref.current;
       const t = e.target as HTMLElement;
-      if (el && !el.contains(t) && !t.closest('[aria-label="Quick actions"]')) onClose();
+      if (el && !el.contains(t) && !t.closest('[aria-label="Quick actions"]')) closeRef.current();
     };
-    const opener = document.activeElement as HTMLElement | null;
+    const opener = ref.current?.parentElement?.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]');
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Tab') {
+        closeRef.current();
+        return;
+      }
       if (e.key !== 'Escape') return;
-      onClose();
+      e.preventDefault();
+      closeRef.current();
       // The menu took focus when it opened; Escape hands it back to the button that opened it.
       opener?.focus?.({ preventScroll: true });
     };
     document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
-    const first = ref.current?.querySelector<HTMLElement>('[role="menuitem"]');
+    const menu = ref.current;
+    const first = menu?.querySelector<HTMLElement>('[role="menuitem"]');
     first?.focus({ preventScroll: true });
+    // Rotation and keyboard changes can shrink the menu after WebKit has focused a row.
+    const observer = new ResizeObserver(() => {
+      const current = document.activeElement;
+      if (menu && current instanceof HTMLElement && menu.contains(current)) revealItem(menu, current);
+    });
+    if (menu) observer.observe(menu);
     return () => {
+      observer.disconnect();
       document.removeEventListener('pointerdown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   // Online meetings record a shared tab's audio, which only desktop browsers offer.
   const onlineMeetings = displayAudioSupported() && !isTouchPrimary();
@@ -162,13 +187,21 @@ export function QuickMenu({ open, onClose, lead }: { open: boolean; onClose: () 
     }
   };
 
-  const onMenuKey = (e: React.KeyboardEvent) => {
-    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const onMenuKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const keys = ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    if (!keys.includes(e.key)) return;
     e.preventDefault();
-    const els = [...(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
+    const els = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]:enabled')];
     const i = els.indexOf(document.activeElement as HTMLElement);
-    const next = els[(i + (e.key === 'ArrowDown' ? 1 : -1) + els.length) % els.length];
-    next?.focus();
+    const vertical = e.key === 'ArrowDown' || e.key === 'ArrowUp';
+    const current = els[i];
+    const lane = vertical && current ? els.filter((el) => el.offsetLeft === current.offsetLeft) : els;
+    const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1;
+    const at = lane.indexOf(document.activeElement as HTMLElement);
+    const next =
+      e.key === 'Home' ? els[0] : e.key === 'End' ? els.at(-1) : lane[(at + step + lane.length) % lane.length];
+    next?.focus({ preventScroll: true });
+    if (next) revealItem(e.currentTarget, next);
   };
 
   return (
@@ -179,12 +212,11 @@ export function QuickMenu({ open, onClose, lead }: { open: boolean; onClose: () 
           role="menu"
           aria-label="Quick actions"
           onKeyDown={onMenuKey}
-          initial={{ opacity: 0, y: 10, scale: 0.98 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: 6, scale: 0.98, transition: { duration: 0.12 } }}
-          transition={{ type: 'spring', stiffness: 520, damping: 36 }}
-          style={{ transformOrigin: 'bottom left' }}
-          className="glass-strong absolute bottom-[calc(100%+10px)] left-0 z-40 max-h-[calc(var(--viewport-h)-env(safe-area-inset-top)-var(--keyboard-inset,0px)-6.5rem)] w-[min(300px,calc(100vw-max(24px,env(safe-area-inset-left)+env(safe-area-inset-right))))] overflow-y-auto overscroll-contain rounded-[24px] p-1.5 [@media(min-width:640px)_and_(max-height:680px)]:grid [@media(min-width:640px)_and_(max-height:680px)]:w-[min(520px,calc(100vw-max(24px,env(safe-area-inset-left)+env(safe-area-inset-right))))] [@media(min-width:640px)_and_(max-height:680px)]:grid-cols-2 [@media(min-width:640px)_and_(max-height:680px)]:gap-x-1"
+          initial={reduce ? false : { opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: reduce ? 0 : 0.13 }}
+          className="quick-menu glass-strong z-40 overflow-y-auto overscroll-contain rounded-[24px] p-1.5"
         >
           {items.map((item, i) => (
             <MenuRow
@@ -192,7 +224,7 @@ export function QuickMenu({ open, onClose, lead }: { open: boolean; onClose: () 
               item={item}
               busy={busy === item.id}
               onRun={run}
-              divider={lead && i === lead.length}
+              divider={item.id === 'remote' || (lead && i === lead.length)}
             />
           ))}
         </motion.div>
@@ -215,15 +247,16 @@ function MenuRow({
   const I = item.icon;
   return (
     <>
-      {divider ? <div className="col-span-full mx-3 my-1 h-px bg-line" /> : null}
+      {divider ? <hr className="col-span-full mx-3 my-1 border-line" /> : null}
       <button
         type="button"
         role="menuitem"
+        tabIndex={-1}
         disabled={busy}
         onClick={() => onRun(item)}
         className="flex w-full items-center gap-3 rounded-[18px] px-3 py-2.5 text-left text-[15px] text-ink outline-none transition-colors hover:bg-accent-soft focus-visible:bg-accent-soft [@media(max-height:680px)]:py-2"
       >
-        <span className="flex size-8 items-center justify-center rounded-full bg-accent-soft text-accent">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
           {busy ? <Spinner size={15} /> : <I size={17} weight="duotone" />}
         </span>
         {item.label}

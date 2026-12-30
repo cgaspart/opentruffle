@@ -1,4 +1,6 @@
-import { type ReactNode, useEffect, useRef } from 'react';
+import { CaretLeft, CaretRight } from '@phosphor-icons/react';
+import { type ReactNode, useId, useLayoutEffect, useRef, useState } from 'react';
+import { IconButton } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { formatNightShort, type GalleryItem, isInProgress, STATUS_LABEL } from './format';
 import { Orb } from './Orb';
@@ -25,21 +27,51 @@ interface OrbGalleryProps {
  */
 export function OrbGallery({ items, baseActive, activeLabel = 'Active', selected, onSelect }: OrbGalleryProps) {
   const ref = useRef<HTMLUListElement>(null);
+  const galleryId = useId();
+  const [older, setOlder] = useState(false);
+  const [newer, setNewer] = useState(false);
   const newest = items[items.length - 1]?.dream.id ?? null;
 
-  // Open at the newest night (and follow a new one when it appears).
-  useEffect(() => {
+  // Follow new nights and keep the latest orb in view across folds and rotations.
+  // Browsing older nights releases that pin until the reader returns to the end.
+  useLayoutEffect(() => {
     const el = ref.current;
-    if (!el || !newest) return;
-    el.scrollTo?.({ left: el.scrollWidth, behavior: 'instant' as ScrollBehavior });
+    if (!el) return;
+    let pinned = true;
+    const update = () => {
+      pinned = el.scrollWidth - el.clientWidth - el.scrollLeft <= 1;
+      setOlder(el.scrollLeft > 1);
+      setNewer(!pinned);
+    };
+    const resize = () => {
+      if (pinned && newest) el.scrollTo({ left: el.scrollWidth, behavior: 'instant' });
+      update();
+    };
+    resize();
+    const observer = new ResizeObserver(resize);
+    observer.observe(el);
+    el.addEventListener('scroll', update);
+    return () => {
+      observer.disconnect();
+      el.removeEventListener('scroll', update);
+    };
   }, [newest]);
 
-  return (
+  const page = (direction: number) => {
+    const el = ref.current;
+    if (!el) return;
+    // Keep an orb in common between pages so a snap point never skips a night.
+    const overlap = el.firstElementChild?.clientWidth ?? 0;
+    el.scrollBy({ left: direction * Math.max(1, el.clientWidth - overlap) });
+  };
+
+  const strip = (
     <ul
       ref={ref}
+      id={galleryId}
       aria-label="Dreams"
       data-testid="orb-gallery"
-      className="ot-dream-gallery no-scrollbar -mx-4 flex gap-2 overflow-x-auto px-6 pt-5 pb-4 sm:-mx-5 sm:gap-3"
+      className="ot-dream-gallery no-scrollbar -mx-4 flex gap-2 overflow-x-auto px-6 pt-3 pb-3 motion-safe:scroll-smooth sm:-mx-5 sm:gap-3"
     >
       <li className="shrink-0">
         <GalleryButton
@@ -81,6 +113,44 @@ export function OrbGallery({ items, baseActive, activeLabel = 'Active', selected
         );
       })}
     </ul>
+  );
+
+  return (
+    <>
+      <div className="flex min-h-8 flex-wrap items-center gap-x-3">
+        <h2 id="dream-gallery" className="font-serif text-[22px] leading-tight text-ink">
+          History
+        </h2>
+        <span className="mr-auto text-[13px] text-ink-3">
+          {items.length === 0 ? 'None yet' : `${items.length} ${items.length === 1 ? 'night' : 'nights'}`}
+        </span>
+        {older || newer ? (
+          <div className="flex gap-3">
+            <IconButton
+              label="Older nights"
+              aria-controls={galleryId}
+              size="sm"
+              tone="glass"
+              disabled={!older}
+              onClick={() => page(-1)}
+            >
+              <CaretLeft weight="bold" size={16} />
+            </IconButton>
+            <IconButton
+              label="Newer nights"
+              aria-controls={galleryId}
+              size="sm"
+              tone="glass"
+              disabled={!newer}
+              onClick={() => page(1)}
+            >
+              <CaretRight weight="bold" size={16} />
+            </IconButton>
+          </div>
+        ) : null}
+      </div>
+      {strip}
+    </>
   );
 }
 

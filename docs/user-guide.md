@@ -64,16 +64,18 @@ If you reload during onboarding it resumes where you left off.
 
 ## 2. Getting around
 
-The app has one bottom bar on every screen:
+The bottom bar puts three controls within reach.
 
-- **Left:** the Map (a dot-grid icon). On the Map it turns into a house that takes you back Home.
-- **Centre:** the Ask bar. Type, attach files with `+`, dictate with the microphone, and send.
-- **Right:** Settings.
+- The **dot grid** on the left opens the Map. In Map, Settings and Dream, a house takes you Home.
+- Use the **Ask bar** in the centre to type, dictate or send. In Convo, tap `+` to attach files.
+- The **gear** on the right opens Settings. Search for a section or a control such as “recovery codes”.
 
 The **quick menu** (`+`) holds the shortcuts: Create memory, Create schedule, Search, Start
 meeting notes, New side chat, Toggle remote access and LEDs off.
 
-On a phone the app opens straight into Convo; on a desktop it opens on Home.
+On a phone the installed app opens straight into Convo. Tap the house at the top right to go
+Home. If you opened a card conversation, the collapse button there returns you to the card.
+On a desktop the app opens on Home.
 
 ## 3. Convo
 
@@ -82,7 +84,7 @@ older turns are summarised, and the assistant can still open the originals when 
 
 - **Side chats.** Use "Branch into a side chat" on any message to explore a tangent without
   cluttering Main. The Conversations drawer lists your side chats with unread counts. You can
-  rename and hide them, and bring hidden ones back. Nothing is ever deleted from the app.
+  filter them by title, rename and hide them, and bring hidden ones back.
 - **While it is answering**, the composer offers two modes. **Queue** sends your message after
   the current answer. **Steer** injects it into the answer in progress, which is useful for
   "actually, make it vegetarian". **Stop** interrupts the answer.
@@ -121,20 +123,23 @@ older turns are summarised, and the assistant can still open the originals when 
   instead. The assistant learns from rejections. From a terminal, `ot approvals list` shows what
   is waiting, and `ot approvals approve|reject <id>` decides.
 - **Search.** Use the search button in the conversation header, or Search in the quick menu, to
-  find any message. Matches are highlighted and you can jump to them.
+  find any message. Matches are highlighted and you can jump to them. Tap **Latest** to return
+  to the end of the conversation.
 - **Drafts** stay in the composer when you switch screens.
 
 ## 4. Home
 
 Home is a feed of cards the assistant curates for you in the background. It reads what your
-connected apps bring in, decides what matters, and surfaces it. An empty Home shows only the Ask
-bar.
+connected apps bring in, decides what matters, and surfaces it. Use **Dream** and **Chats** beside
+the greeting to review a night or open a conversation. When there are no cards, you can connect
+an app or create a schedule here.
 
 - **Cards** come in several kinds: notes, images, a now-playing player with controls, live
   trackers (for example a delivery), tables (for example a watchlist), events with attendees,
   balance tiles, links, mood boards, one-tap actions and approvals.
 - **Tap a card** to focus it. Each card has its own Ask bar that opens a small conversation about
-  that card. You can expand it into a full Convo thread.
+  that card. On wide screens the conversation appears beside the card. Tap **Open in Convo**
+  to expand it into a full thread.
 - **Action buttons** run a tool, through the same permissions as everything else. Buttons that
   do something significant ask you to confirm first.
 - **Dismiss** cards you do not care about. The assistant notices which kinds of cards you engage
@@ -164,7 +169,8 @@ projects, events and images) as dots grouped into labelled islands.
   stills, documents (spreadsheets show as small tables), messages, people and mood boards. Hover
   or tap an item to enlarge it and peek inside; videos play in the peek.
 - **All time / Now** switches between everything and the last 7 days.
-- **Search** lists matches across all items.
+- **Search** lists matches across all items. Tap the list icon beside a topic to browse its
+  items. After opening a result, use **Back to results** to pick up where you left off.
 - **Ask the map** a question such as "What was I working on last week?". It highlights the
   matching items, flies to the most relevant island and answers with citations. The microphone
   works here too.
@@ -218,7 +224,8 @@ day's lessons and trains a small adapter on its own model so that it gets better
 learned. It only keeps the new adapter if a battery of tests shows it improved on your lessons
 and got no worse at anything else.
 
-The **Dream** screen shows:
+Open **Dream** from Home. Tap **View details** on the latest summary or choose a night in
+**History** to review it.
 
 - **The gallery**: one orb per night. Orbs gain colour as personalization accumulates; the base
   model's orb is grey. Each night has a short first-person summary ("I'll keep replies short

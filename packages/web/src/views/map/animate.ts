@@ -9,9 +9,9 @@ import { hashString, type MapIndex } from './model';
  */
 
 /** Length of the first reveal (dots spreading out into their clusters). */
-export const REVEAL_MS = 950;
+export const REVEAL_MS = 420;
 /** Length of the move between layouts (a rebuild, All time ↔ Now, new recency sizes). */
-export const UPDATE_MS = 700;
+export const UPDATE_MS = 360;
 /** The reveal starts from a disc this share of the map's extent around its centre. */
 export const REVEAL_SPREAD = 0.08;
 

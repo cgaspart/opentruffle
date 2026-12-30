@@ -72,6 +72,55 @@ test.describe('convo', () => {
     await expect(page.getByTestId('canvas')).toHaveAttribute('data-mood', 'idle');
   });
 
+  test('a slow send never clears the follow-up draft and its attachment @mobile', async ({ page, convo }) => {
+    await convo();
+    const pending = Promise.withResolvers<void>();
+    await page.route('**/api/threads/0/messages', async (route) => {
+      await pending.promise;
+      await route.continue();
+    });
+    await send(page, 'First question');
+    try {
+      await expect(composer(page)).toHaveValue('');
+      await composer(page).fill('Ask about this next');
+      await page.getByTestId('file-input').setInputFiles({
+        name: 'follow-up.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('second question'),
+      });
+      await expect(page.getByTestId('upload')).toHaveAttribute('data-state', 'done');
+    } finally {
+      pending.resolve();
+    }
+    await expect(lastAnswer(page)).toContainText('First question');
+    await expect(page.getByTestId('send')).toBeEnabled();
+    await expect(composer(page)).toHaveValue('Ask about this next');
+    await expect(page.getByTestId('upload')).toContainText('follow-up.txt');
+    await expect(lastUser(page).getByTestId('attachments')).toHaveCount(0);
+  });
+
+  test('failed sends restore the message, reply target and files for retry', async ({ page, convo }) => {
+    await convo();
+    const answer = page.locator('[data-role="assistant"]', { hasText: 'Ada moved the launch' });
+    await answer.hover();
+    await answer.getByRole('button', { name: 'Reply' }).click();
+    await page.getByTestId('file-input').setInputFiles({
+      name: 'plan.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('a plan'),
+    });
+    await expect(page.getByTestId('upload')).toHaveAttribute('data-state', 'done');
+    await page.route('**/api/threads/0/messages', (route) => route.abort(), { times: 1 });
+    await send(page, 'Here is my plan');
+    await expect(page.getByText('Message not sent')).toBeVisible();
+    await expect(composer(page)).toHaveValue('Here is my plan');
+    await expect(page.getByTestId('reply-preview')).toContainText('Ada moved');
+    await expect(page.getByTestId('upload')).toContainText('plan.txt');
+    await page.getByTestId('send').click();
+    await expect(lastUser(page)).toContainText('Here is my plan');
+    await expect(lastUser(page).getByTestId('attachments')).toContainText('plan.txt');
+  });
+
   test('Think harder applies to only the next message', async ({ page, convo, mock }) => {
     await convo();
     await page.getByRole('button', { name: 'Quick actions' }).first().click();
@@ -186,7 +235,68 @@ test.describe('convo', () => {
     await expect(hit).toBeVisible();
     await expect(hit.locator('mark')).toHaveText('gate code');
     await hit.click();
-    await expect(page.getByText('Note to self: the gate code for the studio is 4471')).toBeInViewport();
+    await expect(page.getByRole('dialog', { name: 'Search conversations' })).toBeHidden();
+    const history = page.getByTestId('message-list');
+    await expect(history.getByText('Note to self: the gate code for the studio is 4471')).toBeInViewport();
+    await send(page, 'When was that note?');
+    await expect(lastAnswer(page)).toContainText('When was that note?');
+    await expect(lastAnswer(page)).toBeInViewport();
+    await expect(page.getByRole('button', { name: 'Latest' })).toBeHidden();
+  });
+
+  test('search follows keyboard selection and ignores stale results while typing', async ({ page, convo }) => {
+    await convo();
+    await page.getByRole('button', { name: 'Search conversations' }).click();
+    const field = page.getByRole('combobox', { name: 'Search' });
+    await field.fill('Quick note');
+    const hits = page.getByTestId('search-hit');
+    await expect(hits).toHaveCount(30);
+    for (let i = 0; i < 12; i++) await field.press('ArrowDown');
+    await expect(hits.nth(12)).toHaveAttribute('aria-selected', 'true');
+    await expect(hits.nth(12)).toBeInViewport({ ratio: 0.95 });
+    await field.fill('nothing-here');
+    await field.press('Enter');
+    await expect(page.getByText('Nothing matches “nothing-here”.')).toBeVisible();
+    await page.getByRole('button', { name: 'Clear search' }).click();
+    await expect(field).toBeFocused();
+    await expect(field).toHaveValue('');
+    await expect(hits).toHaveCount(0);
+  });
+
+  test('opening the drawer leaves focus in a filter already being edited @mobile', async ({ page, convo }) => {
+    await convo();
+    const now = new Date('2026-12-01T10:00:00Z');
+    await page.clock.install({ time: now });
+    await page.clock.pauseAt(new Date(now.getTime() + 1000));
+    await page.getByRole('button', { name: 'Conversations', exact: true }).click();
+    const filter = page.getByRole('searchbox', { name: 'Filter by title' });
+    await filter.fill('Lisbon');
+    await page.clock.runFor(100);
+    await expect(filter).toBeFocused();
+    await page.clock.resume();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('thread-title')).toHaveText('Lisbon weekend');
+  });
+
+  test('filters conversations by title without exposing hidden threads @mobile', async ({ page, convo }) => {
+    await convo();
+    const open = page.getByRole('button', { name: 'Conversations', exact: true });
+    await open.click();
+    const filter = page.getByRole('searchbox', { name: 'Filter by title' });
+    await filter.fill('printer');
+    await expect(page.getByText('No matching conversations')).toBeVisible();
+    await expect(page.getByTestId('thread-row')).toHaveCount(0);
+    await page.getByLabel('Show hidden conversations').check();
+    await expect(page.getByTestId('thread-row')).toContainText('Printer setup');
+    await page.getByRole('button', { name: 'Close conversations' }).click();
+    await expect(filter).toBeHidden();
+    await open.click();
+    await expect(filter).toHaveValue('');
+    await filter.fill('LISBON');
+    await expect(page.getByTestId('thread-row')).toHaveCount(1);
+    await filter.press('Enter');
+    await expect(page.getByTestId('thread-title')).toHaveText('Lisbon weekend');
+    await expect(filter).toBeHidden();
   });
 
   test('keeps a draft across reloads and conversations @mobile', async ({ page, convo }) => {

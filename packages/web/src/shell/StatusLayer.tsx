@@ -68,7 +68,8 @@ export function InstallHint() {
     if (!visible || !el) return;
     const root = document.documentElement;
     const publish = () => {
-      const px = Math.ceil(el.getBoundingClientRect().height) + BAR_STACK_GAP;
+      const height = Math.ceil(el.getBoundingClientRect().height);
+      const px = height ? height + BAR_STACK_GAP : 0;
       root.style.setProperty('--bar-notice', `${px}px`);
       setBarNotice(px);
     };
@@ -85,14 +86,13 @@ export function InstallHint() {
   return (
     <div
       ref={box}
-      className="glass-strong mx-auto flex w-full max-w-md items-center gap-3 rounded-[22px] py-1.5 pr-1.5 pl-4"
+      className="install-hint glass-strong mx-auto flex w-full max-w-md items-center gap-2 rounded-[20px] py-0.5 pr-1 pl-3.5"
       data-testid="install-hint"
     >
       <Export size={20} className="shrink-0 text-accent" weight="duotone" aria-hidden="true" />
-      <p className="flex-1 py-1 text-[13.5px] leading-snug text-ink-2">
-        Install the app: tap <span className="font-medium text-ink">Share</span>, then{' '}
-        <span className="font-medium text-ink">Add to Home Screen</span>. Notifications on iPhone need the installed
-        app.
+      <p className="flex-1 py-1 text-[13.5px] leading-[18px] text-ink-2">
+        For notifications, tap <span className="font-medium text-ink">Share</span>, then{' '}
+        <span className="font-medium text-ink">Add to Home Screen</span>.
       </p>
       <button
         type="button"

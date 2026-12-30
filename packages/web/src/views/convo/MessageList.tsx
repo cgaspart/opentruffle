@@ -1,7 +1,16 @@
 import { ArrowDown } from '@phosphor-icons/react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  type Ref,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import { Spinner } from '../../components/ui/Spinner';
 import { prefersReducedMotion } from '../../lib/platform';
 import { toast } from '../../lib/toast';
@@ -41,6 +50,7 @@ export interface JumpTarget {
 }
 
 export interface MessageListProps {
+  ref?: Ref<{ showLatest: () => void }>;
   rows: Row[];
   activeRunId: string | null;
   runActive: boolean;
@@ -68,6 +78,7 @@ export interface MessageListProps {
  * node on request (loading older pages until it is found).
  */
 export function MessageList({
+  ref,
   rows,
   activeRunId,
   runActive,
@@ -91,12 +102,13 @@ export function MessageList({
   const firstKey = useRef<string | null>(null);
   const initialised = useRef(false);
   const [showLatest, setShowLatest] = useState(false);
+  const getItemKey = useCallback((i: number) => rows[i]?.key ?? i, [rows]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: (i) => ESTIMATES[rows[i]?.kind ?? 'assistant'],
-    getItemKey: (i) => rows[i]?.key ?? i,
+    getItemKey,
     overscan: 6,
     paddingStart: topInset,
     paddingEnd: bottomInset,
@@ -108,6 +120,16 @@ export function MessageList({
     if (!el) return;
     el.scrollTop = el.scrollHeight;
   }, []);
+
+  // Sending a reply from history should bring the new turn into view. Incoming messages alone
+  // leave the reader where they are. Jump directly across virtualized, unmeasured older pages.
+  const goToLatest = useCallback(() => {
+    atBottom.current = true;
+    setShowLatest(false);
+    onAtBottomChange?.(true);
+    scrollToEnd();
+  }, [onAtBottomChange, scrollToEnd]);
+  useImperativeHandle(ref, () => ({ showLatest: goToLatest }), [goToLatest]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -288,15 +310,8 @@ export function MessageList({
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 8 }}
-            onClick={() => {
-              atBottom.current = true;
-              setShowLatest(false);
-              scrollRef.current?.scrollTo({
-                top: scrollRef.current.scrollHeight,
-                behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-              });
-            }}
-            className="glass-strong fixed left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] font-medium text-ink"
+            onClick={goToLatest}
+            className="glass-strong fixed left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] font-medium text-ink [@media(pointer:coarse)]:min-h-11"
             style={{ bottom: `calc(var(--keyboard-inset, 0px) + ${bottomInset + 8}px)` }}
           >
             <ArrowDown size={14} weight="bold" /> Latest

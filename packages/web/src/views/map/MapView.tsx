@@ -1,7 +1,6 @@
 import type { MapItem, MapView as MapViewName } from '@opentruffle/shared';
 import { ArrowClockwise, MagnifyingGlass, Plus } from '@phosphor-icons/react';
 import { useNavigate, useSearch } from '@tanstack/react-router';
-import { AnimatePresence } from 'motion/react';
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, IconButton } from '../../components/ui/Button';
 import { OrbMark } from '../../components/ui/OrbMark';
@@ -231,6 +230,7 @@ export function MapView() {
       dismiss();
       const s = useMapUi.getState();
       s.closePeek();
+      if (s.browse) s.setSearchOpen(false);
       s.clearFly();
       void navigate({ to: '/map', search: mapSearchFor(v, null) });
     },
@@ -315,7 +315,7 @@ export function MapView() {
     (item: MapItem) => {
       const s = useMapUi.getState();
       s.setSearchOpen(false);
-      s.openPeek(item.id, item);
+      s.openPeek(item.id, item, s.searchQuery);
       locate(item);
     },
     [locate],
@@ -428,7 +428,16 @@ export function MapView() {
           className="safe-top safe-x pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-between gap-2"
         >
           <div className="pointer-events-auto min-w-0">
-            <Breadcrumb path={path} onGo={(id) => go(id)} />
+            <Breadcrumb
+              path={path}
+              onGo={(id) => {
+                const s = useMapUi.getState();
+                s.closePeek();
+                if (s.browse) s.setSearchOpen(false);
+                go(id);
+              }}
+              onList={constellationCluster ? () => useMapUi.getState().browseItems() : null}
+            />
           </div>
           <div className="pointer-events-auto flex shrink-0 items-center gap-2">
             <TimeToggle value={view} onChange={setView} />
@@ -457,41 +466,68 @@ export function MapView() {
           </div>
         </div>
 
+        {/* Replace the outgoing panel immediately. An exiting panel otherwise keeps its
+            height, pushing the next one off screen and leaving stale buttons in the tab order. */}
         <div
-          className="pointer-events-none absolute right-[max(12px,env(safe-area-inset-right))] left-[max(12px,env(safe-area-inset-left))] z-20 flex flex-col items-end gap-2 sm:left-auto"
+          className="pointer-events-none absolute right-[max(12px,env(safe-area-inset-right))] left-[max(12px,env(safe-area-inset-left))] z-20 flex flex-col items-end sm:left-auto [&>*]:bg-canvas [&>*]:bg-[linear-gradient(var(--glass-strong),var(--glass-strong))] [&>*]:backdrop-filter-none"
           style={{
             top: 'calc(max(10px, env(safe-area-inset-top)) + 52px)',
             bottom: `calc(${insets.bottom + 8}px + var(--keyboard-inset, 0px))`,
           }}
         >
-          <AnimatePresence>
-            {searchOpen ? <SearchPanel key="search" view={view} onPick={onPick} /> : null}
-            {create && !searchOpen ? (
-              <CreatePanel
-                key="create"
-                state={create}
-                onShowBoard={(board) => useMapUi.getState().openPeek(board.item_id)}
-              />
-            ) : null}
-            {peek && !searchOpen && !create ? (
-              <ItemPeek
-                key={`peek:${peek.id}`}
-                item={peekItem}
-                loading={peekFetch.isLoading || peekBoard.isLoading}
-                error={peekFetch.isError ? errorMessage(peekFetch.error) : null}
-                onClose={() => useMapUi.getState().closePeek()}
-                onAsk={(item) => useMapUi.getState().draftAsk(`What do you know about “${item.title}”?`)}
-                onLocate={webgl ? locate : null}
-              />
-            ) : null}
-          </AnimatePresence>
+          {searchOpen ? (
+            <SearchPanel
+              key="search"
+              view={view}
+              onPick={onPick}
+              cluster={
+                constellationCluster
+                  ? {
+                      label: constellationCluster.label,
+                      items: clusterItemsQ.items,
+                      loading: clusterItemsQ.isLoading,
+                      error: clusterItemsQ.error,
+                      more: moreItems,
+                    }
+                  : null
+              }
+            />
+          ) : null}
+          {create && !searchOpen ? (
+            <CreatePanel
+              key="create"
+              state={create}
+              onShowBoard={(board) => useMapUi.getState().openPeek(board.item_id)}
+            />
+          ) : null}
+          {peek && !searchOpen && !create ? (
+            <ItemPeek
+              key={`peek:${peek.id}`}
+              item={peekItem}
+              loading={peekFetch.isLoading || peekBoard.isLoading}
+              error={peekFetch.isError ? errorMessage(peekFetch.error) : null}
+              onClose={() => useMapUi.getState().closePeek()}
+              onBack={peek.query !== undefined ? () => useMapUi.getState().browseItems(peek.query, peek.id) : null}
+              onAsk={(item) => useMapUi.getState().draftAsk(`What do you know about “${item.title}”?`)}
+              onLocate={webgl ? locate : null}
+            />
+          ) : null}
         </div>
       </div>
 
       <BottomBarFrame
         above={
           answer ? (
-            <div ref={sheetRef}>
+            // In short viewports the answer and a panel can otherwise leave no room for
+            // even one result above the keyboard. Keep the answer mounted while browsing.
+            <div
+              ref={sheetRef}
+              className={
+                searchOpen || create || peek
+                  ? '[[data-keyboard-open]_&]:hidden [@media(max-height:680px)]:hidden'
+                  : undefined
+              }
+            >
               <AnswerSheet answer={answer} matches={askHighlight.length} onClose={dismiss} />
             </div>
           ) : null

@@ -19,6 +19,7 @@ import { type JumpTarget, MessageList } from './MessageList';
 import { useConvoUi } from './store';
 import { ThreadDrawer } from './ThreadDrawer';
 import { ThreadHeader } from './ThreadHeader';
+import './convo.css';
 
 function greeting(now = new Date()): string {
   const h = now.getHours();
@@ -72,6 +73,7 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
   const interrupt = useInterrupt(threadId);
   const markRead = useMarkRead();
   const [atBottom, setAtBottom] = useState(true);
+  const listRef = useRef<{ showLatest: () => void }>(null);
   const [topInset, setTopInset] = useState(96);
   const [bottomInset, setBottomInset] = useState(120);
 
@@ -232,6 +234,7 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
       ) : (
         <MessageList
           key={threadId}
+          ref={listRef}
           rows={rows}
           activeRunId={activeRunId}
           runActive={runActive}
@@ -259,9 +262,10 @@ export function ConvoView({ threadId, jumpNode }: { threadId: number; jumpNode?:
           </>
         }
       >
-        <MeasuredComposer onHeight={(h) => setBottomInset(h + 16)}>
+        <MeasuredComposer onHeight={(h) => setBottomInset(h + 24)}>
           <Composer
             threadId={threadId}
+            onSent={() => listRef.current?.showLatest()}
             runActive={runActive}
             interrupting={interrupt.isPending}
             onInterrupt={() =>

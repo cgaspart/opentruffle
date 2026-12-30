@@ -1,5 +1,5 @@
 import type { Dream, DreamSettings, DreamStatus } from '@opentruffle/shared';
-import { Info, MoonStars, SunHorizon, Warning } from '@phosphor-icons/react';
+import { CaretRight, Info, MoonStars, SunHorizon, Warning } from '@phosphor-icons/react';
 import { Link } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 import { Button } from '../../components/ui/Button';
@@ -9,7 +9,15 @@ import { formatWallClock } from '../../lib/time';
 import { DreamProgress } from './DreamProgress';
 import { useRunNow, useWake } from './data';
 import { liveProgress, useDreamProgress } from './events';
-import { backByLine, canRunNow, isInProgress, type ModeBanner, modeBanner, nextWindowLine } from './format';
+import {
+  backByLine,
+  canRunNow,
+  formatNightShort,
+  isInProgress,
+  type ModeBanner,
+  modeBanner,
+  nextWindowLine,
+} from './format';
 import { Orb } from './Orb';
 
 /** Explains a Dream mode other than full weight updates (§5.3: insights-only banner). */
@@ -136,12 +144,29 @@ function Resting({
     <Card>
       <div className="flex flex-col gap-3">
         {latest?.summary ? (
-          <div>
-            <p className="text-[12px] font-medium tracking-[0.04em] text-ink-3 uppercase">Latest dream</p>
-            <p className="mt-1 font-serif text-[20px] leading-snug text-ink" data-testid="latest-summary">
+          <Link
+            to="/dream"
+            search={{ dream: latest.id }}
+            className="group rounded-xl"
+            aria-label={`View details for the latest dream, ${formatNightShort(latest.night)}`}
+            aria-describedby="dream-latest-summary"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span className="text-[12px] font-medium tracking-[0.04em] text-ink-3 uppercase">
+                Latest dream · {formatNightShort(latest.night)}
+              </span>
+              <span className="flex items-center gap-1 text-[13px] font-medium text-accent group-hover:underline">
+                View details <CaretRight size={13} weight="bold" />
+              </span>
+            </div>
+            <p
+              id="dream-latest-summary"
+              className="mt-1 line-clamp-3 font-serif text-[20px] leading-snug text-ink [overflow-wrap:anywhere]"
+              data-testid="latest-summary"
+            >
               {latest.summary}
             </p>
-          </div>
+          </Link>
         ) : null}
         <div className="text-[14px] text-ink-2">
           {next && status.mode !== 'disabled' && status.mode !== 'disabled_profile' ? (

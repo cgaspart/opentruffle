@@ -121,7 +121,7 @@ export function ClusterLabels({
       // The labels settle in as the dots finish spreading into their clusters.
       initial={reduce ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
-      transition={{ duration: 0.35, delay: REVEAL_MS / 1000 - 0.3, ease: 'easeOut' }}
+      transition={{ duration: 0.2, delay: REVEAL_MS / 1000 - 0.2, ease: 'easeOut' }}
     >
       {candidates.map((c) => {
         const top = c.depth === focusDepth + 1;

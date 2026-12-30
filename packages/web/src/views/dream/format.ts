@@ -39,7 +39,7 @@ export const STATUS_DETAIL: Record<DreamRunStatus, string> = {
   awaiting_review: 'The lessons are ready. Reject anything that is wrong; the rest is learned next night.',
   training: 'I am learning tonight’s lessons.',
   evaluating: 'I am checking that the new version is better and forgot nothing.',
-  promoted: 'The new version passed every check and is what you talk to now.',
+  promoted: 'This version passed every check.',
   rejected: 'The new version did not pass the checks, so I kept the previous one. The lessons carry over.',
   skipped: 'There was not enough to learn from yet, so I kept gathering. The lessons carry over.',
   aborted: 'I was woken before the dream finished. Nothing changed.',

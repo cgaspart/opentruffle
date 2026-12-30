@@ -1,9 +1,9 @@
 import type { Card, Settings } from '@opentruffle/shared';
-import { ArrowClockwise, ArrowRight, ChatsCircle } from '@phosphor-icons/react';
+import { ArrowClockwise, ArrowRight, CalendarPlus, ChatsCircle, MoonStars } from '@phosphor-icons/react';
 import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router';
 import { AnimatePresence } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Button } from '../../components/ui/Button';
+import { buttonClass } from '../../components/ui/Button';
 import { useAssistantName, useSettings } from '../../lib/auth';
 import { useThreads } from '../../lib/convo';
 import { unreadTotal } from '../../lib/convo-cache';
@@ -16,30 +16,38 @@ import { CardFocus } from './CardFocus';
 import { engageCard, useDismissCard, useHomeCards, useHomeLiveUpdates } from './data';
 import { formatLongDate, greeting } from './format';
 import { useNow } from './hooks';
-import { CANVAS_MAX } from './layout';
+import { CANVAS_MAX, staggerFor } from './layout';
 import { MeetingStartDialog } from './MeetingStartDialog';
 import { parseMeetingStart, withoutMeetingStart } from './meeting-link';
 import { removalPhrase, visibleCards } from './model';
 import { useUserTimeZone } from './zone';
 import './home.css';
 
-/** The way back to every conversation: opens the list Convo has in its own header. */
-function ChatsButton() {
+/** Both destinations stay labelled even on the outer display. */
+function HomeShortcuts() {
   const setDrawer = useUiStore((s) => s.setDrawer);
   const { data: threads } = useThreads();
   const unread = unreadTotal(threads);
+  const shortcut =
+    'relative flex min-h-11 min-w-14 flex-col items-center justify-center gap-0.5 rounded-[18px] px-2 text-[11px] font-medium text-ink transition-colors hover:bg-accent-soft active:bg-accent-soft min-[520px]:flex-row min-[520px]:gap-2 min-[520px]:px-4 min-[520px]:text-[14px]';
   return (
-    <div className="relative shrink-0">
-      <Button variant="quiet" icon={<ChatsCircle size={18} weight="duotone" />} onClick={() => setDrawer(true)}>
+    <nav aria-label="Shortcuts" className="glass flex shrink-0 items-center rounded-[21px] p-0.5">
+      <Link to="/dream" className={shortcut}>
+        <MoonStars size={19} weight="duotone" className="text-accent" />
+        Dream
+      </Link>
+      <span className="h-5 w-px bg-line" aria-hidden="true" />
+      <button type="button" className={shortcut} aria-haspopup="dialog" onClick={() => setDrawer(true)}>
+        <ChatsCircle size={19} weight="duotone" className="text-accent" />
         Chats
-      </Button>
-      {unread > 0 ? (
-        <span className="pointer-events-none absolute -top-1 -right-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent px-1 font-semibold text-[10.5px] text-accent-ink">
-          <span aria-hidden="true">{unread > 99 ? '99+' : unread}</span>
-          <span className="sr-only">{unread} unread</span>
-        </span>
-      ) : null}
-    </div>
+        {unread > 0 ? (
+          <span className="absolute -top-1 -right-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent px-1 text-[11px] font-semibold text-accent-ink">
+            <span aria-hidden="true">{unread > 99 ? '99+' : unread}</span>
+            <span className="sr-only">{unread} unread</span>
+          </span>
+        ) : null}
+      </button>
+    </nav>
   );
 }
 
@@ -49,15 +57,15 @@ function Greeting({ now }: { now: number }) {
   const timeZone = useUserTimeZone();
   const date = formatLongDate(now, undefined, timeZone);
   return (
-    <header className="mb-6 flex items-start justify-between gap-3 px-1 sm:mb-8 [@media(max-height:680px)]:mb-4">
+    <header className="mb-4 flex items-center justify-between gap-2 px-1 sm:mb-6 [@media(max-height:680px)]:mb-3">
       <div className="min-w-0">
-        <p className="text-[12.5px] font-medium tracking-[0.04em] text-ink-3 uppercase">{date}</p>
-        <h1 className="mt-1 font-serif text-[30px] leading-[1.1] tracking-[-0.015em] text-ink sm:text-[34px]">
+        <p className="text-[11.5px] font-medium tracking-[0.06em] text-ink-2 uppercase sm:text-[12.5px]">{date}</p>
+        <h1 className="mt-1 font-serif text-[clamp(23px,6.6vw,34px)] leading-[1.1] tracking-[-0.02em] text-balance text-ink [overflow-wrap:anywhere]">
           {greeting(now, timeZone)}
           {user ? `, ${user}` : ''}
         </h1>
       </div>
-      <ChatsButton />
+      <HomeShortcuts />
     </header>
   );
 }
@@ -71,23 +79,24 @@ function EmptyHome() {
   return (
     <section
       aria-labelledby="home-empty-title"
-      className="glass flex max-w-[26rem] flex-col items-start rounded-[26px] px-4 pt-3.5 pb-4"
+      className="glass flex max-w-[32rem] flex-col items-start rounded-[24px] p-5"
       data-testid="home-empty"
     >
       <h2 id="home-empty-title" className="font-serif text-[20px] leading-[1.22] tracking-[-0.01em] text-ink">
         Nothing needs you right now
       </h2>
       <p className="mt-1 text-pretty text-[14px] leading-[1.5] text-ink-2">
-        Cards turn up here as {name} notices things in your connected apps and schedules: a reply that is waiting, a
-        meeting coming up, something worth a look.
+        {name} will show updates from your connected apps and schedules here, including upcoming meetings and replies
+        waiting for you.
       </p>
-      <Link
-        to="/settings/apps"
-        // A line of text to look at, 44px to a finger.
-        className="relative mt-3 inline-flex items-center gap-1.5 font-medium text-[14px] text-accent hover:underline [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:-inset-y-3 [@media(pointer:coarse)]:after:content-['']"
-      >
-        Connect an app in Settings <ArrowRight size={14} weight="bold" />
-      </Link>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Link to="/settings/apps" className={buttonClass('primary', 'md')}>
+          Connect an app in Settings <ArrowRight size={14} weight="bold" />
+        </Link>
+        <Link to="/settings/schedules" search={{ new: 1 }} className={buttonClass('ghost', 'md')}>
+          <CalendarPlus size={17} /> Create a schedule
+        </Link>
+      </div>
     </section>
   );
 }
@@ -106,7 +115,7 @@ function Skeleton() {
         <div
           key={col}
           className="flex min-w-0 flex-1 flex-col gap-[18px] max-[559px]:[&:nth-child(n+2)]:hidden max-[959px]:[&:nth-child(3)]:hidden"
-          style={{ paddingTop: [0, 46, 18][col] }}
+          style={{ paddingTop: staggerFor(col, 3) }}
         >
           {heights.slice(col * 2, col * 2 + 2).map((h) => (
             <div
@@ -197,7 +206,7 @@ export function HomeView() {
 
   return (
     <main
-      className="mx-auto min-h-[var(--viewport-h)] w-full pt-[max(1.5rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[calc(10rem+var(--bar-notice,0px))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pt-[max(2.5rem,env(safe-area-inset-top))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] [@media(max-height:680px)]:pt-[max(1rem,env(safe-area-inset-top))]"
+      className="mx-auto min-h-[var(--viewport-h)] w-full pt-[max(1.5rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[calc(10rem+var(--bar-notice,0px))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:pt-[max(1.75rem,env(safe-area-inset-top))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] [@media(max-height:680px)]:pt-[max(1rem,env(safe-area-inset-top))]"
       style={{ maxWidth: CANVAS_MAX + 48 }}
       data-testid="home"
       data-state={q.isLoading ? 'loading' : q.isError && !q.data ? 'error' : empty ? 'empty' : 'ready'}

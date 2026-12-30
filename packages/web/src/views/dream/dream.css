@@ -3,6 +3,19 @@
  * colour stops come from the adapter palette as --o1..--o4 (see palette.ts).
  */
 
+/* In a wide, short viewport fit status and history above the floating bar together. */
+@media (width >= 50rem) and (height <= 680px) {
+  .ot-dream-view {
+    max-width: 64rem;
+  }
+  .ot-dream-overview {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ot-dream-history {
+    grid-area: 1 / 2;
+  }
+}
+
 .ot-orb {
   --orb-size: 96px;
   position: relative;

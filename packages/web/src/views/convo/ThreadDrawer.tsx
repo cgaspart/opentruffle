@@ -5,13 +5,15 @@ import {
   ChatsCircle,
   EyeSlash,
   GitBranch,
+  MagnifyingGlass,
   Notepad,
   Plus,
   SquaresFour,
+  X,
 } from '@phosphor-icons/react';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { useState } from 'react';
-import { Button } from '../../components/ui/Button';
+import { Button, IconButton } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { Drawer } from '../../components/ui/Overlay';
 import { useCreateSideThread, useHideThread, useVisibleThreads } from '../../lib/convo';
@@ -41,7 +43,14 @@ export function ThreadDrawer({ currentId }: { currentId: number }) {
   const open = useUiStore((s) => s.drawerOpen);
   const setOpen = useUiStore((s) => s.setDrawer);
   const [showHidden, setShowHidden] = useState(false);
+  const [filter, setFilter] = useState('');
   const threads = useVisibleThreads(showHidden);
+  const term = filter.trim().toLocaleLowerCase();
+  const visible = term ? threads.filter((t) => threadTitle(t).toLocaleLowerCase().includes(term)) : threads;
+  const close = () => {
+    setOpen(false);
+    setFilter('');
+  };
   const runs = useRunStore((s) => s.byThread);
   const hide = useHideThread();
   const create = useCreateSideThread();
@@ -64,8 +73,22 @@ export function ThreadDrawer({ currentId }: { currentId: number }) {
     );
 
   return (
-    <Drawer open={open} onClose={() => setOpen(false)} title="Conversations">
-      <div className="px-4 pb-2">
+    <Drawer
+      open={open}
+      onClose={close}
+      title="Conversations"
+      hideTitle
+      className="max-h-[calc(var(--viewport-h)-var(--keyboard-inset,0px))]"
+    >
+      <div className="flex items-center justify-between gap-2 pt-1 pr-3 pb-2 pl-5">
+        <span aria-hidden="true" className="font-serif text-[22px]">
+          Conversations
+        </span>
+        <IconButton label="Close conversations" onClick={close} data-dialog-close="">
+          <X size={18} />
+        </IconButton>
+      </div>
+      <div className="flex flex-col gap-2 px-4 pb-2">
         <Button
           variant="primary"
           size="md"
@@ -77,7 +100,7 @@ export function ThreadDrawer({ currentId }: { currentId: number }) {
               {},
               {
                 onSuccess: ({ thread }) => {
-                  setOpen(false);
+                  close();
                   void navigate({ to: '/convo/$threadId', params: { threadId: String(thread.id) } });
                 },
                 onError: (e) => toast.error('Side chat not created', { body: errorMessage(e) }),
@@ -87,10 +110,40 @@ export function ThreadDrawer({ currentId }: { currentId: number }) {
         >
           New side chat
         </Button>
+        <div className="flex items-center gap-2 rounded-full border border-line-strong bg-glass pr-1 pl-3.5 text-ink-3 focus-within:border-accent">
+          <MagnifyingGlass size={17} className="shrink-0" />
+          <input
+            type="search"
+            placeholder="Filter by title"
+            aria-label="Filter by title"
+            value={filter}
+            autoComplete="off"
+            enterKeyHint="go"
+            onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === 'Escape' && filter) {
+                e.preventDefault();
+                setFilter('');
+              }
+              if (e.key === 'Enter' && term && visible[0]) {
+                e.preventDefault();
+                close();
+                void navigate({ to: '/convo/$threadId', params: { threadId: String(visible[0].id) } });
+              }
+            }}
+            className="h-10 min-w-0 flex-1 bg-transparent pr-2 text-[16px] text-ink outline-none placeholder:text-ink-3"
+          />
+        </div>
       </div>
-      <nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto px-2">
+      <nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2">
+        {term && !visible.length ? (
+          <p role="status" className="px-3 py-5 text-center text-[14px] text-ink-2">
+            No matching conversations
+          </p>
+        ) : null}
         <ul className="flex flex-col gap-0.5">
-          {threads.map((t) => {
+          {visible.map((t) => {
             const running = runs[t.id]?.status === 'running' || t.running === true;
             const active = t.id === currentId;
             return (
@@ -98,7 +151,7 @@ export function ThreadDrawer({ currentId }: { currentId: number }) {
                 <Link
                   to="/convo/$threadId"
                   params={{ threadId: String(t.id) }}
-                  onClick={() => setOpen(false)}
+                  onClick={close}
                   aria-current={active ? 'page' : undefined}
                   className={cx(
                     'flex items-center gap-3 rounded-[18px] py-2.5 pr-12 pl-3 transition-colors',
@@ -131,7 +184,7 @@ export function ThreadDrawer({ currentId }: { currentId: number }) {
                     onClick={() => toggleHidden(t)}
                     aria-label={t.hidden ? `Restore ${threadTitle(t)}` : `Hide ${threadTitle(t)}`}
                     title={t.hidden ? 'Restore' : 'Hide'}
-                    className="absolute top-1/2 right-2 flex size-8 -translate-y-1/2 items-center justify-center rounded-full text-ink-3 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-accent-soft hover:text-ink [@media(hover:none)]:opacity-100"
+                    className="absolute top-1/2 right-1 flex size-11 -translate-y-1/2 items-center justify-center rounded-full text-ink-3 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-accent-soft hover:text-ink [@media(hover:none)]:opacity-100"
                   >
                     {t.hidden ? <ArrowCounterClockwise size={15} /> : <EyeSlash size={15} />}
                   </button>
@@ -141,8 +194,8 @@ export function ThreadDrawer({ currentId }: { currentId: number }) {
           })}
         </ul>
       </nav>
-      <div className="border-t border-line px-5 pt-3">
-        <label className="flex cursor-pointer items-center justify-between gap-3 text-[14px] text-ink-2">
+      <div className="border-t border-line px-5">
+        <label className="flex min-h-11 cursor-pointer items-center justify-between gap-3 text-[14px] text-ink-2">
           Show hidden conversations
           <input
             type="checkbox"

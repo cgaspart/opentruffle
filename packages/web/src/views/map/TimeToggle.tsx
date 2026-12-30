@@ -25,7 +25,7 @@ export function TimeToggle({ value, onChange }: { value: MapView; onChange: (v: 
             onChange={() => onChange(o.value)}
             className="peer sr-only"
           />
-          <span className="flex h-8 cursor-pointer items-center rounded-full px-3.5 text-[13.5px] font-medium whitespace-nowrap text-ink-2 transition-[background,color] duration-150 peer-checked:bg-ink peer-checked:text-canvas peer-focus-visible:outline-2 peer-focus-visible:outline-accent hover:text-ink peer-checked:hover:text-canvas">
+          <span className="flex h-8 cursor-pointer items-center rounded-full px-3 text-[13.5px] font-medium whitespace-nowrap text-ink-2 transition-[background,color] duration-150 peer-checked:bg-ink peer-checked:text-canvas peer-focus-visible:outline-2 peer-focus-visible:outline-accent hover:text-ink peer-checked:hover:text-canvas sm:px-3.5">
             {o.label}
           </span>
         </label>

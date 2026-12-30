@@ -208,9 +208,9 @@ describe('zoom behaviour', () => {
   });
 
   it('flies longer for bigger zoom changes and not at all with reduced motion', () => {
-    expect(flightDuration(1, 1, false)).toBe(420);
+    expect(flightDuration(1, 1, false)).toBe(240);
     expect(flightDuration(1, 1 / 64, false)).toBeGreaterThan(flightDuration(1, 1 / 4, false));
-    expect(flightDuration(1, 1e-6, false)).toBe(1100);
+    expect(flightDuration(1, 1e-6, false)).toBe(560);
     expect(flightDuration(1, 0.01, true)).toBe(0);
   });
 });

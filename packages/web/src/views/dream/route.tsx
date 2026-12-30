@@ -14,6 +14,7 @@ export default defineView(({ shell }) =>
   createRoute({
     getParentRoute: () => shell,
     path: '/dream',
+    staticData: { leftIcon: 'home' },
     validateSearch: dreamSearch,
     component: lazyRouteComponent(() => import('./DreamView'), 'DreamView'),
   }),

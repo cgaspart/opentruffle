@@ -1,6 +1,6 @@
 import type { SearchHit } from '@opentruffle/shared';
-import { MagnifyingGlass, X } from '@phosphor-icons/react';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { MagnifyingGlass, X, XCircle } from '@phosphor-icons/react';
+import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useId, useRef, useState } from 'react';
@@ -39,12 +39,13 @@ export function SearchOverlay() {
   const listId = useId();
   const navigate = useNavigate();
   const { data: threads } = useThreads();
-  const query = useDebounced(q.trim(), 180);
+  const term = q.trim();
+  const query = useDebounced(term, 180);
   const thread = scope === 'thread' && viewing !== null ? viewing : null;
 
   const { data, isFetching, isError } = useQuery({
     queryKey: qk.search(query, thread),
-    enabled: open && query.length > 0,
+    enabled: open && query.length > 0 && query === term,
     queryFn: async ({ signal }) =>
       (
         await api.call('GET /search', {
@@ -52,38 +53,35 @@ export function SearchOverlay() {
           signal,
         })
       ).hits,
-    placeholderData: keepPreviousData,
     staleTime: 10_000,
   });
-  const hits: SearchHit[] = query ? (data ?? []) : [];
+  // Neither Enter nor a tap should open a result for the previous term or scope.
+  const hits: SearchHit[] = term && term === query ? (data ?? []) : [];
+  const busy = !!term && (term !== query || isFetching);
 
   // It is a modal dialog: Tab stays inside it and focus goes back to where it was on close.
   const onModalKey = useModalFocus(open, panelRef, () => setOpen(false), true);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new search starts at the top even when results are cached
   useEffect(() => {
-    if (open) {
-      setActive(0);
-      const t = setTimeout(() => inputRef.current?.focus(), 40);
-      return () => clearTimeout(t);
-    }
-  }, [open]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new query or scope resets the highlighted hit
-  useEffect(() => setActive(0), [query, scope]);
+    setActive(0);
+    panelRef.current?.querySelector('[role="listbox"]')?.scrollTo(0, 0);
+  }, [open, term, thread]);
 
   const choose = (h: SearchHit) => {
     setOpen(false);
     void navigate({ to: '/convo/$threadId', params: { threadId: String(h.thread_id) }, search: { node: h.node_id } });
   };
 
-  const onKeyDown = (e: React.KeyboardEvent) => {
+  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       setOpen(false);
-    } else if (e.key === 'ArrowDown') {
+    } else if (hits.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
       e.preventDefault();
-      setActive((a) => Math.min(hits.length - 1, a + 1));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setActive((a) => Math.max(0, a - 1));
+      const next = Math.max(0, Math.min(hits.length - 1, active + (e.key === 'ArrowDown' ? 1 : -1)));
+      setActive(next);
+      document.getElementById(`${listId}-${hits[next]!.node_id}`)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'Enter' && hits[active]) {
       e.preventDefault();
       choose(hits[active]);
@@ -116,15 +114,10 @@ export function SearchOverlay() {
             exit={{ opacity: 0, y: -8, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 460, damping: 36 }}
             className="glass-strong relative flex max-h-[min(640px,100%)] w-full max-w-[640px] flex-col self-start overflow-hidden rounded-[28px]"
-            // The search's own keys first (Escape included), then the modal's, which keeps the key
-            // from the page beneath.
-            onKeyDown={(e) => {
-              onKeyDown(e);
-              onModalKey(e);
-            }}
+            onKeyDown={onModalKey}
           >
-            <div className="flex items-center gap-2 border-b border-line p-2 pl-4">
-              {isFetching ? (
+            <div className="flex items-center gap-1 border-b border-line py-2 pr-13 pl-4">
+              {busy ? (
                 <Spinner size={18} className="text-ink-3" />
               ) : (
                 <MagnifyingGlass size={18} className="text-ink-3" />
@@ -133,54 +126,73 @@ export function SearchOverlay() {
                 ref={inputRef}
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
-                placeholder="Search everything you have said"
+                onKeyDown={onKeyDown}
+                placeholder="Search messages"
+                enterKeyHint="search"
+                autoComplete="off"
                 aria-label="Search"
                 role="combobox"
                 aria-expanded={hits.length > 0}
                 aria-controls={listId}
                 aria-activedescendant={hits[active] ? `${listId}-${hits[active].node_id}` : undefined}
-                className="h-11 min-w-0 flex-1 bg-transparent text-[17px] text-ink outline-none placeholder:text-ink-3"
+                className="h-11 min-w-0 flex-1 bg-transparent pl-1 text-[17px] text-ink outline-none placeholder:text-ink-3"
               />
-              <IconButton label="Close search" onClick={() => setOpen(false)}>
-                <X size={17} />
-              </IconButton>
+              {q ? (
+                <IconButton
+                  label="Clear search"
+                  onClick={() => {
+                    setQ('');
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <XCircle size={19} weight="fill" />
+                </IconButton>
+              ) : null}
             </div>
             {viewing !== null ? (
-              <div className="flex gap-1 px-3 pt-2" role="radiogroup" aria-label="Search scope">
+              <div className="flex gap-1 px-2 pt-1.5" role="radiogroup" aria-label="Search scope">
                 {(
                   [
                     ['all', 'All conversations'],
                     ['thread', 'This conversation'],
                   ] as const
                 ).map(([v, label]) => (
-                  // biome-ignore lint/a11y/useSemanticElements: a segmented control styled as pills
-                  <button
-                    key={v}
-                    type="button"
-                    role="radio"
-                    aria-checked={scope === v}
-                    onClick={() => setScope(v)}
-                    className={cx(
-                      'rounded-full px-3 py-1 text-[13px] font-medium transition-colors',
-                      scope === v ? 'bg-ink text-canvas' : 'text-ink-2 hover:bg-accent-soft',
-                    )}
-                  >
-                    {label}
-                  </button>
+                  <label key={v} className="flex cursor-pointer items-center [@media(pointer:coarse)]:min-h-11">
+                    <input
+                      type="radio"
+                      name="search-scope"
+                      value={v}
+                      checked={scope === v}
+                      onChange={() => setScope(v)}
+                      className="peer sr-only"
+                    />
+                    <span
+                      className={cx(
+                        'rounded-full px-2.5 py-1.5 text-center text-[13px] font-medium transition-colors peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent',
+                        scope === v ? 'bg-ink text-canvas' : 'text-ink-2 hover:bg-accent-soft',
+                      )}
+                    >
+                      {label}
+                    </span>
+                  </label>
                 ))}
               </div>
             ) : null}
-            {/* biome-ignore lint/a11y/noNoninteractiveElementToInteractiveRole: ARIA 1.2 combobox pattern; the input owns focus */}
-            <ul id={listId} role="listbox" aria-label="Results" className="min-h-0 flex-1 overflow-y-auto p-2">
+            <div
+              id={listId}
+              role="listbox"
+              aria-label="Results"
+              aria-busy={busy}
+              className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2"
+            >
               {hits.map((h, i) => (
                 // biome-ignore lint/a11y/useFocusableInteractive: focus stays on the input (aria-activedescendant)
-                <li
+                <div
                   key={h.node_id}
                   id={`${listId}-${h.node_id}`}
-                  // biome-ignore lint/a11y/noNoninteractiveElementToInteractiveRole: options of the combobox listbox; keys are handled on the input
                   role="option"
                   aria-selected={i === active}
-                  onMouseEnter={() => setActive(i)}
+                  onMouseMove={() => setActive(i)}
                   onClick={() => choose(h)}
                   onKeyDown={() => {}}
                   data-testid="search-hit"
@@ -192,23 +204,32 @@ export function SearchOverlay() {
                     <span className="ml-auto shrink-0">{formatRelative(h.created_at)}</span>
                   </div>
                   <p
-                    className="mt-1 line-clamp-3 font-serif text-[15.5px] leading-snug text-ink"
+                    className="mt-1 line-clamp-3 font-serif text-[16px] leading-snug wrap-anywhere text-ink"
                     // biome-ignore lint/security/noDangerouslySetInnerHtml: only <mark> survives sanitizeSnippet
                     dangerouslySetInnerHTML={{ __html: sanitizeSnippet(h.snippet) }}
                   />
-                </li>
+                </div>
               ))}
-              {query && !isFetching && hits.length === 0 ? (
-                <li className="px-4 py-8 text-center text-[14px] text-ink-3">
-                  {isError ? 'Search is unavailable right now.' : `Nothing matches “${query}”.`}
-                </li>
-              ) : null}
-              {!query ? (
-                <li className="px-4 py-8 text-center text-[14px] text-ink-3">
-                  Find a message by a word you remember. Matches are highlighted.
-                </li>
-              ) : null}
-            </ul>
+            </div>
+            {hits.length === 0 ? (
+              <p
+                role="status"
+                className="overflow-y-auto px-4 pt-3 pb-7 text-center text-[14px] wrap-anywhere text-ink-2"
+              >
+                {!term
+                  ? 'Search for a word or phrase you remember.'
+                  : busy
+                    ? 'Searching…'
+                    : isError
+                      ? 'Search is unavailable right now.'
+                      : `Nothing matches “${term}”.`}
+              </p>
+            ) : null}
+            <div className="absolute top-2.5 right-2">
+              <IconButton label="Close search" onClick={() => setOpen(false)}>
+                <X size={17} />
+              </IconButton>
+            </div>
           </motion.div>
         </div>
       )}

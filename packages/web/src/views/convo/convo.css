@@ -1,0 +1,37 @@
+/* Keep the message box and part of the conversation visible when the keyboard opens.
+ * The accessory rows (reply, reasoning, uploads, private chat, steer/queue) scroll on
+ * their own only when they would otherwise fill the available space. */
+.composer-extras:not(:empty) {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-height: max(4rem, calc(var(--viewport-h) - var(--keyboard-inset, 0px) - 16rem));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0.25rem;
+  margin: -0.25rem;
+}
+.composer-extras:empty {
+  display: none;
+}
+.composer-extras > * {
+  flex: none;
+}
+
+/* A wide, short screen has room beside the controls, even with the keyboard open. */
+@media (width >= 36rem) and (height <= 680px) {
+  .composer-extras:not(:empty) {
+    flex-direction: row;
+    align-items: center;
+  }
+  .composer-extras > * {
+    max-width: min(80%, 22rem);
+  }
+  .composer-extras > ul {
+    max-width: none;
+    overflow: visible;
+  }
+  .composer-extras:has(> :nth-child(2)) .composer-mode-help {
+    display: none;
+  }
+}
