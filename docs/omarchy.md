@@ -57,13 +57,34 @@ training, adapter serving and recovery.
 
 ### Use it from your phone
 
-Serve it on your tailnet over HTTPS (phones only allow the microphone on HTTPS pages):
+Install Tailscale on the Linux desktop and the phone and sign in to the same tailnet.
+The default desktop install leaves Tailscale permissions alone. To let the remote access
+switch manage HTTPS, run this once as the user who runs OpenTruffle, from the checkout:
 
 ```sh
-tailscale serve --bg --https=443 http://127.0.0.1:7300
+./install.sh tailscale
 ```
 
-Then open `https://<machine>.<tailnet>.ts.net` on the phone.
+This uses `sudo` to make your user the [Tailscale operator](https://tailscale.com/docs/reference/tailscale-cli#set)
+for the whole machine, including other services. It leaves an existing operator in place.
+It does not publish the app or reinstall anything. For a new install you can include
+the same step with `./install.sh --tailscale-operator`.
+
+Turn on remote access in onboarding or **Settings → Remote access**. On the phone, connect
+Tailscale and open the HTTPS address shown there, such as `https://<machine>.<tailnet>.ts.net`.
+`localhost` on the phone points back to the phone.
+
+To keep Tailscale under a different account, an administrator can manage
+[Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) manually. First check
+`tailscale serve status` for an unused HTTPS root on port 443 with Funnel off. With the
+default OpenTruffle port, run:
+
+```sh
+sudo tailscale serve --bg --https=443 http://127.0.0.1:7300
+```
+
+The switch recognizes that proxy. To remove it manually, verify the target is still
+OpenTruffle and run `sudo tailscale serve --https=443 --set-path=/ off`.
 
 ### Try the seeded sandbox demo
 

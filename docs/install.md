@@ -377,15 +377,19 @@ ot dream status --local
 
 ### Tailscale (recommended)
 
-The installer installs Tailscale and makes `opentruffle` its operator. Then
+The appliance installer installs Tailscale and makes `opentruffle` its operator.
+On a Linux desktop, [set up Tailscale access](omarchy.md#use-it-from-your-phone)
+with `./install.sh tailscale` or include `--tailscale-operator` when installing. Then
 you sign in from onboarding or Settings → Remote access (or with
 `tailscale up`). Core publishes itself with `tailscale serve`, which gives
 HTTPS on your tailnet with a valid certificate, so the PWA can be installed
 and receive push notifications. A sign-in that finishes after the switch was
 turned on is picked up by the status poll and by a reconcile every 30
 seconds (and at boot), which puts `serve` in place; an existing `serve`
-configuration that already proxies to core is left alone. `ot remote on`
-and `ot remote status` do the same from the shell.
+configuration that already proxies to core is left alone. Core refuses to
+replace a different root handler or enable remote access through Funnel on
+port 443. Turning the switch off removes only the matching HTTPS root.
+`ot remote on` and `ot remote status` do the same from the shell.
 
 ### LAN fallback
 

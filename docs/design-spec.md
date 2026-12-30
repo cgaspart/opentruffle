@@ -1093,7 +1093,7 @@ WantedBy=default.target
 ```
 
 ### 6.2 Remote access
-- `POST /system/remote {on:true}` runs `tailscale up` when the node is not signed in (returning the login URL), then `tailscale serve --bg --https=443 http://127.0.0.1:7300` (as operator) once the node runs. Off runs `tailscale serve reset`.
+- `POST /system/remote {on:true}` runs `tailscale up` when the node is not signed in (returning the login URL), then `tailscale serve --bg --https=443 http://127.0.0.1:7300` (as operator) once the node runs. An occupied root or Funnel on port 443 blocks setup. Off runs `tailscale serve --https=443 --set-path=/ off` only if the root points to core.
 - The switch is saved before the sign-in finishes. `GET /system/remote`, a reconcile at boot and every 30 s while the address is not served check `tailscale serve status --json` and run `serve` when it is missing, so a sign-in finished on another device (or a reboot) ends with a served address without toggling again.
 - Headscale: Settings takes a custom `--login-server` URL.
 - Auth is still required on the tailnet; tailnet membership alone is not trusted.

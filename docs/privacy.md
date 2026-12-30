@@ -74,7 +74,7 @@ None of these happens until you do what the second column says.
 | Telegram and ntfy notifications | Configuring them in Settings → Notifications | `api.telegram.org`, or the ntfy server you entered | Yes, except an ntfy server on the local network |
 | Ambient light | Configuring a WLED or Home Assistant light | The address you entered | Only when the address is not on the local network |
 | Frontier handoff (`ask_frontier`) | Turning it on and storing an Anthropic or OpenAI key. By default every use asks for approval. | The provider's API, with the text the assistant chooses to send | Yes |
-| Remote access | Turning it on in Settings → Remote access | Core runs the `tailscale` command (`up`, `serve`, `status`, `down`); Tailscale's daemon then talks to your tailnet's coordination server (Tailscale's, or your Headscale). | Yes. Turning air-gap on runs `tailscale serve reset` and `tailscale down` and switches remote access off |
+| Remote access | Turning it on in Settings → Remote access | Core runs the `tailscale` command (`up`, `serve`, `status`, `down`). Tailscale's daemon then talks to your tailnet's coordination server (Tailscale's, or your Headscale). | Yes. Turning air-gap on switches remote access off and tries to remove the matching HTTPS root. On the appliance it also runs `tailscale down` |
 | Release check | Turning on "Check for updates", or pressing "Check now" (which works with the daily check off) | `api.github.com` for the latest release of the configured repository, daily at 05:15. A newer release is downloaded from GitHub in the background; applying it is a separate action. | Yes |
 | Model downloads | Running `ot models pull`, or the installer doing so | `huggingface.co` for the chat, embedding and reranker models (with `HF_TOKEN` if you set one), and GitHub release assets of `k2-fsa/sherpa-onnx` for the speech models | Yes (`ot models pull` refuses to run while air-gap mode is on) |
 
@@ -99,7 +99,7 @@ with `--network none` (`packages/dream/src/trainer-client.ts`).
 | Container images, by digest | The registry named in the release (`ghcr.io/<owner>` for a fork) |
 | Models | `huggingface.co`, and GitHub release assets of `k2-fsa/sherpa-onnx` for speech |
 
-`sudo install.sh update` downloads a release the same way. The installer also enables the
+`sudo install.sh update` downloads a release the same way. The appliance installer also enables the
 `tailscaled` service on every install, before you turn remote access on. Whether the daemon
 contacts anything before you sign in to a tailnet was not checked (**unverified**).
 

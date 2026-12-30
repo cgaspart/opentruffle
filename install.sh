@@ -6,6 +6,7 @@
 #   ./install.sh demo             Build and launch the Maya Lindqvist sandbox
 #   ./install.sh appliance [...]  Full dedicated Strix Halo appliance install
 #   ./install.sh preflight        Check hardware, Omarchy/OS, kernel and firmware
+#   ./install.sh tailscale        Allow this Linux user to manage Tailscale
 #   ./install.sh status           Show local desktop and appliance status
 #   ./install.sh uninstall        Remove the local desktop install (--purge wipes data)
 #
@@ -124,6 +125,7 @@ OT_LOCAL_NO_SERVICE=0
 OT_LOCAL_NO_DESKTOP=0
 OT_LOCAL_NO_WEB=0
 OT_LOCAL_NO_VOICE=0
+OT_LOCAL_TAILSCALE_OPERATOR=0
 OT_LOCAL_RECONFIGURE=0
 OT_LOCAL_PURGE=0
 OT_LOCAL_UPDATE_APPLY_STAGED=0
@@ -146,6 +148,8 @@ Commands:
                       (sudo bash deploy/install.sh). Automatically passes
                       --from-source unless a release or OT_GITHUB_REPO is given.
   preflight           Run hardware, OS, kernel, firmware and disk checks.
+  tailscale           Grant the current Linux desktop user Tailscale operator
+                      permissions (uses sudo). Does not publish the app.
   status              Show local desktop and/or appliance installation status.
   update              Apply a staged release (--apply-staged) or install a
                       signed GitHub release (--version V) for local desktop,
@@ -172,6 +176,7 @@ Options (desktop / uninstall):
                             containers ot-searxng and ot-browser)
       --no-voice            Do not download the voice models (dictation,
                             meeting transcription and speech)
+      --tailscale-operator  Also run the optional tailscale command (Linux)
       --reconfigure         Overwrite an existing ~/.config/opentruffle/opentruffle.toml
       --purge               With `uninstall`: also delete data and config directories
   -h, --help                Show this help
@@ -528,6 +533,45 @@ ot_local_install_voice() {
   fi
 }
 
+# Tailscale has one operator for the whole machine. Never take that role
+# from another account, or grant it implicitly (including with --yes).
+ot_cmd_tailscale() {
+  local user operator
+  [[ "$(uname -s)" == Linux ]] || ot_die "Tailscale operator setup is for Linux desktops"
+  user=$(id -un)
+  if ! ot_is_dry_run; then
+    [[ "$(id -u)" != 0 ]] || ot_die "run ./install.sh tailscale as your desktop user, without sudo"
+    ot_have tailscale || ot_die "install Tailscale first, then run ./install.sh tailscale"
+    # Read only OperatorUser from the preferences. An unset operator is omitted.
+    if ! operator=$(tailscale debug prefs | ot_local_read_operator 2>/dev/null); then
+      ot_die "could not read Tailscale preferences. Check that tailscaled is running and try again."
+    fi
+    if [[ "$operator" == "$user" ]]; then
+      ot_ok "$user is already the Tailscale operator"
+      return 0
+    fi
+    [[ -z "$operator" ]] || ot_die "keeping existing Tailscale operator '$operator'. See docs/omarchy.md for manual setup."
+  fi
+  ot_info "This lets '$user' manage Tailscale on this machine without sudo, including other services."
+  ot_run sudo tailscale set --operator="$user" ||
+    ot_die "could not set the operator. Run sudo tailscale set --operator=$user as an administrator."
+  ot_ok "Turn on remote access in onboarding or Settings when ready."
+}
+
+ot_local_read_operator() {
+  if ot_have jq; then
+    jq -er 'objects | if has("OperatorUser") then .OperatorUser else "" end | strings'
+  else
+    node -e '
+      const prefs = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) process.exit(1);
+      const user = "OperatorUser" in prefs ? prefs.OperatorUser : "";
+      if (typeof user !== "string") process.exit(1);
+      process.stdout.write(user);
+    '
+  fi
+}
+
 ot_cmd_desktop() {
   if [[ "$(id -u)" == 0 && "${OT_ALLOW_ROOT_DESKTOP:-0}" != 1 ]] && ! ot_is_dry_run; then
     ot_die "run './install.sh desktop' as your regular user (not root). For the full system appliance install, run './install.sh appliance'."
@@ -666,8 +710,15 @@ ot_cmd_desktop() {
     ot_omarchy_desktop_install "$url" "$(id -un)"
   fi
 
+  if [[ "$OT_LOCAL_TAILSCALE_OPERATOR" == 1 ]]; then
+    ot_cmd_tailscale
+  fi
+
   ot_heading "opentruffle is ready"
   ot_info "  Web app:   $url"
+  if [[ "$OT_LOCAL_TAILSCALE_OPERATOR" == 0 && "$(uname -s)" == Linux ]] && ot_have tailscale; then
+    ot_info "  Phone:     ./install.sh tailscale grants this user Tailscale operator access (optional, uses sudo)"
+  fi
   if ot_have omarchy-webapp-install && [[ "$OT_LOCAL_NO_DESKTOP" != 1 ]]; then
     ot_info "  Launcher:  press Super + Space and search for 'opentruffle'"
   fi
@@ -1369,6 +1420,7 @@ ot_local_parse_args() {
       --no-desktop) OT_LOCAL_NO_DESKTOP=1 ;;
       --no-web) OT_LOCAL_NO_WEB=1 ;;
       --no-voice) OT_LOCAL_NO_VOICE=1 ;;
+      --tailscale-operator) OT_LOCAL_TAILSCALE_OPERATOR=1 ;;
       --reconfigure) OT_LOCAL_RECONFIGURE=1 ;;
       --purge) OT_LOCAL_PURGE=1 ;;
       --apply-staged) OT_LOCAL_UPDATE_APPLY_STAGED=1 ;;
@@ -1398,6 +1450,7 @@ ot_local_main() {
   ot_local_parse_args "$@"
   case "$OT_LOCAL_CMD" in
     desktop) ot_cmd_desktop ;;
+    tailscale) ot_cmd_tailscale ;;
     demo) ot_cmd_demo ;;
     appliance) ot_cmd_appliance ;;
     preflight) exec bash "$OT_SRC_DEPLOY/install.sh" preflight ;;

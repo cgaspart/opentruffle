@@ -667,14 +667,18 @@ describe('SystemService airgap/remote mutex, rollback, settings & engineLock', (
     await expect(sysFail.setAirgap(false)).rejects.toBeInstanceOf(SystemError);
     expect(existsSync(airgapMarker(dataDir))).toBe(false);
 
-    // Concurrent setRemote(true) and setAirgap(true): airgap wins, remote stays false, tailscale serve reset ran.
+    // Concurrent setRemote(true) and setAirgap(true): airgap wins and removes the app route.
     const run2 = fakeRunner();
     run2.on((cmd) => cmd === 'systemctl', { code: 0 });
     run2.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', {
       code: 0,
       stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'box.ts.net.' } }),
     });
-    run2.on((cmd) => cmd === 'tailscale', { code: 0 });
+    run2.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve' && args[1] === 'status', {
+      stdout: JSON.stringify({ Web: { 'box.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:7300' } } } } }),
+    });
+    run2.on((cmd, args) => cmd === 'tailscale' && args[0] === 'down', { code: 0 });
+    run2.on((cmd, args) => cmd === 'tailscale' && args.at(-1) === 'off', { code: 0 });
     let airgapAborted = 0;
     const sys = new SystemService({
       config: OtConfig.parse({ data_dir: dataDir, dev: true }),
@@ -695,11 +699,13 @@ describe('SystemService airgap/remote mutex, rollback, settings & engineLock', (
 
     const [rem, ag] = await Promise.allSettled([sys.setRemote(true, 'https://hs.example'), sys.setAirgap(true)]);
     expect(ag.status).toBe('fulfilled');
-    expect(rem.status === 'fulfilled' || rem.status === 'rejected').toBe(true);
+    expect(rem.status).toBe('fulfilled');
     expect(settings.get('airgap')).toBe(true);
     expect(settings.get('remote').enabled).toBe(false);
     expect(airgapAborted).toBe(1);
-    expect(run2.calls.some((c) => c.cmd === 'tailscale' && c.args.join(' ') === 'serve reset')).toBe(true);
+    expect(
+      run2.calls.some((c) => c.cmd === 'tailscale' && c.args.join(' ') === 'serve --https=443 --set-path=/ off'),
+    ).toBe(true);
 
     // Clearing login_server with null works.
     await sys.setAirgap(false);

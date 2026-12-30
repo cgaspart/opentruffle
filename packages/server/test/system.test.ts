@@ -21,7 +21,7 @@ import {
   type StatFs,
   SystemError,
   SystemService,
-  servesTarget,
+  serveRoute,
   writeProfileRecord,
 } from '../src/system.js';
 import { type FakeRunner, fakeRunner, fakeSupervisor, until } from './helpers.js';
@@ -32,6 +32,17 @@ const migrated = () => {
   migrate(d, { sources: migrationSources(), now: () => 0 });
   return d;
 };
+
+const serveConfig = (proxy = 'http://127.0.0.1:7300') =>
+  JSON.stringify({
+    TCP: { '443': { HTTPS: true }, '8443': { TCPForward: '127.0.0.1:8443' } },
+    Web: {
+      'box.tail1234.ts.net:443': { Handlers: { '/': { Proxy: proxy }, '/other': { Proxy: 'http://127.0.0.1:9090' } } },
+    },
+  });
+const serveStatus = (cmd: string, args: readonly string[]) =>
+  cmd === 'tailscale' && args[0] === 'serve' && args[1] === 'status';
+const removeRoot = 'serve --https=443 --set-path=/ off';
 
 describe('SystemService', () => {
   let dataDir: string;
@@ -100,6 +111,7 @@ describe('SystemService', () => {
       writeFileSync(statusFile, JSON.stringify({ loaded: true, packets: 12, bytes: 3400 }));
       run.on((cmd) => cmd === 'systemctl', {});
       run.on((cmd) => cmd === 'tailscale', {});
+      run.on(serveStatus, { stdout: serveConfig() });
       const sys = service({ systemd: true, statusFile });
       settings.set('remote', { enabled: true, login_server: null });
 
@@ -109,7 +121,8 @@ describe('SystemService', () => {
       expect(settings.get('remote').enabled).toBe(false);
       expect(run.calls.map((c) => [c.cmd, ...c.args].join(' '))).toEqual([
         'systemctl start opentruffle-airgap.service',
-        'tailscale serve reset',
+        'tailscale serve status --json',
+        `tailscale ${removeRoot}`,
         'tailscale down',
         'systemctl start opentruffle-airgap-status.service',
       ]);
@@ -144,6 +157,10 @@ describe('SystemService', () => {
       run.calls.length = 0;
       await sys.setAirgap(false, { syncOnly: true });
       expect(settings.get('airgap')).toBe(false);
+      settings.set('remote', { enabled: true, login_server: null });
+      await sys.setAirgap(true, { syncOnly: true });
+      expect(settings.get('remote').enabled).toBe(false);
+      expect(run.calls.some((c) => c.cmd === 'tailscale')).toBe(false);
       expect(run.calls.filter((c) => c.args[1] === 'opentruffle-airgap.service')).toEqual([]);
     });
 
@@ -163,20 +180,83 @@ describe('SystemService', () => {
       const sys = service({ systemd: true });
       expect(await sys.remoteStatus()).toMatchObject({ on: false, tailscale: 'not_installed' });
       await expect(sys.setRemote(true)).rejects.toMatchObject({ status: 409, code: 'tailscale_missing' });
+      expect((await sys.setRemote(false)).on).toBe(false);
     });
 
-    it('serves the box over HTTPS once the node runs, and resets on off', async () => {
+    it('explains how to grant permission when a stopped node denies tailscale up', async () => {
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Stopped') });
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'up', { code: 1, stderr: 'Access denied' });
+      const sys = service({ systemd: false });
+      await expect(sys.setRemote(true)).rejects.toThrow('./install.sh tailscale');
+      expect(settings.get('remote').enabled).toBe(false);
+    });
+
+    it('keeps the switch on if a manually configured route cannot be removed', async () => {
+      run.on(serveStatus, { stdout: serveConfig() });
+      run.on((cmd, args) => cmd === 'tailscale' && args.at(-1) === 'off', { code: 1, stderr: 'Access denied' });
+      const sys = service({ systemd: false });
+      settings.set('remote', { enabled: true, login_server: null });
+      await expect(sys.setRemote(false)).rejects.toThrow('./install.sh tailscale');
+      expect(settings.get('remote').enabled).toBe(true);
+    });
+
+    it('serves over HTTPS and removes only its own root path when switched off', async () => {
       run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
-      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', {});
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', { stdout: '{}' });
       const sys = service({ systemd: true });
       const on = await sys.setRemote(true);
       expect(on).toMatchObject({ on: true, tailscale: 'running', url: 'https://box.tail1234.ts.net' });
       expect(run.calls.map((c) => [c.cmd, ...c.args].join(' '))).toContain(
         'tailscale serve --bg --https=443 http://127.0.0.1:7300',
       );
+      run.on(serveStatus, { stdout: serveConfig() });
       const off = await sys.setRemote(false);
       expect(off.on).toBe(false);
-      expect(run.calls.map((c) => c.args.join(' '))).toContain('serve reset');
+      const commands = run.calls.map((c) => c.args.join(' '));
+      expect(commands).toContain(removeRoot);
+      expect(commands).not.toContain('serve reset');
+    });
+
+    it.each([
+      serveConfig('http://127.0.0.1:9999'),
+      JSON.stringify({ TCP: { '443': { TCPForward: '127.0.0.1:9000' } } }),
+      JSON.stringify({ AllowFunnel: { 'box.tail1234.ts.net:443': true } }),
+    ])('leaves a conflicting Serve or Funnel configuration alone on both transitions (%s)', async (stdout) => {
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
+      run.on(serveStatus, { stdout });
+      const sys = service({ systemd: false });
+      await expect(sys.setRemote(true)).rejects.toThrow('443');
+      expect(settings.get('remote').enabled).toBe(false);
+      expect((await sys.setRemote(false)).on).toBe(false);
+      expect(run.calls.filter((c) => c.args[0] === 'serve').every((c) => c.args[1] === 'status')).toBe(true);
+    });
+
+    it.each([{ code: 1, stderr: 'daemon unavailable' }, { stdout: 'broken' }, { stdout: '' }])(
+      'does not rewrite an unreadable configuration or report a successful shutdown (%j)',
+      async (result) => {
+        run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
+        run.on(serveStatus, result);
+        const sys = service({ systemd: false });
+        await expect(sys.setRemote(true)).rejects.toMatchObject({ code: 'tailscale_failed' });
+        settings.set('remote', { enabled: true, login_server: null });
+        await expect(sys.setRemote(false)).rejects.toMatchObject({ code: 'tailscale_failed' });
+        expect(settings.get('remote').enabled).toBe(true);
+        expect(run.calls.filter((c) => c.args[0] === 'serve').every((c) => c.args[1] === 'status')).toBe(true);
+      },
+    );
+
+    it('can add its root beside another port and a non-root path', async () => {
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
+      run.on(serveStatus, {
+        stdout: JSON.stringify({
+          TCP: { '8443': { TCPForward: '127.0.0.1:8443' }, '443': { HTTPS: true } },
+          Web: { 'box.tail1234.ts.net:443': { Handlers: { '/other': { Text: 'ok' } } } },
+        }),
+      });
+      run.on((cmd, args) => cmd === 'tailscale' && args[1] === '--bg', {});
+      const sys = service({ systemd: false });
+      expect((await sys.setRemote(true)).url).toBe('https://box.tail1234.ts.net');
+      expect(run.calls.filter((c) => c.args[1] === '--bg')).toHaveLength(1);
     });
 
     it('returns the login URL while the node needs to sign in', async () => {
@@ -259,7 +339,7 @@ describe('SystemService', () => {
         await until(() => run.calls.length > 0);
         expect(run.calls.some((c) => c.args[0] === 'serve')).toBe(false);
         run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
-        run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', {});
+        run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', { stdout: '{}' });
         await until(() => run.calls.some((c) => c.args[0] === 'serve' && c.args[1] === '--bg'));
         const n = run.calls.length;
         await new Promise((r) => setTimeout(r, 80));
@@ -272,12 +352,16 @@ describe('SystemService', () => {
 
     it('reports a serve failure as no address, and undoes the switch when turning on fails', async () => {
       run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
-      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', { code: 1, stderr: 'serve: access denied' });
+      run.on(serveStatus, { stdout: 'null' });
+      run.on((cmd, args) => cmd === 'tailscale' && args[1] === '--bg', {
+        code: 1,
+        stderr: "Use 'sudo tailscale serve ...'. To not require root, use 'sudo tailscale set --operator=$USER' once.",
+      });
       const sys = service({ systemd: true });
       await expect(sys.setRemote(true)).rejects.toMatchObject({
         status: 502,
         code: 'tailscale_failed',
-        message: expect.stringContaining('access denied'),
+        message: expect.stringContaining('./install.sh tailscale'),
       });
       expect(settings.get('remote').enabled).toBe(false);
 
@@ -314,7 +398,7 @@ describe('SystemService', () => {
 
       // The node is back: it is served, and no more `up`.
       run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'status', { stdout: status('Running') });
-      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', {});
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', { stdout: '{}' });
       clock.advance(REMOTE_REVIVE_MS);
       expect(await sys.remoteStatus()).toMatchObject({ tailscale: 'running', url: 'https://box.tail1234.ts.net' });
       expect(ups()).toBe(2);
@@ -331,7 +415,7 @@ describe('SystemService', () => {
       await until(async () => (await sys.remoteStatus()).login_url === 'https://login.tailscale.com/a/again');
       expect(run.calls.filter((c) => c.args[0] === 'up')).toHaveLength(1);
       // Turning it off forgets the link.
-      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', {});
+      run.on((cmd, args) => cmd === 'tailscale' && args[0] === 'serve', { stdout: '{}' });
       expect(await sys.setRemote(false)).toMatchObject({ on: false, login_url: null });
     });
 
@@ -360,13 +444,15 @@ describe('SystemService', () => {
       await until(() => base.calls.some((c) => c.args[1] === '--bg'));
       const off = sys.setRemote(false);
       await new Promise((r) => setTimeout(r, 10));
-      // The reset waits for the serve in flight.
-      expect(base.calls.some((c) => c.args.join(' ') === 'serve reset')).toBe(false);
+      // Removal waits for the serve in flight.
+      expect(base.calls.some((c) => c.args.join(' ') === removeRoot)).toBe(false);
+      base.on(serveStatus, { stdout: serveConfig() });
       release();
       expect((await polling).url).toBeNull();
       expect(await off).toMatchObject({ on: false, url: null });
       const lines = base.calls.map((c) => c.args.join(' '));
-      expect(lines.lastIndexOf('serve reset')).toBeGreaterThan(
+      expect(lines).not.toContain('serve reset');
+      expect(lines.lastIndexOf(removeRoot)).toBeGreaterThan(
         lines.indexOf('serve --bg --https=443 http://127.0.0.1:7300'),
       );
       expect((await sys.status()).remote).toEqual({ on: false, url: null });
@@ -612,24 +698,17 @@ describe('SystemService', () => {
   });
 });
 
-describe('servesTarget', () => {
-  const cfg = (proxy: string, hostPort = 'box.tail1234.ts.net:443') =>
-    JSON.stringify({ TCP: { '443': { HTTPS: true } }, Web: { [hostPort]: { Handlers: { '/': { Proxy: proxy } } } } });
+describe('serveRoute', () => {
+  const target = 'http://127.0.0.1:7300';
 
-  it('matches a :443 root proxy to the target', () => {
-    expect(servesTarget(cfg('http://127.0.0.1:7300'), 'http://127.0.0.1:7300')).toBe(true);
-    expect(servesTarget(cfg('http://127.0.0.1:7300/'), 'http://127.0.0.1:7300')).toBe(true);
+  it('recognizes the root proxy with or without a trailing slash', () => {
+    expect(serveRoute(serveConfig(), target)?.ours).toBe(true);
+    expect(serveRoute(serveConfig(`${target}/`), target)?.ours).toBe(true);
   });
 
-  it('rejects another target, another port, plain TCP and empty or broken output', () => {
-    expect(servesTarget(cfg('http://127.0.0.1:8080'), 'http://127.0.0.1:7300')).toBe(false);
-    expect(servesTarget(cfg('http://127.0.0.1:7300', 'box.tail1234.ts.net:8443'), 'http://127.0.0.1:7300')).toBe(false);
-    expect(
-      servesTarget(JSON.stringify({ TCP: { '443': { TCPForward: '127.0.0.1:7300' } } }), 'http://127.0.0.1:7300'),
-    ).toBe(false);
-    expect(servesTarget('', 'http://127.0.0.1:7300')).toBe(false);
-    expect(servesTarget('{}', 'http://127.0.0.1:7300')).toBe(false);
-    expect(servesTarget('No serve config', 'http://127.0.0.1:7300')).toBe(false);
-    expect(servesTarget('null', 'http://127.0.0.1:7300')).toBe(false);
+  it('ignores another port, recognizes empty state, and rejects broken output', () => {
+    expect(serveRoute(serveConfig().replace(':443', ':8443'), target)?.ours).toBe(false);
+    for (const json of ['{}', 'null']) expect(serveRoute(json, target)?.available).toBe(true);
+    for (const json of ['', 'No serve config', '[]', '{"Web":false}']) expect(serveRoute(json, target)).toBeNull();
   });
 });
