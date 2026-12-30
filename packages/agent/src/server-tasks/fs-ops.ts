@@ -1,335 +1,194 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
-  chmodSync,
   closeSync,
   constants,
   existsSync,
+  fchmodSync,
   fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { ServerTaskFileChange } from '@opentruffle/shared';
-import { redactText } from './redact.js';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import type { ServerTaskStep } from '@opentruffle/shared';
+import { sha256 } from '../util.js';
+import { preview, redactText } from './redact.js';
 
-export class SafeFsError extends Error {
-  constructor(
-    readonly code:
-      | 'outside_root'
-      | 'symlink_escape'
-      | 'concurrent_edit'
-      | 'validation_failed'
-      | 'not_found'
-      | 'undo_conflict'
-      | 'invalid',
-    message: string,
-  ) {
-    super(message);
-    this.name = 'SafeFsError';
-  }
+const FILE_LIMIT = 2 * 1024 * 1024;
+
+export type FileChange = NonNullable<ServerTaskStep['change']> & {
+  before: string | null;
+  after: string | null;
+  mode: number;
+};
+
+export function protectedPaths(dataDir: string): string[] {
+  const base = existsSync(dataDir) ? realpathSync(dataDir) : resolve(dataDir);
+  return ['db', 'vault', 'server-task-backups'].map((name) => join(base, name)).concat('/etc/opentruffle');
 }
 
-export function sha256Buffer(buf: Buffer | Uint8Array): string {
-  return createHash('sha256').update(buf).digest('hex');
+/** Refuse links in write paths, including dangling links. macOS aliases /tmp and /var. */
+export function filePath(input: string, dataDir: string): string {
+  if (!isAbsolute(input)) throw new Error('Use an absolute path.');
+  const path = resolve(input);
+  if (['/dev', '/proc', '/sys', '/etc/opentruffle'].some((p) => path === p || path.startsWith(p + sep)))
+    throw new Error('Protected system path.');
+  let current = '/';
+  for (const part of path.split(sep).filter(Boolean)) {
+    current = join(current, part);
+    if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      if (process.platform === 'darwin' && ['/var', '/tmp', '/etc'].includes(current)) current = realpathSync(current);
+      else throw new Error('Use the real path instead of a symlink.');
+    }
+  }
+  const blocked = protectedPaths(dataDir);
+  if (blocked.some((p) => current === p || current.startsWith(p + sep))) throw new Error('Protected system path.');
+  return current;
 }
 
-/**
- * Resolve `targetPath` strictly inside one of `allowedRoots`, walking every component from the
- * root with `lstatSync` to refuse symlink escapes. Works for both existing files and files to be
- * created (non-existent leaf or new subdirectories inside an authorized root).
- */
-export function resolveWithinRoots(
-  allowedRoots: readonly string[],
-  targetPath: string,
-): { root: string; fullPath: string; relPath: string } {
-  if (!targetPath || targetPath.includes('\0')) {
-    throw new SafeFsError('invalid', 'Invalid file path.');
-  }
-  const normalizedTarget = resolve(targetPath);
-  for (const rawRoot of allowedRoots) {
-    if (!rawRoot || !isAbsolute(rawRoot)) continue;
-    if (!existsSync(rawRoot)) continue;
-    let realRoot: string;
-    try {
-      realRoot = realpathSync(rawRoot);
-    } catch {
-      continue;
-    }
-    const candidate = isAbsolute(targetPath) ? normalizedTarget : resolve(realRoot, targetPath);
-    const rel = relative(realRoot, candidate);
-    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-      // Also check if target was given relative to the rawRoot symlink path itself (e.g. /tmp -> /private/tmp on macOS).
-      const rawResolved = resolve(rawRoot);
-      const rawRel = relative(rawResolved, candidate);
-      if (!rawRel || rawRel === '..' || rawRel.startsWith(`..${sep}`) || isAbsolute(rawRel)) {
-        continue;
-      }
-      return walkSegments(realRoot, rawRel);
-    }
-    return walkSegments(realRoot, rel);
-  }
-  throw new SafeFsError('outside_root', `Path ${targetPath} is outside the authorized project folders.`);
-}
-
-function walkSegments(realRoot: string, relPath: string): { root: string; fullPath: string; relPath: string } {
-  const parts = relPath.split(sep).filter(Boolean);
-  if (parts.length === 0) {
-    throw new SafeFsError('invalid', 'Target path cannot be the root folder itself.');
-  }
-  let cur = realRoot;
-  for (const part of parts) {
-    if (part === '.' || part === '..' || part.includes('\0')) {
-      throw new SafeFsError('outside_root', `Path segment ${part} is not allowed.`);
-    }
-    cur = join(cur, part);
-    if (existsSync(cur)) {
-      const st = lstatSync(cur);
-      if (st.isSymbolicLink()) {
-        throw new SafeFsError('symlink_escape', `Refused symlink at ${cur}.`);
-      }
-    } else {
-      // Also verify `lstatSync` doesn't reveal a dangling symlink!
-      try {
-        const st = lstatSync(cur);
-        if (st.isSymbolicLink()) {
-          throw new SafeFsError('symlink_escape', `Refused dangling symlink at ${cur}.`);
-        }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      }
-    }
-  }
-  const finalRel = relative(realRoot, cur);
-  if (!finalRel || finalRel.startsWith(`..${sep}`) || finalRel === '..' || isAbsolute(finalRel)) {
-    throw new SafeFsError('outside_root', `Resolved path ${cur} escapes ${realRoot}.`);
-  }
-  return { root: realRoot, fullPath: cur, relPath: finalRel };
-}
-
-/** Read an existing regular file with O_NOFOLLOW so symlinks cannot be swapped in. */
-export function readFileNoFollow(fullPath: string): { bytes: Buffer; mode: number } | null {
-  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
-  let fd: number;
-  try {
-    fd = openSync(fullPath, flags);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return null;
-    if (code === 'ELOOP') throw new SafeFsError('symlink_escape', `Refused symlink at ${fullPath}.`);
-    throw err;
-  }
+/** Bounded even if the file grows during a read. Never wait for a FIFO writer. */
+function read(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile()) throw new Error('Expected a regular file.');
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
-    if (!st.isFile()) {
-      throw new SafeFsError('invalid', `Target ${fullPath} is not a regular file.`);
+    if (!st.isFile() || st.size > FILE_LIMIT)
+      throw new Error('Expected a regular file up to 2 MiB. Use Bash for larger files.');
+    const bytes = Buffer.alloc(st.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const n = readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (!n) throw new Error('File changed during read.');
+      offset += n;
     }
-    const bytes = readFileSync(fd);
-    return { bytes, mode: st.mode & 0o777 };
+    const text = bytes.toString('utf8');
+    if (text.includes('\0') || !bytes.equals(Buffer.from(text))) throw new Error('Expected UTF-8 text.');
+    return { text, hash: sha256(bytes), mode: st.mode & 0o777 };
   } finally {
     closeSync(fd);
   }
 }
 
-/** Validate known configuration formats before writing atomically. */
-export function validateConfigContent(filePath: string, content: string): void {
-  if (content.includes('\0')) {
-    throw new SafeFsError('validation_failed', `Refused NUL byte in text file ${filePath}.`);
-  }
-  const ext = extname(filePath).toLowerCase();
-  if (ext === '.json') {
+function atomicWrite(path: string, text: string, mode: number) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = join(dirname(path), `.ot-${randomUUID()}`);
+  const fd = openSync(tmp, 'wx', 0o600);
+  try {
     try {
-      JSON.parse(content);
-    } catch (err) {
-      throw new SafeFsError('validation_failed', `Invalid JSON for ${filePath}: ${(err as Error).message}`);
+      writeFileSync(fd, text);
+      fchmodSync(fd, mode);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
-  } else if (ext === '.toml') {
-    // Basic structural TOML validation: reject invalid section headers or unclosed quotes.
-    const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!.trim();
-      if (!line || line.startsWith('#')) continue;
-      if (line.startsWith('[')) {
-        if (!/^\[{1,2}[^\]]+\]{1,2}(\s*#.*)?$/.test(line)) {
-          throw new SafeFsError('validation_failed', `Invalid TOML header at line ${i + 1} in ${filePath}.`);
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+function diff(before: string | null, after: string | null) {
+  const left = before === null ? [] : redactText(before).split('\n');
+  const right = after === null ? [] : redactText(after).split('\n');
+  let i = 0;
+  while (i < left.length && left[i] === right[i]) i++;
+  while (left.length > i && right.length > i && left.at(-1) === right.at(-1)) {
+    left.pop();
+    right.pop();
+  }
+  return preview(
+    [
+      `@@ line ${i + 1} @@`,
+      ...left.slice(i, i + 40).map((s) => `- ${s}`),
+      ...right.slice(i, i + 40).map((s) => `+ ${s}`),
+      ...(Math.max(left.length, right.length) - i > 40 ? ['…'] : []),
+    ].join('\n'),
+    3000,
+  );
+}
+
+export class TaskFiles {
+  private readonly seen = new Map<string, string | null>();
+  constructor(private readonly dataDir: string) {}
+
+  read(path: string) {
+    const file = read(path);
+    this.seen.set(path, file?.hash ?? null);
+    if (!file) throw new Error('File does not exist.');
+    return file.text;
+  }
+
+  private backup(stepId: string) {
+    return join(this.dataDir, 'server-task-backups', `${stepId}.bak`);
+  }
+
+  // Synchronous compare, backup and rename keep two local workers from interleaving edits.
+  change(path: string, stepId: string, edit: string | { old_text: string; new_text: string } | null): FileChange {
+    const existing = read(path);
+    const before = existing?.hash ?? null;
+    if (this.seen.has(path) && this.seen.get(path) !== before)
+      throw new Error('File changed. Read it again before editing.');
+    let next: string | null;
+    if (typeof edit === 'object' && edit !== null) {
+      const s = existing?.text;
+      if (!s?.includes(edit.old_text) || s.indexOf(edit.old_text) !== s.lastIndexOf(edit.old_text)) {
+        throw new Error('old_text must match exactly once. Read the file and supply more context.');
+      }
+      next = s.replace(edit.old_text, () => edit.new_text);
+    } else next = edit;
+    if (next === null && !existing) throw new Error('No file to delete.');
+    if (next !== null) {
+      if (next.includes('[redacted]') || next.includes('[private key]')) {
+        throw new Error('Refusing to write a masked secret. Use a targeted edit that preserves the original value.');
+      }
+      if (next.includes('\0') || Buffer.byteLength(next) > FILE_LIMIT) throw new Error('Text files must fit in 2 MiB.');
+      if (path.endsWith('.json')) {
+        try {
+          JSON.parse(next);
+        } catch {
+          throw new Error('Invalid JSON. No changes were made.');
         }
       }
     }
-  } else if (ext === '.yaml' || ext === '.yml') {
-    const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      if (/^\t+/.test(lines[i]!)) {
-        throw new SafeFsError('validation_failed', `YAML indentation cannot use tabs (line ${i + 1} in ${filePath}).`);
-      }
+    const mode = existing?.mode ?? 0o600;
+    const after = next === null ? null : sha256(next);
+    if (existing) atomicWrite(this.backup(stepId), existing.text, 0o600);
+    if (filePath(path, this.dataDir) !== path || (read(path)?.hash ?? null) !== before)
+      throw new Error('File changed during edit.');
+    if (next === null) unlinkSync(path);
+    else atomicWrite(path, next, mode);
+    this.seen.set(path, after);
+    return {
+      action: next === null ? 'deleted' : existing ? 'modified' : 'created',
+      path,
+      mode,
+      before,
+      after,
+      diff: diff(existing?.text ?? null, next),
+      undone: false,
+    };
+  }
+
+  undo(stepId: string, change: FileChange) {
+    const path = filePath(change.path, this.dataDir);
+    const current = read(path);
+    if ((current?.hash ?? null) !== change.after || (current && current.mode !== change.mode)) {
+      throw new Error('The file has changed since this step. Undo would overwrite newer changes.');
+    }
+    if (change.before === null) unlinkSync(path);
+    else {
+      const backup = read(this.backup(stepId));
+      if (!backup || backup.hash !== change.before) throw new Error('Backup missing or damaged.');
+      atomicWrite(path, backup.text, change.mode);
     }
   }
-}
-
-/** Compact line-based diff preview (redacted and bounded). */
-export function buildDiffPreview(beforeText: string | null, afterText: string, maxLines = 40): string {
-  const before = beforeText === null ? [] : beforeText.split(/\r?\n/);
-  const after = afterText.split(/\r?\n/);
-  const out: string[] = [];
-  const max = Math.max(before.length, after.length);
-  for (let i = 0; i < max && out.length < maxLines; i++) {
-    const a = before[i];
-    const b = after[i];
-    if (a === b) continue;
-    if (a !== undefined) out.push(`- ${a}`);
-    if (b !== undefined && out.length < maxLines) out.push(`+ ${b}`);
-  }
-  if (out.length === 0) return '(no textual changes)';
-  return redactText(out.join('\n')).slice(0, 3000);
-}
-
-/** Write bytes atomically to `fullPath`, preserving `mode`, using temp file + fsync + rename. */
-function writeAtomic(fullPath: string, bytes: Buffer, mode: number): void {
-  const dir = dirname(fullPath);
-  mkdirSync(dir, { recursive: true });
-  const tmp = join(dir, `.ot-edit-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
-  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
-  try {
-    writeFileSync(fd, bytes);
-    fsyncSync(fd);
-  } catch (err) {
-    closeSync(fd);
-    rmSync(tmp, { force: true });
-    throw err;
-  }
-  closeSync(fd);
-  try {
-    chmodSync(tmp, mode);
-  } catch {
-    // Some filesystems ignore chmod; best-effort.
-  }
-  renameSync(tmp, fullPath);
-}
-
-export interface SafeEditInput {
-  allowedRoots: readonly string[];
-  path: string;
-  content: string;
-  backupsDir: string;
-  taskId: string;
-  changeId: string;
-  /** When set, verifies the file on disk still matches this SHA-256 (or null if newly created). */
-  expectedBeforeSha256?: string | null;
-}
-
-export interface SafeEditResult {
-  fullPath: string;
-  action: 'created' | 'modified';
-  beforeSha256: string | null;
-  afterSha256: string;
-  backupPath: string | null;
-  diffPreview: string;
-}
-
-/**
- * Validate, back up, and atomically write a file strictly inside `allowedRoots`.
- * Detects concurrent external edits when `expectedBeforeSha256` is supplied.
- */
-export function applySafeFileEdit(input: SafeEditInput): SafeEditResult {
-  const { fullPath } = resolveWithinRoots(input.allowedRoots, input.path);
-  validateConfigContent(fullPath, input.content);
-
-  const existing = readFileNoFollow(fullPath);
-  const beforeSha256 = existing ? sha256Buffer(existing.bytes) : null;
-  if (input.expectedBeforeSha256 !== undefined && beforeSha256 !== input.expectedBeforeSha256) {
-    throw new SafeFsError(
-      'concurrent_edit',
-      `File ${fullPath} changed on disk before the edit could be applied (concurrent modification detected).`,
-    );
-  }
-
-  let backupPath: string | null = null;
-  if (existing) {
-    const taskBackupDir = join(input.backupsDir, input.taskId);
-    mkdirSync(taskBackupDir, { recursive: true, mode: 0o700 });
-    backupPath = join(taskBackupDir, `${input.changeId}.bak`);
-    writeAtomic(backupPath, existing.bytes, 0o600);
-  }
-
-  const nextBytes = Buffer.from(input.content, 'utf8');
-  const afterSha256 = sha256Buffer(nextBytes);
-  const mode = existing?.mode ?? 0o644;
-
-  // Re-walk segments right before atomic rename to guard against directory symlink races.
-  resolveWithinRoots(input.allowedRoots, fullPath);
-  writeAtomic(fullPath, nextBytes, mode);
-
-  const diffPreview = buildDiffPreview(existing ? existing.bytes.toString('utf8') : null, input.content);
-  return {
-    fullPath,
-    action: existing ? 'modified' : 'created',
-    beforeSha256,
-    afterSha256,
-    backupPath,
-    diffPreview,
-  };
-}
-
-/**
- * Undo a recorded file change ONLY if the current file on disk still matches the worker's version.
- * Never overwrites newer user edits.
- */
-export function undoSafeFileChange(
-  change: ServerTaskFileChange,
-  allowedRoots: readonly string[],
-): { ok: true } | { ok: false; reason: string } {
-  let fullPath: string;
-  try {
-    ({ fullPath } = resolveWithinRoots(allowedRoots, change.path));
-  } catch (err) {
-    return { ok: false, reason: (err as Error).message };
-  }
-
-  if (change.action === 'created') {
-    const current = readFileNoFollow(fullPath);
-    if (!current) return { ok: true };
-    const curSha = sha256Buffer(current.bytes);
-    if (change.after_sha256 && curSha !== change.after_sha256) {
-      return { ok: false, reason: 'File was edited after the task completed; refusing to delete newer edits.' };
-    }
-    rmSync(fullPath, { force: true });
-    return { ok: true };
-  }
-
-  if (change.action === 'modified') {
-    const current = readFileNoFollow(fullPath);
-    if (!current) {
-      return { ok: false, reason: 'File no longer exists on disk; cannot verify before restoring.' };
-    }
-    const curSha = sha256Buffer(current.bytes);
-    if (change.after_sha256 && curSha !== change.after_sha256) {
-      return { ok: false, reason: 'File was modified after the task completed; refusing to overwrite newer edits.' };
-    }
-    if (!change.backup_path || !existsSync(change.backup_path)) {
-      return { ok: false, reason: 'Backup file is no longer available.' };
-    }
-    const backup = readFileSync(change.backup_path);
-    const backupSha = sha256Buffer(backup);
-    if (change.before_sha256 && backupSha !== change.before_sha256) {
-      return { ok: false, reason: 'Backup integrity check failed (SHA-256 mismatch).' };
-    }
-    writeAtomic(fullPath, backup, current.mode);
-    return { ok: true };
-  }
-
-  // action === 'deleted'
-  if (existsSync(fullPath)) {
-    return { ok: false, reason: 'A file already exists at that path.' };
-  }
-  if (!change.backup_path || !existsSync(change.backup_path)) {
-    return { ok: false, reason: 'Backup file is no longer available.' };
-  }
-  const backup = readFileSync(change.backup_path);
-  writeAtomic(fullPath, backup, 0o644);
-  return { ok: true };
 }

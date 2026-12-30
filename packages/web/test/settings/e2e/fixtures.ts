@@ -29,12 +29,7 @@ export interface FakeState {
   setupComplete: boolean;
   passphrase: string;
   recoveryCodes: string[];
-  settings: Record<string, unknown> & {
-    onboarding_complete: boolean;
-    user_name: string;
-    assistant_name: string;
-    server_tasks: { enabled: boolean; project_folders: string[] };
-  };
+  settings: Record<string, unknown> & { onboarding_complete: boolean; user_name: string; assistant_name: string };
   memories: { id: string; text: string; superseded_by: string | null; retired_at: number | null }[];
   apps: { id: string; name: string }[];
   connections: { id: string; app_id: string; label: string; permission: string }[];

@@ -855,7 +855,7 @@ export class RunManager {
       const asked = this.unansweredUser(threadId)?.data?.reasoning as ReasoningEffort | undefined;
       const inlinedTools = [...this.d.threads.state(fresh.id).inlined_tools];
       const tools = this.d.assembler.tools(fresh);
-      const trustedRequest = this.resolveTrustedRequest(threadId);
+      const trustedRequest = run.trigger === 'user' ? this.resolveTrustedRequest(threadId) : undefined;
       st = {
         run,
         thread: fresh,
@@ -890,6 +890,13 @@ export class RunManager {
       );
       const reparked = resume ? (await this.resolveParked(state)) === 'parked' : false;
       const remaining = this.limits.maxSteps - state.nextStep;
+      // An aborted run takes no more input. Any pending steer gets a new run instead.
+      const pollSteering = async () => {
+        if (exec.controller.signal.aborted || this.deliverPending(threadId, 'steer') === 0) return false;
+        const request = run.trigger === 'user' ? this.resolveTrustedRequest(threadId, state.trustedRequest) : undefined;
+        if (request) state.trustedRequest = request;
+        return true;
+      };
       const runLoop = (maxSteps: number) =>
         this.d.runtime.run({
           runId: state.run.id,
@@ -905,26 +912,8 @@ export class RunManager {
           onToolProgress: (call, msg) => this.onToolProgress(state, call, msg),
           onToolDeferred: (call) => this.onToolDeferred(state, call),
           onToolEnd: (call, result, o) => this.onToolEnd(state, call, result, o),
-          // An aborted run takes no more input: a steer delivered now would never be answered
-          // (it stays pending instead, and afterTerminal starts a run for it).
-          pollSteering: async () => {
-            if (exec.controller.signal.aborted) return false;
-            const n = this.deliverPending(threadId, 'steer');
-            if (n > 0) {
-              const nextReq = this.resolveTrustedRequest(threadId, state.trustedRequest);
-              if (nextReq) state.trustedRequest = nextReq;
-            }
-            return n > 0;
-          },
-          pollFollowUp: async () => {
-            if (exec.controller.signal.aborted) return false;
-            const n = this.deliverPending(threadId, 'steer');
-            if (n > 0) {
-              const nextReq = this.resolveTrustedRequest(threadId, state.trustedRequest);
-              if (nextReq) state.trustedRequest = nextReq;
-            }
-            return n > 0;
-          },
+          pollSteering,
+          pollFollowUp: pollSteering,
         });
       let outcome: RuntimeOutcome;
       if (exec.controller.signal.aborted) {
@@ -1577,7 +1566,6 @@ export class RunManager {
       trigger: st.run.trigger,
       ...(connectionId ? { connectionId } : {}),
       ...(st.thread.card_id ? { cardId: st.thread.card_id } : {}),
-      ...(st.trustedRequest ? { trustedRequest: st.trustedRequest } : {}),
       signal: st.exec.controller.signal,
       progress: (msg) => this.onToolProgress(st, call, msg),
     };
@@ -1721,7 +1709,9 @@ export class RunManager {
       trigger: st.run.trigger,
       ...(resolved.connection ? { connectionId: resolved.connection.id } : {}),
       ...(st.thread.card_id ? { cardId: st.thread.card_id } : {}),
-      ...(st.trustedRequest ? { trustedRequest: st.trustedRequest } : {}),
+      ...(!resolved.appId && resolved.name.startsWith('server_task_') && st.trustedRequest
+        ? { trustedRequest: st.trustedRequest }
+        : {}),
       signal,
       progress,
     };

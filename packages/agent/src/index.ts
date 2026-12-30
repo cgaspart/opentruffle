@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { newId as kernelNewId, RetryAfterError } from '@opentruffle/kernel';
 import {
@@ -9,7 +8,6 @@ import {
   type Approval,
   CORE_ENGINE_DEFAULTS,
   type CreateAgent,
-  DATA_SUBDIRS,
   type EventBus,
   JOB_TYPES,
   type Node,
@@ -40,7 +38,7 @@ import { createPiRuntime } from './runtime/pi.js';
 import type { AgentRuntime } from './runtime/types.js';
 import { Search } from './search.js';
 import { SERVER_TASK_THREAD_KINDS, ServerTasks } from './server-tasks/coordinator.js';
-import { SlotManager } from './slots.js';
+import { SlotManager, serializeWorkerChat } from './slots.js';
 import { ThreadStore } from './threads.js';
 import { attachmentTools } from './tools/builtin/attachments.js';
 import { historyTools } from './tools/builtin/history.js';
@@ -111,35 +109,7 @@ export { ACTIVE_RUN_STATUSES, type AgentStepManifest, RunStore } from './runs.js
 export { createPiRuntime, validateArgs } from './runtime/pi.js';
 export type * from './runtime/types.js';
 export { ftsQuery, highlight, Search } from './search.js';
-export {
-  MAX_OPEN_SERVER_TASKS,
-  SERVER_TASK_THREAD_KINDS,
-  ServerTasks,
-  type ServerTasksDeps,
-} from './server-tasks/coordinator.js';
-export {
-  applySafeFileEdit,
-  buildDiffPreview,
-  readFileNoFollow,
-  resolveWithinRoots,
-  SafeFsError,
-  sha256Buffer,
-  undoSafeFileChange,
-  validateConfigContent,
-} from './server-tasks/fs-ops.js';
-export {
-  buildIntendedEffect,
-  defaultHostCommandRunner,
-  HostBoundaryError,
-  HostBoundaryExecutor,
-  type HostExecutorDeps,
-  type MachineInspection,
-  PACKAGE_NAME_RE,
-  SERVICE_NAME_RE,
-} from './server-tasks/host-executor.js';
-export { ResourceLockManager } from './server-tasks/locks.js';
-export { capOutput, opFingerprint, redactJson, redactText } from './server-tasks/redact.js';
-export { ServerTaskStore } from './server-tasks/store.js';
+export { ServerTasks } from './server-tasks/coordinator.js';
 export {
   BACKGROUND_WORKER_PRIORITY,
   PREEMPTIBLE_TRIGGERS,
@@ -216,8 +186,6 @@ export interface AgentOptions {
    * Without it only jobs that fit a normal slot run.
    */
   longContext?: LongContextRunner;
-  /** Override Tailscale login poll interval (ms) for server tasks (tests). */
-  serverTaskLoginPollMs?: number;
 }
 
 export type AgentFactoryDeps = AgentDeps & AgentOptions;
@@ -475,18 +443,12 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     bus,
     jobs: deps.jobs,
     clock,
-    log,
     settings,
-    chat: deps.chat,
+    chat: serializeWorkerChat(deps.chat, () => slots),
     nodes,
     threads,
-    slots,
-    ...(deps.notifier ? { notifier: deps.notifier } : {}),
-    appendNode: (t, n) => mgr.appendNode(t, n),
-    ...(deps.serverTaskHost ? { host: deps.serverTaskHost } : {}),
-    backupsDir: deps.serverTaskHost?.backupsDir ?? join(deps.config.data_dir, DATA_SUBDIRS.serverTaskBackups),
+    dataDir: deps.config.data_dir,
     newId,
-    ...(deps.serverTaskLoginPollMs !== undefined ? { loginPollMs: deps.serverTaskLoginPollMs } : {}),
   });
   const serverTaskProvider: ToolProvider = {
     id: 'server-tasks',
@@ -624,11 +586,9 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
       offInstalled();
       longJobs.stop();
       await serverTasks.stop();
-      serverTasks.dispose();
       await mgr.stop();
       await unfurler.stop();
       await longJobs.whenIdle();
-      await serverTasks.whenIdle();
     },
     whenIdle: () => mgr.whenIdle(),
   };
@@ -655,8 +615,6 @@ export function http(deps: AgentFactoryDeps, opts?: { senderOrigin?: (c: Context
     createSide: agent.createSide,
     longJobs: agent.longJobs,
     serverTasks: agent.serverTasks,
-    settings: deps.settings,
-    ...(deps.serverTaskHost?.customModels ? { customModels: deps.serverTaskHost.customModels } : {}),
     ...(opts?.senderOrigin ? { senderOrigin: opts.senderOrigin } : {}),
   });
   // A10: per-tool icons for the Convo trace.

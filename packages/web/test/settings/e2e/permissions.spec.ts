@@ -79,34 +79,20 @@ test.describe('permissions', () => {
     const patches = await requestsTo(fake, 'PATCH', '/connections/con_slack_work');
     expect(patches.at(-1)?.body).toEqual({ label: 'day job', allow_proactive_writes: true });
   });
+});
 
-  test('configures server tasks policy, folders, remembered rules and emergency stop', async ({
-    page,
-    fake,
-    settings,
-  }) => {
-    await settings('/settings/permissions');
-    const panel = page.getByTestId('server-tasks-policy');
-    await expect(panel).toBeVisible();
-    const enable = panel.getByRole('switch', { name: 'Enable server tasks' });
-    await expect(enable).toHaveAttribute('aria-checked', 'false');
-    await enable.click();
-    await expect(enable).toHaveAttribute('aria-checked', 'true');
-    expect((await fake.state()).settings.server_tasks.enabled).toBe(true);
-
-    // Add a project folder.
-    await panel.getByLabel('Authorized project folders').fill('/home/sam/app');
-    await panel.getByRole('button', { name: 'Add folder' }).click();
-    await expect(panel.getByTestId('server-task-folders')).toContainText('/home/sam/app');
-
-    // Revoke the remembered permission rule.
-    const rules = panel.getByTestId('server-task-rules');
-    await expect(rules).toContainText('ffmpeg');
-    await rules.getByRole('button', { name: 'Revoke' }).click();
-    await expect(rules).toBeHidden();
-
-    // Emergency stop works.
-    await panel.getByTestId('server-tasks-stop-all').click();
-    await expect(page.getByText('No active server tasks were running')).toBeVisible();
-  });
+test('server access is separate from account permissions @mobile', async ({ page, settings, fake }) => {
+  await settings('/settings/permissions');
+  const panel = page.getByTestId('server-tasks-policy');
+  await expect(panel.getByRole('radio', { name: 'Ask once per task' })).toBeChecked();
+  await panel.getByRole('radio', { name: 'Automatic' }).click();
+  await expect.poll(async () => (await fake.state()).settings.server_tasks).toBe('auto');
+  await page.reload();
+  await expect(panel.getByRole('radio', { name: 'Automatic' })).toBeChecked();
+  await panel.getByText('Recent tasks').click();
+  await expect(panel.getByText('No server tasks yet.')).toBeVisible();
+  await panel.getByRole('button', { name: 'Stop all tasks' }).click();
+  await expect(page.getByText('No server tasks running')).toBeVisible();
+  await panel.getByRole('radio', { name: 'Off' }).click();
+  await expect.poll(async () => (await fake.state()).settings.server_tasks).toBe('off');
 });

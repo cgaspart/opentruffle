@@ -23,6 +23,10 @@ synchronisation, the system resolver), which behaves as your distribution config
 - **Models run on the box.** Conversations, memory, embeddings, speech-to-text, text-to-speech and
   Dream training are computed locally. The only way a prompt reaches a hosted model is the
   frontier handoff, which is off by default.
+- **[Server tasks](server-tasks.md)** can run commands that contact arbitrary destinations and
+  send data accessible to the service account. They ask once per task by default. Automatic mode
+  skips that review. The box stores task history locally and keeps original file backups in
+  `server-task-backups/` under the data directory. Backups can contain unmasked secrets.
 - **Air-gap mode** drops everything the service user sends to the internet, including DNS, and
   turns the internet features off. The local network stays reachable. See
   [Air-gap mode](#air-gap-mode).
@@ -77,13 +81,11 @@ None of these happens until you do what the second column says.
 | Remote access | Turning it on in Settings → Remote access | Core runs the `tailscale` command (`up`, `serve`, `status`, `down`). Tailscale's daemon then talks to your tailnet's coordination server (Tailscale's, or your Headscale). | Yes. Turning air-gap on switches remote access off and tries to remove the matching HTTPS root. On the appliance it also runs `tailscale down` |
 | Release check | Turning on "Check for updates", or pressing "Check now" (which works with the daily check off) | `api.github.com` for the latest release of the configured repository, daily at 05:15. A newer release is downloaded from GitHub in the background; applying it is a separate action. | Yes |
 | Model downloads | Running `ot models pull`, or the installer doing so | `huggingface.co` for the chat, embedding and reranker models (with `HF_TOKEN` if you set one), and GitHub release assets of `k2-fsa/sherpa-onnx` for the speech models | Yes (`ot models pull` refuses to run while air-gap mode is on) |
-| Server tasks | Turning on Settings → Permissions → Server tasks (off by default) and starting a task from chat, the API or `ot tasks` | `huggingface.co` for custom model discovery and verified downloads (`models/custom/`), `pkgs.tailscale.com` and the Tailscale coordination server for Tailscale setup, or your distribution's package repositories for approved named package installs | Yes (air-gap blocks outbound server task operations and cancels active internet transfers) |
 
 Code: `packages/connectors/src/*`, `packages/apps/src` (`installer.ts`, `updater.ts`, `oauth.ts`,
 `mcp-manager.ts`), `packages/sandbox/src/runner.ts`, `packages/notify/src`, `packages/ambient/src`,
-`packages/inference/src/frontier.ts`, `registry.ts` and `custom-models.ts`,
-`packages/agent/src/server-tasks/*`, `packages/server/src/system.ts` and `updates.ts`,
-`packages/speech/src/models.ts`.
+`packages/inference/src/frontier.ts` and `registry.ts`, `packages/server/src/system.ts` and
+`updates.ts`, `packages/speech/src/models.ts`.
 
 The Dream trainer is not in this table because it has no network at all: its container is started
 with `--network none` (`packages/dream/src/trainer-client.ts`).
@@ -206,8 +208,7 @@ Everything opentruffle knows about you is on the box's disk. Nothing is stored w
 | `/var/lib/opentruffle/db/opentruffle.sqlite` | Conversations, memory, the profile, cards, schedules, app and connection records, Map coordinates, Dream nights and lessons, the audit log, and the hashes of your passphrase, recovery codes and API keys |
 | `/var/lib/opentruffle/blobs/sha256/` | Attachments, thumbnails, audio and meeting recordings, by content hash |
 | `/var/lib/opentruffle/vault/vault.age` | Credentials and tokens for connected services, encrypted with age. The key is sealed with `systemd-creds` in `/etc/opentruffle/vault.cred` (to the TPM when there is one) |
-| `/var/lib/opentruffle/models/`, `adapters/`, `dream/`, `evals/` | Model files (including user-downloaded custom models under `models/custom/`), every Dream adapter with the text of the lessons it was trained on, a night's working files (deleted when the night ends), and the eval pack |
-| `/var/lib/opentruffle/server-task-backups/` | Protected (`0600`) pre-edit file backups kept by background server tasks so edits in authorized project folders can be undone safely |
+| `/var/lib/opentruffle/models/`, `adapters/`, `dream/`, `evals/` | Model files, every Dream adapter with the text of the lessons it was trained on, a night's working files (deleted when the night ends), and the eval pack |
 | `/var/lib/opentruffle/apps/`, `tools/`, `skills/` | Installed apps and their data, the tools the assistant wrote, and skills |
 | `/var/lib/opentruffle/browser-profiles/` | The box browser's profiles, including the cookies of sites you signed in to |
 | `/var/lib/opentruffle/backups/`, `exports/` | Nightly backups (not encrypted, see [install.md](install.md#backups)) and data exports |

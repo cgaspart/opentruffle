@@ -432,3 +432,66 @@ test.describe('convo', () => {
     await expect(page.getByText('The dryer finished.')).toBeVisible();
   });
 });
+
+test('one server task card approves, answers, and undoes a file change @mobile', async ({ page, convo, mock }) => {
+  const task = {
+    id: 'st1',
+    goal: 'Create a report',
+    thread_id: 0,
+    status: 'awaiting_approval',
+    message: 'Waiting for approval',
+    created_at: 10,
+    updated_at: 10,
+  };
+  const question = {
+    id: 'q1',
+    tool: 'ask_user',
+    label: 'What should the report be called?',
+    output: '',
+    failed: false,
+    change: null,
+  };
+  const step = {
+    id: 's2',
+    tool: 'file_write',
+    label: 'write /tmp/report.txt',
+    output: 'created',
+    failed: false,
+    change: { action: 'created', path: '/tmp/report.txt', diff: '+ Hello', undone: false },
+  };
+  await page.route('**/api/server-tasks/st1**', async (route) => {
+    const request = route.request();
+    if (request.url().endsWith('/approve')) {
+      task.status = 'awaiting_input';
+      task.message = question.label;
+    } else if (request.url().endsWith('/answer')) {
+      expect(request.postDataJSON()).toEqual({ answer: 'report.txt', question_id: 'q1' });
+      task.status = 'done';
+      task.message = 'Report saved';
+    } else if (request.url().endsWith('/undo')) {
+      expect(request.postDataJSON()).toEqual({ step_id: 's2' });
+      step.change.undone = true;
+    }
+    const steps = task.status === 'awaiting_input' ? [question] : task.status === 'done' ? [question, step] : [];
+    await route.fulfill({ json: { task, steps } });
+  });
+  await convo();
+  await mock.emit('node.created', {
+    node: {
+      ...assistantNode(9876, 'Server task'),
+      role: 'context',
+      kind: 'context_item',
+      data: { purpose: 'server_task', server_task_id: 'st1' },
+    },
+  });
+  const card = page.getByTestId('server-task');
+  await card.getByRole('button', { name: 'Allow task' }).click();
+  await card.getByRole('textbox', { name: 'Answer' }).fill('report.txt');
+  await card.getByRole('button', { name: 'Resume' }).click();
+  await expect(card).toContainText('Report saved');
+  await card.locator('summary').click();
+  await expect(card).toContainText('+ Hello');
+  await card.getByRole('button', { name: 'Undo' }).click();
+  await expect(card).toContainText('Undone');
+  await expect(card).toHaveCount(1);
+});

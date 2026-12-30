@@ -24,13 +24,6 @@ import { createSupervisorControl, type SupervisorOptions } from './supervisor.js
 
 export { chatFirst } from './chat-first.js';
 export {
-  type CustomModelCatalogOptions,
-  CustomModelError,
-  createCustomModelCatalog,
-  normalizeModelSearchQuery,
-  parseQuantization,
-} from './custom-models.js';
-export {
   createEmbedEngineClient,
   decodeBase64Embedding,
   type EmbedEngineClient,

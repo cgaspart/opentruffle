@@ -1,278 +1,143 @@
-import { ServerTaskStatus } from '@opentruffle/shared';
-import { bool, type Command, intOption, requirePositional, str } from '../command.js';
+import { type ServerTask, ServerTaskMode } from '@opentruffle/shared';
+import { type Command, requirePositional } from '../command.js';
+import type { Ctx } from '../context.js';
 import { EXIT, UsageError } from '../exit.js';
-import { formatBytes, formatTime, table, truncate } from '../output.js';
+import { table, truncate } from '../output.js';
+
+function print(ctx: Ctx, res: { task: ServerTask }) {
+  if (ctx.json) ctx.printJson(res);
+  else ctx.out(`${res.task.id} [${res.task.status}] ${res.task.goal}\n${res.task.message}`);
+  return EXIT.ok;
+}
 
 export const tasksCommand: Command = {
   name: 'tasks',
-  summary: 'list, inspect, approve and stop background server tasks',
+  summary: 'manage background agents with host shell and file access',
   subcommands: [
+    {
+      name: 'start',
+      usage: '<goal>',
+      summary: 'delegate a task to the server agent',
+      maxPositionals: 1,
+      async run(ctx, args) {
+        const goal = requirePositional(args, 0, '<goal>');
+        return print(ctx, await ctx.client().call('POST /server-tasks', { body: { goal } }));
+      },
+    },
     {
       name: 'list',
       aliases: ['ls'],
-      summary: 'list background server tasks',
+      summary: 'list recent server tasks',
       maxPositionals: 0,
-      options: {
-        status: { type: 'string', value: '<status>', description: 'filter by status' },
-        limit: { type: 'string', value: '<n>', description: 'maximum rows (default 30)' },
-      },
-      async run(ctx, args) {
-        const rawStatus = str(args, 'status');
-        let status: ServerTaskStatus | undefined;
-        if (rawStatus !== undefined) {
-          const parsed = ServerTaskStatus.safeParse(rawStatus);
-          if (!parsed.success) {
-            throw new UsageError(`--status must be one of ${ServerTaskStatus.options.join(', ')}`);
-          }
-          status = parsed.data;
-        }
-        const limit = intOption(args, 'limit', { min: 1, max: 200 }) ?? 30;
-        const res = await ctx.client().call('GET /server-tasks', {
-          query: { ...(status ? { status } : {}), limit },
-        });
-        if (ctx.json) {
-          ctx.printJson(res);
-          return EXIT.ok;
-        }
-        if (res.tasks.length === 0) {
-          ctx.out('No server tasks.');
-          return EXIT.ok;
-        }
-        ctx.out(
-          table(
-            res.tasks.map((t) => [
-              t.id,
-              t.status,
-              t.kind,
-              truncate(t.title, 36),
-              truncate(t.progress_label ?? t.summary ?? '', 36),
-              formatTime(t.updated_at),
-            ]),
-            ['ID', 'STATUS', 'KIND', 'TITLE', 'PROGRESS', 'UPDATED'],
-          ),
-        );
+      async run(ctx) {
+        const res = await ctx.client().call('GET /server-tasks', { query: {} });
+        if (ctx.json) ctx.printJson(res);
+        else
+          ctx.out(
+            res.tasks.length
+              ? table(
+                  res.tasks.map((t) => [t.id, t.status, truncate(t.goal, 60)]),
+                  ['ID', 'STATUS', 'GOAL'],
+                )
+              : 'No server tasks.',
+          );
         return EXIT.ok;
       },
     },
     {
       name: 'show',
-      aliases: ['status', 'get'],
-      summary: 'show details, plan, steps and verification for a server task',
+      aliases: ['status'],
+      usage: '<id>',
+      summary: 'show the goal, output, questions and file changes',
       maxPositionals: 1,
       async run(ctx, args) {
-        const id = requirePositional(args, 0, '<task-id>');
+        const id = requirePositional(args, 0, '<id>');
         const res = await ctx.client().call('GET /server-tasks/:id', { params: { id } });
-        if (ctx.json) {
-          ctx.printJson(res);
-          return EXIT.ok;
-        }
-        const { task: t, steps, children, file_changes } = res;
-        ctx.out(`${t.title} (${t.id})`);
-        ctx.out(`Status: ${t.status}${t.progress_label ? ` — ${t.progress_label}` : ''}`);
-        if (t.bytes_total) {
-          ctx.out(`Transfer: ${formatBytes(t.bytes_done ?? 0)} / ${formatBytes(t.bytes_total)}`);
-        }
-        if (t.login_url) ctx.out(`Sign-in URL: ${t.login_url}`);
-        if (t.summary) ctx.out(`Summary: ${t.summary}`);
-        if (t.error) ctx.out(`Error: ${t.error}`);
-        if (t.plan) {
-          ctx.out(`Plan (rev ${t.plan.revision}): ${t.plan.summary}`);
-          for (const op of t.plan.operations) {
-            ctx.out(`  - [${op.already_satisfied ? 'skip' : op.kind}] ${op.summary}`);
+        print(ctx, res);
+        if (!ctx.json)
+          for (const step of res.steps) {
+            ctx.out(
+              `${step.id}  ${step.failed ? 'Failed · ' : ''}${step.label}${step.change?.undone ? ' (undone)' : ''}\n${step.output}`,
+            );
           }
-        }
-        if (steps.length > 0) {
-          ctx.out('Steps:');
-          for (const s of steps) {
-            ctx.out(`  - [${s.status}] ${s.title}${s.progress_text ? ` (${s.progress_text})` : ''}`);
-          }
-        }
-        if (file_changes.length > 0) {
-          ctx.out('Files changed:');
-          for (const fc of file_changes) {
-            ctx.out(`  - [${fc.action}${fc.undone_at ? ', undone' : ''}] ${fc.path}`);
-          }
-        }
-        if (children.length > 0) {
-          ctx.out('Subtasks:');
-          for (const ch of children) {
-            ctx.out(`  - ${ch.id} [${ch.status}] ${ch.title}`);
-          }
-        }
-        return EXIT.ok;
-      },
-    },
-    {
-      name: 'start',
-      summary: 'start a background server task',
-      maxPositionals: 1,
-      options: {
-        kind: {
-          type: 'string',
-          value: '<kind>',
-          description: 'auto, model_download, tailscale_setup, project_work, software_install or custom_command',
-        },
-        model: { type: 'string', value: '<query>', description: 'model family or Hugging Face repo' },
-        folder: { type: 'string', value: '<path>', description: 'project folder path' },
-        command: { type: 'string', value: '<cmd>', description: 'build/check or explicit command' },
-      },
-      async run(ctx, args) {
-        const goal = requirePositional(args, 0, '<goal>');
-        const kind = str(args, 'kind') as
-          | 'auto'
-          | 'model_download'
-          | 'tailscale_setup'
-          | 'project_work'
-          | 'software_install'
-          | 'custom_command'
-          | undefined;
-        const model_query = str(args, 'model');
-        const project_path = str(args, 'folder');
-        const command = str(args, 'command');
-        const res = await ctx.client().call('POST /server-tasks', {
-          body: {
-            goal,
-            ...(kind ? { kind } : {}),
-            ...(model_query ? { model_query } : {}),
-            ...(project_path ? { project_path } : {}),
-            ...(command ? { command } : {}),
-          },
-        });
-        if (ctx.json) {
-          ctx.printJson(res);
-          return EXIT.ok;
-        }
-        ctx.out(`Started server task ${res.task.id}: ${res.task.title} [${res.task.status}]`);
         return EXIT.ok;
       },
     },
     {
       name: 'approve',
-      summary: 'approve a waiting server task (one decision covering its bounded plan)',
+      usage: '<id>',
+      summary: 'allow all commands and edits for this task',
       maxPositionals: 1,
-      options: {
-        enable: { type: 'boolean', description: 'enable Server tasks at the same time' },
-        'share-opentruffle': { type: 'boolean', description: 'also share OpenTruffle over Tailscale Serve' },
-        remember: { type: 'boolean', description: 'remember this repeatable choice in Settings' },
-      },
       async run(ctx, args) {
-        const id = requirePositional(args, 0, '<task-id>');
-        const selected_options = bool(args, 'share-opentruffle') ? ['share_opentruffle'] : [];
-        const res = await ctx.client().call('POST /server-tasks/:id/approve', {
-          params: { id },
-          body: {
-            ...(bool(args, 'enable') ? { enable_server_tasks: true } : {}),
-            ...(selected_options.length ? { selected_options } : {}),
-            ...(bool(args, 'remember') ? { remember: true } : {}),
-          },
-        });
-        if (ctx.json) {
-          ctx.printJson(res);
-          return EXIT.ok;
-        }
-        ctx.out(`Approved ${res.task.id} (${res.task.status}).`);
-        return EXIT.ok;
+        const id = requirePositional(args, 0, '<id>');
+        return print(ctx, await ctx.client().call('POST /server-tasks/:id/approve', { params: { id } }));
       },
     },
     {
-      name: 'reject',
-      summary: 'decline a waiting server task',
-      maxPositionals: 1,
-      options: { note: { type: 'string', value: '<reason>', description: 'optional reason' } },
+      name: 'answer',
+      usage: '<id> <question-id> <answer>',
+      summary: 'answer a pending question and resume work',
+      maxPositionals: 3,
       async run(ctx, args) {
-        const id = requirePositional(args, 0, '<task-id>');
-        const note = str(args, 'note');
-        const res = await ctx.client().call('POST /server-tasks/:id/reject', {
-          params: { id },
-          body: { ...(note ? { note } : {}) },
-        });
-        if (ctx.json) {
-          ctx.printJson(res);
-          return EXIT.ok;
-        }
-        ctx.out(`Declined ${res.task.id} (${res.task.status}).`);
-        return EXIT.ok;
+        const id = requirePositional(args, 0, '<id>');
+        const question_id = requirePositional(args, 1, '<question-id>');
+        const answer = requirePositional(args, 2, '<answer>');
+        return print(
+          ctx,
+          await ctx.client().call('POST /server-tasks/:id/answer', { params: { id }, body: { question_id, answer } }),
+        );
       },
     },
     {
       name: 'stop',
-      aliases: ['cancel'],
-      summary: 'stop a server task and its subtasks',
+      aliases: ['cancel', 'reject'],
+      usage: '<id>',
+      summary: 'stop or decline a task',
       maxPositionals: 1,
       async run(ctx, args) {
-        const id = requirePositional(args, 0, '<task-id>');
-        const res = await ctx.client().call('POST /server-tasks/:id/cancel', { params: { id } });
-        if (ctx.json) {
-          ctx.printJson(res);
-          return EXIT.ok;
-        }
-        ctx.out(`Stopped ${res.task.id} (${res.task.status}).`);
-        return EXIT.ok;
+        const id = requirePositional(args, 0, '<id>');
+        return print(ctx, await ctx.client().call('POST /server-tasks/:id/cancel', { params: { id } }));
       },
     },
     {
       name: 'stop-all',
-      summary: 'emergency stop: cancel every active server task and revoke all grants',
+      summary: 'stop all open server tasks',
       maxPositionals: 0,
       async run(ctx) {
         const res = await ctx.client().call('POST /server-tasks/stop-all');
-        if (ctx.json) {
-          ctx.printJson(res);
-          return EXIT.ok;
-        }
-        ctx.out(`Stopped ${res.stopped} active server task(s).`);
+        if (ctx.json) ctx.printJson(res);
+        else ctx.out(`Stopped ${res.stopped} tasks.`);
         return EXIT.ok;
       },
     },
     {
       name: 'undo',
-      summary: 'undo file changes made by a server task (only when files still match)',
-      maxPositionals: 1,
-      options: { change: { type: 'string', value: '<change-id>', description: 'undo a specific file change' } },
+      usage: '<id> <step-id>',
+      summary: 'undo one file change',
+      maxPositionals: 2,
       async run(ctx, args) {
-        const id = requirePositional(args, 0, '<task-id>');
-        const change_id = str(args, 'change');
-        const res = await ctx.client().call('POST /server-tasks/:id/undo', {
-          params: { id },
-          body: { ...(change_id ? { change_id } : {}) },
-        });
-        if (ctx.json) {
-          ctx.printJson(res);
-          return EXIT.ok;
-        }
-        if (res.restored.length) ctx.out(`Restored: ${res.restored.join(', ')}`);
-        for (const s of res.skipped) ctx.out(`Skipped ${s.path}: ${s.reason}`);
+        const id = requirePositional(args, 0, '<id>');
+        const step_id = requirePositional(args, 1, '<step-id>');
+        const res = await ctx.client().call('POST /server-tasks/:id/undo', { params: { id }, body: { step_id } });
+        if (ctx.json) ctx.printJson(res);
+        else ctx.out(`Undid file change ${step_id}.`);
         return EXIT.ok;
       },
     },
     {
       name: 'policy',
-      summary: 'show or toggle Server tasks policy',
-      maxPositionals: 0,
-      options: {
-        enable: { type: 'boolean', description: 'enable Server tasks' },
-        disable: { type: 'boolean', description: 'disable Server tasks (stops active tasks)' },
-      },
+      usage: '[off|ask|auto]',
+      summary: 'show or change server access. Auto allows shell commands without review.',
+      maxPositionals: 1,
       async run(ctx, args) {
-        const enable = bool(args, 'enable');
-        const disable = bool(args, 'disable');
-        if (enable && disable) throw new UsageError('pass only one of --enable or --disable');
-        const res =
-          enable || disable
-            ? await ctx.client().call('PUT /server-tasks/policy', { body: { enabled: enable } })
-            : await ctx.client().call('GET /server-tasks/policy');
-        if (ctx.json) {
-          ctx.printJson(res);
-          return EXIT.ok;
-        }
-        const p = res.policy;
-        ctx.out(`Server tasks: ${p.enabled ? 'enabled' : 'disabled'} (policy v${p.policy_version})`);
-        ctx.out(
-          `Auto model downloads: ${p.auto_model_downloads ? 'on' : 'off'} (budget ${p.model_storage_budget_gb} GB)`,
-        );
-        ctx.out(`System changes: ${p.system_changes}`);
-        ctx.out(`Project folders: ${p.project_folders.length ? p.project_folders.join(', ') : '(none)'}`);
-        ctx.out(`Remembered rules: ${res.rules.length}`);
+        const mode = args.positionals[0];
+        const parsed = ServerTaskMode.optional().safeParse(mode);
+        if (!parsed.success) throw new UsageError('Choose off, ask or auto.');
+        const settings = parsed.data
+          ? await ctx.client().call('PUT /settings', { body: { server_tasks: parsed.data } })
+          : await ctx.client().call('GET /settings');
+        if (ctx.json) ctx.printJson({ server_tasks: settings.server_tasks });
+        else ctx.out(`Server tasks: ${settings.server_tasks}`);
         return EXIT.ok;
       },
     },

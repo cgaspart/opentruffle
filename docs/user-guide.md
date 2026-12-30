@@ -109,6 +109,11 @@ older turns are summarised, and the assistant can still open the originals when 
   description ("the clip where we talk about the tiles"). Video descriptions need `ffmpeg` on the
   box, which the installer does not add; so does dictation from browsers that record only MP4
   audio (older iOS Safari).
+- **[Server tasks](server-tasks.md).** Ask the assistant to work on the box in Main or a side
+  chat. Review the goal once, then follow the live card, answer questions or stop the task.
+  Agents can run Bash and install software as the service account. You can undo changes made
+  with the file tools. Shell changes can be permanent. **Settings → Permissions → Server tasks**
+  lets you turn this off, choose automatic access or reopen a recent task.
 - **Long jobs.** For material too long to read piece by piece, such as a whole book, a bundle of
   contracts or months of a conversation, ask for it to be read in one pass. The assistant starts
   a long job and keeps chatting with you; the answer appears in the same conversation (with a
@@ -301,14 +306,6 @@ Flow enabled (no client secret needed).
 Set the default for all accounts in **Settings → Permissions** and override it per account.
 Writes that the assistant starts on its own (from Home or a schedule) ask for approval unless you
 turn on "Act on its own initiative" for that account.
-
-**Server tasks** (off by default in **Settings → Permissions → Server tasks**) let the assistant
-delegate host work to background sub-agents: downloading verified models into `models/custom/`
-within your storage budget, setting up Tailscale, editing files inside approved project folders
-with automatic backups and Undo, or installing named packages after one task-level approval. A
-single card in Convo follows each task, and `ot tasks` (`list`, `show`, `start`, `approve`,
-`reject`, `stop`, `stop-all`, `undo`, `policy`) provides the same control from a terminal. See
-[server-tasks.md](server-tasks.md).
 
 When an account's sign-in expires three times in a row, the assistant stops using it, shows a
 sign-in card on Home and sends you a notification.

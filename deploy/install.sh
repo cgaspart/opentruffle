@@ -572,20 +572,6 @@ ot_main() {
         ot_control_request POST /tls/reload '' 10 >/dev/null 2>&1 || true
       fi
       ;;
-    tailscale-setup)
-      ot_require_root
-      ot_detect_os
-      ot_tailscale_repo_setup
-      if [[ "$OT_PKG" == apt ]]; then
-        ot_run env DEBIAN_FRONTEND=noninteractive apt-get update -q
-      fi
-      ot_tailscale_install
-      ot_run systemctl enable --now tailscaled.service
-      if id -u "$OT_USER" >/dev/null 2>&1; then
-        ot_run tailscale set --operator="$OT_USER" || true
-      fi
-      ot_ok "tailscale installed and tailscaled enabled"
-      ;;
     desktop-app)
       if [[ "$OT_DESKTOP_REMOVE" == 1 ]]; then
         ot_omarchy_desktop_remove "${OT_SUBARGS[0]:-}"

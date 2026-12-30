@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { TimeOfDay, Urgency } from './common.js';
-import { ServerTasksPolicy } from './server-tasks.js';
+import { ServerTaskMode } from './server-tasks.js';
 
 // ---------------------------------------------------------------------------
 // Constants shared by core, the deploy scripts' generators and the CLI (§2, §4)
@@ -60,9 +60,6 @@ export const DATA_SUBDIRS = {
   blobs: 'blobs/sha256',
   models: 'models',
   modelManifest: 'models/manifest.json',
-  customModels: 'models/custom',
-  customModelManifest: 'models/custom/manifest.json',
-  serverTaskBackups: 'server-task-backups',
   adapters: 'adapters',
   dream: 'dream',
   evals: 'evals',
@@ -409,7 +406,7 @@ export const SettingsSchema = z.object({
   /** How long the model thinks in chats, unless a message asks for something else. */
   reasoning_effort: ChatReasoningEffort.default('low'),
   /** Delegated background server tasks policy (Settings → Permissions → Server tasks). */
-  server_tasks: ServerTasksPolicy.prefault({}),
+  server_tasks: ServerTaskMode.default('ask'),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 export type SettingsKey = keyof Settings;

@@ -3,13 +3,11 @@ import { Readable } from 'node:stream';
 import {
   type ApiError,
   type BusEvent,
-  type CustomModelCatalogPort,
   type EventBus,
   isOwnerOrigin,
   type Logger,
   routes,
   type SenderOrigin,
-  type SettingsRepo,
   TERMINAL_RUN_STATUSES,
   type Thread,
 } from '@opentruffle/shared';
@@ -25,7 +23,6 @@ import type { RunManager } from './run-manager.js';
 import type { RunStore } from './runs.js';
 import type { Search } from './search.js';
 import type { ServerTasks } from './server-tasks/coordinator.js';
-import { HostBoundaryError } from './server-tasks/host-executor.js';
 import { isBuiltinThread, ThreadError, type ThreadStore } from './threads.js';
 import { AgentError, errorMessage } from './util.js';
 
@@ -42,8 +39,6 @@ export interface AgentHttpDeps {
   createSide(input: { parent_node_id?: number; title?: string }): Thread;
   longJobs: LongJobs;
   serverTasks: ServerTasks;
-  settings: SettingsRepo;
-  customModels?: CustomModelCatalogPort;
   /** Resolve authenticated sender provenance from Hono request context (wired by server). */
   senderOrigin?: (c: Context) => SenderOrigin;
 }
@@ -137,17 +132,6 @@ async function handle(fn: () => Promise<Response> | Response): Promise<Response>
     if (err instanceof HttpError) return fail(err.status, err.code, err.message, err.details);
     if (err instanceof ThreadError || err instanceof ApprovalError || err instanceof AgentError) {
       const status = err.code === 'not_found' ? 404 : err.code === 'conflict' ? 409 : 400;
-      return fail(status, err.code, err.message);
-    }
-    if (err instanceof HostBoundaryError) {
-      const status =
-        err.code === 'unauthorized' || err.code === 'revoked' || err.code === 'expired'
-          ? 403
-          : err.code === 'airgap' || err.code === 'policy_changed' || err.code === 'scope_mismatch'
-            ? 409
-            : err.code === 'unavailable'
-              ? 503
-              : 400;
       return fail(status, err.code, err.message);
     }
     if (err instanceof z.ZodError) return fail(400, 'validation_error', 'invalid request', err.issues);
@@ -376,7 +360,7 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
       handle(async () => {
         const p = parse(r.params, c.req.param(), 'params');
         const b = parse(r.body, await jsonBody(c), 'body');
-        const origin: SenderOrigin = d.senderOrigin ? d.senderOrigin(c) : { kind: 'owner_session', actor_id: 'local' };
+        const origin: SenderOrigin = d.senderOrigin?.(c) ?? { kind: 'internal', actor_id: 'anonymous' };
         const res = await d.manager.send(p.id, b, { origin });
         return c.json({ node_id: res.nodeId, run_id: res.runId }, 202);
       }),
@@ -709,49 +693,19 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
 
   // ---- server tasks (owner-only defense-in-depth + CREDENTIAL_ROUTE_KEYS) ----------------------
   const requireOwner = (c: Context): SenderOrigin => {
-    const origin: SenderOrigin = d.senderOrigin ? d.senderOrigin(c) : { kind: 'owner_session', actor_id: 'local' };
+    const origin: SenderOrigin = d.senderOrigin?.(c) ?? { kind: 'internal', actor_id: 'anonymous' };
     if (!isOwnerOrigin(origin)) {
       throw new HttpError(403, 'forbidden', 'Server task operations require a signed-in owner session or admin key.');
     }
     return origin;
   };
   {
-    const r = routes['GET /server-tasks/policy'];
-    app.get(r.path, (c) =>
-      handle(() => {
-        requireOwner(c);
-        return c.json(d.serverTasks.getPolicy());
-      }),
-    );
-  }
-  {
-    const r = routes['PUT /server-tasks/policy'];
-    app.put(r.path, (c) =>
-      handle(async () => {
-        const owner = requireOwner(c);
-        const b = parse(r.body, await jsonBody(c), 'body');
-        return c.json(d.serverTasks.updatePolicy(b, owner.actor_id));
-      }),
-    );
-  }
-  {
     const r = routes['POST /server-tasks/stop-all'];
     app.post(r.path, (c) =>
       handle(() => {
         const owner = requireOwner(c);
-        const stopped = d.serverTasks.stopAll('Emergency stop triggered by owner', owner.actor_id);
+        const stopped = d.serverTasks.stopAll(owner.actor_id);
         return c.json({ stopped });
-      }),
-    );
-  }
-  {
-    const r = routes['DELETE /server-tasks/rules/:id'];
-    app.delete(r.path, (c) =>
-      handle(() => {
-        const owner = requireOwner(c);
-        const p = parse(r.params, c.req.param(), 'params');
-        d.serverTasks.revokeRule(p.id, owner.actor_id);
-        return c.json({ ok: true as const });
       }),
     );
   }
@@ -761,12 +715,7 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
       handle(() => {
         requireOwner(c);
         const q = parse(r.query, c.req.query(), 'query');
-        const tasks = d.serverTasks.list({
-          ...(q.status !== undefined ? { status: q.status } : {}),
-          ...(q.thread_id !== undefined ? { threadId: q.thread_id } : {}),
-          ...(q.parent_task_id !== undefined ? { parentTaskId: q.parent_task_id } : {}),
-          ...(q.limit !== undefined ? { limit: q.limit } : {}),
-        });
+        const tasks = d.serverTasks.list(q);
         return c.json({ tasks });
       }),
     );
@@ -777,7 +726,7 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
       handle(async () => {
         const owner = requireOwner(c);
         const b = parse(r.body, await jsonBody(c), 'body');
-        return c.json({ task: d.serverTasks.createDirect(b, owner) }, 202);
+        return c.json({ task: d.serverTasks.create(b, owner) }, 202);
       }),
     );
   }
@@ -794,22 +743,21 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
   {
     const r = routes['POST /server-tasks/:id/approve'];
     app.post(r.path, (c) =>
-      handle(async () => {
+      handle(() => {
         const owner = requireOwner(c);
         const p = parse(r.params, c.req.param(), 'params');
-        const b = parse(r.body, await jsonBody(c), 'body');
-        return c.json(d.serverTasks.approve(p.id, b, owner.actor_id));
+        return c.json({ task: d.serverTasks.approve(p.id, owner.actor_id) });
       }),
     );
   }
   {
-    const r = routes['POST /server-tasks/:id/reject'];
+    const r = routes['POST /server-tasks/:id/answer'];
     app.post(r.path, (c) =>
       handle(async () => {
         const owner = requireOwner(c);
         const p = parse(r.params, c.req.param(), 'params');
         const b = parse(r.body, await jsonBody(c), 'body');
-        return c.json({ task: d.serverTasks.reject(p.id, b.note, owner.actor_id) });
+        return c.json({ task: d.serverTasks.answer(p.id, b.question_id, b.answer, owner.actor_id) });
       }),
     );
   }
@@ -819,7 +767,7 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
       handle(() => {
         const owner = requireOwner(c);
         const p = parse(r.params, c.req.param(), 'params');
-        return c.json({ task: d.serverTasks.cancel(p.id, 'Stopped by owner', owner.actor_id) });
+        return c.json({ task: d.serverTasks.cancel(p.id, owner.actor_id) });
       }),
     );
   }
@@ -830,35 +778,9 @@ export function createAgentHttp(d: AgentHttpDeps): Hono {
         const owner = requireOwner(c);
         const p = parse(r.params, c.req.param(), 'params');
         const b = parse(r.body, await jsonBody(c), 'body');
-        return c.json(await d.serverTasks.undo(p.id, b.change_id, owner.actor_id));
+        return c.json(d.serverTasks.undo(p.id, b.step_id, owner.actor_id));
       }),
     );
   }
-  {
-    const r = routes['GET /models/custom'];
-    app.get(r.path, (c) =>
-      handle(() => {
-        requireOwner(c);
-        const policy = d.settings.get('server_tasks');
-        const models = d.customModels?.list() ?? [];
-        const total_bytes = d.customModels?.totalBytes() ?? 0;
-        const budget_bytes = policy.model_storage_budget_gb * 1024 ** 3;
-        return c.json({ models, total_bytes, budget_bytes });
-      }),
-    );
-  }
-  {
-    const r = routes['DELETE /models/custom/:id'];
-    app.delete(r.path, (c) =>
-      handle(() => {
-        requireOwner(c);
-        const p = parse(r.params, c.req.param(), 'params');
-        if (!d.customModels) throw new HttpError(503, 'unavailable', 'Custom model catalog is not available.');
-        if (!d.customModels.remove(p.id)) throw new HttpError(404, 'not_found', `custom model ${p.id} not found`);
-        return c.json({ ok: true as const });
-      }),
-    );
-  }
-
   return app;
 }

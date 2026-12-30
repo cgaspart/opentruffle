@@ -27,6 +27,9 @@ Code: `packages/agent`, `packages/web/src/views/convo`.
 - **Attachments and vision**: paste images, videos and files. PDF and DOCX files are extracted to
   text, images go to the model's vision projector, and videos are captioned from keyframes and
   their transcript so they can be found by description later (video needs `ffmpeg` on the box).
+- **[Server tasks](server-tasks.md)** (`packages/agent/src/server-tasks`) delegate host work to
+  background agents with Bash, file tools, live progress, task-level approval, Stop and Undo for
+  file changes. The worker can pause to ask the owner a question and resume after the reply.
 - **Long-context jobs** (`long_context_job`, `packages/agent/src/long-jobs.ts`,
   `packages/inference/src/long-context.ts`): a question about material too large for one
   conversation slot (a book, a bundle of contracts, months of a thread) runs as a background job.
@@ -241,16 +244,6 @@ read. A payment is recognised by the button's name, which is a heuristic with ga
 **Approvals** appear inline in the conversation, as a Home card and as a push notification, and
 can be answered from the CLI. A rejected approval becomes a signal for the reflector, so the
 assistant learns what you do not want.
-
-**Server tasks with sub-agents** (off by default in **Settings → Permissions → Server tasks**) let
-the assistant delegate machine tasks — verified model downloads, Tailscale setup, scoped project
-file edits/checks, named package installs and explicit host commands — to background sub-agents
-behind a local host boundary. Only signed-in browser sessions and `admin` API keys can create,
-approve, cancel or undo server tasks (MCP, Shortcuts, private chats and plain API keys cannot).
-Routine authorized work (such as managed model downloads within your storage budget or edits inside
-approved project folders) runs with zero extra prompts; new system changes ask once per task and
-show a single progress card in Convo (`server_task_start`, `server_task_status`, `server_task_stop`
-and `ot tasks`). See [server-tasks.md](server-tasks.md).
 
 ## Voice and meetings
 

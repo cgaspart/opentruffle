@@ -228,9 +228,6 @@ const PROACTIVE_GATED_BUILTINS = new Set([
   'tool_create',
   'app_install',
   'app_uninstall',
-  'server_task_start',
-  'server_task_status',
-  'server_task_stop',
 ]);
 
 /**
@@ -255,6 +252,12 @@ export function evaluateGate(resolved: ResolvedToolCall, trigger: ToolCtx['trigg
   // Per-call classification (Tool.classify) replaces the static annotations for this call.
   const call = classified(resolved);
   const name = bareToolName(call.name);
+  // Delegation has a separate owner decision. Never send it through account auto-review.
+  if (!call.appId && ['server_task_start', 'server_task_status', 'server_task_stop'].includes(call.name)) {
+    return trigger === 'user'
+      ? { kind: 'allow', reason: 'server task policy' }
+      : { kind: 'deny', reason: 'requires an owner chat' };
+  }
   if (!call.appId && (ALWAYS_APPROVE_TOOLS as string[]).includes(name)) {
     return { kind: 'approve', reason: `${name} always requires approval` };
   }

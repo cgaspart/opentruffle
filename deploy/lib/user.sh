@@ -9,8 +9,8 @@ OT_SUBID_MIN=100000
 # Data directory layout (§2.3; DATA_SUBDIRS in packages/shared/src/config.ts),
 # plus engines/ (engine launch environment, boot chat engine and active profile)
 # and updates/.
-OT_DATA_SUBDIRS=(db blobs blobs/sha256 models models/custom adapters dream evals cache cache/slots cache/gufo
-  apps tools skills workspace browser-profiles server-task-backups vault backups engines updates)
+OT_DATA_SUBDIRS=(db blobs blobs/sha256 models adapters dream evals cache cache/slots cache/gufo
+  apps tools skills workspace browser-profiles vault backups engines updates)
 
 # Print "START COUNT" for a free subordinate id range in FILE (/etc/subuid format).
 ot_next_subid_range() {

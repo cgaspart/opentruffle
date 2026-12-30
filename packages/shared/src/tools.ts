@@ -3,6 +3,7 @@ import { CardDraft } from './cards.js';
 import { Id, JsonObject, NodeId, Sha256, ThreadId, Timestamp, Urgency } from './common.js';
 import { CauseKind, EntityKind, InsightScope } from './memory.js';
 import { ScheduleCreate, ScheduleUpdate } from './schedules.js';
+import { ServerTaskGoal } from './server-tasks.js';
 import { AmbientState } from './system.js';
 
 // ---------------------------------------------------------------------------
@@ -12,13 +13,7 @@ import { AmbientState } from './system.js';
 
 export const BUILTIN_TOOL_ARGS = {
   // agent
-  server_task_start: z.object({
-    goal: z.string().min(1),
-    kind: z
-      .enum(['auto', 'model_download', 'tailscale_setup', 'project_work', 'software_install', 'custom_command'])
-      .optional(),
-    options: JsonObject.optional(),
-  }),
+  server_task_start: z.object({ goal: ServerTaskGoal }),
   server_task_status: z.object({ task_id: Id.optional() }),
   server_task_stop: z.object({ task_id: Id }),
   tools_find: z.object({ query: z.string(), app: z.string().optional() }),

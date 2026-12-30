@@ -20,8 +20,6 @@ import type {
   ProfileEntry,
   RemoteStatus,
   Schedule,
-  ServerTask,
-  ServerTaskRule,
   Settings,
   SystemStatus,
   UpdateInfo,
@@ -124,8 +122,6 @@ interface State {
   /** What each source brought in (context items), removed sources included. */
   context: FakeContextSource[];
   exports: Map<string, Buffer>;
-  serverTaskRules: ServerTaskRule[];
-  serverTasks: ServerTask[];
   seq: number;
 }
 
@@ -237,22 +233,6 @@ function freshState(fresh: boolean): State {
           },
         ],
     exports: new Map(),
-    serverTaskRules: fresh
-      ? []
-      : [
-          {
-            id: 'rule_1',
-            rule_key: 'package:install:ffmpeg',
-            kind: 'package_install',
-            target: 'ffmpeg',
-            label: 'Allow installing/updating ffmpeg from trusted repos',
-            constraints: {},
-            owner_actor: 'device:dev_1',
-            created_at: now - 3_600_000,
-            revoked_at: null,
-          },
-        ],
-    serverTasks: [],
     seq: 0,
   };
 }
@@ -839,42 +819,9 @@ export class SettingsBackend extends MockBackend {
         this.st.settings.auto_pay_under_usd = b.auto_pay_under_usd ?? null;
         this.json(res, 200, this.globalPermission());
       }),
-      r('GET', '/server-tasks/policy', ({ res }) =>
-        this.json(res, 200, {
-          policy: this.st.settings.server_tasks,
-          rules: this.st.serverTaskRules.filter((x) => x.revoked_at === null),
-        }),
-      ),
-      r('PUT', '/server-tasks/policy', ({ res, body }) => {
-        const cur = this.st.settings.server_tasks;
-        const next = {
-          ...cur,
-          ...(body as Partial<typeof cur>),
-          policy_version: cur.policy_version + 1,
-        };
-        this.st.settings.server_tasks = next;
-        this.json(res, 200, {
-          policy: next,
-          rules: this.st.serverTaskRules.filter((x) => x.revoked_at === null),
-        });
-      }),
-      r('DELETE', '/server-tasks/rules/:id', ({ res, m }) => {
-        const rule = this.st.serverTaskRules.find((x) => x.id === m[1] && x.revoked_at === null);
-        if (!rule) return this.err(res, 404, 'not_found', 'rule not found');
-        rule.revoked_at = Date.now();
-        this.json(res, 200, { ok: true });
-      }),
-      r('POST', '/server-tasks/stop-all', ({ res }) => {
-        let stopped = 0;
-        for (const t of this.st.serverTasks) {
-          if (!['done', 'failed', 'cancelled', 'uncertain'].includes(t.status)) {
-            t.status = 'cancelled';
-            stopped++;
-          }
-        }
-        this.json(res, 200, { stopped });
-      }),
-      r('GET', '/server-tasks', ({ res }) => this.json(res, 200, { tasks: this.st.serverTasks })),
+
+      r('GET', '/server-tasks', ({ res }) => this.json(res, 200, { tasks: [] })),
+      r('POST', '/server-tasks/stop-all', ({ res }) => this.json(res, 200, { stopped: 0 })),
 
       // ---- schedules ----
       r('GET', '/schedules', ({ res, url }) => {

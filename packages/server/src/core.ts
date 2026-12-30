@@ -21,7 +21,6 @@ import {
   type BuiltinApp,
   type ChatEngine,
   type Clock,
-  type CustomModelCatalogPort,
   DATA_SUBDIRS,
   type DreamDeps,
   type EmbedEngine,
@@ -33,11 +32,9 @@ import {
   type RestoreOutcome,
   type RestoreRequest,
   type RestoreResult,
-  type ServerTaskHostPort,
   type SettingsRepo,
   type SqlDb,
   settingsSeedFromConfig,
-  type TailscaleHostPort,
   type Vault,
 } from '@opentruffle/shared';
 import * as speechPkg from '@opentruffle/speech';
@@ -172,10 +169,6 @@ export interface CoreOptions {
   restart?: (() => void) | null;
   system?: Partial<Pick<SystemDeps, 'connector' | 'statusFile' | 'testTarget' | 'sysfs' | 'systemd' | 'recentLogs'>>;
   updates?: Partial<Pick<UpdatesDeps, 'apiBase' | 'download' | 'repo' | 'updateTarget'>>;
-  /** Override custom model discovery/download options or host boundary services (tests). */
-  customModels?: Partial<inference.CustomModelCatalogOptions>;
-  serverTaskHost?: Partial<ServerTaskHostPort>;
-  serverTaskLoginPollMs?: number;
   /**
    * More built-in apps, offered next to the first-party connectors (a dev world's demo apps,
    * tests). Their bundle ids must not clash with the connectors'.
@@ -202,7 +195,6 @@ export interface Core {
   readonly vault: Vault;
   readonly secrets: Secrets;
   readonly frontier: ReturnType<typeof inference.createFrontierClient>;
-  readonly customModels: CustomModelCatalogPort;
   readonly memory: memoryPkg.MemoryModuleFull;
   readonly notifier: notifyPkg.NotifierModule;
   readonly agent: agentPkg.Agent;
@@ -326,14 +318,6 @@ export function createCore(o: CoreOptions): Core {
     settings,
     secret: (k) => secrets.get(k),
   });
-  const customModels = inference.createCustomModelCatalog({
-    clock,
-    log,
-    config,
-    fetch: fetchFn,
-    dataDir,
-    ...(o.customModels ?? {}),
-  });
 
   // ---- domain packages ------------------------------------------------------------------------
   let proactive: proactivePkg.ProactiveModule | undefined;
@@ -419,38 +403,6 @@ export function createCore(o: CoreOptions): Core {
       }
     },
   };
-  const tailscaleHost: TailscaleHostPort = {
-    inspect: () => {
-      if (!systemRef) throw new Error('system service is not ready');
-      return systemRef.inspectTailscale();
-    },
-    install: () => {
-      if (!systemRef) throw new Error('system service is not ready');
-      return systemRef.installTailscale();
-    },
-    connect: (loginServer) => {
-      if (!systemRef) throw new Error('system service is not ready');
-      return systemRef.connectTailscale(loginServer);
-    },
-    enableServe: (loginServer) => {
-      if (!systemRef) throw new Error('system service is not ready');
-      return systemRef.enableTailscaleServe(loginServer);
-    },
-    snapshotServe: () => {
-      if (!systemRef) throw new Error('system service is not ready');
-      return systemRef.snapshotTailscaleServe();
-    },
-    restoreServe: (snap) => {
-      if (!systemRef) throw new Error('system service is not ready');
-      return systemRef.restoreTailscaleServe(snap);
-    },
-  };
-  const serverTaskHost: ServerTaskHostPort = {
-    customModels,
-    tailscale: tailscaleHost,
-    backupsDir: join(dataDir, DATA_SUBDIRS.serverTaskBackups),
-    ...(o.serverTaskHost ?? {}),
-  };
   const agentDeps: agentPkg.AgentFactoryDeps = {
     ...kernel,
     chat,
@@ -460,8 +412,6 @@ export function createCore(o: CoreOptions): Core {
     dream: () => requireDream(),
     blobsDir: join(dataDir, DATA_SUBDIRS.blobs),
     workspaceDir,
-    serverTaskHost,
-    ...(o.serverTaskLoginPollMs !== undefined ? { serverTaskLoginPollMs: o.serverTaskLoginPollMs } : {}),
     ...(o.agentLimits ? { limits: o.agentLimits } : {}),
     longContext,
     deferRecover: true,
@@ -719,7 +669,6 @@ export function createCore(o: CoreOptions): Core {
     vault,
     secrets,
     frontier,
-    customModels,
     memory,
     notifier,
     agent,

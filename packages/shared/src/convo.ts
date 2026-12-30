@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { Id, JsonObject, NodeId, Sha256, ThreadId, Timestamp } from './common.js';
 import { ChatReasoningEffort } from './config.js';
 import { SlotId } from './inference.js';
-import { SenderOrigin, ServerTaskKind, ServerTaskStatus } from './server-tasks.js';
+import { SenderOrigin } from './server-tasks.js';
 
 // ---------------------------------------------------------------------------
 // Threads (§1.2, §3.3 threads)
@@ -391,8 +391,6 @@ export const ContextItemNodeData = z.object({
   input_tokens: z.number().int().nonnegative().optional(),
   /** `purpose: 'server_task'`: the background server task this Convo card follows. */
   server_task_id: Id.optional(),
-  server_task_status: ServerTaskStatus.optional(),
-  server_task_kind: ServerTaskKind.optional(),
 });
 export const MeetingNodeData = z.object({ meeting_id: Id });
 export const LessonRefNodeData = z.object({ lesson_id: Id, dream_id: Id.optional() });

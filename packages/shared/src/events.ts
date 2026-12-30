@@ -119,12 +119,10 @@ export const EVENT_PAYLOADS = {
     segments: z.array(TranscriptSegment),
     final: z.boolean(),
   }),
-  /**
-   * Background server task progress, approval prompt, login prompt, or completion. State
-   * transitions are persisted; high-frequency download byte ticks use `{ persist: false }`.
-   */
+  /** Only owners receive task events. Live terminal output is ephemeral. */
   'server_task.updated': z.object({
     task: ServerTask,
+    output: z.string().optional(),
   }),
 } as const;
 

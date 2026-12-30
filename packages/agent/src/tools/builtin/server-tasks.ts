@@ -1,112 +1,50 @@
-import { BUILTIN_TOOL_ARGS, isOwnerOrigin, ServerTaskCreate, type Tool } from '@opentruffle/shared';
+import { BUILTIN_TOOL_ARGS, isOwnerOrigin, type Tool } from '@opentruffle/shared';
 import { jsonSchemaOf } from '../../dynamic-tools.js';
 import type { ServerTasks } from '../../server-tasks/coordinator.js';
 import { errorMessage } from '../../util.js';
 
-/**
- * Built-in delegation tools for Main and side chats (docs/server-tasks.md):
- * - `server_task_start`: propose a background server task (model download, Tailscale setup,
- *   project edits & checks, package/service setup, or compound subtasks). Returns immediately
- *   with the task ID so chat stays available.
- * - `server_task_status`: check progress or outcome of one or recent server tasks.
- * - `server_task_stop`: stop a running/waiting server task (and any child subtasks).
- */
 export function serverTaskTools(tasks: ServerTasks): Tool[] {
-  return [
-    {
-      name: 'server_task_start',
-      description:
-        'Start a background server task (model download, Tailscale, project work, software install, command).',
-      inputSchema: jsonSchemaOf(BUILTIN_TOOL_ARGS.server_task_start),
-      annotations: { readOnlyHint: false, destructiveHint: false },
-      async execute(args, ctx) {
-        try {
-          const obj = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
-          const extra =
-            obj.options && typeof obj.options === 'object' && !Array.isArray(obj.options)
-              ? (obj.options as Record<string, unknown>)
-              : {};
-          const { options: _ignored, ...top } = obj;
-          const parsed = ServerTaskCreate.parse({ ...extra, ...top, thread_id: ctx.threadId });
-          const task = tasks.proposeFromTool(parsed, {
-            threadId: ctx.threadId,
-            runId: ctx.runId,
-            trigger: ctx.trigger,
-            ...(ctx.trustedRequest ? { trustedRequest: ctx.trustedRequest } : {}),
-          });
-          ctx.progress(`Started background task ${task.id}`);
+  const descriptions = {
+    server_task_start:
+      'Delegate a complete host request to a background agent with Bash and file access. Include the goal, constraints and paths.',
+    server_task_status: 'Check a server task or list recent tasks in this conversation.',
+    server_task_stop: 'Stop a background server task in this conversation.',
+  };
+  return (Object.keys(descriptions) as (keyof typeof descriptions)[]).map((name) => ({
+    name,
+    description: descriptions[name],
+    inputSchema: jsonSchemaOf(BUILTIN_TOOL_ARGS[name]),
+    annotations: { readOnlyHint: name === 'server_task_status' },
+    async execute(args, ctx) {
+      const request = ctx.trustedRequest;
+      if (ctx.trigger !== 'user' || !request || !isOwnerOrigin(request.origin)) {
+        return { isError: true, content: 'Server tasks require an authenticated owner chat.' };
+      }
+      try {
+        if (name === 'server_task_start') {
+          const { goal } = BUILTIN_TOOL_ARGS.server_task_start.parse(args);
+          const task = tasks.create({ goal, thread_id: ctx.threadId }, request.origin, request);
           return {
-            content: `Started server task ${task.id} (“${task.title}”, status: ${task.status}). It is running in the background and its live card is shown in Convo.`,
-            data: {
-              task_id: task.id,
-              kind: task.kind,
-              status: task.status,
-              title: task.title,
-            },
-          };
-        } catch (err) {
-          return { isError: true, content: errorMessage(err) };
-        }
-      },
-    },
-    {
-      name: 'server_task_status',
-      description: 'Check status of one or recent background server tasks.',
-      inputSchema: jsonSchemaOf(BUILTIN_TOOL_ARGS.server_task_status),
-      annotations: { readOnlyHint: true },
-      async execute(args, ctx) {
-        if (ctx.trigger !== 'user' || !isOwnerOrigin(ctx.trustedRequest?.origin)) {
-          return { isError: true, content: 'Server task details are only available to the authenticated owner.' };
-        }
-        const { task_id } = BUILTIN_TOOL_ARGS.server_task_status.parse(args);
-        if (task_id) {
-          const detail = tasks.detail(task_id);
-          const t = detail.task;
-          const lines = [
-            `Task ${t.id}: ${t.title} [${t.status}]`,
-            t.progress_label ? `Progress: ${t.progress_label}` : null,
-            t.summary ? `Summary: ${t.summary}` : null,
-            t.error ? `Error: ${t.error}` : null,
-            detail.children.length
-              ? `Subtasks: ${detail.children.map((c) => `${c.title} (${c.status})`).join(', ')}`
-              : null,
-          ].filter(Boolean);
-          return {
-            content: lines.join('\n'),
-            data: { task: t, steps: detail.steps, children: detail.children },
+            content: `Server task ${task.id} is ${task.status}. The owner can follow it on the live card. Do not poll or start it again.`,
+            data: { task_id: task.id, status: task.status },
           };
         }
-        const list = tasks.list({ limit: 10 });
-        if (list.length === 0) return { content: 'No server tasks have been started yet.', data: { tasks: [] } };
+        const { task_id } = BUILTIN_TOOL_ARGS[name].parse(args);
+        if (!task_id) {
+          const recent = tasks.list({ thread_id: ctx.threadId, limit: 10 });
+          return {
+            content: recent.map((t) => `${t.id} ${t.status} · ${t.goal.slice(0, 120)}`).join('\n') || 'No tasks.',
+          };
+        }
+        const task = tasks.require(task_id);
+        if (task.thread_id !== ctx.threadId) return { isError: true, content: 'Task belongs to another conversation.' };
+        const t = name === 'server_task_stop' ? tasks.cancel(task_id, request.origin.actor_id) : task;
         return {
-          content: list
-            .map((t) => `- ${t.id}: ${t.title} [${t.status}]${t.progress_label ? ` — ${t.progress_label}` : ''}`)
-            .join('\n'),
-          data: { tasks: list },
+          content: `Server task ${t.id} is ${t.status}. ${t.status === 'done' ? t.message : 'See the live card for details.'}`,
         };
-      },
+      } catch (err) {
+        return { isError: true, content: errorMessage(err) };
+      }
     },
-    {
-      name: 'server_task_stop',
-      description: 'Stop a background server task and its subtasks.',
-      inputSchema: jsonSchemaOf(BUILTIN_TOOL_ARGS.server_task_stop),
-      annotations: { readOnlyHint: false, destructiveHint: false },
-      async execute(args, ctx) {
-        const origin = ctx.trustedRequest?.origin;
-        if (ctx.trigger !== 'user' || !isOwnerOrigin(origin)) {
-          return { isError: true, content: 'Only the signed-in owner can stop server tasks.' };
-        }
-        const { task_id } = BUILTIN_TOOL_ARGS.server_task_stop.parse(args);
-        try {
-          const t = tasks.cancel(task_id, 'Stopped from chat', origin!.actor_id);
-          return {
-            content: `Server task ${t.id} is now ${t.status}.`,
-            data: { task_id: t.id, status: t.status },
-          };
-        } catch (err) {
-          return { isError: true, content: errorMessage(err) };
-        }
-      },
-    },
-  ];
+  }));
 }
