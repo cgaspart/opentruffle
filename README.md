@@ -35,13 +35,15 @@
 
 **opentruffle** turns a single machine on your desk or in your homelab into a private, always-on personal AI appliance. No cloud inference. No subscriptions. Everything — conversation, long-term memory, embeddings, voice, autonomous agents, and nightly model training — runs locally on your hardware and reaches your phone and desktop as an installable web app over Tailscale or your LAN.
 
-- **Learns while you sleep (Dream).** Not just RAG or prompt stuffing: each night opentruffle turns your day's corrections into lessons and runs on-device QLoRA self-distillation in an offline container, promoting the new adapter only if it passes 18 automated evaluations with paired bootstrap testing. Roll back to any previous night in one tap.
+- **Learns while you sleep (Dream).** Once you have enough lessons from your corrections, Dream trains a new adapter overnight in an offline container. It only activates the adapter if personalization improves without regressions. You can roll back in one tap.
 - **100% local & private.** Zero telemetry. Models, memory, voice, and training stay on your hardware. Air-gap mode drops all outbound internet traffic at the firewall while keeping LAN access working.
 - **Autonomous agents with real guardrails.** A proactive Home feed, persistent four-way memory, a zoomable WebGL context map, sandboxed MCP apps in rootless Podman, and an explicit approval gate before any payment, install, or unattended write.
 - **Built for your homelab.** Turn a compact mini-PC into a personal AI server with a phone-first PWA, `ot` CLI, OpenAI-compatible `/v1` API, and an MCP server at `/mcp` for coding agents. AMD Strix Halo (128 GB unified memory) is our initial reference hardware, with broader hardware support on the roadmap.
 
-> [!WARNING]
-> **`v0.1.0` is an early release, tested on one machine.** Chat, memory, vision, voice, web search and the browser work on a real Strix Halo box running the Omarchy desktop install ([measured results](docs/benchmarks.md#measured)). **Not yet tested on hardware:** the appliance install, Ubuntu and Fedora, a full overnight update on real conversations, and air-gap mode. You can explore the full system in the [synthetic sandbox](#try-the-sandbox) with no GPU. See [docs/status.md](docs/status.md) for the details, or send a [hardware report](CONTRIBUTING.md#reporting-results-from-real-hardware) from your machine.
+> [!IMPORTANT]
+> **Hardware testing is still limited.** We've verified the desktop install on one 128 GB Strix Halo machine running Omarchy. A [manually started Dream run](docs/benchmarks.md#first-full-real-data-dream-night-22-december-2026) completed on real conversations. Chat recovered, and Dream kept the base model because the personalization gain was inconclusive.
+>
+> The full appliance installer and live air-gap rules still need hardware testing. [Check what we've tested](docs/status.md) or [try the sandbox](#try-the-sandbox) without a GPU.
 
 ## Why Dream is different
 
@@ -49,8 +51,8 @@ Most local AI assistants stop at retrieval (RAG) or static system prompts. **Dre
 
 1. **Collect lessons from real use.** Corrections and behavioural insights from your day are distilled into structured lessons and filtered by a lint pass.
 2. **Train offline overnight.** Inside an isolated container with no network access, `ot-dream` runs teacher-cached top-64 log-prob self-distillation with JS-gated KL loss + anchor replay using NF4 QLoRA (covering linear layers and fused routed experts).
-3. **Evaluate before promoting.** Every candidate adapter is tested against 15 general-capability likelihood metrics and 3 personalization metrics with paired bootstrap significance testing. If reasoning regresses, the adapter is rejected automatically.
-4. **Hot-swap & roll back.** Promoted adapters are converted to GGUF and hot-swapped into `llama-server`. Every night's orb stays inspectable and reversible back to the base model.
+3. **Evaluate before promoting.** Dream uses paired bootstrap tests to check for regressions and measure personalization. At least one personalization metric must improve significantly for the adapter to go live.
+4. **Hot-swap & roll back.** Dream loads promoted GGUF adapters into `llama.cpp` (`standard` and `lean`) or Gufo (`turbo`). You can inspect each night and roll back to the base model.
 
 Read the open [7-Night Dream Personalization Experiment protocol](docs/benchmarks.md#2-7-night-dream-personalization-experiment) we are using to validate Dream on real hardware without RAG.
 
@@ -152,7 +154,7 @@ Answers to these prompts are scripted so you can inspect the full plumbing witho
 - **Proactive Home feed.** Connected apps feed a triage and Bulletin pipeline that writes typed cards: briefings, live trackers, tables, events, one-tap actions, and approval requests. Scheduled prompts and built-in automations (morning briefing, meeting prep, weekly review) run autonomously.
 - **Four-way memory.** Profile, memories, and behavioural insights written by a background reflector, retrieved by FTS5 keyword, sqlite-vec semantic vector, entity graph, and time — with full edit history and trust isolation so incoming mail/web content cannot overwrite what you said yourself.
 - **Interactive Context Map.** Conversations, mail, documents, people, projects, and images projected and clustered into stable, labelled WebGL islands.
-- **Dream (nightly fine-tuning).** Offline QLoRA self-distillation with 18 evaluation gates, automatic GGUF conversion, hot-swap, and instant rollback.
+- **Dream (nightly fine-tuning).** Offline QLoRA self-distillation with automated evaluations, GGUF conversion, hot-swap, and instant rollback.
 - **Sandboxed apps & MCP tools.** Apps run as MCP servers in rootless Podman containers. Built-in connectors cover mail (IMAP, Gmail), calendar & contacts (CalDAV, Google), RSS/Atom feeds, files, GitHub, Notion, Slack, Discord, Telegram, Home Assistant, Spotify, and more — plus a Python SDK, a controllable browser, and a sandbox for self-authored tools.
 - **Permission gates.** A fresh box starts **read-only**. You grant write access per connection; payments, installs, and unattended actions require explicit approval.
 - **Voice & meetings.** Local CPU speech-to-text and text-to-speech (`sherpa-onnx`), plus meeting transcription and notes.
@@ -164,19 +166,20 @@ See [docs/features.md](docs/features.md) for the complete inventory with exact s
 
 **AMD Ryzen AI MAX+ 395 (Strix Halo, 128 GB unified memory)** is our initial reference hardware — it fits a 35B MoE model, embeddings, reranker, and nightly QLoRA training inside one quiet mini-PC (~85 W sustained). It is our starting point, not the limit of what opentruffle aims to support.
 
-| Platform                                                                                  | Memory            | Inference                     | Nightly Dream           | Status                                  |
-| ----------------------------------------------------------------------------------------- | ----------------- | ----------------------------- | ----------------------- | --------------------------------------- |
-| **AMD Strix Halo (`gfx1151`)** (GMKtec EVO-X2, Framework Desktop, Minisforum, Asus, etc.) | 128 GB unified    | `llama.cpp` Vulkan / Gufo     | ROCm QLoRA              | **Desktop install verified on Omarchy** |
-| **AMD Strix Halo (`gfx1151`)**                                                            | 64 GB unified     | `lean` profile                | Planned (smaller base)  | **Planned**                             |
-| **Linux + NVIDIA GPU(s)**                                                                 | 24–48+ GB VRAM    | OpenAI-compatible / CUDA      | Planned                 | **Community-tracked**                   |
-| **Apple Silicon (macOS)**                                                                 | 64–128 GB unified | Dev / external `llama-server` | Planned (MLX / PyTorch) | **Dev & sandbox today**                 |
-| **Any macOS / Linux laptop**                                                              | 8 GB+ RAM         | Scripted mock LLM             | Simulated               | **Works today (`pnpm demo`)**           |
+| Platform                                       | Memory            | Inference                     | Nightly Dream           | Status                                  |
+| ---------------------------------------------- | ----------------- | ----------------------------- | ----------------------- | --------------------------------------- |
+| **AMD Strix Halo (`gfx1151`)** (GMKtec EVO-X3) | 128 GB unified    | `llama.cpp` Vulkan / Gufo     | ROCm QLoRA              | **Desktop install verified on Omarchy** |
+| **AMD Strix Halo (`gfx1151`)**                 | 64 GB unified     | `lean` profile                | Disabled by default     | **Awaiting hardware reports**           |
+| **Linux + NVIDIA GPU(s)**                      | 24–48+ GB VRAM    | `llama.cpp` CUDA              | CUDA QLoRA              | **Awaiting hardware reports**           |
+| **Apple Silicon (macOS)**                      | 64–128 GB unified | Dev / external `llama-server` | Planned (MLX / PyTorch) | **Dev & sandbox today**                 |
+| **Any macOS / Linux laptop**                   | 8 GB+ RAM         | Scripted mock LLM             | Simulated               | **Works today (`pnpm demo`)**           |
 
 See the full **[Hardware Compatibility Matrix](docs/hardware.md)** (BIOS settings, OS/kernel requirements, tested devices table) and **[Benchmarks & 7-Night Dream Experiment](docs/benchmarks.md)** for target numbers, measurement protocols, and how to submit results from your machine.
 
 ### Installing on target hardware
 
-The appliance installer supports **Omarchy**, **Arch Linux**, **Ubuntu 26.04 LTS**, and **Fedora 43/44**.
+> [!WARNING]
+> **The appliance installer changes your kernel command line and hasn't been tested on real hardware.** It targets Omarchy, Arch Linux, Ubuntu 26.04 LTS and Fedora 43/44. Run `bash deploy/install.sh --dry-run` from a checkout to preview the changes.
 
 To install directly from a local git checkout on Omarchy or Linux today:
 
@@ -188,7 +191,7 @@ cd opentruffle
 ./install.sh appliance                 # full Strix Halo appliance install (--from-source)
 ```
 
-To install the full appliance from the [signed release](https://github.com/cgaspart/opentruffle/releases/latest), check the installer's signature, then run it. The appliance install changes your kernel command line and **has not been tested on real hardware yet**; `bash deploy/install.sh --dry-run` from a checkout shows every change first:
+To install the full appliance from the [latest signed release](https://github.com/cgaspart/opentruffle/releases/latest), verify the installer's signature before running it.
 
 ```sh
 curl -fsSLO https://github.com/cgaspart/opentruffle/releases/latest/download/install.sh
@@ -204,7 +207,7 @@ sudo bash install.sh
 ```mermaid
 flowchart LR
   v01["v0.1 · Hardware Proof ✓<br/>Engine pins fixed<br/>Strix Halo on Omarchy<br/>First signed release"]
-  v02["v0.2 · Dream Works<br/>Trainer loads Qwen4<br/>Unattended nights<br/>7-night Dream benchmark"]
+  v02["v0.2 · Dream<br/>Real conversations tested<br/>1 of 7 training nights verified"]
   v03["v0.3 · Reach<br/>Ubuntu & Fedora appliance<br/>Public hardware matrix<br/>64 GB & CUDA profiles"]
   v10["v1.0 · Daily Appliance<br/>Rebase Dreams (L22)<br/>App catalog & iMessage/WA<br/>Desktop tray app"]
   v20["v2.0 · Next-Gen<br/>Masked Dream training<br/>Native iOS widgets<br/>Unified inbox"]
@@ -212,10 +215,11 @@ flowchart LR
   v01 --> v02 --> v03 --> v10 --> v20
 ```
 
-- **Released ([`v0.1.0`](https://github.com/cgaspart/opentruffle/releases/tag/v0.1.0)):** First signed release and public container images, with the desktop install verified on a Strix Halo machine running Omarchy.
-- **Now (`v0.2.0`):** Verify unattended Dream runs on Strix Halo, confirm chat returns each morning, and publish the open [7-Night Dream Personalization Experiment](docs/benchmarks.md#2-7-night-dream-personalization-experiment), good or bad.
-- **Next (`v0.3.0`):** Verify the appliance install on Ubuntu and Fedora, collect hardware reports, and broaden hardware profiles beyond 128 GB Strix Halo.
-- **Then (`v1.0` → `v2.0`):** Rebase Dreams onto newer base models, signed App Store catalog, iMessage/WhatsApp connectors, Tauri tray app, experimental attention-masked Dream training, native iOS widgets.
+- [**v0.2.1**](https://github.com/cgaspart/opentruffle/releases/tag/v0.2.1) added desktop updates from Settings and opt-in Tailscale access, and improved layouts on the unfolded iPhone Duo.
+- [**v0.2.2**](https://github.com/cgaspart/opentruffle/releases/tag/v0.2.2) upgraded `llama.cpp` to `b13810` and Gufo to `0.45.0`, enabled DFlash2 and Dream adapters on `turbo`, and fixed inverted rankings by switching to `Qwen3-Reranker-0.6B`.
+- **In progress** — Verify that chat recovers after unattended runs and publish the remaining six nights of the [Dream personalization experiment](docs/benchmarks.md#2-7-night-dream-personalization-experiment).
+- **Next (`v0.3`)** — Test the appliance installer on Ubuntu and Fedora and collect [hardware reports](CONTRIBUTING.md#reporting-results-from-real-hardware) for 64 GB Strix Halo and NVIDIA systems.
+- **Later (`v1.0` → `v2.0`)** — Rebase Dreams onto newer base models, add a signed app catalog and build native iOS widgets.
 
 See [docs/roadmap.md](docs/roadmap.md) and [docs/status.md](docs/status.md) for the complete milestone breakdown and known limits.
 

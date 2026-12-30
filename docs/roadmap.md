@@ -55,7 +55,9 @@ gating and clean engine recovery, setting up the 7-night personalization experim
   [benchmarks.md](benchmarks.md#2-7-night-dream-personalization-experiment).
 
 A night trains only with at least 40 lessons and 50,000 scored tokens, so seven training nights can
-take longer than a week. Dream serves what it learned through llama.cpp; the Gufo profiles cannot.
+take longer than a week. Dream adapters work with `llama.cpp` (`standard` and `lean`) and, since
+[`v0.2.2`](https://github.com/cgaspart/opentruffle/releases/tag/v0.2.2), Gufo (`turbo`).
+The `max` profile uses a different base model and cannot load these adapters.
 
 ## Milestone 3 — `v0.3.0`: Reach
 
@@ -67,8 +69,8 @@ Goal: expand beyond one 128 GB Strix Halo desktop.
   verified community hardware reports and benchmarks.
 - [ ] **Media & iOS audio polish**: check/package `ffmpeg` in the installer for video captioning and
   iOS Safari MP4 dictation.
-- [ ] **Broader hardware profiles**: add 64 GB Strix Halo profile, Linux NVIDIA CUDA profile
-  (24–48+ GB VRAM), and improved Apple Silicon external-engine onboarding.
+- [ ] **Broader hardware testing** — Verify the 64 GB Strix Halo and Linux NVIDIA CUDA
+  (24–48+ GB VRAM) profiles on hardware and improve Apple Silicon external-engine onboarding.
 
 ## Milestone 4 — `v1.0.0`: Daily-driver appliance & app ecosystem
 
