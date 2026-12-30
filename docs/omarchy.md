@@ -22,7 +22,7 @@ What `./install.sh` does:
 6. Downloads the voice models (about 1 GB, for dictation, meeting transcription and speech) with `ot models pull --only stt,vad,tts`. Skip with `--no-voice`.
 7. Sets up web search and the browser as rootless Podman containers (`ot-searxng`, `ot-browser`), loopback-only. The first run builds the browser image, which takes a few minutes. Skip with `--no-web`.
 8. Installs the opentruffle icon and registers an **Omarchy Web App** (`omarchy-webapp-install`) pointed at `http://localhost:7300` so you can launch it from `Super + Space` → **opentruffle**.
-9. Installs the verified Dream evaluation pack from the signed release and pins `[dream] trainer_image`. On a supervised desktop (`engines.supervisor = "systemd"`), it also checks disk space, offers the ~114 GB BF16 Dream training checkpoint download, pulls the trainer image and runs `ot dream doctor --local`. Skip with `--no-dream` (or `--no-dream-base` / `--skip-doctor`).
+9. On desktops with systemd-managed engines and a supported profile, sets up Dream as described below. Use `--no-dream` to skip this step.
 
 ### Connect a real local model
 
@@ -53,17 +53,18 @@ A profile selected in Settings takes precedence over the original configuration.
 restart the engines independently while the desktop server stays up. Passing `--reconfigure`
 or a new `--engine-url` replaces the configuration.
 
-To set up or repair Dream in place on an existing desktop install without touching your database,
-conversations, or settings, run:
+To set up or repair Dream on a supervised desktop, install `jq` and `zstd`, then run the following command from the checkout.
 
 ```sh
 ./install.sh dream
 ```
 
-It installs the verified evaluation pack from the signed release, pins and pulls the matching
-trainer container, checks free disk space before offering the BF16 training checkpoint, and runs
-`ot dream doctor --local` to verify training and engine recovery. Use [the local Dream checks](install.md#verify-dream-locally)
-to inspect status or run checks manually.
+The installer verifies the release evaluation pack and sets `[dream] trainer_image` to the matching digest.
+It checks for 125 GiB of free space before offering the ~114 GB BF16 checkpoint. The download
+defaults to **no**. Passing `--yes` accepts it. Use `--no-dream-base` to skip the download.
+Once the checkpoint is complete, the installer pulls the pinned trainer if needed and runs
+`ot dream doctor --local`, which briefly stops the engines. Use `--skip-doctor` to defer the
+[local Dream checks](install.md#verify-dream-locally).
 
 ### Use it from your phone
 

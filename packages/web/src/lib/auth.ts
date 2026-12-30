@@ -6,7 +6,7 @@ import { useDreamProgress } from '../views/dream/events';
 import { resetEngagedCards } from '../views/home/data';
 import { useImageConsent } from '../views/home/hooks';
 import { saveStep } from '../views/onboarding/flow';
-import { api } from './api';
+import { api, isApiError } from './api';
 import { clearAllDrafts } from './drafts';
 import { forgetEventCursor, reconnectEvents } from './events';
 import { useMeetingStore } from './meeting';
@@ -15,7 +15,7 @@ import { qk } from './query';
 import { stopSpeaking } from './speech';
 import { useRunStore, useStreamStore, useUiStore } from './stores';
 import { safeZone } from './time';
-import { useToastStore } from './toast';
+import { errorMessage, useToastStore } from './toast';
 import { credentialToJSON, passkeyUnavailableReason, requestOptionsFromJSON } from './webauthn';
 
 export const authStatusQuery = queryOptions({
@@ -52,7 +52,14 @@ export function useAssistantName(): string {
   return (data as Settings | undefined)?.assistant_name?.trim() || 'opentruffle';
 }
 
+export function loginErrorMessage(e: unknown): string {
+  if (isApiError(e, 401)) return 'That passphrase is not right.';
+  if (isApiError(e, 429)) return 'Too many attempts. Wait a minute, then try again.';
+  return errorMessage(e);
+}
+
 async function afterSignIn(qc: QueryClient, session: SessionInfo): Promise<void> {
+  const current = qc.getQueryData<AuthStatus>(qk.authStatus);
   qc.setQueryData<AuthStatus>(qk.authStatus, {
     setup_complete: true,
     authenticated: true,
@@ -60,6 +67,8 @@ async function afterSignIn(qc: QueryClient, session: SessionInfo): Promise<void>
   });
   // A stream opened under the previous session is closed by the box: come back at once.
   reconnectEvents();
+  // Reauthentication rotated the cookie for the same device. Preserve the active form.
+  if (current?.authenticated && current.device_id === session.device_id) return;
   // Everything cached under the previous (missing) session is suspect.
   await qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
   // The box dropped this device's push subscription when it was signed out.
@@ -71,20 +80,6 @@ export async function loginWithPassphrase(qc: QueryClient, passphrase: string, d
     body: { passphrase, ...(deviceName.trim() ? { device_name: deviceName.trim() } : {}) },
   });
   await afterSignIn(qc, session);
-}
-
-/**
- * Refresh the current device's sign-in window (`RECENT_SIGN_IN_MS`) with the passphrase without
- * invalidating in-progress page state or creating a second device.
- */
-export async function reauthenticateWithPassphrase(qc: QueryClient, passphrase: string): Promise<SessionInfo> {
-  const { session } = await api.call('POST /auth/login', { body: { passphrase } });
-  qc.setQueryData<AuthStatus>(qk.authStatus, {
-    setup_complete: true,
-    authenticated: true,
-    device_id: session.device_id,
-  });
-  return session;
 }
 
 /** Recovery: a one-time code plus a new passphrase; returns the 10 fresh recovery codes. */
@@ -107,7 +102,7 @@ export async function recoverWithCode(
 
 export class PasskeyError extends Error {}
 
-async function authenticateWithPasskey(deviceName?: string): Promise<SessionInfo> {
+export async function loginWithPasskey(qc: QueryClient, deviceName: string): Promise<void> {
   const unavailable = passkeyUnavailableReason();
   if (unavailable) throw new PasskeyError(unavailable);
   const options = await api.call('POST /auth/passkey/login/options', { body: {} });
@@ -117,41 +112,17 @@ async function authenticateWithPasskey(deviceName?: string): Promise<SessionInfo
   } catch (e) {
     const name = (e as DOMException)?.name;
     if (name === 'NotAllowedError' || name === 'AbortError') throw new PasskeyError('Passkey sign-in was cancelled.');
-    if (name === 'SecurityError') {
-      throw new PasskeyError(
-        passkeyUnavailableReason() ?? 'Passkeys cannot be used on this address. Open the app over HTTPS or localhost.',
-      );
-    }
-    if (name === 'NotSupportedError') {
-      throw new PasskeyError('This browser or device does not support passkey sign-in here.');
-    }
     throw new PasskeyError('No passkey for this box was found on this device.');
   }
   if (!cred) throw new PasskeyError('Passkey sign-in was cancelled.');
   const res = await api.call('POST /auth/passkey/login/verify', {
     body: {
       response: credentialToJSON(cred as PublicKeyCredential),
-      ...(deviceName?.trim() ? { device_name: deviceName.trim() } : {}),
+      ...(deviceName.trim() ? { device_name: deviceName.trim() } : {}),
     },
   });
   if (!res.verified || !res.session) throw new PasskeyError('That passkey was not accepted.');
-  return res.session;
-}
-
-export async function loginWithPasskey(qc: QueryClient, deviceName: string): Promise<void> {
-  const session = await authenticateWithPasskey(deviceName);
-  await afterSignIn(qc, session);
-}
-
-/** Refresh the current device's sign-in window with an existing passkey. */
-export async function reauthenticateWithPasskey(qc: QueryClient): Promise<SessionInfo> {
-  const session = await authenticateWithPasskey();
-  qc.setQueryData<AuthStatus>(qk.authStatus, {
-    setup_complete: true,
-    authenticated: true,
-    device_id: session.device_id,
-  });
-  return session;
+  await afterSignIn(qc, res.session);
 }
 
 /**

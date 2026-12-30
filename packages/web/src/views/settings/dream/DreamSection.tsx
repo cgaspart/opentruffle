@@ -239,8 +239,10 @@ export function DreamSection() {
     onSuccess: (r) => {
       setConfirmDoctor(false);
       void qc.invalidateQueries({ queryKey: qk.dreamAll });
-      if (r.ok) {
-        toast.success('Dream check passed', { body: 'Overnight weight training is enabled.' });
+      if (r.skipped) {
+        toast.info('Dream check skipped', { body: r.reason ?? 'This profile does not support training.' });
+      } else if (r.ok) {
+        toast.success('Dream check passed', { body: 'This box is ready for training.' });
       } else {
         toast.error('Dream check did not pass', { body: r.reason ?? 'Dream remains in insights-only mode.' });
       }

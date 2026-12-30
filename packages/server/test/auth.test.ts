@@ -2,6 +2,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { migrate, openDb } from '@opentruffle/db';
 import { createFakeClock, createSettings, type FakeClock } from '@opentruffle/kernel';
 import type { SqlDb } from '@opentruffle/shared';
+import { isoCBOR } from '@simplewebauthn/server/helpers';
 import { Hono } from 'hono';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -388,161 +389,83 @@ describe('recent sign-in for recovery credentials', () => {
     });
   });
 
-  it('completes a cryptographic ES256 passkey register + login roundtrip and preserves device on synced reauth', async () => {
-    const cborUint = (major: number, n: number) => {
-      const mt = major << 5;
-      if (n < 24) return Buffer.from([mt | n]);
-      if (n < 256) return Buffer.from([mt | 24, n]);
-      const b = Buffer.alloc(3);
-      b[0] = mt | 25;
-      b.writeUInt16BE(n, 1);
-      return b;
-    };
-    const cborInt = (n: number) => (n >= 0 ? cborUint(0, n) : cborUint(1, -1 - n));
-    const cborBytes = (b: Buffer) => Buffer.concat([cborUint(2, b.length), b]);
-    const cborText = (s: string) => {
-      const b = Buffer.from(s, 'utf8');
-      return Buffer.concat([cborUint(3, b.length), b]);
-    };
-    const cborMap = (entries: [Buffer, Buffer][]) => Buffer.concat([cborUint(5, entries.length), ...entries.flat()]);
+  it('registers an ES256 credential and reauthenticates another device with the synced passkey', async () => {
+    const rpID = 'box.example.test';
+    const origin = `https://${rpID}`;
+    const call = (path: string, cookie: string, body: object = {}) =>
+      post(`/auth/passkey/${path}`, cookie, body, origin);
+    const cookieOf = (res: Response) => res.headers.get('set-cookie')!.split(';')[0]!;
+    const passphrase = 'a very long passphrase';
+    const setup = await post('/auth/setup', '', { passphrase, device_name: 'Phone' }, origin);
+    expect(setup.status).toBe(201);
+    const phone = cookieOf(setup);
+    clock.advance(RECENT_SIGN_IN_MS - 1000);
+    const options = await call('register/options', phone);
+    const reg = (await options.json()) as { challenge: string; pubKeyCredParams: { alg: number }[] };
+    expect(reg.pubKeyCredParams.map((p) => p.alg)).toEqual([-7, -257, -8]);
 
-    const origin = 'https://strix.tailf3a999.ts.net';
-    const rpID = 'strix.tailf3a999.ts.net';
-    const setupRes = await post(
-      '/auth/setup',
-      '',
-      { passphrase: 'a very long passphrase', device_name: 'iPhone' },
-      origin,
-    );
-    expect(setupRes.status).toBe(201);
-    const iphoneCookie = setupRes.headers.get('set-cookie')!.split(';')[0]!;
-    const iphoneDeviceId = ((await setupRes.json()) as { session: { device_id: string } }).session.device_id;
-
-    // Registration options must advertise standard algorithms (ES256, RS256, EdDSA) and never ML-DSA-44 (-48).
-    const optsRes = await post('/auth/passkey/register/options', iphoneCookie, { label: 'iPhone' }, origin);
-    expect(optsRes.status).toBe(200);
-    const regOpts = (await optsRes.json()) as {
-      challenge: string;
-      pubKeyCredParams: { alg: number; type: string }[];
-    };
-    expect(regOpts.pubKeyCredParams.map((p) => p.alg)).toEqual([-7, -257, -8]);
-
-    // Build a real ES256 WebAuthn registration response (empty transports must not be stored as []).
+    // A user-verified platform authenticator with a P-256 key and no transport hints.
     const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
     const jwk = publicKey.export({ format: 'jwk' });
-    const cosePub = cborMap([
-      [cborInt(1), cborInt(2)],
-      [cborInt(3), cborInt(-7)],
-      [cborInt(-1), cborInt(1)],
-      [cborInt(-2), cborBytes(Buffer.from(jwk.x!, 'base64url'))],
-      [cborInt(-3), cborBytes(Buffer.from(jwk.y!, 'base64url'))],
-    ]);
-    const credId = Buffer.from('es256-test-credential-id');
-    const credIdB64 = credId.toString('base64url');
-    const rpIdHash = createHash('sha256').update(rpID).digest();
-    const credIdLen = Buffer.alloc(2);
-    credIdLen.writeUInt16BE(credId.length, 0);
-    const regAuthData = Buffer.concat([
-      rpIdHash,
+    const cose = isoCBOR.encode(
+      new Map<number, number | Uint8Array>([
+        [1, 2],
+        [3, -7],
+        [-1, 1],
+        [-2, Buffer.from(jwk.x!, 'base64url')],
+        [-3, Buffer.from(jwk.y!, 'base64url')],
+      ]),
+    );
+    const sha256 = (b: string | Buffer) => createHash('sha256').update(b).digest();
+    const clientData = (type: string, challenge: string) => Buffer.from(JSON.stringify({ type, challenge, origin }));
+    const raw = Buffer.from('test-credential');
+    const id = raw.toString('base64url');
+    const credential = { id, rawId: id, type: 'public-key', clientExtensionResults: {} };
+    // Flags, counter, AAGUID and two-byte credential length, followed by the ID and COSE key.
+    const authData = Buffer.concat([
+      sha256(rpID),
       Buffer.from([0x45]),
-      Buffer.alloc(4),
-      Buffer.alloc(16),
-      credIdLen,
-      credId,
-      cosePub,
+      Buffer.alloc(20),
+      Buffer.from([0, raw.length]),
+      raw,
+      cose,
     ]);
-    const attObj = cborMap([
-      [cborText('fmt'), cborText('none')],
-      [cborText('attStmt'), cborMap([])],
-      [cborText('authData'), cborBytes(regAuthData)],
-    ]);
-    const regClientData = Buffer.from(
-      JSON.stringify({ type: 'webauthn.create', challenge: regOpts.challenge, origin }),
-    );
-    const verifyRes = await post(
-      '/auth/passkey/register/verify',
-      iphoneCookie,
-      {
-        label: 'iPhone',
-        response: {
-          id: credIdB64,
-          rawId: credIdB64,
-          type: 'public-key',
-          response: {
-            clientDataJSON: regClientData.toString('base64url'),
-            attestationObject: attObj.toString('base64url'),
-            transports: [],
-          },
-          clientExtensionResults: {},
-        },
+    const attestation = isoCBOR.encode(new Map(Object.entries({ fmt: 'none', attStmt: new Map(), authData })));
+    const registration = {
+      ...credential,
+      response: {
+        clientDataJSON: clientData('webauthn.create', reg.challenge).toString('base64url'),
+        attestationObject: Buffer.from(attestation).toString('base64url'),
+        transports: [],
       },
-      origin,
-    );
-    expect(verifyRes.status).toBe(200);
-    expect(await verifyRes.json()).toEqual({ verified: true, credential_id: credIdB64 });
-
-    // Sign in on a second device (Mac), let its session go stale, then reauth with the iCloud-synced
-    // iPhone passkey: the Mac session must stay bound to Mac's device_id, not jump to iPhone!
-    const macLogin = await post(
-      '/auth/login',
-      '',
-      { passphrase: 'a very long passphrase', device_name: 'Mac' },
-      origin,
-    );
-    expect(macLogin.status).toBe(200);
-    const macCookie = macLogin.headers.get('set-cookie')!.split(';')[0]!;
-    const macDeviceId = ((await macLogin.json()) as { session: { device_id: string } }).session.device_id;
-    expect(macDeviceId).not.toBe(iphoneDeviceId);
-
-    clock.advance(RECENT_SIGN_IN_MS + 1);
-    expect((await post('/auth/passkey/register/options', macCookie, {}, origin)).status).toBe(403);
-
-    // Login options omit empty transports arrays so Safari/WebKit never treats it as "no transport".
-    const loginOptsRes = await post('/auth/passkey/login/options', macCookie, {}, origin);
-    expect(loginOptsRes.status).toBe(200);
-    const loginOpts = (await loginOptsRes.json()) as {
-      challenge: string;
-      allowCredentials: { id: string; transports?: string[] }[];
     };
-    expect(loginOpts.allowCredentials[0]).toEqual({ id: credIdB64, type: 'public-key' });
-    expect(loginOpts.allowCredentials[0]).not.toHaveProperty('transports');
 
-    const authClientData = Buffer.from(
-      JSON.stringify({ type: 'webauthn.get', challenge: loginOpts.challenge, origin }),
-    );
-    const authAuthData = Buffer.concat([rpIdHash, Buffer.from([0x05]), Buffer.from([0, 0, 0, 1])]);
-    const sig = sign(
-      'sha256',
-      Buffer.concat([authAuthData, createHash('sha256').update(authClientData).digest()]),
-      privateKey,
-    );
-    const reauthRes = await post(
-      '/auth/passkey/login/verify',
-      macCookie,
-      {
-        response: {
-          id: credIdB64,
-          rawId: credIdB64,
-          type: 'public-key',
-          response: {
-            clientDataJSON: authClientData.toString('base64url'),
-            authenticatorData: authAuthData.toString('base64url'),
-            signature: sig.toString('base64url'),
-          },
-          clientExtensionResults: {},
-        },
-      },
-      origin,
-    );
-    expect(reauthRes.status).toBe(200);
-    const reauthBody = (await reauthRes.json()) as { verified: boolean; session: { device_id: string } };
-    expect(reauthBody.verified).toBe(true);
-    expect(reauthBody.session.device_id).toBe(macDeviceId);
+    // The session ages out during creation. Reauthentication must preserve the pending challenge.
+    clock.advance(2000);
+    const verify = (cookie: string) => call('register/verify', cookie, { response: registration });
+    expect((await verify(phone)).status).toBe(403);
+    const refreshed = await post('/auth/login', phone, { passphrase }, origin);
+    expect(await (await verify(cookieOf(refreshed))).json()).toEqual({ verified: true, credential_id: id });
 
-    // Fresh cookie from passkey reauth unlocks passkey registration immediately.
-    const refreshedMacCookie = reauthRes.headers.get('set-cookie')!.split(';')[0]!;
-    expect((await post('/auth/passkey/register/options', refreshedMacCookie, { label: 'Mac' }, origin)).status).toBe(
-      200,
-    );
+    const desktop = services.sessions.createDevice('Desktop', null);
+    const cookie = `ot_session=${services.sessions.create(desktop.id).token}`;
+    clock.advance(RECENT_SIGN_IN_MS + 1);
+    expect((await call('register/options', cookie)).status).toBe(403);
+    const login = (await (await call('login/options', cookie)).json()) as {
+      challenge: string;
+      allowCredentials: unknown[];
+    };
+    expect(login.allowCredentials).toEqual([{ id, type: 'public-key' }]);
+
+    const data = clientData('webauthn.get', login.challenge);
+    const assertion = Buffer.concat([sha256(rpID), Buffer.from([0x05, 0, 0, 0, 1])]);
+    const response = {
+      clientDataJSON: data.toString('base64url'),
+      authenticatorData: assertion.toString('base64url'),
+      signature: sign('sha256', Buffer.concat([assertion, sha256(data)]), privateKey).toString('base64url'),
+    };
+    const reauth = await call('login/verify', cookie, { response: { ...credential, response } });
+    expect(await reauth.json()).toMatchObject({ verified: true, session: { device_id: desktop.id } });
+    expect((await call('register/options', cookieOf(reauth))).status).toBe(200);
   });
 });

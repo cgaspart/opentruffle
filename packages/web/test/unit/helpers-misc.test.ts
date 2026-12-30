@@ -133,26 +133,10 @@ describe('platform and webauthn', () => {
     expect(isIpHostname('[::1]')).toBe(true);
     expect(isIpHostname('localhost')).toBe(false);
     expect(isIpHostname('strix.tailf3a999.ts.net')).toBe(false);
-    expect(
-      localhostPasskeyUrl({
-        protocol: 'http:',
-        hostname: '127.0.0.1',
-        port: '7300',
-        pathname: '/settings/account',
-        search: '',
-        hash: '',
-      }),
-    ).toBe('http://localhost:7300/settings/account');
-    expect(
-      localhostPasskeyUrl({
-        protocol: 'https:',
-        hostname: 'strix.tailf3a999.ts.net',
-        port: '',
-        pathname: '/',
-        search: '',
-        hash: '',
-      }),
-    ).toBeNull();
+    expect(localhostPasskeyUrl(new URL('http://127.0.0.1:7300/settings/account'))).toBe(
+      'http://localhost:7300/settings/account',
+    );
+    expect(localhostPasskeyUrl(new URL('https://127.example.org'))).toBeNull();
   });
 
   it('falls back to manual encoding when credential.toJSON() is malformed or mismatched', () => {

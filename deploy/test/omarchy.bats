@@ -250,6 +250,7 @@ TOML
   [[ "$output" != *'ot-llm-embed.service'* ]]
   [[ "$output" != *'Requires=opentruffle-local-mock.service'* ]]
   [[ "$output" != *'Backend:   mock-llm'* ]]
+  [[ "$output" == *'verify and install Dream eval pack'* ]]
 }
 
 @test "a default or literal managed supervisor cannot be mistaken for an old bundled mock" {
@@ -296,29 +297,6 @@ $config"
   [[ "$output" == *'Environment=MOCK_PORT=7390'* ]]
 }
 
-# Build a verified built Dream eval pack inside DIR (matching OT_EVALS_METRICS + anchors + generation).
-make_built_evals_pack() {
-  local dir=$1 m metrics='{}' suites='{}' sum
-  mkdir -p "$dir/generation"
-  for m in "${OT_EVALS_METRICS[@]}"; do
-    printf '{"id":"%s-1","text":"sample"}\n' "$m" >"$dir/$m.jsonl"
-    sum=$(sha256sum "$dir/$m.jsonl" | awk '{print $1}')
-    metrics=$(jq --arg m "$m" --arg s "$sum" \
-      '. + {($m): {file: "\($m).jsonl", count: 1, sha256: $s}}' <<<"$metrics")
-  done
-  printf '{"kind":"anchor"}\n' >"$dir/anchors.jsonl"
-  for m in "${OT_EVALS_GENERATION[@]}"; do
-    printf '{"id":"%s-1"}\n' "$m" >"$dir/generation/$m.jsonl"
-    sum=$(sha256sum "$dir/generation/$m.jsonl" | awk '{print $1}')
-    suites=$(jq --arg m "$m" --arg s "$sum" \
-      '. + {($m): {file: "generation/\($m).jsonl", count: 1, sha256: $s}}' <<<"$suites")
-  done
-  sum=$(sha256sum "$dir/anchors.jsonl" | awk '{print $1}')
-  jq -n --argjson metrics "$metrics" --argjson suites "$suites" --arg s "$sum" \
-    '{schema_version: 1, metrics: $metrics, anchors: {file: "anchors.jsonl", count: 1, sha256: $s}, generation: {suites: $suites}}' \
-    >"$dir/manifest.json"
-}
-
 # Build a synthetic release tarball and sign it with an ephemeral Ed25519 minisign key.
 make_signed_local_release() {
   local version=$1 out_dir=$2 pub_file=$3 trainer_digest=${4:-}
@@ -330,7 +308,7 @@ make_signed_local_release() {
   printf '// cli %s\n' "$version" >"$stage/cli/ot.js"
   printf '<!doctype html><title>%s</title>\n' "$version" >"$stage/web/app/index.html"
   if [[ -n "$trainer_digest" ]]; then
-    make_built_evals_pack "$stage/evals"
+    write_pack "$stage/evals"
     cat >"$stage/release-manifest.json" <<EOF
 {"version":"$version","images":{"dream-trainer":{"ref":"ghcr.io/cgaspart/dream-trainer:$version","digest":"$trainer_digest"}}}
 EOF
@@ -478,96 +456,61 @@ UNIT
   [[ "$output" == *"not newer than the installed 0.4.0"* ]]
 }
 
-@test "root ./install.sh dream repairs an existing desktop install from a cached signed release without touching user data" {
-  local home="$TEST_ROOT/dream-repair" digest
+setup_desktop_dream() {
+  export HOME="$TEST_ROOT/desktop" OT_ALLOW_ROOT_DESKTOP=1 OT_LOCAL_FREE_DISK_GIB=300
+  export OT_LOCAL_CONFIG_DIR="$HOME/config" OT_LOCAL_DATA_DIR="$HOME/data"
+  export OT_CONFIG="$HOME/config/opentruffle.toml"
+  mkdir -p "$HOME/config" "$HOME/data/db"
+  printf 'data_dir = "%s"\n[engines]\nsupervisor = "systemd"\n' "$HOME/data" >"$OT_CONFIG"
   digest="sha256:$(printf 'a%.0s' {1..64})"
-  mkdir -p "$home/config" "$home/data/updates/0.2.1" "$home/data/db" "$home/data/engines" "$home/bin" "$home/units"
-  cat >"$home/config/opentruffle.toml" <<'TOML'
-data_dir = "/custom/preserved"
-dev = true
-
-[server]
-host = "127.0.0.1"
-port = 7300
-
-[engines]
-supervisor = "systemd"
-core_url = "http://127.0.0.1:7301"
-embed_url = "http://127.0.0.1:7302"
-TOML
-  printf 'standard\n' >"$home/data/engines/profile"
-  sqlite3 "$home/data/db/opentruffle.sqlite" "CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('keep me');"
-  make_signed_local_release 0.2.1 "$home/data/updates/0.2.1" "$home/config/minisign.pub" "$digest"
-
-  cat >"$home/bin/ot" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$OT_CALL_LOG"
-exit 0
-SH
-  chmod 0755 "$home/bin/ot"
-
-  ot_stub node podman systemctl curl
+  make_signed_local_release 0.2.1 "$HOME/data/updates/0.2.1" "$HOME/config/minisign.pub" "$digest"
+  ot_stub node podman systemctl curl ot
+  export OT_LOCAL_BIN_DIR="$STUB_DIR" OT_NODE_BIN="$STUB_DIR/node"
   export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
-  export STUB_BODY_podman='[ "$1 $2" = "image exists" ] && exit 1; exit 0'
-  export STUB_BODY_systemctl='exit 0'
-  export STUB_BODY_curl='exit 0'
-  export OT_CALL_LOG="$TEST_ROOT/ot-dream.log"
-
-  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
-    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
-    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
-    OT_NODE_BIN="$STUB_DIR/node" OT_LOCAL_FREE_DISK_GIB=300 OT_ALLOW_ROOT_DESKTOP=1 \
-    bash "$REPO_ROOT/install.sh" dream --yes
-  [ "$status" -eq 0 ] || { echo "$output"; false; }
-
-  # Verified eval pack installed, trainer image pinned, checkpoint pulled, doctor run, and user data intact.
-  [ -f "$home/data/evals/manifest.json" ]
-  [ -f "$home/data/evals/generation/ifeval.jsonl" ]
-  [ "$(ot_toml_get dream trainer_image "$home/config/opentruffle.toml")" = "ghcr.io/cgaspart/dream-trainer@$digest" ]
-  [ "$(ot_toml_get '' data_dir "$home/config/opentruffle.toml")" = "/custom/preserved" ]
-  [ "$(sqlite3 "$home/data/db/opentruffle.sqlite" "SELECT body FROM notes;")" = "keep me" ]
-  grep -qx "podman pull --quiet ghcr.io/cgaspart/dream-trainer@$digest" "$STUB_LOG"
-  grep -qx "models pull --profile standard --include-dream-base" "$OT_CALL_LOG"
-  grep -qx "dream doctor --local" "$OT_CALL_LOG"
+  export STUB_BODY_podman='[ "$1 $2" = "image exists" ] && exit 1'
+  export STUB_BODY_ot='[ "$1" = models ] && mkdir -p "$HOME/data/models/core-hf/Qwen4-35B-A3B"'
 }
 
-@test "root ./install.sh dream checks free disk space before downloading the 114 GB checkpoint" {
-  local home="$TEST_ROOT/dream-low-disk" digest
-  digest="sha256:$(printf 'c%.0s' {1..64})"
-  mkdir -p "$home/config" "$home/data/updates/0.2.2" "$home/bin" "$home/units"
-  cat >"$home/config/opentruffle.toml" <<'TOML'
-[engines]
-supervisor = "systemd"
-core_url = "http://127.0.0.1:7301"
-embed_url = "http://127.0.0.1:7302"
-TOML
-  make_signed_local_release 0.2.2 "$home/data/updates/0.2.2" "$home/config/minisign.pub" "$digest"
-  cat >"$home/bin/ot" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$OT_CALL_LOG"
-exit 0
-SH
-  chmod 0755 "$home/bin/ot"
+@test "Dream repairs a supervised desktop from a signed release and only downloads the checkpoint once" {
+  setup_desktop_dream
+  sqlite3 "$HOME/data/db/opentruffle.sqlite" "CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('keep me');"
+  run bash "$REPO_ROOT/install.sh" dream --yes
+  [ "$status" -eq 0 ]
+  [ -f "$HOME/data/evals/generation/ifeval.jsonl" ]
+  [ "$(ot_toml_get dream trainer_image "$OT_CONFIG")" = "ghcr.io/cgaspart/dream-trainer@$digest" ]
+  [ "$(ot_toml_get '' data_dir "$OT_CONFIG")" = "$HOME/data" ]
+  [ "$(sqlite3 "$HOME/data/db/opentruffle.sqlite" "SELECT body FROM notes;")" = "keep me" ]
+  grep -qx "podman pull --quiet ghcr.io/cgaspart/dream-trainer@$digest" "$STUB_LOG"
+  grep -qx "ot models pull --profile standard --include-dream-base --only core_hf" "$STUB_LOG"
+  grep -qx "ot dream doctor --local" "$STUB_LOG"
+  run bash "$REPO_ROOT/install.sh" dream --yes --skip-doctor
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^ot models pull' "$STUB_LOG")" = 1 ]
+  [ "$(grep -c '^ot dream doctor' "$STUB_LOG")" = 1 ]
+}
 
-  ot_stub node podman systemctl curl
-  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
-  export STUB_BODY_podman='exit 0'
-  export STUB_BODY_systemctl='exit 0'
-  export STUB_BODY_curl='exit 0'
-  export OT_CALL_LOG="$TEST_ROOT/ot-low-disk.log"
-  : >"$OT_CALL_LOG"
-
-  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
-    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
-    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
-    OT_NODE_BIN="$STUB_DIR/node" OT_LOCAL_FREE_DISK_GIB=42 OT_ALLOW_ROOT_DESKTOP=1 \
-    bash "$REPO_ROOT/install.sh" dream --yes
-  [ "$status" -eq 0 ] || { echo "$output"; false; }
-  [ -f "$home/data/evals/manifest.json" ]
-  [ "$(ot_toml_get dream trainer_image "$home/config/opentruffle.toml")" = "ghcr.io/cgaspart/dream-trainer@$digest" ]
+@test "Dream avoids large downloads and the smoke test when space is low" {
+  setup_desktop_dream
+  run env OT_LOCAL_FREE_DISK_GIB=42 bash "$REPO_ROOT/install.sh" dream --yes
+  [ "$status" -eq 0 ]
+  [ -f "$HOME/data/evals/manifest.json" ]
   [[ "$output" == *"not enough free disk space"* ]]
-  [[ "$(cat "$OT_CALL_LOG")" != *"--include-dream-base"* ]]
-  [[ "$(cat "$OT_CALL_LOG")" != *"dream doctor"* ]]
+  [[ "$(stub_calls)" != *"ot models pull"* && "$(stub_calls)" != *"ot dream doctor"* && "$(stub_calls)" != *"podman pull"* ]]
+}
+
+@test "Dream skips unmanaged engines and rejects invalid signatures before modifying a managed install" {
+  setup_desktop_dream
+  printf bad >"$HOME/data/updates/0.2.1/opentruffle-0.2.1-linux-x64.tar.zst.minisig"
+  sed -i 's/systemd/none/' "$OT_CONFIG"
+  run bash "$REPO_ROOT/install.sh" dream --yes
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"insights-only"* ]]
+  sed -i 's/none/systemd/' "$OT_CONFIG"
+  run bash "$REPO_ROOT/install.sh" dream --yes
+  [ "$status" -ne 0 ]
+  [ ! -e "$HOME/data/evals" ]
+  [[ "$(cat "$OT_CONFIG")" != *"trainer_image"* ]]
+  [[ "$(stub_calls)" != *"curl "* && "$(stub_calls)" != *"ot models pull"* && "$(stub_calls)" != *"podman "* ]]
 }
 
 @test "root ./install.sh update installs the release eval pack and pins trainer_image (and rolls back on failure)" {
@@ -606,7 +549,8 @@ UNIT
   [ -f "$home/data/evals/manifest.json" ]
   [ "$(ot_toml_get dream trainer_image "$home/config/opentruffle.toml")" = "ghcr.io/cgaspart/dream-trainer@$digest_new" ]
 
-  # Failed health check on next release rolls back trainer_image to digest_new.
+  # Preserve the exact installed pack, even if it differs from the previous release.
+  printf previous >"$home/data/evals/anchors.jsonl"
   local digest_bad
   digest_bad="sha256:$(printf '9%.0s' {1..64})"
   mkdir -p "$home/data/updates/0.5.0"
@@ -620,4 +564,5 @@ UNIT
     bash "$REPO_ROOT/install.sh" update --apply-staged --yes
   [ "$status" -ne 0 ]
   [ "$(ot_toml_get dream trainer_image "$home/config/opentruffle.toml")" = "ghcr.io/cgaspart/dream-trainer@$digest_new" ]
+  [ "$(cat "$home/data/evals/anchors.jsonl")" = previous ]
 }

@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EVAL_METRICS } from '@opentruffle/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { checkBaseModel, checkEvalPack, isDesktopInstall, loadGenerationSuite, verifyEvalPack } from '../src/index.js';
+import { checkpointProblem } from '../src/checkpoint.js';
+import { checkEvalPack, loadGenerationSuite, verifyEvalPack } from '../src/index.js';
 import { type Harness, harness, seedHistory } from './helpers.js';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -171,8 +172,16 @@ describe('Dream without the eval pack (L12, L18)', () => {
     await h?.close();
   });
 
+  function writeCheckpoint() {
+    const dir = h.dream.ctx.paths.baseModel;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'config.json'), '{}');
+    writeFileSync(join(dir, 'model.safetensors'), 'weights');
+  }
+
   it('stays insights-only when opentruffle does not manage the engines, whatever the pack', async () => {
     h = harness({ requireEvalPack: true });
+    writeCheckpoint();
     seedHistory(h);
     writePack(h.dream.ctx.paths.evals);
     expect(h.dream.status().mode).toBe('weights');
@@ -204,13 +213,6 @@ describe('Dream without the eval pack (L12, L18)', () => {
     expect(desktopSt.mode).toBe('insights_only');
     expect(desktopSt.mode_reason).toContain('./install.sh dream');
     expect(desktopSt.mode_reason).not.toContain('sudo');
-    expect(isDesktopInstall({ data_dir: '/var/lib/opentruffle', dev: false }, {})).toBe(false);
-    expect(
-      isDesktopInstall(
-        { data_dir: '/var/lib/opentruffle', dev: false },
-        { OT_UPDATE_UNIT: 'user:opentruffle-local-update.service' },
-      ),
-    ).toBe(true);
 
     await h.dream.runNow();
     await h.dream.whenIdle();
@@ -222,7 +224,7 @@ describe('Dream without the eval pack (L12, L18)', () => {
   });
 
   it('checks the bf16 training checkpoint before reporting weights mode or stopping engines', async () => {
-    h = harness({ requireEvalPack: true, requireBaseModel: true });
+    h = harness({ requireEvalPack: true });
     h.dream.ctx.config.dev = true;
     writePack(join(h.dataDir, 'evals'), { genCount: 5 });
 
@@ -246,14 +248,12 @@ describe('Dream without the eval pack (L12, L18)', () => {
       JSON.stringify({ weight_map: { a: 'model-00001-of-00002.safetensors', b: 'model-00002-of-00002.safetensors' } }),
     );
     writeFileSync(join(baseDir, 'model-00001-of-00002.safetensors'), 'shard1');
-    const partial = checkBaseModel(baseDir);
-    expect(partial.ok).toBe(false);
-    expect(partial.problems[0]).toContain('missing 1 of 2 weight shards');
+    expect(checkpointProblem(baseDir)).toBe('missing 1 of 2 weight shards');
     expect(h.dream.status().mode).toBe('insights_only');
 
     // Once all shards are present, running doctor passes and switches Dream back to weights mode.
     writeFileSync(join(baseDir, 'model-00002-of-00002.safetensors'), 'shard2');
-    expect(checkBaseModel(baseDir).ok).toBe(true);
+    expect(checkpointProblem(baseDir)).toBeNull();
     h.trainer.doctorResult = { ok: true, served: true };
     const docOk = await h.dream.doctor();
     expect(docOk).toMatchObject({ ok: true, mode: 'weights' });
@@ -262,6 +262,7 @@ describe('Dream without the eval pack (L12, L18)', () => {
 
   it('trains once the installer has put the pack in place', async () => {
     h = harness({ requireEvalPack: true });
+    writeCheckpoint();
     writePack(join(h.dataDir, 'evals'), { genCount: 5 });
     expect(h.dream.status()).toMatchObject({ mode: 'weights', mode_reason: null });
     seedHistory(h);
@@ -273,6 +274,7 @@ describe('Dream without the eval pack (L12, L18)', () => {
 
   it('fails the smoke test before touching the engines when the pack is missing or damaged', async () => {
     h = harness({ requireEvalPack: true });
+    writeCheckpoint();
     h.trainer.doctorResult = { ok: true, served: true };
     const out = await h.dream.doctor();
     expect(out.ok).toBe(false);

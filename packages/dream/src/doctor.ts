@@ -3,16 +3,8 @@ import { join } from 'node:path';
 import { DreamDoctorCheck, DreamDoctorReport, SLOTS } from '@opentruffle/shared';
 import { z } from 'zod';
 import { type AdapterRegistry, adapterBindingMatches, adapterGguf, DreamConflictError, scalesFor } from './adapters.js';
-import {
-  CONTAINER,
-  chatUnitForProfile,
-  type DreamContext,
-  GIB,
-  isDesktopInstall,
-  UNMANAGED_ENGINES,
-  WEIGHT_PROFILES,
-} from './context.js';
-import { baseModelReason, evalPackReason, verifyEvalPack } from './evalpack.js';
+import { CONTAINER, chatUnitForProfile, type DreamContext, GIB, WEIGHT_PROFILES } from './context.js';
+import { trainerProblem, verifyEvalPack } from './evalpack.js';
 import { restoreEngines, stopEngines } from './restore-engines.js';
 import type { DoctorRunOptions } from './trainer-client.js';
 import { errorMessage, MINUTE } from './util.js';
@@ -86,33 +78,15 @@ export async function runDoctor(
     throw new DreamConflictError(`Dream smoke test needs the standard, lean, or turbo profile (current: ${profile})`);
   }
   o.signal?.throwIfAborted();
-  // The trainer cannot evaluate a candidate without the likelihood eval pack (§4.7.5) or train
-  // without the bf16 base checkpoint: check both before stopping the engines for the smoke test.
-  if (ctx.evalPack || ctx.baseModelCheck) {
-    // A no-op supervisor cannot free the GPU memory held by external engines.
-    if (ctx.config.engines.supervisor === 'none') {
-      recordMode(UNMANAGED_ENGINES);
-      return { ok: false, mode: 'insights_only', reason: UNMANAGED_ENGINES, report: null, serveCheck: null };
-    }
-    const desktop = isDesktopInstall(ctx.config);
-    if (ctx.evalPack) {
-      const pack = await verifyEvalPack(ctx.paths.evals);
-      o.signal?.throwIfAborted();
-      if (!pack.ok) {
-        const reason = evalPackReason(pack, { desktop });
-        recordMode(reason);
-        ctx.log.warn('dream doctor: the eval pack is not usable', { problems: pack.problems });
-        return { ok: false, mode: 'insights_only', reason, report: null, serveCheck: null };
-      }
-    }
-    if (ctx.baseModelCheck) {
-      const bm = ctx.baseModelCheck();
-      if (!bm.ok) {
-        const reason = baseModelReason(bm, { desktop, profile });
-        recordMode(reason);
-        ctx.log.warn('dream doctor: the training checkpoint is missing or incomplete', { problems: bm.problems });
-        return { ok: false, mode: 'insights_only', reason, report: null, serveCheck: null };
-      }
+  // Verify hashes before taking the engines offline. Skip this work on unmanaged hosts.
+  if (ctx.evalPack) {
+    const pack = ctx.config.engines.supervisor === 'none' ? undefined : await verifyEvalPack(ctx.paths.evals);
+    o.signal?.throwIfAborted();
+    const reason = trainerProblem(ctx, pack);
+    if (reason) {
+      recordMode(reason);
+      ctx.log.warn('dream doctor: cannot train', { reason });
+      return { ok: false, mode: 'insights_only', reason, report: null, serveCheck: null };
     }
   }
   if (ctx.tuning.minFreeDiskBytes > 0) {

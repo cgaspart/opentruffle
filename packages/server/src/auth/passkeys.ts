@@ -15,25 +15,12 @@ import type { ServerState } from '../state.js';
 export const CHALLENGE_TTL_MS = 5 * 60_000;
 const MAX_PENDING = 64;
 
-/**
- * Standard WebAuthn public-key algorithms, ES256 first. Explicitly pinned so Node 24.7+/26 does
- * not cause @simplewebauthn/server v14 to prepend post-quantum ML-DSA-44 (-48), which breaks
- * iOS Safari / Secure Enclave and authenticators that reject unknown COSE algorithms.
- */
-export const PASSKEY_ALGORITHM_IDS: number[] = [COSEALG.ES256, COSEALG.RS256, COSEALG.EdDSA];
+// Offer the same algorithms on every Node version, with ES256 first.
+const PASSKEY_ALGORITHM_IDS = [COSEALG.ES256, COSEALG.RS256, COSEALG.EdDSA];
 
-function parseTransports(raw: string | null): string[] | undefined {
-  if (!raw) return undefined;
-  try {
-    const list = JSON.parse(raw) as unknown;
-    if (Array.isArray(list)) {
-      const valid = list.filter((t): t is string => typeof t === 'string' && t.length > 0);
-      if (valid.length > 0) return valid;
-    }
-  } catch {
-    // ignore malformed transports
-  }
-  return undefined;
+function descriptor({ id, transports }: PasskeyRow) {
+  const hints: string[] = transports ? JSON.parse(transports) : [];
+  return hints.length ? { id, transports: hints } : { id };
 }
 
 export class PasskeyError extends Error {
@@ -168,10 +155,7 @@ export class PasskeyService {
       userID: this.userId(),
       attestationType: 'none',
       supportedAlgorithmIDs: PASSKEY_ALGORITHM_IDS,
-      excludeCredentials: this.rows().map((r) => {
-        const transports = parseTransports(r.transports);
-        return { id: r.id, ...(transports ? { transports } : {}) };
-      }),
+      excludeCredentials: this.rows().map(descriptor),
       authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
     });
     this.remember(options.challenge, {
@@ -209,7 +193,6 @@ export class PasskeyService {
       throw new PasskeyError('ceremony started on another device');
     const cred = result.registrationInfo.credential;
     const now = this.clock.now();
-    const transports = cred.transports?.filter((x) => typeof x === 'string' && x.length > 0);
     this.db
       .prepare(
         `INSERT INTO credentials(id, kind, label, public_key, sign_count, device_id, transports, created_at)
@@ -223,7 +206,7 @@ export class PasskeyService {
         Buffer.from(cred.publicKey),
         cred.counter,
         o.deviceId,
-        transports && transports.length > 0 ? JSON.stringify(transports) : null,
+        cred.transports?.length ? JSON.stringify(cred.transports) : null,
         now,
       );
     return { verified: true, credentialId: cred.id };
@@ -232,10 +215,7 @@ export class PasskeyService {
   async authenticationOptions(rp: RelyingParty) {
     const options = await generateAuthenticationOptions({
       rpID: rp.rpID,
-      allowCredentials: this.rows().map((r) => {
-        const transports = parseTransports(r.transports);
-        return { id: r.id, ...(transports ? { transports } : {}) };
-      }),
+      allowCredentials: this.rows().map(descriptor),
       userVerification: 'required',
     });
     this.remember(options.challenge, { kind: 'login', expiresAt: this.clock.now() + CHALLENGE_TTL_MS, rpID: rp.rpID });
@@ -268,13 +248,9 @@ export class PasskeyService {
         expectedOrigin: rp.origin,
         expectedRPID: rp.rpID,
         credential: {
-          id: row.id,
+          ...descriptor(row),
           publicKey: new Uint8Array(row.public_key),
           counter: row.sign_count ?? 0,
-          ...(() => {
-            const transports = parseTransports(row.transports);
-            return transports ? { transports } : {};
-          })(),
         },
         requireUserVerification: true,
       });

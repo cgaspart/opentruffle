@@ -9,6 +9,7 @@ import { OrbMark } from '../../components/ui/OrbMark';
 import { Spinner } from '../../components/ui/Spinner';
 import { isApiError } from '../../lib/api';
 import {
+  loginErrorMessage,
   loginWithPasskey,
   loginWithPassphrase,
   PasskeyError,
@@ -17,17 +18,10 @@ import {
   useAuthStatus,
 } from '../../lib/auth';
 import { defaultDeviceName, isTouchPrimary, prefersReducedMotion } from '../../lib/platform';
-import { errorMessage } from '../../lib/toast';
-import { passkeyUnavailableReason } from '../../lib/webauthn';
+import { localhostPasskeyUrl, passkeyUnavailableReason } from '../../lib/webauthn';
 import { GradientCanvas } from '../../shell/GradientCanvas';
 
 type Mode = 'passphrase' | 'recovery' | 'codes';
-
-export function loginErrorMessage(e: unknown): string {
-  if (isApiError(e, 401)) return 'That passphrase is not right.';
-  if (isApiError(e, 429)) return 'Too many attempts. Wait a minute, then try again.';
-  return errorMessage(e);
-}
 
 /** Where a failure is shown: under the field it is about, or under the form when it is about none. */
 type ErrorAt = 'passphrase' | 'code' | 'next' | 'confirm' | 'form';
@@ -131,6 +125,7 @@ export function LoginView() {
   const { redirect } = useSearch({ strict: false }) as { redirect?: string };
   const target = safeRedirect(redirect);
   const status = useAuthStatus();
+  const localhost = localhostPasskeyUrl();
   const [mode, setMode] = useState<Mode>('passphrase');
   const [passphrase, setPassphrase] = useState('');
   const [device, setDevice] = useState(() => defaultDeviceName());
@@ -281,6 +276,10 @@ export function LoginView() {
                         >
                           Sign in with a passkey
                         </Button>
+                      ) : localhost ? (
+                        <a className="text-sm text-accent underline" href={localhost}>
+                          Open on localhost to use passkeys
+                        </a>
                       ) : null}
                       <FormError text={errorAt('form')} />
                       <button

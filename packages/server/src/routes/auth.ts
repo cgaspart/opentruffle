@@ -25,28 +25,16 @@ export interface AuthRoutesDeps {
 
 const R = routes;
 
-/** True when the parsed URL hostname is an IP literal (IPv4 or bracketed IPv6). */
-function isIpHostname(hostname: string): boolean {
-  const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
-  return isIP(bare) !== 0;
-}
-
 /** The relying party for a WebAuthn ceremony: the host the PWA was opened on. */
 function relyingParty(c: Context): RelyingParty {
   const parsed = parseRequestOrigin(c);
   if (!parsed) throw new HttpError(400, 'invalid_host', 'invalid Host header');
-  if (isIpHostname(parsed.hostname)) {
-    const bare = parsed.hostname.replace(/^\[|\]$/g, '');
-    const u = new URL(parsed.origin);
-    const loopback = bare === '::1' || bare.startsWith('127.');
-    const localhostUrl = `${u.protocol}//localhost${u.port ? `:${u.port}` : ''}`;
-    throw new HttpError(
-      400,
-      'passkey_invalid_host',
-      loopback
-        ? `Passkeys cannot be used on an IP address; open ${localhostUrl} (or your HTTPS address) instead.`
-        : 'Passkeys require a domain name (such as localhost or your HTTPS address), not an IP address.',
-    );
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (isIP(host)) {
+    const url = new URL(parsed.origin);
+    url.hostname = 'localhost';
+    const hint = host === '::1' || host.startsWith('127.') ? url.origin : 'your HTTPS domain name';
+    throw new HttpError(400, 'passkey_invalid_host', `Open ${hint} to use passkeys.`);
   }
   return { rpID: parsed.hostname, origin: parsed.origin };
 }

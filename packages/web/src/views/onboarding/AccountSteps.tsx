@@ -3,7 +3,6 @@ import { Fingerprint, Sparkle } from '@phosphor-icons/react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { useMemo, useState } from 'react';
-import { isReauthRequired, type ReauthContinueStep, ReauthDialog } from '../../components/ReauthDialog';
 import { Button } from '../../components/ui/Button';
 import { TextField } from '../../components/ui/Field';
 import { OrbMark } from '../../components/ui/OrbMark';
@@ -11,13 +10,7 @@ import { api, isApiError } from '../../lib/api';
 import { defaultDeviceName } from '../../lib/platform';
 import { qk } from '../../lib/query';
 import { errorMessage } from '../../lib/toast';
-import { localhostPasskeyUrl, passkeyUnavailableReason } from '../../lib/webauthn';
-import {
-  completePasskeyRegistration,
-  fetchPasskeyRegistrationOptions,
-  PasskeySetupError,
-  registerPasskey,
-} from '../settings/account/passkey';
+import { usePasskeyRegistration } from '../settings/account/passkey';
 import { RecoveryCodeList } from '../settings/account/RecoveryCodes';
 import { ConfirmDialog } from '../settings/ui';
 import { codesMatch, confirmIndex, detectTimezone, MIN_PASSPHRASE, passphraseError, passphraseStrength } from './flow';
@@ -173,67 +166,17 @@ export function PassphraseStep({ next, back, onCodes }: StepProps & { onCodes: (
 }
 
 export function PasskeyStep({ next }: StepProps) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [reauthOpen, setReauthOpen] = useState(false);
-  const unavailable = passkeyUnavailableReason();
-  const localhostUrl = localhostPasskeyUrl();
-  const label = defaultDeviceName();
-
-  const resumeAfterReauth = async (): Promise<ReauthContinueStep | undefined> => {
-    const options = await fetchPasskeyRegistrationOptions(label);
-    try {
-      await completePasskeyRegistration(options, label);
-      next();
-      return undefined;
-    } catch (e) {
-      if (e instanceof PasskeySetupError && e.code === 'cancelled') {
-        return {
-          title: 'Finish adding your passkey',
-          body: 'Your sign-in is confirmed. Tap below to create your passkey with Face ID, Touch ID or your device PIN.',
-          actionLabel: 'Continue with passkey',
-          onAction: async () => {
-            await completePasskeyRegistration(options, label);
-            next();
-          },
-        };
-      }
-      setError(e instanceof PasskeySetupError ? e.message : errorMessage(e));
-      return undefined;
-    }
-  };
-
+  const add = usePasskeyRegistration(defaultDeviceName(), next);
   return (
     <StepFrame
       step="passkey"
       title="Add a passkey"
       lede="Sign in with Face ID, Touch ID or your device PIN instead of typing the passphrase."
       footer={
-        !unavailable ? (
+        add.available ? (
           <>
             <SkipButton onClick={next} />
-            <Button
-              variant="primary"
-              size="lg"
-              icon={<Fingerprint size={18} />}
-              loading={busy}
-              onClick={async () => {
-                setBusy(true);
-                setError(null);
-                try {
-                  await registerPasskey(label);
-                  next();
-                } catch (e) {
-                  if (isReauthRequired(e)) {
-                    setReauthOpen(true);
-                  } else {
-                    setError(e instanceof PasskeySetupError ? e.message : errorMessage(e));
-                  }
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
+            <Button variant="primary" size="lg" icon={<Fingerprint size={18} />} loading={add.busy} onClick={add.start}>
               Add passkey
             </Button>
           </>
@@ -244,32 +187,7 @@ export function PasskeyStep({ next }: StepProps) {
         )
       }
     >
-      {unavailable ? (
-        <p className="text-[15px] text-ink-2">
-          {unavailable}
-          {localhostUrl ? (
-            <>
-              {' '}
-              <a href={localhostUrl} className="font-medium text-accent underline">
-                Open on localhost
-              </a>
-            </>
-          ) : (
-            ' You can add one later under Settings → Account.'
-          )}
-        </p>
-      ) : null}
-      {error ? (
-        <p role="alert" className="text-[14px] text-stop">
-          {error}
-        </p>
-      ) : null}
-      <ReauthDialog
-        open={reauthOpen}
-        onClose={() => setReauthOpen(false)}
-        description="Confirm your passphrase to add a passkey."
-        onConfirmed={resumeAfterReauth}
-      />
+      {add.feedback}
     </StepFrame>
   );
 }
@@ -287,7 +205,6 @@ export function RecoveryStep({
 }: StepProps & { codes: string[] | null; onCodes: (codes: string[]) => void }) {
   const [regenerated, setRegenerated] = useState(false);
   const [asking, setAsking] = useState(false);
-  const [reauthOpen, setReauthOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [typed, setTyped] = useState('');
   const [wrong, setWrong] = useState(false);
@@ -303,41 +220,24 @@ export function RecoveryStep({
       setTyped('');
       setWrong(false);
     },
-    onError: (e) => {
-      if (isReauthRequired(e)) {
-        setAsking(false);
-        setReauthOpen(true);
-      }
-    },
   });
 
   const regenerate = (
-    <>
-      <ConfirmDialog
-        open={asking}
-        onClose={() => !issue.isPending && setAsking(false)}
-        title="Make new recovery codes?"
-        body="The codes you saved before stop working right away. Save the new ones before you continue."
-        confirmLabel="Make new codes"
-        busy={issue.isPending}
-        onConfirm={() => issue.mutate()}
-      >
-        {issue.isError && !isReauthRequired(issue.error) ? (
-          <p role="alert" className="text-[14px] text-stop">
-            {errorMessage(issue.error)}
-          </p>
-        ) : null}
-      </ConfirmDialog>
-      <ReauthDialog
-        open={reauthOpen}
-        onClose={() => setReauthOpen(false)}
-        description="Confirm your passphrase or a passkey to make new recovery codes."
-        onConfirmed={() => {
-          issue.mutate();
-          return undefined;
-        }}
-      />
-    </>
+    <ConfirmDialog
+      open={asking}
+      onClose={() => !issue.isPending && setAsking(false)}
+      title="Make new recovery codes?"
+      body="The codes you saved before stop working right away. Save the new ones before you continue."
+      confirmLabel="Make new codes"
+      busy={issue.isPending}
+      onConfirm={() => issue.mutate()}
+    >
+      {issue.isError ? (
+        <p role="alert" className="text-[14px] text-stop">
+          {errorMessage(issue.error)}
+        </p>
+      ) : null}
+    </ConfirmDialog>
   );
 
   if (!codes) {

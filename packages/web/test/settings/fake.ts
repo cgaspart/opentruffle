@@ -250,17 +250,11 @@ export class SettingsBackend extends MockBackend {
 
   /** False: the box has no journal (no systemd), and `GET /system/logs` answers 501 like the box. */
   private journal = true;
-  /** True: sensitive routes answer 403 `reauth_required` until the next successful login. */
-  private requireReauth = false;
-  /** Optional override for `GET /system/status` throughput readings. */
-  private tokSOverride: { prefill: number | null; decode: number | null } | null = null;
 
   override reset(): void {
     super.reset();
     this.st = freshState(false);
     this.journal = true;
-    this.requireReauth = false;
-    this.tokSOverride = null;
   }
 
   /** A brand-new box: not set up, nothing connected. */
@@ -281,20 +275,6 @@ export class SettingsBackend extends MockBackend {
     if (url.pathname.startsWith('/__fake/')) return this.fakeControl(req, res, url);
     if (!url.pathname.startsWith('/api/')) return super.handle(req, res);
     const api = url.pathname.slice(4);
-    if (method === 'POST' && api === '/auth/login') {
-      const origEnd = res.end.bind(res);
-      res.end = ((...args: Parameters<typeof res.end>) => {
-        if (res.statusCode >= 200 && res.statusCode < 300) this.requireReauth = false;
-        return origEnd(...args);
-      }) as typeof res.end;
-    }
-    if (method === 'POST' && api === '/auth/passkey/login/verify') {
-      const origEnd = res.end.bind(res);
-      res.end = ((...args: Parameters<typeof res.end>) => {
-        if (res.statusCode >= 200 && res.statusCode < 300) this.requireReauth = false;
-        return origEnd(...args);
-      }) as typeof res.end;
-    }
     for (const [verb, re, fn] of this.routes) {
       if (verb !== method) continue;
       const m = re.exec(api);
@@ -336,9 +316,6 @@ export class SettingsBackend extends MockBackend {
         this.json(res, 200, { ok: true });
       }),
       r('POST', '/auth/recovery-codes', ({ res }) => {
-        if (this.requireReauth) {
-          return this.err(res, 403, 'reauth_required', 'sign in again (passphrase or passkey) to do this');
-        }
         this.recoveryCodes = this.newCodes('RN');
         this.json(res, 200, { recovery_codes: this.recoveryCodes });
       }),
@@ -348,10 +325,7 @@ export class SettingsBackend extends MockBackend {
         this.json(res, 200, { ok: true });
       }),
       r('POST', '/auth/passkey/register/options', ({ req, res }) => {
-        if (this.requireReauth) {
-          return this.err(res, 403, 'reauth_required', 'sign in again (passphrase or passkey) to do this');
-        }
-        const host = (req.headers.host ?? 'localhost').split(':')[0];
+        const host = (req.headers.host ?? '127.0.0.1').split(':')[0];
         this.json(res, 200, {
           challenge: Buffer.from(randomUUID()).toString('base64url'),
           rp: { id: host, name: 'opentruffle' },
@@ -366,13 +340,10 @@ export class SettingsBackend extends MockBackend {
           ],
           timeout: 60_000,
           attestation: 'none',
-          authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
+          authenticatorSelection: { residentKey: 'preferred', userVerification: 'preferred' },
         });
       }),
       r('POST', '/auth/passkey/register/verify', ({ res, body }) => {
-        if (this.requireReauth) {
-          return this.err(res, 403, 'reauth_required', 'sign in again (passphrase or passkey) to do this');
-        }
         const resp = body.response as { id?: string; response?: { clientDataJSON?: string } } | undefined;
         if (!resp?.id || !resp.response?.clientDataJSON)
           return this.err(res, 400, 'bad_request', 'Malformed passkey response.');
@@ -419,9 +390,6 @@ export class SettingsBackend extends MockBackend {
       ),
       r('GET', '/api-keys', ({ res }) => this.json(res, 200, { keys: this.st.apiKeys })),
       r('POST', '/api-keys', ({ res, body }) => {
-        if (this.requireReauth) {
-          return this.err(res, 403, 'reauth_required', 'sign in again (passphrase or passkey) to do this');
-        }
         const k: ApiKey = {
           id: this.id('key'),
           label: String(body.label ?? 'key'),
@@ -929,18 +897,6 @@ export class SettingsBackend extends MockBackend {
         };
         this.json(res, 200, dreamSettingsOf(this.st.settings));
       }),
-      r('POST', '/dreams/doctor', ({ res }) => {
-        const previous = this.st.settings.dream.mode;
-        this.st.settings.dream = { ...this.st.settings.dream, mode: 'weights', mode_reason: null };
-        this.json(res, 200, {
-          ok: true,
-          mode: 'weights',
-          reason: null,
-          previous_mode: previous,
-          report: { ok: true, served: true, checks: [] },
-          serve_check: { ok: true, detail: 'ok' },
-        });
-      }),
       r('POST', '/adapters/:id/activate', ({ res, m }) => {
         const target = this.st.adapters.find((a) => a.id === m[1]);
         if (!target) return this.err(res, 404, 'not_found', 'No such adapter.');
@@ -1105,9 +1061,6 @@ export class SettingsBackend extends MockBackend {
         res.end(CA_PEM);
       }),
       r('POST', '/system/factory-reset', ({ res, body }) => {
-        if (this.requireReauth) {
-          return this.err(res, 403, 'reauth_required', 'sign in again (passphrase or passkey) to do this');
-        }
         if (body.confirm !== 'RESET') return this.err(res, 400, 'bad_request', 'Type RESET to confirm.');
         this.json(res, 202, { ok: true });
         // After the answer, like the real box restarting into onboarding.
@@ -1543,14 +1496,6 @@ export class SettingsBackend extends MockBackend {
   private systemStatus(): SystemStatus {
     const gufo = this.st.profileName === 'turbo' || this.st.profileName === 'max';
     const now = Date.now();
-    const tokS = this.tokSOverride ?? { prefill: gufo ? 3120 : 940, decode: gufo ? 118 : 52.4 };
-    const engineTokS =
-      tokS.prefill !== null || tokS.decode !== null
-        ? {
-            ...(tokS.prefill !== null ? { prefill: tokS.prefill } : {}),
-            ...(tokS.decode !== null ? { decode: tokS.decode } : {}),
-          }
-        : undefined;
     return {
       version: this.st.updates.current,
       uptime_s: 3 * 86_400 + 4 * 3600 + 12 * 60,
@@ -1560,7 +1505,7 @@ export class SettingsBackend extends MockBackend {
           unit: gufo ? 'ot-gufo' : 'ot-llm-core',
           state: 'active',
           health: { status: 'ok', checked_at: now },
-          ...(engineTokS ? { tok_s: engineTokS } : {}),
+          tok_s: { prefill: gufo ? 3120 : 940, decode: gufo ? 118 : 52.4 },
         },
         { unit: 'ot-llm-embed', state: 'active', health: { status: 'ok', checked_at: now } },
         { unit: 'ot-searxng', state: this.st.settings.airgap ? 'inactive' : 'active' },
@@ -1572,7 +1517,7 @@ export class SettingsBackend extends MockBackend {
         { id: 2, busy: false, thread_id: null },
         { id: 3, busy: false, thread_id: null },
       ],
-      tok_s: tokS,
+      tok_s: { prefill: gufo ? 3120 : 940, decode: gufo ? 118 : 52.4 },
       memory: {
         total_bytes: 128 * 1024 ** 3,
         used_bytes: 81 * 1024 ** 3,
@@ -1667,28 +1612,6 @@ export class SettingsBackend extends MockBackend {
     if (path === '/__fake/journal') {
       this.journal = b.available !== false;
       return this.json(res, 200, { available: this.journal });
-    }
-    if (path === '/__fake/reauth') {
-      this.requireReauth = b.required === true;
-      return this.json(res, 200, { required: this.requireReauth });
-    }
-    if (path === '/__fake/dream') {
-      this.st.settings.dream = {
-        ...this.st.settings.dream,
-        ...(typeof b.mode === 'string' ? { mode: b.mode as Settings['dream']['mode'] } : {}),
-        ...('mode_reason' in b ? { mode_reason: (b.mode_reason as string | null) ?? null } : {}),
-      };
-      return this.json(res, 200, this.dreamStatus());
-    }
-    if (path === '/__fake/tok-s') {
-      this.tokSOverride =
-        b.reset === true
-          ? null
-          : {
-              prefill: typeof b.prefill === 'number' ? b.prefill : null,
-              decode: typeof b.decode === 'number' ? b.decode : null,
-            };
-      return this.json(res, 200, { tok_s: this.tokSOverride });
     }
     if (path === '/__fake/state') {
       return this.json(res, 200, {
