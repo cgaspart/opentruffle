@@ -167,8 +167,8 @@ function StatusPanels({ s }: { s: SystemStatus }) {
                 <div className="text-[14.5px] font-medium text-ink">{ENGINE_LABEL[e.unit]}</div>
                 <div className="text-[12.5px] text-ink-3">
                   {e.unit}
-                  {e.tok_s?.decode !== undefined ? ` · ${formatRate(e.tok_s.decode)} out` : ''}
-                  {e.tok_s?.prefill !== undefined ? ` · ${formatRate(e.tok_s.prefill)} in` : ''}
+                  {e.tok_s?.decode !== undefined && e.tok_s.decode > 0 ? ` · ${formatRate(e.tok_s.decode)} out` : ''}
+                  {e.tok_s?.prefill !== undefined && e.tok_s.prefill > 0 ? ` · ${formatRate(e.tok_s.prefill)} in` : ''}
                   {e.health?.detail ? ` · ${e.health.detail}` : ''}
                 </div>
               </div>

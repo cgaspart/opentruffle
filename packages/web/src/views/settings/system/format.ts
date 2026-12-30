@@ -23,7 +23,7 @@ export function percent(used: number | null | undefined, total: number | null | 
 }
 
 export function formatRate(tokS: number | null | undefined): string {
-  if (tokS === null || tokS === undefined) return '—';
+  if (tokS === null || tokS === undefined || !Number.isFinite(tokS) || tokS <= 0) return '—';
   return `${tokS >= 100 ? Math.round(tokS) : tokS.toFixed(1)} tok/s`;
 }
 

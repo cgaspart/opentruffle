@@ -20,7 +20,7 @@ import {
   type EngineFlavor,
   type OpenAIEngineOptions,
 } from './engine-openai.js';
-import { chatTemplateKwargs, parsePrometheus, slotFilename } from './llamacpp.js';
+import { chatTemplateKwargs, extractThroughput, parsePrometheus, slotFilename } from './llamacpp.js';
 
 /** Gufo's grammar has no tuples (`prefixItems`): an array whose every item is one of the tuple's types. */
 function withoutTuples(schema: unknown): unknown {
@@ -232,9 +232,7 @@ export function createGufoEngine(o: GufoEngineOptions): GufoEngine {
       const res = await client.request('/metrics', { retries: 0 });
       if (!res.ok) throw new EngineError('http', `GET /metrics failed (${res.status})`, { status: res.status });
       const raw = parsePrometheus(await res.text());
-      const prefill = raw['llamacpp:prompt_tokens_seconds'];
-      const decode = raw['llamacpp:predicted_tokens_seconds'];
-      return { ...(prefill !== undefined ? { prefill } : {}), ...(decode !== undefined ? { decode } : {}), raw };
+      return { ...extractThroughput(raw), raw };
     },
   };
 }

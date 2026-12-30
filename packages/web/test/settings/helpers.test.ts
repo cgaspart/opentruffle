@@ -311,6 +311,9 @@ describe('system, remote, privacy, models', () => {
     expect(percent(1, 0)).toBeNull();
     expect(formatRate(52.44)).toBe('52.4 tok/s');
     expect(formatRate(3120)).toBe('3120 tok/s');
+    expect(formatRate(0)).toBe('—');
+    expect(formatRate(-5)).toBe('—');
+    expect(formatRate(null)).toBe('—');
     expect(formatMs(2400)).toBe('2.4 s');
     expect(formatMs(61_000)).toBe('1 min 1 s');
     // Rounding never produces a 60th second or a 1000th millisecond.
