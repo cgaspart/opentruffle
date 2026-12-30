@@ -97,7 +97,11 @@ export function createDreamHttp(d: DreamHttpDeps): Hono {
   app.post(routes['POST /adapters/reset'].path, async (c) => {
     const profile = ctx.profile();
     if (!WEIGHT_PROFILES.has(profile)) {
-      return fail(409, 'conflict', `adapter changes require the standard or lean profile (current: ${profile})`);
+      return fail(
+        409,
+        'conflict',
+        `adapter changes require the standard, lean, or turbo profile (current: ${profile})`,
+      );
     }
     const busy = orchestrator.busyReason();
     if (busy) return fail(409, 'conflict', `cannot change adapters now: ${busy}`);
@@ -108,7 +112,11 @@ export function createDreamHttp(d: DreamHttpDeps): Hono {
   app.post(routes['POST /adapters/:id/activate'].path, async (c) => {
     const profile = ctx.profile();
     if (!WEIGHT_PROFILES.has(profile)) {
-      return fail(409, 'conflict', `adapter changes require the standard or lean profile (current: ${profile})`);
+      return fail(
+        409,
+        'conflict',
+        `adapter changes require the standard, lean, or turbo profile (current: ${profile})`,
+      );
     }
     const id = c.req.param('id');
     const a = store.adapter(id);
@@ -145,11 +153,11 @@ export function createDreamHttp(d: DreamHttpDeps): Hono {
     if (!d.doctor) return fail(501, 'not_supported', 'the smoke test is not available here');
     const previous = ctx.settings.get('dream').mode;
     const profile = ctx.profile();
-    if (profile !== 'standard' && profile !== 'lean') {
+    if (!WEIGHT_PROFILES.has(profile)) {
       const skipped: DreamDoctorResult = {
         ok: true,
         mode: previous === 'weights' ? 'weights' : 'insights_only',
-        reason: `Dream weight updates need the standard or lean profile (active: ${profile}); nothing to test`,
+        reason: `Dream weight updates need the standard, lean, or turbo profile (active: ${profile}); nothing to test`,
         previous_mode: previous,
         report: null,
         serve_check: null,

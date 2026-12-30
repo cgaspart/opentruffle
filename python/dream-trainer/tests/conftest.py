@@ -248,8 +248,8 @@ def eval_pack(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 #: The llama.cpp tag the trainer image pins (deploy/containers/dream-trainer.Containerfile) and its commit.
-LLAMA_CPP_TAG = "b13146"
-LLAMA_CPP_COMMIT = "ade310008647ae40fd48287d0eab6563c061fc31"
+LLAMA_CPP_TAG = "b13810"
+LLAMA_CPP_COMMIT = "2bbde6cd123cb9e344cb7fe4f58746c7f28a204d"
 LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp.git"
 #: Only what the converter needs (the same files the image copies to /opt/llama.cpp).
 LLAMA_CPP_PATHS = ("/convert_lora_to_gguf.py", "/convert_hf_to_gguf.py", "/conversion/", "/gguf-py/", "/LICENSE")

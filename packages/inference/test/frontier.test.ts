@@ -55,7 +55,7 @@ function api(reply: (seen: Seen) => Response) {
   return { seen, fetch };
 }
 
-const anthropicMessage = (text: string, stop_reason = 'end_turn', model = 'claude-opus-5-5') =>
+const anthropicMessage = (text: string, stop_reason = 'end_turn', model = 'claude-opus-5-6') =>
   Response.json({
     id: 'msg_01',
     type: 'message',
@@ -116,7 +116,7 @@ describe('frontier client', () => {
     expect(req.headers.get('authorization') ?? req.headers.get('x-api-key')).toMatch(/sk-ant-test$/);
     expect(req.headers.get('anthropic-beta')).toContain('server-side-fallback-2026-07-01');
     expect(req.body).toMatchObject({
-      model: 'claude-opus-5-5',
+      model: 'claude-opus-5-6',
       max_tokens: 16000,
       fallbacks: 'default',
       messages: [{ role: 'user', content: 'What is six times seven?' }],
@@ -185,11 +185,15 @@ describe('frontier client', () => {
       secret: keys({ [FRONTIER_SECRET_KEYS.openai]: 'sk-oai' }),
       openaiBaseUrl: 'https://openai.test/',
     });
-    expect(await c.askDetailed('Capital of France?')).toEqual({ text: 'Paris.', provider: 'openai', model: 'gpt-5' });
+    expect(await c.askDetailed('Capital of France?')).toEqual({
+      text: 'Paris.',
+      provider: 'openai',
+      model: 'gpt-6.3-astra',
+    });
     expect(seen[0]?.url).toBe('https://openai.test/v1/chat/completions');
     expect(seen[0]?.headers.get('authorization')).toBe('Bearer sk-oai');
     expect(seen[0]?.body).toEqual({
-      model: 'gpt-5',
+      model: 'gpt-6.3-astra',
       messages: [{ role: 'user', content: 'Capital of France?' }],
       max_completion_tokens: 16000,
     });
@@ -294,7 +298,7 @@ describe('ask_frontier tool', () => {
     const r = await tool!.execute({ prompt: 'Best month to visit?', include_node_ids: [2, 1, 2] }, ctx);
     expect(r).toEqual({
       content: 'Go in May.',
-      data: { provider: 'openai', model: 'gpt-5', included_node_ids: [2, 1] },
+      data: { provider: 'openai', model: 'gpt-6.3-astra', included_node_ids: [2, 1] },
     });
     const sent = ((seen[0] as Seen).body.messages as { content: string }[])[0]?.content;
     expect(sent).toBe(frontierPrompt('Best month to visit?', nodes, 60_000));

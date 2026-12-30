@@ -16,8 +16,8 @@ ARG CUDA_RUNTIME_IMAGE=docker.io/nvidia/cuda:12.8.1-runtime-ubuntu24.04
 FROM ${CUDA_RUNTIME_IMAGE} AS build
 
 ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
-ARG LLAMA_CPP_TAG=b13146
-ARG LLAMA_CPP_COMMIT=ade310008647ae40fd48287d0eab6563c061fc31
+ARG LLAMA_CPP_TAG=b13810
+ARG LLAMA_CPP_COMMIT=2bbde6cd123cb9e344cb7fe4f58746c7f28a204d
 ARG UV_VERSION=0.13.5
 ARG PYTHON_VERSION=3.13
 ARG FLA_VERSION=0.5.0
@@ -38,22 +38,18 @@ RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | env UV_INSTALL_
  && uv python install "${PYTHON_VERSION}" \
  && uv venv --python "${PYTHON_VERSION}" /opt/venv
 
-COPY python/dream-trainer/patches /tmp/patches
 RUN set -eu \
  && git clone --depth 1 --branch "${LLAMA_CPP_TAG}" "${LLAMA_CPP_REPO}" /tmp/llama.cpp \
  && cd /tmp/llama.cpp \
  && commit="$(git rev-parse HEAD)" \
  && { [ "${commit}" = "${LLAMA_CPP_COMMIT}" ] || { echo "llama.cpp ${LLAMA_CPP_TAG} is ${commit}, expected ${LLAMA_CPP_COMMIT}" >&2; exit 1; }; } \
- && for p in /tmp/patches/*.patch; do \
-      patch -p1 --forward --batch -i "${p}" || exit 1; \
-    done \
- && grep -q "opentruffle patch" convert_lora_to_gguf.py \
+ && grep -q "torch.block_diag" convert_lora_to_gguf.py \
  && mkdir -p /opt/llama.cpp \
  && cp -r convert_lora_to_gguf.py convert_hf_to_gguf.py conversion gguf-py LICENSE /opt/llama.cpp/ \
  && echo "${commit}" > /opt/llama.cpp/COMMIT \
  && echo "${LLAMA_CPP_TAG}" > /opt/llama.cpp/TAG \
  && uv pip install /opt/llama.cpp/gguf-py \
- && rm -rf /tmp/llama.cpp /tmp/patches
+ && rm -rf /tmp/llama.cpp
 
 COPY python/dream-trainer/pyproject.toml python/dream-trainer/README.md /src/
 COPY python/dream-trainer/src /src/src
@@ -61,7 +57,7 @@ RUN uv pip install "flash-linear-attention==${FLA_VERSION}" "bitsandbytes>=0.50.
 
 FROM ${CUDA_RUNTIME_IMAGE}
 
-ARG LLAMA_CPP_TAG=b13146
+ARG LLAMA_CPP_TAG=b13810
 LABEL org.opencontainers.image.title="opentruffle dream-trainer-cuda" \
       org.opencontainers.image.description="Nightly on-device LoRA distillation for opentruffle (NVIDIA CUDA)" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \

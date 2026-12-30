@@ -69,7 +69,7 @@ def test_targets_command(tiny_base: Path) -> None:
     out = io.StringIO()
     assert cli.main(["targets", "--base", str(tiny_base)], stdout=out) == 0
     res = json.loads(out.getvalue())
-    assert res["groups"] == {"attention": 4, "deltanet": 15, "shared_expert": 12}
+    assert res["groups"] == {"attention": 4, "deltanet": 9, "shared_expert": 12}
     out = io.StringIO()
     assert cli.main(["targets", "--base", str(tiny_base), "--regex", "nothing$"], stdout=out) == 1
     assert "no LoRA target" in json.loads(out.getvalue())["error"]
@@ -363,7 +363,7 @@ def test_doctor_passes_with_a_fake_server(tiny_base: Path, tmp_path: Path) -> No
     names = [c.name for c in report.checks]
     assert names == ["model_load", "targets", "train", "seq_len", "save", "convert", "llama_server"]
     assert all(c.status == "ok" for c in report.checks)
-    assert report.targets == {"attention": 4, "deltanet": 15, "shared_expert": 12}
+    assert report.targets == {"attention": 4, "deltanet": 9, "shared_expert": 12}
     assert report.gguf_path and seen["argv"][4] == report.gguf_path
     assert seen["log"] == tmp_path / "llama-server.log"
     saved = json.loads((tmp_path / "doctor.json").read_text())

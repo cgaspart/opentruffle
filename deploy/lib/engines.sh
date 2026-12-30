@@ -48,6 +48,7 @@
 # Model layout (packages/inference/src/profiles.ts).
 OT_CORE_MODEL_DIR=core/Qwen4-35B-A3B
 OT_MMPROJ_FILE='mmproj-BF16.gguf'
+OT_TURBO_DRAFT_FILE=Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
 OT_MAX_MODEL_DIR=max/Qwen3.8-Flash-Next
 OT_MAX_QUANT=UD-Q4_K_XL
 OT_MAX_DRAFT_FILE=Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf
@@ -83,8 +84,8 @@ OT_EMBED_PARALLEL=4
 OT_EMBED_BATCH=8192
 # RERANK_ENGINE_DEFAULTS (packages/shared/src/config.ts).
 OT_RERANK_ALIAS=rerank
-OT_RERANK_HF_REPO=mradermacher/mxbai-rerank-large-v2-GGUF
-OT_RERANK_FILE=mxbai-rerank-large-v2.Q8_0.gguf
+OT_RERANK_HF_REPO=ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF
+OT_RERANK_FILE=qwen3-reranker-0.6b-q8_0.gguf
 OT_RERANK_POOLING=rank
 OT_RERANK_CTX=8192
 OT_RERANK_PARALLEL=2
@@ -322,9 +323,15 @@ ot_core_model_files() {
 
 # "MODEL MMPROJ [DRAFT]" (models-relative) of what Gufo loads (gufoModelFiles).
 ot_gufo_model_files() {
-  local profile=$1 manifest=$2 model draft='' draft_file
+  local profile=$1 manifest=$2 model mmproj draft='' draft_file
   if [[ "$profile" != max ]]; then
-    ot_core_model_files "$profile" "$manifest"
+    read -r model mmproj < <(ot_core_model_files "$profile" "$manifest")
+    draft_file="$OT_CORE_MODEL_DIR/draft/$OT_TURBO_DRAFT_FILE"
+    if [[ -n "$manifest" ]] && jq -e --arg f "$draft_file" 'any(.files[]?; .local_path == $f)' \
+      <<<"$manifest" >/dev/null 2>&1; then
+      draft=$draft_file
+    fi
+    printf '%s %s%s\n' "$model" "$mmproj" "${draft:+ $draft}"
     return
   fi
   model=$(ot__manifest_first_gguf "$manifest" ".role == \"max\" and (.local_path | startswith(\"$OT_MAX_MODEL_DIR/$OT_MAX_QUANT/\"))")
@@ -408,20 +415,35 @@ ot_engine_launch_env_render() {
       ot_env_render OT_ENGINE_ARGS "$(ot_shell_join "${args[@]}")"
       ;;
     ot-gufo)
-      local gprofile=$profile model mmproj draft id
+      local gprofile=$profile model mmproj draft id gctx
       [[ "$gprofile" == turbo || "$gprofile" == max ]] || gprofile=turbo
       read -r model mmproj draft < <(ot_gufo_model_files "$gprofile" "$manifest")
       id=$OT_GUFO_MODEL_TURBO
       [[ "$gprofile" == max ]] && id=$OT_GUFO_MODEL_MAX
+      gctx=$((ctx / parallel))
+      ((gctx < 1)) && gctx=1
       local -a kv=(
         OT_GUFO_MODEL "$id"
         OT_GUFO_HOST 0.0.0.0
         OT_GUFO_PORT "$OT_PORT_GUFO"
         OT_GUFO_SLOTS "$parallel"
+        OT_GUFO_CONTEXT "$gctx"
         OT_GUFO_MODEL_PATH "$OT_CONTAINER_MODELS/$model"
         OT_GUFO_MMPROJ "$OT_CONTAINER_MODELS/$mmproj"
       )
       [[ -n "$draft" ]] && kv+=(OT_GUFO_DRAFT_PATH "$OT_CONTAINER_MODELS/$draft")
+      if [[ "$gprofile" == turbo ]]; then
+        local glora_text gscales='' glora=()
+        glora_text=$(ot_env_text_get "$previous" OT_GUFO_LORA_ARGS 2>/dev/null || true)
+        gscales=$(ot_env_text_get "$previous" OT_LORA_SCALES 2>/dev/null || true)
+        if [[ -n "$glora_text" ]]; then
+          mapfile -d '' -t glora < <(ot_shell_split "$glora_text") || true
+        fi
+        kv+=(
+          OT_GUFO_LORA_ARGS "$(ot_shell_join ${glora[@]+"${glora[@]}"})"
+          OT_LORA_SCALES "$gscales"
+        )
+      fi
       ot_env_render "${kv[@]}"
       ;;
     *) ot_die "no launch environment for unit '$unit'" ;;

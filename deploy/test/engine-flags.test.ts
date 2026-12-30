@@ -29,6 +29,8 @@ import {
   MAX_DRAFT_REPO,
   MAX_MODEL_DIR,
   MAX_REPO,
+  TURBO_DRAFT_FILE,
+  TURBO_DRAFT_REPO,
 } from '@opentruffle/inference';
 import { nullLogger, parseConfig, systemClock } from '@opentruffle/kernel';
 import {
@@ -337,7 +339,9 @@ describe('ot-gufo quadlet, gufo.env and ot-gufo-serve', () => {
     expect(gufo.container.PublishPort).toEqual([`127.0.0.1:${PORTS.gufo}:${PORTS.gufo}`]);
     expect(gufo.env.OT_GUFO_PORT).toBe(String(PORTS.gufo));
     expect(gufo.env.OT_GUFO_MODEL).toBe('qwen4-35b-a3b');
+    expect(gufo.env.OT_GUFO_CONTEXT).toBe(String(CORE_ENGINE_DEFAULTS.ctxPerSlot));
     expect(gufo.env.OT_GUFO_MODEL_PATH).toBe(Q6_MODEL);
+    expect(gufo.container.Volume).toContain(`${PATHS.dataDir}/${DATA_SUBDIRS.adapters}:/adapters:ro`);
   });
 
   it('has no profile marker condition and no boot autostart of its own', () => {
@@ -433,7 +437,7 @@ const MAX_SHARDS = [1, 2, 3, 4].map((i) => `UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_
 const DRAFT = 'Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf';
 
 /** A manifest as the model registry writes it (shards deliberately out of order). */
-function manifest(o: { max?: boolean; draft?: boolean } = {}): ModelManifest {
+function manifest(o: { max?: boolean; draft?: boolean; turboDraft?: boolean } = {}): ModelManifest {
   const file = (role: ModelFile['role'], repo: string, path: string, localDir: string): ModelFile => ({
     role,
     repo,
@@ -448,6 +452,7 @@ function manifest(o: { max?: boolean; draft?: boolean } = {}): ModelManifest {
     file('mmproj', 'unsloth/Qwen4-35B-A3B-GGUF', 'mmproj-BF16.gguf', CORE_DIR),
     file('embed', EMBED_ENGINE_DEFAULTS.hfRepo, EMBED_ENGINE_DEFAULTS.filename, 'embed'),
   ];
+  if (o.turboDraft) files.push(file('core', TURBO_DRAFT_REPO, TURBO_DRAFT_FILE, `${CORE_DIR}/draft`));
   if (o.max !== false) {
     for (const p of [...MAX_SHARDS].reverse()) files.push(file('max', MAX_REPO, p, MAX_MODEL_DIR));
     files.push(file('max', MAX_REPO, 'mmproj-BF16.gguf', MAX_MODEL_DIR));
@@ -582,6 +587,8 @@ describe('launch environment: supervisor, installer and Quadlets', () => {
       'qwen3.8-flash-next',
       '--sessions',
       String(CORE_ENGINE_DEFAULTS.parallel),
+      '--context',
+      String(CORE_ENGINE_DEFAULTS.ctxPerSlot),
       '--mmproj',
       `/models/${MAX_MODEL_DIR}/mmproj-BF16.gguf`,
       '--dflash-model',
@@ -593,18 +600,27 @@ describe('launch environment: supervisor, installer and Quadlets', () => {
     ]);
   });
 
-  it('gufo (turbo): no drafter, the core model, and supervisor extras unquoted', async () => {
-    const sup = supervisor({ profile: 'turbo' }, manifest());
+  it('gufo (turbo): loads the core model, optional DFlash2 drafter, Dream LoRA and supervisor extras', async () => {
+    const sup = supervisor({ profile: 'turbo' }, manifest({ turboDraft: true }));
+    await sup.restartCore({ activePath: join(dir, 'adapters', 'A', 'adapter.gguf') });
     await sup.start('ot-gufo', { extra: ['--note', "a 'quoted' value"] });
     const argv = gufoServe(unitEnv('ot-gufo', 'gufo.env'));
     expect(argv[5]).toBe('llm');
-    expect(argv.slice(6, 10)).toEqual([
+    expect(argv.slice(6, 14)).toEqual([
       '--model',
       `/models/${CORE_DIR}/${Q6[0]}`,
       '--served-model-name',
       'qwen4-35b-a3b',
+      '--sessions',
+      String(CORE_ENGINE_DEFAULTS.parallel),
+      '--context',
+      String(CORE_ENGINE_DEFAULTS.ctxPerSlot),
     ]);
-    expect(argv).not.toContain('--dflash-model');
+    expect(argv).toContain('--dflash-model');
+    expect(argv[argv.indexOf('--dflash-model') + 1]).toBe(`/models/${CORE_DIR}/draft/${TURBO_DRAFT_FILE}`);
+    expect(argv).toContain('--lora');
+    expect(argv[argv.indexOf('--lora') + 1]).toBe('/adapters/A/adapter.gguf');
+    expect(argv).toContain('--lora-init-without-apply');
     expect(argv.slice(-2)).toEqual(['--note', "a 'quoted' value"]);
   });
 
@@ -618,17 +634,19 @@ describe('launch environment: supervisor, installer and Quadlets', () => {
     const used = gufoServe({
       ...parseEnv(read('engines/gufo.env')),
       OT_GUFO_DRAFT_PATH: '/models/d.gguf',
+      OT_GUFO_LORA_ARGS: '--lora /adapters/a/adapter.gguf --lora-init-without-apply',
     }).filter((a) => a.startsWith('--'));
     for (const f of used) expect(flags, f).toContain(f);
   });
 
-  const cases: [EngineUnit, EngineProfile, { max?: boolean; draft?: boolean } | null][] = [
+  const cases: [EngineUnit, EngineProfile, { max?: boolean; draft?: boolean; turboDraft?: boolean } | null][] = [
     ['ot-llm-core', 'standard', {}],
     ['ot-llm-core', 'lean', {}],
     ['ot-llm-core', 'turbo', {}],
     ['ot-llm-core', 'standard', null],
     ['ot-llm-embed', 'standard', {}],
     ['ot-gufo', 'turbo', {}],
+    ['ot-gufo', 'turbo', { turboDraft: true }],
     ['ot-gufo', 'max', {}],
     ['ot-gufo', 'max', { draft: false }],
     ['ot-gufo', 'standard', {}],

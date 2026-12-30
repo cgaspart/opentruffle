@@ -284,7 +284,7 @@ ot_step_doctor() {
   local profile
   profile=$(ot_effective_profile)
   ot_benchmark_apply "$profile"
-  if ot_dream_enabled && [[ "$profile" == standard || "$profile" == lean ]]; then
+  if ot_dream_enabled && [[ "$profile" == standard || "$profile" == lean || "$profile" == turbo ]]; then
     # On failure the doctor itself switches Dream to insights-only mode (§4.7.3).
     ot_cli dream doctor || ot_warn "Dream smoke test failed; Dream runs in insights-only mode (see Settings → Dream)"
   fi

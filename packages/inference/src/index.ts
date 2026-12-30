@@ -67,6 +67,7 @@ export {
 export {
   createGufoEngine,
   GUFO_MODELS,
+  type GufoEngine,
   type GufoEngineOptions,
   gufoEnv,
   gufoFlavor,
@@ -131,6 +132,8 @@ export {
   PROFILES,
   type ProfileSpec,
   profileSpec,
+  TURBO_DRAFT_FILE,
+  TURBO_DRAFT_REPO,
 } from './profiles.js';
 export {
   createModelRegistryControl,

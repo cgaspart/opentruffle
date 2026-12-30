@@ -1,5 +1,5 @@
 /**
- * RerankEngine client for `llama-server --reranking` serving `mxbai-rerank-large-v2` on :7307
+ * RerankEngine client for `llama-server --reranking` serving `Qwen3-Reranker-0.6B` on :7307
  * (§2.4, §4.6). Bounded error reads, finite-score validation, and per-request timeout.
  */
 import {

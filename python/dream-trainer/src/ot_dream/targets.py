@@ -18,8 +18,11 @@ DEFAULT_TARGET_REGEX: tuple[str, ...] = (
     # Full (gated) attention.
     r"(^|\.)self_attn\.(q_proj|k_proj|v_proj|o_proj)$",
     # Gated DeltaNet linear attention. Qwen3.5/Qwen4 split the input projection into qkv, z, b and a;
+    # in_proj_b/in_proj_a (merged as ssm_beta_alpha) are omitted from the default allowlist because
+    # Gufo's Qwen4 LoRA loader declares sites for attn_qkv_gate + ssm_out but not ssm_beta_alpha,
+    # keeping Dream adapters portable across llama.cpp and Gufo (220 pairs on Qwen4-35B-A3B).
     # Qwen3-Next fuses them as qkvz and ba.
-    r"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|in_proj_qkvz|in_proj_ba|out_proj)$",
+    r"(^|\.)linear_attn\.(in_proj_qkv|in_proj_z|in_proj_qkvz|in_proj_ba|out_proj)$",
     # Shared expert MLP.
     r"(^|\.)mlp\.shared_experts?\.(gate_proj|up_proj|down_proj)$",
 )

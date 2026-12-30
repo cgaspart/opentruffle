@@ -573,8 +573,8 @@ describe('anti-poisoning datagen filters, tool_error sanitization and XML delimi
 });
 
 describe('runDoctor profile guard, stop/restore safety and ot-llm-rerank', () => {
-  it('rejects turbo/max in runDoctor without touching supervisor and restores core if stop(embed) fails', async () => {
-    h = harness({ profile: 'turbo' });
+  it('rejects max in runDoctor without touching supervisor and restores core if stop(embed) fails', async () => {
+    h = harness({ profile: 'max' });
     await expect(runDoctor(h.dream.ctx, h.dream.registry, h.trainer)).rejects.toBeInstanceOf(DreamConflictError);
     expect(h.supervisor.calls).toHaveLength(0);
     await h.close();
@@ -732,8 +732,8 @@ describe('rollback, resume, lint and HTTP guards', () => {
     ).toBe(true);
   });
 
-  it('HTTP /adapters/* rejects turbo profile and missing GGUF before returning 202', async () => {
-    h = harness({ profile: 'turbo' });
+  it('HTTP /adapters/* rejects max profile and missing GGUF before returning 202', async () => {
+    h = harness({ profile: 'max' });
     const resReset = await h.dream.routes().request('/adapters/reset', { method: 'POST' });
     expect(resReset.status).toBe(409);
     await h.close();

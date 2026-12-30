@@ -49,8 +49,8 @@ ARG FLA_VERSION=0.5.0
 # Must equal the llama.cpp tag of the engine image (ghcr.io/cgaspart/llama-vulkan:<tag>);
 # the commit guards against a moved tag.
 ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp.git
-ARG LLAMA_CPP_TAG=b13146
-ARG LLAMA_CPP_COMMIT=ade310008647ae40fd48287d0eab6563c061fc31
+ARG LLAMA_CPP_TAG=b13810
+ARG LLAMA_CPP_COMMIT=2bbde6cd123cb9e344cb7fe4f58746c7f28a204d
 ARG UV_VERSION=0.13.5
 # The index keeps torch 2.11.0+rocm7.13 wheels for a few Python versions only. Ubuntu 24.04 has no
 # Python 3.13, so uv installs its own build under /opt/python.
@@ -100,26 +100,20 @@ RUN set -eu \
  && python -c "from importlib.metadata import version; v = version('bitsandbytes'); assert v.startswith('0.50.0'), v; print(v)" \
  && rm -rf /tmp/bnb
 
-# 3. llama.cpp converter at the engine's tag, patched for LoRA on merged Qwen3.5/Qwen4 projections.
-#    Only the Python converter is kept; nothing is compiled. Every patch must apply: a failed one
-#    stops the build instead of shipping an unpatched converter.
-COPY python/dream-trainer/patches /tmp/patches
+# 3. llama.cpp converter at the engine's tag (b13810 includes upstream block-diagonal LoRA merging
+#    for shared-input Qwen3.5/Qwen4 projections). Only the Python converter is kept.
 RUN set -eu \
  && git clone --depth 1 --branch "${LLAMA_CPP_TAG}" "${LLAMA_CPP_REPO}" /tmp/llama.cpp \
  && cd /tmp/llama.cpp \
  && commit="$(git rev-parse HEAD)" \
  && { [ "${commit}" = "${LLAMA_CPP_COMMIT}" ] || { echo "llama.cpp ${LLAMA_CPP_TAG} is ${commit}, expected ${LLAMA_CPP_COMMIT}" >&2; exit 1; }; } \
- && for p in /tmp/patches/*.patch; do \
-      echo "applying ${p}"; \
-      patch -p1 --forward --batch -i "${p}" || exit 1; \
-    done \
- && grep -q "opentruffle patch" convert_lora_to_gguf.py \
+ && grep -q "torch.block_diag" convert_lora_to_gguf.py \
  && mkdir -p /opt/llama.cpp \
  && cp -r convert_lora_to_gguf.py convert_hf_to_gguf.py conversion gguf-py LICENSE /opt/llama.cpp/ \
  && echo "${commit}" > /opt/llama.cpp/COMMIT \
  && echo "${LLAMA_CPP_TAG}" > /opt/llama.cpp/TAG \
  && uv pip install /opt/llama.cpp/gguf-py \
- && rm -rf /tmp/llama.cpp /tmp/patches
+ && rm -rf /tmp/llama.cpp
 
 # 4. The trainer. torch, bitsandbytes and gguf are already installed and satisfy its pins, so uv
 #    keeps them (no CUDA wheels from PyPI).
@@ -139,7 +133,7 @@ from ot_dream.quant import register; register(); print('ok')"; \
 
 FROM docker.io/library/ubuntu:${UBUNTU_VERSION}
 
-ARG LLAMA_CPP_TAG=b13146
+ARG LLAMA_CPP_TAG=b13810
 LABEL org.opencontainers.image.title="opentruffle dream-trainer" \
       org.opencontainers.image.description="Nightly on-device LoRA distillation for opentruffle (Dream)" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \

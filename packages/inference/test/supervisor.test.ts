@@ -266,15 +266,24 @@ describe('supervisor', () => {
     expect(readFileSync(join(dir, 'engines', 'ot-llm-core.env'), 'utf8')).toContain('OT_LORA_ARGS=""');
   });
 
-  it('rejects restartCore outside llama.cpp profiles and unmounted adapter paths', async () => {
+  it('rejects restartCore outside Dream-capable profiles and unmounted adapter paths, and supports turbo LoRA', async () => {
     const sd = fakeSystemd();
-    const turbo = make(sd, { 'ot-llm-core': probe() }, { profile: 'turbo' });
-    await expect(turbo.restartCore({ activePath: join(dir, 'adapters', 'A', 'adapter.gguf') })).rejects.toThrow(
-      /Weight updates require the standard profile/,
+    const maxSup = make(sd, { 'ot-gufo': probe() }, { profile: 'max' });
+    await expect(maxSup.restartCore({ activePath: join(dir, 'adapters', 'A', 'adapter.gguf') })).rejects.toThrow(
+      /Weight updates require the standard, lean, or turbo profile/,
     );
     const std = make(sd, { 'ot-llm-core': probe() });
     await expect(std.restartCore({ activePath: '/tmp/x.gguf' })).rejects.toThrow(/not mounted/);
     expect(sd.verbs()).toEqual([]);
+
+    const gufoProbe = probe();
+    const turboSup = make(sd, { 'ot-gufo': gufoProbe }, { profile: 'turbo' });
+    await turboSup.restartCore({ activePath: join(dir, 'adapters', 'A', 'adapter.gguf') });
+    expect(sd.verbs()).toEqual(['restart ot-gufo.service']);
+    const gufoEnvText = readFileSync(join(dir, 'engines', 'ot-gufo.env'), 'utf8');
+    expect(gufoEnvText).toContain('OT_GUFO_LORA_ARGS="--lora /adapters/A/adapter.gguf --lora-init-without-apply"');
+    expect(gufoEnvText).toContain('OT_LORA_SCALES="0:1"');
+    expect(gufoProbe.scales).toEqual([[{ id: 0, scale: 1 }]]);
   });
 
   it('stop tolerates units that are not installed', async () => {
@@ -333,7 +342,7 @@ describe('supervisor', () => {
     expect(gufoEnvText).toContain('OT_GUFO_MMPROJ="/models/core/Qwen4-35B-A3B/mmproj-BF16.gguf"');
     expect(sup.profile()).toBe('turbo');
     expect(persisted).toEqual(['turbo']);
-    await expect(sup.restartCore({})).rejects.toThrow(/standard profile/);
+    await expect(sup.restartCore({})).resolves.toBeUndefined();
   });
 
   it('switching standard → lean restarts the running core with the new quant', async () => {

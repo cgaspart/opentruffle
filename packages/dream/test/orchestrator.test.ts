@@ -320,12 +320,12 @@ describe('nights that do not train', () => {
     expect(h.dream.store.countPending()).toBe(6);
   });
 
-  it('does not run at all under the turbo and max profiles', async () => {
-    for (const profile of ['turbo', 'max'] as const) {
+  it('does not run at all under the max profile', async () => {
+    for (const profile of ['max'] as const) {
       h = harness({ profile, start: Date.UTC(2026, 11, 9, 1, 0) });
       seedHistory(h, { before: T0 });
       expect(h.dream.status().mode).toBe('disabled_profile');
-      await expect(h.dream.runNow()).rejects.toThrow(/standard profile/);
+      await expect(h.dream.runNow()).rejects.toThrow(/Weight updates require/);
       h.clock.advance(46 * MIN);
       await h.dream.orchestrator.tick();
       expect(h.dream.orchestrator.busy()).toBe(false);

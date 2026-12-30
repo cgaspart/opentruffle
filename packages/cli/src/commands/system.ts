@@ -166,7 +166,7 @@ function printLocalCa(ctx: Ctx, fp: string | null): void {
 const PROFILE_NOTES: Record<EngineProfileT, string> = {
   standard: 'llama.cpp Vulkan, Qwen4-35B-A3B UD-Q6_K_XL; Dream updates weights',
   lean: 'llama.cpp Vulkan, UD-Q4_K_XL (36 GB); no reranker',
-  turbo: 'Gufo, Qwen4-35B-A3B (~3.4x prefill); Dream adapters inactive',
+  turbo: 'Gufo + DFlash2, Qwen4-35B-A3B (~2x throughput); Dream updates weights',
   max: 'Gufo, Qwen3.8-Flash-Next (65-95 GB); Dream off',
 };
 

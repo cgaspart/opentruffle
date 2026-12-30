@@ -16,9 +16,9 @@ ARG CUDA_DEVEL_IMAGE=docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04
 ARG CUDA_RUNTIME_IMAGE=docker.io/nvidia/cuda:12.8.1-runtime-ubuntu24.04
 
 FROM ${CUDA_DEVEL_IMAGE} AS build
-ARG LLAMA_CPP_TAG=b13146
+ARG LLAMA_CPP_TAG=b13810
 ARG LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp
-ARG CUDA_ARCHITECTURES="80;86;89;90"
+ARG CUDA_ARCHITECTURES="80;86;89;90;100;120"
 RUN test -n "${LLAMA_CPP_TAG}" || { echo "LLAMA_CPP_TAG build arg is required" >&2; exit 1; }
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
@@ -51,7 +51,7 @@ RUN ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/li
  && echo "${LLAMA_CPP_TAG}" > /opt/llama/LLAMA_CPP_TAG
 
 FROM ${CUDA_RUNTIME_IMAGE}
-ARG LLAMA_CPP_TAG=b13146
+ARG LLAMA_CPP_TAG=b13810
 LABEL org.opencontainers.image.title="opentruffle llama-cuda" \
       org.opencontainers.image.description="llama.cpp llama-server (NVIDIA CUDA) for opentruffle" \
       org.opencontainers.image.source="https://github.com/cgaspart/opentruffle" \

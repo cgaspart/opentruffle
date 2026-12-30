@@ -86,7 +86,7 @@ setup() {
   run ! ot_profile_wants_rerank max
   [ "$(ot_profile_units standard | tr '\n' ' ')" = "ot-llm-core ot-llm-embed " ]
   mkdir -p "$OT_DATA/models/rerank"
-  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  echo w >"$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf"
   [ "$(ot_profile_units standard | tr '\n' ' ')" = "ot-llm-core ot-llm-embed ot-llm-rerank " ]
   [ "$(ot_profile_units turbo | tr '\n' ' ')" = "ot-gufo ot-llm-embed ot-llm-rerank " ]
   [ "$(ot_profile_units lean | tr '\n' ' ')" = "ot-llm-core ot-llm-embed " ]
@@ -228,7 +228,7 @@ setup() {
   ot_dirs_ensure
   ot_units_install "$DEPLOY_DIR"
   mkdir -p "$OT_DATA/models/rerank"
-  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  echo w >"$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf"
   : >"$STUB_LOG"
   ot_units_start turbo true
   grep -qx "systemctl --user -M $OT_USER@ start --no-block ot-llm-rerank.service" "$STUB_LOG"

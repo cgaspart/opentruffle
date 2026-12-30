@@ -25,16 +25,18 @@ export const FRONTIER_SECRET_KEYS: Record<FrontierProvider, string> = {
 
 /** Model used when Settings → Privacy → frontier leaves the model empty. */
 export const DEFAULT_FRONTIER_MODELS: Record<FrontierProvider, string> = {
-  anthropic: 'claude-opus-5-5',
-  openai: 'gpt-5',
+  anthropic: 'claude-opus-5-6',
+  openai: 'gpt-6.3-astra',
 };
 
 /** Anthropic models that accept server-side refusal fallbacks (`fallbacks: "default"`). */
 const ANTHROPIC_FALLBACK_MODELS = new Set([
   'claude-fable-5-2',
   'claude-fable-5-1',
+  'claude-opus-5-6',
   'claude-opus-5-5',
   'claude-opus-5',
+  'claude-sonnet-5-6',
   'claude-sonnet-5-5',
 ]);
 const FALLBACK_BETA = 'server-side-fallback-2026-07-01';

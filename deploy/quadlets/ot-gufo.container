@@ -6,15 +6,16 @@
 # The launch environment the inference supervisor (and the installer,
 # deploy/lib/engines.sh) writes to /var/lib/opentruffle/engines/ot-gufo.env
 # names the model and its files (OT_GUFO_MODEL, OT_GUFO_MODEL_PATH,
-# OT_GUFO_MMPROJ, OT_GUFO_DRAFT_PATH, OT_GUFO_HOST, OT_GUFO_PORT,
-# OT_GUFO_SLOTS, OT_GUFO_EXTRA_ARGS). Every OT_GUFO_* variable is passed into
-# the container, where /opt/gufo/bin/ot-gufo-serve (deploy/engines/gufo-serve.sh)
-# turns them into the `gufo serve` command line.
+# OT_GUFO_MMPROJ, OT_GUFO_DRAFT_PATH, OT_GUFO_CONTEXT, OT_GUFO_HOST,
+# OT_GUFO_PORT, OT_GUFO_SLOTS, OT_GUFO_LORA_ARGS, OT_GUFO_EXTRA_ARGS). Every
+# OT_GUFO_* variable is passed into the container, where
+# /opt/gufo/bin/ot-gufo-serve (deploy/engines/gufo-serve.sh) turns them into
+# the `gufo serve` command line.
 #
 # No [Install] section: the supervisor starts it on a switch to turbo or max,
 # and at boot opentruffle-engines.service starts whichever chat engine last
-# came up healthy (recorded below). In these profiles ot-llm-core is stopped
-# and Dream weight updates are unavailable.
+# came up healthy (recorded below). In these profiles ot-llm-core is stopped;
+# Dream LoRA adapters work in turbo (Qwen4-35B-A3B) and stay off in max.
 
 [Unit]
 Description=opentruffle Gufo engine (profiles turbo/max)
@@ -32,6 +33,7 @@ SecurityLabelDisable=true
 Network=pasta:--no-map-gw
 PublishPort=127.0.0.1:7303:7303
 Volume=/var/lib/opentruffle/models:/models:ro
+Volume=/var/lib/opentruffle/adapters:/adapters:ro
 Volume=/var/lib/opentruffle/cache/gufo:/cache
 Label=io.opentruffle.unit=ot-gufo
 HealthCmd=curl -fsS -o /dev/null http://127.0.0.1:7303/health

@@ -3,7 +3,14 @@ import { join } from 'node:path';
 import { DreamDoctorCheck, DreamDoctorReport, SLOTS } from '@opentruffle/shared';
 import { z } from 'zod';
 import { type AdapterRegistry, adapterBindingMatches, adapterGguf, DreamConflictError, scalesFor } from './adapters.js';
-import { CONTAINER, type DreamContext, GIB, UNMANAGED_ENGINES, WEIGHT_PROFILES } from './context.js';
+import {
+  CONTAINER,
+  chatUnitForProfile,
+  type DreamContext,
+  GIB,
+  UNMANAGED_ENGINES,
+  WEIGHT_PROFILES,
+} from './context.js';
 import { evalPackReason, verifyEvalPack } from './evalpack.js';
 import { restoreEngines, stopEngines } from './restore-engines.js';
 import type { DoctorRunOptions } from './trainer-client.js';
@@ -75,7 +82,7 @@ export async function runDoctor(
   }
   const profile = ctx.profile();
   if (!WEIGHT_PROFILES.has(profile)) {
-    throw new DreamConflictError(`Dream smoke test needs the standard or lean profile (current: ${profile})`);
+    throw new DreamConflictError(`Dream smoke test needs the standard, lean, or turbo profile (current: ${profile})`);
   }
   o.signal?.throwIfAborted();
   // The trainer cannot evaluate a candidate without the likelihood eval pack (§4.7.5): check it
@@ -208,9 +215,10 @@ async function serve(
   };
   try {
     await registry.restartCore({ ...set, candidate: pseudo });
-    const core = (await ctx.supervisor.status()).find((s) => s.unit === 'ot-llm-core');
+    const chatUnit = chatUnitForProfile(ctx.profile());
+    const core = (await ctx.supervisor.status()).find((s) => s.unit === chatUnit);
     const loaded = registry.loaded();
-    if (!adapterBindingMatches(core, loaded, id)) {
+    if (!adapterBindingMatches(core, loaded, id, chatUnit)) {
       return { ok: false, detail: 'could not verify the adapter at the expected ID on the active core engine' };
     }
     const res = await ctx.chat.complete(

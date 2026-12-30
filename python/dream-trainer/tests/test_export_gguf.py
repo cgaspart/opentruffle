@@ -2,7 +2,7 @@
 
 Unit tests drive :func:`convert_adapter` through injected runners and the fake converter in
 ``tests/fixtures/fake_llama_cpp``. Tests marked ``llamacpp`` run llama.cpp's real
-``convert_lora_to_gguf.py`` at tag b13146 (the one the trainer image pins): from ``OT_LLAMA_CPP_DIR``
+``convert_lora_to_gguf.py`` at tag b13810 (the one the trainer image pins): from ``OT_LLAMA_CPP_DIR``
 when set, otherwise from a sparse checkout the ``real_llama_cpp`` fixture fetches into the user
 cache (see ``conftest.py``). In CI a missing converter fails the run instead of skipping.
 """
@@ -115,7 +115,7 @@ def test_fake_converter_end_to_end(adapter: Path, tiny_base: Path, tmp_path: Pat
     assert not (tmp_path / "a.gguf.tmp").exists()
     assert res.summary is not None
     assert res.summary.alpha == ALPHA and res.summary.architecture == "qwen4exp"
-    assert res.summary.lora_pairs == 31
+    assert res.summary.lora_pairs == 25
     argv = json.loads(record.read_text())
     assert argv[argv.index("--outtype") + 1] == "f16"
     assert argv[argv.index("--outfile") + 1].endswith("a.gguf.tmp")
@@ -272,7 +272,7 @@ def test_verify_can_be_skipped(adapter: Path, tiny_base: Path, tmp_path: Path) -
 
 
 def _patched_copy(root: Path, dest: Path) -> Path:
-    """Converter sources from ``root`` with the trainer's patch applied (or already present)."""
+    """Converter sources from ``root`` (b13810+ includes upstream block-diagonal LoRA merging)."""
     dest.mkdir(parents=True, exist_ok=True)
     for name in ("convert_lora_to_gguf.py", "convert_hf_to_gguf.py"):
         if (root / name).is_file():
@@ -280,8 +280,9 @@ def _patched_copy(root: Path, dest: Path) -> Path:
     for name in ("conversion", "gguf-py"):
         if (root / name).is_dir():
             shutil.copytree(root / name, dest / name, ignore=shutil.ignore_patterns("__pycache__"))
-    patched = dest / "convert_lora_to_gguf.py"  # carries the patch marker
-    if "opentruffle patch" in patched.read_text():  # a checkout from the trainer image is already patched
+    converter = dest / "convert_lora_to_gguf.py"
+    text = converter.read_text()
+    if "torch.block_diag" in text or "opentruffle patch" in text:
         return dest
     patch = shutil.which("patch")
     if patch is None:
@@ -289,7 +290,7 @@ def _patched_copy(root: Path, dest: Path) -> Path:
             pytest.fail("the patch tool is not installed")
         pytest.skip("the patch tool is not installed")
     subprocess.run([patch, "-p1", "--forward", "--batch", "-i", str(PATCH)], cwd=dest, check=True, capture_output=True)
-    assert "opentruffle patch" in patched.read_text()
+    assert "opentruffle patch" in converter.read_text()
     return dest
 
 
@@ -349,13 +350,12 @@ def test_patched_converter_merges_lora_of_shared_input_projections(tmp_path: Pat
     assert res.summary is not None and res.summary.architecture == "qwen35"
     t = _tensors(res.gguf_path)
     assert "blk.0.attn_qkv_gate.weight.lora_a" in t
+    assert "blk.0.ssm_beta_alpha.weight.lora_a" not in t
     assert t["blk.0.attn_qkv_gate.weight.lora_a"].shape == (2 * R, TINY_CONFIG["hidden_size"])
-    for merged, parts in (
-        ("attn_qkv_gate", ("in_proj_qkv", "in_proj_z")),
-        ("ssm_beta_alpha", ("in_proj_b", "in_proj_a")),
-    ):
-        want = np.concatenate([_delta(weights, f"model.layers.0.linear_attn.{p}") for p in parts], axis=0)
-        np.testing.assert_allclose(_gguf_delta(t, f"blk.0.{merged}.weight", ALPHA), want, rtol=1e-4, atol=1e-6)
+    want = np.concatenate(
+        [_delta(weights, f"model.layers.0.linear_attn.{p}") for p in ("in_proj_qkv", "in_proj_z")], axis=0
+    )
+    np.testing.assert_allclose(_gguf_delta(t, "blk.0.attn_qkv_gate.weight", ALPHA), want, rtol=1e-4, atol=1e-6)
 
 
 def test_patch_file_targets_the_converter() -> None:

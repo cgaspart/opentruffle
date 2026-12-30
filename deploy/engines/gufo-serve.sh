@@ -7,12 +7,14 @@
 #   OT_GUFO_MODEL        model id clients ask for (qwen4-35b-a3b, qwen3.8-flash-next)
 #   OT_GUFO_MODEL_PATH   container path of the first weight shard (Gufo finds the rest)
 #   OT_GUFO_MMPROJ       container path of the vision projector (optional)
-#   OT_GUFO_DRAFT_PATH   DFlash2 drafter of the max profile (optional)
+#   OT_GUFO_DRAFT_PATH   DFlash2 drafter (turbo and max profiles, optional)
+#   OT_GUFO_CONTEXT      per-session context length (`--context`, optional; default 131072)
 #   OT_GUFO_HOST, OT_GUFO_PORT, OT_GUFO_SLOTS
+#   OT_GUFO_LORA_ARGS    Dream LoRA flags from the supervisor (POSIX-shell quoted list)
 #   OT_GUFO_ARGS         static flags from the packaged deploy/engines/gufo.env
 #   OT_GUFO_EXTRA_ARGS   extra flags from the supervisor (POSIX-shell quoted list)
 #
-# The first eight come from the launch environment core's inference supervisor
+# The first ones come from the launch environment core's inference supervisor
 # (packages/inference/src/gufo.ts gufoEnv) or the installer
 # (deploy/lib/engines.sh) writes. Gufo's flag names live here: the image build
 # runs `ot-gufo-serve --flags` and fails if `gufo serve --help` lacks any of
@@ -25,7 +27,7 @@
 set -eu
 
 if [ "${1:-}" = --flags ]; then
-  printf '%s\n' --host --port --model --served-model-name --sessions --mmproj --dflash-model
+  printf '%s\n' --host --port --model --served-model-name --sessions --context --mmproj --dflash-model --lora --lora-init-without-apply
   set -f
   # shellcheck disable=SC2086 # OT_GUFO_ARGS is a plain word list
   printf '%s\n' ${OT_GUFO_ARGS:-} | grep -- '^--' || true
@@ -47,6 +49,9 @@ set -- serve \
   --model "$OT_GUFO_MODEL_PATH" \
   --served-model-name "$OT_GUFO_MODEL" \
   --sessions "${OT_GUFO_SLOTS:-4}"
+if [ -n "${OT_GUFO_CONTEXT:-}" ]; then
+  set -- "$@" --context "$OT_GUFO_CONTEXT"
+fi
 if [ -n "${OT_GUFO_MMPROJ:-}" ]; then
   set -- "$@" --mmproj "$OT_GUFO_MMPROJ"
 fi
@@ -58,7 +63,10 @@ set -f
 # shellcheck disable=SC2086 # split on purpose
 set -- "$@" ${OT_GUFO_ARGS:-}
 set +f
-# Supervisor extras are shellJoin output: let the shell undo the quoting.
+# Dream LoRA flags and supervisor extras are shellJoin output: let the shell undo the quoting.
+if [ -n "${OT_GUFO_LORA_ARGS:-}" ]; then
+  eval "set -- \"\$@\" $OT_GUFO_LORA_ARGS"
+fi
 if [ -n "${OT_GUFO_EXTRA_ARGS:-}" ]; then
   eval "set -- \"\$@\" $OT_GUFO_EXTRA_ARGS"
 fi

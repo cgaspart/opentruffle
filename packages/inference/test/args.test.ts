@@ -101,6 +101,7 @@ describe('engine launch arguments (§2.4)', () => {
       OT_GUFO_HOST: '0.0.0.0',
       OT_GUFO_PORT: '7303',
       OT_GUFO_SLOTS: '4',
+      OT_GUFO_CONTEXT: '131072',
     });
     expect(gufoEnv('max').OT_GUFO_MODEL).toBe('qwen3.8-flash-next');
     expect(() => gufoEnv('standard')).toThrow();
@@ -111,7 +112,8 @@ describe('profiles', () => {
   it('describe units, engines and Dream capability', () => {
     expect(PROFILES.standard).toMatchObject({ engine: 'llamacpp', dreamWeights: true, coreQuant: 'UD-Q6_K_XL' });
     expect(PROFILES.lean.coreQuant).toBe('UD-Q4_K_XL');
-    expect(PROFILES.turbo).toMatchObject({ engine: 'gufo', chatUnit: 'ot-gufo', dreamWeights: false });
+    expect(PROFILES.turbo).toMatchObject({ engine: 'gufo', chatUnit: 'ot-gufo', dreamWeights: true });
+    expect(PROFILES.max).toMatchObject({ engine: 'gufo', chatUnit: 'ot-gufo', dreamWeights: false });
     expect(PROFILES.max.units).toEqual(['ot-gufo', 'ot-llm-embed']);
   });
 
@@ -126,8 +128,12 @@ describe('profiles', () => {
       // Qwen4's fast tokenizer and chat template.
       include: expect.arrayContaining(['tokenizer-compat/*']),
     });
-    // Dream base is never pulled for profiles that cannot train.
-    expect(modelSourcesFor('turbo', { includeDreamBase: true }).some((s) => s.role === 'core_hf')).toBe(false);
+    // Turbo pulls the Qwen4 DFlash2 drafter and supports the Dream base; max does not.
+    expect(
+      modelSourcesFor('turbo').some((s) => s.kind === 'hf' && s.repo === 'gufo-org/Qwen4-35B-A3B-DFlash2-GGUF'),
+    ).toBe(true);
+    expect(modelSourcesFor('turbo', { includeDreamBase: true }).some((s) => s.role === 'core_hf')).toBe(true);
+    expect(modelSourcesFor('max', { includeDreamBase: true }).some((s) => s.role === 'core_hf')).toBe(false);
     expect(modelSourcesFor('max').map((s) => s.role)).toContain('max');
     expect(modelSourcesFor('standard', { revisions: { 'unsloth/Qwen4-35B-A3B-GGUF': 'abc' } })[0]).toMatchObject({
       revision: 'abc',

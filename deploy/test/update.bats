@@ -145,9 +145,9 @@ settings_switch() {
   # ot-llm-core is never (re)started next to Gufo: only running units restart.
   run ! grep -E " (restart|start) [^ ]*ot-llm-core" "$STUB_LOG"
   grep -q "try-restart --no-block ot-gufo.service ot-llm-core.service" "$STUB_LOG"
-  # No weight-update smoke test under turbo.
-  [ "$(jq -r .dream_doctor "$OT_DATA/updates/last-result.json")" = skipped ]
-  run ! grep -q 'dream doctor' "$NODE_LOG"
+  # Turbo supports Dream weight updates too (Gufo 0.45.0 serves LoRA adapters).
+  [ "$(jq -r .dream_doctor "$OT_DATA/updates/last-result.json")" = passed ]
+  grep -q 'dream doctor' "$NODE_LOG"
 }
 
 @test "a new installer called with a stale profile keeps the one the engines run" {
@@ -230,14 +230,14 @@ settings_switch() {
   [ "$(jq -r .dream_doctor "$OT_DATA/updates/last-result.json")" = failed ]
 }
 
-@test "the Dream smoke test is skipped without Dream or outside llama.cpp profiles" {
+@test "the Dream smoke test is skipped without Dream or outside weight-update profiles" {
   OT_NO_DREAM=1
   run ot_update_apply 1.1.0 "$MIRROR/v1.1.0/opentruffle-1.1.0-linux-x64.tar.zst"
   [ "$status" -eq 0 ] || { echo "$output"; false; }
   [ "$(jq -r .dream_doctor "$OT_DATA/updates/last-result.json")" = skipped ]
   run ! grep -q 'dream doctor' "$NODE_LOG"
   OT_NO_DREAM=0
-  [ "$(ot_update_dream_doctor turbo)" = skipped ]
+  [ "$(ot_update_dream_doctor max)" = skipped ]
   # Dream turned off in opentruffle.toml (Settings) counts too.
   ot_config_update dream enabled false
   [ "$(ot_update_dream_doctor standard)" = skipped ]

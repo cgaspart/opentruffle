@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Adapter, AdapterMetrics, EngineStatus, Palette } from '@opentruffle/shared';
-import { type DreamContext, WEIGHT_PROFILES } from './context.js';
+import { chatUnitForProfile, type DreamContext, WEIGHT_PROFILES } from './context.js';
 import { errorMessage } from './util.js';
 
 /**
@@ -56,9 +56,14 @@ export function scalesFor(loaded: readonly string[], enabled: string | null): { 
   return loaded.map((id, i) => ({ id: i, scale: id === enabled ? 1 : 0 }));
 }
 
-/** The registry records the requested load order. Verify the numeric ID used by scalesFor against llama-server. */
-export function adapterBindingMatches(core: EngineStatus | undefined, loaded: readonly string[], id: string): boolean {
-  if (core?.unit !== 'ot-llm-core' || core.state !== 'active' || !core.adapters) return false;
+/** The registry records the requested load order. Verify the numeric ID used by scalesFor against the engine. */
+export function adapterBindingMatches(
+  core: EngineStatus | undefined,
+  loaded: readonly string[],
+  id: string,
+  unit: 'ot-llm-core' | 'ot-gufo' = 'ot-llm-core',
+): boolean {
+  if (core?.unit !== unit || core.state !== 'active' || !core.adapters) return false;
   const index = loaded.indexOf(id);
   return index >= 0 && core.adapters.some((a) => a.id === index && adapterIdOfPath(a.path) === id);
 }
@@ -66,12 +71,13 @@ export function adapterBindingMatches(core: EngineStatus | undefined, loaded: re
 const LOADED_KEY = 'engine.loaded_adapters';
 
 /**
- * Update `OT_LORA_SCALES` in `<dataDir>/engines/ot-llm-core.env` (if present) so a subsequent
+ * Update `OT_LORA_SCALES` in `<dataDir>/engines/<chatUnit>.env` (if present) so a subsequent
  * non-adapter restart (e.g. a long-context job or systemd restart) preserves an instant rollback
  * instead of reloading the rolled-back adapter at scale 1.
  */
 function persistCoreScales(ctx: DreamContext, scales: readonly { id: number; scale: number }[]): void {
-  const path = join(ctx.paths.dataDir, 'engines', 'ot-llm-core.env');
+  const unit = chatUnitForProfile(ctx.profile());
+  const path = join(ctx.paths.dataDir, 'engines', `${unit}.env`);
   if (!existsSync(path)) return;
   try {
     const formatted = scales.map((s) => `${s.id}:${s.scale}`).join(' ');
@@ -193,7 +199,9 @@ export function createAdapterRegistry(ctx: DreamContext): AdapterRegistry {
     async activate(adapterId) {
       const profile = ctx.profile();
       if (!WEIGHT_PROFILES.has(profile)) {
-        throw new DreamConflictError(`Adapter changes require the standard or lean profile (current: ${profile})`);
+        throw new DreamConflictError(
+          `Adapter changes require the standard, lean, or turbo profile (current: ${profile})`,
+        );
       }
       const { active, previous } = reg.coreSet();
       if (adapterId === null) {
@@ -268,10 +276,13 @@ export function createAdapterRegistry(ctx: DreamContext): AdapterRegistry {
     },
 
     async reconcile() {
+      const profile = ctx.profile();
+      if (!WEIGHT_PROFILES.has(profile)) return;
+      const chatUnit = chatUnitForProfile(profile);
       const { active, previous } = reg.coreSet();
       let core: Awaited<ReturnType<typeof ctx.supervisor.status>>[number] | undefined;
       try {
-        core = (await ctx.supervisor.status()).find((s) => s.unit === 'ot-llm-core');
+        core = (await ctx.supervisor.status()).find((s) => s.unit === chatUnit);
       } catch (e) {
         ctx.log.warn('dream: engine status unavailable; adapter reconcile skipped', { err: errorMessage(e) });
         return;
