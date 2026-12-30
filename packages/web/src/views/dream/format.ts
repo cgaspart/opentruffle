@@ -190,7 +190,7 @@ export function modeBanner(status: Pick<DreamStatus, 'mode' | 'mode_reason'>): M
         title: 'Dreaming in insights-only mode',
         body: 'The training check on this box did not pass, so dreams can’t update my weights. I still learn every day through insights and memories, and I keep writing lessons so nothing is lost once training works.',
         reason,
-        link: { to: '/settings/system', label: 'System settings' },
+        link: { to: '/settings/dream', label: 'Dream settings' },
       };
     case 'disabled_profile':
       return {

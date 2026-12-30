@@ -3,6 +3,7 @@
 #
 #   ./install.sh                  Install and start opentruffle for your user
 #                                 (systemd user service, `ot` CLI, Omarchy web app)
+#   ./install.sh dream            Set up or repair Dream (eval pack, trainer, checkpoint, check)
 #   ./install.sh demo             Build and launch the Maya Lindqvist sandbox
 #   ./install.sh appliance [...]  Full dedicated Strix Halo appliance install
 #   ./install.sh preflight        Check hardware, Omarchy/OS, kernel and firmware
@@ -26,12 +27,18 @@ OT_SRC_DEPLOY="$OT_REPO_ROOT/deploy"
 source "$OT_SRC_DEPLOY/lib/common.sh"
 # shellcheck source=deploy/lib/config.sh
 source "$OT_SRC_DEPLOY/lib/config.sh"
+# shellcheck source=deploy/lib/evals.sh
+source "$OT_SRC_DEPLOY/lib/evals.sh"
+# shellcheck source=deploy/lib/images.sh
+source "$OT_SRC_DEPLOY/lib/images.sh"
 # shellcheck source=deploy/lib/omarchy.sh
 source "$OT_SRC_DEPLOY/lib/omarchy.sh"
 
 # Defaults for user-level desktop install.
 : "${OT_LOCAL_PORT:=7300}"
 : "${OT_LOCAL_MOCK_PORT:=7301}"
+: "${OT_DREAM_CHECKPOINT_GB:=114}"
+: "${OT_DREAM_CHECKPOINT_MIN_GIB:=125}"
 : "${OT_LOCAL_CONFIG_DIR:=${XDG_CONFIG_HOME:-$HOME/.config}/opentruffle}"
 : "${OT_LOCAL_DATA_DIR:=${XDG_DATA_HOME:-$HOME/.local/share}/opentruffle}"
 : "${OT_LOCAL_BIN_DIR:=$HOME/.local/bin}"
@@ -125,6 +132,9 @@ OT_LOCAL_NO_SERVICE=0
 OT_LOCAL_NO_DESKTOP=0
 OT_LOCAL_NO_WEB=0
 OT_LOCAL_NO_VOICE=0
+OT_LOCAL_NO_DREAM=0
+OT_LOCAL_NO_DREAM_BASE=0
+OT_LOCAL_SKIP_DOCTOR=0
 OT_LOCAL_TAILSCALE_OPERATOR=0
 OT_LOCAL_RECONFIGURE=0
 OT_LOCAL_PURGE=0
@@ -133,6 +143,9 @@ OT_LOCAL_UPDATE_VERSION=''
 OT_LOCAL_UPDATE_TARBALL=''
 OT_LOCAL_PUBKEY_ARG=''
 OT_LOCAL_PASSTHROUGH=()
+OT_LOCAL_CONFIG_CHANGED=0
+OT_DREAM_EVALS_SRC=''
+OT_DREAM_MANIFEST_SRC=''
 
 ot_local_usage() {
   cat <<'EOF'
@@ -142,6 +155,10 @@ Commands:
   desktop (default)   Install opentruffle for the current user: builds the repo,
                       installs ~/.local/bin/ot, enables the systemd user service
                       and registers an Omarchy web app launcher (Super + Space).
+  dream               Set up or repair Dream on an existing desktop install
+                      (verified eval pack, pinned trainer container, optional
+                      bf16 training checkpoint with disk check, and smoke test).
+                      Also accepts `repair-dream`.
   demo                Build and launch the seeded Maya Lindqvist sandbox
                       (http://127.0.0.1:7480, passphrase: devworld e2e passphrase).
   appliance [ARGS...] Run the full dedicated Strix Halo appliance installer
@@ -158,7 +175,7 @@ Commands:
                       and desktop web app launcher. Pass --purge to also remove
                       data (~/.local/share/opentruffle) and config.
 
-Options (desktop / uninstall):
+Options (desktop / dream / uninstall):
   -n, --dry-run             Print every change without making it
   -y, --yes                 Non-interactive defaults
       --port PORT           HTTP port for opentruffle core (default: 7300)
@@ -176,6 +193,9 @@ Options (desktop / uninstall):
                             containers ot-searxng and ot-browser)
       --no-voice            Do not download the voice models (dictation,
                             meeting transcription and speech)
+      --no-dream            Do not install the Dream evaluation pack or trainer setup
+      --no-dream-base       Skip downloading the ~114 GB bf16 Dream training checkpoint
+      --skip-doctor         Skip the post-setup `ot dream doctor` smoke test
       --tailscale-operator  Also run the optional tailscale command (Linux)
       --reconfigure         Overwrite an existing ~/.config/opentruffle/opentruffle.toml
       --purge               With `uninstall`: also delete data and config directories
@@ -183,6 +203,7 @@ Options (desktop / uninstall):
 
 Examples:
   ./install.sh                                           # instant Omarchy desktop install
+  ./install.sh dream                                     # set up or repair Dream in place
   ./install.sh --engine-url http://127.0.0.1:8080        # connect to a local llama-server
   ./install.sh demo                                      # try the Maya Lindqvist sandbox
   ./install.sh appliance --profile standard              # full Strix Halo box install
@@ -533,6 +554,479 @@ ot_local_install_voice() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# Dream prerequisites (eval pack, pinned trainer container, bf16 checkpoint)
+# ---------------------------------------------------------------------------
+
+# Verify a built Dream eval pack directory (15 likelihood metrics, anchors, 2 generation suites + sha256).
+ot_local_evals_verify() {
+  local dir=$1
+  [[ -d "$dir" && -f "$dir/manifest.json" && ! -L "$dir/manifest.json" ]] || return 1
+  if ot_have jq && ot_have sha256sum; then
+    ot_evals_verify "$dir" >/dev/null 2>&1
+    return $?
+  fi
+  [[ -n "${OT_NODE_BIN:-}" && -x "${OT_NODE_BIN:-}" ]] || ot_local_ensure_node
+  "$OT_NODE_BIN" -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const dir = process.argv[1];
+const metrics = ["fineweb_edu_ppl","wikitext_ppl","mmlu_pro","arc_challenge","hellaswag","gsm8k_gold_ll","math500_gold_ll","mbpp_ppl","humaneval_ppl","hermes_fc_traj_ppl","bfcl_traj_ppl","multiturn_chat_ppl","flores_ppl","needle_16k_ll","refusal_pref_ll"];
+const gen = ["ifeval","hermes_fc"];
+const hex64 = /^[0-9a-f]{64}$/;
+const m = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+const entries = [];
+for (const k of metrics) {
+  const e = m.metrics && m.metrics[k];
+  if (!e || !(e.count > 0) || !hex64.test(e.sha256 || "")) process.exit(1);
+  entries.push(e);
+}
+if (!m.anchors || !(m.anchors.count > 0) || !hex64.test(m.anchors.sha256 || "")) process.exit(1);
+entries.push(m.anchors);
+for (const k of gen) {
+  const e = m.generation && m.generation.suites && m.generation.suites[k];
+  if (!e || !(e.count > 0) || !hex64.test(e.sha256 || "")) process.exit(1);
+  entries.push(e);
+}
+for (const e of entries) {
+  const f = e.file;
+  if (typeof f !== "string" || !f || f.startsWith("/") || f.includes("..")) process.exit(1);
+  const base = f.startsWith("generation/") ? f.slice("generation/".length) : f;
+  if (!base || base.includes("/")) process.exit(1);
+  const full = path.join(dir, f);
+  const h = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+  if (h !== e.sha256.toLowerCase()) process.exit(1);
+}
+' "$dir" >/dev/null 2>&1
+}
+
+# Atomically install a verified Dream eval pack from SRC into $OT_LOCAL_DATA_DIR/evals.
+ot_local_install_evals_dir() {
+  local src=$1 dest="$OT_LOCAL_DATA_DIR/evals"
+  if ot_is_dry_run; then
+    printf '+ verify the Dream eval pack %s (sha256) and install it into %s\n' "$src" "$dest"
+    return 0
+  fi
+  ot_local_evals_verify "$src" || {
+    ot_err "the Dream eval pack at $src is missing required files or failed sha256 verification"
+    return 1
+  }
+  if [[ -f "$dest/manifest.json" && ! -L "$dest" ]] &&
+    [[ "$(ot_sha256 "$dest/manifest.json")" == "$(ot_sha256 "$src/manifest.json")" ]] &&
+    ot_local_evals_verify "$dest"; then
+    ot_ok "Dream eval pack up to date ($dest)"
+    return 0
+  fi
+  mkdir -p "$OT_LOCAL_DATA_DIR"
+  (
+    umask 077
+    rm -rf -- "$dest.new" "$dest.old"
+    mkdir -- "$dest.new"
+    cp -R -- "$src"/. "$dest.new"/
+    if [[ -e "$dest" || -L "$dest" ]]; then mv -- "$dest" "$dest.old"; fi
+    mv -- "$dest.new" "$dest"
+    rm -rf -- "$dest.old"
+  ) || {
+    ot_err "cannot install the Dream eval pack into $dest"
+    return 1
+  }
+  ot_local_evals_verify "$dest" || {
+    ot_err "the Dream eval pack in $dest failed verification after copy"
+    return 1
+  }
+  ot_ok "Dream eval pack installed ($dest)"
+}
+
+# Resolve pinned image@sha256:... for NAME from a release-manifest.json (works with jq or node).
+ot_local_manifest_image_ref() {
+  local manifest=$1 name=$2
+  [[ -r "$manifest" ]] || return 1
+  if ot_have jq; then
+    ot_manifest_image_ref "$manifest" "$name"
+    return $?
+  fi
+  [[ -n "${OT_NODE_BIN:-}" && -x "${OT_NODE_BIN:-}" ]] || ot_local_ensure_node
+  "$OT_NODE_BIN" -e '
+const fs = require("node:fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const img = m.images && m.images[process.argv[2]];
+if (!img || typeof img.ref !== "string" || typeof img.digest !== "string") process.exit(1);
+const noDigest = img.ref.split("@")[0];
+const last = noDigest.split("/").pop() || "";
+const repo = last.includes(":") ? noDigest.slice(0, noDigest.lastIndexOf(":")) : noDigest;
+process.stdout.write(repo + "@" + img.digest);
+' "$manifest" "$name" 2>/dev/null
+}
+
+# Pin [dream] trainer_image in CONFIG_FILE from MANIFEST without disturbing any other settings.
+ot_local_pin_trainer_image() {
+  local config_file=$1 manifest=$2 ref current updated
+  [[ -f "$config_file" && -r "$manifest" ]] || return 0
+  ref=$(ot_local_manifest_image_ref "$manifest" dream-trainer 2>/dev/null || true)
+  [[ -n "$ref" ]] || return 0
+  [[ "$ref" =~ ^[A-Za-z0-9._/:-]+@sha256:[0-9a-f]{64}$ ]] || {
+    ot_warn "ignoring invalid dream-trainer reference '$ref' in $manifest"
+    return 0
+  }
+  current=$(ot_toml_get dream trainer_image "$config_file" 2>/dev/null || true)
+  if [[ "$current" == "$ref" ]]; then
+    ot_ok "Dream trainer image pinned ($ref)"
+    return 0
+  fi
+  if ot_is_dry_run; then
+    printf '+ set [dream] trainer_image = "%s" in %s\n' "$ref" "$config_file"
+    return 0
+  fi
+  updated=$(ot_toml_set dream trainer_image "\"$ref\"" <"$config_file") || return 1
+  printf '%s\n' "$updated" | ot_write_file "$config_file" 0600 "$(id -un)" "$(id -gn)"
+  OT_LOCAL_CONFIG_CHANGED=1
+  ot_ok "Dream trainer image pinned to $ref"
+}
+
+# Return the newest cached signed release tarball under $OT_LOCAL_DATA_DIR/updates/<ver>/.
+ot_local_find_cached_tarball() {
+  local best_ver='' best_file='' d ver candidate
+  for d in "$OT_LOCAL_DATA_DIR"/updates/*/; do
+    [[ -d "$d" ]] || continue
+    ver=$(basename "$d")
+    ot_valid_release_version "$ver" || continue
+    candidate="$d/opentruffle-$ver-linux-x64.tar.zst"
+    [[ -f "$candidate" && ! -L "$candidate" && -f "$candidate.minisig" && ! -L "$candidate.minisig" ]] || continue
+    if [[ -z "$best_ver" ]] || ot_version_newer "$ver" "$best_ver"; then
+      best_ver=$ver
+      best_file=$candidate
+    fi
+  done
+  [[ -n "$best_file" ]] || return 1
+  printf '%s' "$best_file"
+}
+
+# Extract only evals/ and release-manifest.json from a verified signed release tarball into OUT_DIR.
+ot_local_extract_dream_assets_from_tarball() {
+  local tarball=$1 out_dir=$2 pubkey=''
+  if ! pubkey=$(ot_local_pubkey_resolve); then
+    ot_err "no release signing key found ($OT_LOCAL_CONFIG_DIR/minisign.pub missing)"
+    return 1
+  fi
+  ot_local_minisign_verify "$tarball" "$tarball.minisig" "$pubkey" || return 1
+  local evals_dir_entry='' evals_files=() manifest_entry='' member
+  while IFS= read -r member; do
+    case "$member" in
+      ./evals | ./evals/ | evals | evals/)
+        [[ -z "$evals_dir_entry" ]] && evals_dir_entry=$member
+        ;;
+      ./evals/*/ | evals/*/) ;;
+      ./evals/* | evals/*)
+        evals_files+=("$member")
+        ;;
+      ./release-manifest.json | release-manifest.json)
+        [[ -z "$manifest_entry" ]] && manifest_entry=$member
+        ;;
+    esac
+  done < <(zstd -dc --quiet "$tarball" | tar -tf - 2>/dev/null)
+  local members=()
+  if [[ -n "$evals_dir_entry" ]]; then
+    members+=("$evals_dir_entry")
+  elif ((${#evals_files[@]} > 0)); then
+    members+=("${evals_files[@]}")
+  fi
+  [[ -n "$manifest_entry" ]] && members+=("$manifest_entry")
+  ((${#members[@]} > 0)) || {
+    ot_err "release tarball $tarball contains no Dream eval pack or release-manifest.json"
+    return 1
+  }
+  mkdir -p "$out_dir"
+  zstd -dc --quiet "$tarball" | tar -x --no-same-owner --no-same-permissions -C "$out_dir" "${members[@]}" || {
+    ot_err "cannot extract Dream assets from $tarball"
+    return 1
+  }
+}
+
+# Locate verified Dream eval pack and release-manifest.json; sets OT_DREAM_EVALS_SRC / OT_DREAM_MANIFEST_SRC.
+ot_local_resolve_dream_assets() {
+  local config_file=$1 work_dir=$2 tarball='' version=''
+  OT_DREAM_EVALS_SRC=''
+  OT_DREAM_MANIFEST_SRC=''
+
+  if ot_is_dry_run; then
+    if [[ -n "$OT_LOCAL_UPDATE_TARBALL" ]]; then
+      printf '+ verify %s and extract evals/ and release-manifest.json\n' "$OT_LOCAL_UPDATE_TARBALL"
+    elif [[ -d "$OT_LOCAL_DATA_DIR/current/evals" ]]; then
+      OT_DREAM_EVALS_SRC="$OT_LOCAL_DATA_DIR/current/evals"
+      [[ -r "$OT_LOCAL_DATA_DIR/current/release-manifest.json" ]] &&
+        OT_DREAM_MANIFEST_SRC="$OT_LOCAL_DATA_DIR/current/release-manifest.json"
+    elif tarball=$(ot_local_find_cached_tarball 2>/dev/null); then
+      printf '+ verify cached release %s and extract evals/ and release-manifest.json\n' "$tarball"
+    else
+      printf '+ fetch and verify signed release evals/ and release-manifest.json into %s/evals\n' "$OT_LOCAL_DATA_DIR"
+    fi
+    return 0
+  fi
+
+  if [[ -n "$OT_LOCAL_UPDATE_TARBALL" ]]; then
+    tarball=$OT_LOCAL_UPDATE_TARBALL
+  elif [[ -n "$OT_LOCAL_UPDATE_VERSION" ]]; then
+    version=$OT_LOCAL_UPDATE_VERSION
+    ot_valid_release_version "$version" || {
+      ot_err "invalid release version '$version'"
+      return 1
+    }
+    tarball=$(ot_local_release_fetch "$version" "$config_file") || return 1
+  elif ot_local_evals_verify "$OT_LOCAL_DATA_DIR/current/evals"; then
+    OT_DREAM_EVALS_SRC="$OT_LOCAL_DATA_DIR/current/evals"
+    [[ -r "$OT_LOCAL_DATA_DIR/current/release-manifest.json" ]] &&
+      OT_DREAM_MANIFEST_SRC="$OT_LOCAL_DATA_DIR/current/release-manifest.json"
+    return 0
+  elif tarball=$(ot_local_find_cached_tarball 2>/dev/null); then
+    ot_info "using verified cached release $(basename "$tarball")"
+  elif ot_local_evals_verify "$OT_REPO_ROOT/evals"; then
+    OT_DREAM_EVALS_SRC="$OT_REPO_ROOT/evals"
+    [[ -r "$OT_REPO_ROOT/release-manifest.json" ]] && OT_DREAM_MANIFEST_SRC="$OT_REPO_ROOT/release-manifest.json"
+    return 0
+  elif [[ -e "$OT_LOCAL_DATA_DIR/airgap.on" ]]; then
+    ot_warn "air-gap mode is on and no cached signed release is present; cannot fetch the Dream eval pack"
+    return 1
+  else
+    ot_info "fetching latest signed release for the Dream eval pack and trainer manifest"
+    version=$(ot_local_latest_version "$config_file") || return 1
+    tarball=$(ot_local_release_fetch "$version" "$config_file") || return 1
+  fi
+
+  ot_local_extract_dream_assets_from_tarball "$tarball" "$work_dir" || return 1
+  [[ -d "$work_dir/evals" ]] && OT_DREAM_EVALS_SRC="$work_dir/evals"
+  [[ -r "$work_dir/release-manifest.json" ]] && OT_DREAM_MANIFEST_SRC="$work_dir/release-manifest.json"
+  [[ -n "$OT_DREAM_EVALS_SRC" ]]
+}
+
+ot_local_active_profile() {
+  local config_file=$1 p=''
+  if [[ -r "$OT_LOCAL_DATA_DIR/engines/profile" ]]; then
+    p=$(tr -d '[:space:]' <"$OT_LOCAL_DATA_DIR/engines/profile")
+  fi
+  if ! ot_valid_profile "$p" && [[ -r "$config_file" ]]; then
+    p=$(ot_toml_get '' profile "$config_file" 2>/dev/null || true)
+  fi
+  ot_valid_profile "$p" || p=standard
+  printf '%s' "$p"
+}
+
+ot_local_free_disk_gib() {
+  if [[ -n "${OT_LOCAL_FREE_DISK_GIB:-}" ]]; then
+    printf '%s' "$OT_LOCAL_FREE_DISK_GIB"
+    return 0
+  fi
+  local dir=$1
+  while [[ ! -e "$dir" && "$dir" != / ]]; do
+    dir=$(dirname "$dir")
+  done
+  df -Pk "$dir" 2>/dev/null | awk 'NR==2 { print int($4 / 1048576) }'
+}
+
+ot_local_base_model_dir() {
+  local config_file=$1 dir=''
+  if [[ -r "$config_file" ]]; then
+    dir=$(ot_toml_get dream base_model_dir "$config_file" 2>/dev/null || true)
+  fi
+  printf '%s' "${dir:-$OT_LOCAL_DATA_DIR/models/core-hf/Qwen4-35B-A3B}"
+}
+
+ot_local_base_model_ready() {
+  local dir=$1
+  [[ -d "$dir" && -s "$dir/config.json" ]] || return 1
+  if [[ -f "$dir/model.safetensors.index.json" ]]; then
+    if ot_have jq; then
+      local shard count=0
+      while IFS= read -r shard; do
+        [[ -n "$shard" && "$shard" != /* && "$shard" != *..* ]] || return 1
+        [[ -f "$dir/$shard" && -s "$dir/$shard" ]] || return 1
+        count=$((count + 1))
+      done < <(jq -er '[(.weight_map // {}) | values | select(type == "string")] | unique | .[]' "$dir/model.safetensors.index.json" 2>/dev/null)
+      ((count > 0))
+      return $?
+    fi
+    [[ -n "${OT_NODE_BIN:-}" && -x "${OT_NODE_BIN:-}" ]] || ot_local_ensure_node
+    "$OT_NODE_BIN" -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const dir = process.argv[1];
+const idx = JSON.parse(fs.readFileSync(path.join(dir, "model.safetensors.index.json"), "utf8"));
+const shards = [...new Set(Object.values(idx.weight_map || {}).filter((v) => typeof v === "string"))];
+if (shards.length === 0) process.exit(1);
+for (const s of shards) {
+  if (s.startsWith("/") || s.includes("..")) process.exit(1);
+  const st = fs.statSync(path.join(dir, s));
+  if (!st.isFile() || st.size <= 0) process.exit(1);
+}
+' "$dir" >/dev/null 2>&1
+    return $?
+  fi
+  local f
+  for f in "$dir"/*.safetensors; do
+    [[ -f "$f" && -s "$f" ]] && return 0
+  done
+  return 1
+}
+
+ot_local_ensure_dream_base() {
+  local config_file=$1 profile=$2 base_dir free_gib
+  if [[ "$profile" != standard && "$profile" != lean && "$profile" != turbo ]]; then
+    ot_info "profile '$profile' does not use Dream weight updates; skipping training checkpoint"
+    return 0
+  fi
+  base_dir=$(ot_local_base_model_dir "$config_file")
+  if ! ot_is_dry_run && ot_local_base_model_ready "$base_dir"; then
+    ot_ok "Dream training checkpoint present ($base_dir)"
+    return 0
+  fi
+  if [[ "$OT_LOCAL_NO_DREAM_BASE" == 1 ]]; then
+    ot_info "skipping the Dream training checkpoint (--no-dream-base)"
+    return 1
+  fi
+  free_gib=$(ot_local_free_disk_gib "$OT_LOCAL_DATA_DIR" || printf '0')
+  if [[ "$free_gib" =~ ^[0-9]+$ ]] && ((free_gib < OT_DREAM_CHECKPOINT_MIN_GIB)); then
+    ot_warn "not enough free disk space for the Dream training checkpoint (${free_gib} GiB free under $OT_LOCAL_DATA_DIR, need at least ${OT_DREAM_CHECKPOINT_MIN_GIB} GiB for the ~${OT_DREAM_CHECKPOINT_GB} GB checkpoint plus 10 GiB headroom)"
+    ot_info "  Free disk space and rerun: ./install.sh dream"
+    return 1
+  fi
+  if ot_is_dry_run; then
+    printf '+ %s models pull --profile %s --include-dream-base\n' "$OT_LOCAL_BIN_DIR/ot" "$profile"
+    return 0
+  fi
+  ot_info "Dream trains on the bf16 checkpoint of the core model (about ${OT_DREAM_CHECKPOINT_GB} GB; ${free_gib} GiB free)."
+  if ot_confirm "Download the Dream training checkpoint now?" y; then
+    if ot_run "$OT_LOCAL_BIN_DIR/ot" models pull --profile "$profile" --include-dream-base; then
+      ot_ok "Dream training checkpoint ready ($base_dir)"
+      return 0
+    fi
+    ot_warn "downloading the Dream training checkpoint failed; retry with: ./install.sh dream"
+    return 1
+  fi
+  ot_warn "skipped the Dream training checkpoint; Dream stays insights-only until you run: ./install.sh dream"
+  return 1
+}
+
+ot_local_ensure_trainer_image() {
+  local config_file=$1 ref=''
+  if [[ -r "$config_file" ]]; then
+    ref=$(ot_toml_get dream trainer_image "$config_file" 2>/dev/null || true)
+  fi
+  ref=${ref:-ghcr.io/cgaspart/dream-trainer:latest}
+  if ! ot_have podman && ! ot_is_dry_run; then
+    ot_warn "podman is not installed; Dream training requires podman"
+    return 1
+  fi
+  if ot_is_dry_run; then
+    printf '+ podman pull --quiet %s\n' "$ref"
+    return 0
+  fi
+  if podman image exists "$ref" 2>/dev/null; then
+    ot_ok "Dream trainer image present ($ref)"
+    return 0
+  fi
+  ot_info "pulling the Dream trainer image ($ref)"
+  if ot_run podman pull --quiet "$ref"; then
+    ot_ok "Dream trainer image ready ($ref)"
+    return 0
+  fi
+  ot_warn "could not pull the Dream trainer image ($ref); retry with: ./install.sh dream"
+  return 1
+}
+
+# Set up or repair Dream on a desktop install.
+# MODE is "desktop" (during install.sh desktop) or "repair" (install.sh dream).
+ot_local_setup_dream() {
+  local config_file=$1 mode=${2:-desktop}
+  if [[ "$OT_LOCAL_NO_DREAM" == 1 && "$mode" == desktop ]]; then
+    ot_info "skipping Dream setup (--no-dream)"
+    return 0
+  fi
+  ot_heading "setting up Dream (eval pack and trainer)"
+  local supervisor='none' profile
+  if [[ -r "$config_file" ]]; then
+    supervisor=$(ot_toml_get engines supervisor "$config_file" 2>/dev/null || printf 'none')
+  fi
+  profile=$(ot_local_active_profile "$config_file")
+  OT_LOCAL_CONFIG_CHANGED=0
+
+  local work_dir='' evals_ok=0
+  if ! ot_is_dry_run; then
+    work_dir=$(mktemp -d "${TMPDIR:-/tmp}/opentruffle-dream-assets.XXXXXX")
+    # shellcheck disable=SC2064
+    trap "rm -rf -- $(printf '%q' "$work_dir")" RETURN
+  fi
+
+  if ot_local_resolve_dream_assets "$config_file" "$work_dir"; then
+    if [[ -n "$OT_DREAM_EVALS_SRC" ]]; then
+      if ot_local_install_evals_dir "$OT_DREAM_EVALS_SRC"; then
+        evals_ok=1
+      fi
+    elif ot_is_dry_run; then
+      evals_ok=1
+    fi
+    if [[ -n "$OT_DREAM_MANIFEST_SRC" ]]; then
+      ot_local_pin_trainer_image "$config_file" "$OT_DREAM_MANIFEST_SRC" || true
+    fi
+  else
+    ot_warn "could not install the Dream eval pack; Dream stays insights-only until you run: ./install.sh dream"
+  fi
+
+  if [[ "$supervisor" != systemd ]]; then
+    if [[ "$mode" == repair ]]; then
+      ot_warn "engines.supervisor is '$supervisor' in $config_file; Dream weight training requires systemd-managed local engines so training can stop and restart them"
+    fi
+    return 0
+  fi
+
+  local trainer_ok=0 base_ok=0
+  ot_local_ensure_trainer_image "$config_file" && trainer_ok=1 || true
+  ot_local_ensure_dream_base "$config_file" "$profile" && base_ok=1 || true
+
+  if [[ "$OT_LOCAL_CONFIG_CHANGED" == 1 && "$OT_LOCAL_NO_SERVICE" != 1 ]] && ot_have systemctl; then
+    if ot_is_dry_run || systemctl --user is-active --quiet opentruffle-local.service 2>/dev/null; then
+      ot_run systemctl --user restart opentruffle-local.service || true
+      ot_local_wait_healthy 30 || ot_warn "opentruffle-local.service did not respond after config update"
+    fi
+  fi
+
+  if [[ "$OT_LOCAL_SKIP_DOCTOR" == 1 ]]; then
+    ot_info "skipping Dream smoke test (--skip-doctor)"
+    return 0
+  fi
+
+  if ((evals_ok && trainer_ok && base_ok)) && [[ "$profile" == standard || "$profile" == lean || "$profile" == turbo ]]; then
+    ot_heading "running Dream smoke test"
+    if ot_is_dry_run; then
+      printf '+ %s dream doctor --local\n' "$OT_LOCAL_BIN_DIR/ot"
+      return 0
+    fi
+    if ot_run "$OT_LOCAL_BIN_DIR/ot" dream doctor --local; then
+      ot_ok "Dream smoke test passed; overnight weight training is active"
+      if ! ot_local_wait_healthy 30; then
+        ot_warn "core did not respond after Dream smoke test; check: journalctl --user -u opentruffle-local -n 50"
+      fi
+    else
+      ot_warn "Dream smoke test failed; Dream stays in insights-only mode (see Settings → Dream)"
+      return 1
+    fi
+  elif [[ "$mode" == repair ]]; then
+    ot_info "Dream stays in insights-only mode until the missing prerequisites above are in place."
+  fi
+}
+
+ot_cmd_dream() {
+  if [[ "$(id -u)" == 0 && "${OT_ALLOW_ROOT_DESKTOP:-0}" != 1 ]] && ! ot_is_dry_run; then
+    ot_die "run './install.sh dream' as your regular user (not root)."
+  fi
+  local config_file="${OT_CONFIG:-$OT_LOCAL_CONFIG_DIR/opentruffle.toml}"
+  if [[ ! -f "$config_file" ]] && ! ot_is_dry_run; then
+    ot_die "no desktop config found at $config_file (run './install.sh' first)"
+  fi
+  OT_LOCAL_PORT=$(ot_local_effective_port "$config_file")
+  ot_local_ensure_node
+  ot_local_setup_dream "$config_file" repair
+}
+
 # Tailscale has one operator for the whole machine. Never take that role
 # from another account, or grant it implicitly (including with --yes).
 ot_cmd_tailscale() {
@@ -704,11 +1198,13 @@ ot_cmd_desktop() {
     ot_warn "systemctl not found; start manually with: OT_CONFIG=$config_file $OT_NODE_BIN $OT_REPO_ROOT/packages/server/dist/main.js"
   fi
 
-  local url="http://127.0.0.1:$OT_LOCAL_PORT"
+  local url="http://localhost:$OT_LOCAL_PORT"
   if [[ "$OT_LOCAL_NO_DESKTOP" != 1 ]]; then
     ot_heading "installing desktop launcher"
     ot_omarchy_desktop_install "$url" "$(id -un)"
   fi
+
+  ot_local_setup_dream "$config_file" desktop || true
 
   if [[ "$OT_LOCAL_TAILSCALE_OPERATOR" == 1 ]]; then
     ot_cmd_tailscale
@@ -802,10 +1298,17 @@ ot_cmd_status() {
     ot_info "  service:  $st ($OT_LOCAL_LAUNCHD_LABEL)"
   fi
   if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$OT_LOCAL_PORT/api/auth/status" 2>/dev/null; then
-    ot_ok "  health:   responding on http://127.0.0.1:$OT_LOCAL_PORT"
+    ot_ok "  health:   responding on http://localhost:$OT_LOCAL_PORT"
   else
-    ot_info "  health:   not listening on http://127.0.0.1:$OT_LOCAL_PORT"
+    ot_info "  health:   not listening on http://localhost:$OT_LOCAL_PORT"
   fi
+  local evals_state='missing' base_state='missing' trainer_state='default'
+  if [[ -f "$OT_LOCAL_DATA_DIR/evals/manifest.json" ]]; then evals_state='installed'; fi
+  if ot_local_base_model_ready "$(ot_local_base_model_dir "$config_file")" 2>/dev/null; then base_state='installed'; fi
+  if [[ -r "$config_file" ]]; then
+    trainer_state=$(ot_toml_get dream trainer_image "$config_file" 2>/dev/null || printf 'default')
+  fi
+  ot_info "  dream:    evals=$evals_state, checkpoint=$base_state, trainer=$trainer_state"
   if [[ -e "$OT_OPT/current/VERSION" || -e "$OT_CONFIG_FILE" ]]; then
     ot_heading "system appliance install"
     bash "$OT_SRC_DEPLOY/install.sh" status || true
@@ -1295,6 +1798,7 @@ ot_cmd_local_update() {
     trap "rm -rf -- $(printf '%q' "$rollback_dir")" RETURN
     [[ -f "$unit_file" ]] && cp -p "$unit_file" "$rollback_dir/opentruffle-local.service"
     [[ -f "$cli_file" ]] && cp -p "$cli_file" "$rollback_dir/ot"
+    [[ -f "$config_file" ]] && cp -p "$config_file" "$rollback_dir/opentruffle.toml"
   fi
 
   local failure=''
@@ -1303,6 +1807,14 @@ ot_cmd_local_update() {
   fi
 
   ot_symlink_swap "releases/$version" "$OT_LOCAL_DATA_DIR/current" || failure="activating release $version failed"
+  if [[ -z "$failure" && -d "$OT_LOCAL_DATA_DIR/releases/$version/evals" ]]; then
+    ot_local_install_evals_dir "$OT_LOCAL_DATA_DIR/releases/$version/evals" ||
+      failure="installing the Dream eval pack for $version failed"
+  fi
+  if [[ -z "$failure" && -r "$OT_LOCAL_DATA_DIR/releases/$version/release-manifest.json" ]]; then
+    ot_local_pin_trainer_image "$config_file" "$OT_LOCAL_DATA_DIR/releases/$version/release-manifest.json" ||
+      failure="pinning the Dream trainer image for $version failed"
+  fi
   if [[ -z "$failure" ]]; then
     ot_local_rewrite_core_unit "$unit_file" "$config_file" "$OT_LOCAL_DATA_DIR/current/server/main.js" ||
       failure="updating opentruffle-local.service failed"
@@ -1347,6 +1859,10 @@ ot_cmd_local_update() {
   if [[ -n "$rollback_dir" ]]; then
     [[ -f "$rollback_dir/opentruffle-local.service" ]] && cp -f "$rollback_dir/opentruffle-local.service" "$unit_file"
     [[ -f "$rollback_dir/ot" ]] && cp -f "$rollback_dir/ot" "$cli_file"
+    [[ -f "$rollback_dir/opentruffle.toml" ]] && cp -f "$rollback_dir/opentruffle.toml" "$config_file"
+  fi
+  if [[ -n "$prev_rel" && -d "$OT_LOCAL_DATA_DIR/releases/$prev_rel/evals" ]]; then
+    ot_local_install_evals_dir "$OT_LOCAL_DATA_DIR/releases/$prev_rel/evals" || true
   fi
   [[ -n "$backup" ]] && ot_local_restore_db "$backup" || true
   if ot_have systemctl; then
@@ -1420,6 +1936,9 @@ ot_local_parse_args() {
       --no-desktop) OT_LOCAL_NO_DESKTOP=1 ;;
       --no-web) OT_LOCAL_NO_WEB=1 ;;
       --no-voice) OT_LOCAL_NO_VOICE=1 ;;
+      --no-dream) OT_LOCAL_NO_DREAM=1 ;;
+      --no-dream-base) OT_LOCAL_NO_DREAM_BASE=1 ;;
+      --skip-doctor) OT_LOCAL_SKIP_DOCTOR=1 ;;
       --tailscale-operator) OT_LOCAL_TAILSCALE_OPERATOR=1 ;;
       --reconfigure) OT_LOCAL_RECONFIGURE=1 ;;
       --purge) OT_LOCAL_PURGE=1 ;;
@@ -1450,6 +1969,7 @@ ot_local_main() {
   ot_local_parse_args "$@"
   case "$OT_LOCAL_CMD" in
     desktop) ot_cmd_desktop ;;
+    dream | repair-dream) ot_cmd_dream ;;
     tailscale) ot_cmd_tailscale ;;
     demo) ot_cmd_demo ;;
     appliance) ot_cmd_appliance ;;

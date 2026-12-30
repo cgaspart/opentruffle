@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, normalize } from 'node:path';
-import { EVAL_METRICS } from '@opentruffle/shared';
+import { type EngineProfile, EVAL_METRICS } from '@opentruffle/shared';
 import { z } from 'zod';
 import { errorMessage } from './util.js';
 
@@ -261,7 +261,107 @@ export async function verifyEvalPack(
   return status;
 }
 
+export interface RepairHintOptions {
+  /** Local desktop install (`./install.sh`) rather than a system appliance (`/var/lib/opentruffle`). */
+  desktop?: boolean;
+  profile?: EngineProfile;
+}
+
 /** The insights-only reason shown in the PWA (Dream tab, Settings → Dream) for an unusable pack. */
-export function evalPackReason(s: EvalPackStatus): string {
-  return `The Dream eval pack is missing or damaged (${s.problems.join('; ')}). Reinstall it with: sudo install.sh --redo evals`;
+export function evalPackReason(s: EvalPackStatus, o: RepairHintOptions = {}): string {
+  const hint = o.desktop
+    ? 'Repair Dream with: ./install.sh dream'
+    : 'Reinstall it with: sudo /opt/opentruffle/current/deploy/install.sh --redo evals';
+  return `The Dream eval pack is missing or damaged (${s.problems.join('; ')}). ${hint}`;
+}
+
+export interface BaseModelStatus {
+  ok: boolean;
+  dir: string;
+  problems: string[];
+}
+
+/**
+ * Quick check of the HF bf16 training checkpoint (`<data>/models/core-hf/Qwen4-35B-A3B`) that the
+ * container trainer mounts at `/base:ro`. Catches missing directories, missing `config.json`,
+ * missing `.safetensors` files, and incomplete sharded downloads listed in
+ * `model.safetensors.index.json`.
+ */
+export function checkBaseModel(dir: string): BaseModelStatus {
+  const problems: string[] = [];
+  if (!existsSync(dir)) {
+    return { ok: false, dir, problems: [`no training checkpoint at ${dir}`] };
+  }
+  let entries: string[];
+  try {
+    const st = statSync(dir);
+    if (!st.isDirectory()) return { ok: false, dir, problems: [`${dir} is not a directory`] };
+    entries = readdirSync(dir);
+  } catch (e) {
+    return { ok: false, dir, problems: [`cannot read ${dir}: ${errorMessage(e)}`] };
+  }
+  const configPath = join(dir, 'config.json');
+  try {
+    const st = statSync(configPath);
+    if (!st.isFile() || st.size === 0) problems.push('config.json is empty');
+  } catch {
+    problems.push('config.json is missing');
+  }
+
+  const indexPath = join(dir, 'model.safetensors.index.json');
+  if (existsSync(indexPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(indexPath, 'utf8')) as { weight_map?: Record<string, unknown> };
+      const shards = [
+        ...new Set(Object.values(parsed.weight_map ?? {}).filter((v): v is string => typeof v === 'string')),
+      ];
+      if (shards.length === 0) {
+        problems.push('model.safetensors.index.json lists no weight shards');
+      } else {
+        const missing: string[] = [];
+        for (const shard of shards) {
+          const path = packFile(dir, shard);
+          if (!path) {
+            missing.push(shard);
+            continue;
+          }
+          try {
+            const st = statSync(path);
+            if (!st.isFile() || st.size === 0) missing.push(shard);
+          } catch {
+            missing.push(shard);
+          }
+        }
+        if (missing.length > 0) {
+          problems.push(
+            `missing ${missing.length} of ${shards.length} weight shards (${missing.slice(0, 2).join(', ')})`,
+          );
+        }
+      }
+    } catch (e) {
+      problems.push(`model.safetensors.index.json is unreadable: ${errorMessage(e)}`);
+    }
+  } else {
+    const tensors = entries.filter((f) => {
+      if (!f.endsWith('.safetensors')) return false;
+      try {
+        const st = statSync(join(dir, f));
+        return st.isFile() && st.size > 0;
+      } catch {
+        return false;
+      }
+    });
+    if (tensors.length === 0) problems.push('no .safetensors weight files found');
+  }
+
+  return { ok: problems.length === 0, dir, problems: summarise(problems) };
+}
+
+/** The insights-only reason shown when the bf16 training checkpoint is absent or incomplete. */
+export function baseModelReason(s: BaseModelStatus, o: RepairHintOptions = {}): string {
+  const profile = o.profile ?? 'standard';
+  const hint = o.desktop
+    ? `Run ./install.sh dream (or ot models pull --profile ${profile} --include-dream-base)`
+    : `Download it with: ot models pull --profile ${profile} --include-dream-base`;
+  return `The Dream training checkpoint is missing or incomplete (${s.problems.join('; ')}). ${hint}`;
 }

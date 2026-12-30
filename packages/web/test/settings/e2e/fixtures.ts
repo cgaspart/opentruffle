@@ -19,6 +19,12 @@ export interface FakeControl {
   updates(patch: Record<string, unknown>): Promise<void>;
   /** Whether the box has a system journal for `GET /system/logs` to read (it has by default). */
   journal(available: boolean): Promise<void>;
+  /** Simulate a stale session (`RECENT_SIGN_IN_MS` elapsed) requiring re-authentication. */
+  reauth(required: boolean): Promise<void>;
+  /** Patch Dream mode / mode_reason on the fake box. */
+  dream(patch: { mode?: 'weights' | 'insights_only'; mode_reason?: string | null }): Promise<void>;
+  /** Override reported throughput readings (`reset: true` restores defaults). */
+  tokS(patch: { prefill?: number | null; decode?: number | null; reset?: boolean }): Promise<void>;
   state(): Promise<FakeState>;
   requests(): Promise<RecordedRequest[]>;
   sse(): Promise<number>;
@@ -61,6 +67,9 @@ export const test = base.extend<{ fake: FakeControl; settings: (path?: string) =
       remoteLogin: async () => void (await post('/__fake/remote-login')),
       updates: async (patch) => void (await post('/__fake/updates', patch)),
       journal: async (available) => void (await post('/__fake/journal', { available })),
+      reauth: async (required) => void (await post('/__fake/reauth', { required })),
+      dream: async (patch) => void (await post('/__fake/dream', patch)),
+      tokS: async (patch) => void (await post('/__fake/tok-s', patch)),
       state: async () => (await (await page.request.get('/__fake/state')).json()) as FakeState,
       requests: async () => (await post('/__mock/requests')).requests as RecordedRequest[],
       sse: async () => ((await post('/__mock/state')) as { sse: number }).sse,

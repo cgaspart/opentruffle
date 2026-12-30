@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EVAL_METRICS } from '@opentruffle/shared';
 import { afterEach, describe, expect, it } from 'vitest';
-import { checkEvalPack, loadGenerationSuite, verifyEvalPack } from '../src/index.js';
+import { checkBaseModel, checkEvalPack, isDesktopInstall, loadGenerationSuite, verifyEvalPack } from '../src/index.js';
 import { type Harness, harness, seedHistory } from './helpers.js';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -195,7 +195,22 @@ describe('Dream without the eval pack (L12, L18)', () => {
     const st = h.dream.status();
     expect(st.mode).toBe('insights_only');
     expect(st.mode_reason).toMatch(/^The Dream eval pack is missing or damaged \(no eval pack at .*evals/);
-    expect(st.mode_reason).toContain('sudo install.sh --redo evals');
+    expect(st.mode_reason).toContain('sudo /opt/opentruffle/current/deploy/install.sh --redo evals');
+    expect(st.mode_reason).not.toContain('sudo install.sh --redo evals');
+
+    // Local desktop installs get the non-root `./install.sh dream` repair hint instead of appliance sudo.
+    h.dream.ctx.config.dev = true;
+    const desktopSt = h.dream.status();
+    expect(desktopSt.mode).toBe('insights_only');
+    expect(desktopSt.mode_reason).toContain('./install.sh dream');
+    expect(desktopSt.mode_reason).not.toContain('sudo');
+    expect(isDesktopInstall({ data_dir: '/var/lib/opentruffle', dev: false }, {})).toBe(false);
+    expect(
+      isDesktopInstall(
+        { data_dir: '/var/lib/opentruffle', dev: false },
+        { OT_UPDATE_UNIT: 'user:opentruffle-local-update.service' },
+      ),
+    ).toBe(true);
 
     await h.dream.runNow();
     await h.dream.whenIdle();
@@ -204,6 +219,45 @@ describe('Dream without the eval pack (L12, L18)', () => {
     expect(d?.error).toMatch(/eval pack is missing/);
     expect(h.trainer.calls).toHaveLength(0);
     expect(h.supervisor.calls).toHaveLength(0);
+  });
+
+  it('checks the bf16 training checkpoint before reporting weights mode or stopping engines', async () => {
+    h = harness({ requireEvalPack: true, requireBaseModel: true });
+    h.dream.ctx.config.dev = true;
+    writePack(join(h.dataDir, 'evals'), { genCount: 5 });
+
+    // Eval pack is present, but bf16 base checkpoint is missing: stays insights-only with desktop hint.
+    const missing = h.dream.status();
+    expect(missing.mode).toBe('insights_only');
+    expect(missing.mode_reason).toMatch(/training checkpoint is missing or incomplete/);
+    expect(missing.mode_reason).toContain('./install.sh dream');
+
+    // Doctor fails before touching the inference engines.
+    const docMissing = await h.dream.doctor();
+    expect(docMissing).toMatchObject({ ok: false, mode: 'insights_only' });
+    expect(h.supervisor.calls).toHaveLength(0);
+
+    // Incomplete sharded checkpoint (index lists 2 shards, only 1 on disk) is caught too.
+    const baseDir = h.dream.ctx.paths.baseModel;
+    mkdirSync(baseDir, { recursive: true });
+    writeFileSync(join(baseDir, 'config.json'), '{"model_type":"qwen4"}');
+    writeFileSync(
+      join(baseDir, 'model.safetensors.index.json'),
+      JSON.stringify({ weight_map: { a: 'model-00001-of-00002.safetensors', b: 'model-00002-of-00002.safetensors' } }),
+    );
+    writeFileSync(join(baseDir, 'model-00001-of-00002.safetensors'), 'shard1');
+    const partial = checkBaseModel(baseDir);
+    expect(partial.ok).toBe(false);
+    expect(partial.problems[0]).toContain('missing 1 of 2 weight shards');
+    expect(h.dream.status().mode).toBe('insights_only');
+
+    // Once all shards are present, running doctor passes and switches Dream back to weights mode.
+    writeFileSync(join(baseDir, 'model-00002-of-00002.safetensors'), 'shard2');
+    expect(checkBaseModel(baseDir).ok).toBe(true);
+    h.trainer.doctorResult = { ok: true, served: true };
+    const docOk = await h.dream.doctor();
+    expect(docOk).toMatchObject({ ok: true, mode: 'weights' });
+    expect(h.dream.status()).toMatchObject({ mode: 'weights', mode_reason: null });
   });
 
   it('trains once the installer has put the pack in place', async () => {

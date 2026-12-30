@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statfsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   type AgentApi,
@@ -14,12 +15,13 @@ import {
   type MemoryApi,
   type Notifier,
   type OtConfig,
+  PATHS,
   type Retriever,
   type SettingsRepo,
   type SqlDb,
   type Supervisor,
 } from '@opentruffle/shared';
-import type { EvalPackStatus } from './evalpack.js';
+import type { BaseModelStatus, EvalPackStatus } from './evalpack.js';
 import { MIN_JUDGE_ITEMS } from './gate.js';
 import type { Store } from './store.js';
 
@@ -86,6 +88,25 @@ export function chatUnitForProfile(profile: EngineProfile): 'ot-llm-core' | 'ot-
 }
 export const UNMANAGED_ENGINES =
   'the engines run outside opentruffle here, and training would have to stop and restart them';
+
+/**
+ * True when core runs as a user-level desktop install (`./install.sh`) rather than a system
+ * appliance under `/var/lib/opentruffle`, so Dream repair hints name `./install.sh dream` instead
+ * of the appliance's `sudo .../deploy/install.sh` command.
+ */
+export function isDesktopInstall(
+  config: Pick<OtConfig, 'data_dir' | 'dev'>,
+  env: Record<string, string | undefined> = process.env,
+  home: string = homedir(),
+): boolean {
+  if (env.OT_UPDATE_UNIT?.trim().startsWith('user:')) return true;
+  const dataDir = resolve(config.data_dir);
+  const applianceRoot = resolve(PATHS.dataDir);
+  if (dataDir === applianceRoot || dataDir.startsWith(`${applianceRoot}/`)) return false;
+  if (config.dev) return true;
+  const userHome = resolve(home);
+  return dataDir === userHome || dataDir.startsWith(`${userHome}/`);
+}
 
 /** `dream_state` key recording that Dream or `doctor` stopped inference engines (for crash recovery). */
 export const ENGINES_STOPPED_KEY = 'engines.stopped_by';
@@ -207,6 +228,11 @@ export interface DreamContext {
    * use brings its own evals (FakeTrainer in tests and dev), so no pack is required.
    */
   evalPack: (() => EvalPackStatus) | null;
+  /**
+   * Quick check of the HF bf16 training checkpoint mounted at `/base:ro` in the container trainer;
+   * null when using an injected fake trainer that does not mount host weights.
+   */
+  baseModelCheck?: (() => BaseModelStatus) | null;
   /** Free disk bytes reader for the pre-night disk-space check (default `statfsSync`). */
   freeDiskBytes: (dir: string) => number | null;
 }

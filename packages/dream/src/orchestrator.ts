@@ -31,6 +31,7 @@ import {
   type DreamContext,
   ENGINES_STOPPED_KEY,
   GIB,
+  isDesktopInstall,
   type StoppedEnginesMarker,
   type TrainerRunner,
   UNMANAGED_ENGINES,
@@ -39,7 +40,7 @@ import {
 import { generateLessons } from './datagen.js';
 import { type DoctorRunner, runDoctor } from './doctor.js';
 import { loadGenerationSuite, runGenerationEvals } from './evalgen.js';
-import { type EvalPackStatus, evalPackReason } from './evalpack.js';
+import { baseModelReason, type EvalPackStatus, evalPackReason } from './evalpack.js';
 import { exportExtras, exportLessons, writeDataset } from './export.js';
 import { decide, expectedMetrics } from './gate.js';
 import { createIdleTracker, dreamWindow, type IdleTracker, localDate } from './idle.js';
@@ -178,16 +179,28 @@ export function createOrchestrator(
    * mode with the reason (L12), until the installer puts the pack back.
    */
   function trainerProblem(): string | null {
-    if (!ctx.evalPack) return null;
+    if (!ctx.evalPack && !ctx.baseModelCheck) return null;
     // Training needs the GPU memory the engines hold, so a night that cannot stop them must not start.
     if (ctx.config.engines.supervisor === 'none') return UNMANAGED_ENGINES;
-    let st: EvalPackStatus;
-    try {
-      st = ctx.evalPack();
-    } catch (e) {
-      return `The Dream eval pack could not be checked: ${errorMessage(e)}`;
+    const desktop = isDesktopInstall(ctx.config);
+    if (ctx.evalPack) {
+      let st: EvalPackStatus;
+      try {
+        st = ctx.evalPack();
+      } catch (e) {
+        return `The Dream eval pack could not be checked: ${errorMessage(e)}`;
+      }
+      if (!st.ok) return evalPackReason(st, { desktop });
     }
-    return st.ok ? null : evalPackReason(st);
+    if (ctx.baseModelCheck) {
+      try {
+        const bm = ctx.baseModelCheck();
+        if (!bm.ok) return baseModelReason(bm, { desktop, profile: ctx.profile() });
+      } catch (e) {
+        return `The Dream training checkpoint could not be checked: ${errorMessage(e)}`;
+      }
+    }
+    return null;
   }
 
   /** Whether tonight can update weights (run-now works even with the nightly schedule off). */

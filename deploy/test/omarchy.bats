@@ -110,7 +110,7 @@ setup() {
   [[ "$output" == *"opentruffle-local.service"* ]]
   [[ "$output" == *"OT_UPDATE_UNIT=user:opentruffle-local-update.service"* ]]
   [[ "$output" == *"opentruffle-local-update.service"* ]]
-  [[ "$output" == *"omarchy-webapp-install opentruffle http://127.0.0.1:7300 opentruffle"* ]]
+  [[ "$output" == *"omarchy-webapp-install opentruffle http://localhost:7300 opentruffle"* ]]
   [[ "$output" == *"./install.sh tailscale"* ]]
   [[ "$output" != *"set --operator="* ]]
   [[ "$(stub_calls)" != *"sudo "* && "$(stub_calls)" != *"tailscale "* ]]
@@ -296,15 +296,45 @@ $config"
   [[ "$output" == *'Environment=MOCK_PORT=7390'* ]]
 }
 
+# Build a verified built Dream eval pack inside DIR (matching OT_EVALS_METRICS + anchors + generation).
+make_built_evals_pack() {
+  local dir=$1 m metrics='{}' suites='{}' sum
+  mkdir -p "$dir/generation"
+  for m in "${OT_EVALS_METRICS[@]}"; do
+    printf '{"id":"%s-1","text":"sample"}\n' "$m" >"$dir/$m.jsonl"
+    sum=$(sha256sum "$dir/$m.jsonl" | awk '{print $1}')
+    metrics=$(jq --arg m "$m" --arg s "$sum" \
+      '. + {($m): {file: "\($m).jsonl", count: 1, sha256: $s}}' <<<"$metrics")
+  done
+  printf '{"kind":"anchor"}\n' >"$dir/anchors.jsonl"
+  for m in "${OT_EVALS_GENERATION[@]}"; do
+    printf '{"id":"%s-1"}\n' "$m" >"$dir/generation/$m.jsonl"
+    sum=$(sha256sum "$dir/generation/$m.jsonl" | awk '{print $1}')
+    suites=$(jq --arg m "$m" --arg s "$sum" \
+      '. + {($m): {file: "generation/\($m).jsonl", count: 1, sha256: $s}}' <<<"$suites")
+  done
+  sum=$(sha256sum "$dir/anchors.jsonl" | awk '{print $1}')
+  jq -n --argjson metrics "$metrics" --argjson suites "$suites" --arg s "$sum" \
+    '{schema_version: 1, metrics: $metrics, anchors: {file: "anchors.jsonl", count: 1, sha256: $s}, generation: {suites: $suites}}' \
+    >"$dir/manifest.json"
+}
+
 # Build a synthetic release tarball and sign it with an ephemeral Ed25519 minisign key.
 make_signed_local_release() {
-  local version=$1 out_dir=$2 pub_file=$3
+  local version=$1 out_dir=$2 pub_file=$3 trainer_digest=${4:-}
   local stage="$TEST_ROOT/rel-stage-$version"
+  rm -rf "$stage"
   mkdir -p "$stage/server" "$stage/cli" "$stage/web/app" "$out_dir"
   printf '%s\n' "$version" >"$stage/VERSION"
   printf '// server %s\n' "$version" >"$stage/server/main.js"
   printf '// cli %s\n' "$version" >"$stage/cli/ot.js"
   printf '<!doctype html><title>%s</title>\n' "$version" >"$stage/web/app/index.html"
+  if [[ -n "$trainer_digest" ]]; then
+    make_built_evals_pack "$stage/evals"
+    cat >"$stage/release-manifest.json" <<EOF
+{"version":"$version","images":{"dream-trainer":{"ref":"ghcr.io/cgaspart/dream-trainer:$version","digest":"$trainer_digest"}}}
+EOF
+  fi
   local tarball="$out_dir/opentruffle-$version-linux-x64.tar.zst"
   tar -C "$stage" -cf - . | zstd -q -o "$tarball"
   if command -v minisign >/dev/null 2>&1; then
@@ -446,4 +476,148 @@ UNIT
     bash "$REPO_ROOT/install.sh" update --apply-staged --yes
   [ "$status" -ne 0 ]
   [[ "$output" == *"not newer than the installed 0.4.0"* ]]
+}
+
+@test "root ./install.sh dream repairs an existing desktop install from a cached signed release without touching user data" {
+  local home="$TEST_ROOT/dream-repair" digest
+  digest="sha256:$(printf 'a%.0s' {1..64})"
+  mkdir -p "$home/config" "$home/data/updates/0.2.1" "$home/data/db" "$home/data/engines" "$home/bin" "$home/units"
+  cat >"$home/config/opentruffle.toml" <<'TOML'
+data_dir = "/custom/preserved"
+dev = true
+
+[server]
+host = "127.0.0.1"
+port = 7300
+
+[engines]
+supervisor = "systemd"
+core_url = "http://127.0.0.1:7301"
+embed_url = "http://127.0.0.1:7302"
+TOML
+  printf 'standard\n' >"$home/data/engines/profile"
+  sqlite3 "$home/data/db/opentruffle.sqlite" "CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('keep me');"
+  make_signed_local_release 0.2.1 "$home/data/updates/0.2.1" "$home/config/minisign.pub" "$digest"
+
+  cat >"$home/bin/ot" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$OT_CALL_LOG"
+exit 0
+SH
+  chmod 0755 "$home/bin/ot"
+
+  ot_stub node podman systemctl curl
+  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  export STUB_BODY_podman='[ "$1 $2" = "image exists" ] && exit 1; exit 0'
+  export STUB_BODY_systemctl='exit 0'
+  export STUB_BODY_curl='exit 0'
+  export OT_CALL_LOG="$TEST_ROOT/ot-dream.log"
+
+  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
+    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
+    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
+    OT_NODE_BIN="$STUB_DIR/node" OT_LOCAL_FREE_DISK_GIB=300 OT_ALLOW_ROOT_DESKTOP=1 \
+    bash "$REPO_ROOT/install.sh" dream --yes
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+
+  # Verified eval pack installed, trainer image pinned, checkpoint pulled, doctor run, and user data intact.
+  [ -f "$home/data/evals/manifest.json" ]
+  [ -f "$home/data/evals/generation/ifeval.jsonl" ]
+  [ "$(ot_toml_get dream trainer_image "$home/config/opentruffle.toml")" = "ghcr.io/cgaspart/dream-trainer@$digest" ]
+  [ "$(ot_toml_get '' data_dir "$home/config/opentruffle.toml")" = "/custom/preserved" ]
+  [ "$(sqlite3 "$home/data/db/opentruffle.sqlite" "SELECT body FROM notes;")" = "keep me" ]
+  grep -qx "podman pull --quiet ghcr.io/cgaspart/dream-trainer@$digest" "$STUB_LOG"
+  grep -qx "models pull --profile standard --include-dream-base" "$OT_CALL_LOG"
+  grep -qx "dream doctor --local" "$OT_CALL_LOG"
+}
+
+@test "root ./install.sh dream checks free disk space before downloading the 114 GB checkpoint" {
+  local home="$TEST_ROOT/dream-low-disk" digest
+  digest="sha256:$(printf 'c%.0s' {1..64})"
+  mkdir -p "$home/config" "$home/data/updates/0.2.2" "$home/bin" "$home/units"
+  cat >"$home/config/opentruffle.toml" <<'TOML'
+[engines]
+supervisor = "systemd"
+core_url = "http://127.0.0.1:7301"
+embed_url = "http://127.0.0.1:7302"
+TOML
+  make_signed_local_release 0.2.2 "$home/data/updates/0.2.2" "$home/config/minisign.pub" "$digest"
+  cat >"$home/bin/ot" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$OT_CALL_LOG"
+exit 0
+SH
+  chmod 0755 "$home/bin/ot"
+
+  ot_stub node podman systemctl curl
+  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  export STUB_BODY_podman='exit 0'
+  export STUB_BODY_systemctl='exit 0'
+  export STUB_BODY_curl='exit 0'
+  export OT_CALL_LOG="$TEST_ROOT/ot-low-disk.log"
+  : >"$OT_CALL_LOG"
+
+  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
+    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
+    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
+    OT_NODE_BIN="$STUB_DIR/node" OT_LOCAL_FREE_DISK_GIB=42 OT_ALLOW_ROOT_DESKTOP=1 \
+    bash "$REPO_ROOT/install.sh" dream --yes
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ -f "$home/data/evals/manifest.json" ]
+  [ "$(ot_toml_get dream trainer_image "$home/config/opentruffle.toml")" = "ghcr.io/cgaspart/dream-trainer@$digest" ]
+  [[ "$output" == *"not enough free disk space"* ]]
+  [[ "$(cat "$OT_CALL_LOG")" != *"--include-dream-base"* ]]
+  [[ "$(cat "$OT_CALL_LOG")" != *"dream doctor"* ]]
+}
+
+@test "root ./install.sh update installs the release eval pack and pins trainer_image (and rolls back on failure)" {
+  local home="$TEST_ROOT/update-dream" digest_old digest_new
+  digest_old="sha256:$(printf '1%.0s' {1..64})"
+  digest_new="sha256:$(printf '2%.0s' {1..64})"
+  mkdir -p "$home/config" "$home/data/updates/0.4.0" "$home/data/db" "$home/bin" "$home/units"
+  cat >"$home/config/opentruffle.toml" <<TOML
+[server]
+port = 7357
+
+[dream]
+trainer_image = "ghcr.io/cgaspart/dream-trainer@$digest_old"
+TOML
+  cat >"$home/units/opentruffle-local.service" <<'UNIT'
+[Unit]
+Description=opentruffle local
+[Service]
+ExecStart=/usr/bin/node --enable-source-maps /old/repo/packages/server/dist/main.js
+UNIT
+  printf '#!/bin/sh\nexit 0\n' >"$home/bin/ot"
+  chmod 0755 "$home/bin/ot"
+  make_signed_local_release 0.4.0 "$home/data/updates/0.4.0" "$home/config/minisign.pub" "$digest_new"
+  printf '0.4.0\n' >"$home/data/updates/staged"
+
+  ot_stub node systemctl curl
+  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  export STUB_BODY_systemctl='exit 0'
+  export STUB_BODY_curl='exit 0'
+  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
+    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
+    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
+    OT_NODE_BIN="$STUB_DIR/node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=5 \
+    bash "$REPO_ROOT/install.sh" update --apply-staged --yes
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ -f "$home/data/evals/manifest.json" ]
+  [ "$(ot_toml_get dream trainer_image "$home/config/opentruffle.toml")" = "ghcr.io/cgaspart/dream-trainer@$digest_new" ]
+
+  # Failed health check on next release rolls back trainer_image to digest_new.
+  local digest_bad
+  digest_bad="sha256:$(printf '9%.0s' {1..64})"
+  mkdir -p "$home/data/updates/0.5.0"
+  make_signed_local_release 0.5.0 "$home/data/updates/0.5.0" "$home/config/minisign.pub" "$digest_bad"
+  printf '0.5.0\n' >"$home/data/updates/staged"
+  export STUB_BODY_curl='exit 1'
+  run env HOME="$home" OT_CONFIG="$home/config/opentruffle.toml" \
+    OT_LOCAL_CONFIG_DIR="$home/config" OT_LOCAL_DATA_DIR="$home/data" \
+    OT_LOCAL_BIN_DIR="$home/bin" OT_LOCAL_UNIT_DIR="$home/units" \
+    OT_NODE_BIN="$STUB_DIR/node" OT_LOCAL_UPDATE_HEALTH_TIMEOUT=1 \
+    bash "$REPO_ROOT/install.sh" update --apply-staged --yes
+  [ "$status" -ne 0 ]
+  [ "$(ot_toml_get dream trainer_image "$home/config/opentruffle.toml")" = "ghcr.io/cgaspart/dream-trainer@$digest_new" ]
 }

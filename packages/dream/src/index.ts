@@ -29,7 +29,7 @@ import {
   type Prompts,
 } from './context.js';
 import { type DoctorOutcome, type DoctorRunner, runDoctor } from './doctor.js';
-import { checkEvalPack } from './evalpack.js';
+import { checkBaseModel, checkEvalPack } from './evalpack.js';
 import { createDreamHttp } from './http.js';
 import { createOrchestrator, type Orchestrator } from './orchestrator.js';
 import { createStore, type Store } from './store.js';
@@ -97,6 +97,12 @@ export interface DreamOptions {
    * without it), false with an injected trainer (FakeTrainer writes its own evals).
    */
   requireEvalPack?: boolean;
+  /**
+   * Whether nights and the smoke test check that the bf16 base checkpoint exists under
+   * `<data>/models/core-hf/...` before stopping the engines. Default: true with the container
+   * trainer, false with an injected trainer.
+   */
+  requireBaseModel?: boolean;
   /** Container CLI for the default trainer (default `podman`). */
   containerBin?: string;
   /** Start the tick loop and boot recovery (default true). */
@@ -170,6 +176,7 @@ function buildModule(deps: DreamModuleDeps): DreamModule {
     profile: deps.profile ?? liveProfile(deps),
     baseModel: deps.baseModel ?? 'Qwen/Qwen4-35B-A3B',
     evalPack: (deps.requireEvalPack ?? !deps.trainer) ? () => checkEvalPack(paths.evals) : null,
+    baseModelCheck: (deps.requireBaseModel ?? !deps.trainer) ? () => checkBaseModel(paths.baseModel) : null,
     freeDiskBytes: deps.freeDiskBytes ?? defaultFreeDiskBytes,
   };
   const container =
