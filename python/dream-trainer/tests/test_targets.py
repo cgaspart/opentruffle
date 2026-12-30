@@ -29,10 +29,13 @@ def model() -> Any:
 
 def test_resolves_attention_deltanet_and_shared_expert(model: Any) -> None:
     t = resolve_for_model(model, strict=True)
-    # 1 full-attention layer x 4 + 3 DeltaNet layers x 5 + 4 layers x 3 shared-expert projections.
-    assert t.groups == {"attention": 4, "deltanet": 15, "shared_expert": 12}
+    # 1 full-attention layer x 4 + 3 DeltaNet layers x 3 (qkv, z, out; b/a omitted for Gufo)
+    # + 4 layers x 3 shared-expert projections.
+    assert t.groups == {"attention": 4, "deltanet": 9, "shared_expert": 12}
     assert "model.layers.3.self_attn.q_proj" in t.names
     assert "model.layers.0.linear_attn.in_proj_qkv" in t.names
+    assert "model.layers.0.linear_attn.in_proj_b" not in t.names
+    assert "model.layers.0.linear_attn.in_proj_a" not in t.names
     assert "model.layers.0.linear_attn.out_proj" in t.names
     assert "model.layers.2.mlp.shared_expert.down_proj" in t.names
 

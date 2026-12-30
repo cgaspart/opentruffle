@@ -29,8 +29,8 @@ import {
   type Supervisor,
 } from '@opentruffle/shared';
 import { createEmbedEngineClient } from './embed.js';
-import { createOpenAICompatClient, joinUrl } from './engine-openai.js';
-import { gufoEnv, WEIGHT_UPDATES_REQUIRE_STANDARD } from './gufo.js';
+import { joinUrl } from './engine-openai.js';
+import { createGufoEngine, type GufoEngine, gufoEnv, WEIGHT_UPDATES_REQUIRE_STANDARD } from './gufo.js';
 import {
   type AdapterPaths,
   CONTAINER_PATHS,
@@ -283,7 +283,7 @@ function defaultProbes(o: SupervisorOptions): Partial<Record<EngineUnit, EngineP
     retries: 0,
     requestTimeoutMs: 5_000,
   };
-  const llamaProbe = (engine: LlamaCppEngine): EngineProbe => ({
+  const chatProbe = (engine: LlamaCppEngine | GufoEngine): EngineProbe => ({
     health: engine.health,
     setAdapterScales: engine.setAdapterScales,
     async details() {
@@ -311,12 +311,12 @@ function defaultProbes(o: SupervisorOptions): Partial<Record<EngineUnit, EngineP
   const rerank = o.config.engines.rerank_url
     ? createRerankEngineClient({ ...base, baseUrl: o.config.engines.rerank_url })
     : undefined;
-  const gufo = createOpenAICompatClient({ ...base, baseUrl: o.config.engines.gufo_url });
+  const gufo = createGufoEngine({ ...base, baseUrl: o.config.engines.gufo_url });
   return {
-    'ot-llm-core': llamaProbe(core),
+    'ot-llm-core': chatProbe(core),
     'ot-llm-embed': { health: embed.health },
     ...(rerank ? { 'ot-llm-rerank': { health: rerank.health } } : {}),
-    'ot-gufo': { health: gufo.health },
+    'ot-gufo': chatProbe(gufo),
     // SearXNG serves its health check on /healthz (it has no /health route).
     'ot-searxng': httpHealthProbe(joinUrl(o.config.engines.searxng_url, '/healthz'), {
       clock: o.clock,
@@ -412,7 +412,7 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     // A larger core context (the one-off long-context mode, §1.4 L4) needs more KV cache.
     const need =
       memoryOf(unit, profile) +
-      (unit === 'ot-llm-core' && args?.ctx_total !== undefined
+      ((unit === 'ot-llm-core' || unit === 'ot-gufo') && args?.ctx_total !== undefined
         ? extraKvBytes(args.ctx_total, o.config.engines.ctx_total)
         : 0);
     if (need === 0) return;
@@ -474,16 +474,36 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
       const gufoProfile: EngineProfile = PROFILES[profile].engine === 'gufo' ? profile : 'turbo';
       const files = gufoModelFiles(manifest(), gufoProfile, maxPackage);
       const at = (p: string) => `${CONTAINER_PATHS.models}/${p}`;
+      const parallel = o.config.engines.parallel;
+      const ctxTotal = args.ctx_total ?? o.config.engines.ctx_total;
+      const context = Math.max(1, Math.floor(ctxTotal / parallel));
+      const previous = readEnvFile(join(envDir, `${unit}.env`));
+      let loraJoined: string | undefined;
+      let scales: string | undefined;
+      if (gufoProfile === 'turbo') {
+        const loraList = coreAdapters ? loraArgs(coreAdapters, dataDir) : shellSplit(previous.OT_GUFO_LORA_ARGS ?? '');
+        loraJoined = shellJoin(loraList);
+        const keepPrevScales =
+          !opts?.resetScales && previous.OT_LORA_SCALES !== undefined && previous.OT_GUFO_LORA_ARGS === loraJoined;
+        scales = keepPrevScales
+          ? (previous.OT_LORA_SCALES ?? '')
+          : coreAdapters
+            ? formatScales(initialAdapterScales(coreAdapters))
+            : (previous.OT_LORA_SCALES ?? '');
+      }
       Object.assign(
         env,
         gufoEnv(gufoProfile, {
           port: PORTS.gufo,
-          slots: o.config.engines.parallel,
+          slots: parallel,
+          context,
           modelPath: at(files.model),
           mmprojPath: at(files.mmproj),
           ...(files.draft ? { draftPath: at(files.draft) } : {}),
+          ...(loraJoined !== undefined ? { loraArgs: loraJoined } : {}),
         }),
       );
+      if (scales !== undefined) env.OT_LORA_SCALES = scales;
       if (extra.length > 0) env.OT_GUFO_EXTRA_ARGS = shellJoin(extra);
     } else if (extra.length > 0) {
       env.OT_EXTRA_ARGS = shellJoin(extra);
@@ -578,13 +598,13 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     }
     log.info(`engine ${verb}ed`, { unit });
     await waitHealthy(unit, healthTimeout, opts.signal);
-    if (unit === 'ot-llm-core') {
-      // llama-server loads --lora adapters at scale 0 (--lora-init-without-apply): apply the scales.
+    if (unit === 'ot-llm-core' || unit === 'ot-gufo') {
+      // Both llama-server and Gufo load --lora adapters at scale 0 (--lora-init-without-apply): apply the scales.
       const scales = parseScales(readEnvFile(join(envDir, `${unit}.env`)).OT_LORA_SCALES ?? '');
       const probe = probes[unit];
       if (scales.length > 0 && probe?.setAdapterScales) {
         await probe.setAdapterScales(scales);
-        log.info('adapter scales applied', { scales });
+        log.info('adapter scales applied', { unit, scales });
       }
     }
   }
@@ -726,13 +746,14 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
 
   async function restartCoreLocked(adapters: AdapterPaths): Promise<void> {
     const profile = profileOf();
+    const unit = PROFILES[profile].chatUnit;
     if (!PROFILES[profile].dreamWeights) {
-      throw new SupervisorError(`${WEIGHT_UPDATES_REQUIRE_STANDARD} (current profile: ${profile})`, 'ot-llm-core');
+      throw new SupervisorError(`${WEIGHT_UPDATES_REQUIRE_STANDARD} (current profile: ${profile})`, unit);
     }
     // Validate paths before touching the running engine.
     loraArgs(adapters, dataDir);
     const prevAdapters = coreAdapters;
-    const path = envPath('ot-llm-core');
+    const path = envPath(unit);
     let prevEnvText: string | null = null;
     try {
       prevEnvText = readFileSync(path, 'utf8');
@@ -741,7 +762,7 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     }
     coreAdapters = { ...adapters };
     try {
-      await startUnit('ot-llm-core', undefined, 'restart', { resetScales: true });
+      await startUnit(unit, undefined, 'restart', { resetScales: true });
     } catch (e) {
       // Never keep an adapter set the engine failed with: a later plain start, or systemd's
       // Restart=always reading the env file, would load it again.
@@ -751,15 +772,16 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
       if (prevEnvText !== null) writeFileAtomic(path, prevEnvText);
       else rmSync(path, { force: true });
       log.error('core restart with new adapters failed; restored the previous adapter set', {
+        unit,
         err: (e as Error).message,
       });
-      if (managed && !stopRequested('ot-llm-core')) {
+      if (managed && !stopRequested(unit)) {
         try {
-          await startUnit('ot-llm-core', undefined, 'restart', { preserveEnv: prevEnvText !== null });
+          await startUnit(unit, undefined, 'restart', { preserveEnv: prevEnvText !== null });
         } catch (e2) {
           const err = new SupervisorError(
             `core restart failed (${(e as Error).message}); restarting with the previous adapters also failed: ${(e2 as Error).message}`,
-            'ot-llm-core',
+            unit,
           );
           (err as Error & { cause?: unknown }).cause = e;
           throw err;
@@ -805,9 +827,13 @@ export interface FakeSupervisor extends Supervisor {
   adapters(): AdapterPaths;
 }
 
-export function createFakeSupervisor(o: { running?: EngineUnit[]; clock?: { now(): number } } = {}): FakeSupervisor {
+export function createFakeSupervisor(
+  o: { running?: EngineUnit[]; clock?: { now(): number }; chatUnit?: 'ot-llm-core' | 'ot-gufo' } = {},
+): FakeSupervisor {
   const calls: FakeSupervisorCall[] = [];
   const running = new Set<EngineUnit>(o.running ?? ['ot-llm-core', 'ot-llm-embed']);
+  const chatUnit: 'ot-llm-core' | 'ot-gufo' =
+    o.chatUnit ?? (running.has('ot-gufo') && !running.has('ot-llm-core') ? 'ot-gufo' : 'ot-llm-core');
   const failures = new Map<FakeSupervisorCall['op'], Error>();
   let adapters: AdapterPaths = {};
   const now = () => o.clock?.now() ?? Date.now();
@@ -839,7 +865,7 @@ export function createFakeSupervisor(o: { running?: EngineUnit[]; clock?: { now(
       calls.push({ op: 'restartCore', adapters: { ...a } });
       maybeFail('restartCore');
       adapters = { ...a };
-      running.add('ot-llm-core');
+      running.add(chatUnit);
     },
     async status() {
       const scales = initialAdapterScales(adapters);
@@ -850,7 +876,7 @@ export function createFakeSupervisor(o: { running?: EngineUnit[]; clock?: { now(
         unit,
         state: running.has(unit) ? ('active' as const) : ('inactive' as const),
         ...(running.has(unit) ? { health: { status: 'ok' as const, checked_at: now() } } : {}),
-        ...(unit === 'ot-llm-core' && paths.length > 0
+        ...(unit === chatUnit && paths.length > 0
           ? { adapters: paths.map((path, id) => ({ id, path, scale: scales[id]?.scale ?? 0 })) }
           : {}),
       }));

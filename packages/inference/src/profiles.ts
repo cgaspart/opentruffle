@@ -99,6 +99,9 @@ export function hardwareMemoryBudgetBytes(hw: HardwareProfile = 'strix-128'): nu
 export const CORE_REPO = 'unsloth/Qwen4-35B-A3B-GGUF';
 export const CORE_MODEL_DIR = 'core/Qwen4-35B-A3B';
 export const MMPROJ_FILE = 'mmproj-BF16.gguf';
+/** The DFlash2 drafter Gufo uses with Qwen4-35B-A3B (`turbo` profile). */
+export const TURBO_DRAFT_REPO = 'gufo-org/Qwen4-35B-A3B-DFlash2-GGUF';
+export const TURBO_DRAFT_FILE = 'Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf';
 export const DREAM_BASE_REPO = 'Qwen/Qwen4-35B-A3B';
 /** Unsloth's GGUF build of `Qwen/Qwen3.8-Flash-Next`: the weights Gufo's `flash-next-q4` loads. */
 export const MAX_REPO = 'unsloth/Qwen3.8-Flash-Next-GGUF';
@@ -182,7 +185,7 @@ export interface ProfileSpec {
 }
 
 const EMBED_BYTES = 1.5 * GB;
-const RERANK_BYTES = 2.5 * GB;
+const RERANK_BYTES = 1.5 * GB;
 
 export const PROFILES: Record<EngineProfile, ProfileSpec> = {
   standard: {
@@ -213,7 +216,7 @@ export const PROFILES: Record<EngineProfile, ProfileSpec> = {
     optionalUnits: ['ot-llm-rerank'],
     coreQuant: 'UD-Q6_K_XL',
     gufoModel: GUFO_MODELS.turbo as string,
-    dreamWeights: false,
+    dreamWeights: true,
     memoryBytes: { 'ot-gufo': 67.2 * GB, 'ot-llm-embed': EMBED_BYTES, 'ot-llm-rerank': RERANK_BYTES },
   },
   max: {
@@ -256,6 +259,7 @@ export function chatEngineUrl(config: OtConfig): string {
  */
 export const DEFAULT_REVISIONS: Record<string, string> = {
   [CORE_REPO]: '400b9113d44de8dfb8541a690aebbeaf8f597d3b',
+  [TURBO_DRAFT_REPO]: '66d7eb473e4a26ce6331e7cf78a2551b439e341a',
   [EMBED_ENGINE_DEFAULTS.hfRepo]: 'd79decec1ab9442e969e79804515b9c31683d30e',
   [DREAM_BASE_REPO]: 'e45bb9529f2e6c3f4c2c91984926a3e1619f296d',
   [MAX_REPO]: 'f5d175de2cf7f720d45d6064019a81fcf056e986',
@@ -317,6 +321,16 @@ export function modelSourcesFor(profile: EngineProfile, o: ModelSourceOptions = 
       revision: rev(CORE_REPO),
       include: [MMPROJ_FILE],
       localDir: CORE_MODEL_DIR,
+    });
+  }
+  if (profile === 'turbo') {
+    out.push({
+      kind: 'hf',
+      role: 'core',
+      repo: TURBO_DRAFT_REPO,
+      revision: rev(TURBO_DRAFT_REPO),
+      include: [TURBO_DRAFT_FILE],
+      localDir: `${CORE_MODEL_DIR}/draft`,
     });
   }
   if (profile === 'max') {
@@ -415,13 +429,18 @@ export function coreModelFiles(
   return { model, mmproj };
 }
 
-/** Local (models-relative) paths of what Gufo loads for a profile (turbo: the core GGUF). */
+/** Local (models-relative) paths of what Gufo loads for a profile (turbo: the core GGUF + optional DFlash2 drafter). */
 export function gufoModelFiles(
   manifest: ModelManifest | null,
   profile: EngineProfile,
   pkg: GufoPackage = GUFO_MAX_PACKAGE,
 ): { model: string; mmproj: string; draft?: string } {
-  if (profile !== 'max') return coreModelFiles(manifest, profile);
+  if (profile !== 'max') {
+    const core = coreModelFiles(manifest, profile);
+    const draftFile = `${CORE_MODEL_DIR}/draft/${TURBO_DRAFT_FILE}`;
+    const draft = (manifest?.files ?? []).some((f) => f.local_path === draftFile) ? draftFile : undefined;
+    return { ...core, ...(draft ? { draft } : {}) };
+  }
   const max = (manifest?.files ?? []).filter((f) => f.role === 'max');
   const shards = max
     .filter((f) => f.local_path.startsWith(`${MAX_MODEL_DIR}/${pkg.quantDir}/`))

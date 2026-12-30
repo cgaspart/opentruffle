@@ -1,10 +1,10 @@
 import type { AdapterRegistry } from './adapters.js';
 import {
+  chatUnitForProfile,
   type DreamContext,
   ENGINES_STOPPED_KEY,
   type StoppedEnginesMarker,
   shouldManageRerank,
-  WEIGHT_PROFILES,
 } from './context.js';
 import { errorMessage } from './util.js';
 
@@ -17,7 +17,7 @@ const pendingRecovery = (ctx: DreamContext) =>
  * after checking for interrupted training, never from a stale dependency in the desktop service. */
 export async function startDesktopEngines(ctx: DreamContext) {
   if (!ctx.config.dev || ctx.config.engines.supervisor !== 'systemd') return;
-  const chat = WEIGHT_PROFILES.has(ctx.profile()) ? 'ot-llm-core' : 'ot-gufo';
+  const chat = chatUnitForProfile(ctx.profile());
   const states = await ctx.supervisor.status();
   for (const unit of [chat, 'ot-llm-embed'] as const) {
     if (states.some((s) => s.unit === unit && s.state === 'active')) continue;
@@ -39,7 +39,7 @@ export async function stopEngines(ctx: DreamContext, by: StoppedEnginesMarker['b
   stopped.core = true;
   stopped.embed = previous !== null;
   stopped.rerank = previous?.rerank ?? false;
-  await ctx.supervisor.stop('ot-llm-core');
+  await ctx.supervisor.stop(chatUnitForProfile(ctx.profile()));
   stopped.embed = true;
   await ctx.supervisor.stop('ot-llm-embed');
   if (rerank) {

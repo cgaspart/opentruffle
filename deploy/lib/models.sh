@@ -17,14 +17,14 @@
 : "${OT_DREAM_CHECKPOINT_GB:=114}"
 : "${OT_HF_ENDPOINT:=https://huggingface.co}"
 # A branch or tag is resolved to its commit at download time; a 40-hex commit pins it.
-: "${OT_RERANK_HF_REVISION:=d9e60235acf5b1a316f903c7302186879a4246b2}"
+: "${OT_RERANK_HF_REVISION:=a02f48bb4f057028298c21fa033da2b30d7742d5}"
 # sha256 of OT_RERANK_FILE at that commit. Empty (with another revision): the Hub's own checksum.
-: "${OT_RERANK_SHA256=672508aefe6cfd22e9240710ff219060faaa20fb243679c346ee70a3ddbaac0d}"
+: "${OT_RERANK_SHA256=22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48}"
 
 ot_models_pull() {
   local profile=$1 dream=$2
   ot_cli models pull --profile "$profile"
-  if [[ "$dream" == 1 && ("$profile" == standard || "$profile" == lean) ]]; then
+  if [[ "$dream" == 1 && ("$profile" == standard || "$profile" == lean || "$profile" == turbo) ]]; then
     ot_info "Dream trains on the bf16 checkpoint of the core model (about ${OT_DREAM_CHECKPOINT_GB} GB)."
     if ot_confirm "Download the Dream checkpoint now?" y; then
       ot_cli models pull --profile "$profile" --include-dream-base

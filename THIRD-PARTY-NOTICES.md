@@ -119,7 +119,7 @@ anything you build with a model.
 | Qwen4-35B-A3B (the core model, and the Dream training checkpoint)                                                                  | Apache-2.0                                            |
 | Qwen3.8-Flash-Next (`max` profile only)                                                                                            | A separate community license, not Apache-2.0          |
 | harrier-oss-v1-0.6b (embeddings)                                                                                                   | MIT                                                   |
-| mxbai-rerank-large-v2 (reranker)                                                                                                   | Apache-2.0                                            |
+| Qwen3-Reranker-0.6B (reranker)                                                                                                     | Apache-2.0                                            |
 | Parakeet-TDT-0.6B-v3 (speech to text), Kokoro-82M (text to speech), TEN-VAD (voice activity detection), as packaged by sherpa-onnx | See each model's card                                 |
 | Node.js                                                                                                                            | MIT, with bundled components under their own licenses |
 | Tailscale client                                                                                                                   | BSD-3-Clause                                          |

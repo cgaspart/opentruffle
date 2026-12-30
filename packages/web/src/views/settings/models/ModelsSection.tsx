@@ -26,8 +26,8 @@ export const PROFILES: readonly { value: EngineProfile; label: string; hint: str
   {
     value: 'turbo',
     label: 'Turbo',
-    hint: 'The same model on Gufo, about three times faster to read long prompts. Dream adapters are not applied.',
-    dream: false,
+    hint: 'Qwen4 35B on Gufo + DFlash2 (~2× faster with lower memory) with Dream adapters.',
+    dream: true,
   },
   {
     value: 'max',

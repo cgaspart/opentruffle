@@ -130,7 +130,7 @@ ot_core_active() {
 ot_update_dream_doctor() {
   local profile=$1 enabled
   enabled=$(ot_toml_get dream enabled 2>/dev/null || true)
-  if ! ot_dream_enabled || [[ "$enabled" == false ]] || [[ "$profile" != standard && "$profile" != lean ]]; then
+  if ! ot_dream_enabled || [[ "$enabled" == false ]] || [[ "$profile" != standard && "$profile" != lean && "$profile" != turbo ]]; then
     printf 'skipped'
     return 0
   fi

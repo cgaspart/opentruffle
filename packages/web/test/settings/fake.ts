@@ -1465,7 +1465,7 @@ export class SettingsBackend extends MockBackend {
     return {
       mode: !s.dream.enabled
         ? 'disabled'
-        : this.st.profileName === 'standard' || this.st.profileName === 'lean'
+        : this.st.profileName === 'standard' || this.st.profileName === 'lean' || this.st.profileName === 'turbo'
           ? s.dream.mode
           : 'disabled_profile',
       mode_reason: s.dream.mode_reason,

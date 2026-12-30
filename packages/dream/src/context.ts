@@ -77,8 +77,13 @@ export type TrainerRunner = NonNullable<DreamDeps['trainer']> & {
   stopOrphans?(): Promise<void>;
 };
 
-/** Profiles that run llama.cpp (`ot-llm-core`) and support Dream LoRA weight updates. */
-export const WEIGHT_PROFILES: ReadonlySet<EngineProfile> = new Set<EngineProfile>(['standard', 'lean']);
+/** Profiles that support Dream LoRA weight updates (`ot-llm-core` on llama.cpp, `ot-gufo` on turbo). */
+export const WEIGHT_PROFILES: ReadonlySet<EngineProfile> = new Set<EngineProfile>(['standard', 'lean', 'turbo']);
+
+/** Chat engine unit for a profile (`ot-gufo` on turbo/max, `ot-llm-core` on standard/lean). */
+export function chatUnitForProfile(profile: EngineProfile): 'ot-llm-core' | 'ot-gufo' {
+  return profile === 'turbo' || profile === 'max' ? 'ot-gufo' : 'ot-llm-core';
+}
 export const UNMANAGED_ENGINES =
   'the engines run outside opentruffle here, and training would have to stop and restart them';
 

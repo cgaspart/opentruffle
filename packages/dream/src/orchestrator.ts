@@ -27,6 +27,7 @@ import {
   scalesFor,
 } from './adapters.js';
 import {
+  chatUnitForProfile,
   type DreamContext,
   ENGINES_STOPPED_KEY,
   GIB,
@@ -156,7 +157,10 @@ export function createOrchestrator(
     if (!s.enabled) return { mode: 'disabled', reason: 'Dream is turned off in Settings.' };
     const profile = ctx.profile();
     if (!WEIGHT_PROFILES.has(profile)) {
-      return { mode: 'disabled_profile', reason: `Weight updates require the standard profile (current: ${profile}).` };
+      return {
+        mode: 'disabled_profile',
+        reason: `Weight updates require the standard, lean, or turbo profile (current: ${profile}).`,
+      };
     }
     if (s.mode === 'insights_only') {
       return { mode: 'insights_only', reason: s.mode_reason ?? 'The Dream smoke test failed on this box.' };
@@ -192,7 +196,7 @@ export function createOrchestrator(
     if (m.mode !== 'disabled') return m;
     const s = ctx.settings.get('dream');
     if (!WEIGHT_PROFILES.has(ctx.profile()))
-      return { mode: 'disabled_profile', reason: 'Weight updates require the standard profile.' };
+      return { mode: 'disabled_profile', reason: 'Weight updates require the standard, lean, or turbo profile.' };
     if (s.mode === 'insights_only') return { mode: 'insights_only', reason: s.mode_reason };
     const problem = trainerProblem();
     if (problem) return { mode: 'insights_only', reason: problem };
@@ -850,14 +854,16 @@ export function createOrchestrator(
 
   async function candidateServed(candidateId: string): Promise<boolean> {
     try {
-      const core = (await ctx.supervisor.status()).find((s) => s.unit === 'ot-llm-core');
+      const chatUnit = chatUnitForProfile(ctx.profile());
+      const core = (await ctx.supervisor.status()).find((s) => s.unit === chatUnit);
       if (core?.state !== 'active') {
         log.warn('dream: core engine is not active while checking candidate adapter', {
+          unit: chatUnit,
           state: core?.state ?? 'missing',
         });
         return false;
       }
-      return adapterBindingMatches(core, registry.loaded(), candidateId);
+      return adapterBindingMatches(core, registry.loaded(), candidateId, chatUnit);
     } catch (e) {
       log.warn('dream: could not confirm the candidate is loaded; failing closed', { err: errorMessage(e) });
       return false;
@@ -930,12 +936,13 @@ export function createOrchestrator(
   async function watchCore(): Promise<void> {
     let key: string;
     try {
-      const core = (await ctx.supervisor.status()).find((x) => x.unit === 'ot-llm-core');
-      key = core ? `${core.state}:${core.since ?? ''}` : 'absent';
+      const chatUnit = chatUnitForProfile(ctx.profile());
+      const core = (await ctx.supervisor.status()).find((x) => x.unit === chatUnit);
+      key = core ? `${chatUnit}:${core.state}:${core.since ?? ''}` : `${chatUnit}:absent`;
     } catch {
       return;
     }
-    const changed = coreSeen !== null && key !== coreSeen && key.startsWith('active:');
+    const changed = coreSeen !== null && key !== coreSeen && key.includes(':active:');
     coreSeen = key;
     if (!changed || flight || maintenance) return;
     log.info('dream: the core engine restarted; checking its adapters');

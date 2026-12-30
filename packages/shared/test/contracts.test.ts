@@ -361,7 +361,7 @@ describe('domain schemas', () => {
       rerank: true,
       include_historical: true,
     });
-    expect(RERANK_ENGINE_DEFAULTS.hfRepo).toBe('mradermacher/mxbai-rerank-large-v2-GGUF');
+    expect(RERANK_ENGINE_DEFAULTS.hfRepo).toBe('ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF');
   });
 
   it('dream: trainer config defaults match §4.7.3/§4.7.4', () => {

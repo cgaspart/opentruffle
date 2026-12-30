@@ -80,7 +80,7 @@ setup() {
   ot_engines_write_launch_env turbo >/dev/null 2>&1
   ot_chat_engine_set ot-gufo
   mkdir -p "$OT_DATA/models/rerank"
-  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  echo w >"$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf"
   run ot_factory_reset keep-models
   [ "$status" -eq 0 ] || { echo "$output"; false; }
   [ "$(cat "$OT_DATA/engines/chat-engine")" = ot-gufo ]

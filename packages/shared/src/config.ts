@@ -105,8 +105,8 @@ export const EMBED_ENGINE_DEFAULTS = {
 /** Optional cross-encoder reranker defaults (§2.4, §4.6). */
 export const RERANK_ENGINE_DEFAULTS = {
   alias: 'rerank',
-  hfRepo: 'mradermacher/mxbai-rerank-large-v2-GGUF',
-  filename: 'mxbai-rerank-large-v2.Q8_0.gguf',
+  hfRepo: 'ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF',
+  filename: 'qwen3-reranker-0.6b-q8_0.gguf',
   pooling: 'rank',
   ctx: 8192,
   parallel: 2,

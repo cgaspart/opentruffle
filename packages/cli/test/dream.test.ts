@@ -283,8 +283,8 @@ describe('ot dream doctor', () => {
     }
   });
 
-  it('skips Gufo profiles and refuses to run as root', async () => {
-    t = testEnv({ env: { OT_PROFILE: 'turbo' } });
+  it('skips non-Dream profiles and refuses to run as root', async () => {
+    t = testEnv({ env: { OT_PROFILE: 'max' } });
     const r = await ot(t, 'dream', 'doctor', '--json');
     expect(r.code).toBe(0);
     expect(r.json()).toMatchObject({ skipped: true });

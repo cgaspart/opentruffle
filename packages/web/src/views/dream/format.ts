@@ -196,7 +196,7 @@ export function modeBanner(status: Pick<DreamStatus, 'mode' | 'mode_reason'>): M
       return {
         tone: 'info',
         title: 'Weight updates require the standard profile',
-        body: 'The Turbo and Max engines can’t load dream adapters, so my dreams are inactive and no new ones run. Switch back to Standard to dream again; every dream and lesson stays saved until then.',
+        body: 'The Max engine can’t load dream adapters, so my dreams are inactive and no new ones run. Switch back to Standard, Lean, or Turbo to dream again; every dream and lesson stays saved until then.',
         reason,
         link: { to: '/settings/models', label: 'Engine profile' },
       };

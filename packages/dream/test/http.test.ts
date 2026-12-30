@@ -188,7 +188,7 @@ describe('POST /dreams/doctor', () => {
   });
 
   it('skips on a profile without weight updates and validates the body', async () => {
-    h = harness({ profile: 'turbo' });
+    h = harness({ profile: 'max' });
     const r = await call(h, 'POST', '/dreams/doctor', {});
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ ok: true, skipped: true, report: null });

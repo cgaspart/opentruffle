@@ -163,11 +163,11 @@ fake_node_mirror() {
 }
 
 @test "image references: repo, pinned digest reference, local tag" {
-  [ "$(ot_image_repo ghcr.io/opentruffle/llama-vulkan:b13146)" = ghcr.io/opentruffle/llama-vulkan ]
+  [ "$(ot_image_repo ghcr.io/opentruffle/llama-vulkan:b13810)" = ghcr.io/opentruffle/llama-vulkan ]
   [ "$(ot_image_repo localhost:5000/team/img:1.0)" = localhost:5000/team/img ]
   [ "$(ot_image_repo localhost:5000/team/img)" = localhost:5000/team/img ]
   [ "$(ot_image_repo docker.io/searxng/searxng:2026.12.1@sha256:abc)" = docker.io/searxng/searxng ]
-  [ "$(ot_image_pinned_ref ghcr.io/opentruffle/gufo:0.40.0 sha256:aa)" = ghcr.io/opentruffle/gufo@sha256:aa ]
+  [ "$(ot_image_pinned_ref ghcr.io/opentruffle/gufo:0.45.0 sha256:aa)" = ghcr.io/opentruffle/gufo@sha256:aa ]
   [ "$(ot_local_image gufo)" = localhost/opentruffle/gufo:current ]
   [ "$(ot_local_image gufo previous)" = localhost/opentruffle/gufo:previous ]
 }
@@ -186,7 +186,7 @@ fake_node_mirror() {
   digest=$(jq -r '.images["llama-vulkan"].digest' "$BATS_TEST_TMPDIR/x/release-manifest.json")
   grep -qx "podman pull --quiet ghcr.io/opentruffle/llama-vulkan@$digest" "$STUB_LOG"
   grep -qx "podman tag ghcr.io/opentruffle/llama-vulkan@$digest localhost/opentruffle/llama-vulkan:current" "$STUB_LOG"
-  grep -qx "podman tag ghcr.io/opentruffle/llama-vulkan@$digest ghcr.io/opentruffle/llama-vulkan:b13146" "$STUB_LOG"
+  grep -qx "podman tag ghcr.io/opentruffle/llama-vulkan@$digest ghcr.io/opentruffle/llama-vulkan:b13810" "$STUB_LOG"
   gufo=$(jq -r '.images.gufo.digest' "$BATS_TEST_TMPDIR/x/release-manifest.json")
   grep -qx "podman tag ghcr.io/opentruffle/gufo@$gufo localhost/opentruffle/gufo:current" "$STUB_LOG"
   run grep -c '^podman pull' "$STUB_LOG"
@@ -240,8 +240,8 @@ fake_node_mirror() {
   ot_models_pull standard 0
   [ "$(cat "$BATS_TEST_TMPDIR/ot.log")" = "$(printf '%s\n' 'ot models pull --profile standard' rerank)" ]
   : >"$BATS_TEST_TMPDIR/ot.log"
-  ot_models_pull turbo 1
-  [ "$(cat "$BATS_TEST_TMPDIR/ot.log")" = "$(printf '%s\n' 'ot models pull --profile turbo' rerank)" ]
+  ot_models_pull max 1
+  [ "$(cat "$BATS_TEST_TMPDIR/ot.log")" = "$(printf '%s\n' 'ot models pull --profile max' rerank)" ]
   : >"$BATS_TEST_TMPDIR/ot.log"
   OT_ASSUME_YES=0 run ot_models_pull standard 1 </dev/null
   [[ "$output" == *"bf16 checkpoint"* ]]
@@ -275,7 +275,7 @@ hub_mirror() {
   run ot_rerank_model_pull
   [ "$status" -eq 1 ]
   [[ "$output" == *"is not the pinned file"* ]]
-  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf" ]
+  [ ! -e "$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf" ]
 }
 
 @test "reranker model: resolved to a commit, verified against the Hub's sha256, then moved into place" {
@@ -283,8 +283,8 @@ hub_mirror() {
   ot_dirs_ensure
   run ot_rerank_model_pull
   [ "$status" -eq 0 ] || { echo "$output"; false; }
-  [ "$(cat "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf")" = weights ]
-  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf.part" ]
+  [ "$(cat "$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf")" = weights ]
+  [ ! -e "$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf.part" ]
   # Present: nothing is downloaded again.
   rm -rf "$HUB"
   run ot_rerank_model_pull
@@ -298,8 +298,8 @@ hub_mirror() {
   run ot_rerank_model_pull
   [ "$status" -eq 1 ]
   [[ "$output" == *"sha256 mismatch"* ]]
-  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf" ]
-  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf.part" ]
+  [ ! -e "$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf" ]
+  [ ! -e "$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf.part" ]
   # ot_models_pull goes on without it (the reranker is optional).
   ot_cli() { :; }
   run ot_models_pull lean 0
@@ -319,7 +319,7 @@ hub_mirror() {
   run ot_rerank_model_pull
   [ "$status" -eq 1 ]
   [[ "$output" == *"cannot resolve"* ]]
-  [ ! -e "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf" ]
+  [ ! -e "$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf" ]
 }
 
 @test "reranker URL in opentruffle.toml follows the model" {
@@ -329,13 +329,13 @@ hub_mirror() {
   run ot_toml_get engines rerank_url
   [ "$status" -eq 1 ]
   mkdir -p "$OT_DATA/models/rerank"
-  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  echo w >"$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf"
   ot_rerank_config_sync
   [ "$(ot_toml_get engines rerank_url)" = http://127.0.0.1:7307 ]
   [ "$(ot_toml_get engines supervisor)" = systemd ]
   ot_rerank_config_sync
   [ "$(grep -c rerank_url "$OT_CONFIG_FILE")" -eq 1 ]
-  rm "$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  rm "$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf"
   ot_rerank_config_sync
   run ! grep -q rerank_url "$OT_CONFIG_FILE"
   [ "$(ot_toml_get engines supervisor)" = systemd ]

@@ -127,8 +127,9 @@ set (`memory.current` minus the reclaimable page cache) plus the GPU allocator's
 `deploy/containers/dream-trainer.Containerfile` builds the image on Ubuntu 24.04 / Python 3.13 with
 torch 2.11.0+rocm7.13 and Triton 3.6 from TheRock's gfx1151 index, bitsandbytes 0.50.0.dev0 compiled
 for ROCm from a pinned commit, flash-linear-attention 0.5.x, transformers 5.27.1, peft 0.18.1 and
-accelerate 1.16.0, and copies llama.cpp's converter from the engine's pinned tag (`b13146`, commit
-checked) with `patches/` applied (a patch that does not apply fails the build).
+accelerate 1.16.0, and copies llama.cpp's converter from the engine's pinned tag (`b13810`, commit
+checked; block-diagonal LoRA merging for shared-input Qwen3.5/Qwen4 projections is upstreamed in
+`b13810`).
 
 The container runs as root, which rootless podman maps to the invoking user, so the bind mounts stay
 writable. Run it with `--group-add keep-groups` so that user's `video`/`render` groups reach
@@ -161,9 +162,9 @@ uv run ruff check . && uv run ruff format --check .
 uv run pytest -m llamacpp         # the real converter only
 ```
 
-Tests marked `llamacpp` run llama.cpp's real converter at tag `b13146`: from `OT_LLAMA_CPP_DIR` when
+Tests marked `llamacpp` run llama.cpp's real converter at tag `b13810`: from `OT_LLAMA_CPP_DIR` when
 set, otherwise from a sparse checkout (converter files only) fetched once into
-`$XDG_CACHE_HOME/ot-dream/llama.cpp-b13146`. `OT_LLAMA_CPP_FETCH=0` forbids the fetch; the tests
+`$XDG_CACHE_HOME/ot-dream/llama.cpp-b13810`. `OT_LLAMA_CPP_FETCH=0` forbids the fetch; the tests
 then skip locally but fail under `CI=true`, so CI can never silently stop running them.
 
 The tests build a tiny random Qwen4 (hidden 64, 3 Gated DeltaNet layers + 1 full-attention layer, 8

@@ -132,7 +132,7 @@ EOF
   grep -qx 'systemctl --user start --no-block ot-llm-core.service' "$STUB_LOG"
   # With the reranker model, the reranker starts with a profile that uses it.
   mkdir -p "$OT_DATA/models/rerank"
-  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  echo w >"$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf"
   : >"$STUB_LOG"
   run "$DEPLOY_DIR/lib/engines.sh" boot
   [ "$status" -eq 0 ] || { echo "$output"; false; }

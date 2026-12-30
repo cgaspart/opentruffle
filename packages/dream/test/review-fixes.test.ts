@@ -468,13 +468,13 @@ describe('module wiring', () => {
   });
 
   it("reads the supervisor's live profile at night start", async () => {
-    let profile: 'standard' | 'turbo' = 'standard';
+    let profile: 'standard' | 'max' = 'standard';
     h = harness({ supervisorProfile: () => profile });
     seedHistory(h);
     expect(h.dream.status().mode).toBe('weights');
-    profile = 'turbo';
+    profile = 'max';
     expect(h.dream.status().mode).toBe('disabled_profile');
-    await expect(h.dream.runNow()).rejects.toThrow(/standard profile/);
+    await expect(h.dream.runNow()).rejects.toThrow(/Weight updates require/);
     profile = 'standard';
     await runNight(h);
     expect(night(h)?.status).toBe('promoted');

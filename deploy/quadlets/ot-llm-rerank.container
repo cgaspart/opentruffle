@@ -1,4 +1,4 @@
-# opentruffle reranker: llama-server --reranking serving mxbai-rerank-large-v2
+# opentruffle reranker: llama-server --reranking serving Qwen3-Reranker-0.6B
 # Q8_0 (spec §2.1, §2.4). Optional: runs in the `standard` and `turbo`
 # profiles, not in `lean` (nor `max`). Rootless Podman Quadlet for the
 # `opentruffle` user. Port 7307 is published on loopback only; core is the only
@@ -17,7 +17,7 @@
 [Unit]
 Description=opentruffle reranker (llama-server --reranking, Vulkan)
 Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/install.md
-ConditionPathExists=/var/lib/opentruffle/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf
+ConditionPathExists=/var/lib/opentruffle/models/rerank/qwen3-reranker-0.6b-q8_0.gguf
 
 [Container]
 ContainerName=ot-llm-rerank

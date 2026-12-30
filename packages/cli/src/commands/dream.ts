@@ -300,8 +300,8 @@ failure Dream switches to insights-only mode (exit 1); on success weight updates
         }
         const config = ctx.config();
         const profile = activeProfile(config);
-        if (profile !== 'standard' && profile !== 'lean') {
-          const msg = `Dream weight updates need the standard or lean profile (active: ${profile}); nothing to test`;
+        if (profile !== 'standard' && profile !== 'lean' && profile !== 'turbo') {
+          const msg = `Dream weight updates need the standard, lean, or turbo profile (active: ${profile}); nothing to test`;
           if (ctx.json) ctx.printJson({ ok: true, skipped: true, reason: msg });
           else ctx.out(msg);
           return EXIT.ok;

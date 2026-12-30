@@ -290,6 +290,8 @@ describe('system, remote and dream', () => {
     expect((await api.call('GET /system/status')).engines[0]?.unit).toBe('ot-llm-core');
     await api.call('PUT /system/profile', { body: { profile: 'turbo' } });
     expect((await api.call('GET /system/status')).engines[0]?.unit).toBe('ot-gufo');
+    expect((await api.call('GET /dreams')).status.mode).toBe('weights');
+    await api.call('PUT /system/profile', { body: { profile: 'max' } });
     expect((await api.call('GET /dreams')).status.mode).toBe('disabled_profile');
     const v = await api.call('POST /system/airgap', { body: { on: true } });
     expect(v).toMatchObject({ on: true, nft_loaded: true, test_connect: { blocked: true } });

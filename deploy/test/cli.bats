@@ -132,7 +132,7 @@ profile_fixture() {
   chmod +x "$OT_OPT/node/bin/node"
   # The reranker model is already there (no Hub access in tests).
   mkdir -p "$OT_DATA/models/rerank"
-  echo w >"$OT_DATA/models/rerank/mxbai-rerank-large-v2.Q8_0.gguf"
+  echo w >"$OT_DATA/models/rerank/qwen3-reranker-0.6b-q8_0.gguf"
   ot_profile_apply standard >/dev/null 2>&1
   : >"$STUB_LOG"
 }

@@ -244,10 +244,10 @@ core was stopped is what core runs when it starts again.
 
 ### Reranker
 
-The optional cross-encoder reranker (`mxbai-rerank-large-v2` Q8_0, about
-1.6 GB) runs as `ot-llm-rerank` (`llama-server --reranking`, loopback port
+The optional cross-encoder reranker (`Qwen3-Reranker-0.6B` Q8_0, about
+640 MB) runs as `ot-llm-rerank` (`llama-server --reranking`, loopback port
 7307) in the `standard` and `turbo` profiles. The installer downloads its model
-in the models step: it resolves `mradermacher/mxbai-rerank-large-v2-GGUF` to a
+in the models step: it resolves `ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF` to a
 commit, downloads the file as `opentruffle` with resume into
 `/var/lib/opentruffle/models/rerank/`, and keeps it only if its sha256 matches
 the Hub's. Then it sets `[engines] rerank_url = "http://127.0.0.1:7307"` in
@@ -289,7 +289,7 @@ Each engine Quadlet runs the command line in its launch environment,
 | --- | --- |
 | `ot-llm-core` | `OT_ENGINE_ARGS` (the whole `llama-server` command line, including the Dream adapters), `OT_LORA_ARGS`, `OT_LORA_SCALES` |
 | `ot-llm-embed` | `OT_ENGINE_ARGS` |
-| `ot-gufo` | `OT_GUFO_MODEL`, `OT_GUFO_MODEL_PATH`, `OT_GUFO_MMPROJ`, `OT_GUFO_DRAFT_PATH`, `OT_GUFO_HOST`, `OT_GUFO_PORT`, `OT_GUFO_SLOTS`, `OT_GUFO_EXTRA_ARGS` |
+| `ot-gufo` | `OT_GUFO_MODEL`, `OT_GUFO_MODEL_PATH`, `OT_GUFO_MMPROJ`, `OT_GUFO_DRAFT_PATH`, `OT_GUFO_CONTEXT`, `OT_GUFO_HOST`, `OT_GUFO_PORT`, `OT_GUFO_SLOTS`, `OT_GUFO_LORA_ARGS`, `OT_LORA_SCALES`, `OT_GUFO_EXTRA_ARGS` |
 
 Core's engine supervisor rewrites the file before every engine start, from
 the profile, `models/manifest.json` (the first shard of the profile's quant)
