@@ -141,6 +141,32 @@ had 0 held-out items on this history). No private prompts or conversation text a
 | `hermes_fc` | generation (pt ↑) | 100 | 60.00% | 67.00% | +7.00 pt | 2.81 | improved |
 | `authorship_margin` | personalization (margin ↑) | 12 | −2.519 | −2.462 | +0.057 | 0.118 | neutral |
 
+#### Engine & reranker upgrades (`v0.2.2`, 30 December 2026)
+
+Measured on Strix Halo (**AMD Ryzen AI MAX+ 395 / Radeon 8060S**, 122 GiB RAM, 61.1 GiB GTT cap,
+Linux `7.0.0-56-generic`) serving `Qwen4-35B-A3B UD-Q6_K_XL` (52.2 GB) + `mmproj-BF16.gguf`
+alongside `ot-llm-embed` (`harrier-oss-v1-0.6b.Q8_0.gguf`):
+
+| Configuration (`Qwen4-35B-A3B UD-Q6_K_XL`) | GTT (+embed) | 3.2K cold prefill (TTFT) | 3.2K prose decode | Code decode (TTFT) | 4-stream aggregate |
+| --- | --- | --- | --- | --- | --- |
+| `llama-vulkan:b13146` (MTP-2 baseline) | 53.84 GiB | 1,183 tok/s (2,758 ms) | 63.3 tok/s | 80.7 tok/s (372 ms) | 104.6 tok/s (7.65 s) |
+| `llama-vulkan:b13810` (MTP-2, `standard`) | 51.31 GiB | 1,210 tok/s (2,652 ms) | 66.6 tok/s | 82.5 tok/s (420 ms) | 132.7 tok/s (6.03 s) |
+| `llama-vulkan:b13810` + Dream 220-pair LoRA (`scale=1`) | 51.31 GiB | 1,102 tok/s (2,912 ms) | 58.5 tok/s | 65.6 tok/s (466 ms) | 104.9 tok/s (7.63 s) |
+| `llama-vulkan:b13810` + DFlash2 (`Q8_0` / `Q4_K_M`) | 50.8–51.0 GiB | 1,169–1,239 tok/s | 30.6–36.6 tok/s | 48.6–49.1 tok/s | 73.0–95.7 tok/s |
+| `Gufo 0.45.0` (ROCm, `--context 131072`, no draft) | 45.44 GiB | 2,250 tok/s (1,424 ms) | 62.5 tok/s | 64.4 tok/s (130 ms) | 137.9 tok/s (5.80 s) |
+| `Gufo 0.45.0` + DFlash2 (`turbo`) | 46.74 GiB | 2,246 tok/s (1,431 ms) | 103.3 tok/s | 182.1 tok/s (133 ms) | 216.2 tok/s (3.70 s) |
+| `Gufo 0.45.0` + DFlash2 + Dream LoRA (`scale=0`) | 46.94 GiB | 2,251 tok/s (1,423 ms) | 97.0 tok/s | 173.8 tok/s (127 ms) | 220.3 tok/s (3.63 s) |
+| `Gufo 0.45.0` + DFlash2 + Dream LoRA (`scale=1`) | 46.94 GiB | 1,951 tok/s (1,642 ms) | 84.9 tok/s | 154.7 tok/s (132 ms) | 203.4 tok/s (3.93 s) |
+
+- **Dream LoRA on Gufo `0.45.0`:** Dropping `in_proj_a`/`in_proj_b` (`ssm_beta_alpha`, 220 tensor pairs)
+  makes Qwen4 Dream adapters portable across `llama.cpp` and `Gufo`. Live `scripts/dream-probe.py --check-effect`
+  on Gufo passed 5/5 (100% base & adapted, `max_abs_repeat_difference = 0.0`, `max_abs_adapter_difference = 0.391–2.317`)
+  and `contract.real.test.ts` passed 9/9 (1 slot-save skipped).
+- **Reranker live `/v1/rerank` verification (`llama-vulkan:b13810`):** `mxbai-rerank-large-v2.Q8_0.gguf`
+  logged a pooling warning (`default [-1], [4] specified`) and produced inverted rankings on `POST /v1/rerank`.
+  `ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF` (639 MB) loaded cleanly with exact separation (`0.9983` vs `0.00002`)
+  in `171 ms` (4 docs) and `829 ms` (40 docs).
+
 ### How to collect reproducible hardware benchmarks
 
 On an installed opentruffle box:

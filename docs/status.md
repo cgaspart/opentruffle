@@ -35,7 +35,7 @@ Reports from people with the hardware are the most useful contribution the proje
 | Area | Tested with | Not yet verified on hardware |
 | --- | --- | --- |
 | Agent, memory, proactive, map, apps, connectors, notify, ambient, server, CLI | Vitest unit and integration tests against in-memory SQLite with sqlite-vec and [`mock-llm`](../packages/mock-llm) | Behaviour with the real Qwen4-35B-A3B: tool-calling quality, latency, and the quality of triage, reflection, Map labels and Dream lessons |
-| Inference clients and supervisor | A contract suite that runs against `mock-llm` and real servers (`pnpm test:real`); `llama.cpp` Vulkan `b13146`, prefill/decode benchmark, KV memory budget, and LoRA hot-swap verified on Strix Halo | Gufo/ROCm serving, restart into 1M-token long-context mode |
+| Inference clients and supervisor | A contract suite that runs against `mock-llm` and real servers (`pnpm test:real`); `llama.cpp` Vulkan `b13810`, Gufo `0.45.0` ROCm + Qwen4 DFlash2 + Dream LoRA hot-swap/per-request `lora`, `Qwen3-Reranker-0.6B` live `/v1/rerank`, prefill/decode benchmarks, and KV memory budget verified on Strix Halo | Restart into 1M-token long-context mode; `max` profile (`Qwen3.8-Flash-Next`) on hardware |
 | Dream orchestrator | State-machine tests with `FakeSupervisor` and `FakeTrainer`; lint and gate maths; real `ot dream doctor` smoke test, user wake/checkpoint resume, and a full 18-metric real-conversation night (engine stop → train → GGUF export → live `ifeval`/`hermes_fc` → fail-closed gate → recovery) verified on Strix Halo | Completing nights 2–7 and observing a real promoted adapter across the 7-night experiment |
 | Dream trainer (Python) | `uv run pytest` on CPU with a tiny random Qwen4 model plus real ROCm `gfx1151` NF4 QLoRA smoke test and full Night 1 run (7 steps @ 8K tokens, budgeted round-robin teacher pass, all 15 batched likelihood suites + 4K chunked `needle_16k_ll` + personalization, persistent eval caching, GGUF LoRA export) | CUDA trainer image on NVIDIA hardware; multi-night cumulative consolidation runs |
 | Speech | sherpa-onnx on CPU (macOS and Linux) with small WAV fixtures | Nothing GPU-bound (it is CPU-only); speed on the box's CPU next to a loaded GPU is unmeasured |
@@ -98,9 +98,9 @@ was found on hardware.
   exists. Installing an app from a local folder, a git URL, an OCI image or a remote MCP URL works.
 - **The defaults point at this project**: `cgaspart/opentruffle` on GitHub and `ghcr.io/cgaspart`.
   Set `OT_GITHUB_REPO=<owner>/opentruffle` when you install from a fork.
-- **Gufo is untested.** Its image is based on upstream's own runtime image and passes the flags that
-  version documents, but no model has been loaded with it yet. Gufo 0.40.0 documents only the Q4
-  weights of Qwen4 35B-A3B, and the `turbo` profile loads Q6.
+- **Gufo `turbo` (`Qwen4-35B-A3B UD-Q6_K_XL` + DFlash2 + Dream LoRA) is verified on Strix Halo**
+  with Gufo `0.45.0` ([benchmarks.md](benchmarks.md#measured)); the `max` profile
+  (`Qwen3.8-Flash-Next`) has not been loaded on hardware yet.
 - **`install.sh` carries the key it verifies the release with.** A downloaded `install.sh` must
   itself be verified against a key you got somewhere else
   ([install.md](install.md#install)).
@@ -177,9 +177,10 @@ was found on hardware.
 - **Dream enforces a 10 GiB free-disk pre-check before starting a night or smoke test**, and skips
   cleanly without stopping engines when space is below that floor; however, previously kept adapters
   are still retained until you remove them.
-- **The `turbo` and `max` profiles cannot serve Dream's adapters** (Gufo has no LoRA support), so
-  adapters are inactive there. Long-context jobs larger than one conversation slot also need the
-  `standard` or `lean` profile.
+- **The `max` profile cannot serve Dream's adapters** (its base model is `Qwen3.8-Flash-Next`, not
+  `Qwen4-35B-A3B`), so adapters are inactive there. The `turbo` profile (`Gufo 0.45.0` + `Qwen4-35B-A3B`)
+  now supports Dream LoRA adapters. Long-context jobs larger than one conversation slot still need
+  the `standard` or `lean` profile.
 - **If the model code for the base checkpoint is not built into the installed transformers
   version**, the trainer runs the code shipped inside the checkpoint directory
   (`OT_DREAM_TRUST_REMOTE_CODE`, default `auto`). It does so in the trainer container, which has

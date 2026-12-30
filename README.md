@@ -248,7 +248,7 @@ flowchart LR
     subgraph engines["Engines (Quadlets, loopback only)"]
       llm["ot-llm-core :7301<br/>llama.cpp Vulkan<br/>Qwen4-35B-A3B + LoRA"]
       emb["ot-llm-embed :7302<br/>harrier-oss-v1-0.6b"]
-      rr["ot-llm-rerank :7307<br/>mxbai-rerank (optional)"]
+      rr["ot-llm-rerank :7307<br/>Qwen3-Reranker-0.6B (optional)"]
       gufo["ot-gufo :7303<br/>(turbo / max profiles)"]
     end
 
