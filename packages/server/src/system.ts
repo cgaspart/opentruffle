@@ -33,7 +33,8 @@ import {
   type StorageStatus,
   type SystemStatus,
 } from '@opentruffle/shared';
-import { type CommandRunner, commandError } from './commands.js';
+import { z } from 'zod';
+import { type CommandResult, type CommandRunner, commandError } from './commands.js';
 
 /**
  * The supervisor the server drives: the contract's ProfileSupervisor (Supervisor plus profile
@@ -46,25 +47,39 @@ export function caFingerprint(cert: Buffer | string): string {
   return createHash('sha256').update(new X509Certificate(cert).raw).digest('hex');
 }
 
-/**
- * Whether `tailscale serve status --json` (a ServeConfig) proxies HTTPS :443 at `/` to `target`.
- * Empty or unparsable output counts as "not served".
- */
-export function servesTarget(json: string, target: string): boolean {
-  let cfg: {
-    TCP?: Record<string, { HTTPS?: boolean }>;
-    Web?: Record<string, { Handlers?: Record<string, { Proxy?: string }> }>;
-  };
+// Only inspect the parts of ServeConfig that a change to the HTTPS root can affect.
+const webHandler = z.object({ Proxy: z.string().optional() });
+const serveConfig = z.object({
+  TCP: z.record(z.string(), z.object({ HTTPS: z.boolean().optional() })).optional(),
+  Web: z.record(z.string(), z.object({ Handlers: z.record(z.string(), webHandler) })).optional(),
+  AllowFunnel: z.record(z.string(), z.boolean()).optional(),
+});
+
+/** Tailscale reports a fresh configuration as null. Unreadable state is never permission to write. */
+export function serveRoute(json: string, target: string) {
+  let cfg: z.infer<typeof serveConfig>;
   try {
-    cfg = JSON.parse(json.trim() || '{}');
+    cfg = serveConfig.parse(JSON.parse(json) ?? {});
   } catch {
-    return false;
+    return null;
   }
-  if (!cfg || typeof cfg !== 'object') return false;
+  const funnel = Object.entries(cfg.AllowFunnel ?? {}).some(([host, on]) => host.endsWith(':443') && on);
+  const roots = Object.entries(cfg.Web ?? {})
+    .filter(([host]) => host.endsWith(':443'))
+    .map(([, web]) => web.Handlers['/'])
+    .filter(Boolean);
   const norm = (u: string) => u.replace(/\/+$/, '');
-  if (cfg.TCP?.['443'] && cfg.TCP['443'].HTTPS !== true) return false;
-  return Object.entries(cfg.Web ?? {}).some(
-    ([hostPort, web]) => hostPort.endsWith(':443') && norm(web?.Handlers?.['/']?.Proxy ?? '') === norm(target),
+  const https = !cfg.TCP?.['443'] || cfg.TCP['443'].HTTPS === true;
+  const ours = https && roots.length === 1 && norm(roots[0]?.Proxy ?? '') === norm(target);
+  return { ours, available: https && !funnel && roots.length === 0, funnel };
+}
+
+function checkTailscalePermission(r: CommandResult): void {
+  if (r.code === 0 || !/sudo tailscale|access denied|permission denied/i.test(r.stderr + r.stdout)) return;
+  throw new SystemError(
+    502,
+    'tailscale_failed',
+    'Tailscale access denied. On a Linux desktop, run ./install.sh tailscale from the OpenTruffle checkout as your desktop user, then retry.',
   );
 }
 
@@ -464,7 +479,7 @@ export class SystemService {
     if (r.code !== 0) throw new SystemError(502, 'systemctl_failed', commandError('systemctl', args, r));
   }
 
-  /** `POST /system/airgap`: marker, nftables unit, Tailscale reset & down, then verify. */
+  /** `POST /system/airgap`: marker, nftables unit, remove the app route and take the appliance offline, then verify. */
   async setAirgap(on: boolean, o: { syncOnly?: boolean } = {}): Promise<AirgapVerify> {
     return this.withNetworkLock(async () => {
       const marker = airgapMarker(this.d.config.data_dir);
@@ -497,17 +512,13 @@ export class SystemService {
         this.serving = false;
         this.remoteUrlCache = null;
         this.d.onAirgapEnable?.();
-        if (this.d.settings.get('remote').enabled) {
-          this.d.settings.set('remote', { ...this.d.settings.get('remote'), enabled: false });
-        }
+        const remote = this.d.settings.get('remote');
+        if (remote.enabled) this.d.settings.set('remote', { ...remote, enabled: false });
         await this.serveInflight?.catch(() => false);
+        if (!o.syncOnly && (this.systemd || remote.enabled)) {
+          await this.removeServe().catch((err) => this.d.log.warn('tailscale serve cleanup failed', { err }));
+        }
         if (this.systemd && !o.syncOnly) {
-          const reset = await this.d.run('tailscale', ['serve', 'reset'], { timeoutMs: 30_000 });
-          if (reset.code !== 0 && reset.code !== 127) {
-            this.d.log.warn('tailscale serve reset failed', {
-              detail: commandError('tailscale', ['serve', 'reset'], reset),
-            });
-          }
           const r = await this.d.run('tailscale', ['down'], { timeoutMs: 30_000 });
           if (r.code !== 0 && r.code !== 127)
             this.d.log.warn('tailscale down failed', { detail: commandError('tailscale', ['down'], r) });
@@ -559,6 +570,7 @@ export class SystemService {
   private remoteUrlCache: string | null = null;
   /** `tailscale serve` is known to proxy the tailnet's :443 to core (reset when the node stops). */
   private serving = false;
+  private removingServe = false;
   private serveInflight: Promise<boolean> | null = null;
   private lastServeError: string | null = null;
   private remoteTimer: ReturnType<typeof setInterval> | null = null;
@@ -580,6 +592,7 @@ export class SystemService {
    * `tailscale serve --bg --https=443 <core>` when it is missing. One attempt at a time.
    */
   private ensureServe(): Promise<boolean> {
+    if (this.removingServe) return Promise.resolve(false);
     if (this.serving) return Promise.resolve(true);
     this.serveInflight ??= this.applyServe(this.remoteGen).finally(() => {
       this.serveInflight = null;
@@ -592,29 +605,47 @@ export class SystemService {
     return gen === this.remoteGen && this.d.settings.get('remote').enabled && !this.d.settings.get('airgap');
   }
 
+  private async runServe(...params: string[]) {
+    const args = ['serve', ...params];
+    const status = params[0] === 'status';
+    const r = await this.d.run('tailscale', args, { timeoutMs: status ? 15_000 : 30_000 });
+    if (status && r.code === 127) return null;
+    checkTailscalePermission(r);
+    if (r.code !== 0) throw new SystemError(502, 'tailscale_failed', commandError('tailscale', args, r));
+    return r.stdout;
+  }
+
+  private async readServeRoute() {
+    const json = await this.runServe('status', '--json');
+    if (json === null) return null;
+    const route = serveRoute(json, this.serveTarget());
+    if (!route) throw new SystemError(502, 'tailscale_failed', 'Could not read Tailscale Serve configuration.');
+    return route;
+  }
+
+  private async removeServe(): Promise<void> {
+    if (!(await this.readServeRoute())?.ours) return;
+    // Without an explicit path, `off` can remove every handler on this port.
+    await this.runServe('--https=443', '--set-path=/', 'off');
+  }
+
   private async applyServe(gen: number): Promise<boolean> {
     const target = this.serveTarget();
-    const st = await this.d.run('tailscale', ['serve', 'status', '--json'], { timeoutMs: 15_000 });
-    if (!this.remoteWanted(gen)) return false;
-    if (st.code === 0 && servesTarget(st.stdout, target)) {
-      this.serving = true;
-      this.lastServeError = null;
-      return true;
-    }
-    const args = ['serve', '--bg', '--https=443', target];
-    const r = await this.d.run('tailscale', args, { timeoutMs: 30_000 });
-    if (r.code !== 0) {
-      this.lastServeError = commandError('tailscale', args, r);
+    try {
+      const route = await this.readServeRoute();
+      if (!this.remoteWanted(gen)) return false;
+      if (!route) throw new Error('Tailscale is not installed');
+      if (route.funnel)
+        throw new Error('Tailscale Funnel makes port 443 public. Turn off Funnel before enabling private access.');
+      if (!route.ours) {
+        if (!route.available) throw new Error('Another service uses the Tailscale HTTPS root on port 443.');
+        await this.runServe('--bg', '--https=443', target);
+        // Both off paths wait for this call before checking and removing the route.
+        if (!this.remoteWanted(gen)) return false;
+      }
+    } catch (err) {
+      this.lastServeError = err instanceof Error ? err.message : String(err);
       this.d.log.warn('tailscale serve failed', { detail: this.lastServeError });
-      return false;
-    }
-    if (!this.remoteWanted(gen)) {
-      // Turned off while `serve` ran: undo it rather than serve the box against the switch.
-      const reset = await this.d.run('tailscale', ['serve', 'reset'], { timeoutMs: 30_000 });
-      if (reset.code !== 0)
-        this.d.log.warn('tailscale serve reset failed', {
-          detail: commandError('tailscale', ['serve', 'reset'], reset),
-        });
       return false;
     }
     this.d.log.info('remote access is served on the tailnet', { target });
@@ -650,6 +681,7 @@ export class SystemService {
     this.lastUpAt = this.d.clock.now();
     const args = ['up', '--json', '--timeout=20s', ...(login ? [`--login-server=${login}`] : [])];
     const r = await this.d.run('tailscale', args, { timeoutMs: 30_000 });
+    checkTailscalePermission(r);
     if (r.code !== 0 && r.code !== 127)
       this.d.log.warn('tailscale up failed', { detail: commandError('tailscale', args, r) });
     try {
@@ -725,7 +757,7 @@ export class SystemService {
 
   /**
    * `POST /system/remote`: on runs `tailscale up` when the node is not signed in, then
-   * `tailscale serve --bg --https=443` once it runs; off runs `tailscale serve reset`.
+   * `tailscale serve --bg --https=443` once it runs; off removes only the matching HTTPS root.
    * Passing `loginServer: null` explicitly clears a saved Headscale server URL.
    */
   async setRemote(on: boolean, loginServer?: string | null): Promise<RemoteStatus> {
@@ -753,14 +785,16 @@ export class SystemService {
       }
       const login = nextLogin ?? undefined;
       if (!on) {
-        // A serve started before this discards itself (applyServe); wait for one in flight so the
-        // reset below runs after it.
+        // Block new status polls from recreating the route while removal is in progress.
         this.remoteGen++;
         this.pendingLogin = null;
-        await this.serveInflight?.catch(() => false);
-        const r = await this.d.run('tailscale', ['serve', 'reset'], { timeoutMs: 30_000 });
-        if (r.code !== 0 && r.code !== 127)
-          throw new SystemError(502, 'tailscale_failed', commandError('tailscale', ['serve', 'reset'], r));
+        this.removingServe = true;
+        try {
+          await this.serveInflight?.catch(() => false);
+          await this.removeServe();
+        } finally {
+          this.removingServe = false;
+        }
         this.serving = false;
         this.remoteUrlCache = null;
         this.d.settings.set('remote', { enabled: false, login_server: nextLogin });

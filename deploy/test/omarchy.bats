@@ -93,7 +93,7 @@ setup() {
 @test "root ./install.sh desktop --dry-run plans config, CLI, systemd unit and Omarchy web app" {
   local fake_home="$TEST_ROOT/desktop-home"
   mkdir -p "$fake_home"
-  ot_stub node pnpm systemctl omarchy-webapp-install
+  ot_stub node pnpm systemctl omarchy-webapp-install tailscale sudo
   STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
   STUB_BODY_pnpm='[ "$1" = "--version" ] && echo 10.34.9'
   export STUB_BODY_node STUB_BODY_pnpm
@@ -111,6 +111,9 @@ setup() {
   [[ "$output" == *"OT_UPDATE_UNIT=user:opentruffle-local-update.service"* ]]
   [[ "$output" == *"opentruffle-local-update.service"* ]]
   [[ "$output" == *"omarchy-webapp-install opentruffle http://127.0.0.1:7300 opentruffle"* ]]
+  [[ "$output" == *"./install.sh tailscale"* ]]
+  [[ "$output" != *"set --operator="* ]]
+  [[ "$(stub_calls)" != *"sudo "* && "$(stub_calls)" != *"tailscale "* ]]
   # Voice models, web search and the browser are part of a desktop install.
   [[ "$output" == *"ot models pull --only stt,vad,tts"* ]]
   [[ "$output" == *"containers/browser.Containerfile"* ]]
@@ -128,6 +131,63 @@ setup() {
   [ ! -e "$fake_home/.config/opentruffle" ]
   [ ! -e "$fake_home/.config/containers" ]
   [ ! -e "$fake_home/.local/bin/ot" ]
+}
+
+stub_desktop_tailscale() {
+  ot_stub id tailscale sudo pnpm systemctl
+  export STUB_BODY_id='case "$1" in -u) echo 1001 ;; -un) echo alex ;; -gn) echo users ;; esac'
+  export STUB_BODY_tailscale='[ "$*" = "debug prefs" ] || exit 1; echo "$TEST_PREFS"'
+  export TEST_PREFS='{"WantRunning":true}'
+}
+
+@test "desktop --tailscale-operator dry-run shows the permission change without running it" {
+  stub_desktop_tailscale
+  ot_stub node
+  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  export STUB_BODY_pnpm='[ "$1" = "--version" ] && echo 10.34.9'
+  run env HOME="$TEST_ROOT/home" bash "$REPO_ROOT/install.sh" --dry-run --no-desktop --no-voice --no-web --tailscale-operator
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"+ sudo tailscale set --operator=alex"* ]]
+  [[ "$(stub_calls)" != *"sudo "* && "$(stub_calls)" != *"tailscale "* ]]
+}
+
+@test "install.sh tailscale grants the current desktop user permission without publishing or reinstalling" {
+  stub_desktop_tailscale
+  run env USER=another bash "$REPO_ROOT/install.sh" tailscale
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  grep -qx 'sudo tailscale set --operator=alex' "$STUB_LOG"
+  [[ "$(stub_calls)" != *"pnpm "* && "$(stub_calls)" != *"systemctl "* ]]
+  [[ "$(stub_calls)" != *"tailscale serve"* && "$(stub_calls)" != *"tailscale up"* ]]
+
+  : >"$STUB_LOG"
+  export TEST_PREFS='{"OperatorUser":"alex"}'
+  run bash "$REPO_ROOT/install.sh" tailscale
+  [ "$status" -eq 0 ]
+  [[ "$(stub_calls)" != *"sudo "* ]]
+}
+
+@test "desktop Tailscale setup preserves another operator and fails closed on unreadable preferences" {
+  stub_desktop_tailscale
+  local prefs
+  for prefs in '{"OperatorUser":"someone-else"}' 'bad json' 'null' ''; do
+    export TEST_PREFS="$prefs"
+    run bash "$REPO_ROOT/install.sh" tailscale --yes
+    [ "$status" -ne 0 ]
+    [[ "$(stub_calls)" != *"sudo "* ]]
+  done
+}
+
+@test "desktop Tailscale setup reports a denied sudo and never runs as root" {
+  stub_desktop_tailscale
+  export STUB_BODY_sudo='exit 1'
+  run bash "$REPO_ROOT/install.sh" tailscale
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"sudo tailscale set --operator=alex"* ]]
+  : >"$STUB_LOG"
+  export STUB_BODY_id='echo 0'
+  run bash "$REPO_ROOT/install.sh" tailscale
+  [ "$status" -ne 0 ]
+  [[ "$(stub_calls)" != *"sudo "* ]]
 }
 
 @test "root ./install.sh desktop --no-web --no-voice leaves the containers and voice models out" {
