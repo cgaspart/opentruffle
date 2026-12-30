@@ -3,6 +3,19 @@
  * here stops under prefers-reduced-motion.
  */
 
+.ot-fold-cards,
+.ot-card-column {
+  gap: var(--card-gap);
+}
+.ot-fold-cards[data-columns="1"] {
+  flex-direction: column;
+  align-items: stretch;
+  reading-flow: flex-visual;
+}
+.ot-fold-cards[data-columns="1"] > .ot-card-column {
+  display: contents;
+}
+
 .ot-drift {
   animation: ot-card-drift var(--drift-dur, 9s) ease-in-out var(--drift-delay, 0s) infinite alternate;
   will-change: transform;
@@ -10,6 +23,17 @@
 .ot-drift:hover,
 .ot-drift:focus-within {
   animation-play-state: paused;
+}
+
+@media (pointer: coarse) {
+  .ot-drift {
+    animation: none;
+    will-change: auto;
+  }
+  .ot-fold-cards,
+  .ot-card-column {
+    row-gap: 12px;
+  }
 }
 @keyframes ot-card-drift {
   from {
@@ -99,5 +123,54 @@
   }
   .ot-bars.is-playing > span:nth-child(2) {
     height: 60%;
+  }
+}
+
+/* The header and Ask bar remain reachable even after a long reply or a keyboard resize. */
+.card-focus-backdrop {
+  background:
+    radial-gradient(ellipse at top left, color-mix(in oklab, var(--peach) 20%, transparent), transparent 55%),
+    radial-gradient(ellipse at bottom right, color-mix(in oklab, var(--violet) 16%, transparent), transparent 60%),
+    var(--canvas);
+}
+.card-focus-layout {
+  max-width: 640px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.card-focus-detail,
+.card-focus-replies {
+  padding: 8px 4px 12px;
+}
+@media (width >= 50rem) {
+  .card-focus-layout {
+    max-width: 1100px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: clamp(16px, 3vw, 40px);
+  }
+  .card-focus-scroll {
+    display: contents;
+  }
+  .card-focus-detail,
+  .card-focus-replies {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    min-height: 0;
+  }
+  .card-focus-detail {
+    grid-row: 2 / 4;
+  }
+  .card-focus-replies {
+    grid-column: 2;
+    display: flex;
+    flex-direction: column;
+  }
+  .card-focus-replies > div {
+    margin-block: auto;
+  }
+  .card-focus-hint svg {
+    display: block;
+  }
+  .card-focus-ask {
+    grid-column: 2;
   }
 }

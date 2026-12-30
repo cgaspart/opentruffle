@@ -154,6 +154,29 @@ test.describe('Map', () => {
     await expect(page.getByTestId('map-answer')).toContainText('Nothing on the map matched that.');
   });
 
+  test('search stays usable over a live answer and landscape keyboard on Duo @mobile', async ({ page, mock }) => {
+    await page.setViewportSize({ width: 951, height: 585 });
+    await openMap(page, mock);
+    await page.getByTestId('map-ask-input').fill('what about the press release embargo?');
+    await page.getByTestId('map-ask-send').click();
+    const sheet = page.getByTestId('map-answer');
+    await expect(sheet).toHaveAttribute('data-phase', 'done');
+    await page.getByTestId('map-search-open').click();
+    // The shell publishes these when the keyboard covers 260px of the visual viewport.
+    await page.evaluate(() => {
+      document.documentElement.setAttribute('data-keyboard-open', '');
+      document.documentElement.style.setProperty('--keyboard-inset', '260px');
+    });
+    await page.getByTestId('map-search-input').fill('billboard');
+    const first = page.getByTestId('map-search-result').first();
+    await expect(first).toBeInViewport({ ratio: 0.99 });
+    const box = (await first.boundingBox())!;
+    expect(box.y + box.height).toBeLessThan(325);
+    await page.getByRole('button', { name: 'Close search' }).click();
+    await expect(sheet).toBeVisible();
+    await expect(sheet).toContainText('You were working on the spring launch');
+  });
+
   test('search lists matches across everything and zooms to a pick', async ({ page, mock }) => {
     await openMap(page, mock);
     await page.keyboard.press('/');
@@ -168,6 +191,66 @@ test.describe('Map', () => {
     await expect(page.getByTestId('item-peek-title')).toHaveText('Studio lease renewal');
     await expect(current(page)).toHaveText('Studio');
     await expect(page.getByTestId('constellation-card').filter({ hasText: 'Studio lease renewal' })).toBeVisible();
+  });
+
+  test('keyboard search can revisit a match and never opens a stale result', async ({ page, mock }) => {
+    await openMap(page, mock);
+    await page.keyboard.press('/');
+    const input = page.getByTestId('map-search-input');
+    const results = page.getByTestId('map-search-result');
+    await input.fill('studio');
+    await expect(results.nth(1)).toBeVisible();
+    const id = await results.nth(1).getAttribute('data-item-id');
+    await input.press('ArrowDown');
+    await expect(results.first()).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(results.nth(1)).toBeFocused();
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: 'Back to results' }).click();
+    await expect(input).toHaveValue('studio');
+    await expect(results.nth(1)).toHaveAttribute('data-item-id', id!);
+    await expect(results.nth(1)).toBeFocused();
+    await input.fill('billboard');
+    await input.press('Enter');
+    await expect(results.first()).toContainText('Billboard mockup');
+    await input.press('Enter');
+    await expect(page.getByTestId('item-peek-title')).toHaveText('Billboard mockup');
+  });
+
+  test('a dense topic is browsable without zoom or a keyboard across phone and Duo sizes @mobile', async ({
+    page,
+    mock,
+  }) => {
+    await page.setViewportSize({ width: 382, height: 812 });
+    await page.request.post('/__mock/map', { data: { crowded: true } });
+    await openMap(page, mock, '/map?c=chat');
+    await breadcrumb(page).getByRole('button', { name: 'List items in Team chat' }).click();
+    const rows = page.getByTestId('map-search-result');
+    const panel = page.getByTestId('map-search');
+    await expect(rows).toHaveCount(19);
+    await expect(rows.first()).toBeFocused();
+    for (const viewport of [
+      { width: 382, height: 812 },
+      { width: 626, height: 890 },
+      { width: 669, height: 867 },
+      { width: 951, height: 585 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await expect(panel).toBeInViewport({ ratio: 0.99 });
+      await expect(page.getByTestId('map-search-input')).not.toBeFocused();
+      const box = (await panel.boundingBox())!;
+      const ask = (await page.getByTestId('map-ask-input').boundingBox())!;
+      expect(box.y + box.height).toBeLessThan(ask.y);
+      expect((await rows.first().boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    }
+    await rows.last().click();
+    await expect(page.getByTestId('item-peek-title')).toBeVisible();
+    await page.getByRole('button', { name: 'Back to results' }).click();
+    await expect(rows.last()).toBeFocused();
+    await expect(rows.last()).toBeInViewport({ ratio: 0.99 });
+    await panel.getByRole('button', { name: 'Close search' }).click();
+    await expect(panel).toHaveCount(0);
+    await expect(current(page)).toHaveText('Team chat');
   });
 
   test('a rebuild refreshes the map', async ({ page, mock }) => {

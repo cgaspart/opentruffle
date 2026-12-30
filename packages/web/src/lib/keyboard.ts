@@ -19,18 +19,14 @@ export function keyboardInset(
   return inset >= MIN_KEYBOARD_PX ? inset : 0;
 }
 
-let activeKeyboardWatchers = 0;
-
 /**
- * Keeps `--keyboard-inset` on <html> at the keyboard's height (0 without one), so fixed bottom UI
- * (the bottom bar, Convo's message list, dialogs, CardFocus) can stay above it. Safe to call in
- * multiple mounted components; only the last unmount removes the CSS variable.
+ * RootLayout owns one viewport listener for the bottom bar, message list, dialogs and CardFocus.
+ * Track keyboard visibility separately since Safari can pan the page above the keyboard.
  */
 export function useKeyboardInset(): void {
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
-    activeKeyboardWatchers += 1;
     const root = document.documentElement;
     let last = -1;
     let raf = 0;
@@ -44,6 +40,10 @@ export function useKeyboardInset(): void {
     };
     const update = () => {
       const inset = keyboardInset(vv, window.innerHeight);
+      root.toggleAttribute(
+        'data-keyboard-open',
+        Math.abs(vv.scale - 1) <= 0.01 && window.innerHeight - vv.height >= MIN_KEYBOARD_PX,
+      );
       if (inset === last) return;
       last = inset;
       root.style.setProperty('--keyboard-inset', `${inset}px`);
@@ -74,11 +74,8 @@ export function useKeyboardInset(): void {
       window.removeEventListener('resize', update);
       window.removeEventListener('orientationchange', onOrientation);
       orientation?.removeEventListener?.('change', onOrientation);
-      activeKeyboardWatchers -= 1;
-      if (activeKeyboardWatchers <= 0) {
-        activeKeyboardWatchers = 0;
-        root.style.removeProperty('--keyboard-inset');
-      }
+      root.removeAttribute('data-keyboard-open');
+      root.style.removeProperty('--keyboard-inset');
     };
   }, []);
 }

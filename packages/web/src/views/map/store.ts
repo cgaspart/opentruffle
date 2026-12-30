@@ -23,7 +23,7 @@ export interface CreateState {
 
 interface MapUiState {
   /** The item open in the peek panel (with its details when already known). */
-  peek: { id: string; item: MapItem | null } | null;
+  peek: { id: string; item: MapItem | null; query?: string | undefined } | null;
   /** Ask matches (kept until the answer sheet is closed). */
   askHighlight: string[];
   /** The ask's focus cluster (its label is drawn in the accent colour). */
@@ -31,6 +31,8 @@ interface MapUiState {
   answer: AnswerState | null;
   searchOpen: boolean;
   searchQuery: string;
+  /** Browse the current topic or return to a picked result without opening the keyboard. */
+  browse: { itemId?: string } | null;
   /** Search result ids highlighted while the panel shows them. */
   searchHighlight: string[];
   /** Prefill for the ask bar ("Ask about this" from a peek). */
@@ -42,12 +44,13 @@ interface MapUiState {
   /** A proposed project's candidates (highlighted while the create panel shows them). */
   projectHighlight: string[];
 
-  openPeek(id: string, item?: MapItem | null): void;
+  openPeek(id: string, item?: MapItem | null, query?: string): void;
   closePeek(): void;
   setAsk(highlight: string[], focus: string | null, answer: AnswerState | null): void;
   setAnswer(answer: AnswerState | null): void;
   clearAsk(): void;
   setSearchOpen(open: boolean): void;
+  browseItems(query?: string, itemId?: string): void;
   setSearchQuery(q: string): void;
   setSearchHighlight(ids: string[]): void;
   draftAsk(text: string): void;
@@ -69,6 +72,7 @@ const initial = {
   answer: null,
   searchOpen: false,
   searchQuery: '',
+  browse: null,
   searchHighlight: [],
   askDraft: null,
   fly: null,
@@ -78,7 +82,7 @@ const initial = {
 
 export const useMapUi = create<MapUiState>((set) => ({
   ...initial,
-  openPeek: (id, item = null) => set({ peek: { id, item }, create: null, projectHighlight: [] }),
+  openPeek: (id, item = null, query) => set({ peek: { id, item, query }, create: null, projectHighlight: [] }),
   closePeek: () => set({ peek: null }),
   setAsk: (askHighlight, askFocus, answer) => set({ askHighlight, askFocus, answer }),
   setAnswer: (answer) => set({ answer }),
@@ -86,9 +90,18 @@ export const useMapUi = create<MapUiState>((set) => ({
   setSearchOpen: (searchOpen) =>
     set(
       searchOpen
-        ? { searchOpen, create: null, projectHighlight: [] }
-        : { searchOpen, searchHighlight: [], searchQuery: '' },
+        ? { searchOpen, browse: null, create: null, projectHighlight: [] }
+        : { searchOpen, browse: null, searchHighlight: [], searchQuery: '' },
     ),
+  browseItems: (searchQuery = '', itemId) =>
+    set({
+      searchOpen: true,
+      searchQuery,
+      browse: itemId ? { itemId } : {},
+      peek: null,
+      create: null,
+      projectHighlight: [],
+    }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setSearchHighlight: (searchHighlight) => set({ searchHighlight }),
   draftAsk: (text) => set({ askDraft: { text, nonce: ++nonce } }),
@@ -98,6 +111,7 @@ export const useMapUi = create<MapUiState>((set) => ({
     set({
       create: { mode, name: prefill.name ?? '', query: prefill.query ?? '', nonce: ++nonce },
       searchOpen: false,
+      browse: null,
       searchHighlight: [],
       searchQuery: '',
       peek: null,

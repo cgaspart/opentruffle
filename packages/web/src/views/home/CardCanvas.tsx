@@ -1,6 +1,7 @@
 import type { Card } from '@opentruffle/shared';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { type CSSProperties, memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { isTouchPrimary } from '../../lib/platform';
 import { CardView } from './Card';
 import { COLUMN_GAP, columnCount, driftFor, estimateHeight, type Placement, placeStable, staggerFor } from './layout';
 
@@ -25,18 +26,16 @@ const CanvasItem = memo(function CanvasItem({
   card,
   index,
   focused,
-  appear,
   onOpen,
   onDismiss,
 }: {
   card: Card;
   index: number;
   focused: boolean;
-  appear: boolean;
   onOpen: (card: Card) => void;
   onDismiss: (card: Card) => void;
 }) {
-  const reduce = useReducedMotion();
+  const reduce = useReducedMotion() || isTouchPrimary();
   const inner = useRef<HTMLDivElement>(null);
   const lastHeight = useRef<number>(0);
   useLayoutEffect(() => {
@@ -53,15 +52,11 @@ const CanvasItem = memo(function CanvasItem({
   return (
     <motion.div
       layout={reduce ? false : 'position'}
-      initial={reduce ? false : { opacity: 0, y: 18, scale: 0.98 }}
+      style={{ order: index }}
+      initial={reduce ? false : { opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.94, transition: { duration: 0.2 } }}
-      transition={{
-        type: 'spring',
-        stiffness: 260,
-        damping: 30,
-        delay: appear && !reduce ? Math.min(index, 8) * 0.045 : 0,
-      }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: reduce ? 0 : 0.18 }}
       data-testid="canvas-item"
     >
       {focused ? (
@@ -90,7 +85,7 @@ const CanvasItem = memo(function CanvasItem({
  * The card canvas (§5.3 `CardCanvas`): a staggered masonry of floating cards. Cards are dealt
  * into columns by score and keep their column afterwards (layout.ts `placeStable`); Motion
  * animates arrivals, departures and reflow within a column, and the
- * cards drift gently while idle (paused under reduced motion and while hovered).
+ * cards drift gently on desktop. Touch targets stay still.
  */
 export function CardCanvas({
   cards,
@@ -106,50 +101,40 @@ export function CardCanvas({
   const ref = useRef<HTMLDivElement>(null);
   const width = useWidth(ref);
   const columns = columnCount(width);
-  // Cards keep their column while others arrive, leave or change score (a card that changed
-  // column would remount and lose what the person was doing in it); see placeStable.
+  // Keep the same two column parents when folding down to one column. CSS flattens them and
+  // orders the cards by score so an in-progress action, note or upload does not remount.
+  const lanes = Math.max(2, columns);
   const placement = useRef<Placement | undefined>(undefined);
   const dealt = useMemo(() => {
-    const r = placeStable(cards, columns, cardId, estimateHeight, placement.current);
+    const r = placeStable(cards, lanes, cardId, estimateHeight, placement.current);
     placement.current = r.placement;
     return r.columns;
-  }, [cards, columns]);
-  // The first batch floats in with a stagger; later arrivals animate on their own.
-  const [firstPaint, setFirstPaint] = useState(true);
-  useLayoutEffect(() => {
-    if (!firstPaint) return;
-    const t = setTimeout(() => setFirstPaint(false), 900);
-    return () => clearTimeout(t);
-  }, [firstPaint]);
+  }, [cards, lanes]);
   const order = new Map(cards.map((c, i) => [c.id, i]));
 
   return (
     <div
       ref={ref}
       className="ot-fold-cards flex w-full items-start"
-      style={{ gap: COLUMN_GAP }}
+      style={{ '--card-gap': `${COLUMN_GAP}px` } as CSSProperties}
       data-testid="card-canvas"
       data-columns={columns}
     >
       {dealt.map((col, i) => (
         <div
-          // Keyed by column count + position: within one column count, placeStable keeps each card
-          // in its column; when the count changes (e.g. folding/unfolding), swapping containers
-          // avoids duplicate exiting/entering cards across columns.
           // biome-ignore lint/suspicious/noArrayIndexKey: positional columns
-          key={`${columns}-${i}`}
-          className="flex min-w-0 flex-1 flex-col"
-          style={{ gap: COLUMN_GAP, paddingTop: staggerFor(i, columns) }}
+          key={`${lanes}-${i}`}
+          className="ot-card-column flex min-w-0 flex-1 flex-col"
+          style={{ paddingTop: staggerFor(i, columns) }}
           data-testid="canvas-column"
         >
-          <AnimatePresence>
+          <AnimatePresence initial={false}>
             {col.map((card) => (
               <CanvasItem
                 key={card.id}
                 card={card}
                 index={order.get(card.id) ?? 0}
                 focused={card.id === focusedId}
-                appear={firstPaint}
                 onOpen={onOpen}
                 onDismiss={onDismiss}
               />

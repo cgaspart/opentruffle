@@ -18,12 +18,11 @@
   --canvas-deep: #e2e0f0;
   --ink: #221e33;
   --ink-2: #4b4562;
-  /* 4.65:1 on the canvas, 5.3:1 on glass: the small grey labels need AA too. */
-  --ink-3: #6b6584;
+  --ink-3: #605a78;
   --line: rgb(34 30 51 / 0.1);
   --line-strong: rgb(34 30 51 / 0.18);
-  --glass: rgb(255 255 255 / 0.62);
-  --glass-strong: rgb(255 255 255 / 0.82);
+  --glass: rgb(255 255 255 / 0.72);
+  --glass-strong: rgb(255 255 255 / 0.94);
   --glass-edge: rgb(255 255 255 / 0.75);
   --veil: rgb(34 30 51 / 0.32);
   --peach: #ffb48c;
@@ -39,10 +38,11 @@
   --stop-soft: rgb(176 48 74 / 0.1);
   --mark: rgb(255 180 140 / 0.55);
   --shadow-float:
-    0 1px 0 rgb(255 255 255 / 0.6) inset, 0 12px 32px -12px rgb(50 36 110 / 0.28), 0 2px 6px -2px rgb(50 36 110 / 0.12);
-  --pool-opacity: 0.85;
+    0 1px 0 rgb(255 255 255 / 0.6) inset, 0 8px 26px -12px rgb(50 36 110 / 0.2), 0 2px 5px -2px rgb(50 36 110 / 0.09);
+  --pool-opacity: 0.66;
   --voice-level: 0;
   --bar-fade: 40px;
+  --bar-tint: color-mix(in oklab, var(--canvas) 96%, transparent);
   --viewport-h: 100dvh;
 }
 
@@ -67,11 +67,11 @@
   --canvas-deep: #0f0d17;
   --ink: #ece8f7;
   --ink-2: #c3bdd8;
-  --ink-3: #8d86a6;
+  --ink-3: #aaa3c1;
   --line: rgb(236 232 247 / 0.1);
   --line-strong: rgb(236 232 247 / 0.18);
-  --glass: rgb(36 31 52 / 0.62);
-  --glass-strong: rgb(40 35 58 / 0.88);
+  --glass: rgb(36 31 52 / 0.76);
+  --glass-strong: rgb(40 35 58 / 0.96);
   --glass-edge: rgb(255 255 255 / 0.08);
   --veil: rgb(5 4 10 / 0.55);
   --peach: #b8613f;
@@ -98,11 +98,11 @@
     --canvas-deep: #0f0d17;
     --ink: #ece8f7;
     --ink-2: #c3bdd8;
-    --ink-3: #8d86a6;
+    --ink-3: #aaa3c1;
     --line: rgb(236 232 247 / 0.1);
     --line-strong: rgb(236 232 247 / 0.18);
-    --glass: rgb(36 31 52 / 0.62);
-    --glass-strong: rgb(40 35 58 / 0.88);
+    --glass: rgb(36 31 52 / 0.76);
+    --glass-strong: rgb(40 35 58 / 0.96);
     --glass-edge: rgb(255 255 255 / 0.08);
     --veil: rgb(5 4 10 / 0.55);
     --peach: #b8613f;
@@ -164,6 +164,7 @@
     text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
     background: var(--canvas);
+    scroll-padding-bottom: calc(5rem + var(--bar-notice, 0px) + env(safe-area-inset-bottom));
   }
   body {
     margin: 0;
@@ -277,6 +278,14 @@
   animation: ot-drift-c 52s ease-in-out infinite alternate;
 }
 
+/* Leave the gradient still on phones while reading. Activity cues keep their own motion. */
+@media (pointer: coarse) {
+  [data-mood="idle"] .ot-pool {
+    animation: none;
+    will-change: auto;
+  }
+}
+
 /* A sweep that only shows while listening. */
 .ot-sweep {
   position: absolute;
@@ -373,6 +382,23 @@
     border: 1px solid var(--glass-edge);
     box-shadow: var(--shadow-float);
   }
+
+  /* Text behind a dialog or a menu should never mix with its labels, even when WebKit
+   * drops backdrop blur while scrolling. Composite the surface over the solid canvas. */
+  .glass-strong:is([role="dialog"], [role="menu"]) {
+    background: linear-gradient(var(--glass-strong), var(--glass-strong)), var(--canvas);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .glass,
+    .glass-strong {
+      background: linear-gradient(var(--glass-strong), var(--glass-strong)), var(--canvas);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+  }
 }
 
 /* These stay outside the layers on purpose. They own the element's safe-area padding and beat
@@ -446,8 +472,8 @@
   pointer-events: none;
   background: linear-gradient(
     to bottom,
-    color-mix(in oklab, var(--canvas) 44%, transparent) 0,
-    color-mix(in oklab, var(--canvas) 34%, transparent) calc(100% - 48px),
+    color-mix(in oklab, var(--canvas) 98%, transparent) 0,
+    color-mix(in oklab, var(--canvas) 93%, transparent) calc(100% - 48px),
     transparent 100%
   );
   -webkit-backdrop-filter: blur(14px);
@@ -477,6 +503,71 @@
   text-overflow: ellipsis;
 }
 
+/* Preserve the conversation above the keyboard, especially on short landscape screens. */
+:root[data-keyboard-open] .install-hint,
+.install-hint:has(~ .bar-row [data-bar-field]:focus) {
+  display: none;
+}
+
+/* The containing block is the composer itself. Deduct its actual height, including wrapped
+ * drafts, from the room available for the menu. Centre the menu on narrow phones so it cannot
+ * clip when the buttons beside the field move in or out. */
+.quick-menu {
+  --menu-width: 360px;
+  position: absolute;
+  overflow-anchor: none;
+  bottom: calc(100% + 10px);
+  left: 0;
+  max-height: calc(
+    var(--viewport-h) -
+    var(--keyboard-inset, 0px) -
+    100% -
+    max(12px, env(safe-area-inset-bottom)) -
+    max(8px, env(safe-area-inset-top)) -
+    10px
+  );
+  width: min(300px, 100%);
+  transform-origin: bottom left;
+}
+@media (width < 40rem) {
+  .quick-menu {
+    left: 50%;
+    translate: -50% 0;
+    transform-origin: bottom;
+    width: min(
+      var(--menu-width),
+      calc(100vw - max(12px, env(safe-area-inset-left)) - max(12px, env(safe-area-inset-right)))
+    );
+  }
+}
+@media (width >= 22rem) and (height <= 680px) {
+  .quick-menu {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    --menu-width: 520px;
+  }
+  .quick-menu [role="menuitem"] {
+    min-height: 46px;
+    gap: 0.5rem;
+    padding: 6px 8px;
+    font-size: 14px;
+    line-height: 1.25;
+  }
+}
+@media (width >= 40rem) and (height <= 680px) {
+  .quick-menu {
+    width: min(var(--menu-width), 100%);
+  }
+}
+@media (height <= 420px) {
+  .quick-menu [role="menuitem"] {
+    min-height: 44px;
+  }
+  .quick-menu hr {
+    margin-block: 1px;
+  }
+}
+
 /* The bottom bar's row (BottomBar.tsx). Its two round buttons, Map or Home and Settings, each sit
  * in a `.bar-side`. On a phone they leave about 115px for the text, so while the row's field
  * (`data-bar-field`) is focused or holds text they step aside, towards the screen's edges, and the
@@ -497,6 +588,9 @@
     margin-inline-start: 0.5rem;
   }
   @media (width >= 40rem) {
+    .bar-side {
+      width: 6.75rem;
+    }
     .bar-side-start {
       margin-inline-end: 0.75rem;
     }
@@ -506,7 +600,8 @@
   }
   @media (width < 40rem) {
     @media (prefers-reduced-motion: no-preference) {
-      .bar-side {
+      /* Keep the menu's anchor still while the viewport changes or the field blurs. */
+      .bar-row:not(:has(.quick-menu)) .bar-side {
         transition:
           width 260ms var(--ease-out-quint),
           margin 260ms var(--ease-out-quint),

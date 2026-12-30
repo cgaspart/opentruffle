@@ -17,7 +17,7 @@ const MINI_THREAD_ROWS = 8;
 function UserBubble({ text }: { text: string }) {
   return (
     <div className="flex justify-end pl-10" data-role="user">
-      <div className="glass max-w-full rounded-[20px] rounded-br-[8px] px-3.5 py-2 text-[15px] leading-[1.5] whitespace-pre-wrap text-ink">
+      <div className="glass max-w-full rounded-[20px] rounded-br-[8px] [overflow-wrap:anywhere] px-3.5 py-2 text-[15px] leading-[1.5] whitespace-pre-wrap text-ink">
         {text}
       </div>
     </div>

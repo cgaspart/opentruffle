@@ -15,7 +15,7 @@ export const COLUMN_GAP = 18;
 /** Content max width of the canvas. */
 export const CANVAS_MAX = 1180;
 /** Vertical stagger of each column, in px (index = column). */
-export const STAGGER = [0, 46, 18, 62] as const;
+export const STAGGER = [0, 20, 8, 28] as const;
 
 /** Columns for a canvas width: one on phones, two on unfolded foldables/tablets, up to four on wide screens. */
 export function columnCount(width: number): number {

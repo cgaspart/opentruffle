@@ -1,8 +1,8 @@
 import type { MapItem } from '@opentruffle/shared';
-import { ArrowSquareOut, ChatCircleDots, Crosshair, Trash, X } from '@phosphor-icons/react';
+import { ArrowSquareOut, CaretLeft, ChatCircleDots, Crosshair, Trash, X } from '@phosphor-icons/react';
 import { Link } from '@tanstack/react-router';
 import { motion, useReducedMotion } from 'motion/react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { buttonClass, IconButton } from '../../components/ui/Button';
 import { Spinner } from '../../components/ui/Spinner';
 import { errorMessage } from '../../lib/toast';
@@ -24,6 +24,7 @@ export function ItemPeek({
   loading,
   error,
   onClose,
+  onBack,
   onAsk,
   onLocate,
 }: {
@@ -31,10 +32,15 @@ export function ItemPeek({
   loading: boolean;
   error: string | null;
   onClose: () => void;
+  onBack?: (() => void) | null;
   onAsk: (item: MapItem) => void;
   onLocate: ((item: MapItem) => void) | null;
 }) {
   const reduce = useReducedMotion();
+  const backRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    backRef.current?.focus({ preventScroll: true });
+  }, []);
   const target = item ? openTarget(item) : null;
   const date = item ? itemDate(item) : null;
   const kind = item ? richKind(item) : null;
@@ -42,14 +48,24 @@ export function ItemPeek({
     <motion.aside
       initial={reduce ? { opacity: 0 } : { opacity: 0, x: 24 }}
       animate={{ opacity: 1, x: 0 }}
-      exit={reduce ? { opacity: 0 } : { opacity: 0, x: 16 }}
-      transition={{ type: 'spring', stiffness: 420, damping: 38 }}
+      transition={{ duration: reduce ? 0 : 0.16, ease: 'easeOut' }}
       className="glass-strong pointer-events-auto flex max-h-full w-full flex-col overflow-hidden rounded-[26px] sm:w-[340px]"
       aria-label={item ? item.title : 'Item'}
       data-testid="item-peek"
       data-rich={kind ?? undefined}
     >
-      <div className="flex items-start gap-2 p-4 pb-2">
+      <div className="flex items-center gap-2 p-4 pb-2">
+        {onBack ? (
+          <button
+            ref={backRef}
+            type="button"
+            className={buttonClass('ghost', 'sm', '-ml-2 text-accent')}
+            onClick={onBack}
+            aria-label="Back to results"
+          >
+            <CaretLeft size={14} weight="bold" /> Results
+          </button>
+        ) : null}
         <div className="min-w-0 flex-1">
           {item ? (
             <p className="flex items-center gap-1.5 text-[12.5px] text-ink-3">

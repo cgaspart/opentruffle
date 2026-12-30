@@ -226,3 +226,66 @@ test.describe('iPhone Duo unfolded portrait (669x867)', () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   });
 });
+
+test.describe('iPhone Duo outer display', () => {
+  test.use({ viewport: { width: 382, height: 580 }, hasTouch: true });
+
+  test('Quick actions fit around a draft and follow the keyboard and rotation @mobile', async ({ page, convo }) => {
+    await installKeyboardMock(page);
+    await convo();
+    await composer(page).fill('One\nTwo\nThree\nFour');
+    const trigger = page.getByRole('button', { name: 'Quick actions' });
+    await trigger.tap();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const menu = page.getByRole('menu', { name: 'Quick actions' });
+    await expect(menu.getByRole('menuitem').first()).toBeFocused();
+    for (const [width, height, keyboard] of [
+      [382, 580, 0],
+      [594, 368, 0],
+      [669, 867, 300],
+      [951, 585, 260],
+      [385, 571, 210],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate((px) => (window as unknown as { keyboard(px: number): void }).keyboard(px), keyboard);
+      await expect
+        .poll(async () => {
+          const rect = await menu.boundingBox();
+          return (
+            !!rect &&
+            rect.y >= 0 &&
+            rect.x >= 0 &&
+            rect.x + rect.width <= width + 1 &&
+            rect.y + rect.height <= height - keyboard - 44
+          );
+        })
+        .toBe(true);
+      await page.keyboard.press('End');
+      const last = menu.getByRole('menuitem').last();
+      await expect(last).toBeFocused();
+      await expect(last).toBeInViewport();
+      await page.keyboard.press('Home');
+      await expect(menu.getByRole('menuitem').first()).toBeFocused();
+    }
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
+    await expect(composer(page)).toHaveValue('One\nTwo\nThree\nFour');
+  });
+
+  test('the install prompt gives back its space while typing @mobile', async ({ page, convo, isMobile }) => {
+    test.skip(!isMobile, 'iOS Safari only');
+    await installKeyboardMock(page);
+    await convo();
+    const hint = page.getByTestId('install-hint');
+    await expect(hint).toBeVisible();
+    await composer(page).focus();
+    await page.evaluate(() => (window as unknown as { keyboard(px: number): void }).keyboard(250));
+    await expect(hint).toBeHidden();
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.style.getPropertyValue('--bar-notice')))
+      .toBe('0px');
+    await composer(page).blur();
+    await page.evaluate(() => (window as unknown as { keyboard(px: number): void }).keyboard(0));
+    await expect(hint).toBeVisible();
+  });
+});

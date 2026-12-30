@@ -25,6 +25,45 @@ const requested = async (mock: MockControl, method: string, path: string) =>
   (await mock.requests()).some((r) => r.method === method && r.path === path);
 
 test.describe('Dream', () => {
+  test('keeps the latest night in reach when folding and rotating, with tappable history controls @mobile', async ({
+    page,
+    mock,
+  }) => {
+    await page.setViewportSize({ width: 382, height: 812 });
+    await openDream(page, mock);
+    const newest = page.getByTestId('dream-orb-dr5');
+    const older = page.getByRole('button', { name: 'Older nights' });
+    const newer = page.getByRole('button', { name: 'Newer nights' });
+    for (const viewport of [
+      { width: 382, height: 812 },
+      { width: 626, height: 890 },
+      { width: 669, height: 867 },
+      { width: 951, height: 585 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await expect(newest).toBeInViewport({ ratio: 0.99 });
+      await expect(newer).toBeDisabled();
+      await expect(older).toBeEnabled();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(viewport.width);
+    }
+
+    const status = (await page.getByTestId('dream-now').boundingBox())!;
+    const history = (await page.getByTestId('orb-gallery').boundingBox())!;
+    const bar = (await page.getByRole('navigation', { name: 'Main' }).boundingBox())!;
+    expect(status.x + status.width).toBeLessThanOrEqual(history.x);
+    expect(Math.max(status.y + status.height, history.y + history.height)).toBeLessThanOrEqual(bar.y);
+    await older.click();
+    await expect(page.getByRole('button', { name: 'Base model' })).toBeInViewport({ ratio: 0.99 });
+    await expect(older).toBeDisabled();
+    await newer.click();
+    await expect(newest).toBeInViewport({ ratio: 0.99 });
+
+    // The latest summary belongs to the last night with a summary, not the skipped night.
+    await page.getByRole('link', { name: /View details for the latest dream/ }).click();
+    await expect(page).toHaveURL(/dream=dr4/);
+    await expect(page.getByRole('dialog').getByTestId('dream-status')).toHaveText('Kept');
+  });
+
   test('shows every night from the grey base orb to the newest', async ({ page, mock }) => {
     await openDream(page, mock);
     await expect(page.getByRole('heading', { name: 'Dream', exact: true })).toBeVisible();

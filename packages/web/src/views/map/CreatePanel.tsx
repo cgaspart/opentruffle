@@ -41,8 +41,7 @@ export function CreatePanel({ state, onShowBoard }: { state: CreateState; onShow
     <motion.section
       initial={reduce ? { opacity: 0 } : { opacity: 0, y: -10 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={reduce ? { opacity: 0 } : { opacity: 0, y: -8 }}
-      transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+      transition={{ duration: reduce ? 0 : 0.16, ease: 'easeOut' }}
       className="glass-strong pointer-events-auto flex max-h-full w-full flex-col overflow-hidden rounded-[26px] sm:w-[380px]"
       aria-label={mode === 'project' ? 'Start a project' : 'Make a mood board'}
       data-testid="map-create"

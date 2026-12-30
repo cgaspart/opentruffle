@@ -2,6 +2,7 @@ import { ArrowUp } from '@phosphor-icons/react';
 import { forwardRef, useImperativeHandle, useRef, useState } from 'react';
 import { IconButton } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
+import { Spinner } from '../../components/ui/Spinner';
 import { useAssistantName } from '../../lib/auth';
 import { AskCapsule } from '../../shell/BottomBar';
 import { VoiceInput } from '../convo/VoiceInput';
@@ -25,14 +26,16 @@ export const CardAskBar = forwardRef<
   const inputRef = useRef<HTMLInputElement>(null);
   useImperativeHandle(ref, () => ({ focus: () => inputRef.current?.focus({ preventScroll: true }) }), []);
 
-  const submit = (value = text) => {
+  const submit = (value = text, spoken = false) => {
     const t = value.trim();
     if (!t || ask.isPending || disabled) return;
+    if (!spoken) setText('');
     ask.mutate(t, {
       onSuccess: (res) => {
-        setText('');
         onAsked(res.thread_id);
       },
+      // Keep a follow-up typed while waiting, including when the first request fails.
+      onError: () => setText((draft) => (draft ? `${value} ${draft}` : value)),
     });
   };
 
@@ -64,7 +67,7 @@ export const CardAskBar = forwardRef<
       {disabled ? null : (
         <VoiceInput
           onTranscript={(t, mode) => {
-            if (mode === 'hold') submit(t);
+            if (mode === 'hold' && !ask.isPending) submit(t, true);
             else {
               setText((cur) => (cur ? `${cur} ${t}` : t));
               inputRef.current?.focus();
@@ -80,7 +83,7 @@ export const CardAskBar = forwardRef<
         className={cx(!text.trim() && 'bg-accent-soft text-ink-3')}
         data-testid="card-ask-send"
       >
-        <ArrowUp size={18} weight="bold" />
+        {ask.isPending ? <Spinner size={16} /> : <ArrowUp size={18} weight="bold" />}
       </IconButton>
     </AskCapsule>
   );

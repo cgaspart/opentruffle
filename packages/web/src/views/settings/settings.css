@@ -1,0 +1,38 @@
+/* The Settings directory uses the full width of an unfolded phone. In portrait, pair links
+ * within each group. In landscape the groups themselves sit side by side. */
+.ot-settings-links > li + li {
+  border-top: 1px solid var(--line);
+}
+
+@media (600px <= width < 860px) {
+  .ot-settings-links {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ot-settings-links > li:nth-child(2) {
+    border-top: none;
+  }
+  .ot-settings-links > li:nth-child(even) {
+    border-left: 1px solid var(--line);
+  }
+  .ot-settings-links > li:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (600px <= width < 1024px), (min-width: 600px) and (height <= 680px) {
+  .ot-settings-links a {
+    padding: 7px 12px;
+    gap: 8px;
+  }
+  .ot-settings-links .ot-settings-caret {
+    display: none;
+  }
+}
+
+/* Keep the seventh link above the install notice in short landscape windows. */
+@media (width >= 860px) and (height <= 680px) {
+  .ot-settings-links a {
+    padding-block: 5px;
+  }
+}

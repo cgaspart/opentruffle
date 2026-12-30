@@ -273,5 +273,6 @@ export const CONSTELLATION_HIDE_BELOW = 0.45;
 export function flightDuration(fromRatio: number, toRatio: number, reducedMotion: boolean): number {
   if (reducedMotion) return 0;
   const zoomSteps = Math.abs(Math.log2(Math.max(toRatio, 1e-9) / Math.max(fromRatio, 1e-9)));
-  return Math.round(clamp(420 + zoomSteps * 90, 420, 1100));
+  // Leaf cards wait for the camera to settle before they can be tapped.
+  return Math.round(clamp(240 + zoomSteps * 45, 240, 560));
 }

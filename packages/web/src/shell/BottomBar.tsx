@@ -3,9 +3,9 @@ import { Link, useMatches, useNavigate } from '@tanstack/react-router';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { IconButton } from '../components/ui/Button';
 import { cx } from '../components/ui/cx';
+import { Spinner } from '../components/ui/Spinner';
 import { useAssistantName } from '../lib/auth';
 import { MAIN_THREAD_ID, useSendMessage } from '../lib/convo';
-import { useKeyboardInset } from '../lib/keyboard';
 import { useUiStore } from '../lib/stores';
 import { errorMessage, toast } from '../lib/toast';
 import { PrivateChatButton } from '../views/convo/PrivateChat';
@@ -13,8 +13,8 @@ import { VoiceInput } from '../views/convo/VoiceInput';
 import { QuickMenu } from './QuickMenu';
 import { ConnectionPill, InstallHint } from './StatusLayer';
 
-const roundLink =
-  'glass inline-flex size-12 shrink-0 items-center justify-center rounded-full text-ink transition-transform duration-150 hover:bg-glass-strong active:scale-[0.92]';
+const navLink =
+  'glass inline-flex h-12 w-full shrink-0 items-center justify-center gap-2 rounded-full text-[14px] font-medium text-ink transition-transform duration-150 hover:bg-glass-strong active:scale-[0.96]';
 
 /**
  * The bar's text field is focused or holds text: on a phone the two round buttons are aside then
@@ -73,8 +73,6 @@ export function BottomBarFrame({
 }) {
   const matches = useMatches();
   const left = matches.reduce<'map' | 'home'>((acc, m) => m.staticData?.leftIcon ?? acc, 'map');
-  // Stay above the on-screen keyboard where the browser does not resize the layout for it (iOS).
-  useKeyboardInset();
   const hold = useRowHold();
   return (
     <div
@@ -85,8 +83,8 @@ export function BottomBarFrame({
       )}
       data-testid="bottom-bar"
     >
-      <div className="h-[var(--bar-fade,40px)] bg-gradient-to-b from-transparent to-[color-mix(in_oklab,var(--canvas)_70%,transparent)]" />
-      <div className="safe-bottom safe-x bg-[color-mix(in_oklab,var(--canvas)_70%,transparent)]">
+      <div className="h-[var(--bar-fade,40px)] bg-gradient-to-b from-transparent to-[var(--bar-tint)]" />
+      <div className="safe-bottom safe-x bg-[var(--bar-tint)]">
         <div className="pointer-events-auto mx-auto flex max-w-[820px] flex-col gap-2">
           <InstallHint />
           <ConnectionPill />
@@ -99,19 +97,22 @@ export function BottomBarFrame({
           >
             <div className="bar-side bar-side-start">
               {left === 'home' ? (
-                <Link to="/" aria-label="Home" title="Home" className={roundLink}>
+                <Link to="/" aria-label="Home" title="Home" className={navLink}>
                   <House size={20} weight="duotone" />
+                  <span className="hidden sm:inline">Home</span>
                 </Link>
               ) : (
-                <Link to="/map" aria-label="Map" title="Map" className={roundLink}>
+                <Link to="/map" aria-label="Map" title="Map" className={navLink}>
                   <DotsNine size={22} weight="bold" />
+                  <span className="hidden sm:inline">Map</span>
                 </Link>
               )}
             </div>
             <div className="min-w-0 flex-1">{children}</div>
             <div className="bar-side bar-side-end">
-              <Link to="/settings" aria-label="Settings" title="Settings" className={roundLink}>
+              <Link to="/settings" aria-label="Settings" title="Settings" className={navLink}>
                 <GearSix size={21} weight="duotone" />
+                <span className="hidden sm:inline">Settings</span>
               </Link>
             </div>
           </nav>
@@ -148,7 +149,7 @@ export function AskBar() {
 
   const submit = (value = text, voice = viaVoice) => {
     const t = value.trim();
-    if (!t) return;
+    if (!t || send.isPending) return;
     send.mutate(
       { text: t, voice },
       {
@@ -166,7 +167,12 @@ export function AskBar() {
     <div className="relative">
       <QuickMenu open={quickOpen} onClose={() => setQuick(false)} />
       <AskCapsule>
-        <IconButton label="Quick actions" onClick={() => setQuick(!quickOpen)} pressed={quickOpen}>
+        <IconButton
+          label="Quick actions"
+          onClick={() => setQuick(!quickOpen)}
+          aria-haspopup="menu"
+          aria-expanded={quickOpen}
+        >
           <Plus size={20} weight="bold" className={cx('transition-transform', quickOpen && 'rotate-45')} />
         </IconButton>
         <PrivateChatButton />
@@ -185,6 +191,7 @@ export function AskBar() {
             id="ask-input"
             data-bar-field=""
             value={text}
+            readOnly={send.isPending}
             onChange={(e) => {
               setText(e.target.value);
               setViaVoice(false);
@@ -192,7 +199,7 @@ export function AskBar() {
             placeholder={`Ask ${name}`}
             autoComplete="off"
             enterKeyHint="send"
-            className="h-10 min-w-0 flex-1 bg-transparent px-1 text-[16px] text-ink outline-none placeholder:text-ink-3"
+            className="h-10 min-w-0 flex-1 bg-transparent px-1 text-[16px] text-ink outline-none placeholder:truncate placeholder:text-ink-3"
           />
         </form>
         <VoiceInput
@@ -212,7 +219,7 @@ export function AskBar() {
           onClick={() => submit()}
           className={cx(!text.trim() && 'bg-accent-soft text-ink-3')}
         >
-          <ArrowUp size={18} weight="bold" />
+          {send.isPending ? <Spinner size={16} /> : <ArrowUp size={18} weight="bold" />}
         </IconButton>
       </AskCapsule>
     </div>

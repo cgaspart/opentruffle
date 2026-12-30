@@ -9,7 +9,7 @@ export function Progress({ step }: { step: Step }) {
   const at = stepIndex(step);
   return (
     <div
-      className="flex items-center gap-1.5"
+      className="flex items-center gap-1.5 text-[13px] font-medium text-ink-2"
       role="progressbar"
       aria-label="Setup progress"
       aria-valuemin={1}
@@ -17,11 +17,14 @@ export function Progress({ step }: { step: Step }) {
       aria-valuenow={at + 1}
       aria-valuetext={`Step ${at + 1} of ${STEPS.length}: ${STEP_TITLE[step]}`}
     >
+      <span className="mr-1 tabular-nums">
+        Step {at + 1} of {STEPS.length}
+      </span>
       {STEPS.map((s, i) => (
         <span
           key={s}
           className={cx(
-            'h-1.5 rounded-full transition-all duration-300',
+            'hidden h-1.5 rounded-full motion-safe:transition-all min-[400px]:block',
             i === at ? 'w-6 bg-accent' : i < at ? 'w-1.5 bg-accent/60' : 'w-1.5 bg-line-strong',
           )}
         />
@@ -47,7 +50,11 @@ export function StepFrame({
   onBack?: (() => void) | null;
 }) {
   return (
-    <section className="flex flex-col gap-6" data-testid={`onboarding-${step}`} aria-labelledby={`ob-${step}-title`}>
+    <section
+      className="flex flex-col gap-6 [@media(max-height:680px)]:gap-4"
+      data-testid={`onboarding-${step}`}
+      aria-labelledby={`ob-${step}-title`}
+    >
       <div className="flex items-center justify-between gap-3">
         {onBack ? (
           <Button

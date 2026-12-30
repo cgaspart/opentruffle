@@ -42,7 +42,7 @@ function MessageActions({ node, align, tuck = false }: { node: Node; align: 'sta
   const setReplyTo = useConvoUi((s) => s.setReplyTo);
   const branch = useCreateSideThread();
   const btn =
-    'inline-flex h-7 items-center gap-1 rounded-full px-2 text-[12.5px] text-ink-3 transition-colors hover:bg-accent-soft hover:text-ink [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:justify-center';
+    'inline-flex h-7 items-center gap-1 rounded-full px-2 text-[12.5px] text-ink-2 transition-colors hover:bg-accent-soft hover:text-ink [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:justify-center';
   return (
     <div
       className={cx(
@@ -56,7 +56,7 @@ function MessageActions({ node, align, tuck = false }: { node: Node; align: 'sta
         {formatClock(node.created_at)}
       </span>
       <button type="button" className={btn} onClick={() => setReplyTo(node.thread_id, node.id)} aria-label="Reply">
-        <ArrowBendUpLeft size={13} /> <span className="max-sm:sr-only">Reply</span>
+        <ArrowBendUpLeft size={16} /> <span className="max-[36rem]:sr-only">Reply</span>
       </button>
       {node.thread_id === THREAD_IDS.private ? null : (
         <button
@@ -75,21 +75,24 @@ function MessageActions({ node, align, tuck = false }: { node: Node; align: 'sta
             )
           }
         >
-          <GitBranch size={13} /> <span className="max-sm:sr-only">Branch</span>
+          <GitBranch size={16} /> <span className="max-[36rem]:sr-only">Branch</span>
         </button>
       )}
       <button
         type="button"
         className={btn}
         aria-label="Copy"
-        onClick={() =>
-          void navigator.clipboard
-            ?.writeText(node.content)
-            .then(() => toast.success('Copied'))
-            .catch(() => toast.error('Copy is blocked in this browser'))
-        }
+        title="Copy"
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(node.content);
+            toast.success('Copied');
+          } catch {
+            toast.error('Copy is blocked in this browser');
+          }
+        }}
       >
-        <Copy size={13} />
+        <Copy size={16} />
       </button>
     </div>
   );
@@ -102,7 +105,7 @@ export const UserMessage = memo(function UserMessage({ node, onJump }: { node: N
       {node.reply_to ? <QuotedSource nodeId={node.reply_to} onJump={onJump} /> : null}
       {node.attachments?.length ? <AttachmentRow attachments={node.attachments} align="end" /> : null}
       {node.content ? (
-        <div className="glass relative max-w-full rounded-[22px] rounded-br-[8px] px-4 py-2.5 text-[15.5px] leading-[1.5] whitespace-pre-wrap text-ink">
+        <div className="glass relative max-w-full rounded-[22px] rounded-br-[8px] px-4 py-2.5 text-[15.5px] leading-[1.5] wrap-anywhere whitespace-pre-wrap text-ink">
           {node.content}
         </div>
       ) : null}

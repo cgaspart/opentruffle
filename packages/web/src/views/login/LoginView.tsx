@@ -16,7 +16,7 @@ import {
   safeRedirect,
   useAuthStatus,
 } from '../../lib/auth';
-import { defaultDeviceName } from '../../lib/platform';
+import { defaultDeviceName, isTouchPrimary, prefersReducedMotion } from '../../lib/platform';
 import { errorMessage } from '../../lib/toast';
 import { passkeysSupported } from '../../lib/webauthn';
 import { GradientCanvas } from '../../shell/GradientCanvas';
@@ -84,7 +84,7 @@ function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void 
         </p>
       </div>
       {/* Two columns where two whole codes fit; one on a narrow phone, so no code breaks. */}
-      <ol className="glass grid @xs:grid-cols-2 grid-cols-1 gap-x-6 gap-y-2 rounded-[22px] px-5 py-4 font-mono text-[15px] text-ink">
+      <ol className="glass grid @sm:grid-cols-2 grid-cols-1 gap-x-6 gap-y-2 rounded-[22px] px-5 py-4 font-mono text-[15px] text-ink">
         {codes.map((c) => (
           <li key={c} className="whitespace-nowrap tabular-nums">
             {c}
@@ -152,7 +152,7 @@ export function LoginView() {
 
   const signIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!passphrase) return;
+    if (!passphrase || busy) return;
     setBusy('pass');
     setError(null);
     try {
@@ -179,6 +179,7 @@ export function LoginView() {
 
   const recover = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     if (next.length < 10) {
       setError({ at: 'next', text: 'Use at least 10 characters for the new passphrase.' });
       return;
@@ -230,7 +231,7 @@ export function LoginView() {
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+              transition={{ duration: prefersReducedMotion() ? 0 : 0.14, ease: [0.22, 1, 0.36, 1] }}
             >
               {mode === 'codes' ? (
                 <RecoveryCodes codes={codes} onDone={go} />
@@ -258,7 +259,7 @@ export function LoginView() {
                         onChange={(e) => setPassphrase(e.target.value)}
                         error={errorAt('passphrase')}
                         data-autofocus
-                        autoFocus
+                        autoFocus={!isTouchPrimary()}
                       />
                       <DeviceName value={device} onChange={setDevice} />
                       <Button
@@ -333,7 +334,7 @@ export function LoginView() {
                         size="lg"
                         loading={busy === 'recovery'}
                         icon={<Key size={17} />}
-                        disabled={!code || !next || !confirm}
+                        disabled={!code || !next || !confirm || busy !== null}
                       >
                         Reset passphrase
                       </Button>
