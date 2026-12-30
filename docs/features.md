@@ -242,6 +242,16 @@ read. A payment is recognised by the button's name, which is a heuristic with ga
 can be answered from the CLI. A rejected approval becomes a signal for the reflector, so the
 assistant learns what you do not want.
 
+**Server tasks with sub-agents** (off by default in **Settings → Permissions → Server tasks**) let
+the assistant delegate machine tasks — verified model downloads, Tailscale setup, scoped project
+file edits/checks, named package installs and explicit host commands — to background sub-agents
+behind a local host boundary. Only signed-in browser sessions and `admin` API keys can create,
+approve, cancel or undo server tasks (MCP, Shortcuts, private chats and plain API keys cannot).
+Routine authorized work (such as managed model downloads within your storage budget or edits inside
+approved project folders) runs with zero extra prompts; new system changes ask once per task and
+show a single progress card in Convo (`server_task_start`, `server_task_status`, `server_task_stop`
+and `ot tasks`). See [server-tasks.md](server-tasks.md).
+
 ## Voice and meetings
 
 Code: `packages/speech`.

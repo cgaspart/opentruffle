@@ -180,8 +180,9 @@ function classified(call: ResolvedToolCall): ResolvedToolCall {
   return call.tool?.classify ? { ...call, annotations: callAnnotations(call.tool, call.args) } : call;
 }
 
-/** Read-only by their hints, yet they leave something behind (or expose persistent workspace state). */
-const LEAVES_TRACE = /^(context_message|notify_user|ambient_set|download_attachment|browser_.*|workspace_.*)$/;
+/** Read-only by their hints, yet they leave something behind (or expose persistent workspace/server-task state). */
+const LEAVES_TRACE =
+  /^(context_message|notify_user|ambient_set|download_attachment|browser_.*|workspace_.*|server_task_.*)$/;
 
 /** Whether a call may run in the private chat: it only reads, and nothing of it is kept. */
 export function leavesNoTrace(resolved: Pick<ResolvedToolCall, 'name' | 'args' | 'annotations' | 'appId' | 'tool'>) {
@@ -227,6 +228,9 @@ const PROACTIVE_GATED_BUILTINS = new Set([
   'tool_create',
   'app_install',
   'app_uninstall',
+  'server_task_start',
+  'server_task_status',
+  'server_task_stop',
 ]);
 
 /**

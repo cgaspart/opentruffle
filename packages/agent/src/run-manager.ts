@@ -1,5 +1,6 @@
 import {
   AGENT_LIMITS,
+  type AgentSendOptions,
   ALWAYS_APPROVE_TOOLS,
   type Approval,
   type ApprovalDraft,
@@ -14,6 +15,7 @@ import {
   CORE_ENGINE_DEFAULTS,
   type DreamApi,
   type EventBus,
+  isOwnerOrigin,
   JOB_TYPES,
   type JobQueue,
   type JsonObject,
@@ -34,6 +36,7 @@ import {
   type RunOutcome,
   type RunStatus,
   type RunTrigger,
+  SenderOrigin,
   SendMessage,
   type SettingsRepo,
   SLOTS,
@@ -46,6 +49,7 @@ import {
   type ToolCtx,
   type ToolResult,
   type ToolSpec,
+  type TrustedRequest,
 } from '@opentruffle/shared';
 import type { ApprovalStore } from './approvals.js';
 import type { Compactor } from './compaction.js';
@@ -196,6 +200,8 @@ interface RunState {
   segmentStart: number;
   tools: ToolSpec[];
   inlinedTools: string[];
+  /** Server-captured initiating user message and sender provenance for this run. */
+  trustedRequest?: TrustedRequest;
 }
 
 interface PendingCall {
@@ -433,7 +439,11 @@ export class RunManager {
     return this.d.runs.create({ id: this.d.newId(), threadId, trigger });
   }
 
-  async send(threadId: number, input: SendMessage): Promise<{ nodeId: number; runId: string }> {
+  async send(
+    threadId: number,
+    input: SendMessage,
+    opts?: AgentSendOptions,
+  ): Promise<{ nodeId: number; runId: string }> {
     const msg = SendMessage.parse(input);
     this.d.threads.require(threadId);
     if (this.resetting.has(threadId)) throw new AgentError('conflict', `thread ${threadId} is being reset`);
@@ -447,12 +457,14 @@ export class RunManager {
     const exec = this.executing.get(threadId);
     const parked = exec ? undefined : this.parkedRun(threadId);
     const busy = exec !== undefined || parked !== undefined;
+    const origin = opts?.origin ?? { kind: 'internal' as const, actor_id: 'internal' };
     const base: NodeInsert = {
       role: 'user',
       kind: 'message',
       content: msg.text,
       data: {
         mode: msg.mode,
+        sender_origin: origin,
         ...(msg.voice ? { voice: true } : {}),
         ...(msg.reasoning ? { reasoning: msg.reasoning } : {}),
       },
@@ -843,6 +855,7 @@ export class RunManager {
       const asked = this.unansweredUser(threadId)?.data?.reasoning as ReasoningEffort | undefined;
       const inlinedTools = [...this.d.threads.state(fresh.id).inlined_tools];
       const tools = this.d.assembler.tools(fresh);
+      const trustedRequest = this.resolveTrustedRequest(threadId);
       st = {
         run,
         thread: fresh,
@@ -867,6 +880,7 @@ export class RunManager {
         segmentStart: now,
         tools,
         inlinedTools,
+        ...(trustedRequest ? { trustedRequest } : {}),
       };
       const used = run.metrics?.wall_ms ?? 0;
       const state = st;
@@ -893,8 +907,24 @@ export class RunManager {
           onToolEnd: (call, result, o) => this.onToolEnd(state, call, result, o),
           // An aborted run takes no more input: a steer delivered now would never be answered
           // (it stays pending instead, and afterTerminal starts a run for it).
-          pollSteering: async () => !exec.controller.signal.aborted && this.deliverPending(threadId, 'steer') > 0,
-          pollFollowUp: async () => !exec.controller.signal.aborted && this.deliverPending(threadId, 'steer') > 0,
+          pollSteering: async () => {
+            if (exec.controller.signal.aborted) return false;
+            const n = this.deliverPending(threadId, 'steer');
+            if (n > 0) {
+              const nextReq = this.resolveTrustedRequest(threadId, state.trustedRequest);
+              if (nextReq) state.trustedRequest = nextReq;
+            }
+            return n > 0;
+          },
+          pollFollowUp: async () => {
+            if (exec.controller.signal.aborted) return false;
+            const n = this.deliverPending(threadId, 'steer');
+            if (n > 0) {
+              const nextReq = this.resolveTrustedRequest(threadId, state.trustedRequest);
+              if (nextReq) state.trustedRequest = nextReq;
+            }
+            return n > 0;
+          },
         });
       let outcome: RuntimeOutcome;
       if (exec.controller.signal.aborted) {
@@ -1103,6 +1133,39 @@ export class RunManager {
   }
 
   // --- context nodes (§4.4 items 7–8) -------------------------------------------------------
+
+  /**
+   * Resolve the server-captured initiating user request and provenance for this turn.
+   * If any unanswered user message in the turn (including a mid-run steer) came from a non-owner
+   * origin (MCP, Shortcuts, plain API key), the run's trustedRequest downgrades to that non-owner
+   * origin so untrusted steering can never hijack an owner run to start or authorize server tasks.
+   */
+  private resolveTrustedRequest(threadId: number, prev?: TrustedRequest): TrustedRequest | undefined {
+    const lastAssistant =
+      this.d.db
+        .prepare<{ id: number }>(
+          "SELECT id FROM nodes WHERE thread_id = ? AND role = 'assistant' AND kind = 'message' AND status = 'ok' ORDER BY id DESC LIMIT 1",
+        )
+        .get(threadId)?.id ?? 0;
+    const unanswered = this.d.nodes.query(
+      `SELECT * FROM nodes WHERE thread_id = ? AND role = 'user' AND kind = 'message' AND status <> 'pending'
+         AND COALESCE(json_extract(data, '$.injected_after') + 0.5, id) > ?
+       ORDER BY COALESCE(json_extract(data, '$.injected_after') + 0.5, id) ASC, id ASC`,
+      threadId,
+      lastAssistant,
+    );
+    if (unanswered.length === 0) return prev;
+    if (prev && !isOwnerOrigin(prev.origin)) return prev;
+    let latest: TrustedRequest | undefined;
+    for (const u of unanswered) {
+      const parsed = SenderOrigin.safeParse(u.data?.sender_origin);
+      const origin = parsed.success ? parsed.data : ({ kind: 'internal', actor_id: 'internal' } as const);
+      const req: TrustedRequest = { nodeId: u.id, text: u.content, origin };
+      if (!isOwnerOrigin(origin)) return req;
+      latest = req;
+    }
+    return latest;
+  }
 
   /** The newest delivered user message that has no assistant answer after it. */
   private unansweredUser(threadId: number): Node | undefined {
@@ -1514,6 +1577,7 @@ export class RunManager {
       trigger: st.run.trigger,
       ...(connectionId ? { connectionId } : {}),
       ...(st.thread.card_id ? { cardId: st.thread.card_id } : {}),
+      ...(st.trustedRequest ? { trustedRequest: st.trustedRequest } : {}),
       signal: st.exec.controller.signal,
       progress: (msg) => this.onToolProgress(st, call, msg),
     };
@@ -1657,6 +1721,7 @@ export class RunManager {
       trigger: st.run.trigger,
       ...(resolved.connection ? { connectionId: resolved.connection.id } : {}),
       ...(st.thread.card_id ? { cardId: st.thread.card_id } : {}),
+      ...(st.trustedRequest ? { trustedRequest: st.trustedRequest } : {}),
       signal,
       progress,
     };

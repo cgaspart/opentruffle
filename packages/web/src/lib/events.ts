@@ -1,4 +1,13 @@
-import { type Approval, type BusEvent, type EventType, type Node, THREAD_IDS, type Thread } from '@opentruffle/shared';
+import {
+  type Approval,
+  type BusEvent,
+  type EventType,
+  type Node,
+  type ServerTask,
+  type ServerTaskDetailResponse,
+  THREAD_IDS,
+  type Thread,
+} from '@opentruffle/shared';
 import type { QueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { api, notifyUnauthorized } from './api';
@@ -143,6 +152,27 @@ export function applyEvent(qc: QueryClient, e: BusEvent): void {
     case 'app.updated':
       void qc.invalidateQueries({ queryKey: qk.toolIcons });
       break;
+    case 'server_task.updated': {
+      const task: ServerTask = e.payload.task;
+      qc.setQueryData<ServerTaskDetailResponse | undefined>(qk.serverTask(task.id), (cur) =>
+        cur ? { ...cur, task } : cur,
+      );
+      if (task.parent_task_id) {
+        qc.setQueryData<ServerTaskDetailResponse | undefined>(qk.serverTask(task.parent_task_id), (cur) => {
+          if (!cur) return cur;
+          const idx = cur.children.findIndex((c) => c.id === task.id);
+          const children = idx >= 0 ? cur.children.map((c, i) => (i === idx ? task : c)) : [...cur.children, task];
+          return { ...cur, children };
+        });
+      }
+      // On persisted state transitions (non-ephemeral), refresh full detail (steps, file changes, verification).
+      if (!e.ephemeral) {
+        void qc.invalidateQueries({ queryKey: qk.serverTask(task.id) });
+        if (task.parent_task_id) void qc.invalidateQueries({ queryKey: qk.serverTask(task.parent_task_id) });
+        void qc.invalidateQueries({ queryKey: qk.serverTasks });
+      }
+      break;
+    }
     default:
       break;
   }

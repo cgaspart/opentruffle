@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { newId as kernelNewId, RetryAfterError } from '@opentruffle/kernel';
 import {
@@ -8,14 +9,16 @@ import {
   type Approval,
   CORE_ENGINE_DEFAULTS,
   type CreateAgent,
+  DATA_SUBDIRS,
   type EventBus,
   JOB_TYPES,
   type Node,
   routes,
+  type SenderOrigin,
   type Thread,
   type ToolProvider,
 } from '@opentruffle/shared';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { ApprovalStore } from './approvals.js';
 import { AttachmentStore } from './attachments.js';
 import { type CompactionLimits, CompactionPreemptedError, Compactor } from './compaction.js';
@@ -36,10 +39,12 @@ import { RunStore } from './runs.js';
 import { createPiRuntime } from './runtime/pi.js';
 import type { AgentRuntime } from './runtime/types.js';
 import { Search } from './search.js';
+import { SERVER_TASK_THREAD_KINDS, ServerTasks } from './server-tasks/coordinator.js';
 import { SlotManager } from './slots.js';
 import { ThreadStore } from './threads.js';
 import { attachmentTools } from './tools/builtin/attachments.js';
 import { historyTools } from './tools/builtin/history.js';
+import { serverTaskTools } from './tools/builtin/server-tasks.js';
 import { threadTools } from './tools/builtin/threads.js';
 import { workspaceTools } from './tools/builtin/workspace.js';
 import { type AgentGate, createPermissionGate } from './tools/gate.js';
@@ -107,6 +112,35 @@ export { createPiRuntime, validateArgs } from './runtime/pi.js';
 export type * from './runtime/types.js';
 export { ftsQuery, highlight, Search } from './search.js';
 export {
+  MAX_OPEN_SERVER_TASKS,
+  SERVER_TASK_THREAD_KINDS,
+  ServerTasks,
+  type ServerTasksDeps,
+} from './server-tasks/coordinator.js';
+export {
+  applySafeFileEdit,
+  buildDiffPreview,
+  readFileNoFollow,
+  resolveWithinRoots,
+  SafeFsError,
+  sha256Buffer,
+  undoSafeFileChange,
+  validateConfigContent,
+} from './server-tasks/fs-ops.js';
+export {
+  buildIntendedEffect,
+  defaultHostCommandRunner,
+  HostBoundaryError,
+  HostBoundaryExecutor,
+  type HostExecutorDeps,
+  type MachineInspection,
+  PACKAGE_NAME_RE,
+  SERVICE_NAME_RE,
+} from './server-tasks/host-executor.js';
+export { ResourceLockManager } from './server-tasks/locks.js';
+export { capOutput, opFingerprint, redactJson, redactText } from './server-tasks/redact.js';
+export { ServerTaskStore } from './server-tasks/store.js';
+export {
   BACKGROUND_WORKER_PRIORITY,
   PREEMPTIBLE_TRIGGERS,
   SlotAbortedError,
@@ -116,6 +150,7 @@ export {
   TRIGGER_PRIORITY,
 } from './slots.js';
 export { isBuiltinThread, THREAD_KIND_NODE, ThreadError, type ThreadJson, ThreadStore } from './threads.js';
+export { serverTaskTools } from './tools/builtin/server-tasks.js';
 export { workspaceTools } from './tools/builtin/workspace.js';
 export { type AgentGate, audit, bareToolName, evaluateGate, isWriteCall, paymentAmountUsd } from './tools/gate.js';
 export { Registry, toToolSpec } from './tools/registry.js';
@@ -181,6 +216,8 @@ export interface AgentOptions {
    * Without it only jobs that fit a normal slot run.
    */
   longContext?: LongContextRunner;
+  /** Override Tailscale login poll interval (ms) for server tasks (tests). */
+  serverTaskLoginPollMs?: number;
 }
 
 export type AgentFactoryDeps = AgentDeps & AgentOptions;
@@ -210,6 +247,8 @@ export interface Agent extends AgentModule {
   readonly provider: ToolProvider;
   /** One-off long-context jobs (§1.4 L4) and their `long_context_job` tool. */
   readonly longJobs: LongJobs;
+  /** Delegated background server tasks and sub-agent coordinator (docs/server-tasks.md). */
+  readonly serverTasks: ServerTasks;
   decideApproval(id: string, decision: 'approve' | 'reject', note?: string): Approval;
   /** POST /threads (side thread). */
   createSide(input: { parent_node_id?: number; title?: string }): Thread;
@@ -431,6 +470,30 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   };
   registry.registerProvider(longJobProvider);
 
+  const serverTasks = new ServerTasks({
+    db,
+    bus,
+    jobs: deps.jobs,
+    clock,
+    log,
+    settings,
+    chat: deps.chat,
+    nodes,
+    threads,
+    slots,
+    ...(deps.notifier ? { notifier: deps.notifier } : {}),
+    appendNode: (t, n) => mgr.appendNode(t, n),
+    ...(deps.serverTaskHost ? { host: deps.serverTaskHost } : {}),
+    backupsDir: deps.serverTaskHost?.backupsDir ?? join(deps.config.data_dir, DATA_SUBDIRS.serverTaskBackups),
+    newId,
+    ...(deps.serverTaskLoginPollMs !== undefined ? { loginPollMs: deps.serverTaskLoginPollMs } : {}),
+  });
+  const serverTaskProvider: ToolProvider = {
+    id: 'server-tasks',
+    tools: ({ threadKind }) => (SERVER_TASK_THREAD_KINDS.includes(threadKind) ? serverTaskTools(serverTasks) : []),
+  };
+  registry.registerProvider(serverTaskProvider);
+
   deps.jobs.register(
     JOB_TYPES.compaction,
     async (payload: { thread_id?: number; force?: boolean }, ctx) => {
@@ -505,6 +568,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     recovered = true;
     mgr.recover();
     longJobs.recover();
+    serverTasks.recover();
   };
 
   const agent: Agent = {
@@ -525,7 +589,8 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     userActions,
     provider,
     longJobs,
-    send: (threadId, msg) => mgr.send(threadId, msg),
+    serverTasks,
+    send: (threadId, msg, opts) => mgr.send(threadId, msg, opts),
     startRun: (threadId, trigger, seed) => mgr.startRun(threadId, trigger, seed),
     interrupt: (threadId) => mgr.interrupt(threadId),
     appendNode: (threadId, node) => mgr.appendNode(threadId, node),
@@ -558,9 +623,12 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     async stop() {
       offInstalled();
       longJobs.stop();
+      await serverTasks.stop();
+      serverTasks.dispose();
       await mgr.stop();
       await unfurler.stop();
       await longJobs.whenIdle();
+      await serverTasks.whenIdle();
     },
     whenIdle: () => mgr.whenIdle(),
   };
@@ -571,8 +639,8 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
   return agent;
 }) satisfies CreateAgent;
 
-/** The agent's HTTP routes (threads, nodes, messages, approvals, search, attachments, run events). */
-export function http(deps: AgentFactoryDeps): Hono {
+/** The agent's HTTP routes (threads, nodes, messages, approvals, search, attachments, run events, server tasks). */
+export function http(deps: AgentFactoryDeps, opts?: { senderOrigin?: (c: Context) => SenderOrigin }): Hono {
   const agent = createAgent(deps);
   const app = createAgentHttp({
     bus: deps.bus,
@@ -586,6 +654,10 @@ export function http(deps: AgentFactoryDeps): Hono {
     approvals: agent.approvals,
     createSide: agent.createSide,
     longJobs: agent.longJobs,
+    serverTasks: agent.serverTasks,
+    settings: deps.settings,
+    ...(deps.serverTaskHost?.customModels ? { customModels: deps.serverTaskHost.customModels } : {}),
+    ...(opts?.senderOrigin ? { senderOrigin: opts.senderOrigin } : {}),
   });
   // A10: per-tool icons for the Convo trace.
   app.get(routes['GET /tools/icons'].path, (c) => {

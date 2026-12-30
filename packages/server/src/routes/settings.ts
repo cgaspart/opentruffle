@@ -62,6 +62,14 @@ export function settingsRoutes(d: SettingsRoutesDeps): Hono<AuthEnv> {
         : undefined;
     const patchRest: Parameters<SettingsRepo['patch']>[0] = {
       ...rest,
+      ...(rest.server_tasks
+        ? {
+            server_tasks: {
+              ...rest.server_tasks,
+              policy_version: d.settings.get('server_tasks').policy_version + 1,
+            },
+          }
+        : {}),
       ...(cleanDream && Object.keys(cleanDream).length > 0 ? { dream: cleanDream as typeof dream } : {}),
     };
     try {

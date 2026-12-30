@@ -9,6 +9,7 @@
 //   opentruffle-update.service            start               (apply a staged, signed update, §6.4)
 //   opentruffle-reset@keep-models.service start               (factory reset, §6.4)
 //   opentruffle-reset@all.service         start               (factory reset including models)
+//   opentruffle-tailscale-setup.service   start               (install Tailscale & enable tailscaled)
 //
 // Written in ES5 because polkit's JavaScript engine (duktape or mozjs) varies
 // between distributions.
@@ -27,6 +28,7 @@ polkit.addRule(function (action, subject) {
     'opentruffle-update.service': ['start'],
     'opentruffle-reset@keep-models.service': ['start'],
     'opentruffle-reset@all.service': ['start'],
+    'opentruffle-tailscale-setup.service': ['start'],
   };
   var unit = action.lookup('unit');
   var verb = action.lookup('verb');

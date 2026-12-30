@@ -1,0 +1,15 @@
+# Installs Tailscale from the official repository, enables tailscaled, and
+# grants operator permission to the opentruffle user so core can run
+# `tailscale up` without root (docs/server-tasks.md). Does not expose
+# OpenTruffle over Tailscale Serve.
+
+[Unit]
+Description=opentruffle Tailscale setup helper
+Documentation=https://github.com/cgaspart/opentruffle/blob/main/docs/server-tasks.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/opentruffle/current/deploy/install.sh tailscale-setup --yes
+TimeoutStartSec=10m

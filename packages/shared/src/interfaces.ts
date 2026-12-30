@@ -51,6 +51,7 @@ import type {
   RetrieveOpts,
 } from './memory.js';
 import type { ReminderDraft, Schedule, ScheduleCreate, ScheduleSpec } from './schedules.js';
+import type { CustomModelEntry, DiscoveredModelCandidate, SenderOrigin } from './server-tasks.js';
 import type {
   ActivitySource,
   AmbientSetArgs,
@@ -290,6 +291,17 @@ export interface ToolResult {
   attachment_ids?: string[];
 }
 
+export interface TrustedRequest {
+  nodeId: number;
+  text: string;
+  origin: SenderOrigin;
+}
+
+export interface AgentSendOptions {
+  /** Authenticated sender provenance captured at the HTTP/MCP/Shortcuts boundary. */
+  origin?: SenderOrigin;
+}
+
 export interface ToolCtx {
   runId: string;
   threadId: number;
@@ -297,6 +309,8 @@ export interface ToolCtx {
   connectionId?: string;
   /** Set when the call originates from a Home card (card action, live card poll). */
   cardId?: string;
+  /** Server-captured initiating user request and provenance for owner-gated tools. */
+  trustedRequest?: TrustedRequest;
   signal: AbortSignal;
   /** Live status for the tool's action chip; emitted as `node.delta` channel 'progress' (C8). */
   progress(msg: string): void;
@@ -484,7 +498,7 @@ export interface UserActionsPort {
 }
 
 export interface AgentApi {
-  send(threadId: number, msg: SendMessage): Promise<{ nodeId: number; runId: string }>;
+  send(threadId: number, msg: SendMessage, opts?: AgentSendOptions): Promise<{ nodeId: number; runId: string }>;
   startRun(threadId: number, trigger: RunTrigger, seed?: NodeDraft[]): Promise<string>;
   interrupt(threadId: number): void;
   appendNode(threadId: number, node: NodeDraft): number;
@@ -721,6 +735,90 @@ export type CreateFrontier = (
   deps: InferenceDeps & { settings: SettingsRepo; secret(key: string): Promise<string | undefined> },
 ) => FrontierClient;
 
+// --- server tasks host boundary (docs/server-tasks.md) ---
+export interface TailscaleInspection {
+  installed: boolean;
+  daemon_running: boolean;
+  backend_state: 'not_installed' | 'stopped' | 'needs_login' | 'running';
+  dns_name: string | null;
+  tailscale_ips: string[];
+  login_url: string | null;
+  serve_configured: boolean;
+  serve_ours: boolean;
+  serve_funnel: boolean;
+  serve_conflict: boolean;
+  existing_serve_routes: string[];
+}
+
+export interface TailscaleConnectResult {
+  state: 'running' | 'needs_login' | 'stopped';
+  dns_name: string | null;
+  tailscale_ips: string[];
+  login_url: string | null;
+}
+
+export interface TailscaleHostPort {
+  inspect(): Promise<TailscaleInspection>;
+  install(signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>;
+  connect(loginServer?: string | null, signal?: AbortSignal): Promise<TailscaleConnectResult>;
+  enableServe(loginServer?: string | null): Promise<{ url: string | null; detail: string }>;
+  snapshotServe(): Promise<string | null>;
+  restoreServe(snapshot: string | null): Promise<void>;
+}
+
+export interface CustomModelDownloadProgress {
+  file: string;
+  bytes_done: number;
+  bytes_total: number;
+  phase: 'resolving' | 'downloading' | 'verifying' | 'done' | 'error';
+  error?: string;
+}
+
+export interface CustomModelCatalogPort {
+  discover(
+    query: string,
+    opts?: { trustedOrgs?: readonly string[]; signal?: AbortSignal; maxMemoryBytes?: number },
+  ): Promise<DiscoveredModelCandidate>;
+  download(
+    candidate: DiscoveredModelCandidate,
+    opts?: { budgetBytes?: number; reserveFreeBytes?: number; signal?: AbortSignal },
+    onProgress?: (p: CustomModelDownloadProgress) => void,
+  ): Promise<CustomModelEntry>;
+  list(): CustomModelEntry[];
+  totalBytes(): number;
+  verify(id?: string): Promise<{ ok: boolean; problems: string[] }>;
+  remove(id: string): boolean;
+  readonly customModelsDir: string;
+}
+
+export interface HostCommandResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+  signal?: string | null;
+  timedOut?: boolean;
+}
+
+export type HostCommandRunner = (
+  cmd: string,
+  args: string[],
+  opts?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal },
+) => Promise<HostCommandResult>;
+
+export interface ServerTaskHostPort {
+  customModels?: CustomModelCatalogPort;
+  tailscale?: TailscaleHostPort;
+  runCommand?: HostCommandRunner;
+  freeDiskBytes?: () => number;
+  platformInfo?: () => {
+    platform: string;
+    arch: string;
+    distro?: string;
+    packageManager?: 'apt' | 'dnf' | 'pacman' | null;
+  };
+  backupsDir?: string;
+}
+
 // --- agent ---
 export interface AgentDeps extends KernelDeps {
   chat: ChatEngine;
@@ -737,6 +835,8 @@ export interface AgentDeps extends KernelDeps {
   blobsDir: string;
   /** Persistent shared workspace root (`<dataDir>/workspace`). When set, registers `workspace_*` tools. */
   workspaceDir?: string;
+  /** Host boundary services for background server tasks (models, Tailscale, isolated host ops). */
+  serverTaskHost?: ServerTaskHostPort;
 }
 export type AgentModule = AgentApi & {
   tools: ToolRegistry;

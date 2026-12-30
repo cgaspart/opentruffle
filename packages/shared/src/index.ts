@@ -13,5 +13,6 @@ export * from './long-jobs.js';
 export * from './map.js';
 export * from './memory.js';
 export * from './schedules.js';
+export * from './server-tasks.js';
 export * from './system.js';
 export * from './tools.js';

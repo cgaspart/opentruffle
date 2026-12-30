@@ -30,6 +30,8 @@ export interface SseOptions {
    * heartbeat; the stream closes as soon as it says no. Default: always valid.
    */
   stillValid?: (principal: Principal) => boolean;
+  /** Optional per-event authorization filter (e.g. hide owner-only server task events from plain API keys). */
+  allowEvent?: (principal: Principal, e: BusEvent) => boolean;
 }
 
 /** Bytes the stream queue holds before the consumer is considered behind (its highWaterMark). */
@@ -76,7 +78,9 @@ export function eventStream(
     onClose?: () => void;
     /** `SseOptions.stillValid` for this stream's caller: false closes the stream. */
     alive?: () => boolean;
-  } & Omit<SseOptions, 'bus' | 'maxStreams' | 'stillValid'>,
+    /** Per-event visibility check for this stream's caller. */
+    allow?: (e: BusEvent) => boolean;
+  } & Omit<SseOptions, 'bus' | 'maxStreams' | 'stillValid' | 'allowEvent'>,
 ): ReadableStream<Uint8Array> {
   const heartbeatMs = o.heartbeatMs ?? 15_000;
   const maxBuffered = o.maxBuffered ?? 10_000;
@@ -137,7 +141,7 @@ export function eventStream(
           return ok;
         };
         const send = (e: BusEvent) => {
-          if ((!o.types || o.types.has(e.type)) && credentialOk()) write(sseFrame(e));
+          if ((!o.types || o.types.has(e.type)) && (!o.allow || o.allow(e)) && credentialOk()) write(sseFrame(e));
         };
         const off = bus.on('*', (e) => {
           if (closed) return;
@@ -222,7 +226,7 @@ export function eventStream(
                 return true;
               }
               stepCount += 1;
-              if (!o.types || o.types.has(e.type)) {
+              if ((!o.types || o.types.has(e.type)) && (!o.allow || o.allow(e))) {
                 const bytes = enc.encode(sseFrame(e));
                 if (replayedEvents + 1 > maxReplayEvents || replayedBytes + bytes.byteLength > maxReplayBytes) {
                   // Cut off cleanly so the client can reconnect from its last delivered Last-Event-ID.
@@ -288,7 +292,7 @@ export function sseRoutes(o: SseOptions): Hono<AuthEnv> {
     const busHead = typeof busWithHead.lastSeq === 'function' ? busWithHead.lastSeq() : null;
     const cursorReset = requestedCursor !== null && busHead !== null && requestedCursor > busHead;
     const cursor = cursorReset ? null : requestedCursor;
-    const { stillValid } = o;
+    const { stillValid, allowEvent } = o;
     const principal = c.get('principal');
     activeStreams += 1;
     let released = false;
@@ -303,6 +307,7 @@ export function sseRoutes(o: SseOptions): Hono<AuthEnv> {
       signal: c.req.raw.signal,
       onClose,
       ...(stillValid ? { alive: () => stillValid(principal) } : {}),
+      ...(allowEvent ? { allow: (e) => allowEvent(principal, e) } : {}),
       ...(o.heartbeatMs !== undefined ? { heartbeatMs: o.heartbeatMs } : {}),
       ...(o.retryMs !== undefined ? { retryMs: o.retryMs } : {}),
       ...(o.maxBuffered !== undefined ? { maxBuffered: o.maxBuffered } : {}),

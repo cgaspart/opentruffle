@@ -302,6 +302,14 @@ Set the default for all accounts in **Settings → Permissions** and override it
 Writes that the assistant starts on its own (from Home or a schedule) ask for approval unless you
 turn on "Act on its own initiative" for that account.
 
+**Server tasks** (off by default in **Settings → Permissions → Server tasks**) let the assistant
+delegate host work to background sub-agents: downloading verified models into `models/custom/`
+within your storage budget, setting up Tailscale, editing files inside approved project folders
+with automatic backups and Undo, or installing named packages after one task-level approval. A
+single card in Convo follows each task, and `ot tasks` (`list`, `show`, `start`, `approve`,
+`reject`, `stop`, `stop-all`, `undo`, `policy`) provides the same control from a terminal. See
+[server-tasks.md](server-tasks.md).
+
 When an account's sign-in expires three times in a row, the assistant stops using it, shows a
 sign-in card on Home and sends you a notification.
 

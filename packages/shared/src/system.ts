@@ -714,6 +714,7 @@ export const JOB_TYPES = {
   cardCuration: 'proactive.curate',
   onboardingResearch: 'proactive.onboarding_research',
   compaction: 'agent.compact',
+  serverTask: 'agent.server_task',
   mapRebuild: 'map.rebuild',
   dreamTick: 'dream.tick',
   backup: 'system.backup',

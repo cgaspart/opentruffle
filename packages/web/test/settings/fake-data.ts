@@ -61,6 +61,17 @@ export function defaultSettings(): Settings {
     },
     map_rebuild_every: '6h',
     reasoning_effort: 'low',
+    server_tasks: {
+      enabled: false,
+      auto_model_downloads: true,
+      model_storage_budget_gb: 50,
+      trusted_model_orgs: ['mistralai', 'bartowski', 'unsloth', 'ggml-org', 'Qwen', 'meta-llama', 'mradermacher'],
+      project_folders: [],
+      system_changes: 'ask_once',
+      allow_advanced_commands: false,
+      max_parallel_tasks: 3,
+      policy_version: 1,
+    },
   };
 }
 

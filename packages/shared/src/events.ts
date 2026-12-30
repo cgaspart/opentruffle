@@ -5,6 +5,7 @@ import { Approval, Node, RunStatus, RunTrigger, Thread } from './convo.js';
 import { DreamPhase, DreamRunStatus } from './dream.js';
 import { MapView } from './map.js';
 import { ScheduleRunStatus } from './schedules.js';
+import { ServerTask } from './server-tasks.js';
 import { AmbientState, Meeting, SystemStatus, TranscriptSegment } from './system.js';
 
 // ---------------------------------------------------------------------------
@@ -118,6 +119,13 @@ export const EVENT_PAYLOADS = {
     segments: z.array(TranscriptSegment),
     final: z.boolean(),
   }),
+  /**
+   * Background server task progress, approval prompt, login prompt, or completion. State
+   * transitions are persisted; high-frequency download byte ticks use `{ persist: false }`.
+   */
+  'server_task.updated': z.object({
+    task: ServerTask,
+  }),
 } as const;
 
 export type EventType = keyof typeof EVENT_PAYLOADS;
@@ -162,6 +170,7 @@ export const OPTIONALLY_EPHEMERAL_EVENTS: ReadonlySet<EventType> = new Set<Event
   'dream.progress',
   'schedule.fired',
   'map.updated',
+  'server_task.updated',
 ]);
 
 /** Whether an emit of `type` with `opts` is persisted (rule 1 vs 2 above). */

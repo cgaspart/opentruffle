@@ -342,6 +342,22 @@ describe('system, remote and dream', () => {
     await expect(api.call('POST /system/updates/apply')).rejects.toMatchObject({ status: 409, code: 'airgap' });
   });
 
+  it('manages server task policy, remembered rules and emergency stop', async () => {
+    await login();
+    const initial = await api.call('GET /server-tasks/policy');
+    expect(initial.policy.enabled).toBe(false);
+    expect(initial.rules).toHaveLength(1);
+    const updated = await api.call('PUT /server-tasks/policy', {
+      body: { enabled: true, model_storage_budget_gb: 80, project_folders: ['/srv/app'] },
+    });
+    expect(updated.policy.enabled).toBe(true);
+    expect(updated.policy.model_storage_budget_gb).toBe(80);
+    expect(updated.policy.project_folders).toEqual(['/srv/app']);
+    await api.call('DELETE /server-tasks/rules/:id', { params: { id: initial.rules[0]!.id } });
+    expect((await api.call('GET /server-tasks/policy')).rules).toHaveLength(0);
+    expect(await api.call('POST /server-tasks/stop-all')).toEqual({ stopped: 0 });
+  });
+
   it('factory reset returns the box to setup', async () => {
     await login();
     await expect(

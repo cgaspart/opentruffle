@@ -25,7 +25,7 @@ setup() {
   done
   # Every other unit in deploy/systemd is a root unit (new ones included).
   for f in opentruffle-airgap.service opentruffle-airgap-status.service opentruffle-lan-mdns.service \
-    opentruffle-update.service opentruffle-reset@.service; do
+    opentruffle-update.service opentruffle-reset@.service opentruffle-tailscale-setup.service; do
     cmp "$DEPLOY_DIR/systemd/$f" "$OT_SYSTEMD_SYSTEM_DIR/$f"
   done
   [ "$(ot_root_units "$DEPLOY_DIR" | wc -l)" -eq "$(($(find "$DEPLOY_DIR/systemd" -name '*.service' | wc -l) - 2))" ]

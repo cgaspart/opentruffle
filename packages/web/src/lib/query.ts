@@ -18,6 +18,9 @@ export const qk = {
   dreamDetail: (id: string) => ['dream', 'detail', id] as const,
   dreamPending: ['dream', 'pending'] as const,
   dreamSettings: ['dream', 'settings'] as const,
+  serverTasks: ['server-tasks'] as const,
+  serverTask: (id: string) => ['server-task', id] as const,
+  serverTasksPolicy: ['server-tasks', 'policy'] as const,
 };
 
 export function createQueryClient(): QueryClient {

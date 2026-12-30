@@ -47,6 +47,7 @@ const BUILTIN: [string, string][] = [
   ['project_create', 'Folder'],
   ['ambient_set', 'Lightbulb'],
   ['ask_frontier', 'Sparkle'],
+  ['server_task_*', 'Cpu'],
 ];
 
 export function builtinToolIcon(name: string): string | null {

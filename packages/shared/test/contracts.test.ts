@@ -244,6 +244,7 @@ describe('events', () => {
         'ambient.state',
         'meeting.updated',
         'meeting.transcript',
+        'server_task.updated',
       ].sort(),
     );
   });
@@ -257,7 +258,7 @@ describe('events', () => {
     });
     expect(e.type).toBe('dream.progress');
     expect(() => parseEvent({ seq: 1, ts: 2, type: 'x.y', payload: {} })).toThrow(/unknown event type/);
-    expect(Object.keys(EVENT_PAYLOADS)).toHaveLength(25);
+    expect(Object.keys(EVENT_PAYLOADS)).toHaveLength(26);
     expect(EPHEMERAL_EVENTS.has('node.updated')).toBe(false);
     expect(
       EVENT_PAYLOADS['node.delta'].parse({ node_id: 1, run_id: 'r', channel: 'progress', delta: 'x' }).channel,
