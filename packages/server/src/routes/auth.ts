@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { routes, type SettingsRepo, type SqlDb } from '@opentruffle/shared';
 import { type Context, Hono } from 'hono';
 import {
@@ -24,10 +25,29 @@ export interface AuthRoutesDeps {
 
 const R = routes;
 
+/** True when the parsed URL hostname is an IP literal (IPv4 or bracketed IPv6). */
+function isIpHostname(hostname: string): boolean {
+  const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  return isIP(bare) !== 0;
+}
+
 /** The relying party for a WebAuthn ceremony: the host the PWA was opened on. */
 function relyingParty(c: Context): RelyingParty {
   const parsed = parseRequestOrigin(c);
   if (!parsed) throw new HttpError(400, 'invalid_host', 'invalid Host header');
+  if (isIpHostname(parsed.hostname)) {
+    const bare = parsed.hostname.replace(/^\[|\]$/g, '');
+    const u = new URL(parsed.origin);
+    const loopback = bare === '::1' || bare.startsWith('127.');
+    const localhostUrl = `${u.protocol}//localhost${u.port ? `:${u.port}` : ''}`;
+    throw new HttpError(
+      400,
+      'passkey_invalid_host',
+      loopback
+        ? `Passkeys cannot be used on an IP address; open ${localhostUrl} (or your HTTPS address) instead.`
+        : 'Passkeys require a domain name (such as localhost or your HTTPS address), not an IP address.',
+    );
+  }
   return { rpID: parsed.hostname, origin: parsed.origin };
 }
 
@@ -60,8 +80,10 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
   const signIn = (c: Context<AuthEnv>, o: { deviceId?: string | null; deviceName?: string | undefined }) => {
     const ua = c.req.header('user-agent') ?? null;
     const current = c.get('principal');
-    let deviceId = o.deviceId && auth.sessions.device(o.deviceId) ? o.deviceId : null;
-    if (!deviceId && current.kind === 'session') deviceId = current.deviceId;
+    // Re-authenticating from an already signed-in browser (including with a synced passkey from
+    // another device) keeps the current session's device instead of jumping to another device row.
+    let deviceId = current.kind === 'session' ? current.deviceId : null;
+    if (!deviceId && o.deviceId && auth.sessions.device(o.deviceId)) deviceId = o.deviceId;
     if (!deviceId) deviceId = auth.sessions.createDevice(o.deviceName?.trim() || deviceNameFromUserAgent(ua), ua).id;
     if (current.kind === 'session') auth.sessions.revoke(current.token);
     const { token, info } = auth.sessions.create(deviceId);

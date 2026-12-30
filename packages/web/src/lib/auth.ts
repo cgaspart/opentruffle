@@ -16,7 +16,7 @@ import { stopSpeaking } from './speech';
 import { useRunStore, useStreamStore, useUiStore } from './stores';
 import { safeZone } from './time';
 import { useToastStore } from './toast';
-import { credentialToJSON, passkeysSupported, requestOptionsFromJSON } from './webauthn';
+import { credentialToJSON, passkeyUnavailableReason, requestOptionsFromJSON } from './webauthn';
 
 export const authStatusQuery = queryOptions({
   queryKey: qk.authStatus,
@@ -73,6 +73,20 @@ export async function loginWithPassphrase(qc: QueryClient, passphrase: string, d
   await afterSignIn(qc, session);
 }
 
+/**
+ * Refresh the current device's sign-in window (`RECENT_SIGN_IN_MS`) with the passphrase without
+ * invalidating in-progress page state or creating a second device.
+ */
+export async function reauthenticateWithPassphrase(qc: QueryClient, passphrase: string): Promise<SessionInfo> {
+  const { session } = await api.call('POST /auth/login', { body: { passphrase } });
+  qc.setQueryData<AuthStatus>(qk.authStatus, {
+    setup_complete: true,
+    authenticated: true,
+    device_id: session.device_id,
+  });
+  return session;
+}
+
 /** Recovery: a one-time code plus a new passphrase; returns the 10 fresh recovery codes. */
 export async function recoverWithCode(
   qc: QueryClient,
@@ -93,8 +107,9 @@ export async function recoverWithCode(
 
 export class PasskeyError extends Error {}
 
-export async function loginWithPasskey(qc: QueryClient, deviceName: string): Promise<void> {
-  if (!passkeysSupported()) throw new PasskeyError('This browser does not support passkeys.');
+async function authenticateWithPasskey(deviceName?: string): Promise<SessionInfo> {
+  const unavailable = passkeyUnavailableReason();
+  if (unavailable) throw new PasskeyError(unavailable);
   const options = await api.call('POST /auth/passkey/login/options', { body: {} });
   let cred: Credential | null;
   try {
@@ -102,17 +117,41 @@ export async function loginWithPasskey(qc: QueryClient, deviceName: string): Pro
   } catch (e) {
     const name = (e as DOMException)?.name;
     if (name === 'NotAllowedError' || name === 'AbortError') throw new PasskeyError('Passkey sign-in was cancelled.');
+    if (name === 'SecurityError') {
+      throw new PasskeyError(
+        passkeyUnavailableReason() ?? 'Passkeys cannot be used on this address. Open the app over HTTPS or localhost.',
+      );
+    }
+    if (name === 'NotSupportedError') {
+      throw new PasskeyError('This browser or device does not support passkey sign-in here.');
+    }
     throw new PasskeyError('No passkey for this box was found on this device.');
   }
   if (!cred) throw new PasskeyError('Passkey sign-in was cancelled.');
   const res = await api.call('POST /auth/passkey/login/verify', {
     body: {
       response: credentialToJSON(cred as PublicKeyCredential),
-      ...(deviceName.trim() ? { device_name: deviceName.trim() } : {}),
+      ...(deviceName?.trim() ? { device_name: deviceName.trim() } : {}),
     },
   });
   if (!res.verified || !res.session) throw new PasskeyError('That passkey was not accepted.');
-  await afterSignIn(qc, res.session);
+  return res.session;
+}
+
+export async function loginWithPasskey(qc: QueryClient, deviceName: string): Promise<void> {
+  const session = await authenticateWithPasskey(deviceName);
+  await afterSignIn(qc, session);
+}
+
+/** Refresh the current device's sign-in window with an existing passkey. */
+export async function reauthenticateWithPasskey(qc: QueryClient): Promise<SessionInfo> {
+  const session = await authenticateWithPasskey();
+  qc.setQueryData<AuthStatus>(qk.authStatus, {
+    setup_complete: true,
+    authenticated: true,
+    device_id: session.device_id,
+  });
+  return session;
 }
 
 /**

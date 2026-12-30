@@ -1,6 +1,7 @@
 import type { SecretKey } from '@opentruffle/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useId, useState } from 'react';
+import { isReauthRequired, ReauthDialog } from '../../components/ReauthDialog';
 import { Button } from '../../components/ui/Button';
 import { cx } from '../../components/ui/cx';
 import { TextField } from '../../components/ui/Field';
@@ -55,6 +56,7 @@ export function SecretField({
   const qc = useQueryClient();
   const isSet = useSecretIsSet(vaultKey);
   const [value, setValue] = useState('');
+  const [pendingSave, setPendingSave] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
   const hintId = useId();
   const refresh = () => void qc.invalidateQueries({ queryKey: SECRETS_KEY });
@@ -62,10 +64,17 @@ export function SecretField({
     mutationFn: (v: string) => api.call('PUT /secrets/:key', { params: { key: vaultKey }, body: { value: v } }),
     onSuccess: () => {
       setValue('');
+      setPendingSave(null);
       refresh();
       toast.success(`${label} saved`, { body: `${what} can use it now.` });
     },
-    onError: (e) => toast.error(`${label} not saved`, { body: errorMessage(e) }),
+    onError: (e, v) => {
+      if (isReauthRequired(e)) {
+        setPendingSave(v);
+        return;
+      }
+      toast.error(`${label} not saved`, { body: errorMessage(e) });
+    },
   });
   const remove = useMutation({
     mutationFn: () => api.call('DELETE /secrets/:key', { params: { key: vaultKey } }),
@@ -120,6 +129,17 @@ export function SecretField({
           </p>
         ) : null}
       </form>
+      <ReauthDialog
+        open={pendingSave !== null}
+        onClose={() => setPendingSave(null)}
+        description={`Confirm your passphrase or a passkey to save ${label}.`}
+        onConfirmed={() => {
+          const next = pendingSave;
+          setPendingSave(null);
+          if (next) save.mutate(next);
+          return undefined;
+        }}
+      />
       <ConfirmDialog
         open={removing}
         onClose={() => setRemoving(false)}

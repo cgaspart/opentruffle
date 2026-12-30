@@ -8,11 +8,33 @@ import {
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
 } from '@simplewebauthn/server';
+import { COSEALG } from '@simplewebauthn/server/helpers';
 import type { ServerState } from '../state.js';
 
 /** A WebAuthn ceremony has this long to complete. */
 export const CHALLENGE_TTL_MS = 5 * 60_000;
 const MAX_PENDING = 64;
+
+/**
+ * Standard WebAuthn public-key algorithms, ES256 first. Explicitly pinned so Node 24.7+/26 does
+ * not cause @simplewebauthn/server v14 to prepend post-quantum ML-DSA-44 (-48), which breaks
+ * iOS Safari / Secure Enclave and authenticators that reject unknown COSE algorithms.
+ */
+export const PASSKEY_ALGORITHM_IDS: number[] = [COSEALG.ES256, COSEALG.RS256, COSEALG.EdDSA];
+
+function parseTransports(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const list = JSON.parse(raw) as unknown;
+    if (Array.isArray(list)) {
+      const valid = list.filter((t): t is string => typeof t === 'string' && t.length > 0);
+      if (valid.length > 0) return valid;
+    }
+  } catch {
+    // ignore malformed transports
+  }
+  return undefined;
+}
 
 export class PasskeyError extends Error {
   override name = 'PasskeyError';
@@ -145,10 +167,11 @@ export class PasskeyService {
       userDisplayName: this.rpName(),
       userID: this.userId(),
       attestationType: 'none',
-      excludeCredentials: this.rows().map((r) => ({
-        id: r.id,
-        ...(r.transports ? { transports: JSON.parse(r.transports) as string[] } : {}),
-      })),
+      supportedAlgorithmIDs: PASSKEY_ALGORITHM_IDS,
+      excludeCredentials: this.rows().map((r) => {
+        const transports = parseTransports(r.transports);
+        return { id: r.id, ...(transports ? { transports } : {}) };
+      }),
       authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
     });
     this.remember(options.challenge, {
@@ -174,6 +197,7 @@ export class PasskeyService {
         expectedChallenge: t.check,
         expectedOrigin: rp.origin,
         expectedRPID: rp.rpID,
+        supportedAlgorithmIDs: PASSKEY_ALGORITHM_IDS,
         requireUserVerification: true,
       });
     } catch (err) {
@@ -185,6 +209,7 @@ export class PasskeyService {
       throw new PasskeyError('ceremony started on another device');
     const cred = result.registrationInfo.credential;
     const now = this.clock.now();
+    const transports = cred.transports?.filter((x) => typeof x === 'string' && x.length > 0);
     this.db
       .prepare(
         `INSERT INTO credentials(id, kind, label, public_key, sign_count, device_id, transports, created_at)
@@ -198,7 +223,7 @@ export class PasskeyService {
         Buffer.from(cred.publicKey),
         cred.counter,
         o.deviceId,
-        cred.transports ? JSON.stringify(cred.transports) : null,
+        transports && transports.length > 0 ? JSON.stringify(transports) : null,
         now,
       );
     return { verified: true, credentialId: cred.id };
@@ -207,10 +232,10 @@ export class PasskeyService {
   async authenticationOptions(rp: RelyingParty) {
     const options = await generateAuthenticationOptions({
       rpID: rp.rpID,
-      allowCredentials: this.rows().map((r) => ({
-        id: r.id,
-        ...(r.transports ? { transports: JSON.parse(r.transports) as string[] } : {}),
-      })),
+      allowCredentials: this.rows().map((r) => {
+        const transports = parseTransports(r.transports);
+        return { id: r.id, ...(transports ? { transports } : {}) };
+      }),
       userVerification: 'required',
     });
     this.remember(options.challenge, { kind: 'login', expiresAt: this.clock.now() + CHALLENGE_TTL_MS, rpID: rp.rpID });
@@ -246,7 +271,10 @@ export class PasskeyService {
           id: row.id,
           publicKey: new Uint8Array(row.public_key),
           counter: row.sign_count ?? 0,
-          ...(row.transports ? { transports: JSON.parse(row.transports) as string[] } : {}),
+          ...(() => {
+            const transports = parseTransports(row.transports);
+            return transports ? { transports } : {};
+          })(),
         },
         requireUserVerification: true,
       });

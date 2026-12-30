@@ -3,6 +3,7 @@ import { Fingerprint, Key, PencilSimple, Plus, Trash } from '@phosphor-icons/rea
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useEffect, useId, useRef, useState } from 'react';
+import { isReauthRequired, type ReauthContinueStep, ReauthDialog } from '../../../components/ReauthDialog';
 import { Button } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
@@ -10,7 +11,7 @@ import { api } from '../../../lib/api';
 import { clearLocalSession, useAuthStatus, useSettings } from '../../../lib/auth';
 import { formatRelative } from '../../../lib/time';
 import { errorMessage, toast } from '../../../lib/toast';
-import { passkeysSupported } from '../../../lib/webauthn';
+import { localhostPasskeyUrl, passkeyUnavailableReason } from '../../../lib/webauthn';
 import { MIN_PASSPHRASE, passphraseError } from '../../onboarding/flow';
 import { sk, usePatchSettings } from '../data';
 import {
@@ -25,7 +26,12 @@ import {
   SectionHeader,
   useDialogState,
 } from '../ui';
-import { PasskeySetupError, registerPasskey } from './passkey';
+import {
+  completePasskeyRegistration,
+  fetchPasskeyRegistrationOptions,
+  PasskeySetupError,
+  registerPasskey,
+} from './passkey';
 import { changePassphrase, isWrongPassphrase } from './passphrase';
 import { RecoveryCodeList } from './RecoveryCodes';
 import { TimezoneSelect } from './TimezoneSelect';
@@ -185,16 +191,52 @@ function PasskeysPanel() {
   });
   const [removing, askRemove, closeRemove] = useDialogState<Passkey>();
   const [label, setLabel] = useState('');
+  const [reauthOpen, setReauthOpen] = useState(false);
+
+  const onPasskeyAdded = () => {
+    setLabel('');
+    toast.success('Passkey added');
+    void qc.invalidateQueries({ queryKey: sk.passkeys });
+  };
+
   const add = useMutation({
     mutationFn: () => registerPasskey(label),
-    onSuccess: () => {
-      setLabel('');
-      toast.success('Passkey added');
-      void qc.invalidateQueries({ queryKey: sk.passkeys });
+    onSuccess: onPasskeyAdded,
+    onError: (e) => {
+      if (isReauthRequired(e)) {
+        setReauthOpen(true);
+        return;
+      }
+      toast.error('Passkey not added', { body: e instanceof PasskeySetupError ? e.message : errorMessage(e) });
     },
-    onError: (e) =>
-      toast.error('Passkey not added', { body: e instanceof PasskeySetupError ? e.message : errorMessage(e) }),
   });
+
+  const resumeAddAfterReauth = async (): Promise<ReauthContinueStep | undefined> => {
+    const pendingLabel = label;
+    const options = await fetchPasskeyRegistrationOptions(pendingLabel);
+    try {
+      await completePasskeyRegistration(options, pendingLabel);
+      onPasskeyAdded();
+      return undefined;
+    } catch (e) {
+      if (e instanceof PasskeySetupError && e.code === 'cancelled') {
+        // iOS Safari / WebKit can drop transient user activation during Argon2id re-auth.
+        // Keep the fresh options ready so one tap invokes navigator.credentials.create synchronously.
+        return {
+          title: 'Finish adding your passkey',
+          body: 'Your sign-in is confirmed. Tap below to create your passkey with Face ID, Touch ID or your security key.',
+          actionLabel: 'Continue with passkey',
+          onAction: async () => {
+            await completePasskeyRegistration(options, pendingLabel);
+            onPasskeyAdded();
+          },
+        };
+      }
+      toast.error('Passkey not added', { body: e instanceof PasskeySetupError ? e.message : errorMessage(e) });
+      return undefined;
+    }
+  };
+
   const remove = useMutation({
     mutationFn: (id: string) => api.call('DELETE /auth/passkeys/:id', { params: { id } }),
     onSuccess: () => {
@@ -204,7 +246,8 @@ function PasskeysPanel() {
     },
     onError: (e) => toast.error('Passkey not removed', { body: errorMessage(e) }),
   });
-  const supported = passkeysSupported();
+  const unavailable = passkeyUnavailableReason();
+  const localhostUrl = localhostPasskeyUrl();
   return (
     <Panel title="Passkeys" description="Sign in with Face ID, Touch ID or a security key instead of the passphrase.">
       <Loaded query={query}>
@@ -232,7 +275,7 @@ function PasskeysPanel() {
           )
         }
       </Loaded>
-      {supported ? (
+      {!unavailable ? (
         <form
           className="flex flex-wrap items-end gap-2"
           onSubmit={(e) => {
@@ -252,8 +295,25 @@ function PasskeysPanel() {
           </Button>
         </form>
       ) : (
-        <p className="text-[13.5px] text-ink-3">This browser cannot create passkeys.</p>
+        <p className="text-[13.5px] text-ink-3" data-testid="passkey-unavailable">
+          {unavailable}
+          {localhostUrl ? (
+            <>
+              {' '}
+              <a href={localhostUrl} className="font-medium text-accent underline">
+                Open on localhost
+              </a>
+            </>
+          ) : null}
+        </p>
       )}
+      <ReauthDialog
+        open={reauthOpen}
+        onClose={() => setReauthOpen(false)}
+        description="Confirm your passphrase or an existing passkey to add a passkey."
+        hasPasskeys={(query.data?.length ?? 0) > 0}
+        onConfirmed={resumeAddAfterReauth}
+      />
       <ConfirmDialog
         open={removing !== null}
         onClose={closeRemove}
@@ -269,6 +329,7 @@ function PasskeysPanel() {
 
 function RecoveryPanel() {
   const [asking, setAsking] = useState(false);
+  const [reauthOpen, setReauthOpen] = useState(false);
   const [codes, setCodes] = useState<string[] | null>(null);
   const regen = useMutation({
     mutationFn: () => api.call('POST /auth/recovery-codes'),
@@ -278,7 +339,14 @@ function RecoveryPanel() {
       setAsking(false);
       setCodes(r.recovery_codes);
     },
-    onError: (e) => toast.error('New codes not made', { body: errorMessage(e) }),
+    onError: (e) => {
+      if (isReauthRequired(e)) {
+        setAsking(false);
+        setReauthOpen(true);
+        return;
+      }
+      toast.error('New codes not made', { body: errorMessage(e) });
+    },
   });
   /** Shown once: closing drops the codes from this page's state and from the mutation. */
   const closeCodes = () => {
@@ -305,6 +373,15 @@ function RecoveryPanel() {
         tone="primary"
         busy={regen.isPending}
         onConfirm={() => regen.mutate()}
+      />
+      <ReauthDialog
+        open={reauthOpen}
+        onClose={() => setReauthOpen(false)}
+        description="Confirm your passphrase or a passkey to make new recovery codes."
+        onConfirmed={() => {
+          regen.mutate();
+          return undefined;
+        }}
       />
       <Dialog
         open={codes !== null}
@@ -473,6 +550,7 @@ function ApiKeysPanel() {
     queryFn: ({ signal }) => api.call('GET /api-keys', { signal }).then((r) => r.keys),
   });
   const [creating, setCreating] = useState(false);
+  const [reauthOpen, setReauthOpen] = useState(false);
   const [label, setLabel] = useState('');
   const [scopes, setScopes] = useState<ApiKeyScope[]>(['infer']);
   const [created, setCreated] = useState<ApiKeyCreated | null>(null);
@@ -488,7 +566,14 @@ function ApiKeysPanel() {
       setCreated(k);
       void qc.invalidateQueries({ queryKey: sk.apiKeys });
     },
-    onError: (e) => toast.error('Key not created', { body: errorMessage(e) }),
+    onError: (e) => {
+      if (isReauthRequired(e)) {
+        setCreating(false);
+        setReauthOpen(true);
+        return;
+      }
+      toast.error('Key not created', { body: errorMessage(e) });
+    },
   });
   /** Shown once: closing drops the key from this page's state and from the mutation. */
   const closeCreated = () => {
@@ -609,6 +694,15 @@ function ApiKeysPanel() {
           </div>
         ) : null}
       </Dialog>
+      <ReauthDialog
+        open={reauthOpen}
+        onClose={() => setReauthOpen(false)}
+        description="Confirm your passphrase or a passkey to create this API key."
+        onConfirmed={() => {
+          create.mutate();
+          return undefined;
+        }}
+      />
       <ConfirmDialog
         open={revoking !== null}
         onClose={closeRevoke}

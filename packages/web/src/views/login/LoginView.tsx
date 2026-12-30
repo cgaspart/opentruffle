@@ -18,7 +18,7 @@ import {
 } from '../../lib/auth';
 import { defaultDeviceName, isTouchPrimary, prefersReducedMotion } from '../../lib/platform';
 import { errorMessage } from '../../lib/toast';
-import { passkeysSupported } from '../../lib/webauthn';
+import { passkeyUnavailableReason } from '../../lib/webauthn';
 import { GradientCanvas } from '../../shell/GradientCanvas';
 
 type Mode = 'passphrase' | 'recovery' | 'codes';
@@ -271,7 +271,7 @@ export function LoginView() {
                       >
                         Sign in
                       </Button>
-                      {passkeysSupported() ? (
+                      {passkeyUnavailableReason() === null ? (
                         <Button
                           size="lg"
                           onClick={() => void signInWithPasskey()}

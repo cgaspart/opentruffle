@@ -30,11 +30,16 @@ interface CredentialDescriptorJSON {
 
 const descriptors = (list: unknown): PublicKeyCredentialDescriptor[] | undefined =>
   Array.isArray(list)
-    ? (list as CredentialDescriptorJSON[]).map((d) => ({
-        id: base64urlToBuffer(d.id),
-        type: 'public-key' as const,
-        ...(d.transports ? { transports: d.transports as AuthenticatorTransport[] } : {}),
-      }))
+    ? (list as CredentialDescriptorJSON[]).map((d) => {
+        const transports = Array.isArray(d.transports)
+          ? (d.transports.filter((t) => typeof t === 'string' && t.length > 0) as AuthenticatorTransport[])
+          : [];
+        return {
+          id: base64urlToBuffer(d.id),
+          type: 'public-key' as const,
+          ...(transports.length > 0 ? { transports } : {}),
+        };
+      })
     : undefined;
 
 /** simplewebauthn `PublicKeyCredentialRequestOptionsJSON` → native options. */
@@ -76,14 +81,28 @@ export function credentialToJSON(cred: PublicKeyCredential): Json {
   const withJson = cred as unknown as { toJSON?: () => Json };
   if (typeof withJson.toJSON === 'function') {
     try {
-      return withJson.toJSON();
+      const json = withJson.toJSON();
+      const resp = json?.response as Json | undefined;
+      if (
+        json &&
+        typeof json.id === 'string' &&
+        json.id.length > 0 &&
+        json.rawId === json.id &&
+        json.type === 'public-key' &&
+        resp &&
+        typeof resp.clientDataJSON === 'string' &&
+        (typeof resp.attestationObject === 'string' ||
+          (typeof resp.authenticatorData === 'string' && typeof resp.signature === 'string'))
+      ) {
+        return json;
+      }
     } catch {
       // fall through to the manual encoding (some engines throw for attestation 'none')
     }
   }
   const r = cred.response;
   const response: Json = { clientDataJSON: bufferToBase64url(r.clientDataJSON) };
-  if ('authenticatorData' in r) {
+  if ('signature' in r) {
     const a = r as AuthenticatorAssertionResponse;
     response.authenticatorData = bufferToBase64url(a.authenticatorData);
     response.signature = bufferToBase64url(a.signature);
@@ -91,11 +110,15 @@ export function credentialToJSON(cred: PublicKeyCredential): Json {
   } else {
     const a = r as AuthenticatorAttestationResponse;
     response.attestationObject = bufferToBase64url(a.attestationObject);
-    if (typeof a.getTransports === 'function') response.transports = a.getTransports();
+    if (typeof a.getTransports === 'function') {
+      const transports = a.getTransports().filter(Boolean);
+      if (transports.length > 0) response.transports = transports;
+    }
   }
+  const rawId = bufferToBase64url(cred.rawId);
   return {
-    id: cred.id,
-    rawId: bufferToBase64url(cred.rawId),
+    id: rawId,
+    rawId,
     type: cred.type,
     response,
     clientExtensionResults: cred.getClientExtensionResults(),
@@ -103,5 +126,56 @@ export function credentialToJSON(cred: PublicKeyCredential): Json {
   };
 }
 
+const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+/** True when a hostname is an IPv4 or IPv6 address (WebAuthn forbids IP addresses as RP IDs). */
+export function isIpHostname(hostname: string): boolean {
+  const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  if (!bare) return false;
+  if (bare.includes(':')) return true;
+  if (!IPV4_RE.test(bare)) return false;
+  return bare.split('.').every((part) => Number(part) <= 255);
+}
+
+/** When opened on a loopback IP (e.g. `http://127.0.0.1:7300`), return the equivalent `localhost` URL. */
+export function localhostPasskeyUrl(
+  loc: Pick<Location, 'protocol' | 'hostname' | 'port' | 'pathname' | 'search' | 'hash'> | undefined = typeof window !==
+  'undefined'
+    ? window.location
+    : undefined,
+): string | null {
+  if (!loc) return null;
+  const bare = loc.hostname.replace(/^\[|\]$/g, '');
+  if (bare !== '::1' && !bare.startsWith('127.')) return null;
+  const port = loc.port ? `:${loc.port}` : '';
+  return `${loc.protocol}//localhost${port}${loc.pathname}${loc.search}${loc.hash}`;
+}
+
 export const passkeysSupported = (): boolean =>
   typeof window !== 'undefined' && typeof window.PublicKeyCredential === 'function' && !!navigator.credentials;
+
+/**
+ * Why passkeys cannot be used in this browser/origin right now, or null when WebAuthn can run.
+ * Browsers expose `window.PublicKeyCredential` on `http://127.0.0.1` even though WebAuthn rejects
+ * IP addresses as relying-party IDs with `SecurityError`, so check the hostname explicitly.
+ */
+export function passkeyUnavailableReason(
+  loc: Pick<Location, 'protocol' | 'hostname' | 'port' | 'pathname' | 'search' | 'hash'> | undefined = typeof window !==
+  'undefined'
+    ? window.location
+    : undefined,
+): string | null {
+  if (!passkeysSupported()) return 'This browser does not support passkeys.';
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    return 'Passkeys require HTTPS or localhost.';
+  }
+  if (loc && isIpHostname(loc.hostname)) {
+    const local = localhostPasskeyUrl(loc);
+    if (local) {
+      const origin = `${loc.protocol}//localhost${loc.port ? `:${loc.port}` : ''}`;
+      return `Passkeys cannot be used on an IP address. Open ${origin} (or your HTTPS address) instead.`;
+    }
+    return 'Passkeys require a domain name (such as localhost or your HTTPS address), not an IP address.';
+  }
+  return null;
+}

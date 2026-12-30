@@ -3,6 +3,7 @@ import { Archive, ArrowClockwise, ArrowsClockwise, DownloadSimple, Warning, X } 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useEffect, useId, useRef, useState } from 'react';
+import { isReauthRequired, ReauthDialog } from '../../../components/ReauthDialog';
 import { Button } from '../../../components/ui/Button';
 import { TextField } from '../../../components/ui/Field';
 import { Dialog } from '../../../components/ui/Overlay';
@@ -390,6 +391,7 @@ function FactoryResetPanel() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
+  const [reauthOpen, setReauthOpen] = useState(false);
   const [typed, setTyped] = useState('');
   const [keepModels, setKeepModels] = useState(true);
   useEffect(() => {
@@ -407,7 +409,14 @@ function FactoryResetPanel() {
       clearLocalSession(qc, { setupComplete: false });
       void navigate({ to: '/onboarding', replace: true });
     },
-    onError: (e) => toast.error('Reset failed', { body: errorMessage(e) }),
+    onError: (e) => {
+      if (isReauthRequired(e)) {
+        setOpen(false);
+        setReauthOpen(true);
+        return;
+      }
+      toast.error('Reset failed', { body: errorMessage(e) });
+    },
   });
   return (
     <Panel title="Factory reset" testId="factory-reset">
@@ -462,6 +471,15 @@ function FactoryResetPanel() {
           </div>
         </form>
       </Dialog>
+      <ReauthDialog
+        open={reauthOpen}
+        onClose={() => setReauthOpen(false)}
+        description="Confirm your passphrase or a passkey to erase this box."
+        onConfirmed={() => {
+          reset.mutate();
+          return undefined;
+        }}
+      />
     </Panel>
   );
 }

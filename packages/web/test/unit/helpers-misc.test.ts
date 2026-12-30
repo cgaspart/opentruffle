@@ -4,7 +4,14 @@ import { closeOpenFence } from '../../src/lib/markdown.ts';
 import { defaultDeviceName, isIOS } from '../../src/lib/platform.ts';
 import { parseBadge, parsePushPayload, resolveNavigate } from '../../src/lib/push-payload.ts';
 import { formatBytes, formatDuration, formatRelative, formatSeparator, needsSeparator } from '../../src/lib/time.ts';
-import { base64urlToBuffer, bufferToBase64url, requestOptionsFromJSON } from '../../src/lib/webauthn.ts';
+import {
+  base64urlToBuffer,
+  bufferToBase64url,
+  credentialToJSON,
+  isIpHostname,
+  localhostPasskeyUrl,
+  requestOptionsFromJSON,
+} from '../../src/lib/webauthn.ts';
 import { argPairs, humanizeTool, listPhrase, prettyJson, toolApp } from '../../src/views/convo/format.ts';
 
 const origin = 'https://box.local';
@@ -112,11 +119,66 @@ describe('platform and webauthn', () => {
     const o = requestOptionsFromJSON({
       challenge: s,
       rpId: 'box.local',
-      allowCredentials: [{ id: s, type: 'public-key' }],
+      allowCredentials: [{ id: s, type: 'public-key', transports: [] }],
     });
     expect(new Uint8Array(o.challenge as ArrayBuffer)).toEqual(bytes);
     expect(o.rpId).toBe('box.local');
     expect(o.allowCredentials).toHaveLength(1);
+    expect(o.allowCredentials?.[0]).not.toHaveProperty('transports');
+  });
+
+  it('detects IP hostnames and suggests localhost for loopback IPs', () => {
+    expect(isIpHostname('127.0.0.1')).toBe(true);
+    expect(isIpHostname('192.168.1.25')).toBe(true);
+    expect(isIpHostname('[::1]')).toBe(true);
+    expect(isIpHostname('localhost')).toBe(false);
+    expect(isIpHostname('strix.tailf3a999.ts.net')).toBe(false);
+    expect(
+      localhostPasskeyUrl({
+        protocol: 'http:',
+        hostname: '127.0.0.1',
+        port: '7300',
+        pathname: '/settings/account',
+        search: '',
+        hash: '',
+      }),
+    ).toBe('http://localhost:7300/settings/account');
+    expect(
+      localhostPasskeyUrl({
+        protocol: 'https:',
+        hostname: 'strix.tailf3a999.ts.net',
+        port: '',
+        pathname: '/',
+        search: '',
+        hash: '',
+      }),
+    ).toBeNull();
+  });
+
+  it('falls back to manual encoding when credential.toJSON() is malformed or mismatched', () => {
+    const rawId = new Uint8Array([1, 2, 3, 4]).buffer;
+    const expectedId = bufferToBase64url(rawId);
+    const fakeCred = {
+      id: `${expectedId}==`,
+      rawId,
+      type: 'public-key',
+      authenticatorAttachment: 'platform',
+      toJSON: () => ({ id: `${expectedId}==`, rawId: expectedId, type: 'public-key', response: {} }),
+      getClientExtensionResults: () => ({}),
+      response: {
+        clientDataJSON: new Uint8Array([123, 125]).buffer,
+        attestationObject: new Uint8Array([10, 20]).buffer,
+        getTransports: () => [],
+      },
+    } as unknown as PublicKeyCredential;
+    const out = credentialToJSON(fakeCred);
+    expect(out.id).toBe(expectedId);
+    expect(out.rawId).toBe(expectedId);
+    expect(out.response).toMatchObject({
+      clientDataJSON: bufferToBase64url(new Uint8Array([123, 125])),
+      attestationObject: bufferToBase64url(new Uint8Array([10, 20])),
+    });
+    expect(out.response as Record<string, unknown>).not.toHaveProperty('transports');
   });
 });
 
