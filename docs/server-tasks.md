@@ -11,6 +11,14 @@ chatting or close the browser. The task card shows the current command, output,
 questions and final result. Expand the steps to see what happened. Reopen a
 card from **Settings → Permissions → Server tasks → Recent tasks**.
 
+When a delegated task finishes, the assistant replies in the chat that started it.
+If the chat is busy, the reply waits its turn. After a failed step, the worker
+gets a chance to correct the problem within the same approved task. If it
+cannot finish, the assistant reports the failure and the next step. A question
+on the card still needs your answer. Stopping a task or resetting the chat
+suppresses the follow-up. Standalone CLI and API tasks keep their results on
+the card and in the task detail.
+
 ## Choosing access
 
 | Setting | What happens |
@@ -91,4 +99,5 @@ locally in SQLite. Live output streams to owner clients. Common credential
 patterns are masked on a best-effort basis. Original file backups under
 `<data_dir>/server-task-backups/` are plaintext with mode `0600` and may
 contain secrets. Treat both the database and that directory as sensitive.
-Task records and backups are separate from conversation history.
+For chat delegations, a short worker report and the assistant's reply become
+part of the conversation history. Step logs and backups stay separate.

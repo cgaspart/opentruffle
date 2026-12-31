@@ -447,6 +447,7 @@ export const createAgent = ((deps: AgentFactoryDeps): Agent => {
     chat: serializeWorkerChat(deps.chat, () => slots),
     nodes,
     threads,
+    report: (threadId, draft) => mgr.queueWorkerReport(threadId, draft),
     dataDir: deps.config.data_dir,
     newId,
   });

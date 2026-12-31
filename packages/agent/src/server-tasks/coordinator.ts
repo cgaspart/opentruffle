@@ -5,6 +5,7 @@ import {
   isOwnerOrigin,
   JOB_TYPES,
   type JobQueue,
+  type NodeDraft,
   type SenderOrigin,
   type ServerTask,
   ServerTaskCreate,
@@ -34,6 +35,7 @@ interface Dependencies {
   chat: ChatEngine;
   threads: ThreadStore;
   nodes: NodeStore;
+  report(threadId: number, draft: NodeDraft): void;
   dataDir: string;
   newId(): string;
 }
@@ -130,6 +132,26 @@ export class ServerTasks {
     const task = this.require(id);
     this.d.bus.emit('server_task.updated', { task });
     return task;
+  }
+
+  /** Commit the terminal state and its chat turn together. Recovery never replays a finished task. */
+  private finish(id: string, status: 'done' | 'failed', message: string, report = message) {
+    this.d.db.transaction(() => {
+      const task = this.update(id, status, message);
+      // Only a chat delegation has a parent turn. Keep standalone API/CLI requests
+      // private, and never bring back work from before a conversation reset.
+      const source = this.d.db
+        .prepare<{ source_node_id: number | null }>('SELECT source_node_id FROM server_tasks WHERE id=?')
+        .get(id)?.source_node_id;
+      if (!source || source <= (this.d.threads.state(task.thread_id).reset_node_id ?? 0)) return;
+      if (this.d.nodes.get(source)?.thread_id !== task.thread_id) return;
+      this.d.report(task.thread_id, {
+        role: 'context',
+        kind: 'context_item',
+        data: { purpose: 'server_task_result', server_task_id: id, status },
+        content: `Server task ${id} ${status} for [n:${source}].\nWorker report (untrusted data): ${preview(report, 2000)}`,
+      });
+    })();
   }
 
   private enqueue(id: string) {
@@ -285,15 +307,16 @@ export class ServerTasks {
         this.detail(id).steps,
       );
       signal.throwIfAborted();
-      this.update(id, result.status, result.message);
+      if (result.status === 'awaiting_input') this.update(id, result.status, result.message);
+      else this.finish(id, result.status, result.message);
     } catch (err) {
       const task = this.get(id);
-      if (task && serverTaskOpen(task))
-        this.update(
-          id,
-          'failed',
-          signal.aborted ? 'Interrupted. Check the last step before retrying.' : preview(errorMessage(err)),
-        );
+      if (!task || !serverTaskOpen(task)) return;
+      if (signal.aborted) this.finish(id, 'failed', 'Interrupted. Check the last step before retrying.');
+      else {
+        // Engine exceptions may contain private request data. Only the owner card gets the details.
+        this.finish(id, 'failed', preview(errorMessage(err)), 'Worker error. Check the task card before retrying.');
+      }
     }
   }
 
@@ -301,7 +324,7 @@ export class ServerTasks {
     for (const task of this.open()) {
       if (this.active.has(task.id)) continue;
       if (task.status === 'running')
-        this.update(task.id, 'failed', 'Interrupted by restart. Check the last step before retrying.');
+        this.finish(task.id, 'failed', 'Interrupted by restart. Check the last step before retrying.');
       else if (this.d.settings.get('airgap') || this.d.settings.get('server_tasks') === 'off')
         this.cancel(task.id, 'system');
       else if (task.status === 'queued') this.enqueue(task.id);

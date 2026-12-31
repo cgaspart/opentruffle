@@ -25,7 +25,7 @@ export function serverTaskTools(tasks: ServerTasks): Tool[] {
           const { goal } = BUILTIN_TOOL_ARGS.server_task_start.parse(args);
           const task = tasks.create({ goal, thread_id: ctx.threadId }, request.origin, request);
           return {
-            content: `Server task ${task.id} is ${task.status}. The owner can follow it on the live card. Do not poll or start it again.`,
+            content: `Server task ${task.id} is ${task.status}. The live card shows progress. You will get the result automatically. Do not poll or start it again.`,
             data: { task_id: task.id, status: task.status },
           };
         }

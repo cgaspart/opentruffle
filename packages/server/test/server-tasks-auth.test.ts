@@ -39,6 +39,12 @@ describe('integration: server tasks owner authorization, confirmation counts & S
           match: { slot: 3, last_tool_name: 'shell', tool_result_regex: 'Exit 0' },
           steps: [{ text: 'Architecture checked.' }],
         },
+        {
+          name: 'report-back',
+          priority: 80,
+          match: { slot: 0, last_user_regex: 'server_task_result[\\s\\S]*Architecture checked' },
+          steps: [{ text: 'The background architecture check succeeded.' }],
+        },
       ],
     });
     owner = await signedIn(b.url);
@@ -56,6 +62,19 @@ describe('integration: server tasks owner authorization, confirmation counts & S
   afterAll(async () => {
     await b?.close();
   });
+
+  async function expectMainReply(id: string) {
+    const agent = b.ot.core.agent;
+    const reports = agent.nodes.query(
+      `SELECT * FROM nodes WHERE thread_id=0 AND json_extract(data, '$.purpose')='server_task_result'
+        AND json_extract(data, '$.server_task_id')=?`,
+      id,
+    );
+    expect(reports).toHaveLength(1);
+    const result = await agent.waitRun(reports[0]!.run_id!, { timeoutMs: 10000 });
+    expect(result.run).toMatchObject({ trigger: 'worker', status: 'ok' });
+    expect(result.finalText).toBe('The background architecture check succeeded.');
+  }
 
   it('requires an owner session or admin key, including for automatic mode', async () => {
     for (const bearer of [plainApiKey, mcpKey, shortcutsKey]) {
@@ -144,6 +163,7 @@ describe('integration: server tasks owner authorization, confirmation counts & S
       const detail = (await owner.req<{ task: ServerTask; steps: { output: string }[] }>('GET', path)).body;
       expect(detail.task.message).toBe('Architecture checked.');
       expect(detail.steps[0]?.output).toContain('Exit 0');
+      await expectMainReply(task.id);
     } finally {
       ownerSse.close();
       plainSse.close();
@@ -160,7 +180,9 @@ describe('integration: server tasks owner authorization, confirmation counts & S
       10000,
       'automatic server task',
     );
-    expect(b.ot.core.agent.serverTasks.list().filter((t) => t.goal === text)).toHaveLength(1);
+    const tasks = b.ot.core.agent.serverTasks.list().filter((t) => t.goal === text);
+    expect(tasks).toHaveLength(1);
+    await expectMainReply(tasks[0]!.id);
     await owner.req('PUT', '/api/settings', { server_tasks: 'ask' });
   });
 

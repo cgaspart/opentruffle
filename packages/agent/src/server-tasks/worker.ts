@@ -130,7 +130,8 @@ Use Bash for other work including installs. Commands are noninteractive. Do not 
 Do not expose secrets, disturb remote access, weaken security or touch OpenTruffle's own state.
 If a login or privilege is missing, ask the owner to complete that action outside chat and verify after they answer.
 Use ask_user only when blocked or when the request is ambiguous. Do not ask permission for each step.
-Finish with a concise account of changes, evidence and remaining issues. Never claim an unverified success.`;
+Finish with a concise account of changes, evidence and remaining issues for the chat. Never claim an unverified success.
+Do not include raw command logs, private file contents or sensitive answers in that report.`;
 
 /** Keep complete call/result groups. Trimming a half-turn breaks OpenAI-compatible engines. */
 function trimHistory(messages: ChatMessage[]) {
@@ -164,6 +165,7 @@ export async function runWorker(w: Worker, goal: string, prior: ServerTaskStep[]
     };
   }
   let promptedForAction = false;
+  let promptedForRecovery = false;
   let count = prior.length;
   let lastAction = prior.findLast((s) => s.tool !== 'ask_user');
   while (count < 100) {
@@ -182,7 +184,7 @@ export async function runWorker(w: Worker, goal: string, prior: ServerTaskStep[]
     );
     w.check();
     if (['length', 'abort', 'error'].includes(result.finish_reason))
-      throw new Error('Incomplete model response. Check the steps before retrying.');
+      return { status: 'failed', message: 'Incomplete model response. Check the steps before retrying.' } as const;
     const calls: ToolCall[] = result.tool_calls;
     if (!calls.length) {
       const message = preview(result.text.trim());
@@ -198,9 +200,35 @@ export async function runWorker(w: Worker, goal: string, prior: ServerTaskStep[]
         continue;
       }
       if (!lastAction)
-        throw new Error('The model did not use any server tools. No commands or file changes were made.');
-      if (lastAction.failed) return { status: 'failed', message: lastAction.output } as const;
-      if (!message) throw new Error('The agent stopped without reporting a result. Review the steps.');
+        return {
+          status: 'failed',
+          message: 'The model did not use any server tools. No commands or file changes were made.',
+        } as const;
+      if (lastAction.failed && !promptedForRecovery) {
+        // Give the same worker one chance to correct course with its full history.
+        // Starting a fresh task could repeat a command that partially succeeded.
+        promptedForRecovery = true;
+        messages.push(
+          { role: 'assistant', content: message },
+          {
+            role: 'user',
+            content:
+              'The last step failed. Check what already changed and try a different safe approach within the original goal. ' +
+              'Do not repeat a potentially applied change. If blocked, use ask_user for missing input or explain the blocker and next step.',
+          },
+        );
+        continue;
+      }
+      if (lastAction.failed) {
+        const code = /^(Exit \d+|Signal SIG[A-Z]+|Timed out)\b/.exec(lastAction.output)?.[1];
+        const reason = code ? `Last step failed (${code}).` : 'Last step failed.';
+        return { status: 'failed', message: preview(`${reason} ${message}`.trim()) } as const;
+      }
+      if (!message)
+        return {
+          status: 'failed',
+          message: 'The agent stopped without reporting a result. Review the steps.',
+        } as const;
       return { status: 'done', message } as const;
     }
     if (count + calls.length > 100) break;
@@ -237,5 +265,5 @@ export async function runWorker(w: Worker, goal: string, prior: ServerTaskStep[]
       messages.push({ role: 'tool', tool_call_id: call.id, name: step.tool, content: output });
     }
   }
-  throw new Error('Reached 100 steps. Review the work before continuing.');
+  return { status: 'failed', message: 'Reached 100 steps. Review the work before continuing.' } as const;
 }

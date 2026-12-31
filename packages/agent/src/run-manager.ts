@@ -151,6 +151,7 @@ export interface RunManagerDeps {
 type AbortReason = 'interrupt' | 'timeout' | 'preempt' | 'shutdown';
 
 interface Exec {
+  reportId?: string;
   runId: string;
   threadId: number;
   controller: AbortController;
@@ -427,9 +428,20 @@ export class RunManager {
     }
   }
 
+  /** Reports have their own turn, even when a user message is waiting for an inference slot. */
+  private reportFor(run: Run): string | undefined {
+    if (run.trigger !== 'worker') return undefined;
+    const id = this.d.runs.retryOf(run.id) ?? run.id;
+    return this.d.db
+      .prepare<{ run_id: string }>(
+        "SELECT run_id FROM nodes WHERE run_id = ? AND json_extract(data, '$.purpose') = 'server_task_result' LIMIT 1",
+      )
+      .get(id)?.run_id;
+  }
+
   /** The thread's queued (not yet started) run, created if needed. Later requests join it. */
   private queuedRun(threadId: number, trigger: RunTrigger): Run {
-    const existing = this.d.runs.byThread(threadId, ['queued'])[0];
+    const existing = this.d.runs.byThread(threadId, ['queued']).find((r) => !this.reportFor(r));
     if (existing) {
       if (TRIGGER_PRIORITY[trigger] > TRIGGER_PRIORITY[existing.trigger]) {
         return this.d.runs.update(existing.id, { trigger });
@@ -474,7 +486,7 @@ export class RunManager {
     if (busy) {
       const node = this.d.nodes.insert(threadId, { ...base, status: 'pending' });
       this.d.unfurler?.unfurl(node);
-      if (msg.mode === 'steer') {
+      if (msg.mode === 'steer' && !exec?.reportId) {
         return { nodeId: node.id, runId: exec?.runId ?? parked!.id };
       }
       const run = this.queuedRun(threadId, 'user');
@@ -548,11 +560,23 @@ export class RunManager {
     return run.id;
   }
 
+  /** Synchronous so the worker can persist its result and the queued reply in one transaction. */
+  queueWorkerReport(threadId: number, draft: NodeDraft): void {
+    if (this.resetting.has(threadId)) return;
+    const run = this.d.runs.create({ id: this.d.newId(), threadId, trigger: 'worker' });
+    this.appendNode(threadId, { ...draft, run_id: run.id, status: 'pending' });
+    this.d.threads.emitUpdated(threadId);
+    // Let the transaction commit first. A busy thread delivers pending context on its next run.
+    queueMicrotask(() => this.kick(threadId));
+  }
+
   /** Mark pending nodes delivered: ordered right after the newest delivered node. */
-  private deliverPending(threadId: number, which: 'steer' | 'all'): number {
-    const pend = this.d.nodes
-      .pending(threadId)
-      .filter((n) => which === 'all' || (n.role === 'user' && n.data?.mode === 'steer'));
+  private deliverPending(threadId: number, which: 'steer' | 'all' | { reportId: string }): number {
+    const pend = this.d.nodes.pending(threadId).filter((n) => {
+      if (typeof which === 'object') return n.run_id === which.reportId;
+      if (n.data?.purpose === 'server_task_result') return false;
+      return which === 'all' || (n.role === 'user' && n.data?.mode === 'steer');
+    });
     if (pend.length === 0) return 0;
     const after = this.d.nodes.maxId(threadId, { excludePending: true });
     for (const n of pend) {
@@ -784,7 +808,8 @@ export class RunManager {
     if (!run0) return;
     const threadId = run0.thread_id;
     if (this.stopped || this.resetting.has(threadId) || this.executing.has(threadId)) return;
-    const exec: Exec = { runId, threadId, controller: new AbortController() };
+    const reportId = this.reportFor(run0);
+    const exec: Exec = { runId, threadId, controller: new AbortController(), ...(reportId ? { reportId } : {}) };
     this.executing.set(threadId, exec);
     let lease: SlotLease | undefined;
     let cancelTimer: (() => void) | undefined;
@@ -811,9 +836,9 @@ export class RunManager {
       // or reading thread state/window, so compaction never races a live run.
       this.d.compactor.abortThread(threadId);
       await untilAborted(this.d.compactor.waitForThread(threadId), exec.controller.signal);
-      // A fence-lost retry: the engine restarts (crash, model reload) far slower than the
-      // client's own retries, so wait until it is healthy instead of failing the only retry.
-      if (!resume && this.d.runs.retryOf(runId)) await this.waitForEngine(exec.controller.signal);
+      // A model reload can outlast the client's retries. Wait for the engine on a
+      // fence-lost retry or when reporting work interrupted by the same outage.
+      if (!resume && (reportId || this.d.runs.retryOf(runId))) await this.waitForEngine(exec.controller.signal);
       if (!resume) await this.compactBeforeRun(thread, run0.trigger, exec.controller.signal);
       const slot = slotForThread(thread);
       lease = await this.d.slots.acquire(slot, {
@@ -847,6 +872,8 @@ export class RunManager {
         const first = this.d.runs.step(runId, 0)?.manifest;
         contextNodeIds = first?.context_node_ids ?? [];
         memoryIds = first?.memory_ids ?? [];
+      } else if (reportId) {
+        this.deliverPending(threadId, { reportId });
       } else {
         this.deliverPending(threadId, 'all');
         ({ contextNodeIds, memoryIds } = await this.attachContext(thread, run));
@@ -854,7 +881,8 @@ export class RunManager {
       const fresh = this.d.threads.require(threadId);
       const asked = this.unansweredUser(threadId)?.data?.reasoning as ReasoningEffort | undefined;
       const inlinedTools = [...this.d.threads.state(fresh.id).inlined_tools];
-      const tools = this.d.assembler.tools(fresh);
+      // A completion report is a reply, not another grant of the owner's tools.
+      const tools = reportId ? [] : this.d.assembler.tools(fresh);
       const trustedRequest = run.trigger === 'user' ? this.resolveTrustedRequest(threadId) : undefined;
       st = {
         run,
@@ -862,7 +890,7 @@ export class RunManager {
         exec,
         prefix: this.d.assembler.runPrefix(fresh),
         slot,
-        reasoning: this.d.assembler.effort(fresh, asked),
+        reasoning: reportId ? 'low' : this.d.assembler.effort(fresh, asked),
         nextStep: this.d.runs.stepCount(runId),
         resolved: new Map(),
         actions: new Map(),
@@ -892,7 +920,7 @@ export class RunManager {
       const remaining = this.limits.maxSteps - state.nextStep;
       // An aborted run takes no more input. Any pending steer gets a new run instead.
       const pollSteering = async () => {
-        if (exec.controller.signal.aborted || this.deliverPending(threadId, 'steer') === 0) return false;
+        if (reportId || exec.controller.signal.aborted || this.deliverPending(threadId, 'steer') === 0) return false;
         const request = run.trigger === 'user' ? this.resolveTrustedRequest(threadId, state.trustedRequest) : undefined;
         if (request) state.trustedRequest = request;
         return true;
@@ -1946,7 +1974,9 @@ export class RunManager {
   /** The run's retry run (fence lost → retried once): the queued run, or a new one. */
   private retryFor(run: Run): Run | undefined {
     if (this.d.runs.retryOf(run.id) || this.d.runs.retriedBy(run.id)) return undefined;
-    const queued = this.d.runs.byThread(run.thread_id, ['queued']).find((r) => !this.d.runs.retryOf(r.id));
+    const queued = this.reportFor(run)
+      ? undefined
+      : this.d.runs.byThread(run.thread_id, ['queued']).find((r) => !this.d.runs.retryOf(r.id) && !this.reportFor(r));
     const retry = queued ?? this.d.runs.create({ id: this.d.newId(), threadId: run.thread_id, trigger: run.trigger });
     this.d.runs.linkRetry(retry.id, run.id);
     return retry;
