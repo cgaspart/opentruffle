@@ -23,6 +23,10 @@ synchronisation, the system resolver), which behaves as your distribution config
 - **Models run on the box.** Conversations, memory, embeddings, speech-to-text, text-to-speech and
   Dream training are computed locally. The only way a prompt reaches a hosted model is the
   frontier handoff, which is off by default.
+- **[Server tasks](server-tasks.md)** can run commands that contact arbitrary destinations and
+  send data accessible to the service account. They ask once per task by default. Automatic mode
+  skips that review. The box stores task history locally and keeps original file backups in
+  `server-task-backups/` under the data directory. Backups can contain unmasked secrets.
 - **Air-gap mode** drops everything the service user sends to the internet, including DNS, and
   turns the internet features off. The local network stays reachable. See
   [Air-gap mode](#air-gap-mode).

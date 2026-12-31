@@ -109,6 +109,11 @@ older turns are summarised, and the assistant can still open the originals when 
   description ("the clip where we talk about the tiles"). Video descriptions need `ffmpeg` on the
   box, which the installer does not add; so does dictation from browsers that record only MP4
   audio (older iOS Safari).
+- **[Server tasks](server-tasks.md).** Ask the assistant to work on the box in Main or a side
+  chat. Review the goal once, then follow the live card, answer questions or stop the task.
+  Agents can run Bash and install software as the service account. You can undo changes made
+  with the file tools. Shell changes can be permanent. **Settings → Permissions → Server tasks**
+  lets you turn this off, choose automatic access or reopen a recent task.
 - **Long jobs.** For material too long to read piece by piece, such as a whole book, a bundle of
   contracts or months of a conversation, ask for it to be read in one pass. The assistant starts
   a long job and keeps chatting with you; the answer appears in the same conversation (with a

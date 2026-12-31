@@ -41,7 +41,13 @@ export function shortcutsRoutes(d: ShortcutsDeps): Hono<AuthEnv> {
 
   app.post(R['POST /shortcuts/ask'].path, async (c) => {
     const body = await readJson(c, R['POST /shortcuts/ask'].body);
-    const { runId } = await d.agent.send(THREAD_IDS.main, { text: body.text });
+    const p = c.get('principal');
+    const actorId = p.kind === 'api_key' ? `shortcuts:${p.keyId}` : 'shortcuts';
+    const { runId } = await d.agent.send(
+      THREAD_IDS.main,
+      { text: body.text },
+      { origin: { kind: 'shortcuts', actor_id: actorId } },
+    );
     try {
       const out = await d.agent.waitRun(runId, { timeoutMs: waitMs, signal: c.req.raw.signal });
       if (out.run.status === 'interaction_required') {

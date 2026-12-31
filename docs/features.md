@@ -27,6 +27,9 @@ Code: `packages/agent`, `packages/web/src/views/convo`.
 - **Attachments and vision**: paste images, videos and files. PDF and DOCX files are extracted to
   text, images go to the model's vision projector, and videos are captioned from keyframes and
   their transcript so they can be found by description later (video needs `ffmpeg` on the box).
+- **[Server tasks](server-tasks.md)** (`packages/agent/src/server-tasks`) delegate host work to
+  background agents with Bash, file tools, live progress, task-level approval, Stop and Undo for
+  file changes. The worker can pause to ask the owner a question and resume after the reply.
 - **Long-context jobs** (`long_context_job`, `packages/agent/src/long-jobs.ts`,
   `packages/inference/src/long-context.ts`): a question about material too large for one
   conversation slot (a book, a bundle of contracts, months of a thread) runs as a background job.

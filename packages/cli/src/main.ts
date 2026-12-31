@@ -22,6 +22,7 @@ import {
   statusCommand,
   updateCommand,
 } from './commands/system.js';
+import { tasksCommand } from './commands/tasks.js';
 import { type CliDeps, Ctx, type GlobalOptions } from './context.js';
 import { ApiCallError, CliError, EXIT, EXIT_CODE_HELP, errorMessage, exitCodeFor, UsageError } from './exit.js';
 
@@ -30,7 +31,15 @@ export const COMMAND_GROUPS: { title: string; commands: Command[] }[] = [
   { title: 'Connect', commands: [scanCommand, connectCommand, loginCommand, logoutCommand, whoamiCommand] },
   {
     title: 'Use',
-    commands: [convoCommand, approvalsCommand, inferCommand, appsCommand, connectionsCommand, dreamCommand],
+    commands: [
+      convoCommand,
+      approvalsCommand,
+      tasksCommand,
+      inferCommand,
+      appsCommand,
+      connectionsCommand,
+      dreamCommand,
+    ],
   },
   { title: 'Coding agents', commands: [loadCommand] },
   {

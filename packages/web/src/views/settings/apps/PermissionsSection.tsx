@@ -17,6 +17,7 @@ import {
   STATUS_LABEL,
   statusTone,
 } from './permissions';
+import { ServerTasksPanel } from './ServerTasksPanel';
 
 function useSaveGlobal() {
   const qc = useQueryClient();
@@ -225,6 +226,7 @@ export function PermissionsSection() {
             <>
               <DefaultPanel setting={setting} />
               <AutoPayPanel setting={setting} />
+              <ServerTasksPanel />
               <Loaded query={apps} label="Loading apps">
                 {(list) => <MatrixPanel apps={list} global={g.permission} />}
               </Loaded>

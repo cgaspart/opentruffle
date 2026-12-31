@@ -25,6 +25,7 @@ import { ActionChip } from './ActionChip';
 import { ApprovalInline } from './ApprovalInline';
 import type { Row } from './grouping';
 import { AttachmentRow, LinkCard, QuotedSource, SourcesChip } from './Parts';
+import { ServerTaskCard } from './ServerTaskCard';
 import { useConvoUi } from './store';
 import { Trace } from './Trace';
 import { UserActionInline } from './UserActionInline';
@@ -306,6 +307,7 @@ function LongJobRow({ node }: { node: Node }) {
 export function ContextRow({ node }: { node: Node }) {
   const purpose = (node.data as { purpose?: string } | null)?.purpose;
   if (purpose === 'long_job') return <LongJobRow node={node} />;
+  if (purpose === 'server_task') return <ServerTaskCard node={node} />;
   return (
     <div className="flex justify-center" data-node-id={node.id}>
       <div className="glass max-w-[62ch] rounded-[18px] px-4 py-2.5 text-[13.5px] text-ink-2">

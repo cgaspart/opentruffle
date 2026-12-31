@@ -1,5 +1,6 @@
 import {
   AGENT_LIMITS,
+  type AgentSendOptions,
   ALWAYS_APPROVE_TOOLS,
   type Approval,
   type ApprovalDraft,
@@ -14,6 +15,7 @@ import {
   CORE_ENGINE_DEFAULTS,
   type DreamApi,
   type EventBus,
+  isOwnerOrigin,
   JOB_TYPES,
   type JobQueue,
   type JsonObject,
@@ -34,6 +36,7 @@ import {
   type RunOutcome,
   type RunStatus,
   type RunTrigger,
+  SenderOrigin,
   SendMessage,
   type SettingsRepo,
   SLOTS,
@@ -46,6 +49,7 @@ import {
   type ToolCtx,
   type ToolResult,
   type ToolSpec,
+  type TrustedRequest,
 } from '@opentruffle/shared';
 import type { ApprovalStore } from './approvals.js';
 import type { Compactor } from './compaction.js';
@@ -147,6 +151,7 @@ export interface RunManagerDeps {
 type AbortReason = 'interrupt' | 'timeout' | 'preempt' | 'shutdown';
 
 interface Exec {
+  reportId?: string;
   runId: string;
   threadId: number;
   controller: AbortController;
@@ -196,6 +201,8 @@ interface RunState {
   segmentStart: number;
   tools: ToolSpec[];
   inlinedTools: string[];
+  /** Server-captured initiating user message and sender provenance for this run. */
+  trustedRequest?: TrustedRequest;
 }
 
 interface PendingCall {
@@ -421,9 +428,20 @@ export class RunManager {
     }
   }
 
+  /** Reports have their own turn, even when a user message is waiting for an inference slot. */
+  private reportFor(run: Run): string | undefined {
+    if (run.trigger !== 'worker') return undefined;
+    const id = this.d.runs.retryOf(run.id) ?? run.id;
+    return this.d.db
+      .prepare<{ run_id: string }>(
+        "SELECT run_id FROM nodes WHERE run_id = ? AND json_extract(data, '$.purpose') = 'server_task_result' LIMIT 1",
+      )
+      .get(id)?.run_id;
+  }
+
   /** The thread's queued (not yet started) run, created if needed. Later requests join it. */
   private queuedRun(threadId: number, trigger: RunTrigger): Run {
-    const existing = this.d.runs.byThread(threadId, ['queued'])[0];
+    const existing = this.d.runs.byThread(threadId, ['queued']).find((r) => !this.reportFor(r));
     if (existing) {
       if (TRIGGER_PRIORITY[trigger] > TRIGGER_PRIORITY[existing.trigger]) {
         return this.d.runs.update(existing.id, { trigger });
@@ -433,7 +451,11 @@ export class RunManager {
     return this.d.runs.create({ id: this.d.newId(), threadId, trigger });
   }
 
-  async send(threadId: number, input: SendMessage): Promise<{ nodeId: number; runId: string }> {
+  async send(
+    threadId: number,
+    input: SendMessage,
+    opts?: AgentSendOptions,
+  ): Promise<{ nodeId: number; runId: string }> {
     const msg = SendMessage.parse(input);
     this.d.threads.require(threadId);
     if (this.resetting.has(threadId)) throw new AgentError('conflict', `thread ${threadId} is being reset`);
@@ -447,12 +469,14 @@ export class RunManager {
     const exec = this.executing.get(threadId);
     const parked = exec ? undefined : this.parkedRun(threadId);
     const busy = exec !== undefined || parked !== undefined;
+    const origin = opts?.origin ?? { kind: 'internal' as const, actor_id: 'internal' };
     const base: NodeInsert = {
       role: 'user',
       kind: 'message',
       content: msg.text,
       data: {
         mode: msg.mode,
+        sender_origin: origin,
         ...(msg.voice ? { voice: true } : {}),
         ...(msg.reasoning ? { reasoning: msg.reasoning } : {}),
       },
@@ -462,7 +486,7 @@ export class RunManager {
     if (busy) {
       const node = this.d.nodes.insert(threadId, { ...base, status: 'pending' });
       this.d.unfurler?.unfurl(node);
-      if (msg.mode === 'steer') {
+      if (msg.mode === 'steer' && !exec?.reportId) {
         return { nodeId: node.id, runId: exec?.runId ?? parked!.id };
       }
       const run = this.queuedRun(threadId, 'user');
@@ -536,11 +560,23 @@ export class RunManager {
     return run.id;
   }
 
+  /** Synchronous so the worker can persist its result and the queued reply in one transaction. */
+  queueWorkerReport(threadId: number, draft: NodeDraft): void {
+    if (this.resetting.has(threadId)) return;
+    const run = this.d.runs.create({ id: this.d.newId(), threadId, trigger: 'worker' });
+    this.appendNode(threadId, { ...draft, run_id: run.id, status: 'pending' });
+    this.d.threads.emitUpdated(threadId);
+    // Let the transaction commit first. A busy thread delivers pending context on its next run.
+    queueMicrotask(() => this.kick(threadId));
+  }
+
   /** Mark pending nodes delivered: ordered right after the newest delivered node. */
-  private deliverPending(threadId: number, which: 'steer' | 'all'): number {
-    const pend = this.d.nodes
-      .pending(threadId)
-      .filter((n) => which === 'all' || (n.role === 'user' && n.data?.mode === 'steer'));
+  private deliverPending(threadId: number, which: 'steer' | 'all' | { reportId: string }): number {
+    const pend = this.d.nodes.pending(threadId).filter((n) => {
+      if (typeof which === 'object') return n.run_id === which.reportId;
+      if (n.data?.purpose === 'server_task_result') return false;
+      return which === 'all' || (n.role === 'user' && n.data?.mode === 'steer');
+    });
     if (pend.length === 0) return 0;
     const after = this.d.nodes.maxId(threadId, { excludePending: true });
     for (const n of pend) {
@@ -772,7 +808,8 @@ export class RunManager {
     if (!run0) return;
     const threadId = run0.thread_id;
     if (this.stopped || this.resetting.has(threadId) || this.executing.has(threadId)) return;
-    const exec: Exec = { runId, threadId, controller: new AbortController() };
+    const reportId = this.reportFor(run0);
+    const exec: Exec = { runId, threadId, controller: new AbortController(), ...(reportId ? { reportId } : {}) };
     this.executing.set(threadId, exec);
     let lease: SlotLease | undefined;
     let cancelTimer: (() => void) | undefined;
@@ -799,9 +836,9 @@ export class RunManager {
       // or reading thread state/window, so compaction never races a live run.
       this.d.compactor.abortThread(threadId);
       await untilAborted(this.d.compactor.waitForThread(threadId), exec.controller.signal);
-      // A fence-lost retry: the engine restarts (crash, model reload) far slower than the
-      // client's own retries, so wait until it is healthy instead of failing the only retry.
-      if (!resume && this.d.runs.retryOf(runId)) await this.waitForEngine(exec.controller.signal);
+      // A model reload can outlast the client's retries. Wait for the engine on a
+      // fence-lost retry or when reporting work interrupted by the same outage.
+      if (!resume && (reportId || this.d.runs.retryOf(runId))) await this.waitForEngine(exec.controller.signal);
       if (!resume) await this.compactBeforeRun(thread, run0.trigger, exec.controller.signal);
       const slot = slotForThread(thread);
       lease = await this.d.slots.acquire(slot, {
@@ -835,6 +872,8 @@ export class RunManager {
         const first = this.d.runs.step(runId, 0)?.manifest;
         contextNodeIds = first?.context_node_ids ?? [];
         memoryIds = first?.memory_ids ?? [];
+      } else if (reportId) {
+        this.deliverPending(threadId, { reportId });
       } else {
         this.deliverPending(threadId, 'all');
         ({ contextNodeIds, memoryIds } = await this.attachContext(thread, run));
@@ -842,14 +881,16 @@ export class RunManager {
       const fresh = this.d.threads.require(threadId);
       const asked = this.unansweredUser(threadId)?.data?.reasoning as ReasoningEffort | undefined;
       const inlinedTools = [...this.d.threads.state(fresh.id).inlined_tools];
-      const tools = this.d.assembler.tools(fresh);
+      // A completion report is a reply, not another grant of the owner's tools.
+      const tools = reportId ? [] : this.d.assembler.tools(fresh);
+      const trustedRequest = run.trigger === 'user' ? this.resolveTrustedRequest(threadId) : undefined;
       st = {
         run,
         thread: fresh,
         exec,
         prefix: this.d.assembler.runPrefix(fresh),
         slot,
-        reasoning: this.d.assembler.effort(fresh, asked),
+        reasoning: reportId ? 'low' : this.d.assembler.effort(fresh, asked),
         nextStep: this.d.runs.stepCount(runId),
         resolved: new Map(),
         actions: new Map(),
@@ -867,6 +908,7 @@ export class RunManager {
         segmentStart: now,
         tools,
         inlinedTools,
+        ...(trustedRequest ? { trustedRequest } : {}),
       };
       const used = run.metrics?.wall_ms ?? 0;
       const state = st;
@@ -876,6 +918,13 @@ export class RunManager {
       );
       const reparked = resume ? (await this.resolveParked(state)) === 'parked' : false;
       const remaining = this.limits.maxSteps - state.nextStep;
+      // An aborted run takes no more input. Any pending steer gets a new run instead.
+      const pollSteering = async () => {
+        if (reportId || exec.controller.signal.aborted || this.deliverPending(threadId, 'steer') === 0) return false;
+        const request = run.trigger === 'user' ? this.resolveTrustedRequest(threadId, state.trustedRequest) : undefined;
+        if (request) state.trustedRequest = request;
+        return true;
+      };
       const runLoop = (maxSteps: number) =>
         this.d.runtime.run({
           runId: state.run.id,
@@ -891,10 +940,8 @@ export class RunManager {
           onToolProgress: (call, msg) => this.onToolProgress(state, call, msg),
           onToolDeferred: (call) => this.onToolDeferred(state, call),
           onToolEnd: (call, result, o) => this.onToolEnd(state, call, result, o),
-          // An aborted run takes no more input: a steer delivered now would never be answered
-          // (it stays pending instead, and afterTerminal starts a run for it).
-          pollSteering: async () => !exec.controller.signal.aborted && this.deliverPending(threadId, 'steer') > 0,
-          pollFollowUp: async () => !exec.controller.signal.aborted && this.deliverPending(threadId, 'steer') > 0,
+          pollSteering,
+          pollFollowUp: pollSteering,
         });
       let outcome: RuntimeOutcome;
       if (exec.controller.signal.aborted) {
@@ -1103,6 +1150,39 @@ export class RunManager {
   }
 
   // --- context nodes (§4.4 items 7–8) -------------------------------------------------------
+
+  /**
+   * Resolve the server-captured initiating user request and provenance for this turn.
+   * If any unanswered user message in the turn (including a mid-run steer) came from a non-owner
+   * origin (MCP, Shortcuts, plain API key), the run's trustedRequest downgrades to that non-owner
+   * origin so untrusted steering can never hijack an owner run to start or authorize server tasks.
+   */
+  private resolveTrustedRequest(threadId: number, prev?: TrustedRequest): TrustedRequest | undefined {
+    const lastAssistant =
+      this.d.db
+        .prepare<{ id: number }>(
+          "SELECT id FROM nodes WHERE thread_id = ? AND role = 'assistant' AND kind = 'message' AND status = 'ok' ORDER BY id DESC LIMIT 1",
+        )
+        .get(threadId)?.id ?? 0;
+    const unanswered = this.d.nodes.query(
+      `SELECT * FROM nodes WHERE thread_id = ? AND role = 'user' AND kind = 'message' AND status <> 'pending'
+         AND COALESCE(json_extract(data, '$.injected_after') + 0.5, id) > ?
+       ORDER BY COALESCE(json_extract(data, '$.injected_after') + 0.5, id) ASC, id ASC`,
+      threadId,
+      lastAssistant,
+    );
+    if (unanswered.length === 0) return prev;
+    if (prev && !isOwnerOrigin(prev.origin)) return prev;
+    let latest: TrustedRequest | undefined;
+    for (const u of unanswered) {
+      const parsed = SenderOrigin.safeParse(u.data?.sender_origin);
+      const origin = parsed.success ? parsed.data : ({ kind: 'internal', actor_id: 'internal' } as const);
+      const req: TrustedRequest = { nodeId: u.id, text: u.content, origin };
+      if (!isOwnerOrigin(origin)) return req;
+      latest = req;
+    }
+    return latest;
+  }
 
   /** The newest delivered user message that has no assistant answer after it. */
   private unansweredUser(threadId: number): Node | undefined {
@@ -1657,6 +1737,9 @@ export class RunManager {
       trigger: st.run.trigger,
       ...(resolved.connection ? { connectionId: resolved.connection.id } : {}),
       ...(st.thread.card_id ? { cardId: st.thread.card_id } : {}),
+      ...(!resolved.appId && resolved.name.startsWith('server_task_') && st.trustedRequest
+        ? { trustedRequest: st.trustedRequest }
+        : {}),
       signal,
       progress,
     };
@@ -1891,7 +1974,9 @@ export class RunManager {
   /** The run's retry run (fence lost → retried once): the queued run, or a new one. */
   private retryFor(run: Run): Run | undefined {
     if (this.d.runs.retryOf(run.id) || this.d.runs.retriedBy(run.id)) return undefined;
-    const queued = this.d.runs.byThread(run.thread_id, ['queued']).find((r) => !this.d.runs.retryOf(r.id));
+    const queued = this.reportFor(run)
+      ? undefined
+      : this.d.runs.byThread(run.thread_id, ['queued']).find((r) => !this.d.runs.retryOf(r.id) && !this.reportFor(r));
     const retry = queued ?? this.d.runs.create({ id: this.d.newId(), threadId: run.thread_id, trigger: run.trigger });
     this.d.runs.linkRetry(retry.id, run.id);
     return retry;

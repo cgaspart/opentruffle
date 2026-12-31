@@ -84,8 +84,8 @@ export const SECTIONS: readonly SectionDef[] = [
   {
     id: 'permissions',
     title: 'Permissions',
-    blurb: 'Account access and payments',
-    keywords: 'approvals read write auto review',
+    blurb: 'Account access, payments and server tasks',
+    keywords: 'approvals read write auto review server tasks sub-agents terminal shell files emergency stop',
     group: 'Assistant',
     icon: ShieldCheck,
     component: load(() => import('./apps/PermissionsSection'), 'PermissionsSection'),

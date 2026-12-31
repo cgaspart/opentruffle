@@ -61,6 +61,7 @@ export function defaultSettings(): Settings {
     },
     map_rebuild_every: '6h',
     reasoning_effort: 'low',
+    server_tasks: 'ask',
   };
 }
 

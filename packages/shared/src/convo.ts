@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { Id, JsonObject, NodeId, Sha256, ThreadId, Timestamp } from './common.js';
 import { ChatReasoningEffort } from './config.js';
 import { SlotId } from './inference.js';
+import { SenderOrigin } from './server-tasks.js';
 
 // ---------------------------------------------------------------------------
 // Threads (§1.2, §3.3 threads)
@@ -198,6 +199,8 @@ export const MessageNodeData = z.object({
   mode: z.enum(['send', 'queue', 'steer']).optional(),
   /** Draft-edit tracking for Dream voice lessons (§4.7.2 step 4). */
   edited_from_node_id: NodeId.optional(),
+  /** Server-captured authenticated origin of a user message (never client-supplied). */
+  sender_origin: SenderOrigin.optional(),
 });
 export const ToolCallNodeData = z.object({
   tool_call_id: z.string(),
@@ -362,6 +365,7 @@ export const CONTEXT_PURPOSES = [
   'onboarding',
   'meeting_transcript',
   'long_job',
+  'server_task',
 ] as const;
 export type ContextPurpose = (typeof CONTEXT_PURPOSES)[number];
 
@@ -385,6 +389,8 @@ export const ContextItemNodeData = z.object({
   mode: z.enum(['slot', 'long']).optional(),
   /** `purpose: 'long_job'`: estimated prompt size. */
   input_tokens: z.number().int().nonnegative().optional(),
+  /** `purpose: 'server_task'`: the background server task this Convo card follows. */
+  server_task_id: Id.optional(),
 });
 export const MeetingNodeData = z.object({ meeting_id: Id });
 export const LessonRefNodeData = z.object({ lesson_id: Id, dream_id: Id.optional() });

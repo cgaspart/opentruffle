@@ -80,3 +80,19 @@ test.describe('permissions', () => {
     expect(patches.at(-1)?.body).toEqual({ label: 'day job', allow_proactive_writes: true });
   });
 });
+
+test('server access is separate from account permissions @mobile', async ({ page, settings, fake }) => {
+  await settings('/settings/permissions');
+  const panel = page.getByTestId('server-tasks-policy');
+  await expect(panel.getByRole('radio', { name: 'Ask once per task' })).toBeChecked();
+  await panel.getByRole('radio', { name: 'Automatic' }).click();
+  await expect.poll(async () => (await fake.state()).settings.server_tasks).toBe('auto');
+  await page.reload();
+  await expect(panel.getByRole('radio', { name: 'Automatic' })).toBeChecked();
+  await panel.getByText('Recent tasks').click();
+  await expect(panel.getByText('No server tasks yet.')).toBeVisible();
+  await panel.getByRole('button', { name: 'Stop all tasks' }).click();
+  await expect(page.getByText('No server tasks running')).toBeVisible();
+  await panel.getByRole('radio', { name: 'Off' }).click();
+  await expect.poll(async () => (await fake.state()).settings.server_tasks).toBe('off');
+});

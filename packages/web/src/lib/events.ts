@@ -1,4 +1,13 @@
-import { type Approval, type BusEvent, type EventType, type Node, THREAD_IDS, type Thread } from '@opentruffle/shared';
+import {
+  type Approval,
+  type BusEvent,
+  type EventType,
+  type Node,
+  type ServerTask,
+  type ServerTaskDetailResponse,
+  THREAD_IDS,
+  type Thread,
+} from '@opentruffle/shared';
 import type { QueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { api, notifyUnauthorized } from './api';
@@ -143,6 +152,17 @@ export function applyEvent(qc: QueryClient, e: BusEvent): void {
     case 'app.updated':
       void qc.invalidateQueries({ queryKey: qk.toolIcons });
       break;
+    case 'server_task.updated': {
+      const task: ServerTask = e.payload.task;
+      qc.setQueryData<ServerTaskDetailResponse | undefined>(qk.serverTask(task.id), (cur) =>
+        cur ? { ...cur, task } : cur,
+      );
+      if (!e.ephemeral) {
+        void qc.invalidateQueries({ queryKey: qk.serverTask(task.id) });
+        void qc.invalidateQueries({ queryKey: qk.serverTasks });
+      }
+      break;
+    }
     default:
       break;
   }

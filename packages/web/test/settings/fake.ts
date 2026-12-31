@@ -820,6 +820,9 @@ export class SettingsBackend extends MockBackend {
         this.json(res, 200, this.globalPermission());
       }),
 
+      r('GET', '/server-tasks', ({ res }) => this.json(res, 200, { tasks: [] })),
+      r('POST', '/server-tasks/stop-all', ({ res }) => this.json(res, 200, { stopped: 0 })),
+
       // ---- schedules ----
       r('GET', '/schedules', ({ res, url }) => {
         const owner = url.searchParams.get('owner');

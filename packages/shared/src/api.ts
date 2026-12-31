@@ -90,6 +90,13 @@ import {
 } from './memory.js';
 import { Schedule, ScheduleCreate, ScheduleUpdate } from './schedules.js';
 import {
+  ServerTask,
+  ServerTaskCreate,
+  ServerTaskDetailResponse,
+  ServerTaskResponse,
+  ServerTasksQuery,
+} from './server-tasks.js';
+import {
   AirgapVerify,
   AmbientSetArgs,
   AmbientStatus,
@@ -601,6 +608,74 @@ export const routes = {
     auth: 'session',
     params: P.id,
     response: LongJobResponse,
+  }),
+
+  // ---- Server tasks (delegated background sub-agents, owner-only via CREDENTIAL_ROUTE_KEYS) ------
+  'POST /server-tasks/stop-all': route({
+    method: 'POST',
+    path: '/server-tasks/stop-all',
+    owner: 'agent',
+    auth: 'session',
+    response: z.object({ stopped: z.number().int() }),
+  }),
+  'GET /server-tasks': route({
+    method: 'GET',
+    path: '/server-tasks',
+    owner: 'agent',
+    auth: 'session',
+    query: ServerTasksQuery,
+    response: z.object({ tasks: z.array(ServerTask) }),
+  }),
+  'POST /server-tasks': route({
+    method: 'POST',
+    path: '/server-tasks',
+    owner: 'agent',
+    auth: 'session',
+    body: ServerTaskCreate,
+    response: ServerTaskResponse,
+    status: 202,
+  }),
+  'GET /server-tasks/:id': route({
+    method: 'GET',
+    path: '/server-tasks/:id',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    response: ServerTaskDetailResponse,
+  }),
+  'POST /server-tasks/:id/approve': route({
+    method: 'POST',
+    path: '/server-tasks/:id/approve',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    response: ServerTaskResponse,
+  }),
+  'POST /server-tasks/:id/answer': route({
+    method: 'POST',
+    path: '/server-tasks/:id/answer',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    body: z.object({ answer: z.string().trim().min(1).max(4000), question_id: Id }),
+    response: ServerTaskResponse,
+  }),
+  'POST /server-tasks/:id/cancel': route({
+    method: 'POST',
+    path: '/server-tasks/:id/cancel',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    response: ServerTaskResponse,
+  }),
+  'POST /server-tasks/:id/undo': route({
+    method: 'POST',
+    path: '/server-tasks/:id/undo',
+    owner: 'agent',
+    auth: 'session',
+    params: P.id,
+    body: z.object({ step_id: Id }),
+    response: ServerTaskDetailResponse,
   }),
   /** Phosphor icon per tool for the Convo trace (A10); cached for a minute. */
   'GET /tools/icons': route({
@@ -1752,6 +1827,14 @@ export const CREDENTIAL_ROUTE_KEYS = [
   'POST /adapters/reset',
   'POST /long-jobs',
   'POST /long-jobs/:id/cancel',
+  'POST /server-tasks/stop-all',
+  'GET /server-tasks',
+  'POST /server-tasks',
+  'GET /server-tasks/:id',
+  'POST /server-tasks/:id/approve',
+  'POST /server-tasks/:id/answer',
+  'POST /server-tasks/:id/cancel',
+  'POST /server-tasks/:id/undo',
   'PUT /system/profile',
   'POST /system/airgap',
   'POST /system/remote',

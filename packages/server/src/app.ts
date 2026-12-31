@@ -4,10 +4,10 @@ import * as appsPkg from '@opentruffle/apps';
 import * as browserPkg from '@opentruffle/browser';
 import * as notifyPkg from '@opentruffle/notify';
 import * as sandboxPkg from '@opentruffle/sandbox';
-import { API_PREFIX, APP_BUNDLE_UPLOAD_LIMIT } from '@opentruffle/shared';
+import { API_PREFIX, APP_BUNDLE_UPLOAD_LIMIT, isOwnerOrigin, type SenderOrigin } from '@opentruffle/shared';
 import * as speechPkg from '@opentruffle/speech';
 import { Hono, type MiddlewareHandler } from 'hono';
-import { type AuthEnv, authMiddleware } from './auth/index.js';
+import { type AuthEnv, authMiddleware, type Principal } from './auth/index.js';
 import type { Core } from './core.js';
 import {
   apiError,
@@ -107,6 +107,16 @@ function apiSecurityHeaders(): MiddlewareHandler {
   };
 }
 
+function principalToSenderOrigin(p: Principal): SenderOrigin {
+  if (p.kind === 'session') return { kind: 'owner_session', actor_id: `device:${p.deviceId}` };
+  if (p.kind === 'api_key') {
+    return p.scopes.includes('admin')
+      ? { kind: 'owner_admin_key', actor_id: `key:${p.keyId}` }
+      : { kind: 'api_key', actor_id: `key:${p.keyId}` };
+  }
+  return { kind: 'internal', actor_id: 'anonymous' };
+}
+
 /**
  * The HTTP surface (§3.4): auth and rate limiting in front, then every package's routes under
  * `/api`, SSE, `/v1` (+ `/if2/v1`), `/mcp`, and the PWA.
@@ -179,13 +189,22 @@ export function createApp(core: Core, o: AppOptions = {}): ServerApp {
         p.kind === 'session'
           ? core.auth.sessions.isLive(p.sessionId)
           : p.kind === 'api_key' && core.auth.apiKeys.isActive(p.keyId),
+      // Keep owner-only server task updates out of plain API key streams.
+      allowEvent: (p, e) => e.type !== 'server_task.updated' || isOwnerOrigin(principalToSenderOrigin(p)),
     }),
   );
   api.route('/', shortcutsRoutes({ agent: core.agent, cards: () => core.proactive.cards }));
 
   // ---- /api: package routes (each package's http(deps)) -------------------------------------------
   const packages: [string, () => Hono][] = [
-    ['agent', () => agentPkg.http(core.agentDeps)],
+    [
+      'agent',
+      () =>
+        agentPkg.http(core.agentDeps, {
+          senderOrigin: (c) =>
+            principalToSenderOrigin((c as unknown as { get(k: 'principal'): Principal }).get('principal')),
+        }),
+    ],
     ['memory', () => core.memory.routes()],
     ['proactive', () => core.proactive.routes()],
     ['apps', () => appsPkg.http({ ...core.appsDeps, apps: core.apps })],

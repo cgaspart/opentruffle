@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { TimeOfDay, Urgency } from './common.js';
+import { ServerTaskMode } from './server-tasks.js';
 
 // ---------------------------------------------------------------------------
 // Constants shared by core, the deploy scripts' generators and the CLI (§2, §4)
@@ -404,6 +405,8 @@ export const SettingsSchema = z.object({
   map_rebuild_every: z.string().default('6h'),
   /** How long the model thinks in chats, unless a message asks for something else. */
   reasoning_effort: ChatReasoningEffort.default('low'),
+  /** Delegated background server tasks policy (Settings → Permissions → Server tasks). */
+  server_tasks: ServerTaskMode.default('ask'),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 export type SettingsKey = keyof Settings;

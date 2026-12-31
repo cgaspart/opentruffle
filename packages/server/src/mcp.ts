@@ -106,7 +106,11 @@ export function buildMcpServer(d: McpDeps): McpServer {
     },
     async (args, extra) => {
       const threadId = args.thread_id ?? THREAD_IDS.main;
-      const { nodeId, runId } = await d.agent.send(threadId, { text: args.text });
+      const { nodeId, runId } = await d.agent.send(
+        threadId,
+        { text: args.text },
+        { origin: { kind: 'mcp', actor_id: 'mcp' } },
+      );
       if (args.wait === false)
         return text(`Sent (run ${runId}).`, { node_id: nodeId, run_id: runId, status: 'queued' });
       try {

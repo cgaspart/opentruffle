@@ -180,8 +180,9 @@ function classified(call: ResolvedToolCall): ResolvedToolCall {
   return call.tool?.classify ? { ...call, annotations: callAnnotations(call.tool, call.args) } : call;
 }
 
-/** Read-only by their hints, yet they leave something behind (or expose persistent workspace state). */
-const LEAVES_TRACE = /^(context_message|notify_user|ambient_set|download_attachment|browser_.*|workspace_.*)$/;
+/** Read-only by their hints, yet they leave something behind (or expose persistent workspace/server-task state). */
+const LEAVES_TRACE =
+  /^(context_message|notify_user|ambient_set|download_attachment|browser_.*|workspace_.*|server_task_.*)$/;
 
 /** Whether a call may run in the private chat: it only reads, and nothing of it is kept. */
 export function leavesNoTrace(resolved: Pick<ResolvedToolCall, 'name' | 'args' | 'annotations' | 'appId' | 'tool'>) {
@@ -251,6 +252,12 @@ export function evaluateGate(resolved: ResolvedToolCall, trigger: ToolCtx['trigg
   // Per-call classification (Tool.classify) replaces the static annotations for this call.
   const call = classified(resolved);
   const name = bareToolName(call.name);
+  // Delegation has a separate owner decision. Never send it through account auto-review.
+  if (!call.appId && ['server_task_start', 'server_task_status', 'server_task_stop'].includes(call.name)) {
+    return trigger === 'user'
+      ? { kind: 'allow', reason: 'server task policy' }
+      : { kind: 'deny', reason: 'requires an owner chat' };
+  }
   if (!call.appId && (ALWAYS_APPROVE_TOOLS as string[]).includes(name)) {
     return { kind: 'approve', reason: `${name} always requires approval` };
   }

@@ -51,6 +51,7 @@ import type {
   RetrieveOpts,
 } from './memory.js';
 import type { ReminderDraft, Schedule, ScheduleCreate, ScheduleSpec } from './schedules.js';
+import type { SenderOrigin } from './server-tasks.js';
 import type {
   ActivitySource,
   AmbientSetArgs,
@@ -290,6 +291,17 @@ export interface ToolResult {
   attachment_ids?: string[];
 }
 
+export interface TrustedRequest {
+  nodeId: number;
+  text: string;
+  origin: SenderOrigin;
+}
+
+export interface AgentSendOptions {
+  /** Authenticated sender provenance captured at the HTTP/MCP/Shortcuts boundary. */
+  origin?: SenderOrigin;
+}
+
 export interface ToolCtx {
   runId: string;
   threadId: number;
@@ -297,6 +309,8 @@ export interface ToolCtx {
   connectionId?: string;
   /** Set when the call originates from a Home card (card action, live card poll). */
   cardId?: string;
+  /** Server-captured initiating user request and provenance for owner-gated tools. */
+  trustedRequest?: TrustedRequest;
   signal: AbortSignal;
   /** Live status for the tool's action chip; emitted as `node.delta` channel 'progress' (C8). */
   progress(msg: string): void;
@@ -484,7 +498,7 @@ export interface UserActionsPort {
 }
 
 export interface AgentApi {
-  send(threadId: number, msg: SendMessage): Promise<{ nodeId: number; runId: string }>;
+  send(threadId: number, msg: SendMessage, opts?: AgentSendOptions): Promise<{ nodeId: number; runId: string }>;
   startRun(threadId: number, trigger: RunTrigger, seed?: NodeDraft[]): Promise<string>;
   interrupt(threadId: number): void;
   appendNode(threadId: number, node: NodeDraft): number;
