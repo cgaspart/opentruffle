@@ -295,7 +295,8 @@ function defaultProbes(o: SupervisorOptions): Partial<Record<EngineUnit, EngineP
       return {
         ...(slots.status === 'fulfilled' ? { slots: slots.value } : {}),
         ...(adapters.status === 'fulfilled' ? { adapters: adapters.value } : {}),
-        ...(metrics.status === 'fulfilled'
+        ...(metrics.status === 'fulfilled' &&
+        (metrics.value.prefill !== undefined || metrics.value.decode !== undefined)
           ? {
               tok_s: {
                 ...(metrics.value.prefill !== undefined ? { prefill: metrics.value.prefill } : {}),

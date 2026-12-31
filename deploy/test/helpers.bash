@@ -181,3 +181,28 @@ ot_test_release() {
 }
 
 bats_require_minimum_version 1.5.0
+
+# A built pack as scripts/build-evals-pack.py writes it.
+write_pack() {
+  local dir=$1 m body metrics='{}'
+  mkdir -p "$dir"
+  for m in "${OT_EVALS_METRICS[@]}"; do
+    body="{\"id\":\"$m-0\",\"text\":\"item\"}"
+    printf '%s\n' "$body" >"$dir/$m.jsonl"
+    metrics=$(jq --arg m "$m" --arg s "$(sha256sum "$dir/$m.jsonl" | awk '{print $1}')" \
+      '. + {($m): {kind: "likelihood", task: "text", measure: "ppl", higher_is_better: false, n: 1, file: "\($m).jsonl", count: 1, sha256: $s}}' <<<"$metrics")
+  done
+  printf '{"source":"bundled"}\n' >"$dir/anchors.jsonl"
+  mkdir -p "$dir/generation"
+  local suites='{}'
+  for m in "${OT_EVALS_GENERATION[@]}"; do
+    printf '{"kind":"%s","id":"%s-0"}\n' "$m" "$m" >"$dir/generation/$m.jsonl"
+    suites=$(jq --arg m "$m" --arg s "$(sha256sum "$dir/generation/$m.jsonl" | awk '{print $1}')" \
+      '. + {($m): {kind: "generation", n: 1, file: "generation/\($m).jsonl", count: 1, sha256: $s}}' <<<"$suites")
+  done
+  jq -n --argjson metrics "$metrics" --argjson suites "$suites" \
+    --arg s "$(sha256sum "$dir/anchors.jsonl" | awk '{print $1}')" \
+    '{schema_version: 1, seed: 1, metrics: $metrics, anchors: {file: "anchors.jsonl", count: 1, sha256: $s},
+      generation: {suites: $suites}}' \
+    >"$dir/manifest.json"
+}

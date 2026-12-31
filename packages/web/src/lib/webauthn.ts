@@ -33,7 +33,7 @@ const descriptors = (list: unknown): PublicKeyCredentialDescriptor[] | undefined
     ? (list as CredentialDescriptorJSON[]).map((d) => ({
         id: base64urlToBuffer(d.id),
         type: 'public-key' as const,
-        ...(d.transports ? { transports: d.transports as AuthenticatorTransport[] } : {}),
+        ...(d.transports?.length ? { transports: d.transports as AuthenticatorTransport[] } : {}),
       }))
     : undefined;
 
@@ -76,14 +76,15 @@ export function credentialToJSON(cred: PublicKeyCredential): Json {
   const withJson = cred as unknown as { toJSON?: () => Json };
   if (typeof withJson.toJSON === 'function') {
     try {
-      return withJson.toJSON();
+      const json = withJson.toJSON();
+      if (json?.id && json.rawId === json.id && json.response) return json;
     } catch {
       // fall through to the manual encoding (some engines throw for attestation 'none')
     }
   }
   const r = cred.response;
   const response: Json = { clientDataJSON: bufferToBase64url(r.clientDataJSON) };
-  if ('authenticatorData' in r) {
+  if ('signature' in r) {
     const a = r as AuthenticatorAssertionResponse;
     response.authenticatorData = bufferToBase64url(a.authenticatorData);
     response.signature = bufferToBase64url(a.signature);
@@ -91,11 +92,15 @@ export function credentialToJSON(cred: PublicKeyCredential): Json {
   } else {
     const a = r as AuthenticatorAttestationResponse;
     response.attestationObject = bufferToBase64url(a.attestationObject);
-    if (typeof a.getTransports === 'function') response.transports = a.getTransports();
+    if (typeof a.getTransports === 'function') {
+      const transports = a.getTransports().filter(Boolean);
+      if (transports.length > 0) response.transports = transports;
+    }
   }
+  const rawId = bufferToBase64url(cred.rawId);
   return {
-    id: cred.id,
-    rawId: bufferToBase64url(cred.rawId),
+    id: rawId,
+    rawId,
     type: cred.type,
     response,
     clientExtensionResults: cred.getClientExtensionResults(),
@@ -103,5 +108,22 @@ export function credentialToJSON(cred: PublicKeyCredential): Json {
   };
 }
 
-export const passkeysSupported = (): boolean =>
-  typeof window !== 'undefined' && typeof window.PublicKeyCredential === 'function' && !!navigator.credentials;
+/** Browser URL hostnames have already been parsed and normalized. */
+export function isIpHostname(host: string): boolean {
+  return host.includes(':') || /^(?:\d+\.){3}\d+$/.test(host);
+}
+
+export function localhostPasskeyUrl(loc: Pick<Location, 'href'> = window.location): string | null {
+  const url = new URL(loc.href);
+  if (!isIpHostname(url.hostname) || !(url.hostname.startsWith('127.') || url.hostname === '[::1]')) return null;
+  url.hostname = 'localhost';
+  return url.href;
+}
+
+export function passkeyUnavailableReason(): string | null {
+  if (typeof window === 'undefined') return 'This browser does not support passkeys.';
+  if (isIpHostname(window.location.hostname))
+    return 'Passkeys cannot be used on an IP address. Use localhost or your HTTPS hostname.';
+  if (!window.isSecureContext) return 'Passkeys require HTTPS or localhost.';
+  return window.PublicKeyCredential && navigator.credentials ? null : 'This browser does not support passkeys.';
+}

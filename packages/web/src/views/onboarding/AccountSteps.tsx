@@ -10,8 +10,7 @@ import { api, isApiError } from '../../lib/api';
 import { defaultDeviceName } from '../../lib/platform';
 import { qk } from '../../lib/query';
 import { errorMessage } from '../../lib/toast';
-import { passkeysSupported } from '../../lib/webauthn';
-import { PasskeySetupError, registerPasskey } from '../settings/account/passkey';
+import { usePasskeyRegistration } from '../settings/account/passkey';
 import { RecoveryCodeList } from '../settings/account/RecoveryCodes';
 import { ConfirmDialog } from '../settings/ui';
 import { codesMatch, confirmIndex, detectTimezone, MIN_PASSPHRASE, passphraseError, passphraseStrength } from './flow';
@@ -167,36 +166,17 @@ export function PassphraseStep({ next, back, onCodes }: StepProps & { onCodes: (
 }
 
 export function PasskeyStep({ next }: StepProps) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const supported = passkeysSupported();
+  const add = usePasskeyRegistration(defaultDeviceName(), next);
   return (
     <StepFrame
       step="passkey"
       title="Add a passkey"
       lede="Sign in with Face ID, Touch ID or your device PIN instead of typing the passphrase."
       footer={
-        supported ? (
+        add.available ? (
           <>
             <SkipButton onClick={next} />
-            <Button
-              variant="primary"
-              size="lg"
-              icon={<Fingerprint size={18} />}
-              loading={busy}
-              onClick={async () => {
-                setBusy(true);
-                setError(null);
-                try {
-                  await registerPasskey(defaultDeviceName());
-                  next();
-                } catch (e) {
-                  setError(e instanceof PasskeySetupError ? e.message : errorMessage(e));
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
+            <Button variant="primary" size="lg" icon={<Fingerprint size={18} />} loading={add.busy} onClick={add.start}>
               Add passkey
             </Button>
           </>
@@ -207,16 +187,7 @@ export function PasskeyStep({ next }: StepProps) {
         )
       }
     >
-      {!supported ? (
-        <p className="text-[15px] text-ink-2">
-          This browser cannot create passkeys. You can add one later from another device under Settings → Account.
-        </p>
-      ) : null}
-      {error ? (
-        <p role="alert" className="text-[14px] text-stop">
-          {error}
-        </p>
-      ) : null}
+      {add.feedback}
     </StepFrame>
   );
 }

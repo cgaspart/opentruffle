@@ -10,7 +10,6 @@ import { api } from '../../../lib/api';
 import { clearLocalSession, useAuthStatus, useSettings } from '../../../lib/auth';
 import { formatRelative } from '../../../lib/time';
 import { errorMessage, toast } from '../../../lib/toast';
-import { passkeysSupported } from '../../../lib/webauthn';
 import { MIN_PASSPHRASE, passphraseError } from '../../onboarding/flow';
 import { sk, usePatchSettings } from '../data';
 import {
@@ -25,7 +24,7 @@ import {
   SectionHeader,
   useDialogState,
 } from '../ui';
-import { PasskeySetupError, registerPasskey } from './passkey';
+import { usePasskeyRegistration } from './passkey';
 import { changePassphrase, isWrongPassphrase } from './passphrase';
 import { RecoveryCodeList } from './RecoveryCodes';
 import { TimezoneSelect } from './TimezoneSelect';
@@ -185,16 +184,15 @@ function PasskeysPanel() {
   });
   const [removing, askRemove, closeRemove] = useDialogState<Passkey>();
   const [label, setLabel] = useState('');
-  const add = useMutation({
-    mutationFn: () => registerPasskey(label),
-    onSuccess: () => {
+  const add = usePasskeyRegistration(
+    label,
+    () => {
       setLabel('');
       toast.success('Passkey added');
       void qc.invalidateQueries({ queryKey: sk.passkeys });
     },
-    onError: (e) =>
-      toast.error('Passkey not added', { body: e instanceof PasskeySetupError ? e.message : errorMessage(e) }),
-  });
+    !!query.data?.length,
+  );
   const remove = useMutation({
     mutationFn: (id: string) => api.call('DELETE /auth/passkeys/:id', { params: { id } }),
     onSuccess: () => {
@@ -204,7 +202,6 @@ function PasskeysPanel() {
     },
     onError: (e) => toast.error('Passkey not removed', { body: errorMessage(e) }),
   });
-  const supported = passkeysSupported();
   return (
     <Panel title="Passkeys" description="Sign in with Face ID, Touch ID or a security key instead of the passphrase.">
       <Loaded query={query}>
@@ -232,12 +229,12 @@ function PasskeysPanel() {
           )
         }
       </Loaded>
-      {supported ? (
+      {add.available ? (
         <form
           className="flex flex-wrap items-end gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            add.mutate();
+            add.start();
           }}
         >
           <input
@@ -247,13 +244,12 @@ function PasskeysPanel() {
             onChange={(e) => setLabel(e.target.value)}
             className={inputClass('min-w-0 flex-1 basis-56 sm:max-w-xs')}
           />
-          <Button type="submit" size="md" icon={<Plus size={15} />} loading={add.isPending}>
+          <Button type="submit" size="md" icon={<Plus size={15} />} loading={add.busy}>
             Add a passkey
           </Button>
         </form>
-      ) : (
-        <p className="text-[13.5px] text-ink-3">This browser cannot create passkeys.</p>
-      )}
+      ) : null}
+      {add.feedback}
       <ConfirmDialog
         open={removing !== null}
         onClose={closeRemove}

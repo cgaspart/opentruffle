@@ -8,11 +8,20 @@ import {
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
 } from '@simplewebauthn/server';
+import { COSEALG } from '@simplewebauthn/server/helpers';
 import type { ServerState } from '../state.js';
 
 /** A WebAuthn ceremony has this long to complete. */
 export const CHALLENGE_TTL_MS = 5 * 60_000;
 const MAX_PENDING = 64;
+
+// Offer the same algorithms on every Node version, with ES256 first.
+const PASSKEY_ALGORITHM_IDS = [COSEALG.ES256, COSEALG.RS256, COSEALG.EdDSA];
+
+function descriptor({ id, transports }: PasskeyRow) {
+  const hints: string[] = transports ? JSON.parse(transports) : [];
+  return hints.length ? { id, transports: hints } : { id };
+}
 
 export class PasskeyError extends Error {
   override name = 'PasskeyError';
@@ -145,10 +154,8 @@ export class PasskeyService {
       userDisplayName: this.rpName(),
       userID: this.userId(),
       attestationType: 'none',
-      excludeCredentials: this.rows().map((r) => ({
-        id: r.id,
-        ...(r.transports ? { transports: JSON.parse(r.transports) as string[] } : {}),
-      })),
+      supportedAlgorithmIDs: PASSKEY_ALGORITHM_IDS,
+      excludeCredentials: this.rows().map(descriptor),
       authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
     });
     this.remember(options.challenge, {
@@ -174,6 +181,7 @@ export class PasskeyService {
         expectedChallenge: t.check,
         expectedOrigin: rp.origin,
         expectedRPID: rp.rpID,
+        supportedAlgorithmIDs: PASSKEY_ALGORITHM_IDS,
         requireUserVerification: true,
       });
     } catch (err) {
@@ -198,7 +206,7 @@ export class PasskeyService {
         Buffer.from(cred.publicKey),
         cred.counter,
         o.deviceId,
-        cred.transports ? JSON.stringify(cred.transports) : null,
+        cred.transports?.length ? JSON.stringify(cred.transports) : null,
         now,
       );
     return { verified: true, credentialId: cred.id };
@@ -207,10 +215,7 @@ export class PasskeyService {
   async authenticationOptions(rp: RelyingParty) {
     const options = await generateAuthenticationOptions({
       rpID: rp.rpID,
-      allowCredentials: this.rows().map((r) => ({
-        id: r.id,
-        ...(r.transports ? { transports: JSON.parse(r.transports) as string[] } : {}),
-      })),
+      allowCredentials: this.rows().map(descriptor),
       userVerification: 'required',
     });
     this.remember(options.challenge, { kind: 'login', expiresAt: this.clock.now() + CHALLENGE_TTL_MS, rpID: rp.rpID });
@@ -243,10 +248,9 @@ export class PasskeyService {
         expectedOrigin: rp.origin,
         expectedRPID: rp.rpID,
         credential: {
-          id: row.id,
+          ...descriptor(row),
           publicKey: new Uint8Array(row.public_key),
           counter: row.sign_count ?? 0,
-          ...(row.transports ? { transports: JSON.parse(row.transports) as string[] } : {}),
         },
         requireUserVerification: true,
       });

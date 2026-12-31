@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { isAbsolute, join, normalize } from 'node:path';
 import { EVAL_METRICS } from '@opentruffle/shared';
 import { z } from 'zod';
+import { checkpointProblem } from './checkpoint.js';
+import { type DreamContext, UNMANAGED_ENGINES } from './context.js';
 import { errorMessage } from './util.js';
 
 /**
@@ -261,7 +264,26 @@ export async function verifyEvalPack(
   return status;
 }
 
-/** The insights-only reason shown in the PWA (Dream tab, Settings → Dream) for an unusable pack. */
-export function evalPackReason(s: EvalPackStatus): string {
-  return `The Dream eval pack is missing or damaged (${s.problems.join('; ')}). Reinstall it with: sudo install.sh --redo evals`;
+/** Both status and the smoke test check the same prerequisites. Doctor supplies a hashed pack. */
+export function trainerProblem(ctx: DreamContext, verified?: EvalPackStatus): string | null {
+  if (!ctx.evalPack) return null;
+  if (ctx.config.engines.supervisor === 'none') return UNMANAGED_ENGINES;
+  const desktop =
+    ctx.config.dev ||
+    process.env.OT_UPDATE_UNIT?.startsWith('user:') ||
+    ctx.config.data_dir.startsWith(`${homedir()}/`);
+  const repair = 'Run ./install.sh dream';
+  try {
+    const pack = verified ?? ctx.evalPack();
+    if (!pack.ok) {
+      const hint = desktop ? repair : 'Run sudo /opt/opentruffle/current/deploy/install.sh --redo evals';
+      return `The Dream eval pack is missing or damaged (${pack.problems.join('; ')}). ${hint}`;
+    }
+    const problem = checkpointProblem(ctx.paths.baseModel);
+    if (!problem) return null;
+    const hint = desktop ? repair : `Run ot models pull --profile ${ctx.profile()} --include-dream-base`;
+    return `The Dream training checkpoint is missing or incomplete (${problem}). ${hint}`;
+  } catch (e) {
+    return `The Dream eval pack could not be checked: ${errorMessage(e)}`;
+  }
 }

@@ -1,5 +1,5 @@
 import type { Adapter, DreamSettings, DreamStatus } from '@opentruffle/shared';
-import { ArrowCounterClockwise, Info, MoonStars } from '@phosphor-icons/react';
+import { ArrowCounterClockwise, Info, MoonStars, Wrench } from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
@@ -23,7 +23,7 @@ export function dreamModeNote(s: Pick<DreamStatus, 'mode' | 'mode_reason'>): str
     case 'insights_only':
       return `Training is off on this box${s.mode_reason ? ` (${s.mode_reason})` : ''}. Each night it still reviews the day and writes insights, but the model itself does not change.`;
     case 'disabled_profile':
-      return 'The current model profile leaves no room for Dream. Switch to Standard or Lean under Models to train at night.';
+      return 'The current model profile leaves no room for Dream. Switch to Standard or Lean (or Turbo) under Models to train at night.';
     case 'disabled':
       return 'Dream is switched off.';
   }
@@ -227,12 +227,31 @@ function AdaptersPanel({ status, adapters }: { status: DreamStatus; adapters: Ad
 /** Settings → Dream (§4.7, §5.3): enable, window, depth, review-before and adapter versions. */
 export function DreamSection() {
   const qc = useQueryClient();
+  const [confirmDoctor, setConfirmDoctor] = useState(false);
   const settings = useQuery({
     queryKey: sk.dreamSettings,
     queryFn: ({ signal }) => api.call('GET /dreams/settings', { signal }),
   });
   const dreams = useDreams();
   useEvent('dream.finished', () => void qc.invalidateQueries({ queryKey: qk.dreamAll }));
+  const doctor = useMutation({
+    mutationFn: () => api.call('POST /dreams/doctor', { body: {} }),
+    onSuccess: (r) => {
+      setConfirmDoctor(false);
+      void qc.invalidateQueries({ queryKey: qk.dreamAll });
+      if (r.skipped) {
+        toast.info('Dream check skipped', { body: r.reason ?? 'This profile does not support training.' });
+      } else if (r.ok) {
+        toast.success('Dream check passed', { body: 'This box is ready for training.' });
+      } else {
+        toast.error('Dream check did not pass', { body: r.reason ?? 'Dream remains in insights-only mode.' });
+      }
+    },
+    onError: (e) => {
+      setConfirmDoctor(false);
+      toast.error('Dream check could not run', { body: errorMessage(e) });
+    },
+  });
   const note = dreams.data ? dreamModeNote(dreams.data.status) : null;
   const status = dreams.data?.status;
   // The window below is box-local wall-clock time, so the next night is shown in the box's zone.
@@ -256,9 +275,33 @@ export function DreamSection() {
           data-testid="dream-mode"
         >
           <Info size={18} className="mt-0.5 shrink-0 text-accent" />
-          <p>{note}</p>
+          <div className="min-w-0 flex-1">
+            <p className="break-words">{note}</p>
+            {status?.mode === 'insights_only' ? (
+              <div className="mt-2.5">
+                <Button
+                  size="sm"
+                  icon={<Wrench size={14} />}
+                  loading={doctor.isPending}
+                  onClick={() => setConfirmDoctor(true)}
+                >
+                  Run Dream check
+                </Button>
+              </div>
+            ) : null}
+          </div>
         </div>
       ) : null}
+      <ConfirmDialog
+        open={confirmDoctor}
+        onClose={() => !doctor.isPending && setConfirmDoctor(false)}
+        title="Run Dream check?"
+        body="This verifies the evaluation pack, training checkpoint, trainer container and adapter serving. The model engine pauses for a few minutes and restarts automatically when the check finishes."
+        confirmLabel="Run check"
+        tone="primary"
+        busy={doctor.isPending}
+        onConfirm={() => doctor.mutate()}
+      />
       {status?.current && status.phase !== null ? (
         <p className="mb-4 text-[14px] text-ink-2" role="status">
           Dreaming now{status.pct !== null ? ` · ${Math.round(status.pct)}%` : ''}

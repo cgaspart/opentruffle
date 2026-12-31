@@ -83,6 +83,7 @@ export {
   createLlamaCppEngine,
   type EmbedArgsInput,
   embedEngineArgs,
+  extractThroughput,
   initialAdapterScales,
   type LlamaCppEngine,
   type LlamaCppEngineOptions,

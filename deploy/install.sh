@@ -576,7 +576,7 @@ ot_main() {
       if [[ "$OT_DESKTOP_REMOVE" == 1 ]]; then
         ot_omarchy_desktop_remove "${OT_SUBARGS[0]:-}"
       else
-        ot_omarchy_desktop_install "${OT_DESKTOP_URL:-http://127.0.0.1:$OT_PORT_CORE}" "${OT_SUBARGS[0]:-}"
+        ot_omarchy_desktop_install "${OT_DESKTOP_URL:-http://localhost:$OT_PORT_CORE}" "${OT_SUBARGS[0]:-}"
       fi
       ;;
     # Internal: run by the update flow (see deploy/lib/update.sh).

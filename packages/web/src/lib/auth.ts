@@ -6,7 +6,7 @@ import { useDreamProgress } from '../views/dream/events';
 import { resetEngagedCards } from '../views/home/data';
 import { useImageConsent } from '../views/home/hooks';
 import { saveStep } from '../views/onboarding/flow';
-import { api } from './api';
+import { api, isApiError } from './api';
 import { clearAllDrafts } from './drafts';
 import { forgetEventCursor, reconnectEvents } from './events';
 import { useMeetingStore } from './meeting';
@@ -15,8 +15,8 @@ import { qk } from './query';
 import { stopSpeaking } from './speech';
 import { useRunStore, useStreamStore, useUiStore } from './stores';
 import { safeZone } from './time';
-import { useToastStore } from './toast';
-import { credentialToJSON, passkeysSupported, requestOptionsFromJSON } from './webauthn';
+import { errorMessage, useToastStore } from './toast';
+import { credentialToJSON, passkeyUnavailableReason, requestOptionsFromJSON } from './webauthn';
 
 export const authStatusQuery = queryOptions({
   queryKey: qk.authStatus,
@@ -52,7 +52,14 @@ export function useAssistantName(): string {
   return (data as Settings | undefined)?.assistant_name?.trim() || 'opentruffle';
 }
 
+export function loginErrorMessage(e: unknown): string {
+  if (isApiError(e, 401)) return 'That passphrase is not right.';
+  if (isApiError(e, 429)) return 'Too many attempts. Wait a minute, then try again.';
+  return errorMessage(e);
+}
+
 async function afterSignIn(qc: QueryClient, session: SessionInfo): Promise<void> {
+  const current = qc.getQueryData<AuthStatus>(qk.authStatus);
   qc.setQueryData<AuthStatus>(qk.authStatus, {
     setup_complete: true,
     authenticated: true,
@@ -60,6 +67,8 @@ async function afterSignIn(qc: QueryClient, session: SessionInfo): Promise<void>
   });
   // A stream opened under the previous session is closed by the box: come back at once.
   reconnectEvents();
+  // Reauthentication rotated the cookie for the same device. Preserve the active form.
+  if (current?.authenticated && current.device_id === session.device_id) return;
   // Everything cached under the previous (missing) session is suspect.
   await qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
   // The box dropped this device's push subscription when it was signed out.
@@ -94,7 +103,8 @@ export async function recoverWithCode(
 export class PasskeyError extends Error {}
 
 export async function loginWithPasskey(qc: QueryClient, deviceName: string): Promise<void> {
-  if (!passkeysSupported()) throw new PasskeyError('This browser does not support passkeys.');
+  const unavailable = passkeyUnavailableReason();
+  if (unavailable) throw new PasskeyError(unavailable);
   const options = await api.call('POST /auth/passkey/login/options', { body: {} });
   let cred: Credential | null;
   try {

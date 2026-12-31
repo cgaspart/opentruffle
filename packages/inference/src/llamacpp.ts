@@ -91,6 +91,39 @@ export function parsePrometheus(text: string): Record<string, number> {
   return out;
 }
 
+/**
+ * Derive prefill and decode tok/s from llama-server / Gufo Prometheus samples.
+ *
+ * Newer llama-server builds reset `prompt_tokens_seconds` / `predicted_tokens_seconds` gauges to
+ * 0 while idle, even after thousands of tokens were processed. Prefer the cumulative counters
+ * (`*_tokens_total / *_seconds_total`) when positive, fall back to a positive gauge when counters
+ * are absent, and omit rates that have no positive measurement yet (so the UI shows "—").
+ */
+export function extractThroughput(raw: Record<string, number>): { prefill?: number; decode?: number } {
+  const rate = (tokensKey: string, secondsKey: string, gaugeKey: string): number | undefined => {
+    const tokens = raw[tokensKey];
+    const seconds = raw[secondsKey];
+    if (tokens !== undefined && seconds !== undefined && tokens > 0 && seconds > 0) {
+      const avg = tokens / seconds;
+      if (Number.isFinite(avg) && avg > 0) return avg;
+    }
+    const gauge = raw[gaugeKey];
+    if (gauge !== undefined && Number.isFinite(gauge) && gauge > 0) return gauge;
+    return undefined;
+  };
+  const prefill = rate(
+    'llamacpp:prompt_tokens_total',
+    'llamacpp:prompt_seconds_total',
+    'llamacpp:prompt_tokens_seconds',
+  );
+  const decode = rate(
+    'llamacpp:tokens_predicted_total',
+    'llamacpp:tokens_predicted_seconds_total',
+    'llamacpp:predicted_tokens_seconds',
+  );
+  return { ...(prefill !== undefined ? { prefill } : {}), ...(decode !== undefined ? { decode } : {}) };
+}
+
 export interface LlamaCppEngine extends ChatEngine {
   readonly baseUrl: string;
   /** GET /slots mapped to SlotState (slots outside 0–3 are dropped). */
@@ -201,9 +234,7 @@ export function createLlamaCppEngine(o: LlamaCppEngineOptions): LlamaCppEngine {
       const res = await client.request('/metrics', { retries: 0 });
       if (!res.ok) throw new EngineError('http', `GET /metrics failed (${res.status})`, { status: res.status });
       const raw = parsePrometheus(await res.text());
-      const prefill = raw['llamacpp:prompt_tokens_seconds'];
-      const decode = raw['llamacpp:predicted_tokens_seconds'];
-      return { ...(prefill !== undefined ? { prefill } : {}), ...(decode !== undefined ? { decode } : {}), raw };
+      return { ...extractThroughput(raw), raw };
     },
   };
 }

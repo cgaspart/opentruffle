@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { routes, type SettingsRepo, type SqlDb } from '@opentruffle/shared';
 import { type Context, Hono } from 'hono';
 import {
@@ -28,6 +29,13 @@ const R = routes;
 function relyingParty(c: Context): RelyingParty {
   const parsed = parseRequestOrigin(c);
   if (!parsed) throw new HttpError(400, 'invalid_host', 'invalid Host header');
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (isIP(host)) {
+    const url = new URL(parsed.origin);
+    url.hostname = 'localhost';
+    const hint = host === '::1' || host.startsWith('127.') ? url.origin : 'your HTTPS domain name';
+    throw new HttpError(400, 'passkey_invalid_host', `Open ${hint} to use passkeys.`);
+  }
   return { rpID: parsed.hostname, origin: parsed.origin };
 }
 
@@ -60,8 +68,10 @@ export function authRoutes(d: AuthRoutesDeps): Hono<AuthEnv> {
   const signIn = (c: Context<AuthEnv>, o: { deviceId?: string | null; deviceName?: string | undefined }) => {
     const ua = c.req.header('user-agent') ?? null;
     const current = c.get('principal');
-    let deviceId = o.deviceId && auth.sessions.device(o.deviceId) ? o.deviceId : null;
-    if (!deviceId && current.kind === 'session') deviceId = current.deviceId;
+    // Re-authenticating from an already signed-in browser (including with a synced passkey from
+    // another device) keeps the current session's device instead of jumping to another device row.
+    let deviceId = current.kind === 'session' ? current.deviceId : null;
+    if (!deviceId && o.deviceId && auth.sessions.device(o.deviceId)) deviceId = o.deviceId;
     if (!deviceId) deviceId = auth.sessions.createDevice(o.deviceName?.trim() || deviceNameFromUserAgent(ua), ua).id;
     if (current.kind === 'session') auth.sessions.revoke(current.token);
     const { token, info } = auth.sessions.create(deviceId);

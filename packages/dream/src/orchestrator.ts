@@ -33,13 +33,12 @@ import {
   GIB,
   type StoppedEnginesMarker,
   type TrainerRunner,
-  UNMANAGED_ENGINES,
   WEIGHT_PROFILES,
 } from './context.js';
 import { generateLessons } from './datagen.js';
 import { type DoctorRunner, runDoctor } from './doctor.js';
 import { loadGenerationSuite, runGenerationEvals } from './evalgen.js';
-import { type EvalPackStatus, evalPackReason } from './evalpack.js';
+import { trainerProblem } from './evalpack.js';
 import { exportExtras, exportLessons, writeDataset } from './export.js';
 import { decide, expectedMetrics } from './gate.js';
 import { createIdleTracker, dreamWindow, type IdleTracker, localDate } from './idle.js';
@@ -165,29 +164,9 @@ export function createOrchestrator(
     if (s.mode === 'insights_only') {
       return { mode: 'insights_only', reason: s.mode_reason ?? 'The Dream smoke test failed on this box.' };
     }
-    const problem = trainerProblem();
+    const problem = trainerProblem(ctx);
     if (problem) return { mode: 'insights_only', reason: problem };
     return { mode: 'weights', reason: null };
-  }
-
-  /**
-   * Why the real trainer cannot run on this box, or null.
-   *
-   * The trainer refuses to train without the likelihood eval pack (§4.7.5): a night that started
-   * anyway would stop the engines and fail hours later. A missing or damaged pack is insights-only
-   * mode with the reason (L12), until the installer puts the pack back.
-   */
-  function trainerProblem(): string | null {
-    if (!ctx.evalPack) return null;
-    // Training needs the GPU memory the engines hold, so a night that cannot stop them must not start.
-    if (ctx.config.engines.supervisor === 'none') return UNMANAGED_ENGINES;
-    let st: EvalPackStatus;
-    try {
-      st = ctx.evalPack();
-    } catch (e) {
-      return `The Dream eval pack could not be checked: ${errorMessage(e)}`;
-    }
-    return st.ok ? null : evalPackReason(st);
   }
 
   /** Whether tonight can update weights (run-now works even with the nightly schedule off). */
@@ -198,7 +177,7 @@ export function createOrchestrator(
     if (!WEIGHT_PROFILES.has(ctx.profile()))
       return { mode: 'disabled_profile', reason: 'Weight updates require the standard, lean, or turbo profile.' };
     if (s.mode === 'insights_only') return { mode: 'insights_only', reason: s.mode_reason };
-    const problem = trainerProblem();
+    const problem = trainerProblem(ctx);
     if (problem) return { mode: 'insights_only', reason: problem };
     return { mode: 'weights', reason: null };
   }

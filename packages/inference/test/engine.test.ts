@@ -14,6 +14,7 @@ import {
   EngineError,
   engineFetch,
   errorCode,
+  extractThroughput,
   isConnectFailure,
   mapUsage,
   parseJsonAnswer,
@@ -271,6 +272,56 @@ describe('Gufo engine', () => {
     await engine.complete({ messages: [{ role: 'user', content: 'x' }] }, { slot: 2 });
     await engine.saveSlot(2, 'side');
     expect(await engine.restoreSlot(2, 'side')).toBe(true);
+  });
+
+  it('derives throughput from cumulative counters when idle gauges report zero (llama.cpp & Gufo)', async () => {
+    const idlePrometheus = [
+      'llamacpp:prompt_tokens_total 81200',
+      'llamacpp:prompt_seconds_total 89.4634',
+      'llamacpp:tokens_predicted_total 4897',
+      'llamacpp:tokens_predicted_seconds_total 85.5914',
+      'llamacpp:prompt_tokens_seconds 0',
+      'llamacpp:predicted_tokens_seconds 0',
+    ].join('\n');
+    const freshPrometheus = [
+      'llamacpp:prompt_tokens_total 0',
+      'llamacpp:prompt_seconds_total 0',
+      'llamacpp:tokens_predicted_total 0',
+      'llamacpp:tokens_predicted_seconds_total 0',
+      'llamacpp:prompt_tokens_seconds 0',
+      'llamacpp:predicted_tokens_seconds 0',
+    ].join('\n');
+    const gaugeOnlyPrometheus = ['llamacpp:prompt_tokens_seconds 450.5', 'llamacpp:predicted_tokens_seconds 42.2'].join(
+      '\n',
+    );
+
+    // Direct helper cases
+    const avg = extractThroughput(parsePrometheus(idlePrometheus));
+    expect(avg.prefill).toBeCloseTo(81200 / 89.4634, 4);
+    expect(avg.decode).toBeCloseTo(4897 / 85.5914, 4);
+    expect(extractThroughput(parsePrometheus(freshPrometheus))).toEqual({});
+    expect(extractThroughput(parsePrometheus(gaugeOnlyPrometheus))).toEqual({ prefill: 450.5, decode: 42.2 });
+
+    // Both llama.cpp and Gufo engines expose the same counter-backed averages.
+    const serve = (body: string) => handlerFetch(async () => new Response(`${body}\n`, { status: 200 }));
+    const llama = createLlamaCppEngine({ ...deps({}, { fetch: serve(idlePrometheus) }), baseUrl: 'http://llama' });
+    const gufo = createGufoEngine({
+      ...deps({ profile: 'turbo' }, { fetch: serve(idlePrometheus) }),
+      baseUrl: 'http://gufo',
+    });
+    for (const eng of [llama, gufo]) {
+      const m = await eng.metrics();
+      expect(m.prefill).toBeCloseTo(907.6337, 3);
+      expect(m.decode).toBeCloseTo(57.2137, 3);
+    }
+
+    const freshLlama = createLlamaCppEngine({
+      ...deps({}, { fetch: serve(freshPrometheus) }),
+      baseUrl: 'http://llama-fresh',
+    });
+    const freshMetrics = await freshLlama.metrics();
+    expect(freshMetrics.prefill).toBeUndefined();
+    expect(freshMetrics.decode).toBeUndefined();
   });
 });
 

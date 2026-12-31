@@ -60,7 +60,11 @@ ot_evals_checklist() {
       return 1
     }
   done
-  jq -r '([.metrics[]] + [(.anchors // empty)] + [(.generation.suites // {})[]])[] | "\(.sha256)  \(.file)"' \
+  jq -e '(.anchors.count // 0) > 0' "$manifest" >/dev/null || {
+    ot_err "the eval pack manifest $manifest has no built anchors"
+    return 1
+  }
+  jq -r '([.metrics[]] + [.anchors] + [(.generation.suites // {})[]])[] | "\(.sha256)  \(.file)"' \
     "$manifest" |
     while read -r sum file; do
       local base=${file#generation/}

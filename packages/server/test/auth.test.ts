@@ -1,6 +1,8 @@
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { migrate, openDb } from '@opentruffle/db';
 import { createFakeClock, createSettings, type FakeClock } from '@opentruffle/kernel';
 import type { SqlDb } from '@opentruffle/shared';
+import { isoCBOR } from '@simplewebauthn/server/helpers';
 import { Hono } from 'hono';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -344,10 +346,10 @@ describe('recent sign-in for recovery credentials', () => {
     app.route('/api', authRoutes({ db, auth: services, settings: createSettings({ db, clock }), now }));
   });
 
-  const post = (path: string, cookie: string, body?: unknown) =>
-    app.request(`http://127.0.0.1:7300/api${path}`, {
+  const post = (path: string, cookie: string, body?: unknown, origin = 'http://localhost:7300') =>
+    app.request(`${origin}/api${path}`, {
       method: 'POST',
-      headers: { cookie, origin: 'http://127.0.0.1:7300', 'content-type': 'application/json' },
+      headers: { ...(cookie ? { cookie } : {}), origin, 'content-type': 'application/json' },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
 
@@ -369,5 +371,101 @@ describe('recent sign-in for recovery credentials', () => {
     // Signing in again (here: a new session) unlocks them.
     const again = `ot_session=${services.sessions.create(dev.id).token}`;
     expect((await post('/auth/recovery-codes', again)).status).toBe(200);
+  });
+
+  it('rejects IP hosts for passkeys with an actionable localhost hint', async () => {
+    const dev = services.sessions.createDevice('Desktop', null);
+    const cookie = `ot_session=${services.sessions.create(dev.id).token}`;
+    const ipRes = await post('/auth/passkey/register/options', cookie, {}, 'http://127.0.0.1:7300');
+    expect(ipRes.status).toBe(400);
+    expect(await ipRes.json()).toMatchObject({
+      error: { code: 'passkey_invalid_host', message: expect.stringContaining('http://localhost:7300') },
+    });
+
+    const lanIpRes = await post('/auth/passkey/login/options', '', {}, 'https://192.168.1.50:7443');
+    expect(lanIpRes.status).toBe(400);
+    expect(await lanIpRes.json()).toMatchObject({
+      error: { code: 'passkey_invalid_host', message: expect.stringContaining('domain name') },
+    });
+  });
+
+  it('registers an ES256 credential and reauthenticates another device with the synced passkey', async () => {
+    const rpID = 'box.example.test';
+    const origin = `https://${rpID}`;
+    const call = (path: string, cookie: string, body: object = {}) =>
+      post(`/auth/passkey/${path}`, cookie, body, origin);
+    const cookieOf = (res: Response) => res.headers.get('set-cookie')!.split(';')[0]!;
+    const passphrase = 'a very long passphrase';
+    const setup = await post('/auth/setup', '', { passphrase, device_name: 'Phone' }, origin);
+    expect(setup.status).toBe(201);
+    const phone = cookieOf(setup);
+    clock.advance(RECENT_SIGN_IN_MS - 1000);
+    const options = await call('register/options', phone);
+    const reg = (await options.json()) as { challenge: string; pubKeyCredParams: { alg: number }[] };
+    expect(reg.pubKeyCredParams.map((p) => p.alg)).toEqual([-7, -257, -8]);
+
+    // A user-verified platform authenticator with a P-256 key and no transport hints.
+    const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const jwk = publicKey.export({ format: 'jwk' });
+    const cose = isoCBOR.encode(
+      new Map<number, number | Uint8Array>([
+        [1, 2],
+        [3, -7],
+        [-1, 1],
+        [-2, Buffer.from(jwk.x!, 'base64url')],
+        [-3, Buffer.from(jwk.y!, 'base64url')],
+      ]),
+    );
+    const sha256 = (b: string | Buffer) => createHash('sha256').update(b).digest();
+    const clientData = (type: string, challenge: string) => Buffer.from(JSON.stringify({ type, challenge, origin }));
+    const raw = Buffer.from('test-credential');
+    const id = raw.toString('base64url');
+    const credential = { id, rawId: id, type: 'public-key', clientExtensionResults: {} };
+    // Flags, counter, AAGUID and two-byte credential length, followed by the ID and COSE key.
+    const authData = Buffer.concat([
+      sha256(rpID),
+      Buffer.from([0x45]),
+      Buffer.alloc(20),
+      Buffer.from([0, raw.length]),
+      raw,
+      cose,
+    ]);
+    const attestation = isoCBOR.encode(new Map(Object.entries({ fmt: 'none', attStmt: new Map(), authData })));
+    const registration = {
+      ...credential,
+      response: {
+        clientDataJSON: clientData('webauthn.create', reg.challenge).toString('base64url'),
+        attestationObject: Buffer.from(attestation).toString('base64url'),
+        transports: [],
+      },
+    };
+
+    // The session ages out during creation. Reauthentication must preserve the pending challenge.
+    clock.advance(2000);
+    const verify = (cookie: string) => call('register/verify', cookie, { response: registration });
+    expect((await verify(phone)).status).toBe(403);
+    const refreshed = await post('/auth/login', phone, { passphrase }, origin);
+    expect(await (await verify(cookieOf(refreshed))).json()).toEqual({ verified: true, credential_id: id });
+
+    const desktop = services.sessions.createDevice('Desktop', null);
+    const cookie = `ot_session=${services.sessions.create(desktop.id).token}`;
+    clock.advance(RECENT_SIGN_IN_MS + 1);
+    expect((await call('register/options', cookie)).status).toBe(403);
+    const login = (await (await call('login/options', cookie)).json()) as {
+      challenge: string;
+      allowCredentials: unknown[];
+    };
+    expect(login.allowCredentials).toEqual([{ id, type: 'public-key' }]);
+
+    const data = clientData('webauthn.get', login.challenge);
+    const assertion = Buffer.concat([sha256(rpID), Buffer.from([0x05, 0, 0, 0, 1])]);
+    const response = {
+      clientDataJSON: data.toString('base64url'),
+      authenticatorData: assertion.toString('base64url'),
+      signature: sign('sha256', Buffer.concat([assertion, sha256(data)]), privateKey).toString('base64url'),
+    };
+    const reauth = await call('login/verify', cookie, { response: { ...credential, response } });
+    expect(await reauth.json()).toMatchObject({ verified: true, session: { device_id: desktop.id } });
+    expect((await call('register/options', cookieOf(reauth))).status).toBe(200);
   });
 });

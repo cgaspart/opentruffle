@@ -92,9 +92,8 @@ export interface DreamOptions {
   /** Hardware acceptance only. Use the existing scheduled flight when there is too little personal data. */
   verifySkippedNights?: boolean;
   /**
-   * Whether nights and the smoke test require the likelihood eval pack in `<data>/evals`
-   * (§4.7.5). Default: true with the container trainer (it mounts the pack and fails closed
-   * without it), false with an injected trainer (FakeTrainer writes its own evals).
+   * Check the eval pack and training checkpoint before starting a night or smoke test.
+   * Defaults to true for the container trainer and false for injected trainers.
    */
   requireEvalPack?: boolean;
   /** Container CLI for the default trainer (default `podman`). */

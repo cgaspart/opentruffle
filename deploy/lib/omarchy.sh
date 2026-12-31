@@ -70,7 +70,7 @@ ot__as_desktop_user() {
 # Install the opentruffle icon and Omarchy web app launcher (or standard XDG
 # .desktop entry when omarchy-webapp-install is not present).
 ot_omarchy_desktop_install() {
-  local url=${1:-http://127.0.0.1:$OT_PORT_CORE}
+  local url=${1:-http://localhost:$OT_PORT_CORE}
   local user home icon_src='' icon_ref='opentruffle'
   if ! user=$(ot_desktop_target_user "${2:-}"); then
     ot_debug "no desktop user (running as root without SUDO_USER); skipping desktop launcher"
