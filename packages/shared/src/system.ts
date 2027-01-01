@@ -370,6 +370,9 @@ export const SystemStatus = z.object({
   version: z.string(),
   uptime_s: z.number(),
   profile: EngineProfile,
+  /** A profile request returns 202 before the replacement engine has passed its health check. */
+  switching_to: EngineProfile.optional(),
+  profile_error: z.string().optional(),
   engines: z.array(EngineStatus),
   slots: z.array(SlotState),
   tok_s: z.object({ prefill: z.number().nullable(), decode: z.number().nullable() }),
