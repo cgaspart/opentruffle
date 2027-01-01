@@ -14,7 +14,10 @@ const gapBelow = (page: Page) =>
   page.getByTestId('message-list').evaluate((el) => Math.round(el.scrollHeight - el.scrollTop - el.clientHeight));
 
 async function answered(page: Page, text: string) {
+  // The previous reply can still be the last one while the new turn starts.
+  const previous = await lastAnswer(page).getAttribute('data-node-id');
   await send(page, text);
+  await expect(lastAnswer(page)).not.toHaveAttribute('data-node-id', previous!);
   await expect(lastAnswer(page)).toHaveAttribute('data-status', 'ok');
   await expect.poll(() => gapBelow(page)).toBeLessThan(2);
   // Let the rows finish measuring: a late re-measure re-pins the list by itself, which would
