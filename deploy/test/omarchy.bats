@@ -69,8 +69,17 @@ setup() {
   run bash "$DEPLOY_DIR/install.sh" --from-source --dry-run --yes --no-desktop
   [ "$status" -eq 0 ] || { echo "$output"; false; }
   [[ "$output" == *"assemble-release.sh"* ]]
-  [[ "$output" == *"source install has no release-manifest.json; skipping container image pulls"* ]]
+  [[ "$output" == *"Preparing missing engine images"* ]]
+  [[ "$output" == *"GUFO_VERSION=$OT_GUFO_VERSION"*"GUFO_DIGEST=$OT_GUFO_DIGEST"*'localhost/opentruffle/gufo:current'* ]]
+  [[ "$output" == *"LLAMA_CPP_TAG=$OT_LLAMA_CPP_TAG"*'localhost/opentruffle/llama-vulkan:current'* ]]
   [[ "$output" == *"==> [14/14] finish"* ]]
+}
+
+@test "source appliance --build-images builds both engine tags with the pinned Gufo runtime" {
+  ot_stub podman
+  ot_source_build_images "$REPO_ROOT" "$OT_OPT/current"
+  grep -Fq "podman build -f $OT_OPT/current/deploy/containers/gufo.Containerfile --build-arg GUFO_VERSION=$OT_GUFO_VERSION --build-arg GUFO_DIGEST=$OT_GUFO_DIGEST -t localhost/opentruffle/gufo:current" "$STUB_LOG"
+  grep -q 'LLAMA_CPP_TAG=.* -t localhost/opentruffle/llama-vulkan:current' "$STUB_LOG"
 }
 
 @test "root ./install.sh: --help and usage errors" {
@@ -107,6 +116,7 @@ setup() {
   [[ "$output" == *"opentruffle.toml"* ]]
   [[ "$output" == *"minisign.pub"* ]]
   [[ "$output" == *"opentruffle-local-mock.service"* ]]
+  [[ "$output" != *"ot-gufo.container"* ]]
   [[ "$output" == *"opentruffle-local.service"* ]]
   [[ "$output" == *"OT_UPDATE_UNIT=user:opentruffle-local-update.service"* ]]
   [[ "$output" == *"opentruffle-local-update.service"* ]]
@@ -251,6 +261,118 @@ TOML
   [[ "$output" != *'Requires=opentruffle-local-mock.service'* ]]
   [[ "$output" != *'Backend:   mock-llm'* ]]
   [[ "$output" == *'verify and install Dream eval pack'* ]]
+  [[ "$output" == *"ot-gufo.container"* ]]
+  [[ "$output" != *"ot models pull --profile turbo"* ]]
+}
+
+@test "fresh managed desktop provisions both engines, embeddings and Turbo weights even without web or Dream" {
+  local home="$TEST_ROOT/managed"
+  ot_stub node systemctl
+  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  run env HOME="$home" bash "$REPO_ROOT/install.sh" --managed-engines --dry-run --skip-build --no-voice --no-web --no-dream --no-desktop
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *'supervisor = "systemd"'*'gufo_url = "http://127.0.0.1:7303"'* ]]
+  [[ "$output" == *'ot-llm-core.container'*'ot-llm-embed.container'*'ot-gufo.container'* ]]
+  [[ "$output" == *'ot models pull --profile turbo --only core,mmproj,embed,max'* ]]
+  [[ "$output" == *"GUFO_DIGEST=$OT_GUFO_DIGEST"* ]]
+  [[ "$output" != *'ExecStartPost='* && "$output" != *'Requires=opentruffle-local-mock.service'* ]]
+  [ ! -e "$home" ]
+  run bash "$REPO_ROOT/install.sh" --managed-engines --engine-url http://127.0.0.1:8000
+  [ "$status" -eq 2 ]
+  run bash "$REPO_ROOT/install.sh" --managed-engines --no-service
+  [ "$status" -eq 2 ]
+}
+
+setup_managed_desktop() {
+  export HOME="$TEST_ROOT/desktop" OT_SYSROOT="$TEST_ROOT/hardware" OT_ALLOW_ROOT_DESKTOP=1
+  export OT_LOCAL_CONFIG_DIR="$HOME/config" OT_LOCAL_UNIT_DIR="$HOME/units" OT_LOCAL_QUADLET_DIR="$HOME/quadlets"
+  mkdir -p "$OT_SYSROOT/dev/dri" "$OT_SYSROOT/sys/class/kfd/kfd/topology/nodes/1" "$OT_SYSROOT/proc" \
+    "$HOME/config" "$HOME/units/opentruffle-local.service.d" "$HOME/quadlets"
+  touch "$OT_SYSROOT/dev/kfd"
+  echo 'gfx_target_version 110501' >"$OT_SYSROOT/sys/class/kfd/kfd/topology/nodes/1/properties"
+  echo 'MemTotal: 128000000 kB' >"$OT_SYSROOT/proc/meminfo"
+  printf 'data_dir = "%s/data"\ndev = false\n[engines]\nsupervisor = "systemd"\ncore_url = "http://127.0.0.1:7301"\ngufo_url = "http://127.0.0.1:7301"\n' "$HOME" >"$HOME/config/opentruffle.toml"
+  ot_stub node systemctl podman curl
+  export STUB_BODY_node='[ "$1" = "--version" ] && echo v26.14.0'
+  export STUB_BODY_systemctl='if [[ "$2" == show ]]; then echo loaded; fi'
+  export STUB_BODY_podman='if [[ "$*" == "image exists localhost/opentruffle/gufo:current" ]]; then exit 1; fi'
+}
+
+@test "desktop repairs a missing Gufo unit and stale port, preserving custom units, profile, vault and data directory" {
+  setup_managed_desktop
+  local legacy="$HOME/units/opentruffle-local.service.d/inference.conf"
+  printf '[Unit]\nWants=ot-llm-core.service ot-llm-embed.service ot-apps-network.service\nAfter=ot-apps-network.service\n' >"$legacy"
+  printf 'custom\n' >"$HOME/quadlets/ot-llm-core.container"
+  mkdir -p "$HOME/data/engines"
+  echo turbo >"$HOME/data/engines/profile"
+  local pass
+  for pass in 1 2; do
+    run bash "$REPO_ROOT/install.sh" --skip-build --no-web --no-dream --no-voice --no-desktop
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    grep -qx 'podman tag localhost/opentruffle/gufo:'"$OT_GUFO_VERSION"' localhost/opentruffle/gufo:current' "$STUB_LOG"
+    grep -qx 'systemctl --user show --property=LoadState --value ot-gufo.service' "$STUB_LOG"
+    grep -Fxq "Volume=$HOME/data/cache/gufo:/cache" "$HOME/quadlets/ot-gufo.container"
+    grep -Fxq "EnvironmentFile=$HOME/config/engines/gufo.env" "$HOME/quadlets/ot-gufo.container"
+    grep -Fxq "EnvironmentFile=-$HOME/data/engines/ot-gufo.env" "$HOME/quadlets/ot-gufo.container"
+    grep -Fxq 'PublishPort=127.0.0.1:7303:7303' "$HOME/quadlets/ot-gufo.container"
+    grep -Fxq 'gufo_url = "http://127.0.0.1:7303"' "$HOME/config/opentruffle.toml"
+    grep -Fxq 'dev = false' "$HOME/config/opentruffle.toml"
+    grep -Fxq 'Wants=ot-apps-network.service' "$legacy"
+    [ -d "$HOME/data/cache/gufo" ]
+    [ -f "$HOME/config/engines/gufo.env" ]
+    [ "$(cat "$HOME/data/engines/profile")" = turbo ]
+    [ "$(cat "$HOME/quadlets/ot-llm-core.container")" = custom ]
+    [[ "$(stub_calls)" != *'podman build'* && "$(stub_calls)" != *'start ot-gufo.service'* ]]
+  done
+  run bash "$REPO_ROOT/install.sh" uninstall
+  [ "$status" -eq 0 ]
+  [ ! -e "$HOME/quadlets/ot-gufo.container" ]
+  [ -f "$HOME/quadlets/ot-llm-core.container" ]
+}
+
+@test "a failed Gufo build or missing generated service fails installation before restarting the running server" {
+  setup_managed_desktop
+  export STUB_BODY_podman='[[ "$*" == "image exists localhost/opentruffle/llama-vulkan:current" ]] || exit 1'
+  run bash "$REPO_ROOT/install.sh" --skip-build --no-web --no-dream --no-voice --no-desktop
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'could not build localhost/opentruffle/gufo:current'* ]]
+  export STUB_BODY_podman=''
+  export STUB_BODY_systemctl='if [[ "$*" == *"ot-gufo.service" ]]; then echo not-found; else echo loaded; fi'
+  run bash "$REPO_ROOT/install.sh" --skip-build --no-web --no-dream --no-voice --no-desktop
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'ot-gufo.service did not load'* ]]
+  [[ "$(stub_calls)" != *'restart opentruffle-local.service'* ]]
+}
+
+@test "changing back to a mock removes only the Quadlets created by the desktop installer" {
+  setup_managed_desktop
+  echo 'custom' >"$HOME/quadlets/ot-llm-embed.container"
+  run bash "$REPO_ROOT/install.sh" --skip-build --no-web --no-dream --no-voice --no-desktop
+  [ "$status" -eq 0 ]
+  [ -f "$HOME/quadlets/ot-gufo.container" ]
+  run bash "$REPO_ROOT/install.sh" --reconfigure --skip-build --no-web --no-dream --no-voice --no-desktop
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ -f "$HOME/units/opentruffle-local-mock.service" ]
+  [ ! -e "$HOME/quadlets/ot-gufo.container" ]
+  [ ! -e "$HOME/quadlets/ot-llm-core.container" ]
+  [ "$(cat "$HOME/quadlets/ot-llm-embed.container")" = custom ]
+}
+
+@test "managed setup leaves other hardware and air-gapped desktops without local images alone" {
+  setup_managed_desktop
+  echo 'gfx_target_version 110000' >"$OT_SYSROOT/sys/class/kfd/kfd/topology/nodes/1/properties"
+  run bash "$REPO_ROOT/install.sh" --managed-engines --skip-build --no-web --no-dream --no-voice --no-desktop
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"128 GB Strix Halo"* ]]
+  [[ "$(stub_calls)" != *'podman '* ]]
+  echo 'gfx_target_version 110501' >"$OT_SYSROOT/sys/class/kfd/kfd/topology/nodes/1/properties"
+  mkdir -p "$HOME/data"
+  touch "$HOME/data/airgap.on"
+  export STUB_BODY_podman='exit 1'
+  run bash "$REPO_ROOT/install.sh" --skip-build --no-web --no-dream --no-voice --no-desktop
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'air-gap mode is on'* ]]
+  [[ "$(stub_calls)" != *'podman build'* && "$(stub_calls)" != *'podman pull'* ]]
 }
 
 @test "a default or literal managed supervisor cannot be mistaken for an old bundled mock" {
@@ -276,6 +398,7 @@ embed_url = "http://127.0.0.1:7301"'
   desktop_reinstall <<<"$config"
   [[ "$output" != *'Requires=opentruffle-local-mock.service'* ]]
   [[ "$output" != *'ot-llm-core.service'* ]]
+  [[ "$output" != *'ot-gufo.container'* ]]
   desktop_reinstall --reconfigure <<<"$config"
   [[ "$output" == *'Requires=opentruffle-local-mock.service'* ]]
   [[ "$output" == *'supervisor = "none"'* ]]

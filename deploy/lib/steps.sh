@@ -241,9 +241,12 @@ ot_step_images() {
   manifest=$(ot_release_manifest)
   if [[ "${OT_FROM_SOURCE:-0}" == 1 && ! -r "$manifest" ]]; then
     if [[ "${OT_BUILD_IMAGES:-0}" == 1 ]]; then
-      ot_source_build_images "$(ot_source_dir_resolve)"
+      ot_source_build_images "$(ot_source_dir_resolve)" "$OT_OPT/current"
     else
-      ot_warn "source install has no release-manifest.json; skipping container image pulls (rerun with --build-images to build local images with Podman)"
+      ot_info "source install has no release-manifest.json. Preparing missing engine images (use --build-images to rebuild all images)"
+      # The service user can read the assembled release even when it cannot
+      # traverse the desktop user's checkout. Both engines only need deploy/.
+      ot_ensure_engine_images "$OT_OPT/current"
     fi
     return 0
   fi

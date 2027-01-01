@@ -45,6 +45,43 @@ ot_image_pinned_ref() {
 
 ot_local_image() { printf '%s/%s:%s' "$OT_LOCAL_IMAGE_PREFIX" "$1" "${2:-current}"; }
 
+# Both source installers use the same release pins and the same tags as the Quadlets.
+ot_build_engine_image() {
+  local repo=$1 name=$2 args=()
+  case "$name" in
+    llama-vulkan)
+      args=(--build-arg "BASE_IMAGE=${OT_ENGINE_BASE_IMAGE:?}"
+        --build-arg "LLAMA_CPP_TAG=${OT_LLAMA_CPP_TAG:?}" --build-arg "MESA_MIN=${OT_MESA_MIN:?}")
+      ;;
+    gufo)
+      args=(--build-arg "GUFO_VERSION=${OT_GUFO_VERSION:?}" --build-arg "GUFO_DIGEST=${OT_GUFO_DIGEST:?}")
+      ;;
+    *) ot_die "unknown engine image: $name" ;;
+  esac
+  ot_info "building $(ot_local_image "$name")"
+  ot_as_user podman build -f "$repo/deploy/containers/$name.Containerfile" "${args[@]}" \
+    -t "$(ot_local_image "$name")" "$repo"
+}
+
+# A versioned local build may already exist without the :current tag required
+# by Pull=never. Reuse it before building anything, including during repairs.
+ot_ensure_engine_images() {
+  local repo=$1 name version current pinned
+  for name in llama-vulkan gufo; do
+    version=$OT_LLAMA_CPP_TAG
+    if [[ "$name" == gufo ]]; then version=$OT_GUFO_VERSION; fi
+    current=$(ot_local_image "$name")
+    pinned=$(ot_local_image "$name" "$version")
+    if ! ot_is_dry_run && ot_probe_as_user podman image exists "$current"; then continue; fi
+    if ! ot_is_dry_run && ot_probe_as_user podman image exists "$pinned"; then
+      ot_as_user podman tag "$pinned" "$current" || ot_die "could not tag $pinned as $current"
+    else
+      [[ ! -e "$OT_DATA/airgap.on" ]] || ot_die "air-gap mode is on and $current is missing"
+      ot_build_engine_image "$repo" "$name" || ot_die "could not build $current"
+    fi
+  done
+}
+
 # Digest of the locally tagged image, if present.
 ot_local_image_digest() {
   local name=$1 tag=${2:-current}

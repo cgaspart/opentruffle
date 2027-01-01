@@ -129,6 +129,7 @@ EOF
 OT_LOCAL_CMD=''
 OT_LOCAL_ENGINE_URL=''
 OT_LOCAL_EMBED_URL=''
+OT_LOCAL_MANAGED_ENGINES=0
 OT_LOCAL_SKIP_BUILD=0
 OT_LOCAL_NO_SERVICE=0
 OT_LOCAL_NO_DESKTOP=0
@@ -179,6 +180,8 @@ Options (desktop / dream / uninstall):
   -y, --yes                 Non-interactive defaults
       --port PORT           HTTP port for opentruffle core (default: 7300)
       --mock-port PORT      Port for bundled mock-llm (default: 7301)
+      --managed-engines     Install Standard and Turbo on 128 GB Strix Halo
+                            (systemd, Podman, ~54 GB of models including DFlash2)
       --engine-url URL      Use an external OpenAI-compatible LLM server (e.g.
                             llama-server or `omarchy models`) instead of mock-llm
       --embed-url URL       External embedding server URL (defaults to --engine-url)
@@ -352,7 +355,8 @@ ot_local_build() {
 }
 
 ot_local_render_toml() {
-  local core_url=$1 embed_url=$2 gufo_url=$3 use_mock=$4 hw_line=''
+  local core_url=$1 embed_url=$2 gufo_url=$3 use_mock=$4 hw_line='' supervisor=none
+  if ((OT_LOCAL_MANAGED_ENGINES)); then supervisor=systemd; fi
   if [[ "$use_mock" == 1 ]]; then
     printf '# Bundled mock-llm selected by ./install.sh\n'
   fi
@@ -375,7 +379,7 @@ port = $OT_LOCAL_PORT
 enabled = false
 
 [engines]
-supervisor = "none"
+supervisor = "$supervisor"
 core_url = "$core_url"
 embed_url = "$embed_url"
 gufo_url = "$gufo_url"
@@ -478,17 +482,81 @@ ot_local_wait_healthy() {
 # Web search (SearXNG) and the browser run as rootless Podman Quadlets, the same ones the appliance
 # installs (deploy/quadlets), pointed at this user's directories and tied to opentruffle-local.
 OT_LOCAL_WEB_UNITS=(ot-searxng ot-browser)
+OT_LOCAL_ENGINE_UNITS=(ot-llm-core ot-llm-embed ot-gufo)
+OT_LOCAL_ENGINE_MARKER='# Managed by opentruffle desktop installer'
 
 ot_local_render_quadlet() {
   local unit=$1
+  # Desktop startup follows engines/profile through the supervisor. The appliance
+  # ExecStartPost hook writes a separate boot record under /var/lib.
   sed -e "s|/var/lib/opentruffle|$OT_LOCAL_DATA_DIR|g" \
     -e "s|%h/.config/opentruffle|$OT_LOCAL_CONFIG_DIR|g" \
     -e '/^\[Unit\]/a PartOf=opentruffle-local.service' \
+    -e '/^# Runs once the container is healthy/d' \
+    -e '\|^ExecStartPost=-/opt/opentruffle/current/deploy/lib/engines.sh record |d' \
     -e '/^\[Install\]/,$d' \
     "$OT_SRC_DEPLOY/quadlets/$unit.container"
   # Quadlet makes every rootless container wait for the system's network-online.target, which a
   # desktop may never reach: each start would then hang until that wait times out (90 seconds).
   printf '\n[Quadlet]\nDefaultDependencies=false\n'
+}
+
+ot_local_install_engines() (
+  local config_file=$1 unit file env dir user group legacy
+  user=$(id -un)
+  group=$(id -gn)
+  OT_USER=$user
+  OT_DATA=$OT_LOCAL_DATA_DIR
+  ot_env_load "$OT_SRC_DEPLOY/engines/versions.env"
+  ot_heading "setting up Standard and Turbo"
+  ot_ensure_engine_images "$OT_REPO_ROOT"
+  for dir in models adapters cache/slots cache/gufo engines; do
+    ot_mkdir "$OT_LOCAL_DATA_DIR/$dir" 0700 "$user" "$group"
+  done
+  ot_mkdir "$OT_LOCAL_CONFIG_DIR/engines" 0700 "$user" "$group"
+  ot_mkdir "$OT_LOCAL_QUADLET_DIR" 0755 "$user" "$group"
+  for unit in "${OT_LOCAL_ENGINE_UNITS[@]}"; do
+    file="$OT_LOCAL_QUADLET_DIR/$unit.container"
+    env=${unit#ot-}
+    env=${env/llm-/llama-}.env
+    # Preserve pre-provisioned desktop overrides, including custom model guards.
+    if [[ ! -e "$file" ]] || grep -Fxq "$OT_LOCAL_ENGINE_MARKER" "$file"; then
+      { printf '%s\n' "$OT_LOCAL_ENGINE_MARKER"; ot_local_render_quadlet "$unit"; } |
+        ot_write_file "$file" 0600 "$user" "$group"
+    fi
+    if [[ ! -e "$OT_LOCAL_CONFIG_DIR/engines/$env" ]]; then
+      ot_install_file "$OT_SRC_DEPLOY/engines/$env" "$OT_LOCAL_CONFIG_DIR/engines/$env" 0600 "$user" "$group"
+    fi
+  done
+  ot_run systemctl --user daemon-reload
+  for unit in "${OT_LOCAL_ENGINE_UNITS[@]}"; do
+    if ! ot_is_dry_run && [[ "$(systemctl --user show --property=LoadState --value "$unit.service")" != loaded ]]; then
+      ot_die "$unit.service did not load. Check the user Quadlet in $OT_LOCAL_QUADLET_DIR and Podman >= 5"
+    fi
+  done
+  # Verify the generated units before a large download. Only an explicit
+  # install fetches weights. Standard and Turbo share Q6.
+  if ((OT_LOCAL_MANAGED_ENGINES)); then
+    local profile
+    profile=$(ot_local_active_profile "$config_file")
+    [[ "$profile" != standard ]] || profile=turbo
+    ot_run "$OT_LOCAL_BIN_DIR/ot" models pull --profile "$profile" --only core,mmproj,embed,max
+  fi
+  # Older desktops booted llama.cpp unconditionally, even with Turbo saved.
+  legacy="$OT_LOCAL_UNIT_DIR/opentruffle-local.service.d/inference.conf"
+  if [[ -f "$legacy" ]] && grep -Fxq 'Wants=ot-llm-core.service ot-llm-embed.service ot-apps-network.service' "$legacy"; then
+    sed 's/^Wants=ot-llm-core\.service ot-llm-embed\.service ot-apps-network\.service$/Wants=ot-apps-network.service/' "$legacy" |
+      ot_write_file "$legacy" 0644 "$user" "$group"
+  fi
+)
+
+ot_local_remove_engines() {
+  local unit
+  for unit in "${OT_LOCAL_ENGINE_UNITS[@]}"; do
+    grep -Fsqx "$OT_LOCAL_ENGINE_MARKER" "$OT_LOCAL_QUADLET_DIR/$unit.container" || continue
+    ot_run systemctl --user stop "$unit.service" 2>/dev/null || true
+    ot_rm_file "$OT_LOCAL_QUADLET_DIR/$unit.container"
+  done
 }
 
 ot_local_install_web() {
@@ -595,8 +663,18 @@ ot_local_managed() {
   esac
 }
 
-ot_local_dream_data() {
+ot_local_data_dir() {
   ot_toml_get '' data_dir "$1" || printf '%s' "$OT_LOCAL_DATA_DIR"
+}
+
+ot_local_check_engines() {
+  local hardware=${1:-strix-128}
+  [[ "$hardware" == strix-128 || "$hardware" == "'strix-128'" ]] || return 1
+  ot_is_dry_run && return 0
+  ot_have systemctl && ot_have podman &&
+    [[ -r "$OT_SYSROOT/dev/kfd" && -w "$OT_SYSROOT/dev/kfd" && -d "$OT_SYSROOT/dev/dri" ]] &&
+    grep -qs '^gfx_target_version 110501$' "$OT_SYSROOT"/sys/class/kfd/kfd/topology/nodes/*/properties &&
+    awk '/^MemTotal:/ {ok = $2 >= 120 * 1024 * 1024} END {exit !ok}' "$OT_SYSROOT/proc/meminfo"
 }
 
 ot_local_base_model_dir() {
@@ -611,7 +689,7 @@ ot_local_base_model_ready() {
 # Isolate its ot_die calls so an update can still roll back on a damaged pack.
 ot_local_install_dream_assets() (
   local config_file=$1 release=$2 ref updated
-  OT_DATA=$(ot_local_dream_data "$config_file")
+  OT_DATA=$(ot_local_data_dir "$config_file")
   OT_USER=$(id -un)
   ot_have jq || ot_die "install jq to verify the Dream eval pack"
   [[ -f "$release/evals/manifest.json" ]] || ot_die "missing Dream eval pack in $release"
@@ -656,7 +734,7 @@ ot_local_setup_dream() {
     return 0
   fi
   local OT_LOCAL_DATA_DIR=$OT_LOCAL_DATA_DIR
-  OT_LOCAL_DATA_DIR=$(ot_local_dream_data "$config_file")
+  OT_LOCAL_DATA_DIR=$(ot_local_data_dir "$config_file")
   profile=$(ot_local_active_profile "$config_file")
   if [[ "$profile" == max ]]; then
     ot_info "Dream weight training requires the standard, lean or turbo profile"
@@ -764,13 +842,15 @@ ot_cmd_desktop() {
 
   ot_heading "checking Node.js and pnpm"
   ot_local_ensure_node
-  ot_local_ensure_pnpm
+  if [[ "$OT_LOCAL_SKIP_BUILD" != 1 ]]; then ot_local_ensure_pnpm; fi
   ot_local_build
 
-  local use_mock=1 core_url embed_url gufo_url keep_config=0
+  local use_mock=1 core_url embed_url gufo_url keep_config=0 managed=0 hardware=''
   local config_file="$OT_LOCAL_CONFIG_DIR/opentruffle.toml"
   if [[ -f "$config_file" && "$OT_LOCAL_RECONFIGURE" != 1 && -z "$OT_LOCAL_ENGINE_URL" ]]; then
     keep_config=1
+  elif ((OT_LOCAL_MANAGED_ENGINES)); then
+    managed=1
   elif [[ -z "$OT_LOCAL_ENGINE_URL" ]] && ot_local_is_apple_silicon && ! ot_is_dry_run; then
     local detected=''
     detected=$(ot_local_detect_external_engine || true)
@@ -789,6 +869,13 @@ ot_cmd_desktop() {
     use_mock=0
     core_url=$(ot_toml_get engines core_url "$config_file" || true)
     embed_url=$(ot_toml_get engines embed_url "$config_file" || true)
+    if ot_local_managed "$config_file"; then
+      managed=1
+      hardware=$(ot_toml_get '' hardware "$config_file" || true)
+      OT_LOCAL_DATA_DIR=$(ot_local_data_dir "$config_file")
+    elif ((OT_LOCAL_MANAGED_ENGINES)); then
+      ot_die "existing configuration uses an external or mock server. Use --managed-engines --reconfigure to replace it"
+    fi
     if [[ "$(ot_toml_get engines supervisor "$config_file" || true)" == none &&
       "$embed_url" == "$core_url" && "$core_url" =~ ^http://127\.0\.0\.1:([0-9]+)$ ]]; then
       # An external llama-server can use the mock's port, too. Older installs
@@ -801,6 +888,11 @@ ot_cmd_desktop() {
         use_mock=1
       fi
     fi
+  elif ((managed)); then
+    use_mock=0
+    core_url=http://127.0.0.1:7301
+    embed_url=http://127.0.0.1:7302
+    gufo_url=http://127.0.0.1:7303
   elif [[ -n "$OT_LOCAL_ENGINE_URL" ]]; then
     use_mock=0
     core_url=${OT_LOCAL_ENGINE_URL%/}
@@ -813,6 +905,13 @@ ot_cmd_desktop() {
     gufo_url=$core_url
   fi
 
+  if ((managed && !OT_LOCAL_NO_SERVICE)) && ! ot_local_check_engines "$hardware"; then
+    local reason="managed Standard and Turbo need 128 GB Strix Halo, access to /dev/kfd and /dev/dri, Podman and systemd"
+    if ((OT_LOCAL_MANAGED_ENGINES)); then ot_die "$reason"; fi
+    ot_warn "keeping existing engines. $reason"
+    managed=0
+  fi
+
   ot_heading "configuring directories, config and CLI"
   ot_mkdir "$OT_LOCAL_DATA_DIR" 0700 "$(id -un)" "$(id -gn)"
   ot_mkdir "$OT_LOCAL_CONFIG_DIR" 0700 "$(id -un)" "$(id -gn)"
@@ -820,6 +919,14 @@ ot_cmd_desktop() {
 
   if ((keep_config)); then
     ot_ok "keeping existing $config_file (pass --reconfigure to overwrite)"
+    # The mock template pointed both chat clients at the same port. A user
+    # who enabled supervision in that file needs a separate Gufo endpoint.
+    if ((managed && !OT_LOCAL_NO_SERVICE)) && [[ "$core_url" == http://127.0.0.1:7301 &&
+      "$(ot_toml_get engines gufo_url "$config_file" || true)" == "$core_url" ]]; then
+      local updated
+      updated=$(ot_toml_set engines gufo_url '"http://127.0.0.1:7303"' <"$config_file")
+      printf '%s\n' "$updated" | ot_write_file "$config_file" 0600 "$(id -un)" "$(id -gn)"
+    fi
   else
     ot_local_render_toml "$core_url" "$embed_url" "$gufo_url" "$use_mock" |
       ot_write_file "$config_file" 0600 "$(id -un)" "$(id -gn)"
@@ -834,12 +941,15 @@ ot_cmd_desktop() {
     ot_write_file "$OT_LOCAL_BIN_DIR/ot" 0755 "$(id -un)" "$(id -gn)"
   ot_ok "installed CLI shim at $OT_LOCAL_BIN_DIR/ot"
 
+  if ((managed && !OT_LOCAL_NO_SERVICE)); then ot_local_install_engines "$config_file"; fi
   ot_local_install_voice
   ot_local_install_web
 
   if [[ "$OT_LOCAL_NO_SERVICE" != 1 ]] && ot_have systemctl; then
     ot_heading "installing systemd user service"
     ot_mkdir "$OT_LOCAL_UNIT_DIR" 0755 "$(id -un)" "$(id -gn)"
+    # Do not let PartOf restart our old chat engine on the mock's port.
+    if ((!keep_config && !managed)); then ot_local_remove_engines; fi
     if [[ "$use_mock" == 1 ]]; then
       ot_local_render_mock_unit |
         ot_write_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-mock.service" 0644 "$(id -un)" "$(id -gn)"
@@ -914,6 +1024,7 @@ ot_cmd_desktop() {
   if [[ "$use_mock" == 1 ]]; then
     ot_info "  Backend:   mock-llm (scripted replies; connect a real local model with:"
     ot_info "             ./install.sh --engine-url http://127.0.0.1:<port> --skip-build)"
+    ot_info "  Strix Halo 128 GB: ./install.sh --managed-engines --reconfigure replaces the mock config and installs Standard and Turbo (~54 GB)"
     if ot_local_is_apple_silicon; then
       ot_local_apple_silicon_hint
     fi
@@ -990,7 +1101,7 @@ ot_cmd_status() {
     ot_info "  health:   not listening on http://localhost:$OT_LOCAL_PORT"
   fi
   local OT_LOCAL_DATA_DIR=$OT_LOCAL_DATA_DIR
-  OT_LOCAL_DATA_DIR=$(ot_local_dream_data "$config_file")
+  OT_LOCAL_DATA_DIR=$(ot_local_data_dir "$config_file")
   local evals_state='missing' base_state='missing' trainer_state='default'
   if [[ -f "$OT_LOCAL_DATA_DIR/evals/manifest.json" ]]; then evals_state='installed'; fi
   if ot_local_base_model_ready "$(ot_local_base_model_dir "$config_file")" 2>/dev/null; then base_state='installed'; fi
@@ -1021,6 +1132,7 @@ ot_cmd_uninstall() {
   ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-mock.service"
   ot_rm_file "$OT_LOCAL_UNIT_DIR/opentruffle-local-update.service"
   local unit
+  ot_local_remove_engines
   for unit in "${OT_LOCAL_WEB_UNITS[@]}"; do
     [[ -f "$OT_LOCAL_QUADLET_DIR/$unit.container" ]] || continue
     ot_run systemctl --user stop "$unit.service" 2>/dev/null || true
@@ -1500,7 +1612,7 @@ ot_cmd_local_update() {
   ot_symlink_swap "releases/$version" "$OT_LOCAL_DATA_DIR/current" || failure="activating release $version failed"
   local release="$OT_LOCAL_DATA_DIR/releases/$version" update_evals=0
   local evals_dir
-  evals_dir="$(ot_local_dream_data "$config_file")/evals"
+  evals_dir="$(ot_local_data_dir "$config_file")/evals"
   if [[ -z "$failure" && -n "$rollback_dir" && -d "$release/evals" ]] && ot_local_managed "$config_file"; then
     if [[ ! -e "$evals_dir" ]] || cp -a "$evals_dir" "$rollback_dir/evals"; then
       update_evals=1
@@ -1627,6 +1739,7 @@ ot_local_parse_args() {
       --config-dir) OT_LOCAL_CONFIG_DIR=$value ;;
       --bin-dir) OT_LOCAL_BIN_DIR=$value ;;
       --skip-build) OT_LOCAL_SKIP_BUILD=1 ;;
+      --managed-engines) OT_LOCAL_MANAGED_ENGINES=1 ;;
       --no-service) OT_LOCAL_NO_SERVICE=1 ;;
       --no-desktop) OT_LOCAL_NO_DESKTOP=1 ;;
       --no-web) OT_LOCAL_NO_WEB=1 ;;
@@ -1657,6 +1770,10 @@ ot_local_parse_args() {
     [[ $inline == 0 ]] || ot_local_usage_error "$arg does not take a value"
   done
   OT_LOCAL_CMD=${OT_LOCAL_CMD:-desktop}
+  if ((OT_LOCAL_MANAGED_ENGINES)) && [[ "$OT_LOCAL_CMD" != desktop || "$OT_LOCAL_NO_SERVICE" == 1 ||
+    -n "$OT_LOCAL_ENGINE_URL$OT_LOCAL_EMBED_URL" ]]; then
+    ot_local_usage_error "--managed-engines requires desktop services and cannot be combined with external engines"
+  fi
   export OT_DRY_RUN OT_ASSUME_YES OT_VERBOSE
 }
 

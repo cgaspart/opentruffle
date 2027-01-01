@@ -134,6 +134,10 @@ Or install it as a persistent local desktop service with the `ot` CLI and an **O
 ./install.sh
 ```
 
+The quick desktop install uses scripted replies. On a 128 GB AMD Strix Halo Linux desktop,
+use [`./install.sh --managed-engines`](docs/omarchy.md#install-standard-and-turbo-on-strix-halo)
+to install Standard and Turbo with local inference. This downloads about 54 GB of models.
+
 If you already have `pnpm` 10 installed directly, `pnpm install && pnpm demo` works as well.
 
 After ~30 seconds the demo prints `ready: http://127.0.0.1:7480`. Sign in with the passphrase **`devworld e2e passphrase`**.
