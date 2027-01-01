@@ -666,10 +666,11 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     return false;
   }
 
-  async function isActive(unit: EngineUnit): Promise<boolean> {
-    if (!managed) return (await probes[unit]?.health())?.status === 'ok';
-    const st = mapActiveState((await showUnit(unit)).ActiveState);
-    return st === 'active' || st === 'activating';
+  async function unitState(unit: EngineUnit): Promise<{ active: boolean; load?: string }> {
+    if (!managed) return { active: (await probes[unit]?.health())?.status === 'ok' };
+    const show = await showUnit(unit);
+    const st = mapActiveState(show.ActiveState, show.LoadState);
+    return { active: st === 'active' || st === 'activating', load: show.LoadState };
   }
 
   /** Bring `unit` up with the current profile's launch env (restart if it runs with another). */
@@ -680,12 +681,12 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
   async function applyProfileLocked(profile: EngineProfile): Promise<void> {
     const spec = PROFILES[profile];
     const prev = currentProfile;
-    const before = new Map<EngineUnit, boolean>();
-    for (const u of INFERENCE_UNITS) before.set(u, await isActive(u));
+    const before = new Map<EngineUnit, Awaited<ReturnType<typeof unitState>>>();
+    for (const u of INFERENCE_UNITS) before.set(u, await unitState(u));
     const targetUnits: EngineUnit[] = [
       ...spec.units,
       ...(spec.optionalUnits ?? []).filter(
-        (u) => before.get(u) === true || (u === 'ot-llm-rerank' && Boolean(o.config.engines.rerank_url)),
+        (u) => before.get(u)?.active || (u === 'ot-llm-rerank' && Boolean(o.config.engines.rerank_url)),
       ),
     ];
     if (managed) {
@@ -703,6 +704,15 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
         if (total + need > budget) throw new AdmissionError(u, need, total, budget);
         total += need;
       }
+      for (const unit of targetUnits) {
+        const load = before.get(unit)?.load;
+        if (load !== 'loaded') {
+          throw new SupervisorError(
+            `cannot switch to the ${profile} profile: ${svc(unit)} is ${load ?? 'unavailable'}. Check the systemd user unit and rerun the engine installer.`,
+            unit,
+          );
+        }
+      }
     }
     log.info('applying engine profile', { from: prev, to: profile });
 
@@ -710,10 +720,10 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
     try {
       for (const u of INFERENCE_UNITS) {
         if (targetUnits.includes(u)) continue;
-        if (u === 'ot-llm-rerank' && !before.get(u)) continue;
+        if (u === 'ot-llm-rerank' && !before.get(u)?.active) continue;
         await stopUnit(u);
       }
-      for (const u of targetUnits) await ensureRunning(u, before.get(u) === true);
+      for (const u of targetUnits) await ensureRunning(u, before.get(u)?.active === true);
       await o.onProfileChange?.(profile);
       log.info('engine profile applied', { profile });
     } catch (e) {
@@ -723,16 +733,16 @@ export function createSupervisorControl(o: SupervisorOptions): SupervisorControl
       const problems: string[] = [];
       // Stop what the new profile started, then bring back what ran before with its old env.
       for (const u of targetUnits) {
-        if (before.get(u)) continue;
+        if (before.get(u)?.active) continue;
         await stopUnit(u).catch((err: unknown) => problems.push(`stop ${u}: ${(err as Error).message}`));
       }
       for (const u of INFERENCE_UNITS) {
-        if (!before.get(u)) continue;
+        if (!before.get(u)?.active) continue;
         await ensureRunning(u, true).catch((err: unknown) => problems.push(`start ${u}: ${(err as Error).message}`));
       }
       const state: string[] = [];
       for (const u of INFERENCE_UNITS) {
-        state.push(`${u}=${(await isActive(u).catch(() => false)) ? 'running' : 'stopped'}`);
+        state.push(`${u}=${(await unitState(u).catch(() => null))?.active ? 'running' : 'stopped'}`);
       }
       const err = new SupervisorError(
         problems.length === 0

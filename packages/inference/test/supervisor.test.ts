@@ -324,7 +324,7 @@ describe('supervisor', () => {
   });
 
   it('applies a profile by stopping unused units and starting the rest', async () => {
-    const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active' });
+    const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active', 'ot-gufo': 'inactive' });
     const persisted: string[] = [];
     const sup = make(
       sd,
@@ -369,8 +369,16 @@ describe('supervisor', () => {
     expect(noMax.profile()).toBe('standard');
   });
 
-  it('rolls back to the previous profile when the new chat engine fails to start', async () => {
+  it('keeps Standard serving when the Turbo unit is missing', async () => {
     const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active' });
+    const sup = make(sd, {}, {}, { manifest: () => fullManifest() });
+    await expect(sup.applyProfile('turbo')).rejects.toThrow(/ot-gufo.service is not-found/);
+    expect(sd.verbs()).toEqual([]);
+    expect(sup.profile()).toBe('standard');
+  });
+
+  it('rolls back to the previous profile when the new chat engine fails to start', async () => {
+    const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active', 'ot-gufo': 'inactive' });
     const failing = { health: async () => ({ status: 'down' as const, checked_at: 0 }) };
     const run: CommandRunner = async (cmd, args) => {
       const r = await sd.run(cmd, args);
@@ -572,7 +580,12 @@ describe('supervisor', () => {
   });
 
   it('manages ot-llm-rerank launch env, GTT admission, and profile switching', async () => {
-    const sd = fakeSystemd({ 'ot-llm-core': 'active', 'ot-llm-embed': 'active', 'ot-llm-rerank': 'active' });
+    const sd = fakeSystemd({
+      'ot-llm-core': 'active',
+      'ot-llm-embed': 'active',
+      'ot-llm-rerank': 'active',
+      'ot-gufo': 'inactive',
+    });
     const sup = make(
       sd,
       { 'ot-llm-core': probe(), 'ot-llm-embed': probe(), 'ot-llm-rerank': probe(), 'ot-gufo': probe() },

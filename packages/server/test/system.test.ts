@@ -12,7 +12,7 @@ import {
   type SqlDb,
   SystemStatus,
 } from '@opentruffle/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { migrationSources } from '../src/core.js';
 import {
   airgapMarker,
@@ -102,6 +102,7 @@ describe('SystemService', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(dataDir, { recursive: true, force: true });
   });
 
@@ -529,6 +530,17 @@ describe('SystemService', () => {
   });
 
   describe('logs and reset', () => {
+    it('reads the desktop server journal and uses the ring if the journal is empty', async () => {
+      vi.stubEnv('OT_UPDATE_UNIT', 'user:opentruffle-local-update.service');
+      const desktop = (cmd: string, args: readonly string[]) =>
+        cmd === 'journalctl' && args.includes('opentruffle-local.service');
+      const sys = service({ systemd: true, recentLogs: () => ['ring'] });
+      run.on(desktop, { stdout: 'switched to turbo\n' });
+      expect((await sys.logs(5)).lines).toEqual(['switched to turbo']);
+      run.on(desktop, { stdout: '-- No entries --\n' });
+      expect((await sys.logs(5)).lines).toEqual(['ring']);
+    });
+
     it('reads the user journal, falling back to core’s own ring', async () => {
       run.on((cmd, args) => cmd === 'journalctl' && args.includes('ot-llm-core.service'), {
         stdout: '-- Logs begin --\nline 1\nline 2\n',
@@ -552,6 +564,26 @@ describe('SystemService', () => {
   });
 
   describe('engine profile', () => {
+    it('reports the pending target, then the active profile and failure until another switch succeeds', async () => {
+      const sys = service({ systemd: true });
+      const apply = supervisor.applyProfile;
+      let reject!: (e: Error) => void;
+      supervisor.applyProfile = () =>
+        new Promise<void>((_, fail) => {
+          reject = fail;
+        });
+      const request = sys.setProfile('turbo');
+      expect(SystemStatus.parse(await sys.status())).toMatchObject({ profile: 'standard', switching_to: 'turbo' });
+      reject(new Error('Missing ot-gufo.service'));
+      await expect(request.done).rejects.toThrow('Missing ot-gufo.service');
+      const result = SystemStatus.parse(await sys.status());
+      expect(result).toMatchObject({ profile: 'standard', profile_error: 'Missing ot-gufo.service' });
+      expect(result.switching_to).toBeUndefined();
+      supervisor.applyProfile = apply;
+      await sys.setProfile('turbo').done;
+      expect((await sys.status()).profile_error).toBeUndefined();
+    });
+
     it('switches in the background and refuses a second switch meanwhile', async () => {
       const sys = service({ systemd: false });
       expect(sys.setProfile('standard').started).toBe(false);
