@@ -171,7 +171,7 @@ are one-shot: `packages`, `models` and `doctor` are skipped once done. Use
 | `--release-tarball F` | Installs from a local tarball. `F.minisig` must sit next to it. Use this for offline installs. |
 | `--from-source` | Builds and installs directly from this local git checkout (via `scripts/assemble-release.sh`) instead of downloading a signed release. `--no-from-source` undoes it. |
 | `--source-dir DIR` | Explicit path to the local git checkout (implies `--from-source`). |
-| `--build-images` | With `--from-source`, builds container images locally with Podman when no `release-manifest.json` is present. |
+| `--build-images` | With `--from-source` and no release manifest, rebuilds both engines and prepares the browser, sandbox and search images. A source install without this flag still prepares missing engine images. |
 | `--no-desktop` | Skips registering the Omarchy desktop web app launcher at the end of install. `--desktop` undoes it. |
 | `--pubkey KEY\|FILE` | Supplies the minisign public key, for installs from a git checkout. |
 | `--force` | Continues even though preflight checks failed. This is unsupported. With `profile`, does not ask core: stops it for the switch and starts it again (see below). |
@@ -191,11 +191,12 @@ Exit codes: 0 success, 1 failure, 2 usage error, 10 reboot required.
 | `max` | Gufo on ROCm, `qwen3.8-flash-next` | llama.cpp | off (memory) |
 
 Switch profiles later in **Settings → Models** (or with `ot profile set NAME`,
-which asks core through its API). Core checks that the models
-are downloaded and fit in memory, swaps the engines, remembers the profile
-and rolls back if the new engines do not come up. Every release image (Gufo
-included) is already pulled at install, so a switch to `turbo` or `max` does
-not depend on how the machine was installed. `max` needs its own model files
+which asks core through its API). Core checks that the models are downloaded,
+fit in memory and have loadable systemd units before stopping the current engine.
+It remembers a successful switch and rolls back if the new engines fail to start.
+The signed appliance installer pulls both engine images. For a desktop install,
+see [Standard and Turbo setup](omarchy.md#install-standard-and-turbo-on-strix-halo).
+`max` needs its own model files
 (`ot models pull --profile max`).
 
 From the shell, `sudo install.sh profile turbo` first pulls any missing

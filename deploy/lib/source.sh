@@ -95,7 +95,7 @@ ot_source_install() {
 ot_source_build_images() {
   local repo=$1
   if ot_is_dry_run; then
-    printf '+ podman build (as %s) browser, sandbox, llama-vulkan -> localhost/opentruffle/<name>:current\n' "$OT_USER"
+    printf '+ podman build (as %s) browser, sandbox, llama-vulkan, gufo -> localhost/opentruffle/<name>:current\n' "$OT_USER"
     printf '+ podman pull (as %s) docker.io/searxng/searxng:latest -> localhost/opentruffle/searxng:current\n' "$OT_USER"
     return 0
   fi
@@ -113,13 +113,7 @@ ot_source_build_images() {
   else
     ot_warn "could not pull docker.io/searxng/searxng:latest"
   fi
-  if [[ -f "$repo/deploy/containers/llama-vulkan.Containerfile" ]]; then
-    ot_info "building local image localhost/opentruffle/llama-vulkan:current (tag ${OT_LLAMA_CPP_TAG:?})"
-    ot_as_user podman build -f "$repo/deploy/containers/llama-vulkan.Containerfile" \
-      --build-arg "BASE_IMAGE=${OT_ENGINE_BASE_IMAGE:?}" \
-      --build-arg "LLAMA_CPP_TAG=${OT_LLAMA_CPP_TAG:?}" \
-      --build-arg "MESA_MIN=${OT_MESA_MIN:?}" \
-      -t "$(ot_local_image llama-vulkan)" "$repo" ||
-      ot_warn "building llama-vulkan failed (see docs/status.md for upstream engine pin notes)"
-  fi
+  for name in llama-vulkan gufo; do
+    ot_build_engine_image "${2:-$repo}" "$name" || ot_die "building $name failed. Fix the build and rerun with --build-images"
+  done
 }

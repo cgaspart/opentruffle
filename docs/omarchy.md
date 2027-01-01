@@ -32,6 +32,35 @@ By default, `./install.sh` bundles `mock-llm` so you can test the full server, m
 ./install.sh --engine-url http://127.0.0.1:8080 --embed-url http://127.0.0.1:8081 --skip-build
 ```
 
+### Install Standard and Turbo on Strix Halo
+
+On a 128 GB Strix Halo Linux desktop, use a regular account with access to
+`/dev/kfd` and `/dev/dri`, systemd user services and rootless Podman 5 or later.
+For a fresh install, run the following command.
+
+```sh
+./install.sh --managed-engines
+```
+
+Allow about 54 GB for the Q6 weights, vision projector, DFlash2 draft model and
+embeddings, plus space for images and caches. The installer reuses local images
+or builds the missing ones. It registers llama.cpp on loopback ports 7301 and
+7302 and Gufo on 7303. Standard starts by default. Switch in **Settings → Models**
+or use `ot profile turbo --wait` after signing in. The supervisor starts just the
+selected chat engine and embeddings on the next boot.
+
+**Repair an existing managed desktop** by rerunning `./install.sh` from the updated
+checkout. It keeps existing weights and custom Quadlets, restores missing units
+and checks that systemd can load them. Use `--managed-engines` to also fetch
+missing model files for the selected profile, including DFlash2 for Standard or
+Turbo. A desktop using the bundled mock or an external server stays on that
+backend unless you explicitly replace its configuration with
+`./install.sh --managed-engines --reconfigure`. Back up custom settings first.
+
+This option manages inference only. The desktop retains its usual development
+settings. Use the [appliance installer](install.md) for a dedicated service
+account, sealed credentials, isolated app execution and system firewall rules.
+
 ### Keep a supervised desktop ready for Dream
 
 An external server manages its own GPU memory. The default desktop installer sets
@@ -42,13 +71,13 @@ On a desktop already equipped with the OpenTruffle user Quadlets, check that `ot
 and `ot-llm-embed` use the desktop's data directory, including its launch environment files
 and adapter mount. The server configuration needs `supervisor = "systemd"` under `[engines]`,
 the matching chat and embedding URLs, and the correct trainer image and BF16 checkpoint under
-`[dream]`. Keep the verified eval pack in the data directory. Setting the supervisor alone
-does not install the units, models, image or eval pack.
+`[dream]`. Keep the verified eval pack in the data directory. After changing the supervisor,
+rerun the desktop installer to provision the engines.
 
 Run `./install.sh --dry-run` to inspect a reinstall. With the existing configuration, the
 desktop service should have no dependency on the bundled mock or a specific chat engine.
 During startup, core checks for interrupted training before it asks the supervisor to start
-the engines. For standard and lean profiles it starts llama.cpp and the embedding server.
+the engines. Standard and Lean start llama.cpp. Turbo and Max start Gufo. All use the embedding server.
 A profile selected in Settings takes precedence over the original configuration. Dream can stop and
 restart the engines independently while the desktop server stays up. Passing `--reconfigure`
 or a new `--engine-url` replaces the configuration.

@@ -421,13 +421,15 @@ switch the **profile**:
 
 | Profile | What it runs | Dream |
 | --- | --- | --- |
-| `standard` (default) | Qwen4-35B-A3B (Q6) on llama.cpp, with the reranker | Yes |
+| `standard` (default) | Qwen4-35B-A3B (Q6) on llama.cpp, with an optional reranker | Yes |
 | `lean` | The same model at Q4, using less memory, no reranker | Yes |
-| `turbo` | Qwen4-35B-A3B on Gufo: much faster reading of long prompts | Adapters inactive |
+| `turbo` | Qwen4-35B-A3B on Gufo with DFlash2 when the draft model is installed | Yes |
 | `max` | Qwen3.8-Flash-Next on Gufo: the largest model, using almost all memory | Off |
 
-A switch checks that the model files are present and fit in memory, and switches back if the new
-engines fail to start. `max` needs its own download (`ot models pull --profile max`). Long-context
+A switch checks the model files, memory budget and required services before stopping chat.
+If startup fails, OpenTruffle attempts to restore the previous engine and shows the reason in Models.
+For a missing Gufo service, follow the [desktop repair instructions](omarchy.md#install-standard-and-turbo-on-strix-halo).
+`max` needs its own download (`ot models pull --profile max`). Long-context
 jobs larger than a normal conversation need `standard` or `lean`.
 
 ## 15. Updates, backups and reset

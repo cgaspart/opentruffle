@@ -28,7 +28,6 @@ export const sk = {
   passkeys: ['auth', 'passkeys'] as const,
   apiKeys: ['api-keys'] as const,
   systemStatus: ['system', 'status'] as const,
-  systemProfile: ['system', 'profile'] as const,
   airgap: ['system', 'airgap'] as const,
   updates: ['system', 'updates'] as const,
   storage: ['system', 'storage'] as const,

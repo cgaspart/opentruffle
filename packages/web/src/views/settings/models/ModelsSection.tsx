@@ -26,7 +26,7 @@ export const PROFILES: readonly { value: EngineProfile; label: string; hint: str
   {
     value: 'turbo',
     label: 'Turbo',
-    hint: 'Qwen4 35B on Gufo + DFlash2 (~2× faster with lower memory) with Dream adapters.',
+    hint: 'Qwen4 35B on Gufo with Dream adapters. Uses DFlash2 when its draft model is installed.',
     dream: true,
   },
   {
@@ -62,17 +62,16 @@ export function engineLabel(e: EngineStatus): string {
   return 'Unknown';
 }
 
-function ProfilePanel({ current }: { current: EngineProfile }) {
+function ProfilePanel({ status }: { status: SystemStatus }) {
   const qc = useQueryClient();
   const [pending, setPending] = useState<EngineProfile | null>(null);
   const save = useMutation({
     mutationFn: (profile: EngineProfile) => api.call('PUT /system/profile', { body: { profile } }),
     onSuccess: (r) => {
-      qc.setQueryData(sk.systemProfile, r);
       void qc.invalidateQueries({ queryKey: sk.systemStatus });
       void qc.invalidateQueries({ queryKey: qk.dreamAll });
-      toast.success(`Switching to ${PROFILES.find((p) => p.value === r.profile)?.label ?? r.profile}`, {
-        body: 'The model restarts; replies pause for a minute or two.',
+      toast.info(`Switching to ${PROFILES.find((p) => p.value === r.profile)?.label ?? r.profile}`, {
+        body: 'Replies may pause for a minute or two while the model restarts.',
       });
       setPending(null);
     },
@@ -81,9 +80,14 @@ function ProfilePanel({ current }: { current: EngineProfile }) {
   const target = PROFILES.find((p) => p.value === pending);
   return (
     <Panel title="Profile" description="Which engine and model the box runs." testId="model-profile">
+      {status.profile_error && (
+        <p role="alert" className="mb-3 break-words text-sm text-stop">
+          The last profile switch failed. {status.profile_error}
+        </p>
+      )}
       <div role="radiogroup" aria-label="Model profile" className="grid gap-2 sm:grid-cols-2">
         {PROFILES.map((p) => {
-          const on = p.value === current;
+          const on = p.value === (status.switching_to ?? status.profile);
           return (
             // biome-ignore lint/a11y/useSemanticElements: a card-style radio with a title and description
             <button
@@ -91,6 +95,7 @@ function ProfilePanel({ current }: { current: EngineProfile }) {
               type="button"
               role="radio"
               aria-checked={on}
+              disabled={Boolean(status.switching_to) || save.isPending}
               onClick={() => !on && setPending(p.value)}
               className={cx(
                 'flex flex-col items-start gap-1 rounded-[18px] border px-3.5 py-3 text-left transition-colors',
@@ -99,7 +104,7 @@ function ProfilePanel({ current }: { current: EngineProfile }) {
             >
               <span className="flex items-center gap-2 text-[15px] font-medium text-ink">
                 {p.label}
-                {on ? <Badge tone="accent">Current</Badge> : null}
+                {on ? <Badge tone="accent">{status.switching_to ? 'Switching…' : 'Current'}</Badge> : null}
               </span>
               <span className="text-[13px] text-ink-3">{p.hint}</span>
             </button>
@@ -272,10 +277,6 @@ function ReasoningPanel() {
 
 /** Settings → Models (§2, §5.3): profile, thinking depth, engine health, speed, slots and memory. */
 export function ModelsSection() {
-  const profile = useQuery({
-    queryKey: sk.systemProfile,
-    queryFn: ({ signal }) => api.call('GET /system/profile', { signal }),
-  });
   const status = useQuery({
     queryKey: sk.systemStatus,
     queryFn: ({ signal }) => api.call('GET /system/status', { signal }),
@@ -287,8 +288,8 @@ export function ModelsSection() {
         title="Models"
         description="Everything runs on the box. Nothing is sent to a cloud model unless you allow it under Privacy."
       />
-      <Loaded query={profile} label="Loading profile">
-        {(p) => <ProfilePanel current={p.profile} />}
+      <Loaded query={status} label="Loading profile">
+        {(s) => <ProfilePanel status={s} />}
       </Loaded>
       <ReasoningPanel />
       <Loaded query={status} label="Loading engine status">

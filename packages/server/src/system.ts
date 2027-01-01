@@ -346,6 +346,8 @@ export class SystemService {
       version: this.d.version,
       uptime_s: Math.round((this.d.clock.now() - this.d.startedAt) / 1000),
       profile: this.d.supervisor.profile(),
+      ...(this.pendingProfile ? { switching_to: this.pendingProfile } : {}),
+      ...(this.lastProfileError ? { profile_error: this.lastProfileError } : {}),
       engines,
       slots: this.slots(engines),
       tok_s: { prefill: chat?.tok_s?.prefill ?? null, decode: chat?.tok_s?.decode ?? null },
@@ -870,11 +872,14 @@ export class SystemService {
     const name = unit.replace(/\.service$/, '');
     if (!(LOG_UNITS as readonly string[]).includes(name))
       throw new SystemError(400, 'unknown_unit', `no logs for ${unit}`);
-    const args = ['--user', '-u', `${name}.service`, '-n', String(tail), '--no-pager', '-o', 'short-iso'];
+    const journal =
+      name === 'opentruffle-core' && process.env.OT_UPDATE_UNIT?.startsWith('user:') ? 'opentruffle-local' : name;
+    const args = ['--user', '-u', `${journal}.service`, '-n', String(tail), '--no-pager', '-o', 'short-iso'];
     const r = await this.d.run('journalctl', args, { timeoutMs: 15_000 });
     if (r.code === 0) {
       const lines = r.stdout.split('\n').filter((l) => l && !l.startsWith('-- '));
-      return { unit: name, lines: lines.slice(-tail) };
+      if (lines.length || name !== 'opentruffle-core' || !this.d.recentLogs)
+        return { unit: name, lines: lines.slice(-tail) };
     }
     if (name === 'opentruffle-core' && this.d.recentLogs) return { unit: name, lines: this.d.recentLogs(tail) };
     throw new SystemError(r.code === 127 ? 501 : 502, 'journal_unavailable', commandError('journalctl', args, r));

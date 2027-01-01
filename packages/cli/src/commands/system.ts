@@ -48,6 +48,8 @@ async function confirm(ctx: Ctx, question: string, yes: boolean, word?: string):
 function printStatus(ctx: Ctx, s: SystemStatus, origin: string, storage: StorageStatus | null = null): void {
   ctx.out(`opentruffle ${s.version} at ${origin}, up ${formatDuration(s.uptime_s * 1000)}`);
   ctx.out(`profile      ${s.profile}`);
+  if (s.switching_to) ctx.out(`switching to ${s.switching_to}`);
+  if (s.profile_error) ctx.out(`last switch  ${s.profile_error}`);
   ctx.out(`dream        ${s.dream_mode}`);
   ctx.out(`air-gap      ${s.airgap ? 'on' : 'off'}`);
   ctx.out(`remote       ${s.remote.on ? (s.remote.url ?? 'on') : 'off'}`);
@@ -111,8 +113,10 @@ async function waitForProfile(
         const line = `${s.profile}: ${unit} ${engine?.state ?? 'unknown'}${engine?.health ? `/${engine.health.status}` : ''}`;
         if (line !== last && !ctx.json) ctx.err(`  … ${line}`);
         last = line;
-        if (s.profile === profile && engine?.state === 'active' && engine.health?.status === 'ok') return s;
-        if (engine?.state === 'failed')
+        if (!s.switching_to && s.profile === profile && engine?.state === 'active' && engine.health?.status === 'ok')
+          return s;
+        if (s.profile_error) throw new CliError(s.profile_error);
+        if (!s.switching_to && engine?.state === 'failed')
           throw new CliError(`${unit} failed to start; core rolls back to the previous profile`);
       }
       if (ctx.deps.now() >= deadline)

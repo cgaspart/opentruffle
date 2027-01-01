@@ -37,7 +37,7 @@
 
 - **Learns while you sleep (Dream).** Once you have enough lessons from your corrections, Dream trains a new adapter overnight in an offline container. It only activates the adapter if personalization improves without regressions. You can roll back in one tap.
 - **100% local & private.** Zero telemetry. Models, memory, voice, and training stay on your hardware. Air-gap mode drops all outbound internet traffic at the firewall while keeping LAN access working.
-- **Autonomous agents with real guardrails.** A proactive Home feed, persistent four-way memory, a zoomable WebGL context map, sandboxed MCP apps in rootless Podman, and an explicit approval gate before any payment, install, or unattended write.
+- **Background agents.** Use the Home feed, persistent memory, the interactive context map and sandboxed MCP apps. For work on the host, [server tasks](docs/server-tasks.md) can run Bash and edit files as the OpenTruffle service account. By default you approve the goal once per task.
 - **Built for your homelab.** Turn a compact mini-PC into a personal AI server with a phone-first PWA, `ot` CLI, OpenAI-compatible `/v1` API, and an MCP server at `/mcp` for coding agents. AMD Strix Halo (128 GB unified memory) is our initial reference hardware, with broader hardware support on the roadmap.
 
 > [!IMPORTANT]
@@ -134,6 +134,10 @@ Or install it as a persistent local desktop service with the `ot` CLI and an **O
 ./install.sh
 ```
 
+The quick desktop install uses scripted replies. On a 128 GB AMD Strix Halo Linux desktop,
+use [`./install.sh --managed-engines`](docs/omarchy.md#install-standard-and-turbo-on-strix-halo)
+to install Standard and Turbo with local inference. This downloads about 54 GB of models.
+
 If you already have `pnpm` 10 installed directly, `pnpm install && pnpm demo` works as well.
 
 After ~30 seconds the demo prints `ready: http://127.0.0.1:7480`. Sign in with the passphrase **`devworld e2e passphrase`**.
@@ -217,6 +221,7 @@ flowchart LR
 
 - [**v0.2.1**](https://github.com/cgaspart/opentruffle/releases/tag/v0.2.1) added desktop updates from Settings and opt-in Tailscale access, and improved layouts on the unfolded iPhone Duo.
 - [**v0.2.2**](https://github.com/cgaspart/opentruffle/releases/tag/v0.2.2) upgraded `llama.cpp` to `b13810` and Gufo to `0.45.0`, enabled DFlash2 and Dream adapters on `turbo`, and fixed inverted rankings by switching to `Qwen3-Reranker-0.6B`.
+- [**v0.2.3**](docs/releases/0.2.3.md) restores managed desktop engines after updates, adds server tasks and improves profile switching, passkeys, Dream setup and phone layouts.
 - **In progress** — Verify that chat recovers after unattended runs and publish the remaining six nights of the [Dream personalization experiment](docs/benchmarks.md#2-7-night-dream-personalization-experiment).
 - **Next (`v0.3`)** — Test the appliance installer on Ubuntu and Fedora and collect [hardware reports](CONTRIBUTING.md#reporting-results-from-real-hardware) for 64 GB Strix Halo and NVIDIA systems.
 - **Later (`v1.0` → `v2.0`)** — Rebase Dreams onto newer base models, add a signed app catalog and build native iOS widgets.

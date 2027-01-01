@@ -80,6 +80,39 @@ describe('ot profile', () => {
     expect((await ot(t, 'profile', 'huge')).code).toBe(EXIT.usage);
   });
 
+  it('waits for the switch to settle even when the target unit has an old failure or is already healthy', async () => {
+    const pending = [
+      { ...status('turbo', 'failed', 'loading'), switching_to: 'turbo' },
+      { ...status('turbo', 'active', 'ok'), switching_to: 'turbo' },
+    ];
+    core = await startFakeCore({
+      handlers: {
+        'PUT /system/profile': (r) => ({ status: 202, json: r.body }),
+        'GET /system/status': () => ({ json: pending.shift() ?? status('turbo', 'active', 'ok') }),
+      },
+    });
+    t = testEnv({ env: { OT_URL: core.url, OT_API_KEY: 'test-key' } });
+    const r = await ot(t, 'profile', 'turbo', '--wait');
+    expect(r.code).toBe(EXIT.ok);
+    expect(core.callsTo('GET /system/status')).toHaveLength(3);
+  });
+
+  it('reports a rejected switch immediately even when the previous engine is still healthy', async () => {
+    core = await startFakeCore({
+      handlers: {
+        'PUT /system/profile': (r) => ({ status: 202, json: r.body }),
+        'GET /system/status': () => ({
+          json: { ...status('standard', 'active', 'ok'), profile_error: 'Missing ot-gufo.service' },
+        }),
+      },
+    });
+    t = testEnv({ env: { OT_URL: core.url, OT_API_KEY: 'test-key' } });
+    const r = await ot(t, 'profile', 'turbo', '--wait');
+    expect(r.code).toBe(EXIT.error);
+    expect(r.err).toContain('Missing ot-gufo.service');
+    expect(core.callsTo('GET /system/status')).toHaveLength(1);
+  });
+
   it('reports a failed engine during the switch (exit 1)', async () => {
     core = await startFakeCore({
       handlers: {

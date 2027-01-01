@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ENGINES_STOPPED_KEY, type StoppedEnginesMarker } from '../src/index.js';
 import { type Harness, harness, MIN, seedHistory, T0 } from './helpers.js';
 
 let h: Harness;
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await h?.close();
 });
 
@@ -17,38 +18,53 @@ async function boot() {
 }
 
 describe('Dream engine recovery', () => {
-  it.each([
-    ['standard', 'ot-llm-core'],
-    ['lean', 'ot-llm-core'],
-    ['turbo', 'ot-gufo'],
-    ['max', 'ot-gufo'],
-  ] as const)('starts only the live %s profile and embeddings on a supervised desktop', async (profile, chat) => {
-    h = harness({ profile, dream: { enabled: false } });
-    h.dream.ctx.config.dev = true;
-    h.supervisor.running.clear();
-    await boot();
-    expect(h.supervisor.running).toEqual(new Set([chat, 'ot-llm-embed']));
-    expect(h.supervisor.calls).toEqual([
-      { op: 'start', unit: chat },
-      { op: 'start', unit: 'ot-llm-embed' },
-    ]);
-    expect(marker()).toBeNull();
+  describe.each([
+    { dev: true, updateUnit: undefined },
+    { dev: false, updateUnit: 'user:opentruffle-local-update.service' },
+  ])('supervised desktop with dev=$dev', ({ dev, updateUnit }) => {
+    it.each([
+      ['standard', 'ot-llm-core'],
+      ['lean', 'ot-llm-core'],
+      ['turbo', 'ot-gufo'],
+      ['max', 'ot-gufo'],
+    ] as const)('starts only the saved %s profile and embeddings', async (profile, chat) => {
+      vi.stubEnv('OT_UPDATE_UNIT', updateUnit);
+      h = harness({ profile, dream: { enabled: false } });
+      h.dream.ctx.config.dev = dev;
+      h.supervisor.running.clear();
+      await boot();
+      expect(h.supervisor.running).toEqual(new Set([chat, 'ot-llm-embed']));
+      expect(h.supervisor.calls).toEqual([
+        { op: 'start', unit: chat },
+        { op: 'start', unit: 'ot-llm-embed' },
+      ]);
+      expect(marker()).toBeNull();
+    });
   });
 
-  it('does not restart healthy desktop engines or take ownership of external or appliance startup', async () => {
+  it('leaves healthy desktop engines and externally managed engines alone', async () => {
+    vi.stubEnv('OT_UPDATE_UNIT', 'user:opentruffle-local-update.service');
     h = harness();
-    h.dream.ctx.config.dev = true;
+    h.dream.ctx.config.dev = false;
     await boot();
     await h.dream.stop();
     h.supervisor.running.clear();
     h.dream.ctx.config.engines.supervisor = 'none';
     await boot();
-    await h.dream.stop();
-    h.dream.ctx.config.dev = false;
-    h.dream.ctx.config.engines.supervisor = 'systemd';
-    await boot();
     expect(h.supervisor.calls).toHaveLength(0);
   });
+
+  it.each([undefined, 'system:opentruffle-update.service'])(
+    'leaves appliance startup alone with OT_UPDATE_UNIT=%s',
+    async (unit) => {
+      vi.stubEnv('OT_UPDATE_UNIT', unit);
+      h = harness();
+      h.dream.ctx.config.dev = false;
+      h.supervisor.running.clear();
+      await boot();
+      expect(h.supervisor.calls).toHaveLength(0);
+    },
+  );
 
   it('fails the doctor if embeddings stay down, attempts rerank and retries on reboot', async () => {
     h = harness();

@@ -14,6 +14,13 @@ marked "Resolved" names the contract that replaced a private definition. "Docume
 workaround or a limit that was kept on purpose, with the reason. "Older cores" and "older clients"
 mean builds from before the change; no release was published in between.
 
+## Engine profile switches
+
+`GET /system/status` includes the optional `switching_to` profile while a switch runs.
+After a failure, `profile_error` gives the reason until the next switch or server restart.
+Settings and `ot profile --wait` use these fields because the 202 response from
+`PUT /system/profile` only acknowledges the request.
+
 ## Chat thinking depth
 
 The `reasoning_effort` setting accepts `off`, `low` and `high` and defaults to `low` on existing
