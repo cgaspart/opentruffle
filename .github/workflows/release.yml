@@ -290,5 +290,10 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --title "opentruffle $VERSION" --generate-notes --verify-tag "${prerelease[@]}"
+            notes=()
+            if [[ -s "docs/releases/$VERSION.md" ]]; then
+              notes=(--notes-file "docs/releases/$VERSION.md")
+            fi
+            gh release create "$TAG" dist/* --title "opentruffle $VERSION" --generate-notes \
+              --verify-tag "${notes[@]}" "${prerelease[@]}"
           fi
