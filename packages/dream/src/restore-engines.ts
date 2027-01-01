@@ -16,7 +16,9 @@ const pendingRecovery = (ctx: DreamContext) =>
 /** A supervised desktop has no appliance boot unit. Select the saved profile on each clean start,
  * after checking for interrupted training, never from a stale dependency in the desktop service. */
 export async function startDesktopEngines(ctx: DreamContext) {
-  if (!ctx.config.dev || ctx.config.engines.supervisor !== 'systemd') return;
+  // A desktop with a sealed vault runs with dev=false, just like an appliance.
+  const desktop = ctx.config.dev || process.env.OT_UPDATE_UNIT?.startsWith('user:');
+  if (!desktop || ctx.config.engines.supervisor !== 'systemd') return;
   const chat = chatUnitForProfile(ctx.profile());
   const states = await ctx.supervisor.status();
   for (const unit of [chat, 'ot-llm-embed'] as const) {
